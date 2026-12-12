@@ -582,32 +582,26 @@ impl MetamorphCopyV1 {
         (has_sacrifice && only_batch_events).then_some(departed_at)
     }
 
+    /// Whether the copied source was exactly the recorded battlefield
+    /// incarnation at the copy's entry: its zone and generation rewound from
+    /// the live object over every later movement, each counted once
+    /// (`copy_entry_v1::zone_and_zcc_from`: zone changes, draws, validated
+    /// finalized casts and a validated pending cast), from the entry or a
+    /// same-batch Goblin Welder departure, with its live owner and a
+    /// definition it had (round 7 of PR #1173, ruling of 23:39Z: a recast
+    /// still pending has no zone-change row for its move to the stack).
     fn copied_incarnation_at_entry(&self, state: &GameState, entry: usize) -> bool {
         let Some(live) = state.objects.try_get(self.copied.source) else {
             return false;
         };
-        if live.owner != self.copied.owner || live.zone_change_count < self.copied.zone_change_count
-        {
+        if live.owner != self.copied.owner {
             return false;
         }
         let scan_from = self
             .same_batch_sacrificed_departure(state, entry)
             .unwrap_or(entry + 1);
-        let later =
-            state.engine.event_history[scan_from..]
-                .iter()
-                .filter_map(|event| match event {
-                    CommittedEvent::ZoneChange { object, from, .. }
-                        if *object == self.copied.source =>
-                    {
-                        Some(*from)
-                    }
-                    _ => None,
-                });
-        let expected_changes = live.zone_change_count - self.copied.zone_change_count;
-        let mut changes = later.peekable();
-        changes.peek().copied().unwrap_or(live.zone) == Zone::Battlefield
-            && changes.count() == expected_changes as usize
+        crate::copy_entry_v1::zone_and_zcc_from(state, self.copied.source, scan_from)
+            == Some((Zone::Battlefield, self.copied.zone_change_count))
             && (live.card_def == self.copied.card_def
                 || crate::standard_cards_v1::had_card_def(
                     state,

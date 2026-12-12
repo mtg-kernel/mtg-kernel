@@ -1,0 +1,7086 @@
+//! #1151 (lead rulings 2026-12-08 item 3 and 2026-12-10): copy-entry
+//! provenance places stack identities in time by history position, never by
+//! `StackItemId` number. A B21 rebuild renumbers stack identities
+//! consistently but may reverse their order, so a numeric order check could
+//! refuse a genuine game after a rebuild.
+//!
+//! Each test plays a genuine game in which a Phyrexian Metamorph enters as
+//! a copy of a donor whose copy or animation is recorded with a stack
+//! identity: Saheeli, Sublime Artificer's -2, Absorbing Man's trigger,
+//! Vaultborn Tyrant's death copy and Creeping Tar Pit's animation, each
+//! with a cast recorded on the other side of that identity. The game is
+//! then rebuilt under B21's seeds 1 to 3 and a full reversal of every stack
+//! identity it names: the Metamorph's copy entry keeps passing
+//! `meddling_mage_entry::validate_retained` (run on every advance), and the
+//! rebuilt session offers the live menu.
+
+use super::*;
+use crate::engine::OptionalCostChoice;
+use crate::event::CommittedEvent;
+use crate::state::Target;
+
+/// The live decision, which must not be a halt.
+fn next_v1(state: &mut GameState) -> Decision {
+    let decision = engine::advance_until_decision(state);
+    assert!(
+        !matches!(decision, Decision::Halted { .. }),
+        "{decision:?}\nlast event: {:?}\nstack: {:#?}",
+        state.engine.event_history.last(),
+        state.stack
+    );
+    decision
+}
+
+/// Answers the decision the driver issues for this world.
+fn act_v1(state: &mut GameState, action: Action) {
+    let _ = engine::advance_until_decision(state);
+    engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
+}
+
+/// The first legal answer: the first target or option, finishing a
+/// selection that may finish, declining a Boolean, a kicker or a cost.
+fn first_answer_v1(decision: &Decision) -> Action {
+    match decision.clone() {
+        Decision::CastSpellOrPass { .. } => Action::Pass,
+        Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+        Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+        Decision::OrderTriggers { pending, .. } => {
+            Action::OrderTriggers((0..pending.len()).collect())
+        }
+        Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => Action::FinishEffectSelection,
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            Action::ChooseEffectTarget(legal_targets[0])
+        }
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+        Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+        Decision::ChooseCostTargets { candidates, .. } => Action::ChooseCostTarget(candidates[0]),
+        Decision::ChooseCastMode { options, .. } => Action::ChooseCastMode(options[0]),
+        Decision::ChooseKicker { .. } => Action::ChooseKicker(false),
+        Decision::ChooseOptionalCost { .. } => {
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        }
+        Decision::Discard { count, choices, .. } => {
+            Action::Discard(choices.into_iter().take(count as usize).collect())
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    }
+}
+
+/// Plays on until `stop` holds at a decision, answering with `answer`, else
+/// the first legal answer (passing priority, attacking and blocking with
+/// nothing).
+fn run_until_v1(
+    state: &mut GameState,
+    stop: impl Fn(&GameState, &Decision) -> bool,
+    answer: impl Fn(&GameState, &Decision) -> Option<Action>,
+) {
+    for _ in 0..400 {
+        let decision = next_v1(state);
+        if stop(state, &decision) {
+            return;
+        }
+        let action = answer(state, &decision).unwrap_or_else(|| first_answer_v1(&decision));
+        act_v1(state, action);
+    }
+    panic!("the condition never held");
+}
+
+/// Whether the game is idle: a priority decision with nothing on the stack
+/// or waiting to go there.
+fn idle_v1(state: &GameState, decision: &Decision) -> bool {
+    matches!(decision, Decision::CastSpellOrPass { .. })
+        && state.stack.is_empty()
+        && state.engine.pending_triggers.is_empty()
+        && state.engine.pending_effect.is_none()
+}
+
+/// Plays on until idle, choosing `object` whenever a target or selection
+/// offers it.
+fn settle_choosing_v1(state: &mut GameState, object: Option<ObjectId>) {
+    run_until_v1(state, idle_v1, |_, decision| {
+        let object = object?;
+        match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(object)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(object)))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(object)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(object)))
+            }
+            _ => None,
+        }
+    });
+}
+
+/// Casts `spell` at a priority decision, answering its targets with
+/// `targets` in order.
+fn cast_v1(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
+    assert!(
+        matches!(next_v1(state), Decision::CastSpellOrPass { castable_spells, .. }
+            if castable_spells.contains(&spell)),
+        "{} is not castable",
+        state.objects.get(spell).name
+    );
+    act_v1(state, Action::CastSpell(spell));
+    for &target in targets {
+        match next_v1(state) {
+            Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&target) => {
+                act_v1(state, Action::ChooseTarget(target));
+            }
+            other => panic!("expected the target {target:?}, got {other:?}"),
+        }
+    }
+}
+
+/// Activates `source`'s ability `index` at a priority decision, answering
+/// its targets with `targets` in order.
+fn activate_v1(state: &mut GameState, source: ObjectId, index: u8, targets: &[Target]) {
+    assert!(
+        matches!(next_v1(state), Decision::CastSpellOrPass { activatable_abilities, .. }
+            if activatable_abilities.contains(&(source, index))),
+        "{} ability {index} is not activatable",
+        state.objects.get(source).name
+    );
+    act_v1(state, Action::ActivateAbility(source, index));
+    for &target in targets {
+        match next_v1(state) {
+            Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&target) => {
+                act_v1(state, Action::ChooseTarget(target));
+            }
+            other => panic!("expected the target {target:?}, got {other:?}"),
+        }
+    }
+}
+
+/// `actor` reanimates the opponent's Phyrexian Metamorph, which enters as
+/// a copy of `donor`; the game then plays on until idle. Returns the
+/// Metamorph.
+fn reanimate_metamorph_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    donor: ObjectId,
+) -> ObjectId {
+    let metamorph = put(
+        state,
+        actor.opponent(),
+        "Phyrexian Metamorph",
+        Zone::Graveyard,
+    );
+    let reanimate = put(state, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(state, reanimate, &[Target::Object(metamorph)]);
+    run_until_v1(
+        state,
+        |_, decision| matches!(decision, Decision::ChooseEffectTargets { source, .. } if *source == metamorph),
+        |_, _| None,
+    );
+    act_v1(state, Action::ChooseEffectTarget(Target::Object(donor)));
+    settle_choosing_v1(state, None);
+    assert_eq!(state.objects.get(metamorph).zone, Zone::Battlefield);
+    metamorph
+}
+
+/// `actor` casts Dark Ritual and copies it on the stack, and both resolve:
+/// a spell copy whose identity only its creation and cessation records name
+/// (no target, no receipt). Returns that identity.
+fn copied_dark_ritual_v1(state: &mut GameState, actor: PlayerId) -> u64 {
+    let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(state, ritual, &[]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    let (_, copy) = engine::copy_spell_for(state, ritual, actor).expect("a copy of Dark Ritual");
+    settle_choosing_v1(state, None);
+    let records = state
+        .engine
+        .event_history
+        .iter()
+        .filter(|event| {
+            matches!(event, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                | CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. } if *stack_item_id == copy)
+        })
+        .count();
+    assert_eq!(records, 2, "the copy's creation and cessation");
+    copy.0
+}
+
+/// `actor` casts Chain Lightning at the opponent, who pays {R}{R} for its
+/// copy and aims the copy at `retarget`: a genuine spell copy whose
+/// identity its creation, cessation and `Targeted` records name. Returns
+/// that identity.
+fn chain_lightning_copy_at_v1(state: &mut GameState, actor: PlayerId, retarget: ObjectId) -> u64 {
+    let opponent = actor.opponent();
+    let chain = put(state, actor, "Chain Lightning", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+    add_mana_v1(state, opponent, &[(ManaColor::R, 2)]);
+    cast_v1(state, chain, &[Target::Player(opponent)]);
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseSpellCopyPayment { player, .. } => {
+            Some(Action::ChooseSpellCopyPayment(*player == opponent))
+        }
+        // The paid copy stage: option 1 makes the copy.
+        Decision::ChooseEffectOption {
+            player,
+            option_count: 2,
+            ..
+        } if *player == opponent => Some(Action::ChooseEffectOption(1)),
+        Decision::ChooseSpellCopyRetarget { .. } => Some(Action::ChooseSpellCopyRetarget(true)),
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(retarget)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(retarget)))
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(retarget)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(retarget)))
+        }
+        _ => None,
+    });
+    let copy = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                stack_item_id,
+                origin,
+                ..
+            } if origin.parent == chain => Some(*stack_item_id),
+            _ => None,
+        })
+        .expect("the opponent's copy of Chain Lightning");
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::Targeted { targeting_stack_item, target, .. }
+            if *targeting_stack_item == copy && *target == retarget
+    )));
+    copy.0
+}
+
+/// The stack identity of the last cast receipt in the history.
+fn last_cast_identity_v1(state: &GameState) -> u64 {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id.0),
+            _ => None,
+        })
+        .last()
+        .expect("a cast receipt")
+}
+
+/// The stack identity a copy-entry provenance record of `kind` (its serde
+/// variant name) holds in its `stack_item` field.
+fn provenance_identity_v1(state: &GameState, kind: &str) -> u64 {
+    let identities: Vec<u64> = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).unwrap();
+            value["CopyEntryProvenanceV1"]["journal"][kind]["stack_item"].as_u64()
+        })
+        .collect();
+    let [identity] = identities.as_slice() else {
+        panic!("one {kind} record, found {identities:?}");
+    };
+    *identity
+}
+
+/// The genuine game `state` (idle, `actor` to act) is rebuilt under B21's
+/// seeds 1 to 3 and a full reversal of every stack identity it names, which
+/// turns the numeric order of `earlier` (issued first) and `later` around.
+/// Each rebuilt game's copy entries pass `validate_retained`, and the
+/// rebuilt session offers the live menu. In the fully reversed game, edits
+/// of the `kind` record's identity alone are still refused
+/// (`assert_identity_edits_refused_v1`).
+fn assert_renumbered_copy_entries_hold_v1(
+    label: &str,
+    actor: PlayerId,
+    state: &GameState,
+    (earlier, later): (u64, u64),
+    kind: &str,
+    targeted: bool,
+    others: &[(&str, u64)],
+) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    assert!(earlier < later, "{label}: {earlier} {later}");
+    validate_retained(state).unwrap_or_else(|error| panic!("{label}: live: {error}"));
+    let run = RunV1::new(label.into(), actor, state.clone());
+    let ids: Vec<u64> = renumbering_v1(state, 1).1.into_keys().collect();
+    assert!(
+        ids.contains(&earlier) && ids.contains(&later),
+        "{label}: {ids:?}"
+    );
+    let reversal: std::collections::BTreeMap<u64, u64> =
+        ids.iter().copied().zip(ids.iter().rev().copied()).collect();
+    for (seed, full_reversal) in [(1, false), (2, false), (3, false), (1, true)] {
+        let (objects, mut stack_items) = renumbering_v1(state, seed);
+        if full_reversal {
+            stack_items = reversal.clone();
+            assert!(stack_items[&later] < stack_items[&earlier], "{label}");
+        }
+        let label = format!("{label}, seed {seed}, full reversal {full_reversal}");
+        let renumbered = relabeled_state_v1(state, &objects, &stack_items);
+        validate_retained(&renumbered).unwrap_or_else(|error| panic!("{label}: {error}"));
+        if full_reversal {
+            let others: Vec<(&str, u64)> = others
+                .iter()
+                .map(|&(what, id)| (what, stack_items[&id]))
+                .collect();
+            assert_identity_edits_refused_v1(&label, &renumbered, kind, targeted, &others);
+        }
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        let menu = rebuilt
+            .diagnostic_current_action_semantics()
+            .unwrap_or_else(|| panic!("{label}: {:?}", rebuilt.current_response()));
+        assert_eq!(
+            menu_rows_v1(&menu, None),
+            menu_rows_v1(&run.menu(), Some(&objects)),
+            "{label}"
+        );
+    }
+}
+
+/// `state` with the `stack_item` of its one `kind` provenance record set to
+/// `id`.
+fn with_provenance_identity_v1(state: &GameState, kind: &str, id: u64) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            serde_json::to_value(history.get(at).unwrap()).unwrap()["CopyEntryProvenanceV1"]
+                ["journal"][kind]
+                .is_object()
+        })
+        .expect("the provenance record");
+    let mut record = serde_json::to_value(history.remove(at)).unwrap();
+    record["CopyEntryProvenanceV1"]["journal"][kind]["stack_item"] = id.into();
+    history
+        .insert(at, serde_json::from_value(record).unwrap())
+        .unwrap();
+    altered
+}
+
+/// Edits of the `kind` record's identity alone are refused: to a cast's
+/// identity (it collides with the cast's receipt), to one past the
+/// allocator, and to each of `others` (identities other records own, such
+/// as a spell copy's). Where the record's `Targeted` records bind its
+/// identity (`targeted`), so is a move to an issued identity no record
+/// names.
+fn assert_identity_edits_refused_v1(
+    label: &str,
+    state: &GameState,
+    kind: &str,
+    targeted: bool,
+    others: &[(&str, u64)],
+) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let beyond = state.engine.next_stack_item_id + 1;
+    let mut edits = vec![
+        (
+            "a cast's identity",
+            with_provenance_identity_v1(state, kind, last_cast_identity_v1(state)),
+        ),
+        (
+            "an identity past the allocator",
+            with_provenance_identity_v1(state, kind, beyond),
+        ),
+    ];
+    if targeted {
+        let mut unnamed = with_provenance_identity_v1(state, kind, beyond);
+        unnamed.engine.next_stack_item_id = beyond;
+        edits.push(("an issued identity no record names", unnamed));
+    }
+    for &(what, id) in others {
+        edits.push((what, with_provenance_identity_v1(state, kind, id)));
+    }
+    for (edit, altered) in edits {
+        assert!(
+            validate_retained(&altered).is_err(),
+            "{label}: {kind} moved to {edit}"
+        );
+    }
+}
+
+/// The rows of `menu` as sorted JSON text, each arena id renumbered through
+/// `objects` (old to new) when given: a renumbered game offers the same
+/// rows, naming its renumbered objects, in the order of their new ids.
+fn menu_rows_v1(menu: &[ActionSemanticV1], objects: Option<&[u32]>) -> Vec<String> {
+    fn renumber(value: &mut serde_json::Value, objects: &[u32]) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, field) in map.iter_mut() {
+                    match field.as_u64() {
+                        Some(id) if key == "arena_id" => *field = objects[id as usize].into(),
+                        _ => renumber(field, objects),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter_mut().for_each(|item| renumber(item, objects))
+            }
+            _ => {}
+        }
+    }
+    let mut rows: Vec<String> = menu
+        .iter()
+        .map(|row| {
+            let mut value = serde_json::to_value(row).unwrap();
+            if let Some(objects) = objects {
+                renumber(&mut value, objects);
+            }
+            value.to_string()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Saheeli, Sublime Artificer is cast (a cast before her activation), then
+/// her -2 makes Mind Stone a copy of Llanowar Elves; a reanimated
+/// Phyrexian Metamorph (a cast after it) copies Mind Stone in the same turn.
+/// `validate_saheeli_provenance` places the activation by its `Targeted`
+/// records.
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    let host = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let model = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut state, saheeli, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(saheeli).zone, Zone::Battlefield);
+    activate_v1(
+        &mut state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settle_choosing_v1(&mut state, None);
+    let elves = state.objects.get(model).card_def;
+    assert_eq!(state.objects.get(host).card_def, elves);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, host);
+    assert_eq!(state.objects.get(metamorph).card_def, elves);
+    // A later targeted spell copy (review of PR #1173 at 8e79bfd27): the
+    // opponent's copy of Chain Lightning, aimed at another of the actor's
+    // creatures.
+    let victim = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let chain_copy = chain_lightning_copy_at_v1(&mut state, actor, victim);
+    let activation = provenance_identity_v1(&state, "SaheeliApplied");
+    assert_renumbered_copy_entries_hold_v1(
+        "saheeli-copy-entry-renumbering",
+        actor,
+        &state,
+        (activation, last_cast_identity_v1(&state)),
+        "SaheeliApplied",
+        true,
+        &[("a later targeted spell copy's identity", chain_copy)],
+    );
+}
+
+/// The actor Bolts the opponent (a cast before the trigger), whose Absorbing
+/// Man then becomes a copy of the actor's Mind Stone at its precombat main
+/// phase. On the actor's next turn a reanimated Phyrexian Metamorph (a cast
+/// after the trigger resolved) copies Absorbing Man.
+/// `validate_absorbing_provenance` places the trigger by its `Targeted`
+/// records and its own record.
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut state = ready_v1(actor);
+    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let donor = put(&mut state, other, "Absorbing Man", Zone::Battlefield);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Player(other)]);
+    settle_choosing_v1(&mut state, None);
+    let turn = state.turn;
+    let stone_def = state.objects.get(stone).card_def;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == other
+                && idle_v1(state, decision)
+                && state.objects.get(donor).card_def == stone_def
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(stone)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(stone)))
+            }
+            _ => None,
+        },
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert_eq!(state.objects.get(donor).card_def, stone_def);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, donor);
+    assert_eq!(engine::effective_name(&state, metamorph), "Absorbing Man");
+    let trigger = provenance_identity_v1(&state, "AbsorbingCopyApplied");
+    assert_renumbered_copy_entries_hold_v1(
+        "absorbing-man-copy-entry-renumbering",
+        actor,
+        &state,
+        (trigger, last_cast_identity_v1(&state)),
+        "AbsorbingCopyApplied",
+        true,
+        &[],
+    );
+}
+
+/// Wrath of God destroys the actor's Vaultborn Tyrant, whose death trigger
+/// makes an artifact token copy of it; a reanimated Phyrexian Metamorph (a
+/// cast after the trigger) copies the token. `authenticated_mods_for_link`
+/// places the producer by the token's creation window and the record's
+/// place. A copy of Dark Ritual made earlier owns an identity only its
+/// creation and cessation records name; the record moved onto it is refused
+/// (review of PR #1173, finding 2).
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_vaultborn_token_copy_entry() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let ritual_copy = copied_dark_ritual_v1(&mut state, actor);
+    let tyrant = put(&mut state, actor, "Vaultborn Tyrant", Zone::Battlefield);
+    let wrath = put(&mut state, actor, "Wrath of God", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::W, 2), (ManaColor::C, 2)]);
+    cast_v1(&mut state, wrath, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(tyrant).zone, Zone::Graveyard);
+    let tyrant_def = state.objects.get(tyrant).card_def;
+    let token = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| {
+            state.objects.get(object).v4.is_token
+                && state.objects.get(object).card_def == tyrant_def
+        })
+        .expect("Vaultborn Tyrant's artifact token copy");
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, token);
+    assert_eq!(state.objects.get(metamorph).card_def, tyrant_def);
+    let later_copy = copied_dark_ritual_v1(&mut state, actor);
+    let trigger = provenance_identity_v1(&state, "TokenCopyCreated");
+    assert_renumbered_copy_entries_hold_v1(
+        "vaultborn-token-copy-entry-renumbering",
+        actor,
+        &state,
+        (trigger, last_cast_identity_v1(&state)),
+        "TokenCopyCreated",
+        false,
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
+    );
+}
+
+/// The actor Bolts the opponent and, holding priority, animates Creeping Tar
+/// Pit above the Bolt (a cast before the animation, still on the stack when
+/// it resolves). After the Bolt resolves, a reanimated Phyrexian Metamorph
+/// (a cast after the animation) copies the animated land.
+/// `donor_land_animated_at_entry` binds the animation by its record's place,
+/// timestamp and turn. The record moved onto an earlier Dark Ritual copy's
+/// identity is refused (review of PR #1173, finding 2).
+#[test]
+fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let ritual_copy = copied_dark_ritual_v1(&mut state, actor);
+    let land = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[
+            (ManaColor::R, 1),
+            (ManaColor::U, 1),
+            (ManaColor::B, 1),
+            (ManaColor::C, 1),
+        ],
+    );
+    cast_v1(&mut state, bolt, &[Target::Player(actor.opponent())]);
+    // The cast completes, and publishes its receipt, before priority.
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let bolt_cast = last_cast_identity_v1(&state);
+    activate_v1(&mut state, land, 0, &[]);
+    // The animation is paid and published above the Bolt.
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(state.stack.len(), 2);
+    settle_choosing_v1(&mut state, None);
+    assert!(engine::object_has_type(
+        &state,
+        land,
+        crate::card_def::CardType::Creature
+    ));
+    let animation = provenance_identity_v1(&state, "LandAnimated");
+    assert!(bolt_cast < animation);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, land);
+    assert_eq!(
+        state.objects.get(metamorph).card_def,
+        state.objects.get(land).card_def
+    );
+    // Highway Robbery reaches its resolution-time cost offer, declined, and
+    // finishes; then a later copy of Dark Ritual (review of PR #1173 at
+    // 8e79bfd27, finding 3 and the controls).
+    let robbery = put(&mut state, actor, "Highway Robbery", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, robbery, &[]);
+    settle_choosing_v1(&mut state, None);
+    let offered_at = (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. })
+            )
+        })
+        .expect("Highway Robbery's archived offer");
+    let later_copy = copied_dark_ritual_v1(&mut state, actor);
+    let mut archived = state.clone();
+    let history = &mut archived.engine.event_history;
+    let mut offer = serde_json::to_value(history.remove(offered_at)).unwrap();
+    offer["SpellResolutionOptionalCostOfferedV1"]["item"]["v4"]["stack_item_id"] =
+        provenance_identity_v1(&state, "LandAnimated").into();
+    history
+        .insert(offered_at, serde_json::from_value(offer).unwrap())
+        .unwrap();
+    assert!(
+        crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&archived).is_err(),
+        "the archived offer's row claims the animation's identity"
+    );
+    assert_renumbered_copy_entries_hold_v1(
+        "land-animation-copy-entry-renumbering",
+        actor,
+        &state,
+        (bolt_cast, animation),
+        "LandAnimated",
+        false,
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
+    );
+    assert_renumbered_copy_entries_hold_v1(
+        "land-animation-copy-entry-renumbering-after",
+        actor,
+        &state,
+        (animation, last_cast_identity_v1(&state)),
+        "LandAnimated",
+        false,
+        &[
+            ("a spell copy's identity", ritual_copy),
+            ("a later spell copy's identity", later_copy),
+        ],
+    );
+}
+
+/// Review of PR #1173, finding 1: a Prepare copy, cast from exile, leaves
+/// the stack with no move of its card, so Saheeli's sorcery-speed check
+/// finds its departure by its cast identity (`PrepareCopyCeasedV1`).
+/// Carnivorous Cultivator enters prepared and its Enroot copy is cast and
+/// resolves; then Saheeli is cast, her -2 makes Mind Stone a copy of
+/// Llanowar Elves, and a reanimated Phyrexian Metamorph copies Mind Stone.
+/// The copy entry holds live and under B21. Enroot's departure naming
+/// another cast's identity, or recorded only after the activation, is
+/// refused, as an Enroot still on the stack was.
+///
+/// Finding 2's live owners, on the same game: the activation's identity held
+/// by an activation being announced, or by another object's resolving item,
+/// is refused; held by Saheeli's own resolving ability, it is accepted.
+#[test]
+fn flat_v9_rebuild_keeps_a_saheeli_copy_entry_after_a_prepare_cast() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let cultivator = put(&mut state, actor, "Carnivorous Cultivator", Zone::Hand);
+    let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    let host = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let model = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, cultivator, &[]);
+    settle_choosing_v1(&mut state, None);
+    let enroot = state
+        .exile
+        .iter()
+        .copied()
+        .find(|&id| state.objects.get(id).name == "Enroot")
+        .expect("Carnivorous Cultivator enters prepared");
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1)]);
+    cast_v1(&mut state, enroot, &[]);
+    // Enroot searches for a land; its resolution waits on the choice.
+    let resolving = std::cell::RefCell::new(None);
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            idle_v1(state, decision)
+                && state
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(|event| matches!(event, CommittedEvent::PrepareCopyCeasedV1 { .. }))
+        },
+        |state, decision| match decision {
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                selected_count: 0,
+                ..
+            } => {
+                let mut held = resolving.borrow_mut();
+                if held.is_none() {
+                    *held = state.engine.pending_effect.clone();
+                }
+                Some(Action::ChooseEffectTarget(legal_targets[0]))
+            }
+            _ => None,
+        },
+    );
+    let continuation = resolving
+        .into_inner()
+        .expect("Enroot's resolution waited on its search");
+    assert_eq!(continuation.resolving_item.source, enroot);
+    let enroot_cast = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == enroot => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Enroot's cast receipt");
+    let ceased_at = (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(state.engine.event_history.get(at),
+                Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }) if *stack_item_id == enroot_cast)
+        })
+        .expect("Enroot ceased by its cast identity");
+    assert!(!state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == enroot
+    )));
+
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut state, saheeli, &[]);
+    settle_choosing_v1(&mut state, None);
+    activate_v1(
+        &mut state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settle_choosing_v1(&mut state, None);
+    let elves = state.objects.get(model).card_def;
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, host);
+    assert_eq!(state.objects.get(metamorph).card_def, elves);
+    let activation = provenance_identity_v1(&state, "SaheeliApplied");
+    assert_renumbered_copy_entries_hold_v1(
+        "saheeli-copy-entry-after-prepare-renumbering",
+        actor,
+        &state,
+        (activation, last_cast_identity_v1(&state)),
+        "SaheeliApplied",
+        true,
+        &[("the Prepare cast's identity", enroot_cast.0)],
+    );
+
+    // Wrong or unrelated departures of the Enroot cast.
+    let cultivator_cast = state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == cultivator => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Carnivorous Cultivator's cast receipt");
+    let renamed = |state: &GameState| {
+        let mut altered = state.clone();
+        let history = &mut altered.engine.event_history;
+        history.remove(ceased_at);
+        history
+            .insert(
+                ceased_at,
+                CommittedEvent::PrepareCopyCeasedV1 {
+                    stack_item_id: cultivator_cast,
+                },
+            )
+            .unwrap();
+        altered
+    };
+    let another = renamed(&state);
+    assert!(
+        validate_retained(&another).is_err(),
+        "Enroot's departure names another cast"
+    );
+    let mut late = renamed(&state);
+    late.engine
+        .event_history
+        .push(CommittedEvent::PrepareCopyCeasedV1 {
+            stack_item_id: enroot_cast,
+        })
+        .unwrap();
+    assert!(
+        validate_retained(&late).is_err(),
+        "Enroot departs only after the activation"
+    );
+
+    // Live owners of the activation's identity.
+    let activation = crate::ids::StackItemId(activation);
+    let mut announced = state.clone();
+    let mut row = continuation.resolving_item.clone();
+    row.v4.stack_item_id = activation;
+    announced.engine.spellbench_neutral_v1.pending_activation = Some(row);
+    assert!(
+        validate_retained(&announced).is_err(),
+        "an announcement holds the activation's identity"
+    );
+    let mut resolving_other = state.clone();
+    let mut other = continuation.clone();
+    other.resolving_item.v4.stack_item_id = activation;
+    resolving_other.engine.pending_effect = Some(other.clone());
+    assert!(
+        validate_retained(&resolving_other).is_err(),
+        "another object's resolving item holds the activation's identity"
+    );
+    let mut resolving_own = state.clone();
+    let mut own = other;
+    own.resolving_item.source = saheeli;
+    own.resolving_item.kind = crate::state::StackItemKind::ActivatedAbility;
+    resolving_own.engine.pending_effect = Some(own);
+    validate_retained(&resolving_own)
+        .unwrap_or_else(|error| panic!("Saheeli's own resolving ability: {error}"));
+}
+
+/// `state` with one field of the `TokenCopyCreated` record of `token` set
+/// to `value`.
+fn with_token_record_field_v1(
+    state: &GameState,
+    token: ObjectId,
+    field: &str,
+    value: serde_json::Value,
+) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            serde_json::to_value(history.get(at).unwrap()).unwrap()["CopyEntryProvenanceV1"]
+                ["journal"]["TokenCopyCreated"]["token"]["object"]
+                .as_u64()
+                == Some(u64::from(token.0))
+        })
+        .expect("the token's creation record");
+    let mut record = serde_json::to_value(history.remove(at)).unwrap();
+    record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"][field] = value;
+    history
+        .insert(at, serde_json::from_value(record).unwrap())
+        .unwrap();
+    altered
+}
+
+/// The token copies of `card_def` on `actor`'s battlefield, in arena order.
+fn token_copies_v1(state: &GameState, actor: PlayerId, card_def: u16) -> Vec<ObjectId> {
+    state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| {
+            let live = state.objects.get(object);
+            live.v4.is_token && live.card_def == card_def
+        })
+        .collect()
+}
+
+/// `actor` plays a Forest and pays for Springheart Nantuko's landfall copy;
+/// the game then plays on until idle. With `second_elspeth`, a constructed
+/// board outside the signed pool (ruling 587 on PR #1173 at 873dfc8af): a
+/// second Elspeth, Storm Slayer is put onto `actor`'s battlefield while the
+/// landfall trigger waits for the opponent's last pass, so the trigger
+/// resolves under two Elspeths and makes four copies; the legend rule then
+/// keeps one Elspeth.
+fn springheart_landfall_v1(state: &mut GameState, actor: PlayerId, second_elspeth: bool) {
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    if second_elspeth {
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player != actor)
+                    && !state.stack.is_empty()
+            },
+            |_, _| None,
+        );
+        let elspeth = put(state, actor, "Elspeth, Storm Slayer", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(state, elspeth, 5);
+    }
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseLegendPermanent { candidates, .. } => {
+            Some(Action::ChooseLegendPermanent(candidates[0]))
+        }
+        _ => None,
+    });
+}
+
+/// Elspeth, Storm Slayer doubles Springheart Nantuko's landfall copy of the
+/// Llanowar Elves it enchants, so the sibling tokens share the trigger's
+/// identity in one creation batch, and a reanimated Phyrexian Metamorph
+/// copies the token of the batch's receipt number `copied` (in history
+/// order). The genuine doubled game makes two siblings; with
+/// `second_elspeth`, the constructed board of `springheart_landfall_v1`
+/// makes four. Returns the game, the batch's receipts (history position,
+/// token, creation position) in history order, and the Elves' definition.
+fn springheart_batch_v1(
+    actor: PlayerId,
+    copied: usize,
+    second_elspeth: bool,
+) -> (GameState, Vec<(usize, ObjectId, usize)>, u16) {
+    let mut state = ready_v1(actor);
+    let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let elspeth = put(
+        &mut state,
+        actor,
+        "Elspeth, Storm Slayer",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, 5);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(host));
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
+    let elves = state.objects.get(host).card_def;
+    springheart_landfall_v1(&mut state, actor, second_elspeth);
+    let receipts = token_receipts_v1(&state);
+    let size = if second_elspeth { 4 } else { 2 };
+    assert_eq!(
+        receipts.len(),
+        size,
+        "Elspeth doubles the copy: {receipts:?}"
+    );
+    assert!(
+        receipts
+            .windows(2)
+            .all(|pair| pair[0].2 < pair[1].2 && pair[0].0 + 1 == pair[1].0)
+            && receipts[size - 1].2 < receipts[0].0,
+        "adjacent receipts follow the creations, which all precede them: {receipts:?}"
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, elves).len(),
+        size,
+        "{receipts:?}"
+    );
+    let trigger = provenance_identities_v1(&state, "TokenCopyCreated");
+    assert!(
+        trigger.len() == size && trigger.iter().all(|&id| id == trigger[0]),
+        "{trigger:?}"
+    );
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, receipts[copied].1);
+    assert_eq!(state.objects.get(metamorph).card_def, elves);
+    (state, receipts, elves)
+}
+
+/// Every `TokenCopyCreated` record: (history position, token, creation
+/// position), in history order.
+fn token_receipts_v1(state: &GameState) -> Vec<(usize, ObjectId, usize)> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| {
+            let value = serde_json::to_value(event).unwrap();
+            let record = &value["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"];
+            Some((
+                at,
+                ObjectId(u32::try_from(record["token"]["object"].as_u64()?).unwrap()),
+                usize::try_from(record["create_at"].as_u64()?).unwrap(),
+            ))
+        })
+        .collect()
+}
+
+/// `state` with the history rows at `a` and `b` exchanged, their contents
+/// unchanged.
+fn with_rows_exchanged_v1(state: &GameState, a: usize, b: usize) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let (low, high) = (a.min(b), a.max(b));
+    let upper = history.remove(high);
+    let lower = history.remove(low);
+    history.insert(low, upper).unwrap();
+    history.insert(high, lower).unwrap();
+    altered
+}
+
+/// Records `validate_retained`'s verdict on `state` against `refuse`,
+/// printing it, so a run on earlier code shows every check's result even
+/// after a wrong one (ruling 587 on PR #1173 at 873dfc8af).
+fn verdict_v1(wrong: &mut Vec<String>, label: &str, state: &GameState, refuse: bool) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let outcome = match validate_retained(state) {
+        Ok(()) => "held".to_string(),
+        Err(error) => format!("refused ({error})"),
+    };
+    let right = outcome.starts_with("refused") == refuse;
+    let expected = if refuse { "refused" } else { "held" };
+    let line = format!(
+        "{} {label}: expected {expected}, {outcome}",
+        if right { "ok" } else { "WRONG" }
+    );
+    println!("{line}");
+    if !right {
+        wrong.push(line);
+    }
+}
+
+/// Records whether `check` (the B21 rebuild assertions) held, printing it,
+/// without stopping the test at a failure.
+fn b21_verdict_v1(wrong: &mut Vec<String>, label: &str, check: impl FnOnce()) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+    let line = match outcome {
+        Ok(()) => format!("ok {label}: B21 holds"),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default();
+            format!("WRONG {label}: B21 failed: {message}")
+        }
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+}
+
+/// Reviews of PR #1173 at 8e79bfd27 (finding 1) and 873dfc8af (rulings 575
+/// and 587). In the genuine doubled Springheart game, with either sibling
+/// copied by the Metamorph, the game holds live and under B21. On the one
+/// batch, each edit of the uncopied sibling's record alone is refused: its
+/// creation index moved to an unrelated earlier event, the two receipt rows
+/// exchanged, its identity split from the batch's (also refused by
+/// Springheart's trigger conservation: one trigger, two identities), and
+/// an unrelated row moved between the two receipts. On the constructed
+/// four-copy board, with the first or the last sibling copied, the game
+/// holds live and under B21, and each exchange of two other receipts is
+/// refused, adjacent or not. A turn later a second landfall makes two more
+/// copies with the same producer and donor; the first token's record moved
+/// onto the second trigger's identity is refused, so is the uncopied
+/// first-batch sibling's record moved there (a split the conservation
+/// count allows), and so is a maximal saved creation index, without an
+/// overflow. Every check runs and prints its verdict; the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_token_copies_share_an_identity_only_within_one_batch() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for copied in [0, 1] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let label = format!("springheart-doubled-siblings-copied-{copied}");
+        let trigger = provenance_identities_v1(&state, "TokenCopyCreated")[0];
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_renumbered_copy_entries_hold_v1(
+                &label,
+                actor,
+                &state,
+                (trigger, last_cast_identity_v1(&state)),
+                "TokenCopyCreated",
+                false,
+                &[],
+            );
+        });
+        let (_, other_token, _) = receipts[1 - copied];
+        let unrelated = (0..receipts[0].0)
+            .find(|&at| {
+                matches!(
+                    state.engine.event_history.get(at),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+                )
+            })
+            .expect("Springheart Nantuko's cast receipt, earlier and unrelated");
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's creation index moved to an unrelated event"),
+            &with_token_record_field_v1(&state, other_token, "create_at", unrelated.into()),
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the two receipt rows exchanged"),
+            &with_rows_exchanged_v1(&state, receipts[0].0, receipts[1].0),
+            true,
+        );
+        let beyond = state.engine.next_stack_item_id + 1;
+        let mut split =
+            with_token_record_field_v1(&state, other_token, "stack_item", beyond.into());
+        split.engine.next_stack_item_id = beyond;
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's identity split from the batch's"),
+            &split,
+            true,
+        );
+        if copied == 0 {
+            // The uncopied sibling's receipt exchanged with the unrelated
+            // row after it, which then lies between the two receipts.
+            let after = receipts[1].0 + 1;
+            let row = serde_json::to_value(state.engine.event_history.get(after).unwrap()).unwrap();
+            let kind = row
+                .as_object()
+                .and_then(|object| object.keys().next().cloned())
+                .or_else(|| row.as_str().map(str::to_string))
+                .unwrap_or_default();
+            verdict_v1(
+                &mut wrong,
+                &format!("{label}: an unrelated row ({kind}) moved between the two receipts"),
+                &with_rows_exchanged_v1(&state, receipts[1].0, after),
+                true,
+            );
+        }
+    }
+
+    for copied in [0, 3] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, true);
+        let label = format!("springheart-constructed-four-siblings-copied-{copied}");
+        let trigger = provenance_identities_v1(&state, "TokenCopyCreated")[0];
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_renumbered_copy_entries_hold_v1(
+                &label,
+                actor,
+                &state,
+                (trigger, last_cast_identity_v1(&state)),
+                "TokenCopyCreated",
+                false,
+                &[],
+            );
+        });
+        let others: Vec<usize> = (0..4).filter(|&k| k != copied).collect();
+        for (i, &a) in others.iter().enumerate() {
+            for &b in &others[i + 1..] {
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label}: receipts {a} and {b} exchanged"),
+                    &with_rows_exchanged_v1(&state, receipts[a].0, receipts[b].0),
+                    true,
+                );
+            }
+        }
+    }
+
+    let (mut state, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let triggers = provenance_identities_v1(&state, "TokenCopyCreated");
+    let [first, _, second, _] = triggers.as_slice() else {
+        panic!("two doubled batches: {triggers:?}");
+    };
+    assert_ne!(first, second);
+    verdict_v1(&mut wrong, "second landfall: genuine", &state, false);
+    let copied = receipts[0].1;
+    verdict_v1(
+        &mut wrong,
+        "second landfall: the first token's record moved onto the second trigger's identity",
+        &with_token_record_field_v1(&state, copied, "stack_item", (*second).into()),
+        true,
+    );
+    // Two landfall triggers and two copy identities: Springheart's trigger
+    // conservation still balances, so only the batch rule can refuse this.
+    verdict_v1(
+        &mut wrong,
+        "second landfall: the uncopied first-batch sibling moved onto the second trigger's identity",
+        &with_token_record_field_v1(&state, receipts[1].1, "stack_item", (*second).into()),
+        true,
+    );
+    verdict_v1(
+        &mut wrong,
+        "second landfall: a maximal saved creation index",
+        &with_token_record_field_v1(&state, copied, "create_at", u64::MAX.into()),
+        true,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `actor` casts Springheart Nantuko as a creature (not bestowed) and plays
+/// a Forest: the landfall trigger, with Nantuko attached to nothing, makes
+/// a Green Insect token that no receipt names. Returns the game, Nantuko,
+/// the Insect and the Insect's definition.
+fn springheart_insect_v1(actor: PlayerId) -> (GameState, ObjectId, ObjectId, u16) {
+    let mut state = ready_v1(actor);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    // No creature is on the battlefield, so Bestow has no legal target: the
+    // engine issues no mode choice and casts Nantuko as a creature.
+    let cast = next_v1(&mut state);
+    assert!(
+        !matches!(cast, Decision::ChooseSpellMode { .. }),
+        "no Bestow target, no mode choice: {cast:?}"
+    );
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Battlefield);
+    assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    let [insect] = insects.as_slice() else {
+        panic!("one Green Insect: {insects:?}");
+    };
+    assert!(
+        token_receipts_v1(&state).is_empty(),
+        "no receipt names the Insect"
+    );
+    (state, nantuko, *insect, insect_def)
+}
+
+/// Plays on to `actor`'s next main phase and makes a second Springheart
+/// landfall there. Returns every token-copy identity, in history order.
+fn next_turn_landfall_v1(state: &mut GameState, actor: PlayerId) -> Vec<u64> {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    springheart_landfall_v1(state, actor, false);
+    provenance_identities_v1(state, "TokenCopyCreated")
+}
+
+/// Review of PR #1173 at 12afcb5ff (findings 1 and 2). In the genuine
+/// doubled Springheart game, with either sibling copied by the Metamorph,
+/// the copied token's own receipt moved to generation 1 is refused: the
+/// writer records every token at generation 0, so such a receipt contradicts
+/// the token instead of leaving it receipt-free. After a second landfall a
+/// turn later, the uncopied first-batch sibling's record moved onto the
+/// second trigger's identity, with its receipt also exchanged with the
+/// unrelated row after it, is refused: its creation still precedes the
+/// copied receipt, which no separate resolution allows. An ordinary
+/// receipt-free token (an unattached Springheart's Green Insect) copied by
+/// the Metamorph holds. Every check runs and prints its verdict; the test
+/// fails at the end on any wrong one.
+#[test]
+fn flat_v9_springheart_token_receipts_bind_generation_and_chronology() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for copied in [0, 1] {
+        let (state, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let label = format!("springheart-doubled-siblings-copied-{copied}");
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &state, false);
+        let token = receipts[copied].1;
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the copied token's own receipt at generation 1"),
+            &with_token_record_field_v1(
+                &state,
+                token,
+                "token",
+                serde_json::json!({"object": token.0, "zone_change_count": 1}),
+            ),
+            true,
+        );
+    }
+
+    let (mut state, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let triggers = next_turn_landfall_v1(&mut state, actor);
+    let [first, _, second, _] = triggers.as_slice() else {
+        panic!("two doubled batches: {triggers:?}");
+    };
+    assert_ne!(first, second);
+    verdict_v1(&mut wrong, "second landfall: genuine", &state, false);
+    let split = with_token_record_field_v1(&state, receipts[1].1, "stack_item", (*second).into());
+    let after = receipts[1].0 + 1;
+    let row = serde_json::to_value(split.engine.event_history.get(after).unwrap()).unwrap();
+    let kind = row
+        .as_object()
+        .and_then(|object| object.keys().next().cloned())
+        .or_else(|| row.as_str().map(str::to_string))
+        .unwrap_or_default();
+    verdict_v1(
+        &mut wrong,
+        &format!(
+            "second landfall: the uncopied first-batch sibling moved onto the second trigger's identity and exchanged with the unrelated row ({kind}) after it"
+        ),
+        &with_rows_exchanged_v1(&split, receipts[1].0, after),
+        true,
+    );
+
+    let (mut state, _, insect, insect_def) = springheart_insect_v1(actor);
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, insect);
+    assert_eq!(state.objects.get(metamorph).card_def, insect_def);
+    verdict_v1(
+        &mut wrong,
+        "an ordinary receipt-free Green Insect copied by the Metamorph",
+        &state,
+        false,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Review of PR #1173 at 12afcb5ff (legal-play objection, ruled class (a)).
+/// One Springheart Nantuko, cast as a creature, makes a Green Insect at its
+/// first landfall; Aether Spellbomb returns it to hand; it is bestowed on
+/// that Insect; at the next landfall a turn later its controller pays, and
+/// the copy of the enchanted Insect is itself a Green Insect token, with a
+/// paid-copy receipt. A reanimated Phyrexian Metamorph copies that token,
+/// and the game must hold. Springheart's trigger conservation counts each
+/// trigger's outcome once: a paid copy through its receipt's identity, a
+/// declined payment through its fallback Green Insect. The creation of an
+/// authenticated paid copy is not also a fallback Insect
+/// (`copy_entry_v1::springheart_paid_insects_v1`), so two landfalls show two
+/// outcomes. Before that rule (through 4ff2e059d, and at f540c0af3) the
+/// paid copy's creation was counted twice, and the game halted when the
+/// Metamorph entered.
+#[test]
+fn flat_v9_springheart_paid_copy_of_its_own_insect_holds() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(insect),
+        "bestowed on the Insect"
+    );
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    assert_eq!(
+        state.objects.get(*copy).card_def,
+        insect_def,
+        "the paid copy is itself a Green Insect token"
+    );
+    let metamorph = reanimate_metamorph_copying_v1(&mut state, actor, *copy);
+    assert_eq!(state.objects.get(metamorph).card_def, insect_def);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+}
+
+/// The genuine Green Insect board: `actor` casts Springheart Nantuko as a
+/// creature and plays a Forest, so the unattached Nantuko's landfall makes
+/// its fallback Green Insect (two from one creation, under `elspeth`'s
+/// Elspeth, Storm Slayer; their history positions are printed); Aether
+/// Spellbomb returns Nantuko to hand, and it is bestowed on the first
+/// Insect. Returns the game, the fallback Insects and the Green Insect
+/// token's definition.
+fn springheart_on_its_insect_v1(actor: PlayerId, elspeth: bool) -> (GameState, Vec<ObjectId>, u16) {
+    let mut state = ready_v1(actor);
+    if elspeth {
+        let walker = put(
+            &mut state,
+            actor,
+            "Elspeth, Storm Slayer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, walker, 5);
+    }
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    // No creature is on the battlefield, so Bestow has no legal target: the
+    // engine issues no mode choice and casts Nantuko as a creature.
+    let cast = next_v1(&mut state);
+    assert!(
+        !matches!(cast, Decision::ChooseSpellMode { .. }),
+        "no Bestow target, no mode choice: {cast:?}"
+    );
+    settle_choosing_v1(&mut state, None);
+    assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    assert_eq!(insects.len(), if elspeth { 2 } else { 1 }, "{insects:?}");
+    assert!(
+        token_receipts_v1(&state).is_empty(),
+        "fallback Insects only"
+    );
+    let created: Vec<usize> = (0..state.engine.event_history.len())
+        .filter(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, .. }) if *token_def == insect_def
+            )
+        })
+        .collect();
+    println!("fallback Green Insect creations at {created:?}");
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(nantuko).zone, Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insects[0]));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(insects[0]),
+        "bestowed on the first Insect"
+    );
+    (state, insects, insect_def)
+}
+
+/// The text of a caught panic.
+fn panic_text_v1(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_default()
+}
+
+/// Records whether reanimating the opponent's Phyrexian Metamorph as a copy
+/// of `donor`, on a clone of `state`, holds against `refuse`, printing it.
+/// The engine validates the copy entry on every advance, so a refusal of
+/// genuine play halts the game as the Metamorph enters; the halt is caught
+/// and recorded, so every check runs on earlier code too. A panic with no
+/// halt recorded is wrong, never a refusal.
+fn reanimated_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (state, actor, donor): (&GameState, PlayerId, ObjectId),
+    refuse: bool,
+) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let mut game = state.clone();
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut game, actor, donor);
+    }));
+    let outcome = match played {
+        Ok(()) => match validate_retained(&game) {
+            Ok(()) => "held".to_string(),
+            Err(error) => format!("refused ({error})"),
+        },
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            match game.engine.halted {
+                Some(halt) => {
+                    format!("refused (halted as the Metamorph entered: {halt:?}; {first})")
+                }
+                None => format!("setup panic: {first}"),
+            }
+        }
+    };
+    let right = if refuse {
+        outcome.starts_with("refused")
+    } else {
+        outcome == "held"
+    };
+    let expected = if refuse { "refused" } else { "held" };
+    let line = format!(
+        "{} {label}: expected {expected}, {outcome}",
+        if right { "ok" } else { "WRONG" }
+    );
+    println!("{line}");
+    if !right {
+        wrong.push(line);
+    }
+}
+
+/// Review of PR #1173 at 12afcb5ff (legal-play objection, ruled class (a)):
+/// Springheart's trigger conservation counts an authenticated paid copy's
+/// creation once, through its receipt's identity, never also as a declined
+/// payment, while fallback Insects, single or doubled, stay counted.
+/// - Three landfalls: one fallback Insect, then two paid copies of it in
+///   separate resolutions, each itself a Green Insect token. The Metamorph
+///   copying either paid copy holds (prefix and total bounds).
+/// - The same game with the first paid copy's receipt naming the fallback
+///   Insect's creation (a naked claim that binds nothing): the first paid
+///   copy's creation is no longer exempt and the fallback Insect is still
+///   counted, so the Metamorph copying the second paid copy is refused
+///   (four outcomes for three landfalls). Exempting by the claimed position
+///   alone would hold it.
+/// - The finished genuine game, the Metamorph copying the second paid copy,
+///   holds; on a clone, the first paid receipt alone altered is refused
+///   each time, since a receipt lowering the fallback count faces the
+///   identity and chronology checks of its own copy: its identity set to
+///   zero, or to a published cast's identity; or the receipt moved onto the
+///   second resolution's identity and made the sibling just before the
+///   second receipt, a batch whose creations span an upkeep and a landfall
+///   (separate resolutions). Fail-before pin for these three: a6ca359e3.
+/// - Doubled under Elspeth, Storm Slayer: two fallback Insects from one
+///   creation (one declined outcome), then a doubled paid copy of one (one
+///   identity, two creations). The Metamorph copying either sibling holds:
+///   every paid creation of the batch is exempt, siblings included. The
+///   creations' positions are printed.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one. Through 4ff2e059d the genuine checks halt.
+#[test]
+fn flat_v9_springheart_paid_insect_copies_are_not_declined_outcomes() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    for (k, &(_, copy, _)) in receipts.iter().enumerate() {
+        assert_eq!(state.objects.get(copy).card_def, insect_def);
+        reanimated_verdict_v1(
+            &mut wrong,
+            &format!("three landfalls: the Metamorph copies paid copy {k}"),
+            (&state, actor, copy),
+            false,
+        );
+    }
+    let fallback = (0..receipts[0].2)
+        .rev()
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::CreateToken { object, .. }) if *object == insects[0]
+            )
+        })
+        .expect("the fallback Insect's creation");
+    reanimated_verdict_v1(
+        &mut wrong,
+        "three landfalls: the first paid copy's receipt naming the fallback Insect's creation, the Metamorph copying the second",
+        (
+            &with_token_record_field_v1(&state, receipts[0].1, "create_at", fallback.into()),
+            actor,
+            receipts[1].1,
+        ),
+        true,
+    );
+
+    let mut copied_second = state.clone();
+    reanimate_metamorph_copying_v1(&mut copied_second, actor, receipts[1].1);
+    let label = "three landfalls, the Metamorph copying the second paid copy";
+    verdict_v1(
+        &mut wrong,
+        &format!("{label}: genuine"),
+        &copied_second,
+        false,
+    );
+    let cast = copied_second
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id.0),
+            _ => None,
+        })
+        .expect("a published cast");
+    for (what, identity) in [("zero", 0), ("a published cast's identity", cast)] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the first paid receipt's identity set to {what}"),
+            &with_token_record_field_v1(
+                &copied_second,
+                receipts[0].1,
+                "stack_item",
+                identity.into(),
+            ),
+            true,
+        );
+    }
+    let second = provenance_identities_v1(&copied_second, "TokenCopyCreated")[1];
+    let (first_at, second_at) = (receipts[0].0, receipts[1].0);
+    let row = serde_json::to_value(
+        copied_second
+            .engine
+            .event_history
+            .get(second_at + 1)
+            .unwrap(),
+    )
+    .unwrap();
+    let kind = row
+        .as_object()
+        .and_then(|object| object.keys().next().cloned())
+        .or_else(|| row.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let merged =
+        with_token_record_field_v1(&copied_second, receipts[0].1, "stack_item", second.into());
+    let merged = with_rows_exchanged_v1(&merged, first_at, second_at + 1);
+    let merged = with_rows_exchanged_v1(&merged, second_at, second_at + 1);
+    verdict_v1(
+        &mut wrong,
+        &format!(
+            "{label}: the first paid receipt moved onto the second resolution's identity as the sibling just before the second receipt (the {kind} row after it moved to its place)"
+        ),
+        &merged,
+        true,
+    );
+
+    for copied in [0, 1] {
+        let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, true);
+        let identities = next_turn_landfall_v1(&mut state, actor);
+        let receipts = token_receipts_v1(&state);
+        assert!(
+            receipts.len() == 2 && matches!(identities.as_slice(), [a, b] if a == b),
+            "a doubled paid copy under one identity: {receipts:?} {identities:?} ({insects:?})"
+        );
+        assert_eq!(state.objects.get(receipts[copied].1).card_def, insect_def);
+        println!("doubled: paid receipts (position, token, creation) {receipts:?}");
+        reanimated_verdict_v1(
+            &mut wrong,
+            &format!("doubled: the Metamorph copies paid sibling {copied}"),
+            (&state, actor, receipts[copied].1),
+            false,
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Giver of Runes' protection choices: green, and colorless (white, blue,
+/// black, red, green, then colorless).
+const GIVER_GREEN_V1: u16 = 4;
+const GIVER_COLORLESS_V1: u16 = 5;
+
+/// The genuine Giver of Runes board. `actor` controls two Llanowar Elves (the
+/// host and a bystander) and two Giver of Runes, and casts Springheart
+/// Nantuko bestowed on the host. The first Giver then gives the bystander
+/// protection from colorless (a recorded target of another stack item,
+/// logged after Nantuko resolved and before its landfall copy). `actor`
+/// plays a Forest and pays for the landfall copy of the host. Returns the
+/// game, the host, the bystander, the first Giver, the second Giver,
+/// Nantuko and the paid copy.
+#[allow(clippy::type_complexity)]
+fn springheart_bestowed_with_giver_v1(
+    actor: PlayerId,
+) -> (GameState, [ObjectId; 2], [ObjectId; 2], ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bystander = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let givers = [
+        put(&mut state, actor, "Giver of Runes", Zone::Battlefield),
+        put(&mut state, actor, "Giver of Runes", Zone::Battlefield),
+    ];
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(host));
+    giver_protection_v1(&mut state, givers[0], bystander, GIVER_COLORLESS_V1);
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [host, bystander], givers, nantuko, *copy)
+}
+
+/// `giver` gives `creature` protection from the choice `option`; the game
+/// then plays on until idle.
+fn giver_protection_v1(state: &mut GameState, giver: ObjectId, creature: ObjectId, option: u16) {
+    activate_v1(state, giver, 0, &[Target::Object(creature)]);
+    run_until_v1(state, idle_v1, |_, decision| {
+        matches!(decision, Decision::ChooseEffectOption { .. })
+            .then_some(Action::ChooseEffectOption(option))
+    });
+}
+
+/// The live link of `object` (its current generation).
+fn live_link_v1(state: &GameState, object: ObjectId) -> crate::state::ObjectLinkV4 {
+    crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.get(object).zone_change_count,
+    }
+}
+
+/// The `TokenCopyCreated` record of `token`, as JSON.
+fn token_receipt_json_v1(state: &GameState, token: ObjectId) -> serde_json::Value {
+    state
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| {
+            let value = serde_json::to_value(event).unwrap();
+            let record = value["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"].clone();
+            (record["token"]["object"].as_u64() == Some(u64::from(token.0))).then_some(record)
+        })
+        .expect("the token's receipt")
+}
+
+/// `state` with the history row at `at` rewritten by `edit` (as JSON).
+fn with_history_row_v1(
+    state: &GameState,
+    at: usize,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let mut row = serde_json::to_value(history.remove(at)).unwrap();
+    edit(&mut row);
+    history
+        .insert(at, serde_json::from_value(row).unwrap())
+        .unwrap();
+    altered
+}
+
+/// `state` with `row` (as JSON) inserted into the history at `at`, every
+/// later row one place later.
+fn with_history_row_inserted_v1(state: &GameState, at: usize, row: serde_json::Value) -> GameState {
+    let mut altered = state.clone();
+    altered
+        .engine
+        .event_history
+        .insert(at, serde_json::from_value(row).unwrap())
+        .unwrap();
+    altered
+}
+
+/// `state` with the history row at `from` moved to just after the row now
+/// at `after` (`from < after`), the rows between one place earlier.
+fn with_history_row_moved_v1(state: &GameState, from: usize, after: usize) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let row = history.remove(from);
+    history.insert(after, row).unwrap();
+    altered
+}
+
+/// The position of the `Targeted` row naming `target` for `stack_item`.
+fn targeted_row_v1(
+    state: &GameState,
+    target: ObjectId,
+    stack_item: crate::ids::StackItemId,
+) -> usize {
+    (0..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::Targeted { target: named, targeting_stack_item, .. })
+                    if *named == target && *targeting_stack_item == stack_item
+            )
+        })
+        .expect("the target row")
+}
+
+/// Ruling of 2026-12-11 on PR #1173 (class (a)). Springheart Nantuko,
+/// bestowed on Llanowar Elves, pays for its landfall copy of them; the
+/// receipt records the Elves as the donor and, in its producer contract, as
+/// the trigger's host. Giver of Runes then gives the Elves protection from
+/// green: Nantuko detaches into a creature (`unattach_illegal_bestow`, CR
+/// 702.103e), both attachment links cleared, both objects the same
+/// incarnations, no history row. A reanimated Phyrexian Metamorph copying
+/// the paid copy holds while the protection lasts and after it ends: the
+/// detached producer is reconciled with the trigger's recorded host and the
+/// Bestow cast's recorded target (logged before its publication). It also
+/// holds when the host instead dies to Lightning Bolt. On the finished
+/// genuine game each edit is refused: the trigger's recorded host moved to
+/// the second Giver, to the host's next generation, or removed; the Bestow
+/// cast's original target moved to the second Giver, or unbound from the
+/// cast; that wrong original target with the first Giver's later target row
+/// rewritten to name the host under the Bestow cast's identity (logged once
+/// Nantuko was on the battlefield, so it cannot stand in); and Nantuko
+/// attached to the second Giver on the live board. Every check runs and
+/// prints its verdict; the test fails at the end on any wrong one. Through
+/// e7a846468 the genuine checks halt.
+#[test]
+fn flat_v9_springheart_copy_holds_after_its_bestow_host_gains_protection() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, [host, bystander], givers, nantuko, copy) =
+        springheart_bestowed_with_giver_v1(actor);
+    let (host_link, nantuko_link) = (live_link_v1(&state, host), live_link_v1(&state, nantuko));
+    let receipt = token_receipt_json_v1(&state, copy);
+    println!("the paid copy's receipt: {receipt}");
+    assert_eq!(
+        receipt["donor"],
+        serde_json::to_value(host_link).unwrap(),
+        "the receipt's donor is the host"
+    );
+    assert_eq!(
+        receipt["producer"]["attached_to"],
+        serde_json::to_value(host_link).unwrap(),
+        "the trigger's recorded host is the host, this generation"
+    );
+    assert_eq!(
+        (
+            receipt["producer"]["source"].as_u64(),
+            receipt["producer"]["zone_change_count"].as_u64()
+        ),
+        (
+            Some(u64::from(nantuko.0)),
+            Some(u64::from(nantuko_link.zone_change_count))
+        ),
+        "the producer is this Nantuko"
+    );
+
+    let mut departed = state.clone();
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(host)]);
+    settle_choosing_v1(&mut departed, None);
+    assert!(
+        live_link_v1(&departed, host) != host_link
+            && departed.objects.get(nantuko).v4.attached_to.is_none()
+            && live_link_v1(&departed, nantuko) == nantuko_link,
+        "the host died; Nantuko is detached, the same incarnation"
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "the host died: the Metamorph copies the paid copy",
+        (&departed, actor, copy),
+        false,
+    );
+
+    giver_protection_v1(&mut state, givers[1], host, GIVER_GREEN_V1);
+    let detached = |state: &GameState| {
+        state.objects.get(nantuko).v4.attached_to.is_none()
+            && !state.objects.get(host).attachments.contains(&nantuko)
+            && state.objects.get(nantuko).zone == Zone::Battlefield
+            && state.objects.get(host).zone == Zone::Battlefield
+            && live_link_v1(state, host) == host_link
+            && live_link_v1(state, nantuko) == nantuko_link
+    };
+    assert!(
+        detached(&state),
+        "protection from green detaches Nantuko, both the same incarnations"
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "protection from green: the Metamorph copies the paid copy",
+        (&state, actor, copy),
+        false,
+    );
+    let mut later = state.clone();
+    let turn = later.turn;
+    run_until_v1(
+        &mut later,
+        |state, decision| {
+            state.turn > turn && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert!(detached(&later), "still detached after the protection ends");
+    reanimated_verdict_v1(
+        &mut wrong,
+        "after the protection ends: the Metamorph copies the paid copy",
+        (&later, actor, copy),
+        false,
+    );
+
+    let mut finished = state.clone();
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut finished, actor, copy);
+    }));
+    let cast = finished
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&finished, host, cast);
+    let first_giver = finished
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if *target == bystander => Some(*targeting_stack_item),
+            _ => None,
+        })
+        .expect("the first Giver's target row");
+    let later_row = targeted_row_v1(&finished, bystander, first_giver);
+    let producer_with = |attached_to: Option<serde_json::Value>| {
+        let mut producer = token_receipt_json_v1(&finished, copy)["producer"].clone();
+        match attached_to {
+            Some(link) => producer["attached_to"] = link,
+            None => {
+                producer.as_object_mut().unwrap().remove("attached_to");
+            }
+        }
+        with_token_record_field_v1(&finished, copy, "producer", producer)
+    };
+    let wrong_original = with_history_row_v1(&finished, original, |row| {
+        row["Targeted"]["target"] = givers[1].0.into();
+    });
+    let substituted = with_history_row_v1(&wrong_original, later_row, |row| {
+        row["Targeted"]["target"] = host.0.into();
+        row["Targeted"]["target_zone_change_count"] = host_link.zone_change_count.into();
+        row["Targeted"]["targeting_stack_item"] = cast.0.into();
+    });
+    let mut attached_elsewhere = finished.clone();
+    attached_elsewhere.objects.get_mut(nantuko).v4.attached_to =
+        Some(live_link_v1(&finished, givers[1]));
+    attached_elsewhere
+        .objects
+        .get_mut(givers[1])
+        .attachments
+        .push(nantuko);
+    let negatives = [
+        (
+            "the trigger's recorded host moved to the second Giver",
+            producer_with(Some(
+                serde_json::to_value(live_link_v1(&finished, givers[1])).unwrap(),
+            )),
+        ),
+        (
+            "the trigger's recorded host moved to the host's next generation",
+            producer_with(Some(serde_json::json!({
+                "object": host.0,
+                "zone_change_count": host_link.zone_change_count + 1
+            }))),
+        ),
+        ("the trigger's recorded host removed", producer_with(None)),
+        (
+            "the Bestow cast's original target moved to the second Giver",
+            wrong_original,
+        ),
+        (
+            "the Bestow cast's original target unbound from the cast",
+            with_history_row_v1(&finished, original, |row| {
+                row["Targeted"]["targeting_stack_item"] = first_giver.0.into();
+            }),
+        ),
+        (
+            "that wrong original target, with the first Giver's later target row naming the host under the Bestow cast's identity",
+            substituted,
+        ),
+        (
+            "Nantuko attached to the second Giver on the live board",
+            attached_elsewhere,
+        ),
+    ];
+    for (edit, altered) in negatives {
+        let label = format!("after genuine play: {edit}");
+        if played.is_err() {
+            let line = format!("WRONG {label}: not reached, the genuine copy halted");
+            println!("{line}");
+            wrong.push(line);
+        } else {
+            verdict_v1(&mut wrong, &label, &altered, true);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `state` after the opponent's Phyrexian Metamorph is reanimated as a copy
+/// of `donor`. A panic is reported, never hidden: as the engine's halt (a
+/// refusal of genuine play, the game's `halted` set) or as a setup panic
+/// with its message.
+fn reanimated_v1(state: &GameState, actor: PlayerId, donor: ObjectId) -> Result<GameState, String> {
+    let mut game = state.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reanimate_metamorph_copying_v1(&mut game, actor, donor);
+    })) {
+        Ok(()) => Ok(game),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match game.engine.halted {
+                Some(halt) => format!("the genuine copy halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
+/// One edit of a finished genuine game: its label and the edit.
+type GameEditV1<'a> = (&'a str, &'a dyn Fn(&GameState) -> GameState);
+
+/// Records the genuine verdict on `finished` (held), or a wrong one naming
+/// why there is no finished game (a halt or a setup panic), and then each
+/// edit's verdict (refused), or a wrong "not reached" with that reason.
+fn finished_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    finished: &Result<GameState, String>,
+    edits: &[GameEditV1<'_>],
+) {
+    match finished {
+        Ok(game) => verdict_v1(wrong, &format!("{label}: genuine"), game, false),
+        Err(reason) => {
+            let line = format!("WRONG {label}: genuine: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    for &(edit, apply) in edits {
+        let edit_label = format!("{label}: {edit}");
+        match finished {
+            Ok(game) => verdict_v1(wrong, &edit_label, &apply(game), true),
+            Err(reason) => {
+                let line = format!("WRONG {edit_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+}
+
+/// `state` with the paid copy's receipt `copy` naming `attached_to` (a
+/// link, or None to remove it) as the trigger's recorded host.
+fn with_recorded_host_v1(
+    state: &GameState,
+    copy: ObjectId,
+    attached_to: Option<serde_json::Value>,
+) -> GameState {
+    let mut producer = token_receipt_json_v1(state, copy)["producer"].clone();
+    match attached_to {
+        Some(link) => producer["attached_to"] = link,
+        None => {
+            producer.as_object_mut().unwrap().remove("attached_to");
+        }
+    }
+    with_token_record_field_v1(state, copy, "producer", producer)
+}
+
+/// The genuine Misdirection board: `actor` controls two Llanowar Elves and
+/// Giver of Runes and casts Springheart Nantuko bestowed on the first; the
+/// opponent, with {3}{U}{U} in pool, casts Misdirection (offered while the
+/// Bestow spell is on the stack) and changes the Bestow spell's target to
+/// the second (a retarget the engine records under the same identity), so
+/// Nantuko enters attached to it; `actor` plays a Forest and pays for the landfall
+/// copy of the second Elves. Returns the game, both Elves, Giver of Runes,
+/// Nantuko and the paid copy.
+fn springheart_retargeted_bestow_v1(
+    actor: PlayerId,
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let first = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let misdirection = put(&mut state, actor.opponent(), "Misdirection", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    match next_v1(&mut state) {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(first)) =>
+        {
+            act_v1(&mut state, Action::ChooseTarget(Target::Object(first)));
+        }
+        other => panic!("expected the Bestow target, got {other:?}"),
+    }
+    add_mana_v1(
+        &mut state,
+        actor.opponent(),
+        &[(ManaColor::U, 2), (ManaColor::C, 3)],
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player != actor)
+                && !state.stack.is_empty()
+        },
+        |_, _| None,
+    );
+    assert!(
+        state
+            .stack
+            .iter()
+            .any(|item| item.source == nantuko && item.targets == [Target::Object(first)]),
+        "the Bestow spell is on the stack targeting the first Elves: {:#?}",
+        state.stack
+    );
+    let offered = next_v1(&mut state);
+    assert!(
+        matches!(
+            &offered,
+            Decision::CastSpellOrPass { player, castable_spells, .. }
+                if *player == actor.opponent() && castable_spells.contains(&misdirection)
+        ),
+        "the opponent's priority offers Misdirection: {offered:?}"
+    );
+    act_v1(&mut state, Action::CastSpell(misdirection));
+    let spell_targeted = std::cell::Cell::new(false);
+    let retargeted = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => {
+            Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(nantuko)) =>
+        {
+            spell_targeted.set(true);
+            Some(Action::ChooseTarget(Target::Object(nantuko)))
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(second)) =>
+        {
+            retargeted.set(true);
+            Some(Action::ChooseEffectTarget(Target::Object(second)))
+        }
+        _ => None,
+    });
+    assert!(
+        spell_targeted.get() && retargeted.get(),
+        "Misdirection targeted the Bestow spell and its new target was chosen"
+    );
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(second),
+        "Misdirection moved the Bestow spell to the second Elves"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [first, second], giver, nantuko, *copy)
+}
+
+/// Lead's source ruling on 0d61d37a4 (PR #1173). The historical Bestow
+/// evidence binds the trigger's recorded host and the spell's actual entry.
+/// - The host dies to Lightning Bolt: the Metamorph copying the paid copy
+///   holds; on the finished game, the receipt's recorded trigger host moved
+///   to the second Giver, to the host's next generation, or removed, is
+///   each refused, although the cast's target still names the host.
+/// - Giver of Runes' protection detaches Nantuko: the Metamorph copy holds;
+///   the Nantuko entry row changed from the stack to the hand (the cast's
+///   target and publication kept) is refused.
+/// - Misdirection retargets the Bestow spell from the first Elves to the
+///   second (recorded under the same identity), Nantuko enters attached to
+///   the second, pays for a copy of it, and Giver of Runes' protection
+///   detaches it: the Metamorph copy holds; the retarget row unbound from
+///   the cast (so only the original target, the first Elves, remains) is
+///   refused.
+///
+/// Every check runs and prints its verdict (eight); the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_historical_bestow_evidence_binds_host_and_entry() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (state, [host, _], givers, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
+    let host_link = live_link_v1(&state, host);
+    let mut departed = state.clone();
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(host)]);
+    settle_choosing_v1(&mut departed, None);
+    assert!(
+        live_link_v1(&departed, host) != host_link
+            && departed.objects.get(nantuko).v4.attached_to.is_none(),
+        "the host died and Nantuko detached"
+    );
+    let giver_link = serde_json::to_value(live_link_v1(&departed, givers[1])).unwrap();
+    let next_generation = serde_json::json!({
+        "object": host.0,
+        "zone_change_count": host_link.zone_change_count + 1
+    });
+    let to_giver: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, Some(giver_link.clone()));
+    let to_next: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, Some(next_generation.clone()));
+    let removed: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, copy, None);
+    finished_verdicts_v1(
+        &mut wrong,
+        "the host died",
+        &reanimated_v1(&departed, actor, copy),
+        &[
+            (
+                "the recorded trigger host moved to the second Giver",
+                to_giver,
+            ),
+            (
+                "the recorded trigger host moved to the host's next generation",
+                to_next,
+            ),
+            ("the recorded trigger host removed", removed),
+        ],
+    );
+
+    let mut detached = state.clone();
+    giver_protection_v1(&mut detached, givers[1], host, GIVER_GREEN_V1);
+    assert!(detached.objects.get(nantuko).v4.attached_to.is_none());
+    let from_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let entry = (0..game.engine.event_history.len())
+            .find(|&at| {
+                matches!(
+                    game.engine.event_history.get(at),
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        to: Zone::Battlefield,
+                        ..
+                    }) if *object == nantuko
+                )
+            })
+            .expect("Nantuko's entry from the stack");
+        with_history_row_v1(game, entry, |row| {
+            row["ZoneChange"]["from"] = "Hand".into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "protection from green",
+        &reanimated_v1(&detached, actor, copy),
+        &[(
+            "the Nantuko entry row changed from the stack to the hand",
+            from_hand,
+        )],
+    );
+
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    assert!(retargeted.objects.get(nantuko).v4.attached_to.is_none());
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let unrelated = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell != nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Misdirection's cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let retarget = targeted_row_v1(&retargeted, second, cast);
+    assert!(
+        original < retarget,
+        "the original target, then the retarget"
+    );
+    let unbound: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, retarget, |row| {
+            row["Targeted"]["targeting_stack_item"] = unrelated.0.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        &reanimated_v1(&retargeted, actor, copy),
+        &[("the retarget row unbound from the Bestow cast", unbound)],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `state` with one field of the receipt of the token copy `copy` set
+/// within its `part` (`producer` or `values`).
+fn with_receipt_part_field_v1(
+    state: &GameState,
+    copy: ObjectId,
+    (part, field): (&str, &str),
+    value: serde_json::Value,
+) -> GameState {
+    let mut record = token_receipt_json_v1(state, copy)[part].clone();
+    record[field] = value;
+    with_token_record_field_v1(state, copy, part, record)
+}
+
+/// Test B's genuine game, continued: the fallback Green Insect, Nantuko
+/// bestowed on it and the next turn's paid copy of it; then an attack-ready
+/// Esika's Chariot, crewed by two Green Cat tokens, attacks, and its
+/// trigger copies the fallback Insect: a Green Insect token with no receipt
+/// and no landfall. Returns the game, the paid copy, the Chariot, the
+/// fallback Insect and the Cats.
+fn springheart_insect_with_chariot_copy_v1(
+    actor: PlayerId,
+) -> (GameState, ObjectId, ObjectId, ObjectId, [ObjectId; 2]) {
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let insects_before = token_copies_v1(&state, actor, insect_def).len();
+    let lands = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                    if state.objects.get(*object).name == "Forest")
+            })
+            .count()
+    };
+    let lands_before = lands(&state);
+    let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(&mut state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(&mut state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(&mut state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(&mut state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(&mut state, None);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(insect)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(insect)))
+            }
+            _ => None,
+        },
+    );
+    assert!(
+        targeted.get(),
+        "the Chariot's trigger targeted the fallback Insect"
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects_before + 1,
+        "the Chariot created a Green Insect token"
+    );
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    assert_eq!(lands(&state), lands_before, "no further landfall");
+    (state, paid, chariot, insect, cats)
+}
+
+/// Test B's genuine game with `prides` Ocelot Prides and Sol Rings put onto
+/// `actor`'s battlefield before anything happens (ten nonland permanents for
+/// the city's blessing, no landfall): the fallback Green Insect, Nantuko
+/// bestowed on it, and the next turn's paid copy of it. With `doubler`,
+/// Elspeth, Storm Slayer is put onto the battlefield once the paid copy
+/// exists, so it doubles the Prides' end-step tokens. `actor` gains 1 life
+/// that turn, so at its end step each Ocelot Pride makes a Cat and, with the
+/// city's blessing, copies each token that entered this turn, the paid copy
+/// among them: Green Insect tokens with no receipt and no landfall. With
+/// `cats_before`, the engine's writer creates that many Cat Tokens for
+/// `actor` on the paid copy's turn before its landfall, so they entered that
+/// turn too and each Ocelot Pride copies them. With `servos` (round 7,
+/// finding 1), Saheeli, Sublime Artificer is then put onto `actor`'s
+/// battlefield with 5 loyalty, two Sol Ring casts make two Servos, and her
+/// -2 makes the first a copy of the fallback Insect (an older model) until
+/// end of turn: a Green Insect token that entered this turn, which the
+/// Prides copy too, the unchanged second Servo between it and the paid
+/// copy. With
+/// `oko`, the opponent's Oko, Thief of Crowns (5 loyalty) and Food token were
+/// put at the start, and on the opponent's next turn Oko's -5 exchanges the
+/// Food for the first Ocelot Pride (a control change with no new
+/// incarnation). The game then plays on to `actor`'s next main phase,
+/// playing no land. Returns the game and the paid copy.
+fn springheart_insect_with_pride_copy_v1(
+    actor: PlayerId,
+    prides: usize,
+    doubler: bool,
+    oko: bool,
+    cats_before: usize,
+    servos: bool,
+) -> (GameState, ObjectId) {
+    let mut state = ready_v1(actor);
+    let pride_objects: Vec<ObjectId> = (0..prides)
+        .map(|_| put(&mut state, actor, "Ocelot Pride", Zone::Battlefield))
+        .collect();
+    for _ in prides..10 {
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    let thief = oko.then(|| {
+        let thief = put(
+            &mut state,
+            actor.opponent(),
+            "Oko, Thief of Crowns",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, thief, 5);
+        let food = put(
+            &mut state,
+            actor.opponent(),
+            "Food Token",
+            Zone::Battlefield,
+        );
+        state.objects.get_mut(food).v4.is_token = true;
+        (thief, food)
+    });
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    // Ocelot Pride is a creature, so Bestow has a legal target and the
+    // engine asks for the mode: Nantuko is cast as a creature.
+    let mode = next_v1(&mut state);
+    assert!(
+        matches!(mode, Decision::ChooseSpellMode { .. }),
+        "a Bestow target, so a mode choice: {mode:?}"
+    );
+    act_v1(&mut state, Action::ChooseSpellMode(0));
+    settle_choosing_v1(&mut state, None);
+    assert!(
+        state.objects.get(nantuko).zone == Zone::Battlefield
+            && state.objects.get(nantuko).v4.attached_to.is_none(),
+        "Nantuko a creature, attached to nothing"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def);
+    let [insect] = insects.as_slice() else {
+        panic!("one Green Insect: {insects:?}");
+    };
+    let insect = *insect;
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    // `next_turn_landfall_v1`, with the Cat Tokens created first.
+    let bestowed = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > bestowed
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    for _ in 0..cats_before {
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::create_token(cat_def, actor),
+        );
+    }
+    assert_eq!(
+        token_copies_v1(&state, actor, cat_def).len(),
+        cats_before,
+        "the Cat Tokens entered before the landfall"
+    );
+    if servos {
+        let saheeli = put(
+            &mut state,
+            actor,
+            "Saheeli, Sublime Artificer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+        let altered = servo_from_cast_v1(&mut state, actor);
+        let unchanged = servo_from_cast_v1(&mut state, actor);
+        saheeli_copy_v1(&mut state, saheeli, altered, insect);
+        assert_eq!(
+            state.objects.get(unchanged).card_def,
+            crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap(),
+            "the second Servo unchanged"
+        );
+    }
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    if doubler {
+        let walker = put(
+            &mut state,
+            actor,
+            "Elspeth, Storm Slayer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, walker, 5);
+    }
+    let lands = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                    if state.objects.get(*object).name == "Forest")
+            })
+            .count()
+    };
+    let lands_before = lands(&state);
+    let insects_before = token_copies_v1(&state, actor, insect_def).len();
+    crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    if let Some((thief, food)) = thief {
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor.opponent()
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        activate_v1(
+            &mut state,
+            thief,
+            2,
+            &[Target::Object(food), Target::Object(pride_objects[0])],
+        );
+        settle_choosing_v1(&mut state, None);
+        assert_eq!(
+            state.objects.get(pride_objects[0]).controller,
+            actor.opponent(),
+            "Oko exchanged the Food for Ocelot Pride"
+        );
+    }
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    assert!(
+        token_copies_v1(&state, actor, insect_def).len() > insects_before,
+        "Ocelot Pride copied the paid Green Insect"
+    );
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for the copies"
+    );
+    assert_eq!(lands(&state), lands_before, "no further landfall");
+    (state, paid)
+}
+
+/// Round 6 of PR #1173 (review of edfd38332). Genuine controls first:
+/// - Esika's Chariot copies the fallback Green Insect in test B's game (a
+///   receipt-free Green Insect, no landfall); the Metamorph copying the paid
+///   copy holds (finding 1).
+/// - Ocelot Pride, with life gained and the city's blessing, copies the paid
+///   Green Insect at that turn's end step (receipt-free, no landfall); on the
+///   next turn the Metamorph copying the paid copy holds (finding 1).
+/// - In the Giver game, Aether Spellbomb returns the Bestow host to hand
+///   and it is recast; the Metamorph copying the paid copy of it holds
+///   (finding 2: a cast moves a card with no zone-change row).
+///
+/// Then four families of edits, each on a finished genuine game (which
+/// holds) and each refused:
+/// - Finding 3, the two-landfall doubled game: the copied first-batch
+///   receipt exchanged with the first second-batch receipt, so it follows
+///   the Metamorph's entry.
+/// - Finding 4, the three-landfall Insect game with the second paid copy
+///   copied: the first paid receipt's recorded trigger host removed; its
+///   producer's zone set to the hand.
+/// - Finding 5: in the doubled Elves game, the uncopied sibling's face set
+///   to 2; in the two-landfall doubled game, the split-plus-CrimeCommitted
+///   edit with the split sibling's producer zone set to the hand.
+/// - Finding 6, the Misdirection game detached by protection: the original
+///   Bestow target's generation set to 1.
+///
+/// The Chariot and Pride games also carry the lead's negative controls for
+/// the receipt-free copy deduction, each refused: on the finished Chariot
+/// game, the attack row naming another creature, the trigger's target a Cat,
+/// the attack after the copy, the paid receipt's identity 0, the target at
+/// an impossible generation, the target row under a published spell's
+/// identity or under identity 0; before the Metamorph's entry, the
+/// engine's writer committing a harmless separator and then an ordinary
+/// creation of a new Green Insect token in the one attack's window. On the finished Pride game: no life gained, no Cat
+/// creation, no city's blessing; before the Metamorph's entry, an upkeep
+/// row after the paid receipt (no Insect entered that turn) and the only
+/// life gain moved after the end step began. Further genuine games that
+/// hold: two Ocelot Prides with Elspeth, Storm Slayer present at their end
+/// step; and Ocelot Pride's copy followed on the opponent's turn by Oko,
+/// Thief of Crowns exchanging the Pride away. Isolated controls: the first
+/// paid receipt's producer owner the opponent, and the original Bestow
+/// target's controller the opponent. Last, a genuine game that holds
+/// against the former 16-start cap: two Ocelot Prides, no doubler, with 15
+/// Cat Tokens created that turn before the paid copy, so 16 Cat creations
+/// precede three separated Insect runs.
+///
+/// Every check runs and prints its verdict (thirty-one); the test fails at
+/// the end on any wrong one.
+#[test]
+fn flat_v9_springheart_round6_genuine_play_and_receipt_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+
+    let (chariot_game, paid, chariot, insect, cats) =
+        springheart_insect_with_chariot_copy_v1(actor);
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let row_of = |game: &GameState, from: usize, test: &dyn Fn(&CommittedEvent) -> bool| {
+        (from..game.engine.event_history.len())
+            .find(|&at| game.engine.event_history.get(at).is_some_and(test))
+            .expect("the evidence row")
+    };
+    let attack_of = |game: &GameState| {
+        row_of(
+            game,
+            0,
+            &|event| matches!(event, CommittedEvent::DeclaredAttacker { source, .. } if *source == chariot),
+        )
+    };
+    let marker_of = |game: &GameState| {
+        row_of(
+            game,
+            attack_of(game),
+            &|event| matches!(event, CommittedEvent::Targeted { target, .. } if *target == insect),
+        )
+    };
+    let copy_of = |game: &GameState| {
+        row_of(
+            game,
+            marker_of(game),
+            &|event| matches!(event, CommittedEvent::CreateToken { token_def, .. } if *token_def == insect_def),
+        )
+    };
+    let unrelated_attacker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, attack_of(game), |row| {
+            row["DeclaredAttacker"]["source"] = cats[0].0.into();
+        })
+    };
+    let cat_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["target"] = cats[0].0.into();
+        })
+    };
+    let copy_first: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let after = row_of(game, copy_of(game), &|event| {
+            !matches!(event, CommittedEvent::CreateToken { .. })
+        });
+        with_rows_exchanged_v1(game, attack_of(game), after)
+    };
+    let paid_identity_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_token_record_field_v1(game, paid, "stack_item", serde_json::json!(0))
+    };
+    let marker_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
+        })
+    };
+    let spell_marker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let spell = game
+            .engine
+            .event_history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id),
+                _ => None,
+            })
+            .expect("a published cast");
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["targeting_stack_item"] = spell.0.into();
+        })
+    };
+    let marker_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker_of(game), |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(0);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the fallback Insect",
+        &reanimated_v1(&chariot_game, actor, paid),
+        &[
+            (
+                "the Chariot's attack row naming a Cat instead",
+                unrelated_attacker,
+            ),
+            ("the Chariot trigger's target a Green Cat", cat_target),
+            (
+                "the Chariot's attack row moved after its Insect copy",
+                copy_first,
+            ),
+            ("the paid receipt's identity 0", paid_identity_zero),
+            (
+                "the Chariot trigger's target at generation 1",
+                marker_generation,
+            ),
+            (
+                "the Chariot trigger's target row under a published spell's identity",
+                spell_marker,
+            ),
+            (
+                "the Chariot trigger's target row under identity 0",
+                marker_zero,
+            ),
+        ],
+    );
+    // Before the Metamorph's entry (a reanimation on the continued game, its
+    // halt caught): on the genuine pre-entry board (the second main phase
+    // after the one attack), the engine's writer commits a harmless
+    // separator (the opponent gains 1 life) and then an ordinary creation of
+    // a new Green Insect token for `actor`, with no further attack, landfall
+    // or receipt, so the one attack's window holds two separate Insect runs.
+    let mut second_run = chariot_game.clone();
+    let written = second_run.engine.event_history.len();
+    crate::event::propose_and_commit(
+        &mut second_run,
+        crate::event::ProposedEvent::life_gain(actor.opponent(), 1),
+    );
+    crate::event::propose_and_commit(
+        &mut second_run,
+        crate::event::ProposedEvent::create_token(insect_def, actor),
+    );
+    let separator_at = row_of(&second_run, written, &|event| {
+        matches!(event, CommittedEvent::LifeGain { player, amount }
+            if *player == actor.opponent() && *amount == 1)
+    });
+    let created_at = row_of(&second_run, written, &|event| {
+        matches!(event, CommittedEvent::CreateToken { token_def, controller, .. }
+            if *token_def == insect_def && *controller == actor)
+    });
+    let Some(CommittedEvent::CreateToken {
+        object: created, ..
+    }) = second_run.engine.event_history.get(created_at).cloned()
+    else {
+        unreachable!("the new Insect's creation row")
+    };
+    let copy_at = copy_of(&second_run);
+    assert!(
+        copy_at < written && separator_at < created_at,
+        "the separator, then the new creation, after the Chariot's copy: \
+         {copy_at}, {separator_at}, {created_at}"
+    );
+    assert!(
+        ![chariot, insect, paid, cats[0], cats[1]].contains(&created)
+            && !chariot_game.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::CreateToken { object, .. } if *object == created)
+            }),
+        "a distinct new Insect object"
+    );
+    assert!(
+        (attack_of(&second_run) + 1..=created_at).all(|at| {
+            !matches!(
+                second_run.engine.event_history.get(at),
+                Some(
+                    CommittedEvent::DeclaredAttacker { .. }
+                        | CommittedEvent::BeginningEndStep { .. }
+                        | CommittedEvent::UpkeepBegan { .. }
+                )
+            )
+        }),
+        "no further attack, end step or turn before the new creation"
+    );
+    assert!(
+        (written..second_run.engine.event_history.len()).all(|at| {
+            !matches!(second_run.engine.event_history.get(at),
+                Some(CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. })
+                    if second_run.objects.get(*object).name == "Forest")
+        }),
+        "no landfall"
+    );
+    assert_eq!(
+        token_receipts_v1(&second_run).len(),
+        1,
+        "no receipt for the new Insect"
+    );
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Esika's Chariot: a new Green Insect created behind a separator in the one attack's window, the Metamorph copying the paid copy",
+        (&second_run, actor, paid),
+        true,
+    );
+
+    let (pride, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0, false);
+    let gain_of = |game: &GameState| {
+        (0..game.engine.event_history.len())
+            .rev()
+            .find(|&at| {
+                matches!(
+                    game.engine.event_history.get(at),
+                    Some(CommittedEvent::LifeGain { amount, .. }) if *amount > 0
+                )
+            })
+            .expect("the life gain")
+    };
+    let no_gain: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, gain_of(game), |row| {
+            row["LifeGain"]["amount"] = serde_json::json!(0);
+        })
+    };
+    let no_cat: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let cat = crate::card_def::card_id_by_name("Cat Token").unwrap();
+        let treasure = crate::card_def::card_id_by_name("Treasure Token").unwrap();
+        let at = row_of(
+            game,
+            gain_of(game),
+            &|event| matches!(event, CommittedEvent::CreateToken { token_def, .. } if *token_def == cat),
+        );
+        with_history_row_v1(game, at, |row| {
+            row["CreateToken"]["token_def"] = treasure.into();
+        })
+    };
+    let no_blessing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        if let Some(blessing) = altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| eternal.e5b.city_blessing.get_mut(actor.index()))
+        {
+            *blessing = false;
+        }
+        altered
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the paid Insect at the end step",
+        &reanimated_v1(&pride, actor, paid),
+        &[
+            ("the life gain's amount 0", no_gain),
+            ("Ocelot Pride's Cat creation a Treasure instead", no_cat),
+            ("the city's blessing absent", no_blessing),
+        ],
+    );
+    // Before the Metamorph's entry (a reanimation on the edited game, its
+    // halt caught): an upkeep row inserted right after the paid receipt, so
+    // no Green Insect entered the Pride's turn; and the only life gain moved
+    // to just after the end step began (the trigger needs it before).
+    let paid_receipt = token_receipts_v1(&pride)[0].0;
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Ocelot Pride: an upkeep row inserted after the paid receipt, so no Insect entered that turn",
+        (
+            &with_history_row_inserted_v1(
+                &pride,
+                paid_receipt + 1,
+                serde_json::json!({"UpkeepBegan": {"player": 0}}),
+            ),
+            actor,
+            paid,
+        ),
+        true,
+    );
+    let gain_at = gain_of(&pride);
+    let end_step_at = row_of(&pride, gain_at, &|event| {
+        matches!(event, CommittedEvent::BeginningEndStep { .. })
+    });
+    reanimated_verdict_v1(
+        &mut wrong,
+        "Ocelot Pride: the only life gain moved to just after the end step began",
+        (
+            &with_history_row_moved_v1(&pride, gain_at, end_step_at),
+            actor,
+            paid,
+        ),
+        true,
+    );
+    let (two, paid) = springheart_insect_with_pride_copy_v1(actor, 2, true, false, 0, false);
+    finished_verdicts_v1(
+        &mut wrong,
+        "two Ocelot Prides with Elspeth at their end step copied the paid Insect",
+        &reanimated_v1(&two, actor, paid),
+        &[],
+    );
+    let (exchanged, paid) = springheart_insect_with_pride_copy_v1(actor, 1, false, true, 0, false);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the paid Insect, then Oko exchanged it away",
+        &reanimated_v1(&exchanged, actor, paid),
+        &[],
+    );
+
+    let (mut recast, [host, _], _, nantuko, copy) = springheart_bestowed_with_giver_v1(actor);
+    let host_link = live_link_v1(&recast, host);
+    let bomb = put(&mut recast, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut recast, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut recast, bomb, 0, &[Target::Object(host)]);
+    settle_choosing_v1(&mut recast, None);
+    assert_eq!(recast.objects.get(host).zone, Zone::Hand);
+    assert!(recast.objects.get(nantuko).v4.attached_to.is_none());
+    add_mana_v1(&mut recast, actor, &[(ManaColor::G, 1)]);
+    cast_v1(&mut recast, host, &[]);
+    settle_choosing_v1(&mut recast, None);
+    assert!(
+        recast.objects.get(host).zone == Zone::Battlefield
+            && live_link_v1(&recast, host) != host_link,
+        "the host was recast, a later generation"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Bestow host returned to hand and recast",
+        &reanimated_v1(&recast, actor, copy),
+        &[],
+    );
+
+    let (mut doubled, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let identities = next_turn_landfall_v1(&mut doubled, actor);
+    let [_, _, second, _] = identities.as_slice() else {
+        panic!("two doubled batches: {identities:?}");
+    };
+    let all = token_receipts_v1(&doubled);
+    assert_eq!(all.len(), 4, "{all:?}");
+    let late: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, all[0].0, all[2].0);
+    let split_in_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let split = with_token_record_field_v1(game, receipts[1].1, "stack_item", (*second).into());
+        let moved = with_rows_exchanged_v1(&split, receipts[1].0, receipts[1].0 + 1);
+        with_receipt_part_field_v1(&moved, receipts[1].1, ("producer", "zone"), "Hand".into())
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "two landfalls, doubled, the first batch's first token copied",
+        &Ok(doubled.clone()),
+        &[
+            (
+                "the copied receipt exchanged with the second batch's first receipt",
+                late,
+            ),
+            (
+                "the split sibling after the CrimeCommitted row, its producer zone the hand",
+                split_in_hand,
+            ),
+        ],
+    );
+
+    let (mut three, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut three, actor);
+    next_turn_landfall_v1(&mut three, actor);
+    let paid = token_receipts_v1(&three);
+    assert_eq!(paid.len(), 2, "{paid:?}");
+    let first_paid = paid[0].1;
+    let host_removed: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_recorded_host_v1(game, first_paid, None);
+    let producer_in_hand: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, first_paid, ("producer", "zone"), "Hand".into())
+    };
+    let producer_owner: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(
+            game,
+            first_paid,
+            ("producer", "owner"),
+            serde_json::json!(1),
+        )
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "three landfalls, the second paid copy copied",
+        &reanimated_v1(&three, actor, paid[1].1),
+        &[
+            (
+                "the first paid receipt's recorded trigger host removed",
+                host_removed,
+            ),
+            (
+                "the first paid receipt's producer zone the hand",
+                producer_in_hand,
+            ),
+            (
+                "the first paid receipt's producer owner the opponent",
+                producer_owner,
+            ),
+        ],
+    );
+
+    let (elves, receipts, _) = springheart_batch_v1(actor, 0, false);
+    let sibling = receipts[1].1;
+    let face_two: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(
+            game,
+            sibling,
+            ("values", "face_index"),
+            serde_json::json!(2),
+        )
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "doubled Elves, the first token copied",
+        &Ok(elves),
+        &[("the uncopied sibling's face 2", face_two)],
+    );
+
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    assert!(retargeted.objects.get(nantuko).v4.attached_to.is_none());
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let original_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(1);
+        })
+    };
+    let original_controller: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(1);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        &reanimated_v1(&retargeted, actor, copy),
+        &[
+            (
+                "the original Bestow target's generation set to 1",
+                original_generation,
+            ),
+            (
+                "the original Bestow target's controller the opponent",
+                original_controller,
+            ),
+        ],
+    );
+
+    // The former 16-start cap (the lead's check of ca7e071aa): two Ocelot
+    // Prides, no doubler, and 15 Cat Tokens created on the paid copy's turn
+    // before its landfall. The first Pride's resolution makes its Cat and
+    // copies those 15 Cats before it copies the Insect, so 16 Cat creations,
+    // each with one eligible Insect, precede the three separated Insect runs;
+    // the second Pride's Cat comes after the first run.
+    let (crowded, paid) = springheart_insect_with_pride_copy_v1(actor, 2, false, false, 15, false);
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let history = &crowded.engine.event_history;
+    let receipt_at = token_receipts_v1(&crowded)[0].0;
+    let end_step = (receipt_at..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the paid copy's end step");
+    let next_turn = (end_step..history.len())
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the next turn");
+    let (mut cats_first, mut runs, mut cat_after_run, mut open) = (0, 0, false, false);
+    for at in end_step + 1..next_turn {
+        let created = match history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some(*token_def),
+            _ => None,
+        };
+        let is_insect = created == Some(insect_def);
+        runs += usize::from(is_insect && !open);
+        cats_first += usize::from(created == Some(cat_def) && runs == 0);
+        cat_after_run |= created == Some(cat_def) && runs == 1;
+        open = is_insect;
+    }
+    assert!(
+        cats_first >= 16 && runs == 3 && cat_after_run,
+        "16 Cat creations before three separated Insect runs: {cats_first} Cats first, \
+         {runs} runs, a Cat after the first run: {cat_after_run}"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "two Ocelot Prides after 15 Cat Tokens that turn copied the paid Insect",
+        &reanimated_v1(&crowded, actor, paid),
+        &[],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `actor` casts Sol Ring, a noncreature spell, and Saheeli, Sublime
+/// Artificer's trigger makes a Servo token. Returns the new Servo.
+fn servo_from_cast_v1(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    let before = token_copies_v1(state, actor, servo_def);
+    let ring = put(state, actor, "Sol Ring", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::C, 1)]);
+    cast_v1(state, ring, &[]);
+    settle_choosing_v1(state, None);
+    let servos: Vec<ObjectId> = token_copies_v1(state, actor, servo_def)
+        .into_iter()
+        .filter(|servo| !before.contains(servo))
+        .collect();
+    let [servo] = servos.as_slice() else {
+        panic!("one new Servo: {servos:?}");
+    };
+    *servo
+}
+
+/// Saheeli, Sublime Artificer's -2: `host` becomes a copy of `model` until
+/// end of turn, checked on the live board.
+fn saheeli_copy_v1(state: &mut GameState, saheeli: ObjectId, host: ObjectId, model: ObjectId) {
+    activate_v1(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settle_choosing_v1(state, None);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(model).card_def,
+        "Saheeli made {host:?} a copy of {model:?}"
+    );
+}
+
+/// Esika's Chariot, put onto `actor`'s battlefield beside two Green Cat
+/// tokens that crew it, attacks; its trigger targets and copies `target`,
+/// and the game plays on to the second main phase. Returns the Chariot.
+fn chariot_attack_copying_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> ObjectId {
+    let chariot = put(state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(state, actor, "Green Cat Token", Zone::Battlefield),
+        put(state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(state, None);
+    run_until_v1(
+        state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(target)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    assert!(targeted.get(), "the Chariot's trigger targeted {target:?}");
+    chariot
+}
+
+/// Test B's genuine game (the fallback Green Insect, Nantuko bestowed on it
+/// and the next turn's paid copy of it), then Saheeli, Sublime Artificer,
+/// put onto `actor`'s battlefield with 5 loyalty: a Sol Ring cast makes a
+/// Servo, and her -2 makes it a copy of the fallback Insect until end of
+/// turn. With `expired`, the game plays on to `actor`'s next main phase,
+/// so the copy ended at cleanup and the Servo is a Servo again. Esika's
+/// Chariot then attacks and its trigger copies the Servo: a Green Insect
+/// token on the paid copy's turn, a Servo token after the expiry, with no
+/// receipt and no landfall. Returns the game, the paid copy, the Servo and
+/// the Chariot's copy.
+fn springheart_servo_chariot_v1(
+    actor: PlayerId,
+    expired: bool,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let saheeli = put(
+        &mut state,
+        actor,
+        "Saheeli, Sublime Artificer",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+    let servo = servo_from_cast_v1(&mut state, actor);
+    saheeli_copy_v1(&mut state, saheeli, servo, insect);
+    assert_eq!(
+        state.objects.get(servo).card_def,
+        insect_def,
+        "the Servo is a Green Insect"
+    );
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    if expired {
+        let turn = state.turn;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        assert_eq!(
+            state.objects.get(servo).card_def,
+            servo_def,
+            "Saheeli's copy ended at cleanup"
+        );
+    }
+    let written = state.engine.event_history.len();
+    chariot_attack_copying_v1(&mut state, actor, servo);
+    let made = if expired { servo_def } else { insect_def };
+    let copies: Vec<ObjectId> = (written..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *token_def == made && *controller == actor => Some(*object),
+            _ => None,
+        })
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one Chariot copy of the Servo: {copies:?}");
+    };
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    (state, paid, servo, *copy)
+}
+
+/// `actor` controls Ragavan, Nimble Pilferer, Llanowar Elves and Giver of
+/// Runes, and Springheart Nantuko is on top of the opponent's library.
+/// Ragavan attacks and deals combat damage: its trigger makes a Treasure
+/// and exiles Nantuko, which `actor` may cast this turn. In the second main
+/// phase `actor` casts it from exile, bestowed on the Elves (Ragavan's
+/// permission; the opponent still owns it), plays a Forest and pays for the
+/// landfall copy of the Elves. Returns the game, the Elves, Giver of Runes,
+/// Nantuko and the paid copy.
+fn springheart_ragavan_bestow_v1(
+    actor: PlayerId,
+) -> (GameState, ObjectId, ObjectId, ObjectId, ObjectId) {
+    let mut state = ready_v1(actor);
+    let owner = actor.opponent();
+    let ragavan = put(
+        &mut state,
+        actor,
+        "Ragavan, Nimble Pilferer",
+        Zone::Battlefield,
+    );
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let nantuko = put(&mut state, owner, "Springheart Nantuko", Zone::Library);
+    let library = &mut state.players[owner.index()].library;
+    library.retain(|&card| card != nantuko);
+    library.insert(0, nantuko);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![ragavan]));
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    assert_eq!(
+        state.objects.get(nantuko).zone,
+        Zone::Exile,
+        "Ragavan exiled Nantuko"
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(
+        matches!(next_v1(&mut state), Decision::CastSpellOrPass { castable_spells, .. }
+            if castable_spells.contains(&nantuko)),
+        "Nantuko castable from exile under Ragavan's permission"
+    );
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    let mode = next_v1(&mut state);
+    assert!(
+        matches!(mode, Decision::ChooseSpellMode { .. }),
+        "a Bestow mode choice from exile: {mode:?}"
+    );
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(elves));
+    let live = state.objects.get(nantuko);
+    assert_eq!(
+        (
+            live.zone,
+            live.v4.attached_to.map(|link| link.object),
+            live.owner,
+            live.controller
+        ),
+        (Zone::Battlefield, Some(elves), owner, actor),
+        "the opponent's Nantuko bestowed on the actor's Elves"
+    );
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, elves, giver, nantuko, *paid)
+}
+
+/// Plays on to `actor`'s next main phase, where `actor` plays a Forest
+/// with {1}{G} in pool; the game stops at the first priority decision with
+/// Springheart Nantuko's landfall trigger on the stack, unresolved.
+fn next_turn_landfall_pending_v1(state: &mut GameState, actor: PlayerId) {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    run_until_v1(
+        state,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. }) && !state.stack.is_empty()
+        },
+        |_, _| None,
+    );
+    assert!(
+        state
+            .stack
+            .iter()
+            .any(|row| state.objects.get(row.source).name == "Springheart Nantuko"),
+        "the fourth landfall trigger waits on the stack"
+    );
+}
+
+/// The B21 rebuild verdict (`assert_renumbered_copy_entries_hold_v1`, its
+/// edits of the paid receipt's identity included) on a finished game, or a
+/// wrong "not reached" naming why there is none.
+fn finished_b21_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    actor: PlayerId,
+    finished: &Result<GameState, String>,
+) {
+    match finished {
+        Ok(game) => {
+            let trigger = provenance_identities_v1(game, "TokenCopyCreated")[0];
+            b21_verdict_v1(wrong, label, || {
+                assert_renumbered_copy_entries_hold_v1(
+                    label,
+                    actor,
+                    game,
+                    (trigger, last_cast_identity_v1(game)),
+                    "TokenCopyCreated",
+                    false,
+                    &[],
+                );
+            });
+        }
+        Err(reason) => {
+            let line = format!("WRONG {label}: B21 not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+}
+
+/// The position of the `Targeted` row naming `target` after `from`.
+fn targeted_after_v1(state: &GameState, from: usize, target: ObjectId) -> usize {
+    (from..state.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::Targeted { target: named, .. }) if *named == target
+            )
+        })
+        .expect("the target row")
+}
+
+/// The departed Ragavan game continued (the lead's ruling of 20:58Z on
+/// round 7): `actor` reanimates the opponent's Springheart Nantuko as a
+/// creature, a second battlefield incarnation with no cast, paid receipt or
+/// countered record; on `actor`'s next turn a Forest makes its fallback
+/// Green Insect (Nantuko attached to nothing). With `exchanged`, on the
+/// opponent's following turn Oko, Thief of Crowns' -5 first exchanges a
+/// Food for it. Then Lightning Bolt, cast by its controller, kills it; its
+/// departure row names that controller. The game then plays on to
+/// `actor`'s main phase. Asserts both generations, the fallback, the one
+/// paid receipt and the departure's controller; returns the game.
+fn springheart_ragavan_returned_v1(
+    departed: &GameState,
+    actor: PlayerId,
+    (nantuko, paid): (ObjectId, ObjectId),
+    exchanged: bool,
+) -> GameState {
+    let mut state = departed.clone();
+    let owner = actor.opponent();
+    let first = token_receipt_json_v1(&state, paid)["producer"]["zone_change_count"]
+        .as_u64()
+        .expect("the paid receipt's producer generation");
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut state, reanimate, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    let live = state.objects.get(nantuko);
+    assert_eq!(
+        (live.zone, live.owner, live.controller, live.v4.attached_to),
+        (Zone::Battlefield, owner, actor, None),
+        "the opponent's Nantuko reanimated as the actor's creature"
+    );
+    let second = u64::from(live.zone_change_count);
+    assert!(
+        second > first + 1,
+        "two incarnations: {first} then {second}"
+    );
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let insects = token_copies_v1(&state, actor, insect_def).len();
+    next_turn_landfall_v1(&mut state, actor);
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects + 1,
+        "the second incarnation's fallback Green Insect"
+    );
+    assert_eq!(token_receipts_v1(&state).len(), 1, "one paid receipt");
+    let killer = if exchanged {
+        let thief = put(&mut state, owner, "Oko, Thief of Crowns", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, thief, 5);
+        let food = put(&mut state, owner, "Food Token", Zone::Battlefield);
+        state.objects.get_mut(food).v4.is_token = true;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == owner
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        activate_v1(
+            &mut state,
+            thief,
+            2,
+            &[Target::Object(food), Target::Object(nantuko)],
+        );
+        settle_choosing_v1(&mut state, None);
+        assert_eq!(
+            state.objects.get(nantuko).controller,
+            owner,
+            "Oko exchanged the Food for Nantuko"
+        );
+        owner
+    } else {
+        actor
+    };
+    let bolt = put(&mut state, killer, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, killer, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    let history = &state.engine.event_history;
+    let departure = (0..history.len())
+        .rev()
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                controller_before,
+                ..
+            }) if *object == nantuko => Some(*controller_before),
+            _ => None,
+        })
+        .expect("the second incarnation's departure");
+    assert_eq!(
+        (departure, state.objects.get(nantuko).zone),
+        (killer, Zone::Graveyard),
+        "its departure row names its controller then"
+    );
+    if exchanged {
+        let turn = state.turn;
+        run_until_v1(
+            &mut state,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+    }
+    state
+}
+
+/// Round 7 of PR #1173 (independent review of d0c2221e7, the lead's rulings
+/// of 20:35Z). Genuine writer controls and directly checkable receipt
+/// structure, in six groups:
+/// - Finding 1 (class (a)): Saheeli, Sublime Artificer's -2 makes a Servo,
+///   from a Sol Ring cast, a copy of the fallback Green Insect. Esika's
+///   Chariot copies that Servo the same turn: a Green Insect token, and the
+///   Metamorph copying the paid copy holds, also under B21; with the
+///   Saheeli application's record replaced by an unrelated row, its
+///   identity set to zero, or its model moved to the paid copy without the
+///   matching target pair, it is refused (a live or contradictory
+///   application proves nothing). After the copy
+///   ends at cleanup, the Chariot copies a Servo (holds); with that
+///   creation recorded as a Green Insect it is refused. Ocelot Pride copies
+///   such a Servo, entered that turn from an older model, then an unchanged
+///   Servo, then the paid Insect: two separated Insect runs, which hold.
+/// - Finding 2 (class (a)): Ragavan, Nimble Pilferer exiles the opponent's
+///   Springheart Nantuko, which `actor` casts bestowed on Llanowar Elves and
+///   pays for. Holds while attached; holds after Giver of Runes detaches it
+///   and Lightning Bolt kills it, back in its owner's graveyard, also under
+///   B21; the paid receipt's producer owner set to `actor` is refused. Then
+///   `actor` reanimates it as a creature (a second incarnation with no cast
+///   or receipt), it makes a fallback Insect and dies again under `actor`,
+///   or after Oko exchanged it to the opponent: both hold.
+/// - Finding 3 (class (b)): three landfalls, the Metamorph copying the first
+///   paid copy, then a fourth landfall with its trigger pending (spare
+///   capacity): holds; the second paid receipt's identity set to zero or to
+///   a published cast's identity, its recorded trigger host removed, its
+///   producer's zone the hand, or its producer's owner the opponent, is
+///   refused.
+/// - Finding 4 (class (b)): Esika's Chariot copying the fallback Insect
+///   holds, also under B21; its trigger's target row moved onto Aether
+///   Spellbomb's earlier activation identity is refused.
+/// - Finding 5 (class (b)): in the doubled Elves game, with either sibling
+///   copied, the other sibling's recorded `prototyped`, or its
+///   `added_artifact` modification, set alone is refused.
+/// - Finding 6 (class (b)): in the Misdirection game detached by
+///   protection, the original Bestow target moved to the second Elves (so
+///   the retarget changed nothing) is refused.
+///
+/// Every check runs and prints its verdict (thirty-one); the test fails
+/// at the end on any wrong one.
+#[test]
+fn flat_v9_springheart_round7_writer_controls_and_receipt_structure() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let servo_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+
+    // Finding 1, Esika's Chariot, the same turn.
+    let (servo_game, paid, _, _) = springheart_servo_chariot_v1(actor, false);
+    let applied = row_where(&servo_game, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].is_object()
+    });
+    let no_application: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+    let applied_field = |game: &GameState, field: &str, value: serde_json::Value| {
+        with_history_row_v1(game, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"][field] = value;
+        })
+    };
+    let application_zero: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_field(game, "stack_item", serde_json::json!(0));
+    let model_moved: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        applied_field(
+            game,
+            "model",
+            serde_json::json!({"object": paid.0, "zone_change_count": 0}),
+        )
+    };
+    let finished = reanimated_v1(&servo_game, actor, paid);
+    let label = "Esika's Chariot copied a Servo that Saheeli made a Green Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Saheeli application's record replaced by an unrelated row",
+                no_application,
+            ),
+            ("the Saheeli application's identity zero", application_zero),
+            (
+                "the Saheeli application's model moved to the paid copy without its target pair",
+                model_moved,
+            ),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 1, Esika's Chariot after the copy ended.
+    let (expired_game, paid, _, copy) = springheart_servo_chariot_v1(actor, true);
+    let created = row_where(&expired_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(copy.0))
+    });
+    let as_insect: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, created, |row| {
+            row["CreateToken"]["token_def"] = insect_def.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied a Servo after Saheeli's copy ended",
+        &reanimated_v1(&expired_game, actor, paid),
+        &[("the Chariot's copy recorded as a Green Insect", as_insect)],
+    );
+
+    // Finding 1, Ocelot Pride: a Servo made a Green Insect from the older
+    // fallback Insect, an unchanged Servo, then the paid Insect, all entered
+    // that turn, so the Pride's copies form two separated Insect runs.
+    let (servo_pride, paid) =
+        springheart_insect_with_pride_copy_v1(actor, 1, false, false, 0, true);
+    let history = &servo_pride.engine.event_history;
+    let receipt_at = token_receipts_v1(&servo_pride)[0].0;
+    let end_step = (receipt_at..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the paid copy's end step");
+    let next_turn = (end_step..history.len())
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the next turn");
+    let made: Vec<u16> = (end_step + 1..next_turn)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some(*token_def),
+            _ => None,
+        })
+        .collect();
+    let first = made.iter().position(|&def| def == insect_def);
+    let last = made.iter().rposition(|&def| def == insect_def);
+    assert!(
+        first.is_some_and(|first| {
+            last.is_some_and(|last| {
+                first < last
+                    && made[first + 1..last].contains(&servo_def)
+                    && made.iter().filter(|&&def| def == insect_def).count() == 2
+            })
+        }),
+        "the Pride's copies: a Green Insect, the unchanged Servo, the paid Insect's copy: {made:?}"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied a Servo that Saheeli made a Green Insect, an unchanged Servo and the paid Insect",
+        &reanimated_v1(&servo_pride, actor, paid),
+        &[],
+    );
+
+    // Finding 2, Ragavan, Nimble Pilferer.
+    let (attached, elves, giver, nantuko, paid) = springheart_ragavan_bestow_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ragavan's exile cast of the opponent's Nantuko, still attached",
+        &reanimated_v1(&attached, actor, paid),
+        &[],
+    );
+    let mut departed = attached.clone();
+    giver_protection_v1(&mut departed, giver, elves, GIVER_GREEN_V1);
+    assert!(
+        departed.objects.get(nantuko).v4.attached_to.is_none(),
+        "protection from green detached Nantuko"
+    );
+    let bolt = put(&mut departed, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut departed, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut departed, bolt, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut departed, None);
+    let live = departed.objects.get(nantuko);
+    assert_eq!(
+        (live.zone, live.owner, live.controller),
+        (Zone::Graveyard, actor.opponent(), actor.opponent()),
+        "Nantuko died, back with its owner"
+    );
+    let owner_actor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, paid, ("producer", "owner"), serde_json::json!(0))
+    };
+    let finished = reanimated_v1(&departed, actor, paid);
+    let label = "Ragavan's exile cast, then Nantuko died in its owner's graveyard";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[("the paid receipt's producer owner the actor", owner_actor)],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    let returned_label = "Ragavan's Nantuko reanimated by the actor, its fallback Insect, then";
+    for (exchanged, how) in [(false, "killed"), (true, "exchanged by Oko and killed")] {
+        let returned =
+            springheart_ragavan_returned_v1(&departed, actor, (nantuko, paid), exchanged);
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{returned_label} {how}"),
+            &reanimated_v1(&returned, actor, paid),
+            &[],
+        );
+    }
+
+    // Finding 3, a pending fourth landfall gives spare trigger capacity.
+    let (mut pending, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut pending, actor);
+    next_turn_landfall_v1(&mut pending, actor);
+    let receipts = token_receipts_v1(&pending);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    reanimate_metamorph_copying_v1(&mut pending, actor, receipts[0].1);
+    next_turn_landfall_pending_v1(&mut pending, actor);
+    let label =
+        "four landfalls, the Metamorph copying the first paid copy, the fourth trigger pending";
+    verdict_v1(&mut wrong, &format!("{label}: genuine"), &pending, false);
+    let cast = pending
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id.0),
+            _ => None,
+        })
+        .expect("a published cast");
+    for (what, identity) in [("zero", 0), ("a published cast's identity", cast)] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the second paid receipt's identity set to {what}"),
+            &with_token_record_field_v1(&pending, receipts[1].1, "stack_item", identity.into()),
+            true,
+        );
+    }
+    let second_paid = receipts[1].1;
+    for (what, altered) in [
+        (
+            "recorded trigger host removed",
+            with_recorded_host_v1(&pending, second_paid, None),
+        ),
+        (
+            "producer's zone the hand",
+            with_receipt_part_field_v1(
+                &pending,
+                second_paid,
+                ("producer", "zone"),
+                serde_json::json!("Hand"),
+            ),
+        ),
+        (
+            "producer's owner the opponent",
+            with_receipt_part_field_v1(
+                &pending,
+                second_paid,
+                ("producer", "owner"),
+                serde_json::json!(1),
+            ),
+        ),
+    ] {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the second paid receipt's {what}"),
+            &altered,
+            true,
+        );
+    }
+
+    // Finding 4, Esika's Chariot and Aether Spellbomb's earlier identity.
+    let (chariot_game, paid, chariot, insect, _) = springheart_insect_with_chariot_copy_v1(actor);
+    let bomb = chariot_game
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if chariot_game.objects.get(*target).name == "Springheart Nantuko" => {
+                Some(*targeting_stack_item)
+            }
+            _ => None,
+        })
+        .expect("Aether Spellbomb's activation targeting Nantuko");
+    assert!(
+        !chariot_game.engine.event_history.iter().any(|event| {
+            matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == bomb)
+        }),
+        "an ability's identity, no cast's"
+    );
+    let attack = row_where(&chariot_game, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(&chariot_game, attack, insect);
+    let bomb_marker: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["targeting_stack_item"] = bomb.0.into();
+        })
+    };
+    let finished = reanimated_v1(&chariot_game, actor, paid);
+    let label = "Esika's Chariot copied the fallback Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "the Chariot trigger's target row under Aether Spellbomb's earlier identity",
+            bomb_marker,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 5, each sibling value field alone, either sibling copied.
+    for copied in [0, 1] {
+        let (doubled, receipts, _) = springheart_batch_v1(actor, copied, false);
+        let (_, other, _) = receipts[1 - copied];
+        let label = format!("doubled Elves, token {copied} copied");
+        verdict_v1(&mut wrong, &format!("{label}: genuine"), &doubled, false);
+        let mut values = token_receipt_json_v1(&doubled, other)["values"].clone();
+        values["prototyped"] = true.into();
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's values prototyped"),
+            &with_token_record_field_v1(&doubled, other, "values", values),
+            true,
+        );
+        let mut values = token_receipt_json_v1(&doubled, other)["values"].clone();
+        values["mods"]["added_artifact"] = true.into();
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: the uncopied sibling's values with added_artifact"),
+            &with_token_record_field_v1(&doubled, other, "values", values),
+            true,
+        );
+    }
+
+    // Finding 6, a retarget that changed nothing.
+    let (mut retargeted, [first, second], giver, nantuko, copy) =
+        springheart_retargeted_bestow_v1(actor);
+    giver_protection_v1(&mut retargeted, giver, second, GIVER_GREEN_V1);
+    let cast = retargeted
+        .engine
+        .event_history
+        .iter()
+        .find_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == nantuko => {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .expect("Nantuko's Bestow cast");
+    let original = targeted_row_v1(&retargeted, first, cast);
+    let unchanged: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, original, |row| {
+            row["Targeted"]["target"] = second.0.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection's retarget, then protection from green",
+        &reanimated_v1(&retargeted, actor, copy),
+        &[(
+            "the original Bestow target the second Elves, so the retarget changed nothing",
+            unchanged,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `state` played on by `play` on a clone, a halt caught: the game, or why
+/// there is none: a refusal `play` records with its reason, a halt as play
+/// went on, or a setup panic with no halt.
+fn continued_v1(
+    state: &GameState,
+    play: impl FnOnce(&mut GameState) -> Result<(), String>,
+) -> Result<GameState, String> {
+    let mut game = state.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&mut game))) {
+        Ok(Ok(())) => Ok(game),
+        Ok(Err(refusal)) => Err(refusal),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            let first = text.lines().next().unwrap_or_default().to_string();
+            Err(match game.engine.halted {
+                Some(halt) => format!("the genuine play halted ({halt:?}; {first})"),
+                None => format!("setup panic, not a halt: {first}"),
+            })
+        }
+    }
+}
+
+/// Plays on to `actor`'s next main phase and makes a Springheart landfall
+/// there, as `next_turn_landfall_v1`, answering the entering Phantasmal
+/// Image token's as-enters copy choice with `model`.
+fn next_turn_landfall_image_choosing_v1(state: &mut GameState, actor: PlayerId, model: ObjectId) {
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::PlayLand(forest));
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if state.objects.get(*source).v4.is_token => {
+            let (image, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(image);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        Decision::ChooseLegendPermanent { candidates, .. } => {
+            Some(Action::ChooseLegendPermanent(candidates[0]))
+        }
+        _ => None,
+    });
+    assert!(chose.get(), "the entering Image token chose {model:?}");
+}
+
+/// The rulings of 21:19Z and 22:12Z on round 7, outside the 31 verdicts of
+/// `flat_v9_springheart_round7_writer_controls_and_receipt_structure`:
+/// - Item 1: in the same-turn Servo game Esika's Chariot copies, the
+///   Saheeli application's recorded face set to 2, its values prototyped,
+///   its source's zone the hand, or its source's owner the opponent, each
+///   alone, is refused (a contradictory application buys no credit).
+/// - Item 2 (it continues after item 3's branch): the fallback Insect, Nantuko
+///   bestowed on it and the next
+///   turn's paid copy of it; Lightning Bolt kills the fallback Insect and
+///   Aether Spellbomb returns Nantuko; Superior Spider-Man enters as a copy
+///   of Phantasmal Image from the graveyard (a 4/4 named Superior
+///   Spider-Man); Nantuko is cast bestowed on it. A turn later the paid
+///   landfall copy of it enters as a Phantasmal Image token and copies the
+///   earlier paid Insect (creation, receipt, then its entry application, in
+///   writer order); `actor` gains life and Ocelot Pride, with the city's
+///   blessing, copies that token at the end step: a receipt-free Green
+///   Insect, no other Insect having entered that turn. The Metamorph copying
+///   the earlier paid Insect holds; with the token's entry application
+///   naming the exiled Image card as its donor, with the token's receipt and
+///   entry application rows exchanged, with its saved physical card
+///   Llanowar Elves, or with its entry application's values adding the
+///   artifact type its installed copy lacks, it is refused. Before Pride, on a
+///   clone, a Metamorph copying the Image token itself holds (its receipt
+///   describes the creation, its entry application the values in use);
+///   with that receipt's identity zero it is refused.
+/// - Item 3 (ruling of 23:18Z; no Metamorph copies the Image face, which
+///   `copy_entry_v1::requirement` does not support): on a clone before the
+///   first Spider-Man cast, Superior Spider-Man enters copying Llanowar
+///   Elves from the graveyard, another Llanowar Elves on the battlefield,
+///   and a reanimated Metamorph copies the 4/4 Elves-faced Spider-Man:
+///   holds; with Spider-Man's entry application naming that battlefield
+///   Elves as its donor (the same definition from an origin Spider-Man
+///   cannot have) it is refused. Then Aether Spellbomb returns the original
+///   Spider-Man and it is recast copying the graveyard Image: the
+///   Metamorph's copy of its first incarnation still holds, also while the
+///   recast is announced and pending (its retained check read then, a
+///   refusal recorded with its reason). Last (16), the Metamorph's retained
+///   copy naming the donor's next generation is refused.
+///
+/// Execution order: item 1 (1-5), item 3's branch (6, 7) and its later
+/// incarnation (8), all before the main line's Spider-Man cast, then item
+/// 2: the direct copy of the Image token (9, 10)
+/// and Pride (11 to 15).
+///
+/// Every check runs and prints its verdict (sixteen); the test fails at the
+/// end on any wrong one.
+#[test]
+fn flat_v9_springheart_round7_copy_definition_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let image_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE).unwrap();
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+
+    // Item 1: the Saheeli application's directly checkable fields.
+    let (servo_game, paid, _, _) = springheart_servo_chariot_v1(actor, false);
+    let applied = row_where(&servo_game, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].is_object()
+    });
+    let applied_part = |game: &GameState, (part, field): (&str, &str), value: serde_json::Value| {
+        with_history_row_v1(game, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"][part][field] = value;
+        })
+    };
+    let face_two: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("values", "face_index"), serde_json::json!(2));
+    let prototyped: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("values", "prototyped"), serde_json::json!(true));
+    let source_in_hand: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("source", "zone"), serde_json::json!("Hand"));
+    let source_owner: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| applied_part(game, ("source", "owner"), serde_json::json!(1));
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied a Servo that Saheeli made a Green Insect",
+        &reanimated_v1(&servo_game, actor, paid),
+        &[
+            ("the Saheeli application's values on face 2", face_two),
+            ("the Saheeli application's values prototyped", prototyped),
+            (
+                "the Saheeli application's source in the hand",
+                source_in_hand,
+            ),
+            (
+                "the Saheeli application's source owned by the opponent",
+                source_owner,
+            ),
+        ],
+    );
+
+    // Item 2: Superior Spider-Man as Phantasmal Image, bestowed and copied.
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    let nantuko = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).name == "Springheart Nantuko")
+        .expect("Nantuko bestowed on the fallback Insect");
+    put(&mut state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..6 {
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, earlier, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let earlier = *earlier;
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Object(insects[0])]);
+    settle_choosing_v1(&mut state, None);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(
+        state.objects.get(nantuko).zone,
+        Zone::Hand,
+        "Nantuko returned"
+    );
+    let image_card = put(&mut state, actor, "Phantasmal Image", Zone::Graveyard);
+    let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+
+    // Item 3 (the ruling of 23:18Z), on a clone before the first Spider-Man
+    // cast, the graveyard choices reversed so no Metamorph copies the Image
+    // face: Superior Spider-Man enters copying Llanowar Elves from the
+    // graveyard, another Llanowar Elves already on the battlefield, and a
+    // reanimated Metamorph copies that Elves-faced Spider-Man.
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut elves_branch = state.clone();
+    let elves_card = put(&mut elves_branch, actor, "Llanowar Elves", Zone::Graveyard);
+    let elves_live = put(
+        &mut elves_branch,
+        actor,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    add_mana_v1(
+        &mut elves_branch,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut elves_branch, spider, &[]);
+    let chose_elves = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut elves_branch,
+        idle_v1,
+        |state, decision| match decision {
+            Decision::ChooseEffectOption { source, .. } if *source == spider => {
+                let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+                let index = candidates
+                    .iter()
+                    .position(|&candidate| candidate == elves_card)?;
+                chose_elves.set(true);
+                Some(Action::ChooseEffectOption(
+                    u16::try_from(index + 1).unwrap(),
+                ))
+            }
+            _ => None,
+        },
+    );
+    let first_entry = row_where(&elves_branch, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(spider.0))
+    });
+    let entry_record = serde_json::to_value(elves_branch.engine.event_history.get(first_entry))
+        .unwrap()["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    assert!(
+        chose_elves.get()
+            && entry_record["donor"]["object"].as_u64() == Some(u64::from(elves_card.0))
+            && entry_record["values"]["card_def"].as_u64() == Some(u64::from(elves_def))
+            && elves_branch.objects.get(spider).card_def == elves_def
+            && engine::effective_name(&elves_branch, spider) == "Superior Spider-Man",
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Llanowar Elves: {entry_record}"
+    );
+    let first_copy = reanimated_v1(&elves_branch, actor, spider);
+    let battlefield_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let donor = live_link_v1(game, elves_live);
+        with_history_row_v1(game, first_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::to_value(donor).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Metamorph copied Superior Spider-Man entered as the graveyard Llanowar Elves",
+        &first_copy,
+        &[(
+            "Spider-Man's entry application naming the battlefield Llanowar Elves as its donor",
+            battlefield_donor,
+        )],
+    );
+    // Then, on that genuine branch, Aether Spellbomb returns the original
+    // Spider-Man and it is recast copying the graveyard Image: a later
+    // incarnation with another definition. The Metamorph's copy of the
+    // first incarnation still stands.
+    let recast = match &first_copy {
+        Ok(game) => continued_v1(game, |game| {
+            let first = game.objects.get(spider).zone_change_count;
+            let bomb = put(game, actor, "Aether Spellbomb", Zone::Battlefield);
+            add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+            activate_v1(game, bomb, 0, &[Target::Object(spider)]);
+            settle_choosing_v1(game, None);
+            assert_eq!(
+                game.objects.get(spider).zone,
+                Zone::Hand,
+                "Spider-Man returned"
+            );
+            let returned = game.objects.get(spider).zone_change_count;
+            add_mana_v1(
+                game,
+                actor,
+                &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+            );
+            cast_v1(game, spider, &[]);
+            // The ruling of 23:39Z: the announced recast, still pending, read
+            // before the driver advances it. Its origin is the hand at the
+            // returned generation, its live incarnation the next; the
+            // retained Metamorph copy of the first incarnation must still
+            // validate here, and a refusal is recorded with its reason.
+            let live = game.objects.get(spider);
+            let origin = live
+                .v4
+                .spell_cast_origin
+                .as_ref()
+                .map(|origin| (origin.origin_zone, origin.origin_zone_change_count));
+            assert!(
+                game.engine
+                    .pending_cast
+                    .as_ref()
+                    .is_some_and(|pending| pending.spell == spider)
+                    && live.zone == Zone::Stack
+                    && origin == Some((Zone::Hand, returned))
+                    && live.zone_change_count == returned + 1,
+                "the recast announced and pending: origin {origin:?}, generation {}",
+                live.zone_change_count
+            );
+            let abilities = crate::event::validate_copied_token_abilities_v1(game);
+            let checkpoint = crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(game);
+            let retained =
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(game);
+            println!(
+                "the pending recast: retained check {retained:?}, copied token abilities \
+                 {abilities:?}, entry checkpoint in flight {checkpoint}"
+            );
+            retained.map_err(|error| {
+                format!("the retained check refused the pending recast: {error}")
+            })?;
+            let chose_image = std::cell::Cell::new(false);
+            run_until_v1(game, idle_v1, |state, decision| match decision {
+                Decision::ChooseEffectOption { source, .. } if *source == spider => {
+                    let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+                    let index = candidates
+                        .iter()
+                        .position(|&candidate| candidate == image_card)?;
+                    chose_image.set(true);
+                    Some(Action::ChooseEffectOption(
+                        u16::try_from(index + 1).unwrap(),
+                    ))
+                }
+                _ => None,
+            });
+            let live = game.objects.get(spider);
+            assert!(
+                chose_image.get()
+                    && live.zone == Zone::Battlefield
+                    && live.zone_change_count > first
+                    && live.card_def == image_def
+                    && engine::effective_name(game, spider) == "Superior Spider-Man",
+                "a later Spider-Man incarnation copying the graveyard Image"
+            );
+            Ok(())
+        }),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Spider-Man returned and recast as the graveyard Image after the Metamorph copied it",
+        &recast,
+        &[],
+    );
+
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut state, spider, &[]);
+    let copied = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == spider => {
+            let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == image_card)?;
+            copied.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        copied.get()
+            && state.objects.get(spider).card_def == image_def
+            && engine::effective_name(&state, spider) == "Superior Spider-Man",
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Image"
+    );
+
+    // Item 2, continued: bestow, the Image token's entry choice, Pride.
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(spider));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(spider),
+        "Nantuko bestowed on Superior Spider-Man"
+    );
+    next_turn_landfall_image_choosing_v1(&mut state, actor, earlier);
+    let receipts = token_receipts_v1(&state);
+    let [_, (receipt_at, token, create_at)] = receipts.as_slice() else {
+        panic!("two paid copies: {receipts:?}");
+    };
+    let (receipt_at, token, create_at) = (*receipt_at, *token, *create_at);
+    let entry_at = row_where(&state, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(token.0))
+    });
+    let entry = serde_json::to_value(state.engine.event_history.get(entry_at).unwrap()).unwrap()
+        ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    assert!(
+        create_at < receipt_at
+            && receipt_at < entry_at
+            && token_receipt_json_v1(&state, token)["values"]["card_def"].as_u64()
+                == Some(u64::from(image_def))
+            && entry["donor"]["object"].as_u64() == Some(u64::from(earlier.0))
+            && state.objects.get(token).card_def == insect_def,
+        "the Image token's creation, receipt (as the Image), then its entry application (copying \
+         the earlier paid Insect), and a Green Insect now"
+    );
+    // The ruling of 22:21Z, item 1, on a clone before Pride: the Metamorph
+    // copies the Image token itself (an as-enters choice, no targeting); its
+    // receipt describes the creation, its entry application the values now.
+    let direct_zero: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_token_record_field_v1(game, token, "stack_item", serde_json::json!(0))
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "the Metamorph copied the Image token that entered copying the earlier paid Insect",
+        &reanimated_v1(&state, actor, token),
+        &[("the Image token's receipt identity zero", direct_zero)],
+    );
+    let upkeep = (0..create_at)
+        .rev()
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::UpkeepBegan { .. })
+            )
+        })
+        .expect("the turn's upkeep");
+    crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let made: Vec<(usize, u16)> = (upkeep..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some((at, *token_def)),
+            _ => None,
+        })
+        .collect();
+    let cat_at = made
+        .iter()
+        .find(|&&(_, def)| def == cat_def)
+        .map(|&(at, _)| at);
+    let insect_rows: Vec<usize> = made
+        .iter()
+        .filter(|&&(_, def)| def == insect_def)
+        .map(|&(at, _)| at)
+        .collect();
+    assert!(
+        cat_at.is_some_and(|cat| insect_rows.len() == 1 && insect_rows[0] > cat),
+        "Ocelot Pride's Cat, then its one Green Insect copy of the Image token: {made:?}"
+    );
+    let swapped: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, receipt_at, entry_at);
+    // The ruling of 22:28Z: the live evidence of that token's entry copy.
+    let saved_elves: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| {
+                eternal
+                    .c8b
+                    .permanent_copies
+                    .iter_mut()
+                    .find(|saved| saved.host.object == token)
+            })
+            .expect("the Image token's saved physical card")
+            .card_def = elves_def;
+        altered
+    };
+    let entry_artifact: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["mods"]
+                ["added_artifact"] = true.into();
+        })
+    };
+    let image_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let exiled = live_link_v1(game, image_card);
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::to_value(exiled).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Image token that entered copying the earlier paid Insect",
+        &reanimated_v1(&state, actor, earlier),
+        &[
+            (
+                "the Image token's entry application naming the exiled Image card as its donor",
+                image_donor,
+            ),
+            (
+                "the Image token's receipt and entry application rows exchanged",
+                swapped,
+            ),
+            (
+                "the Image token's saved physical card Llanowar Elves",
+                saved_elves,
+            ),
+            (
+                "the Image token's entry application values with added_artifact",
+                entry_artifact,
+            ),
+        ],
+    );
+    // The ruling of 23:39Z: on the game where the Metamorph still retains
+    // its copy of the Elves-faced Spider-Man, that retained copy naming the
+    // donor's next generation, which never was on the battlefield then.
+    let copied_row = |game: &GameState| {
+        row_where(game, &|row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]["source"]
+                .as_u64()
+                == Some(u64::from(spider.0))
+        })
+    };
+    let next_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let generation = game.objects.get(spider).zone_change_count + 1;
+        with_history_row_v1(game, copied_row(game), |row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]
+                ["zone_change_count"] = generation.into();
+        })
+    };
+    let label = "the retained Metamorph copy naming Spider-Man's next generation";
+    match &first_copy {
+        Ok(game) => verdict_v1(&mut wrong, label, &next_generation(game), true),
+        Err(reason) => {
+            let line = format!("WRONG {label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The `stack_item` of every copy-entry provenance record of `kind`, in
+/// history order.
+fn provenance_identities_v1(state: &GameState, kind: &str) -> Vec<u64> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| {
+            let value = serde_json::to_value(event).unwrap();
+            value["CopyEntryProvenanceV1"]["journal"][kind]["stack_item"].as_u64()
+        })
+        .collect()
+}
+
+/// Review of PR #1173 at 8e79bfd27, finding 2. Goblin Welder trades Black
+/// Lotus for the Phyrexian Metamorph in its controller's graveyard (which
+/// enters as a copy of the Welder): a copy producer's activation, published
+/// by its identity. Then, with spellbench
+/// neutral choices, Liquimetal Coating's activation is announced, and later
+/// a Room door unlock leaves its announcement behind. Each announcement
+/// holding the Welder publication's identity is refused; unedited, each
+/// state passes.
+#[test]
+fn flat_v9_a_copy_producers_publication_keeps_its_identity_from_announcements() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
+    let lotus = put(&mut state, actor, "Black Lotus", Zone::Battlefield);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { activatable_abilities, .. }
+            if activatable_abilities.contains(&(welder, 0))
+    ));
+    act_v1(&mut state, Action::ActivateAbility(welder, 0));
+    let pick = |legal: &[Target]| {
+        [lotus, metamorph]
+            .into_iter()
+            .map(Target::Object)
+            .find(|target| legal.contains(target))
+    };
+    run_until_v1(&mut state, idle_v1, |_, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            pick(legal_targets).map(Action::ChooseTarget)
+        }
+        Decision::ChooseEffectTargets {
+            legal_targets,
+            source,
+            ..
+        } if *source != metamorph => pick(legal_targets).map(Action::ChooseEffectTarget),
+        // Phyrexian Metamorph is 0/0: it enters as a copy of Goblin Welder.
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(welder)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(welder)))
+        }
+        _ => None,
+    });
+    assert_eq!(state.objects.get(metamorph).zone, Zone::Battlefield);
+    let publications: Vec<u64> = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| {
+            serde_json::to_value(event).unwrap()["CopyProducerAbilityPublishedV1"]["publication"]
+                ["item"]
+                .as_u64()
+        })
+        .collect();
+    let [published] = publications.as_slice() else {
+        panic!("one Welder publication: {publications:?}");
+    };
+    let published = crate::ids::StackItemId(*published);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine: {error}"));
+
+    state.engine.spellbench_neutral_v1.choices = true;
+    let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::ActivateAbility(coating, 0));
+    let announced = state
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .clone()
+        .expect("Liquimetal Coating's activation is announced");
+    assert_ne!(announced.v4.stack_item_id, published);
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine announcement: {error}"));
+    let mut claimed = state.clone();
+    claimed
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_mut()
+        .unwrap()
+        .v4
+        .stack_item_id = published;
+    assert!(
+        validate_retained(&claimed).is_err(),
+        "an announcement holds the published identity"
+    );
+    settle_choosing_v1(&mut state, None);
+
+    let room = put(
+        &mut state,
+        actor,
+        "Unholy Annex // Ritual Chamber",
+        Zone::Battlefield,
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { activatable_abilities, .. }
+            if activatable_abilities.contains(&(room, 0))
+    ));
+    act_v1(&mut state, Action::ActivateAbility(room, 0));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.engine.pending_activation.is_none());
+    let mut retained = state.clone();
+    retained
+        .engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_mut()
+        .expect("the unlock leaves its announcement")
+        .v4
+        .stack_item_id = published;
+    validate_retained(&state).unwrap_or_else(|error| panic!("genuine retained row: {error}"));
+    assert!(
+        validate_retained(&retained).is_err(),
+        "the retained Room row holds the published identity"
+    );
+}
+
+/// Plays on until `stop`, answering the as-enters copy choice of `entering`
+/// (Phantasmal Image's or Superior Spider-Man's roster) with `model`;
+/// asserts that the choice was asked and answered.
+fn entry_choosing_v1(
+    state: &mut GameState,
+    entering: ObjectId,
+    model: ObjectId,
+    stop: impl Fn(&GameState, &Decision) -> bool,
+) {
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(state, stop, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == entering => {
+            let (_, candidates) = crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state)?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(chose.get(), "{entering:?} entered choosing {model:?}");
+}
+
+/// The position of the `EntryCopyApplied` record whose host is `host` at
+/// `generation`.
+fn entry_application_row_v1(state: &GameState, host: ObjectId, generation: u32) -> usize {
+    (0..state.engine.event_history.len())
+        .find(|&at| {
+            let row = serde_json::to_value(state.engine.event_history.get(at).unwrap()).unwrap();
+            let named = &row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"];
+            named["object"].as_u64() == Some(u64::from(host.0))
+                && named["zone_change_count"].as_u64() == Some(u64::from(generation))
+        })
+        .expect("the entry application")
+}
+
+/// The positions of every move of `object` onto the battlefield.
+fn battlefield_entries_v1(state: &GameState, object: ObjectId) -> Vec<usize> {
+    (0..state.engine.event_history.len())
+        .filter(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::ZoneChange { object: moved, to: Zone::Battlefield, .. })
+                    if *moved == object
+            )
+        })
+        .collect()
+}
+
+/// Review of PR #1173 at c1bcc9281, finding 1 (rulings 887-903). `actor`
+/// bestows Springheart Nantuko on Llanowar Elves and casts Phantasmal Image
+/// as a copy of the Elves, a nonland entry; Giver of Runes targets the
+/// Image, which is sacrificed. Creeping Tar Pit is animated and Reanimate
+/// returns the Image, which enters as a copy of Tar Pit: a land. Trigger
+/// collection waits for that choice, so Springheart's landfall trigger
+/// waits on the stack while the Image is a Tar Pit, and `actor` pays for the
+/// copy of the Elves. Asserts the Image's two battlefield generations, each
+/// entry application after its own entry row and naming its generation and
+/// definition, and the paid copy created after the second application.
+/// Returns the game (the Image still a Tar Pit), the Image, the paid copy
+/// and the opponent's Wasteland.
+fn springheart_image_tar_pit_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let wasteland = put(&mut state, actor.opponent(), "Wasteland", Zone::Battlefield);
+    let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let elves_def = state.objects.get(elves).card_def;
+    let tar_pit_def = state.objects.get(tar_pit).card_def;
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(elves));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(elves),
+        "Nantuko bestowed on the Elves"
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, image, &[]);
+    entry_choosing_v1(&mut state, image, elves, idle_v1);
+    let first = state.objects.get(image).zone_change_count;
+    assert_eq!(
+        (
+            state.objects.get(image).zone,
+            state.objects.get(image).card_def
+        ),
+        (Zone::Battlefield, elves_def),
+        "the Image entered as a copy of the Elves"
+    );
+    giver_protection_v1(&mut state, giver, image, GIVER_COLORLESS_V1);
+    assert_eq!(
+        state.objects.get(image).zone,
+        Zone::Graveyard,
+        "targeted by Giver of Runes, the Image was sacrificed"
+    );
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+    );
+    activate_v1(&mut state, tar_pit, 0, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert!(
+        engine::object_has_type(&state, tar_pit, crate::card_def::CardType::Creature),
+        "Creeping Tar Pit animated"
+    );
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut state, reanimate, &[Target::Object(image)]);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    entry_choosing_v1(&mut state, image, tar_pit, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.stack.iter().any(|item| item.source == nantuko)
+    });
+    let live = state.objects.get(image);
+    let second = live.zone_change_count;
+    assert!(
+        live.zone == Zone::Battlefield && live.card_def == tar_pit_def && second > first,
+        "Springheart's landfall trigger waits on the stack while the reanimated Image is a \
+         copy of Tar Pit"
+    );
+    let entries = battlefield_entries_v1(&state, image);
+    let applied = [
+        entry_application_row_v1(&state, image, first),
+        entry_application_row_v1(&state, image, second),
+    ];
+    let applied_defs = applied.map(|at| {
+        serde_json::to_value(state.engine.event_history.get(at).unwrap()).unwrap()
+            ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["card_def"]
+            .as_u64()
+    });
+    assert!(
+        entries.len() == 2
+            && entries[0] < applied[0]
+            && applied[0] < entries[1]
+            && entries[1] < applied[1]
+            && applied_defs == [Some(u64::from(elves_def)), Some(u64::from(tar_pit_def))],
+        "each entry application after its own entry row: entries {entries:?}, applications \
+         {applied:?}, definitions {applied_defs:?}"
+    );
+    settle_choosing_v1(&mut state, None);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, create_at)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    assert!(
+        *create_at > applied[1] && state.objects.get(*paid).card_def == elves_def,
+        "the paid copy of the Elves, created after the second entry application"
+    );
+    (state, [image, *paid, wasteland])
+}
+
+/// Review of PR #1173 at c1bcc9281, finding 2. `actor` casts Superior
+/// Spider-Man copying Baleful Strix, the only creature card in its
+/// graveyard, and responds to the reflexive exile trigger with Shallow
+/// Grave, which returns the Strix; the trigger then misses it. Saheeli,
+/// Sublime Artificer's -2 makes the returned Strix (an artifact) a copy of
+/// Llanowar Elves until end of turn. Asserts Spider-Man's copy, the trigger
+/// waiting with the Strix still in the graveyard, the Strix's return one
+/// generation later and its present definition. Returns the game,
+/// Spider-Man, the Strix and the Elves.
+fn spider_man_strix_returned_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+    let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+    let grave = put(&mut state, actor, "Shallow Grave", Zone::Hand);
+    let strix_def = state.objects.get(strix).card_def;
+    let in_graveyard = state.objects.get(strix).zone_change_count;
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut state, spider, &[]);
+    entry_choosing_v1(&mut state, spider, strix, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.objects.get(spider).zone == Zone::Battlefield
+            && !state.stack.is_empty()
+    });
+    assert!(
+        state.objects.get(spider).card_def == strix_def
+            && engine::effective_name(&state, spider) == "Superior Spider-Man"
+            && state.stack.iter().any(|item| item.source == spider)
+            && state.objects.get(strix).zone == Zone::Graveyard,
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Strix; the reflexive exile \
+         trigger waits"
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, grave, &[]);
+    settle_choosing_v1(&mut state, None);
+    let live = state.objects.get(strix);
+    assert_eq!(
+        (live.zone, live.zone_change_count),
+        (Zone::Battlefield, in_graveyard + 1),
+        "Shallow Grave returned the Strix before the exile trigger resolved"
+    );
+    let saheeli = put(
+        &mut state,
+        actor,
+        "Saheeli, Sublime Artificer",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+    saheeli_copy_v1(&mut state, saheeli, strix, elves);
+    assert_eq!(
+        state.objects.get(spider).card_def,
+        strix_def,
+        "Spider-Man is still a copy of the Strix"
+    );
+    (state, [spider, strix, elves])
+}
+
+/// Test B's genuine Chariot game (`springheart_insect_with_chariot_copy_v1`)
+/// with Giver of Runes on `actor`'s battlefield: after the Chariot's attack
+/// trigger targets the fallback Insect, Giver of Runes gives the crewed
+/// Chariot protection from colorless in response, and both resolve, the
+/// trigger copying the Insect. Returns the game, the paid copy, the
+/// Chariot, the fallback Insect and Giver of Runes.
+fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 4]) {
+    let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(insect));
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let insects_before = token_copies_v1(&state, actor, insect_def).len();
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+    let cats = [
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+        put(&mut state, actor, "Green Cat Token", Zone::Battlefield),
+    ];
+    for cat in cats {
+        state.objects.get_mut(cat).v4.is_token = true;
+    }
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::ActivateAbility(chariot, 0));
+    for cat in cats {
+        match next_v1(&mut state) {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(cat)) =>
+            {
+                act_v1(&mut state, Action::ChooseEffectTarget(Target::Object(cat)));
+            }
+            other => panic!("expected the crew choice of {cat:?}, got {other:?}"),
+        }
+    }
+    match next_v1(&mut state) {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => act_v1(&mut state, Action::FinishEffectSelection),
+        other => panic!("expected the crew to be complete, got {other:?}"),
+    }
+    settle_choosing_v1(&mut state, None);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![chariot]));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state.stack.iter().any(|item| item.source == chariot)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(insect)) =>
+            {
+                targeted.set(true);
+                Some(Action::ChooseTarget(Target::Object(insect)))
+            }
+            _ => None,
+        },
+    );
+    assert!(
+        targeted.get(),
+        "the Chariot's trigger targeted the fallback Insect"
+    );
+    giver_protection_v1(&mut state, giver, chariot, GIVER_COLORLESS_V1);
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    assert_eq!(
+        token_copies_v1(&state, actor, insect_def).len(),
+        insects_before + 1,
+        "the Chariot created a Green Insect token"
+    );
+    assert_eq!(
+        token_receipts_v1(&state).len(),
+        1,
+        "no Springheart receipt for it"
+    );
+    (state, [paid, chariot, insect, giver])
+}
+
+/// Vaultborn Tyrant, owned by `owner`, dies under `actor`'s control to
+/// `actor`'s Wrath of God: on `actor`'s battlefield from the start, or the
+/// opponent's card returned by `actor`'s Reanimate. Its death trigger makes
+/// `actor`'s artifact token copy. Asserts the receipt's producer owner and
+/// controller. Returns the game and the token.
+fn vaultborn_token_v1(actor: PlayerId, owner: PlayerId) -> (GameState, ObjectId) {
+    let mut state = ready_v1(actor);
+    let tyrant = if owner == actor {
+        put(&mut state, actor, "Vaultborn Tyrant", Zone::Battlefield)
+    } else {
+        let tyrant = put(&mut state, owner, "Vaultborn Tyrant", Zone::Graveyard);
+        let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
+        cast_v1(&mut state, reanimate, &[Target::Object(tyrant)]);
+        settle_choosing_v1(&mut state, None);
+        tyrant
+    };
+    let live = state.objects.get(tyrant);
+    assert_eq!(
+        (live.zone, live.owner, live.controller),
+        (Zone::Battlefield, owner, actor),
+        "Vaultborn Tyrant on the battlefield under the actor"
+    );
+    let wrath = put(&mut state, actor, "Wrath of God", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::W, 2), (ManaColor::C, 2)]);
+    cast_v1(&mut state, wrath, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(state.objects.get(tyrant).zone, Zone::Graveyard);
+    let tyrant_def = state.objects.get(tyrant).card_def;
+    let token = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| {
+            state.objects.get(object).v4.is_token
+                && state.objects.get(object).card_def == tyrant_def
+        })
+        .expect("Vaultborn Tyrant's artifact token copy");
+    let producer = token_receipt_json_v1(&state, token)["producer"].clone();
+    let index = |player: PlayerId| Some(u64::try_from(player.index()).unwrap());
+    assert!(
+        producer["owner"].as_u64() == index(owner)
+            && producer["controller"].as_u64() == index(actor),
+        "the receipt's producer owner and controller: {producer}"
+    );
+    (state, token)
+}
+
+/// The main line of round 7's item 2
+/// (`flat_v9_springheart_round7_copy_definition_evidence`), for finding 7
+/// of the review at c1bcc9281: the fallback Insect, Nantuko bestowed on it
+/// and the next turn's paid copy of it (the earlier paid Insect); Lightning
+/// Bolt kills the fallback Insect and Aether Spellbomb returns Nantuko;
+/// Superior Spider-Man enters as a copy of Phantasmal Image from the
+/// graveyard and Nantuko is cast bestowed on it. A turn later the paid
+/// landfall copy of it enters as a Phantasmal Image token and copies the
+/// earlier paid Insect; `actor` gains life and Ocelot Pride, with the city's
+/// blessing, copies that token at the end step. Returns the game (`actor`'s
+/// next main phase), the earlier paid Insect and the Image token.
+fn image_token_pride_v1(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let image_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE).unwrap();
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    let nantuko = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).name == "Springheart Nantuko")
+        .expect("Nantuko bestowed on the fallback Insect");
+    put(&mut state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..6 {
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, earlier, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let earlier = *earlier;
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Object(insects[0])]);
+    settle_choosing_v1(&mut state, None);
+    let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    activate_v1(&mut state, bomb, 0, &[Target::Object(nantuko)]);
+    settle_choosing_v1(&mut state, None);
+    assert_eq!(
+        state.objects.get(nantuko).zone,
+        Zone::Hand,
+        "Nantuko returned"
+    );
+    let image_card = put(&mut state, actor, "Phantasmal Image", Zone::Graveyard);
+    let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    cast_v1(&mut state, spider, &[]);
+    entry_choosing_v1(&mut state, spider, image_card, idle_v1);
+    assert!(
+        state.objects.get(spider).card_def == image_def
+            && engine::effective_name(&state, spider) == "Superior Spider-Man",
+        "Superior Spider-Man entered as a 4/4 copy of the graveyard Image"
+    );
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(spider));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(spider),
+        "Nantuko bestowed on Superior Spider-Man"
+    );
+    next_turn_landfall_image_choosing_v1(&mut state, actor, earlier);
+    let receipts = token_receipts_v1(&state);
+    let [_, (receipt_at, token, create_at)] = receipts.as_slice() else {
+        panic!("two paid copies: {receipts:?}");
+    };
+    let (receipt_at, token, create_at) = (*receipt_at, *token, *create_at);
+    let entry_at = entry_application_row_v1(&state, token, 0);
+    assert!(
+        create_at < receipt_at
+            && receipt_at < entry_at
+            && token_receipt_json_v1(&state, token)["values"]["card_def"].as_u64()
+                == Some(u64::from(image_def))
+            && state.objects.get(token).card_def == insect_def,
+        "the Image token's creation, receipt (as the Image), then its entry application"
+    );
+    let upkeep = (0..create_at)
+        .rev()
+        .find(|&at| {
+            matches!(
+                state.engine.event_history.get(at),
+                Some(CommittedEvent::UpkeepBegan { .. })
+            )
+        })
+        .expect("the turn's upkeep");
+    crate::event::propose_and_commit(&mut state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let made: Vec<(usize, u16)> = (upkeep..state.engine.event_history.len())
+        .filter_map(|at| match state.engine.event_history.get(at) {
+            Some(CommittedEvent::CreateToken {
+                token_def,
+                controller,
+                ..
+            }) if *controller == actor => Some((at, *token_def)),
+            _ => None,
+        })
+        .collect();
+    let cat_at = made
+        .iter()
+        .find(|&&(_, def)| def == cat_def)
+        .map(|&(at, _)| at);
+    let insect_rows: Vec<usize> = made
+        .iter()
+        .filter(|&&(_, def)| def == insect_def)
+        .map(|&(at, _)| at)
+        .collect();
+    assert!(
+        cat_at.is_some_and(|cat| insect_rows.len() == 1 && insect_rows[0] > cat),
+        "Ocelot Pride's Cat, then its one Green Insect copy of the Image token: {made:?}"
+    );
+    (state, earlier, token)
+}
+
+/// Review of PR #1173 at c1bcc9281 (rulings 887-903), the Eternal findings;
+/// finding 3 is `flat_v9_round8_popular_fractured_identity_grant`. In
+/// execution order:
+/// - Finding 1 (1 to 6): in `springheart_image_tar_pit_v1`'s game the
+///   Image entered first as Llanowar Elves, then as the animated Tar Pit,
+///   and Springheart paid on that landfall. While the Image is still a Tar
+///   Pit, the Metamorph copying the paid copy holds; an unexplained Green
+///   Insect token then created for `actor` is refused (the Image's earlier
+///   nonland entry gives no landfall, whatever its later definition). On
+///   the opponent's next turn its Wasteland targets the Image, which is
+///   sacrificed back to its printing, with no further landfall; on
+///   `actor`'s next turn the Metamorph copy holds, also under B21; with the
+///   Image's later entry application naming its departed generation, or
+///   naming Llanowar Elves, it is refused.
+/// - Finding 2 (7 to 10): Superior Spider-Man copied the graveyard Baleful
+///   Strix, which Shallow Grave returned in response to the reflexive exile
+///   and Saheeli made a copy of Llanowar Elves: the Metamorph copying
+///   Spider-Man holds; Spider-Man's entry application naming the Strix's
+///   returned generation, naming Llanowar Elves (the donor's present
+///   definition), or naming the battlefield Elves as its donor, is refused.
+/// - Finding 4 (11, 12): four landfalls (one fallback, two paid copies, the
+///   fourth trigger pending), the Metamorph copying the first paid copy:
+///   holds; the second paid receipt's producer controller alone set to the
+///   opponent, its creation still the actor's, is refused despite the spare
+///   capacity.
+/// - Finding 5 (13 to 15): Esika's Chariot copied the fallback Insect while
+///   Giver of Runes protected the Chariot in response: holds, also under
+///   B21; the Chariot trigger's target row moved under Giver's identity,
+///   whose final target is the Chariot, is refused.
+/// - Finding 6 (16 to 19): Vaultborn Tyrant's death copy holds; its
+///   receipt's producer owner the opponent is refused. The opponent's
+///   Tyrant, reanimated by `actor`, dies: the copy holds (owner and
+///   controller differ); its producer owner set to `actor`, the controller,
+///   is refused.
+/// - Finding 7 (20 to 22): Ocelot Pride copied the Image token that entered
+///   copying the earlier paid Insect: holds; the token's entry application
+///   with one copied end-step sacrifice, or with the Nightmare flag, neither
+///   installed nor recorded natively, is refused.
+///
+/// Every check runs and prints its verdict (twenty-two); the test fails at
+/// the end on any wrong one.
+#[test]
+fn flat_v9_round8_eternal_copy_evidence() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let elves_def = card("Llanowar Elves");
+    let insect_def = card(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN);
+    let image_def = card(crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE);
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+
+    // Finding 1: a land copied on entry, then lost.
+    let (standing, [image, paid, wasteland]) = springheart_image_tar_pit_v1(actor);
+    let unexplained: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "finding 1: the Image entered as Llanowar Elves, then as the animated Tar Pit, still a land",
+        &reanimated_v1(&standing, actor, paid),
+        &[(
+            "an unexplained Green Insect token for the actor after the Metamorph's entry",
+            unexplained,
+        )],
+    );
+    let second = standing.objects.get(image).zone_change_count;
+    let mut left = standing.clone();
+    let turn = left.turn;
+    run_until_v1(
+        &mut left,
+        |state, decision| {
+            state.active_player == actor.opponent()
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    activate_v1(&mut left, wasteland, 0, &[Target::Object(image)]);
+    settle_choosing_v1(&mut left, None);
+    let live = left.objects.get(image);
+    assert_eq!(
+        (live.zone, live.zone_change_count, live.card_def),
+        (Zone::Graveyard, second + 1, image_def),
+        "the opponent's Wasteland targeted the Image: sacrificed, back to its printing"
+    );
+    run_until_v1(
+        &mut left,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let later_entry = entry_application_row_v1(&left, image, second);
+    let departed_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, later_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]
+                ["zone_change_count"] = (second + 1).into();
+        })
+    };
+    let as_elves: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, later_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["card_def"] =
+                elves_def.into();
+        })
+    };
+    let finished = reanimated_v1(&left, actor, paid);
+    let label = "finding 1: the Image entered as the animated Tar Pit, then the opponent's \
+                 Wasteland made it leave";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Image's later entry application naming its departed generation",
+                departed_generation,
+            ),
+            (
+                "the Image's later entry application naming Llanowar Elves",
+                as_elves,
+            ),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 2: Superior Spider-Man's historical graveyard donor.
+    let (returned, [spider, strix, elves]) = spider_man_strix_returned_v1(actor);
+    let spider_entry = entry_application_row_v1(
+        &returned,
+        spider,
+        returned.objects.get(spider).zone_change_count,
+    );
+    let donor_generation =
+        serde_json::to_value(returned.engine.event_history.get(spider_entry).unwrap()).unwrap()
+            ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"]["zone_change_count"]
+            .as_u64()
+            .expect("the donor's generation");
+    assert_eq!(
+        donor_generation + 1,
+        u64::from(returned.objects.get(strix).zone_change_count),
+        "the donor's graveyard generation, then the Strix's return"
+    );
+    let returned_generation: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, spider_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"]
+                ["zone_change_count"] = (donor_generation + 1).into();
+        })
+    };
+    let present_definition: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, spider_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["card_def"] =
+                elves_def.into();
+        })
+    };
+    let battlefield_donor: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let donor = live_link_v1(game, elves);
+        with_history_row_v1(game, spider_entry, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["donor"] =
+                serde_json::to_value(donor).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "finding 2: Superior Spider-Man copied the graveyard Strix, which Shallow Grave returned \
+         and Saheeli made a copy of Llanowar Elves",
+        &reanimated_v1(&returned, actor, spider),
+        &[
+            (
+                "Spider-Man's entry application naming the Strix's returned generation",
+                returned_generation,
+            ),
+            (
+                "Spider-Man's entry application naming Llanowar Elves, the donor's present \
+                 definition",
+                present_definition,
+            ),
+            (
+                "Spider-Man's entry application naming the battlefield Llanowar Elves as its \
+                 donor",
+                battlefield_donor,
+            ),
+        ],
+    );
+
+    // Finding 4: an unselected receipt's controller, with spare capacity.
+    let (mut pending, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut pending, actor);
+    next_turn_landfall_v1(&mut pending, actor);
+    let receipts = token_receipts_v1(&pending);
+    assert_eq!(receipts.len(), 2, "two paid copies: {receipts:?}");
+    reanimate_metamorph_copying_v1(&mut pending, actor, receipts[0].1);
+    next_turn_landfall_pending_v1(&mut pending, actor);
+    let forests = pending
+        .engine
+        .event_history
+        .iter()
+        .filter(|event| {
+            matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                if pending.objects.get(*object).name == "Forest")
+        })
+        .count();
+    assert!(
+        forests == 4
+            && matches!(
+                pending.engine.event_history.get(receipts[1].2),
+                Some(CommittedEvent::CreateToken { controller, .. }) if *controller == actor
+            ),
+        "four landfalls for three outcomes; the second paid copy created for the actor"
+    );
+    let label = "finding 4: four landfalls, the Metamorph copying the first paid copy, the fourth \
+                 trigger pending";
+    verdict_v1(&mut wrong, &format!("{label}: genuine"), &pending, false);
+    verdict_v1(
+        &mut wrong,
+        &format!("{label}: the second paid receipt's producer controller the opponent"),
+        &with_receipt_part_field_v1(
+            &pending,
+            receipts[1].1,
+            ("producer", "controller"),
+            serde_json::json!(1),
+        ),
+        true,
+    );
+
+    // Finding 5: a Chariot identity whose final target is not a token.
+    let (giver_game, [paid, chariot, insect, _]) = springheart_chariot_with_giver_v1(actor);
+    let attack = row_where(&giver_game, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(&giver_game, attack, insect);
+    let protected = targeted_after_v1(&giver_game, attack, chariot);
+    let giver_identity = match giver_game.engine.event_history.get(protected) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => *targeting_stack_item,
+        other => panic!("Giver's target row: {other:?}"),
+    };
+    let copied_at = (marker..giver_game.engine.event_history.len())
+        .find(|&at| {
+            matches!(
+                giver_game.engine.event_history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                    if *token_def == insect_def && *controller == actor
+            )
+        })
+        .expect("the Chariot's copy");
+    assert!(
+        attack < marker && marker < protected && protected < copied_at,
+        "the attack, the Chariot trigger's target row, Giver's naming the Chariot, then the copy"
+    );
+    let under_giver: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["targeting_stack_item"] = giver_identity.0.into();
+        })
+    };
+    let finished = reanimated_v1(&giver_game, actor, paid);
+    let label = "finding 5: Esika's Chariot copied the fallback Insect, Giver of Runes protecting \
+                 the Chariot in response";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "the Chariot trigger's target row under Giver's identity",
+            under_giver,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // Finding 6: Vaultborn Tyrant's producer owner.
+    let (owned, token) = vaultborn_token_v1(actor, actor);
+    let other_owner: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, token, ("producer", "owner"), serde_json::json!(1))
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "finding 6: Vaultborn Tyrant's death copy",
+        &reanimated_v1(&owned, actor, token),
+        &[("the receipt's producer owner the opponent", other_owner)],
+    );
+    let (borrowed, token) = vaultborn_token_v1(actor, actor.opponent());
+    let controller_owner: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_receipt_part_field_v1(game, token, ("producer", "owner"), serde_json::json!(0))
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "finding 6: the opponent's Vaultborn Tyrant, reanimated by the actor, died",
+        &reanimated_v1(&borrowed, actor, token),
+        &[(
+            "the receipt's producer owner the actor, its controller",
+            controller_owner,
+        )],
+    );
+
+    // Finding 7: the Image token's recorded entry ability values.
+    let (pride_game, earlier, token) = image_token_pride_v1(actor);
+    let entry_at = entry_application_row_v1(&pride_game, token, 0);
+    let live = pride_game.objects.get(token);
+    assert!(
+        live.v4.copied_end_step_sacrifices_v1 == 0
+            && !live.v4.copied_nightmare_v1
+            && !pride_game.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::CopiedTokenAbilitiesEnteredV1 { source, .. }
+                    if source.source == token)
+            }),
+        "the Image token installed no copied end-step sacrifice or Nightmare flag, and no native \
+         receipt names it"
+    );
+    let one_sacrifice: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]
+                ["copied_end_step_sacrifices_v1"] = serde_json::json!(1);
+        })
+    };
+    let nightmare: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, entry_at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]
+                ["copied_nightmare_v1"] = serde_json::json!(true);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "finding 7: Ocelot Pride copied the Image token that entered copying the earlier paid \
+         Insect",
+        &reanimated_v1(&pride_game, actor, earlier),
+        &[
+            (
+                "the Image token's entry application with one copied end-step sacrifice",
+                one_sacrifice,
+            ),
+            (
+                "the Image token's entry application with the Nightmare flag",
+                nightmare,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Review of PR #1173 at c1bcc9281, finding 3 (rulings 887-903), under
+/// `popular-202612-fixtures` only. The opponent casts Mockingbird, which
+/// enters as a copy of its Llanowar Elves (a Bird with flying: the creature
+/// grant its entry application records). On `actor`'s next turn:
+/// - On a clone, Fractured Identity exiles the plain Elves and `actor`
+///   creates a receipt-free Elves token with no grant: the Metamorph
+///   copying it holds (the plain token default).
+/// - Fractured Identity exiles the Mockingbird and `actor` creates a
+///   receipt-free Elves token that inherits the grant (Bird, flying). The
+///   evidence rows are traced and printed: the grant's entry application,
+///   Fractured Identity's target row and cast, the exile, the rows between
+///   it and the creation, and the creation. The Metamorph copying the token
+///   holds; with the Mockingbird's entry application replaced by an
+///   unrelated row (a missing grant), with that application's values
+///   without the grant (a wrong one), or with Fractured Identity's target
+///   row under the Mockingbird cast's identity, it is refused.
+///
+/// Every check runs and prints its verdict (five); the test fails at the
+/// end on any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round8_popular_fractured_identity_grant() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+    let granted = |game: &GameState, object: ObjectId| {
+        engine::has_effective_subtype(game, object, crate::card_def::Subtype::Bird)
+            && engine::has_effective_keyword(game, object, crate::card_def::Keywords::FLYING)
+    };
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+    let bird = put(&mut state, opponent, "Mockingbird", Zone::Hand);
+    let fractured = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == opponent && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+    cast_v1(&mut state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == elves)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get() && state.objects.get(bird).card_def == elves_def && granted(&state, bird),
+        "the opponent's Mockingbird entered as its Llanowar Elves, a Bird with flying"
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let fractured_identity = |game: &mut GameState, target: ObjectId| {
+        let before = token_copies_v1(game, actor, elves_def);
+        add_mana_v1(
+            game,
+            actor,
+            &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)],
+        );
+        cast_v1(game, fractured, &[Target::Object(target)]);
+        settle_choosing_v1(game, None);
+        let made: Vec<ObjectId> = token_copies_v1(game, actor, elves_def)
+            .into_iter()
+            .filter(|token| !before.contains(token))
+            .collect();
+        let [token] = made.as_slice() else {
+            panic!("one Elves token for the actor: {made:?}");
+        };
+        assert!(
+            game.objects.get(target).zone == Zone::Exile && token_receipts_v1(game).is_empty(),
+            "Fractured Identity exiled its target; the token has no receipt"
+        );
+        *token
+    };
+
+    let mut plain = state.clone();
+    let plain_token = fractured_identity(&mut plain, elves);
+    assert!(
+        !granted(&plain, plain_token),
+        "the plain Elves token has no grant"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Fractured Identity copied the opponent's plain Llanowar Elves",
+        &reanimated_v1(&plain, actor, plain_token),
+        &[],
+    );
+
+    let token = fractured_identity(&mut state, bird);
+    assert!(
+        granted(&state, token),
+        "the Elves token inherited the grant: a Bird with flying"
+    );
+    let history = &state.engine.event_history;
+    let applied = row_where(&state, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(bird.0))
+    });
+    let cast_of = |spell: ObjectId| {
+        history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("the cast's published identity")
+    };
+    let (fractured_cast, bird_cast) = (cast_of(fractured), cast_of(bird));
+    let target_row = targeted_row_v1(&state, bird, fractured_cast);
+    let exiled = row_where(&state, &|row| {
+        row["ZoneChange"]["object"].as_u64() == Some(u64::from(bird.0))
+            && row["ZoneChange"]["to"].as_str() == Some("Exile")
+    });
+    let created = row_where(&state, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(token.0))
+    });
+    let between: Vec<String> = (exiled + 1..created)
+        .map(|at| {
+            let row = serde_json::to_value(history.get(at).unwrap()).unwrap();
+            row.as_object()
+                .and_then(|object| object.keys().next().cloned())
+                .or_else(|| row.as_str().map(str::to_string))
+                .unwrap_or_default()
+        })
+        .collect();
+    println!(
+        "Fractured Identity's evidence rows: grant {applied}, target {target_row}, exile \
+         {exiled}, creation {created}; rows between the exile and the creation: {between:?}"
+    );
+    assert!(
+        applied < target_row && target_row < exiled && exiled < created,
+        "the grant's entry application, Fractured Identity's target row, the exile, then the \
+         creation"
+    );
+    let missing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+    let without_grant: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["mods"]
+                .as_object_mut()
+                .expect("the application's modifications")
+                .remove("creature_grant_v1");
+        })
+    };
+    let other_identity: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, target_row, |row| {
+            row["Targeted"]["targeting_stack_item"] = bird_cast.0.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Fractured Identity copied the opponent's Mockingbird as Llanowar Elves",
+        &reanimated_v1(&state, actor, token),
+        &[
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+            (
+                "the Mockingbird's entry application values without the creature grant",
+                without_grant,
+            ),
+            (
+                "Fractured Identity's target row under the Mockingbird cast's identity",
+                other_identity,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// B21 for a game whose copies carry no receipt identity: the genuine game
+/// `state` (idle, `actor` to act) rebuilt under B21's seeds 1 to 3 and a
+/// full reversal of every stack identity it names keeps passing
+/// `validate_retained`, and each rebuilt session offers the live menu
+/// (`assert_renumbered_copy_entries_hold_v1` without its record edits).
+#[cfg(feature = "popular-202612-fixtures")]
+fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameState) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    validate_retained(state).unwrap_or_else(|error| panic!("{label}: live: {error}"));
+    let run = RunV1::new(label.into(), actor, state.clone());
+    let ids: Vec<u64> = renumbering_v1(state, 1).1.into_keys().collect();
+    assert!(ids.len() > 1, "{label}: {ids:?}");
+    let reversal: std::collections::BTreeMap<u64, u64> =
+        ids.iter().copied().zip(ids.iter().rev().copied()).collect();
+    for (seed, full_reversal) in [(1, false), (2, false), (3, false), (1, true)] {
+        let (objects, mut stack_items) = renumbering_v1(state, seed);
+        if full_reversal {
+            stack_items = reversal.clone();
+        }
+        let label = format!("{label}, seed {seed}, full reversal {full_reversal}");
+        let renumbered = relabeled_state_v1(state, &objects, &stack_items);
+        validate_retained(&renumbered).unwrap_or_else(|error| panic!("{label}: {error}"));
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        let menu = rebuilt
+            .diagnostic_current_action_semantics()
+            .unwrap_or_else(|| panic!("{label}: {:?}", rebuilt.current_response()));
+        assert_eq!(
+            menu_rows_v1(&menu, None),
+            menu_rows_v1(&run.menu(), Some(&objects)),
+            "{label}"
+        );
+    }
+}
+
+/// The B21 verdict of `assert_relabeled_game_holds_v1` on a finished game,
+/// or a wrong "not reached" naming why there is none.
+#[cfg(feature = "popular-202612-fixtures")]
+fn finished_relabeled_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    actor: PlayerId,
+    finished: &Result<GameState, String>,
+) {
+    match finished {
+        Ok(game) => b21_verdict_v1(wrong, label, || {
+            assert_relabeled_game_holds_v1(label, actor, game);
+        }),
+        Err(reason) => {
+            let line = format!("WRONG {label}: B21 not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+}
+
+/// Whether `object` has the Mockingbird grant: a Bird with flying.
+#[cfg(feature = "popular-202612-fixtures")]
+fn bird_granted_v1(state: &GameState, object: ObjectId) -> bool {
+    engine::has_effective_subtype(state, object, crate::card_def::Subtype::Bird)
+        && engine::has_effective_keyword(state, object, crate::card_def::Keywords::FLYING)
+}
+
+/// The board of `flat_v9_round8_popular_fractured_identity_grant` before
+/// Fractured Identity: the opponent's Mockingbird entered as its Llanowar
+/// Elves, a Bird with flying (the grant its entry application records);
+/// `actor`'s next main phase, Fractured Identity in hand. Returns the game,
+/// the plain Elves, the Mockingbird and Fractured Identity.
+#[cfg(feature = "popular-202612-fixtures")]
+fn mockingbird_elves_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+    let bird = put(&mut state, opponent, "Mockingbird", Zone::Hand);
+    let fractured = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == opponent && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+    cast_v1(&mut state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == elves)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get()
+            && state.objects.get(bird).card_def == elves_def
+            && bird_granted_v1(&state, bird),
+        "the opponent's Mockingbird entered as its Llanowar Elves, a Bird with flying"
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    (state, [elves, bird, fractured])
+}
+
+/// `actor` casts Fractured Identity at `first`; with `retarget`, `actor`'s
+/// Misdirection then changes its target to `retarget` (recorded under
+/// Fractured Identity's identity; its normal cost {3}{U}{U} is supplied).
+/// It resolves, exiling its final target. Asserts the exile and that no
+/// receipt names the token; returns the one new token `actor` created, of
+/// the final target's definition.
+#[cfg(feature = "popular-202612-fixtures")]
+fn fractured_identity_token_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    fractured: ObjectId,
+    first: ObjectId,
+    retarget: Option<ObjectId>,
+) -> ObjectId {
+    let definition = state.objects.get(retarget.unwrap_or(first)).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    add_mana_v1(
+        state,
+        actor,
+        &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(state, fractured, &[Target::Object(first)]);
+    match retarget {
+        Some(retarget) => {
+            let misdirection = put(state, actor, "Misdirection", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+            // Payment arranged: `actor` acts with Fractured Identity on top
+            // of the stack and Misdirection castable.
+            let offered = next_v1(state);
+            assert!(
+                matches!(
+                    &offered,
+                    Decision::CastSpellOrPass { player, castable_spells, .. }
+                        if *player == actor && castable_spells.contains(&misdirection)
+                ) && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.source == fractured),
+                "Misdirection is castable by the actor over Fractured Identity: {offered:?}"
+            );
+            act_v1(state, Action::CastSpell(misdirection));
+            let spell_targeted = std::cell::Cell::new(false);
+            let retargeted = std::cell::Cell::new(false);
+            run_until_v1(state, idle_v1, |_, decision| match decision {
+                Decision::ChooseCastMode { .. } => {
+                    Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+                }
+                Decision::ChooseTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(fractured)) =>
+                {
+                    spell_targeted.set(true);
+                    Some(Action::ChooseTarget(Target::Object(fractured)))
+                }
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(retarget)) =>
+                {
+                    retargeted.set(true);
+                    Some(Action::ChooseEffectTarget(Target::Object(retarget)))
+                }
+                _ => None,
+            });
+            assert!(
+                spell_targeted.get() && retargeted.get(),
+                "Misdirection targeted Fractured Identity and chose its new target"
+            );
+        }
+        None => settle_choosing_v1(state, None),
+    }
+    let made: Vec<ObjectId> = token_copies_v1(state, actor, definition)
+        .into_iter()
+        .filter(|token| !before.contains(token))
+        .collect();
+    let [token] = made.as_slice() else {
+        panic!("one token copy for the actor: {made:?}");
+    };
+    let exiled = retarget.unwrap_or(first);
+    assert!(
+        state.objects.get(exiled).zone == Zone::Exile && token_receipts_v1(state).is_empty(),
+        "Fractured Identity exiled its final target; no receipt names the token"
+    );
+    *token
+}
+
+/// Ocelot Pride and nine Sol Rings are put onto `actor`'s battlefield (the
+/// city's blessing with `token`), `actor` gains 1 life, and the game plays
+/// on to `actor`'s next main phase: at the end step the Pride makes its Cat
+/// and copies each token that entered that turn, `token` among them.
+/// Asserts the order (the turn's upkeep, `token`'s creation, the end step,
+/// the Cat, then the copy) and returns the copy of `token`.
+#[cfg(feature = "popular-202612-fixtures")]
+fn pride_copying_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) -> ObjectId {
+    let definition = state.objects.get(token).card_def;
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let before = token_copies_v1(state, actor, definition);
+    put(state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..9 {
+        put(state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    crate::event::propose_and_commit(state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let copies: Vec<ObjectId> = token_copies_v1(state, actor, definition)
+        .into_iter()
+        .filter(|copy| !before.contains(copy))
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one copy of the token: {copies:?}");
+    };
+    let history = &state.engine.event_history;
+    let created = |object: ObjectId| {
+        (0..history.len())
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CreateToken { object: made, .. }) if *made == object
+                )
+            })
+            .expect("the creation")
+    };
+    let (original, copied) = (created(token), created(*copy));
+    let upkeep = (0..original)
+        .rev()
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the turn's upkeep");
+    let end_step = (original..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the actor's end step");
+    let cat = (end_step..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                if *token_def == cat_def && *controller == actor)
+        })
+        .expect("the Pride's Cat");
+    assert!(
+        upkeep < original
+            && !(original..end_step)
+                .any(|at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+            && end_step < cat
+            && cat < copied,
+        "the turn's upkeep {upkeep}, the token's creation {original}, the end step {end_step}, \
+         the Pride's Cat {cat}, then its copy {copied}"
+    );
+    *copy
+}
+
+/// Rulings 905-917 on PR #1173 (popular-202612-fixtures only), from the
+/// board of `flat_v9_round8_popular_fractured_identity_grant`. In execution
+/// order:
+/// - 1, 2: Fractured Identity exiles the opponent's Mockingbird; the
+///   Metamorph copying the receipt-free Elves token, a Bird with flying,
+///   holds; with Fractured Identity's publication naming Llanowar Elves as
+///   its printing (all else intact) it is refused.
+/// - 3, 4: Fractured Identity cast at the plain Elves, then `actor`'s
+///   Misdirection retargets it to the Mockingbird (a genuine retarget): the
+///   copy holds; with its two target rows exchanged, so the last names the
+///   plain Elves while the exile and an earlier row name the Mockingbird, it
+///   is refused.
+/// - 5 to 8: Esika's Chariot attacks and its trigger's final target is the
+///   granted Fractured Identity token: a distinct new Elves token, a Bird
+///   with flying, with no receipt. The Metamorph copying it holds, also
+///   under B21; with the trigger's final target row naming a crew Green Cat
+///   token, or with the Mockingbird's entry application (the grant's
+///   original evidence) replaced by an unrelated row, it is refused.
+/// - 9: the same Chariot copy, then Lightning Bolt kills the Fractured
+///   Identity token (the copy's source departs): the Metamorph copy holds.
+/// - 10 to 14: Ocelot Pride, with the city's blessing and a life gain that
+///   turn, copies the granted token, which entered that turn, at the end
+///   step: the Metamorph copying that copy holds, also under B21; with the
+///   turn's only life gain replaced by an unrelated row, with the granted
+///   token's creation recorded as a Cat Token (no eligible donor of that
+///   definition), or with the Mockingbird's entry application replaced, it
+///   is refused.
+/// - 15: Fractured Identity exiles the plain Elves and Esika's Chariot
+///   copies that plain token: the Metamorph copying the plain copy holds.
+/// - 16 to 21 (rulings 918-933, item 2): two Fractured Identity casts the
+///   same turn make a plain Elves token and a granted one; Ocelot Pride
+///   copies both at the end step: two distinct new Elves tokens, one a Bird
+///   with flying, one not. The Metamorph taking the granted copy holds; with
+///   that copy's live installed grant cleared (its same-generation install
+///   contradicting the retained copy), or with the Mockingbird's entry
+///   application (the only grant origin) replaced, it is refused; after the
+///   granted copy dies, the retained copy still holds. The Metamorph taking
+///   the plain copy holds, also after that copy dies.
+/// - 22, 23 (item 3): the opponent's Esika's Chariot makes two Green Cat
+///   tokens and its Mockingbird enters as a copy of one (a Green Cat, a Bird
+///   with flying). Fractured Identity exiles that Mockingbird and Esika's
+///   Chariot copies the granted Green Cat token: the Metamorph taking that
+///   distinct copy holds. Fractured Identity on the other, ordinary Green
+///   Cat and the Chariot's copy of that plain token: the Metamorph copy
+///   holds.
+/// - 24 to 26 (rulings 934-945, item 1): on that board before Fractured
+///   Identity, the actor's Metamorph copies the plain Green Cat the
+///   Mockingbird chose as its model, while the Bird remains: holds; after
+///   that Cat dies it still holds (the Mockingbird's own grant is no
+///   observation of its model); with the Metamorph's recorded copy and its
+///   live install both given the Mockingbird's grant it is refused.
+/// - 27 to 30 (item 2): label 5's Chariot game; Lightning Bolt kills the
+///   original Fractured Identity token, then Ocelot Pride copies the
+///   Chariot's output, the only eligible Elves that turn, into a distinct
+///   granted token, and no record names the Chariot's output as a copy
+///   source. The Metamorph taking the Pride's output holds while the
+///   Chariot's output remains, and, on another branch, after it dies too;
+///   there, with the Chariot trigger's final target row naming a crew Cat or
+///   the Mockingbird's entry application replaced, it is refused.
+///
+/// Every check runs and prints its verdict (thirty); the test fails at the
+/// end on any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round8_popular_inherited_grant() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let elves_def = card("Llanowar Elves");
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+    let cast_identity = |game: &GameState, spell: ObjectId| {
+        game.engine
+            .event_history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("the cast's published identity")
+    };
+    let marks = |game: &GameState, identity: crate::ids::StackItemId| {
+        (0..game.engine.event_history.len())
+            .filter_map(|at| match game.engine.event_history.get(at) {
+                Some(CommittedEvent::Targeted {
+                    target,
+                    targeting_stack_item,
+                    ..
+                }) if *targeting_stack_item == identity => Some((at, *target)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (board, [elves, bird, fractured]) = mockingbird_elves_v1(actor);
+    let applied = row_where(&board, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(bird.0))
+    });
+    let missing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+
+    // 1, 2: the publication.
+    let mut granted = board.clone();
+    let token = fractured_identity_token_v1(&mut granted, actor, fractured, bird, None);
+    assert!(
+        bird_granted_v1(&granted, token),
+        "the Elves token inherited the grant: a Bird with flying"
+    );
+    let publication = row_where(&granted, &|row| {
+        row["PublishedCastIdentityV1"]["receipt"]["spell"].as_u64() == Some(u64::from(fractured.0))
+    });
+    let printing = serde_json::to_value(granted.engine.event_history.get(publication).unwrap())
+        .unwrap()["PublishedCastIdentityV1"]["receipt"]["public_identity"]
+        .clone();
+    assert_eq!(
+        printing,
+        serde_json::json!({"Known": {"card_def": card("Fractured Identity")}}),
+        "Fractured Identity published its printing"
+    );
+    let other_printing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, publication, |row| {
+            row["PublishedCastIdentityV1"]["receipt"]["public_identity"]["Known"]["card_def"] =
+                elves_def.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Fractured Identity copied the opponent's Mockingbird: its publication",
+        &reanimated_v1(&granted, actor, token),
+        &[(
+            "Fractured Identity's publication naming Llanowar Elves as its printing",
+            other_printing,
+        )],
+    );
+
+    // 3, 4: a genuine retarget, then its target rows exchanged.
+    let mut retargeted = board.clone();
+    let moved = fractured_identity_token_v1(&mut retargeted, actor, fractured, elves, Some(bird));
+    let identity = cast_identity(&retargeted, fractured);
+    let rows = marks(&retargeted, identity);
+    let (Some(&(original, named_first)), Some(&(last, named_last))) = (rows.first(), rows.last())
+    else {
+        panic!("Fractured Identity's target rows: {rows:?}");
+    };
+    assert!(
+        bird_granted_v1(&retargeted, moved)
+            && original < last
+            && named_first == elves
+            && named_last == bird,
+        "the original target row names the plain Elves, the retarget row the Mockingbird: \
+         {rows:?}"
+    );
+    let exchanged: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, original, last);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection retargeted Fractured Identity from the plain Elves to the Mockingbird",
+        &reanimated_v1(&retargeted, actor, moved),
+        &[(
+            "Fractured Identity's first and last target rows exchanged, the last naming the \
+             plain Elves",
+            exchanged,
+        )],
+    );
+
+    // 5 to 8: Esika's Chariot copies the granted token.
+    let mut chariot_game = granted.clone();
+    let chariot = chariot_attack_copying_v1(&mut chariot_game, actor, token);
+    let copies: Vec<ObjectId> = token_copies_v1(&chariot_game, actor, elves_def)
+        .into_iter()
+        .filter(|&copy| copy != token)
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one Chariot copy: {copies:?}");
+    };
+    let copy = *copy;
+    let attack = row_where(&chariot_game, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(&chariot_game, attack, token);
+    let created = row_where(&chariot_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(copy.0))
+    });
+    let trigger = match chariot_game.engine.event_history.get(marker) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => *targeting_stack_item,
+        other => panic!("the Chariot trigger's target row: {other:?}"),
+    };
+    assert!(
+        attack < marker
+            && marker < created
+            && marks(&chariot_game, trigger).last() == Some(&(marker, token))
+            && bird_granted_v1(&chariot_game, copy)
+            && token_receipts_v1(&chariot_game).is_empty(),
+        "the attack, the trigger's final target row naming the granted token, then the distinct \
+         new token, a Bird with flying, with no receipt"
+    );
+    let cat = token_copies_v1(&chariot_game, actor, card("Green Cat Token"))[0];
+    let cat_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let link = live_link_v1(game, cat);
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["target"] = link.object.0.into();
+            row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+        })
+    };
+    let finished = reanimated_v1(&chariot_game, actor, copy);
+    let label = "Esika's Chariot copied the Fractured Identity token";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Chariot trigger's final target row naming a crew Green Cat token",
+                cat_target,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // 9: the copy's source departs before the Metamorph copies it.
+    let departed = continued_v1(&chariot_game, |game| {
+        let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(game, bolt, &[Target::Object(token)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(token).zone == Zone::Battlefield {
+            return Err("setup: the Fractured Identity token survived".into());
+        }
+        reanimate_metamorph_copying_v1(game, actor, copy);
+        Ok(())
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity token, then Lightning Bolt killed that \
+         token",
+        &departed,
+        &[],
+    );
+
+    // 10 to 14: Ocelot Pride copies the granted token at the end step.
+    let mut pride_game = granted.clone();
+    let pride_copy = pride_copying_v1(&mut pride_game, actor, token);
+    assert!(
+        bird_granted_v1(&pride_game, pride_copy) && token_receipts_v1(&pride_game).is_empty(),
+        "the Pride's copy is a Bird with flying, with no receipt"
+    );
+    let token_created = row_where(&pride_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(token.0))
+    });
+    let gain = (token_created..pride_game.engine.event_history.len())
+        .find(|&at| {
+            matches!(pride_game.engine.event_history.get(at),
+                Some(CommittedEvent::LifeGain { player, amount }) if *player == actor && *amount > 0)
+        })
+        .expect("the turn's life gain");
+    let no_gain: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, gain, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+    let created_cat: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, token_created, |row| {
+            row["CreateToken"]["token_def"] = card("Cat Token").into();
+        })
+    };
+    let finished = reanimated_v1(&pride_game, actor, pride_copy);
+    let label = "Ocelot Pride copied the Fractured Identity token at the end step";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the turn's only life gain replaced by an unrelated row",
+                no_gain,
+            ),
+            (
+                "the granted token's creation recorded as a Cat Token",
+                created_cat,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // 15: an unchanged plain copy.
+    let mut plain = board.clone();
+    let plain_token = fractured_identity_token_v1(&mut plain, actor, fractured, elves, None);
+    chariot_attack_copying_v1(&mut plain, actor, plain_token);
+    let plain_copies: Vec<ObjectId> = token_copies_v1(&plain, actor, elves_def)
+        .into_iter()
+        .filter(|&copy| copy != plain_token)
+        .collect();
+    let [plain_copy] = plain_copies.as_slice() else {
+        panic!("one Chariot copy of the plain token: {plain_copies:?}");
+    };
+    assert!(
+        !bird_granted_v1(&plain, plain_token) && !bird_granted_v1(&plain, *plain_copy),
+        "the plain token and its copy have no grant"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the plain Fractured Identity token",
+        &reanimated_v1(&plain, actor, *plain_copy),
+        &[],
+    );
+
+    // 16 to 21: Ocelot Pride copies a plain and a granted Elves token.
+    let killed = |game: &GameState, victim: ObjectId| {
+        continued_v1(game, |game| {
+            let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+            cast_v1(game, bolt, &[Target::Object(victim)]);
+            settle_choosing_v1(game, None);
+            if game.objects.get(victim).zone == Zone::Battlefield {
+                return Err("setup: the copy survived Lightning Bolt".into());
+            }
+            Ok(())
+        })
+    };
+    let mut mixed = board.clone();
+    let second = put(&mut mixed, actor, "Fractured Identity", Zone::Hand);
+    let plain_input = fractured_identity_token_v1(&mut mixed, actor, fractured, elves, None);
+    let granted_input = fractured_identity_token_v1(&mut mixed, actor, second, bird, None);
+    let copies = pride_copies_v1(&mut mixed, actor, &[plain_input, granted_input]);
+    let (granted_copies, plain_copies): (Vec<ObjectId>, Vec<ObjectId>) = copies
+        .iter()
+        .copied()
+        .partition(|&copy| bird_granted_v1(&mixed, copy));
+    let ([granted_copy], [plain_copy]) = (granted_copies.as_slice(), plain_copies.as_slice())
+    else {
+        panic!("one granted and one plain Pride copy: {copies:?}");
+    };
+    let (granted_copy, plain_copy) = (*granted_copy, *plain_copy);
+    assert!(
+        bird_granted_v1(&mixed, granted_input)
+            && !bird_granted_v1(&mixed, plain_input)
+            && ![plain_input, granted_input].contains(&granted_copy)
+            && ![plain_input, granted_input].contains(&plain_copy)
+            && token_receipts_v1(&mixed).is_empty(),
+        "two distinct new Elves tokens from the Pride, one a Bird with flying, one not, no receipt"
+    );
+    let cleared: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        altered
+            .eternal_v1
+            .as_mut()
+            .and_then(|eternal| {
+                eternal
+                    .c8b
+                    .copy_mods
+                    .iter_mut()
+                    .find(|(link, _)| link.object == granted_copy)
+            })
+            .expect("the granted copy's installed modifications")
+            .1
+            .creature_grant_v1 = Default::default();
+        altered
+    };
+    let finished = reanimated_v1(&mixed, actor, granted_copy);
+    let label =
+        "Ocelot Pride copied a plain and a granted Elves token; the Metamorph took the granted copy";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("the granted copy's live installed grant cleared", cleared),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    let departed = match &finished {
+        Ok(game) => killed(game, granted_copy),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{label}, which then died"),
+        &departed,
+        &[],
+    );
+    let finished = reanimated_v1(&mixed, actor, plain_copy);
+    let label =
+        "Ocelot Pride copied a plain and a granted Elves token; the Metamorph took the plain copy";
+    finished_verdicts_v1(&mut wrong, label, &finished, &[]);
+    let departed = match &finished {
+        Ok(game) => killed(game, plain_copy),
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!("{label}, which then died"),
+        &departed,
+        &[],
+    );
+
+    // 22, 23: a granted Green Cat token, then an ordinary one.
+    let cat_def = card("Green Cat Token");
+    let (cat_board, [ordinary, cat_bird, cat_fractured]) = mockingbird_cat_v1(actor);
+    let chariot_cat_copy = |game: &mut GameState, token: ObjectId| {
+        chariot_attack_copying_v1(game, actor, token);
+        let history = &game.engine.event_history;
+        let copy = (0..history.len())
+            .rev()
+            .find_map(|at| match history.get(at) {
+                Some(CommittedEvent::CreateToken {
+                    object,
+                    token_def,
+                    controller,
+                    ..
+                }) if *token_def == cat_def && *controller == actor => Some(*object),
+                _ => None,
+            })
+            .expect("the Chariot's copy");
+        assert!(
+            copy != token && token_receipts_v1(game).is_empty(),
+            "a distinct Chariot copy of the Green Cat token, with no receipt"
+        );
+        copy
+    };
+    let mut cat_granted = cat_board.clone();
+    let cat_token =
+        fractured_identity_token_v1(&mut cat_granted, actor, cat_fractured, cat_bird, None);
+    let cat_copy = chariot_cat_copy(&mut cat_granted, cat_token);
+    assert!(
+        cat_granted.objects.get(cat_token).card_def == cat_def
+            && bird_granted_v1(&cat_granted, cat_token)
+            && bird_granted_v1(&cat_granted, cat_copy),
+        "a granted Green Cat token and its Chariot copy, both Birds with flying"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity Green Cat token of the opponent's \
+         Mockingbird",
+        &reanimated_v1(&cat_granted, actor, cat_copy),
+        &[],
+    );
+    let mut cat_plain = cat_board.clone();
+    let ordinary_token =
+        fractured_identity_token_v1(&mut cat_plain, actor, cat_fractured, ordinary, None);
+    let ordinary_copy = chariot_cat_copy(&mut cat_plain, ordinary_token);
+    assert!(
+        !bird_granted_v1(&cat_plain, ordinary_token) && !bird_granted_v1(&cat_plain, ordinary_copy),
+        "the ordinary Green Cat token and its Chariot copy have no grant"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity token of the opponent's ordinary Green Cat",
+        &reanimated_v1(&cat_plain, actor, ordinary_copy),
+        &[],
+    );
+
+    // 24 to 26: the Mockingbird's own grant is no observation of its model.
+    let model_row = row_where(&cat_board, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(cat_bird.0))
+    });
+    let bird_entry = serde_json::to_value(cat_board.engine.event_history.get(model_row).unwrap())
+        .unwrap()["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+        .clone();
+    let model = ObjectId(
+        u32::try_from(bird_entry["donor"]["object"].as_u64().expect("the model")).unwrap(),
+    );
+    assert!(
+        model != ordinary
+            && model != cat_bird
+            && cat_board.objects.get(model).v4.is_token
+            && cat_board.objects.get(model).card_def == cat_def
+            && !bird_granted_v1(&cat_board, model)
+            && bird_granted_v1(&cat_board, cat_bird)
+            && bird_entry["donor"]["zone_change_count"].as_u64()
+                == Some(u64::from(cat_board.objects.get(model).zone_change_count)),
+        "the Mockingbird's model: the first Green Cat token, plain, at its live generation"
+    );
+    let metamorph_copy_of = |game: &GameState, donor: ObjectId| {
+        (0..game.engine.event_history.len())
+            .rev()
+            .find_map(|at| {
+                let row = serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap();
+                let copied = &row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"];
+                (copied["copy"]["copied"]["source"].as_u64() == Some(u64::from(donor.0))).then(
+                    || {
+                        let entrant = copied["entrant"]["source"].as_u64().unwrap();
+                        (at, ObjectId(u32::try_from(entrant).unwrap()))
+                    },
+                )
+            })
+            .expect("the Metamorph's copy record")
+    };
+    let model_copy = reanimated_v1(&cat_board, actor, model);
+    let label = "the actor's Metamorph copied the plain Green Cat the opponent's Mockingbird \
+                 chose as its model";
+    finished_verdicts_v1(&mut wrong, label, &model_copy, &[]);
+    let model_died = match &model_copy {
+        Ok(game) => {
+            let (_, metamorph) = metamorph_copy_of(game, model);
+            assert!(
+                metamorph != model
+                    && game.objects.get(metamorph).card_def == cat_def
+                    && !bird_granted_v1(game, metamorph)
+                    && !bird_granted_v1(game, model)
+                    && bird_granted_v1(game, cat_bird),
+                "a plain Metamorph copy of the plain model, the Bird still granted"
+            );
+            // Rulings 946-957, item 3: this continuation's own Bolt sequence,
+            // read at the first return after the Cat leaves, before idle is
+            // assumed or a panic classified. A retained refusal there is the
+            // verdict's reason.
+            let departure = |game: &GameState, after: &str| -> Result<(), String> {
+                let retained =
+                    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(game);
+                let abilities = crate::event::validate_copied_token_abilities_v1(game);
+                let checkpoint =
+                    crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(game);
+                println!(
+                    "label 25: the Cat left at the return of {after}: zone {:?}, retained check \
+                     {retained:?}, copied token abilities {abilities:?}, entry checkpoint in \
+                     flight {checkpoint}",
+                    game.objects.get(model).zone
+                );
+                retained.map_err(|error| {
+                    format!("the retained check refused the Cat's departure: {error}")
+                })
+            };
+            continued_v1(game, |game| {
+                let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+                add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+                cast_v1(game, bolt, &[Target::Object(model)]);
+                let mut departed = false;
+                for _ in 0..400 {
+                    let decision = engine::advance_until_decision(game);
+                    if game.objects.get(model).zone != Zone::Battlefield {
+                        departure(game, "an advance")?;
+                        departed = true;
+                        break;
+                    }
+                    if matches!(decision, Decision::Halted { .. }) {
+                        return Err(format!("setup: halted before the Cat left: {decision:?}"));
+                    }
+                    if let Err(error) = engine::step(game, first_answer_v1(&decision)) {
+                        return Err(format!("setup: {error}"));
+                    }
+                    if game.objects.get(model).zone != Zone::Battlefield {
+                        departure(game, "a step")?;
+                        departed = true;
+                        break;
+                    }
+                }
+                if !departed {
+                    return Err("setup: the Cat never left".into());
+                }
+                settle_choosing_v1(game, None);
+                if game.objects.get(model).zone == Zone::Battlefield
+                    || game.objects.get(cat_bird).zone != Zone::Battlefield
+                    || game.objects.get(metamorph).zone != Zone::Battlefield
+                {
+                    return Err(
+                        "setup: the Cat did not leave, or the Bird or Metamorph left".into(),
+                    );
+                }
+                Ok(())
+            })
+        }
+        Err(reason) => Err(format!("not reached: {reason}")),
+    };
+    let label = format!("{label}, which then died");
+    finished_verdicts_v1(&mut wrong, &label, &model_died, &[]);
+    // Rulings 946-957, items 1 and 2: the plain Cat's copy records no values
+    // (the menu keeps only nondefault ones); the edit gives the prepared and
+    // final Metamorph rows the same complete values, the Bird's own (the Cat's
+    // definition and face with exactly the grant and its subtype), and the
+    // live install those modifications. `installed_values_match` must accept
+    // it, so `validate_completed_copy` (true on the genuine game) is the check
+    // that refuses it.
+    let bird_values = bird_entry["values"].clone();
+    let mut grant_keys: Vec<&String> = bird_values["mods"]
+        .as_object()
+        .map(|mods| mods.keys().collect())
+        .unwrap_or_default();
+    grant_keys.sort();
+    assert!(
+        bird_values["card_def"].as_u64() == Some(u64::from(cat_def))
+            && bird_values["face_index"].as_u64() == Some(0)
+            && bird_values["copied_end_step_sacrifices_v1"].as_u64() == Some(0)
+            && bird_values["copied_nightmare_v1"].as_bool() == Some(false)
+            && bird_values["prototyped"].as_bool() == Some(false)
+            && grant_keys == ["added_subtypes", "creature_grant_v1"],
+        "the Bird's values: the Cat's definition and face with exactly the grant and its \
+         subtype: {bird_values}"
+    );
+    let metamorph_record = |game: &GameState, row: usize| match game.engine.event_history.get(row) {
+        Some(CommittedEvent::MeddlingMageEntryV1 { journal }) => match journal.as_ref() {
+            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1::MetamorphCopied {
+                entry_history_index,
+                entrant,
+                copy,
+            } => (*entry_history_index, *entrant, copy.clone()),
+            other => panic!("not a Metamorph copy record: {other:?}"),
+        },
+        other => panic!("not a Metamorph copy record: {other:?}"),
+    };
+    let with_grant = |game: &GameState| {
+        let (row, metamorph) = metamorph_copy_of(game, model);
+        let copy = serde_json::to_value(game.engine.event_history.get(row).unwrap()).unwrap()
+            ["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]
+            .clone();
+        let prepared =
+            usize::try_from(copy["prepared_at"].as_u64().expect("the prepared receipt")).unwrap();
+        let prepared_copy = serde_json::to_value(game.engine.event_history.get(prepared).unwrap())
+            .unwrap()["MeddlingMageEntryV1"]["journal"]["NoncastCopyPrepared"]["copy"]
+            .clone();
+        assert!(
+            copy["values"].is_null()
+                && prepared_copy == copy
+                && metamorph_record(game, row).0 == prepared + 1
+                && row == prepared + 2,
+            "the genuine plain copy: the prepared and final rows equal, without values, around \
+             the entry: {copy}"
+        );
+        let mut altered = with_history_row_v1(game, prepared, |prepared_row| {
+            prepared_row["MeddlingMageEntryV1"]["journal"]["NoncastCopyPrepared"]["copy"]
+                ["values"] = bird_values.clone();
+        });
+        altered = with_history_row_v1(&altered, row, |final_row| {
+            final_row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                bird_values.clone();
+        });
+        let installed: crate::eternal_cube_c8b_v1::C8bCopyModsV1 =
+            serde_json::from_value(bird_values["mods"].clone()).unwrap();
+        let link = live_link_v1(&altered, metamorph);
+        let c8b = &mut altered.eternal_v1.as_mut().expect("the eternal state").c8b;
+        match c8b.copy_mods.iter_mut().find(|(host, _)| *host == link) {
+            Some(entry) => entry.1 = installed,
+            None => c8b.copy_mods.push((link, installed)),
+        }
+        (altered, row)
+    };
+    let given_label = format!(
+        "{label}: the Metamorph's recorded copy and its live install given the Mockingbird's grant"
+    );
+    match &model_died {
+        Ok(game) => {
+            let (altered, row) = with_grant(game);
+            let (entry, _, genuine) = metamorph_record(game, row);
+            let (altered_entry, entrant, granted) = metamorph_record(&altered, row);
+            let genuine_valid =
+                crate::copy_entry_v1::validate_completed_copy(game, &genuine, entry);
+            let installed =
+                crate::copy_entry_v1::installed_values_match(&altered, entrant, &granted);
+            let altered_valid =
+                crate::copy_entry_v1::validate_completed_copy(&altered, &granted, altered_entry);
+            println!(
+                "label 26: validate_completed_copy genuine {genuine_valid}, altered \
+                 {altered_valid}; installed_values_match altered {installed}"
+            );
+            if genuine_valid && installed && !altered_valid && altered_entry == entry {
+                verdict_v1(&mut wrong, &given_label, &altered, true);
+            } else {
+                let line = format!(
+                    "WRONG {given_label}: not isolated: validate_completed_copy genuine \
+                     {genuine_valid}, altered {altered_valid}; installed_values_match altered \
+                     {installed}"
+                );
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+        Err(reason) => {
+            let line = format!("WRONG {given_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+
+    // 27 to 30: a departed Chariot intermediate copied by Ocelot Pride.
+    let names_as_source = |game: &GameState, object: ObjectId| {
+        game.engine.event_history.iter().any(|event| {
+            let row = serde_json::to_value(event).unwrap();
+            let journal = &row["CopyEntryProvenanceV1"]["journal"];
+            ["EntryCopyApplied", "TokenCopyCreated"]
+                .iter()
+                .any(|kind| journal[kind]["donor"]["object"].as_u64() == Some(u64::from(object.0)))
+                || journal["SaheeliApplied"]["model"]["object"].as_u64()
+                    == Some(u64::from(object.0))
+                || row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]
+                    ["source"]
+                    .as_u64()
+                    == Some(u64::from(object.0))
+        })
+    };
+    let mut relay = chariot_game.clone();
+    let bolt = put(&mut relay, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut relay, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut relay, bolt, &[Target::Object(token)]);
+    settle_choosing_v1(&mut relay, None);
+    assert_ne!(
+        relay.objects.get(token).zone,
+        Zone::Battlefield,
+        "the original Fractured Identity token died"
+    );
+    let relayed = pride_copying_v1(&mut relay, actor, copy);
+    assert!(
+        relayed != copy
+            && relayed != token
+            && bird_granted_v1(&relay, relayed)
+            && bird_granted_v1(&relay, copy)
+            && token_receipts_v1(&relay).is_empty()
+            && !names_as_source(&relay, copy),
+        "the Pride's distinct granted output; no record names the Chariot's output as a source"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Chariot's output after the first source died; the Metamorph \
+         took the Pride's output",
+        &reanimated_v1(&relay, actor, relayed),
+        &[],
+    );
+    let gone = continued_v1(&relay, |game| {
+        let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(game, bolt, &[Target::Object(copy)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(copy).zone == Zone::Battlefield || names_as_source(game, copy) {
+            return Err("setup: the Chariot's output survived or is named as a source".into());
+        }
+        reanimate_metamorph_copying_v1(game, actor, relayed);
+        Ok(())
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "Ocelot Pride copied the Chariot's output after the first source died; that output died \
+         too, then the Metamorph took the Pride's output",
+        &gone,
+        &[
+            (
+                "the Chariot trigger's final target row naming a crew Green Cat token",
+                cat_target,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// As `pride_copying_v1`, for `inputs`, tokens of one definition that
+/// entered the same turn: asserts each was created after that turn's
+/// upkeep, then the end step, the Pride's Cat, and each new copy after it;
+/// returns the new tokens of that definition, one per input.
+#[cfg(feature = "popular-202612-fixtures")]
+fn pride_copies_v1(state: &mut GameState, actor: PlayerId, inputs: &[ObjectId]) -> Vec<ObjectId> {
+    let definition = state.objects.get(inputs[0]).card_def;
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let before = token_copies_v1(state, actor, definition);
+    put(state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..9 {
+        put(state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    crate::event::propose_and_commit(state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let copies: Vec<ObjectId> = token_copies_v1(state, actor, definition)
+        .into_iter()
+        .filter(|copy| !before.contains(copy))
+        .collect();
+    let history = &state.engine.event_history;
+    let created = |object: ObjectId| {
+        (0..history.len())
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CreateToken { object: made, .. }) if *made == object
+                )
+            })
+            .expect("the creation")
+    };
+    let made: Vec<usize> = inputs.iter().map(|&input| created(input)).collect();
+    let (first, last) = (made.iter().min().copied(), made.iter().max().copied());
+    let (Some(first), Some(last)) = (first, last) else {
+        panic!("no inputs");
+    };
+    let upkeep = (0..first)
+        .rev()
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the turn's upkeep");
+    let end_step = (last..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the actor's end step");
+    let cat = (end_step..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                if *token_def == cat_def && *controller == actor)
+        })
+        .expect("the Pride's Cat");
+    assert!(
+        copies.len() == inputs.len()
+            && upkeep < first
+            && !(first..end_step)
+                .any(|at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+            && end_step < cat
+            && copies.iter().all(|&copy| created(copy) > cat),
+        "inputs created at {made:?} after the upkeep {upkeep}, the end step {end_step}, the \
+         Pride's Cat {cat}, then the copies {copies:?}"
+    );
+    copies
+}
+
+/// Rulings 918-933, item 3: the opponent casts Esika's Chariot, whose entry
+/// trigger makes two Green Cat tokens, then Mockingbird, which enters as a
+/// copy of the first (a Green Cat, a Bird with flying); the game plays on to
+/// `actor`'s next main phase, Fractured Identity in hand. Returns the game,
+/// the other (ordinary) Green Cat token, the Mockingbird and Fractured
+/// Identity.
+#[cfg(feature = "popular-202612-fixtures")]
+fn mockingbird_cat_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let cat_def = crate::card_def::card_id_by_name("Green Cat Token").unwrap();
+    let mut state = ready_v1(actor);
+    let chariot = put(&mut state, opponent, "Esika's Chariot", Zone::Hand);
+    let bird = put(&mut state, opponent, "Mockingbird", Zone::Hand);
+    let fractured = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == opponent && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(
+        &mut state,
+        opponent,
+        &[(ManaColor::G, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(&mut state, chariot, &[]);
+    settle_choosing_v1(&mut state, None);
+    let cats = token_copies_v1(&state, opponent, cat_def);
+    let [model, ordinary] = cats.as_slice() else {
+        panic!("the Chariot's two Green Cat tokens: {cats:?}");
+    };
+    let (model, ordinary) = (*model, *ordinary);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+    cast_v1(&mut state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == model)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get() && state.objects.get(bird).card_def == cat_def && bird_granted_v1(&state, bird),
+        "the opponent's Mockingbird entered as its Green Cat token, a Bird with flying"
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    (state, [ordinary, bird, fractured])
+}

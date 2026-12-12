@@ -660,8 +660,11 @@ pub(crate) fn validate_retained_abilities(state: &GameState) -> Result<(), Strin
         if !cfg!(feature = "eternal-fixtures") {
             return Err("copy-producer ability receipt is invalid without eternal fixtures".into());
         }
+        // The published ability may still be on the stack or resolving (the
+        // live rows below); no other live claim may hold its identity.
         if publication.item.0 == 0
             || publication.item.0 > state.engine.next_stack_item_id
+            || claimed_off_the_stack(state, publication.item)
             || !ability_publication_evidence_matches(state, at, publication)
             || ability_publication_collides_in_history(state, publication, at)
             || publications
@@ -1107,7 +1110,7 @@ pub(crate) fn validate_ability_countered_receipt(
     kind: &CounteredAbilityKindV1,
 ) -> bool {
     if at >= state.engine.event_history.len()
-        || !stack_item_in_bounds(state, stack_item)
+        || !stack_item_in_bounds(state, stack_item, None)
         || stack_item_collides_in_history(state, stack_item, at, true)
     {
         return false;
@@ -1694,7 +1697,11 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
     )
 }
 
-fn zone_and_zcc_from(
+/// Reconstruct the zone and generation before history index `start`.
+/// Draws, zone changes and validated casts each move the object once.
+/// A pending cast has moved to the stack. Either rollback record covers
+/// both moves of an aborted cast. Phasing preserves the incarnation.
+pub(crate) fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
     start: usize,
@@ -1911,13 +1918,53 @@ fn face_after_transforms_between(
     Some(face)
 }
 
-fn stack_item_in_bounds(state: &GameState, stack_item: crate::ids::StackItemId) -> bool {
+/// Whether a live object that is neither a stack row nor a resolving item
+/// claims `stack_item`: an activation being announced (or the announcement a
+/// special action left, `spellbench_neutral_v1.pending_activation`), or a
+/// spell whose copy choice suspended its resolution. Such a claim is never
+/// a resolved ability's or a published one's (review of PR #1173, findings
+/// 2 at 6a3156f91 and 8e79bfd27).
+fn claimed_off_the_stack(state: &GameState, stack_item: crate::ids::StackItemId) -> bool {
+    let engine = &state.engine;
+    engine
+        .spellbench_neutral_v1
+        .pending_activation
+        .as_ref()
+        .is_some_and(|row| row.v4.stack_item_id == stack_item)
+        || engine
+            .pending_spell_copy
+            .as_ref()
+            .is_some_and(|copy| copy.resolving_stack_item == stack_item)
+}
+
+/// `stack_item` is an identity the allocator issued that no live object
+/// holds (review of PR #1173, finding 2): no stack row, no activation being
+/// announced (or the announcement a special action left), no spell whose
+/// resolution a copy choice suspended, and no resolving item, unless that
+/// item is an ability of the record's own `producer` (its record may be
+/// written while it resolves).
+fn stack_item_in_bounds(
+    state: &GameState,
+    stack_item: crate::ids::StackItemId,
+    producer: Option<ObjectId>,
+) -> bool {
+    let engine = &state.engine;
     stack_item.0 > 0
-        && stack_item.0 <= state.engine.next_stack_item_id
+        && stack_item.0 <= engine.next_stack_item_id
         && !state
             .stack
             .iter()
             .any(|row| row.v4.stack_item_id == stack_item)
+        && !claimed_off_the_stack(state, stack_item)
+        && engine.pending_effect.as_ref().is_none_or(|pending| {
+            let row = &pending.resolving_item;
+            row.v4.stack_item_id != stack_item
+                || (producer == Some(row.source)
+                    && matches!(
+                        row.kind,
+                        StackItemKind::ActivatedAbility | StackItemKind::TriggeredAbility
+                    ))
+        })
 }
 
 fn event_uses_stack_item(
@@ -1960,6 +2007,68 @@ fn event_uses_stack_item(
         event::CommittedEvent::CopiedTokenSacrificePublishedV1 { item, .. } => {
             item.v4.stack_item_id == stack_item
         }
+        // Records that name a stack object by its own identity (review of
+        // PR #1173, finding 2): a spell copy's creation and cessation, a
+        // Prepare copy's cessation, a physical spell's resolution-time cost
+        // offer, a cast's chosen route, a virtual extra-turn copy, and the
+        // resolution or activation records of other cards' spells and
+        // abilities. None is written for an ability this module records
+        // (Saheeli's -2, Absorbing Man's trigger, a token-copy trigger, a
+        // land animation, a countered Springheart Nantuko landfall or a copy
+        // producer's publication), so a match is another object's identity.
+        // References are not matched: a copy's recorded parent
+        // (`SpellCopyCreatedV1::origin`) names a stack object it does not own.
+        event::CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+        | event::CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. }
+        | event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+        | event::CommittedEvent::SphinxLoreCastSelectedV1 { stack_item_id, .. }
+        | event::CommittedEvent::OmniscienceCastSelectedV1 { stack_item_id, .. }
+        | event::CommittedEvent::ExtraTurnVirtualCeasedV1 { stack_item_id, .. }
+        | event::CommittedEvent::SourcePowerActivationFinishedV1 { stack_item_id }
+        | event::CommittedEvent::AuthorityEntryCompletedV1 { stack_item_id, .. }
+        | event::CommittedEvent::AuthorityEntryOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::WildwoodTriggerResolvingV1 { stack_item_id }
+        | event::CommittedEvent::WildwoodTriggerOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::WildwoodTriggerClosedV1 { stack_item_id, .. }
+        | event::CommittedEvent::CerberusOperationV1 { stack_item_id, .. }
+        | event::CommittedEvent::CerberusCompletedV1 { stack_item_id, .. }
+        | event::CommittedEvent::LibrarianActivationFinishedV1 { stack_item_id, .. }
+        | event::CommittedEvent::BanishingFinishedV1 { stack_item_id }
+        | event::CommittedEvent::NivMizzetVisionaryTriggerStackedV1 { stack_item_id, .. }
+        | event::CommittedEvent::GreatwurmFinishedV1 { stack_item_id }
+        | event::CommittedEvent::FiendArtisanSearchStartedV1 { stack_item_id, .. }
+        | event::CommittedEvent::FiendArtisanSearchFinishedV1 { stack_item_id }
+        | event::CommittedEvent::GenesisWaveFinishedV1 { stack_item_id, .. } => {
+            *stack_item_id == stack_item
+        }
+        // An archived resolution-time cost offer keeps its spell's identity
+        // twice, in the record and in the row it kept; the engine reads
+        // either (`native_optional_cost_offers_v1`), so both are owners
+        // (review of PR #1173 at 8e79bfd27, finding 3).
+        event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+            stack_item_id,
+            item,
+        } => *stack_item_id == stack_item || item.v4.stack_item_id == stack_item,
+        event::CommittedEvent::PrivateKeepOneLibraryConsumedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::PrivateKeepOneRaidSkippedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::ExilePlaySelectionCapturedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::ExilePlaySelectionConsumedV1 {
+            resolving_stack_item,
+            ..
+        }
+        | event::CommittedEvent::StrongboxRaidSkippedV1 {
+            resolving_stack_item,
+            ..
+        } => *resolving_stack_item == stack_item,
         event::CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
             MageJournal::VialPaid { item, .. } => *item == stack_item,
             MageJournal::NoncastCopyPrepared { copy }
@@ -2034,8 +2143,16 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
     })
 }
 
+/// The checks of an Absorbing Man copy record at `at` that read the record
+/// and its own history only, never another copy's provenance (round 7 of
+/// PR #1173, the lead's corrections of 20:58Z): its identity in bounds and
+/// unshared, a known copied definition on a face it has, its host an
+/// Absorbing Man that had the copied definition, host
+/// and donor on the battlefield there, its targets ending on the donor
+/// within the turn, and, while the host is unchanged and unexpired, the
+/// live copy. `validate_absorbing_provenance` adds the donor's binding.
 #[allow(clippy::too_many_arguments)]
-fn validate_absorbing_provenance(
+fn absorbing_application_direct_v1(
     state: &GameState,
     at: usize,
     host: ObjectLinkV4,
@@ -2043,13 +2160,15 @@ fn validate_absorbing_provenance(
     until_turn_of: PlayerId,
     card_def: u16,
     face_index: u8,
-    added_artifact: bool,
     stack_item: crate::ids::StackItemId,
-    depth: u8,
 ) -> bool {
-    if depth > 8
-        || host.object == donor.object
-        || !stack_item_in_bounds(state, stack_item)
+    if host.object == donor.object
+        || !crate::card_def::CARD_DEFS
+            .get(usize::from(card_def))
+            .is_some_and(|copied| {
+                face_index == 0 || (face_index == 1 && copied.transform_face.is_some())
+            })
+        || !stack_item_in_bounds(state, stack_item, Some(host.object))
         || stack_item_collides_in_history(state, stack_item, at, true)
         || !link_had_name(state, host, crate::eternal_cube_c8c_v1::ABSORBING_MAN)
         || zone_and_zcc_at(state, host.object, at)
@@ -2116,22 +2235,6 @@ fn validate_absorbing_provenance(
     {
         return false;
     }
-    // Enforce monotonic stack-item allocation order against spell casts before
-    // the trigger went on the stack and after it resolved.
-    for (cast_idx, ev) in history.iter().enumerate() {
-        let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
-            continue;
-        };
-        if cast_idx < first_target_at && receipt.stack_item_id >= stack_item {
-            return false;
-        }
-        if cast_idx > at && receipt.stack_item_id <= stack_item {
-            return false;
-        }
-    }
-    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
-        return false;
-    }
     let Some(live) = state.objects.try_get(host.object) else {
         return false;
     };
@@ -2141,6 +2244,45 @@ fn validate_absorbing_provenance(
         && !has_player_upkeep_between(state, until_turn_of, at + 1, history.len())
         && !crate::eternal_cube_c8c_v1::active_copy(state, host.object)
     {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_absorbing_provenance(
+    state: &GameState,
+    at: usize,
+    host: ObjectLinkV4,
+    donor: ObjectLinkV4,
+    until_turn_of: PlayerId,
+    card_def: u16,
+    face_index: u8,
+    added_artifact: bool,
+    stack_item: crate::ids::StackItemId,
+    depth: u8,
+) -> bool {
+    if depth > 8
+        || !absorbing_application_direct_v1(
+            state,
+            at,
+            host,
+            donor,
+            until_turn_of,
+            card_def,
+            face_index,
+            stack_item,
+        )
+    {
+        return false;
+    }
+    // The trigger is placed in time by its `Targeted` records and this
+    // record, never by its `StackItemId` number: a B21 rebuild renumbers
+    // stack identities consistently but may reverse their order (#1151).
+    // Casts published before its first target or after it resolved are
+    // ordered by their history positions alone, and none shares its
+    // identity (`stack_item_collides_in_history`).
+    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
         return false;
     }
     authenticated_mods_for_link(state, donor, at, depth + 1)
@@ -2243,7 +2385,7 @@ fn donor_def_and_face_match(
     }
     // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
     // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy.
-    if let Some((entry_at, entry_values)) = history.iter().enumerate().rev().find_map(|(i, ev)| {
+    let entry = history.iter().enumerate().rev().find_map(|(i, ev)| {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             return None;
         };
@@ -2251,7 +2393,8 @@ fn donor_def_and_face_match(
             return None;
         };
         (*host == donor).then_some((i, values))
-    }) {
+    });
+    if let Some((entry_at, entry_values)) = entry {
         if entry_values.card_def != card_def
             || face_after_transforms_between(
                 state,
@@ -2268,33 +2411,65 @@ fn donor_def_and_face_match(
         return false;
     };
     if live.v4.is_token {
-        if let Some((tok_create_at, tok_values)) =
-            history.iter().enumerate().rev().find_map(|(_, ev)| {
-                let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
-                    return None;
-                };
-                let ProvenanceV1::TokenCopyCreated {
-                    token,
-                    create_at,
-                    values,
-                    ..
-                } = journal.as_ref()
-                else {
-                    return None;
-                };
-                (*token == donor).then_some((*create_at, values))
-            })
-        {
-            if tok_values.card_def != card_def
-                || face_after_transforms_between(
-                    state,
-                    donor.object,
-                    tok_values.face_index,
-                    tok_create_at + 1,
-                    at,
-                ) != Some(face_index)
-            {
+        // A receipt is found by its token's object over the complete
+        // history (`token_copy_receipt_of_v1`). One naming the object under
+        // another generation contradicts the token (the writer records
+        // generation 0), so it is refused, not passed over as if the token
+        // had no receipt (reviews of PR #1173 at 12afcb5ff, finding 1, and
+        // edfd38332, finding 3).
+        let Some(receipt_at) = token_copy_receipt_of_v1(state, donor.object, at) else {
+            return false;
+        };
+        if let Some((tok, tok_create_at, tok_values)) = receipt_at.and_then(
+            |receipt_at| match state.engine.event_history.get(receipt_at) {
+                Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => {
+                    match journal.as_ref() {
+                        ProvenanceV1::TokenCopyCreated {
+                            token,
+                            create_at,
+                            values,
+                            ..
+                        } => Some((*token, *create_at, values)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        ) {
+            // A saved creation index at or past `at` is refused before the
+            // window below is built, so it never overflows.
+            if tok != donor || tok_create_at >= at {
                 return false;
+            }
+            match entry {
+                // An as-enters copy (a Phantasmal Image token) followed the
+                // creation: the receipt, written before it, describes the
+                // creation, and the entry application bound above describes
+                // the values in use (round 7 of PR #1173, ruling of 22:21Z).
+                Some((entry_at, _)) => {
+                    if receipt_at.is_none_or(|receipt_at| receipt_at >= entry_at)
+                        || !matches!(
+                            state.engine.event_history.get(tok_create_at),
+                            Some(event::CommittedEvent::CreateToken { object, token_def, .. })
+                                if *object == donor.object && *token_def == tok_values.card_def
+                        )
+                    {
+                        return false;
+                    }
+                }
+                None => {
+                    if tok_values.card_def != card_def
+                        || face_after_transforms_between(
+                            state,
+                            donor.object,
+                            tok_values.face_index,
+                            tok_create_at + 1,
+                            at,
+                        ) != Some(face_index)
+                    {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -2327,8 +2502,19 @@ fn donor_def_and_face_match(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_saheeli_provenance(
+/// The checks of a Saheeli, Sublime Artificer -2 record at `saheeli_at`
+/// that read the record and its own history only, never another copy's
+/// provenance (round 7 of PR #1173, the lead's corrections of 20:58Z): its
+/// identity in bounds and unshared, its source a loyalty ability of Saheeli on
+/// the battlefield owned by her live owner, an artifact-adding copy of
+/// structurally possible values (`token_copy_values_structurally_valid_v1`:
+/// definition, face, modifications, prototype) onto a host that had the
+/// copied definition, host and model on the battlefield there, one
+/// activation of that Saheeli per turn, its exact ordered host and model
+/// target pair by her controller within the turn, sorcery timing, and,
+/// while that turn lasts, Saheeli's recorded use of the ability.
+/// `validate_saheeli_provenance` adds the model's binding.
+fn saheeli_application_direct_v1(
     state: &GameState,
     saheeli_at: usize,
     source: AbilitySourceContractV4,
@@ -2336,12 +2522,15 @@ fn validate_saheeli_provenance(
     host: ObjectLinkV4,
     model: ObjectLinkV4,
     values: &CopiableValuesV1,
-    depth: u8,
 ) -> bool {
-    if depth > 8
-        || host.object == model.object
+    if host.object == model.object
+        || source.zone != crate::state::Zone::Battlefield
+        || state
+            .objects
+            .try_get(source.source)
+            .is_none_or(|live| live.owner != source.owner)
         || !values.mods.added_artifact
-        || !stack_item_in_bounds(state, stack_item)
+        || !stack_item_in_bounds(state, stack_item, Some(source.source))
         || stack_item_collides_in_history(state, stack_item, saheeli_at, true)
         || card_id_by_name(crate::eternal_cube_c8b_v1::SAHEELI) != Some(source.card_def)
         || zone_and_zcc_at(state, host.object, saheeli_at)
@@ -2357,10 +2546,9 @@ fn validate_saheeli_provenance(
     {
         return false;
     }
-    let Some(def) = crate::card_def::CARD_DEFS.get(usize::from(values.card_def)) else {
-        return false;
-    };
-    if !copy_mods_structurally_valid(def, values.face_index, &values.mods) {
+    // A known definition, its face, modifications and prototype as the
+    // writer can record them (round 7, ruling of 21:19Z).
+    if !token_copy_values_structurally_valid_v1(values) {
         return false;
     }
     // Planeswalker loyalty abilities can be activated at most once per turn per
@@ -2455,35 +2643,77 @@ fn validate_saheeli_provenance(
     {
         return false;
     }
-    // Enforce monotonic stack-item allocation order against all spell casts,
-    // and enforce sorcery-speed timing (CR 606.3: Saheeli's loyalty ability
-    // cannot be activated while a cast spell is still on the stack).
-    for (cast_idx, ev) in state.engine.event_history.iter().enumerate() {
+    // The activation's place among the casts is its first `Targeted` record
+    // in history, never its `StackItemId` number: a B21 rebuild renumbers
+    // stack identities consistently but may reverse their order (#1151).
+    // Casts published after that record came later; none shares the
+    // activation's identity (`stack_item_collides_in_history`). Every cast
+    // published before it had left the stack by then: sorcery-speed timing
+    // (CR 606.3: Saheeli's loyalty ability cannot be activated while a cast
+    // spell is still on the stack). A spell leaves by its card's move off the
+    // stack; a Prepare copy, cast from exile, ceases with no move and records
+    // its departure by its own cast identity (`PrepareCopyCeasedV1`).
+    for (cast_idx, ev) in state.engine.event_history[..first_target_at]
+        .iter()
+        .enumerate()
+    {
         let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
             continue;
         };
-        if cast_idx < first_target_at {
-            if receipt.stack_item_id >= stack_item {
-                return false;
-            }
-            let spell_left_before = state.engine.event_history[cast_idx + 1..first_target_at]
-                .iter()
-                .any(|later| {
-                    matches!(
-                        later,
-                        event::CommittedEvent::ZoneChange {
-                            object,
-                            from: crate::state::Zone::Stack,
-                            ..
-                        } if *object == receipt.spell
-                    )
-                });
-            if !spell_left_before {
-                return false;
-            }
-        } else if cast_idx > first_target_at && receipt.stack_item_id <= stack_item {
+        let spell_left_before = state.engine.event_history[cast_idx + 1..first_target_at]
+            .iter()
+            .any(|later| match later {
+                event::CommittedEvent::ZoneChange {
+                    object,
+                    from: crate::state::Zone::Stack,
+                    ..
+                } => *object == receipt.spell,
+                event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                    *stack_item_id == receipt.stack_item_id
+                }
+                _ => false,
+            });
+        if !spell_left_before {
             return false;
         }
+    }
+    // Same-turn live activation check on Saheeli herself.
+    if !has_upkeep_between(state, saheeli_at + 1, state.engine.event_history.len())
+        && state.step != crate::state::Step::Untap
+    {
+        if let Some(saheeli_live) = state.objects.try_get(source.source) {
+            if saheeli_live.zone == crate::state::Zone::Battlefield
+                && saheeli_live.zone_change_count == source.zone_change_count
+                && !saheeli_live.v4.ability_uses_this_turn.iter().any(|entry| {
+                    entry.ability_kind == crate::state::AbilityKindV4::Activated
+                        && entry.ability_index == 0
+                        && entry.uses > 0
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_saheeli_provenance(
+    state: &GameState,
+    saheeli_at: usize,
+    source: AbilitySourceContractV4,
+    stack_item: crate::ids::StackItemId,
+    host: ObjectLinkV4,
+    model: ObjectLinkV4,
+    values: &CopiableValuesV1,
+    depth: u8,
+) -> bool {
+    if depth > 8
+        || !saheeli_application_direct_v1(
+            state, saheeli_at, source, stack_item, host, model, values,
+        )
+    {
+        return false;
     }
     // Bind `values` to `model` at `saheeli_at`.
     if !donor_def_and_face_match(
@@ -2503,23 +2733,6 @@ fn validate_saheeli_provenance(
     expected_mods.added_artifact = true;
     if values.mods != expected_mods {
         return false;
-    }
-    // Same-turn live activation check on Saheeli herself.
-    if !has_upkeep_between(state, saheeli_at + 1, state.engine.event_history.len())
-        && state.step != crate::state::Step::Untap
-    {
-        if let Some(saheeli_live) = state.objects.try_get(source.source) {
-            if saheeli_live.zone == crate::state::Zone::Battlefield
-                && saheeli_live.zone_change_count == source.zone_change_count
-                && !saheeli_live.v4.ability_uses_this_turn.iter().any(|entry| {
-                    entry.ability_kind == crate::state::AbilityKindV4::Activated
-                        && entry.ability_index == 0
-                        && entry.uses > 0
-                })
-            {
-                return false;
-            }
-        }
     }
     let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
         live.zone == crate::state::Zone::Battlefield
@@ -2742,6 +2955,2422 @@ fn spider_man_mods() -> C8bCopyModsV1 {
     mods
 }
 
+/// The receipt of the token `object` used at history index `use_at`,
+/// searched over the complete history (review of PR #1173 at edfd38332,
+/// finding 3): `Some(None)` when no `TokenCopyCreated` record names the
+/// object (an ordinary token), `Some(Some(at))` when exactly one does and it
+/// precedes the use, and None when two do or the one does not precede the
+/// use, so a late or second receipt never falls through to the ordinary
+/// token default. The receipt's own creation precedes it
+/// (`token_copy_receipt_owns_its_creation_v1`).
+fn token_copy_receipt_of_v1(
+    state: &GameState,
+    object: ObjectId,
+    use_at: usize,
+) -> Option<Option<usize>> {
+    let mut receipts = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::TokenCopyCreated { token, .. } if token.object == object
+                    )
+            )
+        })
+        .map(|(at, _)| at);
+    match (receipts.next(), receipts.next()) {
+        (None, _) => Some(None),
+        (Some(at), None) if at < use_at => Some(Some(at)),
+        _ => None,
+    }
+}
+
+/// A `TokenCopyCreated` record at `at` binds its own creation (review of PR
+/// #1173 at 873dfc8af): its token is new (generation 0), the creation it
+/// names is a `CreateToken` of that object, with the copied definition,
+/// under the producer's controller, before the record, and no other record
+/// names the same token or the same creation.
+fn token_copy_receipt_owns_its_creation_v1(
+    state: &GameState,
+    at: usize,
+    token: ObjectLinkV4,
+    create_at: usize,
+    values: &CopiableValuesV1,
+    producer: &AbilitySourceContractV4,
+) -> bool {
+    let history = &state.engine.event_history;
+    token.zone_change_count == 0
+        && create_at < at
+        && matches!(
+            history.get(create_at),
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object
+                && *token_def == values.card_def
+                && *controller == producer.controller
+        )
+        && !history.iter().enumerate().any(|(i, other)| {
+            i != at
+                && matches!(
+                    other,
+                    event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                        if matches!(
+                            journal.as_ref(),
+                            ProvenanceV1::TokenCopyCreated {
+                                token: other_token,
+                                create_at: other_create,
+                                ..
+                            } if other_token.object == token.object || *other_create == create_at
+                        )
+                )
+        })
+}
+
+/// The history positions of the creation batch that the `TokenCopyCreated`
+/// record at `at` belongs to (reviews of PR #1173 at 8e79bfd27 and
+/// 873dfc8af): the contiguous run of records around `at` with its producer,
+/// donor and identity. `eternal_cube_c8b_v1::create_token_copy` commits the
+/// whole batch (a power of two under Elspeth, Storm Slayer), then writes one
+/// receipt per creation in creation order, so the run is the batch only when
+/// every creation precedes the run's first receipt, the creations strictly
+/// increase at every adjacent pair of receipts across the whole run, and
+/// every other member binds its own creation
+/// (`token_copy_receipt_owns_its_creation_v1`, not a recursive provenance
+/// check). One resolution commits the whole batch, so no cast, upkeep or end
+/// step and no permanent entering the battlefield lies between its earliest
+/// creation (or the earliest replacement request a creation records) and
+/// its first receipt (review of PR #1173 at 12afcb5ff: a claimed batch
+/// across separate resolutions is a recorded contradiction). Batches of any
+/// size. None when the run is not a batch.
+fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<usize>> {
+    let history = &state.engine.event_history;
+    let receipt = |k: usize| match history.get(k) {
+        Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => match journal.as_ref() {
+            ProvenanceV1::TokenCopyCreated {
+                token,
+                create_at,
+                producer,
+                donor,
+                values,
+                stack_item,
+            } => Some((*token, *create_at, producer, donor, values, *stack_item)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (_, _, producer, donor, selected, stack_item) = receipt(at)?;
+    let member = |k: usize| {
+        receipt(k).filter(|&(_, _, p, d, _, s)| p == producer && d == donor && s == stack_item)
+    };
+    let first = (0..at)
+        .rev()
+        .find(|&k| member(k).is_none())
+        .map_or(0, |k| k + 1);
+    let end = (at + 1..history.len())
+        .find(|&k| member(k).is_none())
+        .unwrap_or(history.len());
+    let mut previous: Option<usize> = None;
+    let mut earliest = first;
+    for k in first..end {
+        let (token, create_at, _, _, values, _) = member(k)?;
+        // `eternal_cube_c8b_v1::create_token_copy` stages one set of
+        // modifications, one prototype flag and one token initialization
+        // for the whole batch (round 7 of PR #1173, finding 5): those values
+        // are the selected receipt's on every member. Its definition and
+        // face are each member's own, checked structurally.
+        if create_at >= first
+            || previous.is_some_and(|previous| previous >= create_at)
+            || !token_copy_values_structurally_valid_v1(values)
+            || values.mods != selected.mods
+            || values.prototyped != selected.prototyped
+            || values.copied_end_step_sacrifices_v1 != selected.copied_end_step_sacrifices_v1
+            || values.copied_nightmare_v1 != selected.copied_nightmare_v1
+            || (k != at
+                && !token_copy_receipt_owns_its_creation_v1(
+                    state, k, token, create_at, values, producer,
+                ))
+        {
+            return None;
+        }
+        previous = Some(create_at);
+        earliest = earliest.min(create_at);
+        if let Some(event::CommittedEvent::CreateToken {
+            replacement_input_v48,
+            ..
+        }) = history.get(create_at)
+        {
+            if let Some(input) = replacement_input_v48
+                .0
+                .and_then(|input| usize::try_from(input).ok())
+            {
+                earliest = earliest.min(input);
+            }
+        }
+    }
+    let separate_resolution = (earliest + 1..first).any(|i| {
+        matches!(
+            history.get(i),
+            Some(
+                event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | event::CommittedEvent::SpellCast { .. }
+                    | event::CommittedEvent::UpkeepBegan { .. }
+                    | event::CommittedEvent::BeginningEndStep { .. }
+                    | event::CommittedEvent::ZoneChange {
+                        to: crate::state::Zone::Battlefield,
+                        ..
+                    }
+            )
+        )
+    });
+    (!separate_resolution).then_some(first..end)
+}
+
+/// The identity and chronology checks every `TokenCopyCreated` receipt at
+/// `at` faces, shared by its own authentication and by Springheart's
+/// paid-Insect exemption, without recursion (reviews of PR #1173 at
+/// 8e79bfd27, 873dfc8af and 12afcb5ff): its batch is well formed
+/// (`token_copy_batch_v1`); it binds its own creation
+/// (`token_copy_receipt_owns_its_creation_v1`), so `create_at < at` holds
+/// before the window between them is read, and no cast, upkeep or end step
+/// lies in it; its identity is in bounds, off the live stack and unclaimed,
+/// the producer's own resolving ability excepted (`stack_item_in_bounds`);
+/// outside the batch no history row uses its identity and no receipt of the
+/// same producer and donor overlaps it (`token_copy_overlaps_v1`); and its
+/// copied definition, face and modifications are structurally possible.
+/// Returns the batch.
+fn token_copy_receipt_admissible_v1(
+    state: &GameState,
+    at: usize,
+) -> Option<std::ops::Range<usize>> {
+    let history = &state.engine.event_history;
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(at) else {
+        return None;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        token,
+        create_at,
+        producer,
+        donor,
+        values,
+        stack_item,
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    let batch = token_copy_batch_v1(state, at)?;
+    let admissible =
+        token_copy_receipt_owns_its_creation_v1(state, at, *token, *create_at, values, producer)
+            && !token_copy_window_broken_v1(state, *create_at, at)
+            && stack_item_in_bounds(state, *stack_item, Some(producer.source))
+            && token_copy_values_structurally_valid_v1(values)
+            && !history.iter().enumerate().any(|(i, other)| {
+                !batch.contains(&i)
+                    && (event_uses_stack_item(other, *stack_item, false)
+                        || token_copy_overlaps_v1(other, i, (at, *create_at), producer, donor))
+            });
+    admissible.then_some(batch)
+}
+
+/// Whether a token-copy receipt's copied values are structurally possible,
+/// read from the values alone: a known definition, face 0 or a transform's
+/// face 1, modifications that definition and face admit, and a prototype
+/// only on face 0 of a prototype card (the guard every copy entry faces,
+/// `validate_completed_copy`). Checked for every member of a batch, not
+/// only the copied receipt (reviews of PR #1173 at edfd38332 and d0c2221e7,
+/// finding 5).
+fn token_copy_values_structurally_valid_v1(values: &CopiableValuesV1) -> bool {
+    crate::card_def::CARD_DEFS
+        .get(usize::from(values.card_def))
+        .is_some_and(|copied| {
+            (values.face_index == 0 || (values.face_index == 1 && copied.transform_face.is_some()))
+                && copy_mods_structurally_valid(copied, values.face_index, &values.mods)
+                && (!values.prototyped
+                    || (values.face_index == 0
+                        && crate::eternal_pauper_pf2c_v1::prototype_profile(copied).is_some()))
+        })
+}
+
+/// Whether `other`, the history row at `i`, is a token-copy receipt of
+/// `producer`'s source and incarnation and of `donor` (stable identities,
+/// whatever else its producer contract records: review of PR #1173 at
+/// edfd38332, finding 5) whose creation-to-receipt interval overlaps the
+/// one of the receipt at `at` (creation `create_at`) in recorded
+/// chronology: its creation precedes that receipt, and `create_at` precedes
+/// its receipt. `eternal_cube_c8b_v1::create_token_copy` commits a
+/// resolution's whole batch before any of its receipts, and a later
+/// resolution creates only after them, so receipts of one producer and donor
+/// overlap only within one batch, under any identity (reviews of PR #1173 at
+/// 873dfc8af and 12afcb5ff, finding 2).
+fn token_copy_overlaps_v1(
+    other: &event::CommittedEvent,
+    i: usize,
+    (at, create_at): (usize, usize),
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+) -> bool {
+    matches!(
+        other,
+        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(
+                journal.as_ref(),
+                ProvenanceV1::TokenCopyCreated {
+                    producer: p,
+                    donor: d,
+                    create_at: c,
+                    ..
+                } if p.source == producer.source
+                    && p.zone_change_count == producer.zone_change_count
+                    && d == donor
+                    && *c < at
+                    && create_at < i
+            )
+    )
+}
+
+/// The creation positions of `controller`'s Springheart Nantuko paid copies
+/// that are themselves Green Insect tokens, authenticated by receipts before
+/// `end` (`springheart_paid_insect_claim_v1`): the creations Springheart's
+/// trigger conservation must not also count as declined payments, siblings
+/// of a doubled batch included (review of PR #1173 at 12afcb5ff). One scan
+/// of the bound finds the candidates; only receipts of the Green Insect
+/// token's definition are then checked, so ordinary copies and fallback
+/// Insects add no further pass.
+fn springheart_paid_insects_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+) -> std::collections::BTreeSet<usize> {
+    let (Some(springheart), Some(insect)) = (
+        card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO),
+        card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN),
+    ) else {
+        return std::collections::BTreeSet::new();
+    };
+    state.engine.event_history[..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(at, ev)| match ev {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated {
+                    token,
+                    create_at,
+                    producer,
+                    values,
+                    ..
+                } if producer.card_def == springheart
+                    && springheart_receipt_concerns_v1(
+                        state,
+                        producer,
+                        (*token, *create_at),
+                        controller,
+                    )
+                    && values.card_def == insect =>
+                {
+                    springheart_paid_insect_claim_v1(state, at)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the Springheart Nantuko receipt of `producer`, naming `token`
+/// and its creation at `create_at`, concerns `controller`'s trigger
+/// conservation: it claims that controller, or the creation it names was
+/// made for that controller. A claim that contradicts its creation is so
+/// selected by the creation and refused by the receipt's direct checks,
+/// before any selection by the claim (review of PR #1173 at c1bcc9281,
+/// finding 4). An opponent's receipt that agrees with its creation stays
+/// the opponent's, and one naming no such creation is selected by its
+/// claim alone.
+fn springheart_receipt_concerns_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    (token, create_at): (ObjectLinkV4, usize),
+    controller: PlayerId,
+) -> bool {
+    producer.controller == controller
+        || matches!(
+            state.engine.event_history.get(create_at),
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                controller: created_for,
+                ..
+            }) if *object == token.object && *created_for == controller
+        )
+}
+
+/// The Green Insect creation runs before `end` that count as `controller`'s
+/// declined Springheart payments: maximal runs of adjacent Green Insect
+/// creations of `controller` (a doubled creation is one run), skipping the
+/// authenticated paid creations `paid`, less the runs that a recorded
+/// receipt-free copy opportunity explains, matched for this bound alone
+/// (`springheart_external_insect_credits_v1`).
+fn springheart_fallback_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    paid: &std::collections::BTreeSet<usize>,
+) -> usize {
+    let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
+        return 0;
+    };
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut open = false;
+    for (at, event) in state.engine.event_history[..end].iter().enumerate() {
+        if paid.contains(&at) {
+            continue;
+        }
+        let is_insect = matches!(
+            event,
+            event::CommittedEvent::CreateToken {
+                token_def,
+                controller: created_for,
+                ..
+            } if *token_def == insect && *created_for == controller
+        );
+        if is_insect {
+            match runs.last_mut() {
+                Some(run) if open => run.push(at),
+                _ => runs.push(vec![at]),
+            }
+        }
+        open = is_insect;
+    }
+    if runs.is_empty() {
+        return 0;
+    }
+    runs.len()
+        .saturating_sub(springheart_external_insect_credits_v1(
+            state, end, controller, insect, &runs,
+        ))
+}
+
+/// How many of the fallback `runs` (Green Insect creation runs before `end`)
+/// a recorded receipt-free copy explains, each run matched at most once to
+/// one opportunity recorded before it (the lead's rulings on finding 1 of
+/// the review of PR #1173 at edfd38332). Esika's Chariot and Ocelot Pride
+/// copy a token through `standard_cards_v1::try_create_token_copy` with no
+/// receipt, so a copy of a Green Insect token looks like a declined payment.
+/// This is a bounded possibility from recorded evidence, computed for this
+/// bound alone; it never reduces the paid or countered counts. Control is
+/// ruled out only by recorded evidence (`may_control_at_v1`), never by the
+/// live controller.
+///
+/// A run is creditable only when none of its creations is named by any
+/// `TokenCopyCreated` receipt, valid or not, and, where a creation carries a
+/// token replacement request (V48), every creation of the run carries the
+/// same one and it requests copied Green Insect tokens for `controller`.
+///
+/// Esika's Chariot (its windows end at the end step): a `DeclaredAttacker`
+/// of `controller` naming an Esika's Chariot on the battlefield at that
+/// incarnation; then, the same turn before the end step, a `Targeted` row of
+/// `controller`, the last one under its identity (the final target; review
+/// of PR #1173 at c1bcc9281, finding 5), whose identity is a possible
+/// allocated trigger identity
+/// (`stack_item_in_bounds`) owning no other live or archived record (not a
+/// published spell cast, a counter record or another owner) and marking
+/// targets only after the attack and before the run (round 7 of PR #1173,
+/// finding 4), naming a token created earlier, on the battlefield at the
+/// marked generation and possibly `controller`'s, still there, possibly
+/// `controller`'s and a Green Insect (`token_def_at_v1`, finding 1) just
+/// before the run: the Chariot rechecks control and copies the live
+/// definition as it resolves. Each attack and each identity is used once.
+/// No record links the target row to the trigger, so this is only a
+/// possibility.
+///
+/// Ocelot Pride: `controller`'s end step after a life gain of `controller`
+/// that turn (the trigger's condition, checked as the end step begins), with
+/// Ocelot Prides possibly `controller`'s on the battlefield there, and the
+/// city's blessing (a permanent designation, read live: necessary, with no
+/// assumption about when it was acquired). Each resolution begins with its
+/// own Cat Token creation. A creation request (V48) is one creation however
+/// many tokens it made; a request asking only for explicitly copied Cats,
+/// or a Cat that a receipt claims, is no new Cat, and otherwise a copy
+/// cannot be told from a new one. So every other Cat creation is a possible
+/// start, and up to one per Pride is chosen, keeping the most credits (the
+/// least fallback count the evidence permits) by an exact selector over all
+/// of them (`springheart_pride_selection_v1`). Each chosen resolution may
+/// explain one run per token created that turn before its Cat that is a
+/// Green Insect then (`token_def_at_v1`, round 7 finding 1), on the
+/// battlefield and possibly `controller`'s (never its own outputs), among
+/// the runs after its Cat and before the next chosen one or the next turn.
+fn springheart_external_insect_credits_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    insect: u16,
+    runs: &[Vec<usize>],
+) -> usize {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let claimed = token_copy_claims_v1(state);
+    let creditable = |run: &[usize]| {
+        if run.iter().any(|at| claimed.contains(at)) {
+            return false;
+        }
+        let requests: Vec<Option<u64>> = run
+            .iter()
+            .map(|&at| match row(at) {
+                Some(event::CommittedEvent::CreateToken {
+                    replacement_input_v48,
+                    ..
+                }) => replacement_input_v48.0,
+                _ => None,
+            })
+            .collect();
+        match requests.first().copied().flatten() {
+            None => requests.iter().all(Option::is_none),
+            Some(index) => {
+                requests.iter().all(|request| *request == Some(index))
+                    && usize::try_from(index)
+                        .ok()
+                        .and_then(row)
+                        .is_some_and(|event| {
+                            matches!(
+                                event,
+                                event::CommittedEvent::TokenCreationInputV48 { input }
+                                    if input.index == index
+                                        && !input.requests.is_empty()
+                                        && input.requests.iter().all(|template| {
+                                            template.definition == insect
+                                                && template.controller == controller
+                                                && template
+                                                    .initialization
+                                                    .as_ref()
+                                                    .is_some_and(|entry| entry.copied)
+                                        })
+                            )
+                        })
+            }
+        }
+    };
+    let firsts: Vec<usize> = runs
+        .iter()
+        .filter(|run| creditable(run.as_slice()))
+        .filter_map(|run| run.first().copied())
+        .collect();
+    let chariot = chariot_opportunities_v1(state, end, controller);
+    let mut used_attacks = std::collections::BTreeSet::new();
+    let mut used_identities = std::collections::BTreeSet::new();
+    let mut chariot_credited = std::collections::BTreeSet::new();
+    for &first in &firsts {
+        // The Chariot rechecks the target's control and copies its
+        // definition as it resolves (`chariot_target_definition_v1`).
+        let pick = chariot
+            .iter()
+            .filter(|opportunity| {
+                !used_attacks.contains(&opportunity.attack)
+                    && !used_identities.contains(&opportunity.identity)
+                    && chariot_target_definition_v1(state, opportunity, first, controller)
+                        == Some(insect)
+            })
+            .min_by_key(|opportunity| opportunity.window);
+        if let Some(pick) = pick {
+            used_attacks.insert(pick.attack);
+            used_identities.insert(pick.identity);
+            chariot_credited.insert(first);
+        }
+    }
+    let mut credits = chariot_credited.len();
+
+    // Ocelot Pride resolutions, per end step of `controller`.
+    if !city_blessed_v1(state, controller) {
+        return credits;
+    }
+    // The tokens created from `from` up to `start` that are Green Insects at
+    // `start` (`pride_source_v1`), counted up to `cap`.
+    let eligible = |from: usize, start: usize, cap: usize| {
+        (from..start)
+            .filter(|&at| {
+                pride_source_v1(state, end, controller, at, start)
+                    .is_some_and(|(_, definition)| definition == insect)
+            })
+            .take(cap)
+            .count()
+    };
+    for end_step in 0..end {
+        if !matches!(
+            row(end_step),
+            Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == controller
+        ) {
+            continue;
+        }
+        let next_turn = (end_step + 1..end)
+            .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+            .unwrap_or(end);
+        // The runs a resolution here could explain; an empty window is
+        // skipped before any other evidence is examined.
+        let window_runs: Vec<usize> = firsts
+            .iter()
+            .copied()
+            .filter(|first| {
+                end_step < *first && *first < next_turn && !chariot_credited.contains(first)
+            })
+            .collect();
+        let Some(&last_run) = window_runs.last() else {
+            continue;
+        };
+        let Some((upkeep, prides)) = pride_end_step_v1(state, end, controller, end_step) else {
+            continue;
+        };
+        // A start after the last run explains none.
+        let mut requests = std::collections::BTreeSet::new();
+        let starts: Vec<usize> = (end_step + 1..last_run)
+            .filter(|&at| pride_fresh_cat_v1(state, end, controller, at, &claimed, &mut requests))
+            .collect();
+        credits += springheart_pride_selection_v1(&window_runs, &starts, prides, |start, cap| {
+            eligible(upkeep, start, cap)
+        });
+    }
+    credits
+}
+
+/// The creation positions any `TokenCopyCreated` receipt claims, valid or
+/// not, over the whole history.
+fn token_copy_claims_v1(state: &GameState) -> std::collections::BTreeSet<usize> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { create_at, .. } => Some(*create_at),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A possible Esika's Chariot trigger of one attack
+/// (`chariot_opportunities_v1`): the attack, its trigger's final target row
+/// (`marker`) and identity, the target's incarnation and creator, the
+/// first and last rows marking targets under that identity, and the end of
+/// the attack's window.
+struct ChariotOpportunityV1 {
+    attack: usize,
+    marker: usize,
+    identity: StackItemId,
+    target: ObjectId,
+    generation: u32,
+    creator: PlayerId,
+    marked: (usize, usize),
+    window: usize,
+}
+
+/// The possible Esika's Chariot triggers of `controller` from the rows
+/// before `end`, as `springheart_external_insect_credits_v1` describes
+/// them, shared with `copied_token_grant_v1` (rulings 905-917 on PR #1173):
+/// a `DeclaredAttacker` of `controller` naming an Esika's Chariot on the
+/// battlefield at that incarnation, and in its window (to the next upkeep
+/// or end step) a `Targeted` row of `controller` that is the last one under
+/// its identity, an identity possibly allocated and owning no other record,
+/// naming a token created earlier, on the battlefield at the marked
+/// generation and possibly `controller`'s there.
+fn chariot_opportunities_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+) -> Vec<ChariotOpportunityV1> {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let battlefield = crate::state::Zone::Battlefield;
+    let next_boundary = |from: usize| {
+        (from + 1..end)
+            .find(|&at| {
+                matches!(
+                    row(at),
+                    Some(
+                        event::CommittedEvent::UpkeepBegan { .. }
+                            | event::CommittedEvent::BeginningEndStep { .. }
+                    )
+                )
+            })
+            .unwrap_or(end)
+    };
+    // The creator of `object`'s token creation before `before`, whatever
+    // its definition: the copy writers read the definition as they resolve
+    // (`token_def_at_v1`; round 7 of PR #1173, finding 1).
+    let token_creator = |object: ObjectId, before: usize| {
+        (0..before).find_map(|at| match row(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object: created,
+                controller: creator,
+                ..
+            }) if *created == object => Some(*creator),
+            _ => None,
+        })
+    };
+    // The earliest and latest rows marking a target under `identity`
+    // anywhere in the history (round 7, finding 4), and its latest
+    // `Targeted` row: the target it resolves with, a retarget recording the
+    // new target under the same identity; a `CrimeCommitted` row names no
+    // target (review of PR #1173 at c1bcc9281, finding 5). One pass.
+    let identity_marks = |identity: StackItemId| {
+        let mut marked: Option<(usize, usize)> = None;
+        let mut last_target = None;
+        for (at, event) in history.iter().enumerate() {
+            let target = matches!(
+                event,
+                event::CommittedEvent::Targeted { targeting_stack_item, .. }
+                    if *targeting_stack_item == identity
+            );
+            if target
+                || matches!(
+                    event,
+                    event::CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                        if *targeting_stack_item == identity
+                )
+            {
+                marked = Some((marked.map_or(at, |(first, _)| first), at));
+            }
+            if target {
+                last_target = Some(at);
+            }
+        }
+        Some((marked?, last_target?))
+    };
+
+    // Chariot opportunities, each a possible trigger of one attack.
+    let mut chariot = Vec::new();
+    for attack in 0..end {
+        let Some(event::CommittedEvent::DeclaredAttacker {
+            source,
+            source_zone_change_count,
+            controller: attacker,
+        }) = row(attack)
+        else {
+            continue;
+        };
+        if *attacker != controller
+            || !object_was_named_on_battlefield_at(
+                state,
+                *source,
+                crate::eternal_cube_c4c_v1::ESIKAS_CHARIOT,
+                attack,
+            )
+            || zone_and_zcc_at(state, *source, attack)
+                != Some((battlefield, *source_zone_change_count))
+        {
+            continue;
+        }
+        let window = next_boundary(attack);
+        for marker in attack + 1..window {
+            let Some(event::CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) = row(marker)
+            else {
+                continue;
+            };
+            let Some(creator) = token_creator(*target, marker) else {
+                continue;
+            };
+            let Some((marked, final_target)) = identity_marks(*targeting_stack_item) else {
+                continue;
+            };
+            // Only the identity's final target is the token the trigger
+            // copies: Esika's Chariot has one target, rechecked as it
+            // resolves (finding 5).
+            if final_target == marker
+                && *targeting_controller == controller
+                && may_control_at_v1(
+                    state,
+                    (*target, *target_zone_change_count),
+                    marker,
+                    controller,
+                    Some(creator),
+                )
+                && zone_and_zcc_at(state, *target, marker)
+                    == Some((battlefield, *target_zone_change_count))
+                && stack_item_in_bounds(state, *targeting_stack_item, None)
+                && !history
+                    .iter()
+                    .any(|event| event_uses_stack_item(event, *targeting_stack_item, true))
+            {
+                chariot.push(ChariotOpportunityV1 {
+                    attack,
+                    marker,
+                    identity: *targeting_stack_item,
+                    target: *target,
+                    generation: *target_zone_change_count,
+                    creator,
+                    marked,
+                    window,
+                });
+            }
+        }
+    }
+    chariot
+}
+
+/// The definition the target of `opportunity` has just before the creation
+/// at `first` (`token_def_at_v1`: the Chariot copies the live definition as
+/// it resolves), when that opportunity can explain it: its target row
+/// before `first` within the attack's window, the target there at the
+/// marked generation and possibly `controller`'s just before (the Chariot
+/// rechecks control), and its identity marking targets only between the
+/// attack and `first` (round 7 of PR #1173, findings 1 and 4). None
+/// otherwise.
+fn chariot_target_definition_v1(
+    state: &GameState,
+    opportunity: &ChariotOpportunityV1,
+    first: usize,
+    controller: PlayerId,
+) -> Option<u16> {
+    if opportunity.marker < first
+        && first < opportunity.window
+        && zone_and_zcc_before(state, opportunity.target, first)
+            == Some((crate::state::Zone::Battlefield, opportunity.generation))
+        && may_control_at_v1(
+            state,
+            (opportunity.target, opportunity.generation),
+            first - 1,
+            controller,
+            Some(opportunity.creator),
+        )
+        && opportunity.attack < opportunity.marked.0
+        && opportunity.marked.1 < first
+    {
+        token_def_at_v1(state, opportunity.target, first)
+    } else {
+        None
+    }
+}
+
+/// Whether `controller` has the city's blessing, a permanent designation
+/// read live (necessary for Ocelot Pride's copies, with no assumption about
+/// when it was acquired).
+fn city_blessed_v1(state: &GameState, controller: PlayerId) -> bool {
+    state
+        .eternal_v1
+        .as_ref()
+        .and_then(|eternal| eternal.e5b.city_blessing.get(controller.index()).copied())
+        .unwrap_or(false)
+}
+
+/// Whether the creation at `at` (before `end`) is possibly an Ocelot Pride
+/// resolution's own new Cat: a Cat Token creation for `controller` that no
+/// receipt claims (`claimed`), and, for a creation request (V48), the first
+/// of that request (`requests` holds those seen), which exists before it
+/// and asks for a Cat for `controller` that is not explicitly a copy.
+fn pride_fresh_cat_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    at: usize,
+    claimed: &std::collections::BTreeSet<usize>,
+    requests: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    let history = &state.engine.event_history;
+    let row = |position: usize| history.get(position).filter(|_| position < end);
+    let cat_token = card_id_by_name("Cat Token");
+    match row(at) {
+        Some(event::CommittedEvent::CreateToken {
+            token_def,
+            controller: created_for,
+            replacement_input_v48,
+            ..
+        }) if Some(*token_def) == cat_token
+            && *created_for == controller
+            && !claimed.contains(&at) =>
+        {
+            match replacement_input_v48.0 {
+                None => true,
+                Some(index) => {
+                    requests.insert(index)
+                        && usize::try_from(index)
+                            .ok()
+                            .filter(|&position| position < at)
+                            .and_then(row)
+                            .is_some_and(|event| {
+                                matches!(
+                                    event,
+                                    event::CommittedEvent::TokenCreationInputV48 { input }
+                                        if input.index == index
+                                            && input.requests.iter().any(|template| {
+                                                Some(template.definition) == cat_token
+                                                    && template.controller == controller
+                                                    && template
+                                                        .initialization
+                                                        .as_ref()
+                                                        .is_none_or(|entry| !entry.copied)
+                                            })
+                                )
+                            })
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The Ocelot Pride evidence of `controller`'s end step at `end_step`
+/// (rows before `end`): the turn's upkeep and the number of Ocelot Prides
+/// possibly `controller`'s on the battlefield there, when `controller`
+/// gained life that turn before the end step began (the trigger's
+/// condition) and there is at least one.
+fn pride_end_step_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    end_step: usize,
+) -> Option<(usize, usize)> {
+    let history = &state.engine.event_history;
+    let row = |at: usize| history.get(at).filter(|_| at < end);
+    let battlefield = crate::state::Zone::Battlefield;
+    let upkeep = (0..end_step)
+        .rev()
+        .find(|&at| matches!(row(at), Some(event::CommittedEvent::UpkeepBegan { .. })))
+        .unwrap_or(0);
+    let gained = (upkeep..end_step).any(|at| {
+        matches!(
+            row(at),
+            Some(event::CommittedEvent::LifeGain { player, amount })
+                if *player == controller && *amount > 0
+        )
+    });
+    if !gained {
+        return None;
+    }
+    let prides = state
+        .objects
+        .iter()
+        .filter(|(object, _)| {
+            object_was_named_on_battlefield_at(state, *object, "Ocelot Pride", end_step)
+                && zone_and_zcc_at(state, *object, end_step).is_some_and(|(zone, generation)| {
+                    zone == battlefield
+                        && may_control_at_v1(
+                            state,
+                            (*object, generation),
+                            end_step,
+                            controller,
+                            None,
+                        )
+                })
+        })
+        .count();
+    (prides > 0).then_some((upkeep, prides))
+}
+
+/// The token created at `at` (before `end`) and its definition at `start`
+/// (`token_def_at_v1`: an Ocelot Pride resolution beginning with its Cat at
+/// `start` copies each token's definition as it resolves; round 7 of PR
+/// #1173, finding 1), when it is on the battlefield at `start` at its first
+/// generation and possibly `controller`'s there. None otherwise.
+fn pride_source_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    at: usize,
+    start: usize,
+) -> Option<(ObjectId, u16)> {
+    let Some(event::CommittedEvent::CreateToken {
+        object,
+        controller: creator,
+        ..
+    }) = state.engine.event_history.get(at).filter(|_| at < end)
+    else {
+        return None;
+    };
+    if zone_and_zcc_at(state, *object, start) == Some((crate::state::Zone::Battlefield, 0))
+        && may_control_at_v1(state, (*object, 0), start, controller, Some(*creator))
+    {
+        token_def_at_v1(state, *object, start).map(|definition| (*object, definition))
+    } else {
+        None
+    }
+}
+
+/// The most of `runs` that at most `prides` chosen resolution `starts`
+/// explain (the lead's exact selector for the Ocelot Pride credits; it
+/// replaces a capped search over subsets). `runs` and `starts` are ascending
+/// history positions. A chosen start explains the runs after it and before
+/// the next chosen start, at most as many as its eligible Insects;
+/// `eligible(start, cap)` counts those up to `cap`, and is called at most
+/// once per start.
+///
+/// For a start with `s` runs before it and `e` eligible Insects, it can
+/// explain runs `s + 1..=j` for `s < j <= s + e`. With `best[k][j]` the most
+/// of the first `j` runs that `k` starts explain, `best[k][j]` is the larger
+/// of `best[k][j - 1]` and `best[k - 1][s] + (j - s)` for the start with the
+/// fewest runs before it among those that can explain run `j`: `best[k - 1]`
+/// grows by at most 1 per run, so that start is best. The starts are
+/// ascending, so one cursor passes each start whose reach has expired once.
+fn springheart_pride_selection_v1(
+    runs: &[usize],
+    starts: &[usize],
+    prides: usize,
+    mut eligible: impl FnMut(usize, usize) -> usize,
+) -> usize {
+    let total = runs.len();
+    let mut earliest: Vec<Option<usize>> = vec![None; total + 1];
+    let mut cursor = 0;
+    let mut current: Option<(usize, usize)> = None;
+    for (j, slot) in earliest.iter_mut().enumerate().skip(1) {
+        while let Some(&start) = starts.get(cursor) {
+            let (before, reach) = *current.get_or_insert_with(|| {
+                let before = runs.partition_point(|run| *run < start);
+                (before, before + eligible(start, total - before))
+            });
+            if reach < j {
+                cursor += 1;
+                current = None;
+                continue;
+            }
+            if before < j {
+                *slot = Some(before);
+            }
+            break;
+        }
+    }
+    let mut previous = vec![0; total + 1];
+    let mut next = vec![0; total + 1];
+    for _ in 0..prides.min(total) {
+        let mut carried = 0;
+        for (j, (slot, start)) in next.iter_mut().zip(&earliest).enumerate() {
+            if let Some(before) = *start {
+                carried = carried.max(previous[before] + (j - before));
+            }
+            *slot = carried;
+        }
+        std::mem::swap(&mut previous, &mut next);
+    }
+    previous[total]
+}
+
+/// The definition the token `token` (generation 0, created before `at`)
+/// has at history index `at`, for the receipt-free copy writers that read
+/// the live definition as they resolve (round 7 of PR #1173, finding 1):
+/// its creation's definition, unless a copy effect recorded on this exact
+/// incarnation before `at` still applies there. The latest such application
+/// decides (a later one overwrites an earlier one). A Saheeli, Sublime
+/// Artificer -2 lasts until cleanup, so an upkeep after it ends it (the end
+/// step is not cleanup); an Absorbing Man copy ends at its controller's
+/// next upkeep. The deciding application must pass its writer's direct
+/// checks (`saheeli_application_direct_v1`, `absorbing_application_direct_v1`:
+/// identity, ordered targets, timing, zones, the added artifact type), and
+/// its model or donor could have had the applied definition; the model's or
+/// donor's own provenance is never authenticated here, which would recurse
+/// into the same count. A contradictory deciding application gives None,
+/// with no fallback to an earlier one. A present-day or once-seen definition
+/// alone proves nothing. None too when the creation is not found. A recorded
+/// as-enters copy (`EntryCopyApplied`, `entry_application_direct_v1`) lasts
+/// as long as the incarnation. `eternal_legacy_e7a_v1::become_copy`
+/// definitions leave no record and are not reconstructed (#1166).
+fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16> {
+    let history = &state.engine.event_history;
+    let (created_at, created_def) =
+        (0..at.min(history.len())).find_map(|i| match history.get(i) {
+            Some(event::CommittedEvent::CreateToken {
+                object, token_def, ..
+            }) if *object == token => Some((i, *token_def)),
+            _ => None,
+        })?;
+    let link = ObjectLinkV4 {
+        object: token,
+        zone_change_count: 0,
+    };
+    for i in (created_at + 1..at).rev() {
+        let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) = history.get(i) else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::SaheeliApplied {
+                source,
+                stack_item,
+                host,
+                model,
+                values,
+            } if *host == link => {
+                if (i + 1..at).any(|k| {
+                    matches!(
+                        history.get(k),
+                        Some(event::CommittedEvent::UpkeepBegan { .. })
+                    )
+                }) {
+                    continue;
+                }
+                let agrees = saheeli_application_direct_v1(
+                    state,
+                    i,
+                    *source,
+                    *stack_item,
+                    *host,
+                    *model,
+                    values,
+                ) && link_could_have_card_def(state, *model, values.card_def);
+                return agrees.then_some(values.card_def);
+            }
+            // An as-enters copy lasts as long as the incarnation (finding 1,
+            // the ruling of 21:19Z): it decides unless a later application
+            // still applies.
+            ProvenanceV1::EntryCopyApplied {
+                host,
+                donor,
+                values,
+            } if *host == link => {
+                return entry_application_direct_v1(state, i, *host, *donor, values)
+                    .map(|_| values.card_def);
+            }
+            ProvenanceV1::AbsorbingCopyApplied {
+                host,
+                donor,
+                until_turn_of,
+                card_def,
+                face_index,
+                stack_item,
+                ..
+            } if *host == link => {
+                if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
+                    continue;
+                }
+                let agrees = absorbing_application_direct_v1(
+                    state,
+                    i,
+                    *host,
+                    *donor,
+                    *until_turn_of,
+                    *card_def,
+                    *face_index,
+                    *stack_item,
+                ) && link_could_have_card_def(state, *donor, *card_def);
+                return agrees.then_some(*card_def);
+            }
+            _ => {}
+        }
+    }
+    Some(created_def)
+}
+
+/// Recorded control facts of permanent incarnations, keyed by (object,
+/// generation), read once per check (round 7 of PR #1173, the lead's
+/// corrections of 20:58Z on finding 2). Only where every control change is
+/// recorded (`graveyard_order_v1::enabled`) can they rule a controller out:
+/// elsewhere control can change with no row, and a controller observed at
+/// another time disproves nothing.
+struct ControlFactsV1 {
+    /// Recorded control changes (`OrderedGraveyardControlGainedV1`): the
+    /// position and the new controller.
+    changes: BTreeMap<(ObjectId, u32), Vec<(usize, PlayerId)>>,
+    /// Positions where the incarnation's controller is observed: its own
+    /// published cast (the controller it enters under), a Springheart trigger
+    /// contract (a receipt's producer or a countered landfall's), its
+    /// departure from the battlefield (`controller_before`), and the live
+    /// controller of an incarnation still on the battlefield.
+    observed: BTreeMap<(ObjectId, u32), Vec<(usize, PlayerId)>>,
+}
+
+impl ControlFactsV1 {
+    fn read(state: &GameState) -> Self {
+        let history = &state.engine.event_history;
+        let mut facts = Self {
+            changes: BTreeMap::new(),
+            observed: BTreeMap::new(),
+        };
+        for (i, event) in history.iter().enumerate() {
+            match event {
+                event::CommittedEvent::OrderedGraveyardControlGainedV1 {
+                    permanent,
+                    controller,
+                } => facts
+                    .changes
+                    .entry((permanent.object, permanent.zone_change_count))
+                    .or_default()
+                    .push((i, *controller)),
+                event::CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                    if let Some(generation) = receipt.stack_zone_change_count.checked_add(1) {
+                        facts
+                            .observed
+                            .entry((receipt.spell, generation))
+                            .or_default()
+                            .push((i, receipt.controller));
+                    }
+                }
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                    if let ProvenanceV1::TokenCopyCreated { producer, .. }
+                    | ProvenanceV1::AbilityCountered {
+                        kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                        ..
+                    } = journal.as_ref()
+                    {
+                        facts
+                            .observed
+                            .entry((producer.source, producer.zone_change_count))
+                            .or_default()
+                            .push((i, producer.controller));
+                    }
+                }
+                event::CommittedEvent::ZoneChange {
+                    object,
+                    from: crate::state::Zone::Battlefield,
+                    controller_before,
+                    ..
+                } => {
+                    if let Some((crate::state::Zone::Battlefield, generation)) =
+                        zone_and_zcc_before(state, *object, i)
+                    {
+                        facts
+                            .observed
+                            .entry((*object, generation))
+                            .or_default()
+                            .push((i, *controller_before));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (object, live) in state.objects.iter() {
+            if live.zone == crate::state::Zone::Battlefield {
+                facts
+                    .observed
+                    .entry((object, live.zone_change_count))
+                    .or_default()
+                    .push((history.len(), live.controller));
+            }
+        }
+        facts
+    }
+
+    /// Whether `controller` possibly controlled `incarnation` at `at`, every
+    /// control change being recorded: the latest change at or before `at`
+    /// names the controller then; otherwise the controller observed in the
+    /// same unchanged interval (before the next change), if any, must be
+    /// `controller` (among them, where observations disagree), and a next
+    /// change to `controller` shows it was someone else's before. With no
+    /// observation in the interval nothing rules it out.
+    fn possible(&self, incarnation: (ObjectId, u32), at: usize, controller: PlayerId) -> bool {
+        let changes = self
+            .changes
+            .get(&incarnation)
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(&(_, then)) = changes.iter().rev().find(|(i, _)| *i <= at) {
+            return then == controller;
+        }
+        let next = changes.iter().find(|(i, _)| *i > at).copied();
+        let bound = next.map_or(usize::MAX, |(i, _)| i);
+        let mut observed = self
+            .observed
+            .get(&incarnation)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(|(i, _)| *i < bound)
+            .peekable();
+        if observed.peek().is_none() {
+            return next.is_none_or(|(_, to)| to != controller);
+        }
+        observed.any(|&(_, seen)| seen == controller)
+    }
+}
+
+/// The as-enters copy an entering incarnation made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryCopyKindV1 {
+    #[cfg(feature = "popular-202612-fixtures")]
+    Creature(CreatureCopyRuleV1),
+    PhantasmalImage,
+    SuperiorSpiderMan,
+}
+
+/// The definition `host` entered the battlefield as, before any as-enters
+/// copy applied (round 7 of PR #1173, rulings of 22:12Z, 22:21Z and 22:28Z),
+/// from the entering card's own evidence: a token's creation, or that
+/// incarnation's own cast, its checked public printing
+/// (`cast_identity_v1::checked_printing`). While that incarnation keeps its
+/// copy, its saved physical card (`permanent_copies`) must be unique and
+/// agree with that evidence, a token's on the face its receipt records
+/// where it has one; after it departs none is required. With no cast (an
+/// effect put it there), the saved physical card of that incarnation, or
+/// once departed the card's own definition as now known: the physical card
+/// saved for its current copy, or its live definition when no copy effect
+/// applies to it. Never a definition a later incarnation borrowed, nor the
+/// definitions it had, which hold both the entering card's and the copied
+/// one's. None when unknown or contradictory.
+fn entering_definition_v1(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
+    let live = state.objects.try_get(host.object)?;
+    let still = live.zone == crate::state::Zone::Battlefield
+        && live.zone_change_count == host.zone_change_count;
+    let c8b = read_state(state);
+    let mut saved = c8b
+        .into_iter()
+        .flat_map(|c8b| c8b.permanent_copies.iter())
+        .filter(|saved| saved.host == host);
+    let (saved, another) = (saved.next(), saved.next());
+    if another.is_some() {
+        return None;
+    }
+    let history = &state.engine.event_history;
+    let evidence = if live.v4.is_token {
+        let created = history.iter().find_map(|event| match event {
+            event::CommittedEvent::CreateToken {
+                object, token_def, ..
+            } if *object == host.object => Some(*token_def),
+            _ => None,
+        })?;
+        let receipt_face = history.iter().find_map(|event| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { token, values, .. }
+                    if token.object == host.object =>
+                {
+                    Some(values.face_index)
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        if saved.is_some_and(|saved| {
+            saved.card_def != created || receipt_face.is_some_and(|face| face != saved.face_index)
+        }) {
+            return None;
+        }
+        Some(created)
+    } else {
+        let cast = history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                event::CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == host.object
+                        && receipt.stack_zone_change_count.checked_add(1)
+                            == Some(host.zone_change_count) =>
+                {
+                    Some((at, receipt))
+                }
+                _ => None,
+            });
+        match cast {
+            Some((at, receipt)) => {
+                let printed =
+                    crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+                        .ok()
+                        .flatten()?;
+                if saved.is_some_and(|saved| saved.card_def != printed) {
+                    return None;
+                }
+                Some(printed)
+            }
+            None => None,
+        }
+    };
+    match (evidence, saved) {
+        (Some(def), Some(_)) => Some(def),
+        (Some(def), None) => (!still).then_some(def),
+        (None, Some(saved)) => Some(saved.card_def),
+        (None, None) if still => None,
+        (None, None) => {
+            let link = ObjectLinkV4 {
+                object: host.object,
+                zone_change_count: live.zone_change_count,
+            };
+            if let Some(saved) =
+                c8b.and_then(|c8b| c8b.permanent_copies.iter().find(|saved| saved.host == link))
+            {
+                return Some(saved.card_def);
+            }
+            (!copy_layer_over_v1(state, host.object)).then_some(live.card_def)
+        }
+    }
+}
+
+/// Whether a temporary or other copy effect currently covers the live
+/// permanent `object`'s own or as-enters values: Saheeli, Sublime
+/// Artificer's -2, an Aegis copy, `eternal_legacy_e7a_v1`'s or Absorbing
+/// Man's copy.
+fn copy_layer_over_v1(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.zone == crate::state::Zone::Battlefield)
+        && (crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object)
+            || crate::standard_cards_v1::active_aegis_copy(state, object)
+            || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+            || crate::eternal_cube_c8c_v1::active_copy(state, object))
+}
+
+/// The physical printing of `object` as its card now records it (review of
+/// PR #1173 at c1bcc9281, findings 1 and 2): off the battlefield its own
+/// definition, every copy effect having ended as it left; on the
+/// battlefield the printing its current incarnation's copy records save,
+/// or its own definition when none applies
+/// (`standard_cards_v1::archived_copy_printing`). None when that evidence
+/// is contradictory.
+fn physical_printing_v1(state: &GameState, object: ObjectId) -> Option<u16> {
+    let live = state.objects.try_get(object)?;
+    crate::standard_cards_v1::archived_copy_printing(
+        state,
+        ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        },
+        live.card_def,
+    )
+}
+
+/// Whether `card_def` is a land on `face`, or on either face when the face
+/// is not recorded.
+fn definition_is_land_v1(card_def: u16, face: Option<u8>) -> bool {
+    let land = crate::card_def::CardType::Land;
+    CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|def| match face {
+            Some(face) => def.types_for_face(face).contains(&land),
+            None => {
+                def.has_type(land)
+                    || def
+                        .transform_face
+                        .as_ref()
+                        .is_some_and(|back| back.types.contains(&land))
+            }
+        })
+}
+
+/// The as-enters copy records of battlefield entries, read in one pass per
+/// trigger count (review of PR #1173 at c1bcc9281, finding 1): the
+/// `EntryCopyApplied` records by host incarnation, and each Phyrexian
+/// Metamorph copy (`MetamorphCopied`) by the history index of its entry.
+struct EntryCopiesV1 {
+    applied: BTreeMap<(ObjectId, u32), Vec<usize>>,
+    metamorph: BTreeMap<usize, usize>,
+}
+
+impl EntryCopiesV1 {
+    fn read(state: &GameState) -> Self {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        let mut copies = Self {
+            applied: BTreeMap::new(),
+            metamorph: BTreeMap::new(),
+        };
+        for (at, event) in state.engine.event_history.of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ]) {
+            match event {
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                    if let ProvenanceV1::EntryCopyApplied { host, .. } = journal.as_ref() {
+                        copies
+                            .applied
+                            .entry((host.object, host.zone_change_count))
+                            .or_default()
+                            .push(at);
+                    }
+                }
+                event::CommittedEvent::MeddlingMageEntryV1 { journal } => {
+                    if let JournalV1::MetamorphCopied {
+                        entry_history_index,
+                        ..
+                    } = journal.as_ref()
+                    {
+                        copies.metamorph.insert(*entry_history_index, at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        copies
+    }
+
+    /// The definition, with its face where recorded, that `object` entered
+    /// the battlefield as by the entry at `at` (a move onto the battlefield,
+    /// or a token creation of `created`), from that incarnation's own
+    /// records: the Phyrexian Metamorph copy recorded with that entry
+    /// (checked on every advance by `validate_retained`), or its as-enters
+    /// copy (`EntryCopyApplied`, unique and passing
+    /// `entry_application_direct_v1`; a contradictory one gives None); else
+    /// the token's creation, or the card's physical printing
+    /// (`physical_printing_v1`) on either face, since the face a card enters
+    /// on is not recorded. Never a definition a later incarnation or a later
+    /// copy effect gave it.
+    fn entered_as(
+        &self,
+        state: &GameState,
+        object: ObjectId,
+        at: usize,
+        created: Option<u16>,
+    ) -> Option<(u16, Option<u8>)> {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        let history = &state.engine.event_history;
+        if let Some(event::CommittedEvent::MeddlingMageEntryV1 { journal }) = self
+            .metamorph
+            .get(&at)
+            .and_then(|&position| history.get(position))
+        {
+            if let JournalV1::MetamorphCopied { entrant, copy, .. } = journal.as_ref() {
+                if entrant.source == object {
+                    return Some(
+                        copy.values
+                            .as_ref()
+                            .map_or((copy.copied.card_def, None), |values| {
+                                (values.card_def, Some(values.face_index))
+                            }),
+                    );
+                }
+            }
+        }
+        // Only an object with some as-enters copy has its entry's
+        // generation rewound.
+        if self
+            .applied
+            .range((object, 0)..=(object, u32::MAX))
+            .next()
+            .is_some()
+        {
+            let generation = match created {
+                Some(_) => Some(0),
+                None => match zone_and_zcc_at(state, object, at) {
+                    Some((Zone::Battlefield, generation)) => Some(generation),
+                    _ => None,
+                },
+            };
+            if let Some(positions) =
+                generation.and_then(|generation| self.applied.get(&(object, generation)))
+            {
+                let [position] = positions.as_slice() else {
+                    return None;
+                };
+                let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+                    history.get(*position)
+                else {
+                    return None;
+                };
+                let ProvenanceV1::EntryCopyApplied {
+                    host,
+                    donor,
+                    values,
+                } = journal.as_ref()
+                else {
+                    return None;
+                };
+                return entry_application_direct_v1(state, *position, *host, *donor, values)
+                    .map(|_| (values.card_def, Some(values.face_index)));
+            }
+        }
+        match created {
+            Some(token_def) => Some((token_def, Some(0))),
+            None => physical_printing_v1(state, object).map(|card_def| (card_def, None)),
+        }
+    }
+}
+
+/// The checks of an `EntryCopyApplied` record at `at` that read the record
+/// and its own history only, never the donor's provenance (round 7 of PR
+/// #1173, rulings of 21:19Z and 22:12Z): the record unique for its host,
+/// host and donor different, the host on the battlefield there and having
+/// had the copied definition, structurally possible values
+/// (`token_copy_values_structurally_valid_v1`), the live saved copy while
+/// that incarnation lasts and, while no other copy covers it, the installed
+/// definition and modifications the record's, and the origin the entering
+/// card itself allows
+/// (`entering_definition_v1`): Phantasmal Image copies a creature on the
+/// battlefield, possibly of the copied definition, as an Illusion that is
+/// sacrificed when targeted; Superior Spider-Man copies a creature card in a
+/// graveyard whose physical printing (`physical_printing_v1`) is that
+/// definition, on face 0 with exactly his modifications.
+/// A mana-bounded creature copy also keeps the grant from its entry rule.
+/// The caller authenticates inherited modifiers for battlefield donors.
+fn entry_application_direct_v1(
+    state: &GameState,
+    at: usize,
+    host: ObjectLinkV4,
+    donor: ObjectLinkV4,
+    values: &CopiableValuesV1,
+) -> Option<EntryCopyKindV1> {
+    let kind = match crate::card_def::CARD_DEFS
+        .get(usize::from(entering_definition_v1(state, host)?))?
+        .name
+    {
+        crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE => EntryCopyKindV1::PhantasmalImage,
+        crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN => EntryCopyKindV1::SuperiorSpiderMan,
+        #[cfg(feature = "popular-202612-fixtures")]
+        name => {
+            let rule = crate::popular_w08_v1::copy_entry_rule(name)?;
+            if entry_rule_for_link(state, host) != Some(rule) {
+                return None;
+            }
+            EntryCopyKindV1::Creature(rule)
+        }
+        #[cfg(not(feature = "popular-202612-fixtures"))]
+        _ => return None,
+    };
+    let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
+    let history = &state.engine.event_history;
+    let duplicate = history.iter().enumerate().any(|(i, other)| {
+        i != at
+            && matches!(
+                other,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::EntryCopyApplied { host: h, .. } if *h == host
+                    )
+            )
+    });
+    let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
+        live.zone == crate::state::Zone::Battlefield
+            && live.zone_change_count == host.zone_change_count
+    });
+    // A token's receipt, where the writer made one, is unique, written
+    // before this application, and owns the token's creation and generation
+    // with its identity and batch checks (`token_copy_receipt_admissible_v1`;
+    // ruling of 22:21Z, item 2). A token the writer gave no receipt needs none.
+    let receipt_contradicts = state
+        .objects
+        .try_get(host.object)
+        .is_some_and(|live| live.v4.is_token)
+        && match token_copy_receipt_of_v1(state, host.object, at) {
+            None => true,
+            Some(None) => false,
+            Some(Some(receipt_at)) => token_copy_receipt_admissible_v1(state, receipt_at).is_none(),
+        };
+    if duplicate
+        || receipt_contradicts
+        || host.object == donor.object
+        || zone_and_zcc_at(state, host.object, at)
+            != Some((crate::state::Zone::Battlefield, host.zone_change_count))
+        || !crate::standard_cards_v1::had_card_def(
+            state,
+            host.object,
+            host.zone_change_count,
+            values.card_def,
+        )
+        || !token_copy_values_structurally_valid_v1(values)
+        || (host_still_same
+            && !read_state(state)
+                .is_some_and(|c8b| c8b.permanent_copies.iter().any(|saved| saved.host == host)))
+    {
+        return None;
+    }
+    // While the entry copy is the visible layer of that live incarnation (no
+    // temporary or other copy over it), it installed exactly the recorded
+    // definition and modifications (ruling of 22:28Z), and the recorded
+    // copied end-step sacrifice count and Nightmare flag, which the copied
+    // token ability and Harvester validators check against their native
+    // receipts (review of PR #1173 at c1bcc9281, finding 7). A later layer's
+    // own record, its expiry and a departure are left to their own checks.
+    if host_still_same
+        && !copy_layer_over_v1(state, host.object)
+        && state.objects.try_get(host.object).is_some_and(|live| {
+            live.card_def != values.card_def
+                || current_copy_mods(state, host).unwrap_or_default() != values.mods
+                || live.v4.copied_end_step_sacrifices_v1 != values.copied_end_step_sacrifices_v1
+                || live.v4.copied_nightmare_v1 != values.copied_nightmare_v1
+        })
+    {
+        return None;
+    }
+    let origin = match kind {
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryCopyKindV1::Creature(rule) => {
+            zone_and_zcc_before(state, donor.object, at)
+                == Some((Zone::Battlefield, donor.zone_change_count))
+                && values.mods.creature_grant_v1 == rule.grant()
+                && link_could_have_card_def(state, donor, values.card_def)
+        }
+        EntryCopyKindV1::PhantasmalImage => {
+            zone_and_zcc_at(state, donor.object, at)
+                == Some((crate::state::Zone::Battlefield, donor.zone_change_count))
+                && values.mods.illusion_sacrifice
+                && link_could_have_card_def(state, donor, values.card_def)
+        }
+        // The graveyard card's own printing, which a later copy layer of a
+        // later incarnation does not change (review of PR #1173 at
+        // c1bcc9281, finding 2).
+        EntryCopyKindV1::SuperiorSpiderMan => {
+            values.face_index == 0
+                && zone_and_zcc_at(state, donor.object, at)
+                    == Some((crate::state::Zone::Graveyard, donor.zone_change_count))
+                && physical_printing_v1(state, donor.object) == Some(values.card_def)
+                && crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(copied_def)
+                && values.mods == spider_man_mods()
+        }
+    };
+    origin.then_some(kind)
+}
+
+/// Whether recorded evidence leaves `controller` possibly in control of the
+/// permanent `object` at `generation` at history index `at` (the lead's
+/// ruling on finding 1; neither the live controller nor the creation
+/// controller alone proves control then). A recorded control change
+/// (`OrderedGraveyardControlGainedV1`, kept when graveyard order is
+/// enabled) at or before `at` names the controller then; the first one
+/// after `at` naming `controller` shows it was someone else's then. Where
+/// every control change is recorded, a token with none before `at` keeps
+/// its creator (`created_for`). Otherwise nothing recorded rules it out
+/// (#1166).
+fn may_control_at_v1(
+    state: &GameState,
+    (object, generation): (ObjectId, u32),
+    at: usize,
+    controller: PlayerId,
+    created_for: Option<PlayerId>,
+) -> bool {
+    let changes: Vec<(usize, PlayerId)> = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            event::CommittedEvent::OrderedGraveyardControlGainedV1 {
+                permanent,
+                controller: gained,
+            } if permanent.object == object && permanent.zone_change_count == generation => {
+                Some((index, *gained))
+            }
+            _ => None,
+        })
+        .collect();
+    if let Some(&(_, then)) = changes.iter().rev().find(|(index, _)| *index <= at) {
+        return then == controller;
+    }
+    if changes
+        .iter()
+        .find(|(index, _)| *index > at)
+        .is_some_and(|&(_, next)| next == controller)
+    {
+        return false;
+    }
+    !(crate::graveyard_order_v1::enabled(state)
+        && created_for.is_some_and(|creator| creator != controller))
+}
+
+/// The creation that the Springheart Nantuko receipt at `at` authenticates
+/// as its trigger's paid outcome, if it does; never a creation the receipt
+/// merely names. The receipt must pass the same identity and chronology
+/// checks its own copy would (`token_copy_receipt_admissible_v1`), and the
+/// same non-recursive producer evidence: the producer, a different object
+/// from the donor, was a Springheart Nantuko on the battlefield at the
+/// creation, with the donor on the battlefield there, the donor could have
+/// had the copied definition, and the producer is shown attached to it
+/// (`springheart_attached_v1`). Provenance is never re-entered.
+fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usize> {
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+        state.engine.event_history.get(at)
+    else {
+        return None;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        create_at,
+        producer,
+        donor,
+        values,
+        ..
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    let authenticated = springheart_receipt_direct_v1(state, at)
+        && link_could_have_card_def(state, *donor, values.card_def)
+        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
+    authenticated.then_some(*create_at)
+}
+
+/// The direct checks every Springheart Nantuko `TokenCopyCreated` receipt at
+/// `at` faces, whether or not its token is the one copied (round 7 of PR
+/// #1173, finding 3, and the lead's corrections of 20:58Z): its structure
+/// (`token_copy_receipt_admissible_v1`), and its recorded trigger contract
+/// as the writer records it, a landfall trigger of a Springheart Nantuko on
+/// the battlefield whose owner is the card's and whose recorded host is the
+/// donor, another object; the producer that incarnation and a Springheart
+/// Nantuko at the creation, the donor on the battlefield there. Nothing is
+/// authenticated recursively, and no attachment today and no later receipt
+/// is required.
+fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
+    let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+        state.engine.event_history.get(at)
+    else {
+        return false;
+    };
+    let ProvenanceV1::TokenCopyCreated {
+        create_at,
+        producer,
+        donor,
+        ..
+    } = journal.as_ref()
+    else {
+        return false;
+    };
+    let battlefield = crate::state::Zone::Battlefield;
+    token_copy_receipt_admissible_v1(state, at).is_some()
+        && producer.zone == battlefield
+        && producer.attached_to == Some(*donor)
+        && producer.source != donor.object
+        && state
+            .objects
+            .try_get(producer.source)
+            .is_some_and(|live| live.owner == producer.owner)
+        && zone_and_zcc_at(state, producer.source, *create_at)
+            == Some((battlefield, producer.zone_change_count))
+        && object_was_named_on_battlefield_at(
+            state,
+            producer.source,
+            crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+            *create_at,
+        )
+        && zone_and_zcc_at(state, donor.object, *create_at)
+            == Some((battlefield, donor.zone_change_count))
+}
+
+/// Whether a cast, an upkeep or an end step lies between a token's creation
+/// at `create_at` and its receipt at `at` (`create_at < at`), which no
+/// single resolution allows.
+fn token_copy_window_broken_v1(state: &GameState, create_at: usize, at: usize) -> bool {
+    (create_at + 1..at).any(|idx| {
+        matches!(
+            state.engine.event_history.get(idx),
+            Some(
+                event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | event::CommittedEvent::SpellCast { .. }
+                    | event::CommittedEvent::UpkeepBegan { .. }
+                    | event::CommittedEvent::BeginningEndStep { .. }
+            )
+        )
+    })
+}
+
+/// Whether Springheart Nantuko `producer` is shown attached to `donor` for a
+/// copy created at `create_at`. A live attachment of the same incarnation
+/// shows it. Every other case is historical and needs two independent
+/// records to agree with `donor` exactly (object and generation): the
+/// trigger's recorded host (`producer.attached_to`, the trigger's link at
+/// its creation) and the Bestow cast's resolved target
+/// (`springheart_bestow_target_v1`). With the host departed or no longer a
+/// creature, or the producer gone, that suffices. With producer and host
+/// both still the same live incarnations and the host a creature, the
+/// producer must also be detached, both links cleared: a Bestow Aura whose
+/// host gains protection from it, or otherwise stops being a legal host,
+/// detaches with no history row and no change of generation
+/// (`eternal_cube_c8b_v1::unattach_illegal_bestow`, CR 702.103e); a
+/// producer attached elsewhere is refused (rulings of 2026-12-11 on PR
+/// #1173). None when either object is unknown.
+fn springheart_attached_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+    create_at: usize,
+) -> Option<bool> {
+    let producer_live = state.objects.try_get(producer.source)?;
+    let donor_live = state.objects.try_get(donor.object)?;
+    // The recorded trigger contract itself, on either route: a landfall
+    // trigger of a Springheart Nantuko on the battlefield, its owner the
+    // card's (not necessarily the controller), and its recorded host exactly
+    // the donor (review of PR #1173 at edfd38332, finding 4).
+    if producer.zone != crate::state::Zone::Battlefield
+        || producer.owner != producer_live.owner
+        || producer.attached_to != Some(*donor)
+    {
+        return Some(false);
+    }
+    let producer_same = producer_live.zone == crate::state::Zone::Battlefield
+        && producer_live.zone_change_count == producer.zone_change_count;
+    let donor_same = donor_live.zone == crate::state::Zone::Battlefield
+        && donor_live.zone_change_count == donor.zone_change_count;
+    if producer_same && producer_live.v4.attached_to == Some(*donor) {
+        return Some(true);
+    }
+    if producer_same
+        && donor_same
+        && crate::engine::object_has_type(state, donor.object, crate::card_def::CardType::Creature)
+        && (producer_live.v4.attached_to.is_some()
+            || donor_live.attachments.contains(&producer.source))
+    {
+        return Some(false);
+    }
+    Some(springheart_bestow_target_v1(
+        state, producer, donor, create_at,
+    ))
+}
+
+/// Whether the producer's recorded Bestow cast resolved targeting exactly
+/// `donor` before `create_at`, read in the order the engine writes it
+/// (lead's ruling on 0d61d37a4, PR #1173). The cast is the publication of
+/// the stack incarnation the producer resolved from
+/// (`stack_zone_change_count + 1`). `engine::finalize_cast` logs its
+/// original targets (`log_final_targeting_events`) before that publication
+/// and after any earlier cast's markers; a legal retarget
+/// (`retarget_spell_targets_v1`) logs the same identity again while the
+/// spell is on the stack. The spell's actual entry is the producer's first
+/// zone change after the publication, which must be from the stack to the
+/// battlefield, before the creation (Bestow's entry is a committed
+/// `ZoneChange`; the cast onto the stack is not). The original target must
+/// exist; the latest target of that identity up to the entry controls. A
+/// row after the entry, or of another identity, never stands in.
+fn springheart_bestow_target_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    donor: &ObjectLinkV4,
+    create_at: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    // A marker of the cast's identity: its target, generation and targeting
+    // controller, refused (Some(None)) unless that incarnation was on the
+    // battlefield at the marker (review of PR #1173 at edfd38332, finding
+    // 6).
+    let target_of = |at: usize, cast: crate::ids::StackItemId| match history.get(at) {
+        Some(event::CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+        }) if *targeting_stack_item == cast => Some(
+            (zone_and_zcc_at(state, *target, at)
+                == Some((crate::state::Zone::Battlefield, *target_zone_change_count)))
+            .then_some((*target, *target_zone_change_count, *targeting_controller)),
+        ),
+        _ => None,
+    };
+    history[..create_at]
+        .iter()
+        .enumerate()
+        .any(|(cast_at, ev)| {
+            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
+                return false;
+            };
+            if receipt.spell != producer.source
+                || receipt.stack_zone_change_count.checked_add(1)
+                    != Some(producer.zone_change_count)
+            {
+                return false;
+            }
+            let cast = receipt.stack_item_id;
+            let start = history[..cast_at]
+                .iter()
+                .rposition(|row| {
+                    matches!(
+                        row,
+                        event::CommittedEvent::SpellCast { .. }
+                            | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    )
+                })
+                .map_or(0, |at| at + 1);
+            // The original marker, logged before the publication: exactly one
+            // for this single-target spell (round 7 of PR #1173, finding 6),
+            // a possible incarnation, by the casting controller.
+            let original: Vec<_> = (start..cast_at)
+                .filter_map(|at| target_of(at, cast))
+                .collect();
+            if original.len() != 1
+                || original.iter().any(|marker| {
+                    marker.is_none_or(|(_, _, controller)| controller != receipt.controller)
+                })
+            {
+                return false;
+            }
+            let Some(entry) = (cast_at + 1..create_at).find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(event::CommittedEvent::ZoneChange { object, .. })
+                        if *object == producer.source
+                )
+            }) else {
+                return false;
+            };
+            if !matches!(
+                history.get(entry),
+                Some(event::CommittedEvent::ZoneChange {
+                    from: crate::state::Zone::Stack,
+                    to: crate::state::Zone::Battlefield,
+                    ..
+                })
+            ) {
+                return false;
+            }
+            // Every later same-identity marker before the entry (a legal
+            // retarget, possibly by another controller) is a possible
+            // incarnation too; the last marker before the entry decides.
+            let retargets: Vec<_> = (cast_at + 1..entry)
+                .filter_map(|at| target_of(at, cast))
+                .collect();
+            if retargets.iter().any(Option::is_none) {
+                return false;
+            }
+            // `retarget_spell_targets_v1` logs a redirect only when the
+            // target changed, compared by object (engine.rs), so each marker
+            // names another object than the one before it; a return to an
+            // earlier target through a different one stays possible.
+            let objects: Vec<_> = original
+                .iter()
+                .chain(&retargets)
+                .map(|marker| marker.map(|(target, _, _)| target))
+                .collect();
+            if objects.windows(2).any(|pair| pair[0] == pair[1]) {
+                return false;
+            }
+            retargets
+                .last()
+                .or(original.last())
+                .copied()
+                .flatten()
+                .is_some_and(|(target, generation, _)| {
+                    (target, generation) == (donor.object, donor.zone_change_count)
+                })
+        })
+}
+
+/// The creature grant a receipt-free token took from a Fractured Identity
+/// resolution (review of PR #1173 at c1bcc9281, finding 3, and rulings
+/// 905-917), from recorded evidence only, never the token's live
+/// modifications. The resolution is shown by: the token's creation before
+/// `before`; just before it (no other move, other creation, cast, upkeep or
+/// end step between; the batch's own creations excepted) the exile of a
+/// battlefield permanent controlled by the creating player's opponent
+/// ("each player other than its controller"); and a published cast whose
+/// checked printing (`cast_identity_v1::checked_printing`) is Fractured
+/// Identity, still on the stack at its cast generation at the exile and at
+/// the creation (no earlier exit), whose last `Targeted` row before the
+/// exile (its final target, a retarget included; the original target row
+/// may precede the publication) names that incarnation. None when no such
+/// resolution is shown: the token is not Fractured Identity's. Once it is,
+/// the token's definition must be one that permanent possibly had there
+/// (`donor_def_and_face_match`) and its grant is the one in that
+/// permanent's modifications as authenticated at the exile
+/// (`authenticated_mods_for_link`, which checks its entry application), as
+/// Fractured Identity's copy template captures it: `Some(Some(grant))`,
+/// possibly empty, or `Some(None)` when that contradicts the evidence (the
+/// token is then refused, never given the default).
+#[cfg(feature = "popular-202612-fixtures")]
+fn fractured_identity_grant_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    before: usize,
+    depth: u8,
+) -> Option<Option<CreatureGrantV1>> {
+    let history = &state.engine.event_history;
+    let fractured = card_id_by_name("Fractured Identity")?;
+    let (created, definition, controller) =
+        (0..before.min(history.len())).find_map(|at| match history.get(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object => Some((at, *token_def, *controller)),
+            _ => None,
+        })?;
+    let mut exiled_at = None;
+    for at in (0..created).rev() {
+        match history.get(at) {
+            Some(event::CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Exile,
+                ..
+            }) => {
+                exiled_at = Some(at);
+                break;
+            }
+            Some(event::CommittedEvent::CreateToken {
+                token_def,
+                controller: created_for,
+                ..
+            }) if *token_def == definition && *created_for == controller => {}
+            Some(
+                event::CommittedEvent::ZoneChange { .. }
+                | event::CommittedEvent::CreateToken { .. }
+                | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                | event::CommittedEvent::SpellCast { .. }
+                | event::CommittedEvent::UpkeepBegan { .. }
+                | event::CommittedEvent::BeginningEndStep { .. },
+            ) => return None,
+            _ => {}
+        }
+    }
+    let exiled_at = exiled_at?;
+    let Some(event::CommittedEvent::ZoneChange {
+        object: exiled,
+        controller_before,
+        ..
+    }) = history.get(exiled_at)
+    else {
+        return None;
+    };
+    let Some((Zone::Battlefield, generation)) = zone_and_zcc_before(state, *exiled, exiled_at)
+    else {
+        return None;
+    };
+    if *exiled == token.object || controller != controller_before.opponent() {
+        return None;
+    }
+    let resolving = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(at, _)| *at < exiled_at)
+        .any(|(at, event)| {
+            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return false;
+            };
+            let on_stack = |position: usize| {
+                zone_and_zcc_before(state, receipt.spell, position)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+            };
+            state.objects.try_get(receipt.spell).is_some_and(|spell| {
+                crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
+                    == Ok(Some(fractured))
+            }) && on_stack(exiled_at)
+                && on_stack(created)
+                && last_target_before_v1(state, receipt.stack_item_id, exiled_at)
+                    == Some((*exiled, generation))
+        });
+    if !resolving {
+        return None;
+    }
+    let link = ObjectLinkV4 {
+        object: *exiled,
+        zone_change_count: generation,
+    };
+    if ![0, 1]
+        .into_iter()
+        .any(|face| donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1))
+    {
+        return Some(None);
+    }
+    Some(
+        authenticated_mods_for_link(state, link, exiled_at, depth + 1)
+            .map(|mods| mods.creature_grant_v1),
+    )
+}
+
+/// The target and its generation named by the last `Targeted` row of
+/// `identity` before `before`: the final target a spell or ability with one
+/// target resolves with, after any retarget.
+#[cfg(feature = "popular-202612-fixtures")]
+fn last_target_before_v1(
+    state: &GameState,
+    identity: StackItemId,
+    before: usize,
+) -> Option<(ObjectId, u32)> {
+    state.engine.event_history[..before]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            event::CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == identity => Some((*target, *target_zone_change_count)),
+            _ => None,
+        })
+}
+
+/// Whether a copy record before `before` gives `definition` the creature
+/// grant `grant`: an entry application, a token receipt, a Saheeli
+/// application or a Phyrexian Metamorph copy (the records with copiable
+/// values). With none, no token of that definition can have inherited that
+/// grant, and `copied_token_grant_v1` looks no further.
+#[cfg(feature = "popular-202612-fixtures")]
+fn grant_origin_recorded_v1(
+    state: &GameState,
+    before: usize,
+    definition: u16,
+    grant: CreatureGrantV1,
+) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let granted = |values: &CopiableValuesV1| {
+        values.card_def == definition && values.mods.creature_grant_v1 == grant
+    };
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .take_while(|(at, _)| *at < before)
+        .any(|(_, event)| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied { values, .. }
+                | ProvenanceV1::TokenCopyCreated { values, .. }
+                | ProvenanceV1::SaheeliApplied { values, .. } => granted(values),
+                _ => false,
+            },
+            event::CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::MetamorphCopied { copy, .. }
+                    if copy.values.as_ref().is_some_and(granted)
+            ),
+            _ => false,
+        })
+}
+
+/// The creature grant observed on the receipt-free token `token`, created
+/// at `created` with `definition` (rulings 918-945 on PR #1173):
+/// `Ok(Some(grant))` while that incarnation is on the battlefield with no
+/// copy layer over it (`copy_layer_over_v1`), its own installed grant
+/// (`creature_grant`); otherwise, after it departed or while a layer covers
+/// it, the grant in the values that every later copy taken from it with
+/// its definition records, which preserves the source's grant: a Phyrexian
+/// Metamorph copy naming it as copied, a token receipt naming it as donor,
+/// a Saheeli application naming it as model, or the entry application of a
+/// Phantasmal Image naming it as donor. A recipient with its own creature
+/// copy rule (Mockingbird) records its own grant, never the donor's, so its
+/// entry application observes nothing. `Ok(None)` when nothing observes it
+/// (the absence of an observation is no empty grant), `Err(())` when the
+/// retained copies disagree.
+#[cfg(feature = "popular-202612-fixtures")]
+fn observed_token_grant_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    created: usize,
+    definition: u16,
+) -> Result<Option<CreatureGrantV1>, ()> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    if state.objects.try_get(token.object).is_some_and(|live| {
+        live.zone == Zone::Battlefield && live.zone_change_count == token.zone_change_count
+    }) && !copy_layer_over_v1(state, token.object)
+    {
+        return Ok(Some(creature_grant(state, token.object)));
+    }
+    let preserved = |values: &CopiableValuesV1| {
+        (values.card_def == definition).then_some(values.mods.creature_grant_v1)
+    };
+    let mut recorded = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .filter(|(at, _)| *at > created)
+        .filter_map(|(_, event)| match event {
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied {
+                    host,
+                    donor,
+                    values,
+                } if *donor == token && entry_rule_for_link(state, *host).is_none() => {
+                    preserved(values)
+                }
+                ProvenanceV1::TokenCopyCreated { donor, values, .. } if *donor == token => {
+                    preserved(values)
+                }
+                ProvenanceV1::SaheeliApplied { model, values, .. } if *model == token => {
+                    preserved(values)
+                }
+                _ => None,
+            },
+            event::CommittedEvent::MeddlingMageEntryV1 { journal } => match journal.as_ref() {
+                JournalV1::MetamorphCopied { copy, .. }
+                    if copy.copied.source == token.object
+                        && copy.copied.zone_change_count == token.zone_change_count =>
+                {
+                    match copy.values.as_ref() {
+                        Some(values) => preserved(values),
+                        None => (copy.copied.card_def == definition).then(CreatureGrantV1::default),
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+    let Some(first) = recorded.next() else {
+        return Ok(None);
+    };
+    if recorded.all(|grant| grant == first) {
+        Ok(Some(first))
+    } else {
+        Err(())
+    }
+}
+
+/// The creature grant of a receipt-free token that Esika's Chariot or Ocelot
+/// Pride can have copied (rulings 905-945 on PR #1173). Both copy their
+/// source's grant (`standard_cards_v1::try_create_token_copy`), and no
+/// record links a creation to its source (#1166), so the grant is
+/// validated, never derived: the grant observed on the token
+/// (`observed_token_grant_v1`) is accepted when empty, as an ordinary
+/// token's, and a nonempty one only when a copy record before the token's
+/// creation gives its definition that grant (`grant_origin_recorded_v1`)
+/// and some token a recorded opportunity can have copied into that creation
+/// possibly had it (`copied_grant_supported_v1`). An observation alone
+/// creates no grant; with none, the default stands here. None refuses:
+/// retained copies that disagree, or an observed grant with no such
+/// support.
+#[cfg(feature = "popular-202612-fixtures")]
+fn copied_token_grant_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    before: usize,
+    depth: u8,
+) -> Option<CreatureGrantV1> {
+    let history = &state.engine.event_history;
+    let Some((created, definition, controller)) =
+        (0..before.min(history.len())).find_map(|at| match history.get(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object => Some((at, *token_def, *controller)),
+            _ => None,
+        })
+    else {
+        return Some(CreatureGrantV1::default());
+    };
+    let observed = match observed_token_grant_v1(state, token, created, definition) {
+        Err(()) => return None,
+        Ok(None) => return Some(CreatureGrantV1::default()),
+        Ok(Some(observed)) => observed,
+    };
+    if observed.is_empty() {
+        return Some(observed);
+    }
+    (grant_origin_recorded_v1(state, created, definition, observed)
+        && copied_grant_supported_v1(state, (created, definition, controller), observed, depth))
+    .then_some(observed)
+}
+
+/// Whether the token `source` (generation 0) possibly had the creature
+/// grant `grant` at `at` as a copy source (rulings 934-945 on PR #1173,
+/// item 2): its modifications as authenticated there carry it; or it is a
+/// receipt-free token that no Fractured Identity resolution created, with
+/// no copy application on it before `at`, that nothing observes
+/// (`observed_token_grant_v1`: it departed and no copy taken from it was
+/// retained), and the demanded nonempty grant has earlier support of its
+/// own: a recorded origin and a possible earlier Esika's Chariot or Ocelot
+/// Pride source with it (`copied_grant_supported_v1`). The absence of an
+/// observation is no empty grant, and the demand alone gives none.
+#[cfg(feature = "popular-202612-fixtures")]
+fn source_grant_possible_v1(
+    state: &GameState,
+    source: ObjectId,
+    at: usize,
+    grant: CreatureGrantV1,
+    depth: u8,
+) -> bool {
+    let link = ObjectLinkV4 {
+        object: source,
+        zone_change_count: 0,
+    };
+    if authenticated_mods_for_link(state, link, at, depth)
+        .is_some_and(|mods| mods.creature_grant_v1 == grant)
+    {
+        return true;
+    }
+    if grant.is_empty() || depth > 8 {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let Some((created, definition, controller)) =
+        (0..at.min(history.len())).find_map(|position| match history.get(position) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == source => Some((position, *token_def, *controller)),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    let applied = history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(position, _)| *position < at)
+        .any(|(_, event)| {
+            matches!(
+                event,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::EntryCopyApplied { host, .. }
+                            | ProvenanceV1::SaheeliApplied { host, .. }
+                            | ProvenanceV1::AbsorbingCopyApplied { host, .. }
+                            if *host == link
+                    )
+            )
+        });
+    state
+        .objects
+        .try_get(source)
+        .is_some_and(|live| live.v4.is_token)
+        && !applied
+        && token_copy_receipt_of_v1(state, source, at) == Some(None)
+        && fractured_identity_grant_v1(state, link, at, depth).is_none()
+        && observed_token_grant_v1(state, link, created, definition) == Ok(None)
+        && grant_origin_recorded_v1(state, created, definition, grant)
+        && copied_grant_supported_v1(state, (created, definition, controller), grant, depth)
+}
+
+/// Whether a token that a recorded opportunity can have copied into the
+/// creation at `created` of `definition` for `controller` possibly had
+/// `grant` there (`source_grant_possible_v1`, one level deeper), with the
+/// checks of Springheart's trigger conservation: an
+/// Esika's Chariot trigger's final target (`chariot_opportunities_v1`,
+/// `chariot_target_definition_v1`) or, at that player's end step with a
+/// life gain, Ocelot Prides and the city's blessing, a token created that
+/// turn before a resolution's Cat (`pride_end_step_v1`,
+/// `pride_fresh_cat_v1`, `pride_source_v1`), each on the battlefield and
+/// possibly that player's there and of that definition at the copy. Each
+/// source is authenticated at most once, and the search stops at the first
+/// that has the grant.
+#[cfg(feature = "popular-202612-fixtures")]
+fn copied_grant_supported_v1(
+    state: &GameState,
+    (created, definition, controller): (usize, u16, PlayerId),
+    grant: CreatureGrantV1,
+    depth: u8,
+) -> bool {
+    let history = &state.engine.event_history;
+    let end = created + 1;
+    let mut checked = std::collections::BTreeSet::new();
+    let mut supports = |source: ObjectId| {
+        checked.insert(source) && source_grant_possible_v1(state, source, created, grant, depth + 1)
+    };
+    if chariot_opportunities_v1(state, end, controller)
+        .iter()
+        .any(|opportunity| {
+            chariot_target_definition_v1(state, opportunity, created, controller)
+                == Some(definition)
+                && supports(opportunity.target)
+        })
+    {
+        return true;
+    }
+    if !city_blessed_v1(state, controller) {
+        return false;
+    }
+    let claimed = token_copy_claims_v1(state);
+    for end_step in 0..created {
+        if !matches!(
+            history.get(end_step),
+            Some(event::CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == controller
+        ) || (end_step + 1..created).any(|at| {
+            matches!(
+                history.get(at),
+                Some(event::CommittedEvent::UpkeepBegan { .. })
+            )
+        }) {
+            continue;
+        }
+        let Some((upkeep, _)) = pride_end_step_v1(state, end, controller, end_step) else {
+            continue;
+        };
+        let mut requests = std::collections::BTreeSet::new();
+        for start in end_step + 1..created {
+            if pride_fresh_cat_v1(state, end, controller, start, &claimed, &mut requests)
+                && (upkeep..start)
+                    .filter_map(|at| pride_source_v1(state, end, controller, at, start))
+                    .any(|(source, copied)| copied == definition && supports(source))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
 /// strictly from committed copy/token receipts and donor lineage, never from
 /// global battlefield presence of unrelated cards.
@@ -2818,106 +5447,51 @@ fn authenticated_mods_for_link(
         if *host != link {
             continue;
         }
-        // Each battlefield incarnation enters at most once, so `EntryCopyApplied`
-        // must be unique per `host` link across all history.
-        let duplicate_entry_copy =
-            state
-                .engine
-                .event_history
-                .iter()
-                .enumerate()
-                .any(|(i, other)| {
-                    i != at
-                        && matches!(
-                            other,
-                            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                if matches!(
-                                    journal.as_ref(),
-                                    ProvenanceV1::EntryCopyApplied { host: h, .. } if *h == *host
-                                )
-                        )
-                });
-        let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
-        let host_still_same = live.zone == crate::state::Zone::Battlefield
-            && live.zone_change_count == host.zone_change_count;
-        if duplicate_entry_copy
-            || host.object == donor.object
-            || zone_and_zcc_at(state, host.object, at)
-                != Some((crate::state::Zone::Battlefield, host.zone_change_count))
-            || !crate::standard_cards_v1::had_card_def(
+        // Only battlefield copies inherit the donor's modifications.
+        let kind = entry_application_direct_v1(state, at, *host, *donor, values)?;
+        let donor_mods = || {
+            if !donor_def_and_face_match(
                 state,
-                host.object,
-                host.zone_change_count,
+                *donor,
+                at,
                 values.card_def,
-            )
-            || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
-            || (host_still_same
-                && !read_state(state)
-                    .is_some_and(|c8b| c8b.permanent_copies.iter().any(|s| s.host == *host)))
-        {
-            return None;
-        }
-        #[cfg(feature = "popular-202612-fixtures")]
-        if let Some(rule) = entry_rule_for_link(state, link) {
-            if zone_and_zcc_before(state, donor.object, at)
-                != Some((Zone::Battlefield, donor.zone_change_count))
-                || !donor_def_and_face_match(
-                    state,
-                    *donor,
-                    at,
-                    values.card_def,
-                    values.face_index,
-                    depth + 1,
-                )
-            {
+                values.face_index,
+                depth + 1,
+            ) {
                 return None;
             }
-            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            rule.grant().apply(&mut expected);
-            return (values.mods == expected).then_some(expected);
-        }
-        if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
-            if zone_and_zcc_at(state, donor.object, at)
-                != Some((crate::state::Zone::Battlefield, donor.zone_change_count))
-                || !donor_def_and_face_match(
-                    state,
-                    *donor,
-                    at,
-                    values.card_def,
-                    values.face_index,
-                    depth + 1,
-                )
-            {
-                return None;
+            authenticated_mods_for_link(state, *donor, at, depth + 1)
+        };
+        let expected = match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryCopyKindV1::Creature(rule) => {
+                let mut mods = donor_mods()?;
+                rule.grant().apply(&mut mods);
+                mods
             }
-            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            expected.merge_subtypes(&[Subtype::Illusion]);
-            expected.illusion_sacrifice = true;
-            return (values.mods == expected).then_some(expected);
-        }
-        if link_had_name(state, link, crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN) {
-            if values.face_index != 0
-                || zone_and_zcc_at(state, donor.object, at)
-                    != Some((crate::state::Zone::Graveyard, donor.zone_change_count))
-                || state
-                    .objects
-                    .try_get(donor.object)
-                    .is_none_or(|d| d.card_def != values.card_def)
-                || !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(copied_def)
-            {
-                return None;
+            EntryCopyKindV1::PhantasmalImage => {
+                let mut mods = donor_mods()?;
+                mods.merge_subtypes(&[Subtype::Illusion]);
+                mods.illusion_sacrifice = true;
+                mods
             }
-            let expected = spider_man_mods();
-            return (values.mods == expected).then_some(expected);
-        }
-        return None;
+            EntryCopyKindV1::SuperiorSpiderMan => spider_man_mods(),
+        };
+        return (values.mods == expected).then_some(expected);
     }
 
-    // Token copy created by Vaultborn Tyrant or Springheart Nantuko.
+    // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
+    // receipt is the one naming its object anywhere in the history, before
+    // this use (`token_copy_receipt_of_v1`; review of PR #1173 at
+    // edfd38332, finding 3); with none, it is an ordinary token.
     if live.v4.is_token {
-        for (at, ev) in history.iter().enumerate().rev() {
-            let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
-                continue;
+        // A selected row that is not this token's receipt is impossible:
+        // refused (fail closed). No receipt at all is the ordinary token.
+        if let Some(at) = token_copy_receipt_of_v1(state, link.object, before)? {
+            let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+                state.engine.event_history.get(at)
+            else {
+                return None;
             };
             let ProvenanceV1::TokenCopyCreated {
                 token,
@@ -2925,117 +5499,49 @@ fn authenticated_mods_for_link(
                 producer,
                 donor,
                 values,
-                stack_item,
+                stack_item: _,
             } = journal.as_ref()
             else {
-                continue;
+                return None;
             };
-            if *token != link {
-                continue;
-            }
-            // Each token and each `CreateToken` event can be claimed by at most
-            // one `TokenCopyCreated` receipt across all history.
-            let duplicate_token_receipt =
-                state
-                    .engine
-                    .event_history
-                    .iter()
-                    .enumerate()
-                    .any(|(i, other)| {
-                        i != at
-                            && matches!(
-                                other,
-                                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                    if matches!(
-                                        journal.as_ref(),
-                                        ProvenanceV1::TokenCopyCreated {
-                                            token: other_tok,
-                                            create_at: other_create,
-                                            ..
-                                        } if other_tok.object == token.object
-                                            || *other_create == *create_at
-                                    )
-                            )
-                    });
-            // `stack_item` must be in bounds, not on the live stack, not
-            // countered, and must not collide with any non-sibling history item
-            // (siblings from the same doubled resolution share producer+donor).
-            let stack_item_collision =
-                state
-                    .engine
-                    .event_history
-                    .iter()
-                    .enumerate()
-                    .any(|(i, other)| {
-                        if i == at || !event_uses_stack_item(other, *stack_item, false) {
-                            return false;
-                        }
-                        !matches!(
-                            other,
-                            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                if matches!(
-                                    journal.as_ref(),
-                                    ProvenanceV1::TokenCopyCreated {
-                                        producer: other_prod,
-                                        donor: other_donor,
-                                        stack_item: other_item,
-                                        ..
-                                    } if *other_item == *stack_item
-                                        && *other_prod == *producer
-                                        && *other_donor == *donor
-                                )
-                        )
-                    });
-            let bad_cast_order = state.engine.event_history[at + 1..].iter().any(|ev| {
-                matches!(
-                    ev,
-                    event::CommittedEvent::PublishedCastIdentityV1 { receipt }
-                        if *stack_item >= receipt.stack_item_id
-                )
-            });
-            let broken_create_window = (*create_at + 1..at).any(|idx| {
-                matches!(
-                    history.get(idx),
-                    Some(
-                        event::CommittedEvent::PublishedCastIdentityV1 { .. }
-                            | event::CommittedEvent::SpellCast { .. }
-                            | event::CommittedEvent::UpkeepBegan { .. }
-                            | event::CommittedEvent::BeginningEndStep { .. }
-                    )
-                )
-            });
-            let copied_def = crate::card_def::CARD_DEFS.get(usize::from(values.card_def))?;
-            if duplicate_token_receipt
-                || !stack_item_in_bounds(state, *stack_item)
-                || stack_item_collision
-                || bad_cast_order
-                || broken_create_window
-                || token.zone_change_count != 0
-                || *create_at >= at
-                || !copy_mods_structurally_valid(copied_def, values.face_index, &values.mods)
-                || !matches!(
-                    history.get(*create_at),
-                    Some(event::CommittedEvent::CreateToken {
-                        object,
-                        token_def,
-                        controller,
-                        ..
-                    }) if *object == token.object
-                        && *token_def == values.card_def
-                        && *controller == producer.controller
-                )
-            {
+            if token.object != link.object {
                 return None;
             }
+            // The receipt is found by its token's object. The writer records
+            // every token at generation 0, so a receipt naming this object
+            // under another generation contradicts the token: refused, not
+            // passed over to the receipt-free default below (review of PR
+            // #1173 at 12afcb5ff, finding 1).
+            if *token != link {
+                return None;
+            }
+            // The receipt passes the identity and chronology checks every
+            // token-copy receipt faces (`token_copy_receipt_admissible_v1`,
+            // shared with Springheart's paid-Insect exemption): its batch is
+            // checked whole, it binds its own creation, its identity is in
+            // bounds and used by nothing outside the batch, and no receipt of
+            // the same producer and donor overlaps it (reviews of PR #1173 at
+            // 8e79bfd27, 873dfc8af and 12afcb5ff). No cast is ordered against
+            // `stack_item` by number: a B21 rebuild renumbers stack identities
+            // consistently but may reverse their order (#1151); the window and
+            // the collision check place the producer by history position.
+            token_copy_receipt_admissible_v1(state, at)?;
             if card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
                 == Some(producer.card_def)
             {
+                // The producer's recorded owner is its physical card's,
+                // which no zone change alters; its controller may differ
+                // (review of PR #1173 at c1bcc9281, finding 6).
                 if *donor
                     != (ObjectLinkV4 {
                         object: producer.source,
                         zone_change_count: producer.zone_change_count,
                     })
                     || !link_had_name(state, *donor, crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
+                    || state
+                        .objects
+                        .try_get(producer.source)
+                        .is_none_or(|card| card.owner != producer.owner)
                 {
                     return None;
                 }
@@ -3110,89 +5616,144 @@ fn authenticated_mods_for_link(
                 // Green Insect tokens (both prefix up to `at` and globally).
                 let springheart_id =
                     card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO);
-                let insect_id = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN);
-                let is_controller_landfall = |ev: &event::CommittedEvent| -> bool {
-                    match ev {
+                // An entry is a landfall when that incarnation entered as a
+                // land, by its own records (`EntryCopiesV1::entered_as`, read
+                // once): a land copied on entry stays a landfall after the
+                // copy ends, and neither a later incarnation's nor a later
+                // copy's land definition makes an earlier entry one (review
+                // of PR #1173 at c1bcc9281, finding 1).
+                let entry_copies = EntryCopiesV1::read(state);
+                let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
+                    let ((entrant, created), controlled) = match ev {
                         event::CommittedEvent::ZoneChange {
                             object: land,
                             to: crate::state::Zone::Battlefield,
                             controller_before,
                             ..
-                        } => state.objects.try_get(*land).is_some_and(|land_live| {
-                            let is_land = crate::card_def::CARD_DEFS
-                                .get(usize::from(land_live.card_def))
-                                .is_some_and(|d| {
-                                    d.has_type(crate::card_def::CardType::Land)
-                                        || d.transform_face.as_ref().is_some_and(|back| {
-                                            back.types.contains(&crate::card_def::CardType::Land)
-                                        })
-                                });
-                            is_land
-                                && (*controller_before == producer.controller
-                                    || land_live.controller == producer.controller)
-                        }),
+                        } => (
+                            (*land, None),
+                            state.objects.try_get(*land).is_some_and(|land_live| {
+                                *controller_before == producer.controller
+                                    || land_live.controller == producer.controller
+                            }),
+                        ),
                         event::CommittedEvent::CreateToken {
+                            object,
                             token_def,
                             controller,
                             ..
-                        } => {
-                            *controller == producer.controller
-                                && crate::card_def::CARD_DEFS
-                                    .get(usize::from(*token_def))
-                                    .is_some_and(|d| d.has_type(crate::card_def::CardType::Land))
-                        }
-                        _ => false,
-                    }
+                        } => (
+                            (*object, Some(*token_def)),
+                            *controller == producer.controller,
+                        ),
+                        _ => return false,
+                    };
+                    controlled
+                        && entry_copies
+                            .entered_as(state, entrant, lf_idx, created)
+                            .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
+                };
+                // A Springheart Nantuko incarnation is a possible trigger
+                // source of `producer.controller` at a landfall when it is on
+                // the battlefield there and possibly theirs then: the most
+                // opportunities consistent with the record. Only recorded
+                // control intervals rule a controller out (`ControlFactsV1`,
+                // read once); where changes go unrecorded, a present
+                // controller, one at departure or a missing grant disproves
+                // nothing, and the owner is never presumed (round 7 of PR
+                // #1173, finding 2, and the lead's corrections of 20:58Z).
+                let recorded_control =
+                    crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+                let possible_source = |object: ObjectId, generation: u32, lf_idx: usize| {
+                    recorded_control.as_ref().is_none_or(|facts| {
+                        facts.possible((object, generation), lf_idx, producer.controller)
+                    })
                 };
                 let count_springheart_triggers = |end: usize| -> (bool, usize) {
                     let mut producer_saw_landfall = false;
                     let mut triggers: usize = 0;
                     for (lf_idx, ev) in state.engine.event_history[..end].iter().enumerate() {
-                        if !is_controller_landfall(ev) {
+                        if !is_controller_landfall(lf_idx, ev) {
                             continue;
                         }
+                        // The producer itself witnessed an eligible landfall:
+                        // its exact incarnation, possibly its controller's.
                         if zone_and_zcc_at(state, producer.source, lf_idx)
                             == Some((crate::state::Zone::Battlefield, producer.zone_change_count))
+                            && possible_source(producer.source, producer.zone_change_count, lf_idx)
                         {
                             producer_saw_landfall = true;
                         }
                         let active_springhearts = state
                             .objects
                             .iter()
-                            .filter(|&(obj_id, obj_live)| {
-                                (obj_live.controller == producer.controller
-                                    || obj_live.owner == producer.controller)
-                                    && object_was_named_on_battlefield_at(
-                                        state,
-                                        obj_id,
-                                        crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
-                                        lf_idx,
-                                    )
+                            .filter(|&(obj_id, _)| {
+                                object_was_named_on_battlefield_at(
+                                    state,
+                                    obj_id,
+                                    crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+                                    lf_idx,
+                                ) && zone_and_zcc_at(state, obj_id, lf_idx).is_some_and(
+                                    |(zone, generation)| {
+                                        zone == crate::state::Zone::Battlefield
+                                            && possible_source(obj_id, generation, lf_idx)
+                                    },
+                                )
                             })
                             .count();
                         triggers = triggers.saturating_add(active_springhearts);
                     }
                     (producer_saw_landfall, triggers)
                 };
+                // A paid copy whose copiable values are the Green Insect
+                // token's is created as a Green Insect token too. Its trigger's
+                // outcome is already counted once, through the receipt's
+                // identity, so that creation is not also a declined payment:
+                // exempt it from the fallback count, with its siblings, when a
+                // receipt counted in the same bound authenticates it
+                // (`springheart_paid_insects_v1`; review of PR #1173 at
+                // 12afcb5ff). Fallback Insects, single or doubled, stay counted.
+                // Every Springheart receipt of this controller in the bound,
+                // by its claim or by its creation
+                // (`springheart_receipt_concerns_v1`; review at c1bcc9281,
+                // finding 4), is present evidence, never an absent one: it
+                // must pass the direct checks its own copy would, its structure and its
+                // recorded producer and host (`springheart_receipt_direct_v1`),
+                // whether or not it is the selected donor, before it is
+                // counted; otherwise the copy is refused, whatever spare
+                // trigger capacity remains (round 7 of PR #1173, finding 3,
+                // and the lead's corrections of 20:58Z).
                 let count_springheart_outcomes =
-                    |copy_end: usize, insect_end: usize, countered_end: usize| -> usize {
+                    |copy_end: usize, insect_end: usize, countered_end: usize| -> Option<usize> {
                         let mut copy_items = std::collections::BTreeSet::new();
-                        for ev in &state.engine.event_history[..copy_end] {
+                        for (i, ev) in state.engine.event_history[..copy_end].iter().enumerate() {
                             if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
                                 if let ProvenanceV1::TokenCopyCreated {
+                                    token: named,
+                                    create_at: created,
                                     producer: p,
                                     stack_item: item,
                                     ..
                                 } = journal.as_ref()
                                 {
                                     if Some(p.card_def) == springheart_id
-                                        && p.controller == producer.controller
+                                        && springheart_receipt_concerns_v1(
+                                            state,
+                                            p,
+                                            (*named, *created),
+                                            producer.controller,
+                                        )
                                     {
+                                        if !springheart_receipt_direct_v1(state, i) {
+                                            return None;
+                                        }
                                         copy_items.insert(*item);
                                     }
                                 }
                             }
                         }
+                        let paid_insects =
+                            springheart_paid_insects_v1(state, copy_end, producer.controller);
                         let mut countered_items = std::collections::BTreeSet::new();
                         for ev in &state.engine.event_history[..countered_end] {
                             if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
@@ -3210,34 +5771,25 @@ fn authenticated_mods_for_link(
                                 }
                             }
                         }
-                        let mut insect_triggers: usize = 0;
-                        let mut prev_was_insect = false;
-                        for ev in &state.engine.event_history[..insect_end] {
-                            let is_insect = matches!(
-                                ev,
-                                event::CommittedEvent::CreateToken {
-                                    token_def,
-                                    controller,
-                                    ..
-                                } if Some(*token_def) == insect_id
-                                    && *controller == producer.controller
-                            );
-                            if is_insect && !prev_was_insect {
-                                insect_triggers = insect_triggers.saturating_add(1);
-                            }
-                            prev_was_insect = is_insect;
-                        }
-                        copy_items
-                            .len()
-                            .saturating_add(insect_triggers)
-                            .saturating_add(countered_items.len())
+                        let insect_triggers = springheart_fallback_runs_v1(
+                            state,
+                            insect_end,
+                            producer.controller,
+                            &paid_insects,
+                        );
+                        Some(
+                            copy_items
+                                .len()
+                                .saturating_add(insect_triggers)
+                                .saturating_add(countered_items.len()),
+                        )
                     };
                 let (producer_saw_landfall, prefix_triggers) =
                     count_springheart_triggers(*create_at);
-                let prefix_outcomes = count_springheart_outcomes(at + 1, *create_at, *create_at);
+                let prefix_outcomes = count_springheart_outcomes(at + 1, *create_at, *create_at)?;
                 let full_len = state.engine.event_history.len();
                 let (_, total_triggers) = count_springheart_triggers(full_len);
-                let total_outcomes = count_springheart_outcomes(full_len, full_len, full_len);
+                let total_outcomes = count_springheart_outcomes(full_len, full_len, full_len)?;
                 if !producer_saw_landfall
                     || prefix_triggers < prefix_outcomes
                     || total_triggers < total_outcomes
@@ -3247,54 +5799,7 @@ fn authenticated_mods_for_link(
                 // Require Springheart Nantuko to be attached to `donor` (either live
                 // on the same incarnation, or via a committed Bestow cast targeting
                 // exact `donor` before `*create_at`).
-                let producer_live = state.objects.try_get(producer.source)?;
-                let donor_live = state.objects.try_get(donor.object)?;
-                let producer_same = producer_live.zone == crate::state::Zone::Battlefield
-                    && producer_live.zone_change_count == producer.zone_change_count;
-                let donor_same = donor_live.zone == crate::state::Zone::Battlefield
-                    && donor_live.zone_change_count == donor.zone_change_count;
-                let live_attached = producer_same && producer_live.v4.attached_to == Some(*donor);
-                if producer_same
-                    && donor_same
-                    && crate::engine::object_has_type(
-                        state,
-                        donor.object,
-                        crate::card_def::CardType::Creature,
-                    )
-                    && !live_attached
-                {
-                    return None;
-                }
-                let bestow_cast_attached =
-                    history[..*create_at]
-                        .iter()
-                        .enumerate()
-                        .any(|(cast_at, ev)| {
-                            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev
-                            else {
-                                return false;
-                            };
-                            if receipt.spell != producer.source
-                                || receipt.stack_zone_change_count.checked_add(1)
-                                    != Some(producer.zone_change_count)
-                            {
-                                return false;
-                            }
-                            history[cast_at + 1..*create_at].iter().any(|t_ev| {
-                                matches!(
-                                    t_ev,
-                                    event::CommittedEvent::Targeted {
-                                        target,
-                                        target_zone_change_count,
-                                        targeting_stack_item,
-                                        ..
-                                    } if *targeting_stack_item == receipt.stack_item_id
-                                        && *target == donor.object
-                                        && *target_zone_change_count == donor.zone_change_count
-                                )
-                            })
-                        });
-                if !live_attached && !bestow_cast_attached {
+                if !springheart_attached_v1(state, producer, donor, *create_at)? {
                     return None;
                 }
                 let expected = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
@@ -3302,6 +5807,23 @@ fn authenticated_mods_for_link(
             }
             return None;
         }
+        // A receipt-free token: the plain token default, or the creature
+        // grant a Fractured Identity resolution evidences, exactly, refused
+        // when that evidence contradicts it (finding 3); else the grant
+        // observed on it, when empty or supported by a possible Esika's
+        // Chariot or Ocelot Pride source, refused otherwise (rulings
+        // 905-933).
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            let grant = match fractured_identity_grant_v1(state, link, before, depth) {
+                Some(evidenced) => evidenced?,
+                None => copied_token_grant_v1(state, link, before, depth)?,
+            };
+            let mut mods = C8bCopyModsV1::default();
+            grant.apply(&mut mods);
+            return Some(mods);
+        }
+        #[cfg(not(feature = "popular-202612-fixtures"))]
         return Some(C8bCopyModsV1::default());
     }
 
@@ -3510,99 +6032,18 @@ fn donor_land_animated_at_entry(
             if *host != host_link
                 || *card_def != donor.card_def
                 || *until_end_of_turn != anim.until_end_of_turn
-                || !stack_item_in_bounds(state, *stack_item)
+                || !stack_item_in_bounds(state, *stack_item, Some(host_link.object))
                 || stack_item_collides_in_history(state, *stack_item, at, false)
                 || !animation_timestamp_valid_and_unique(state, at, host_link, *animation_timestamp)
             {
                 return false;
             }
-            // Enforce sound stack-item allocation ordering without rejecting
-            // legal instant-speed LIFO stacking:
-            // 1. A LandAnimated that already resolved at `at` was allocated
-            //    before any spell cast at `cast_idx > at`.
-            // 2. If a spell cast at `cast_idx < at` is still on the stack at
-            //    `at` (leaves at `leave_idx > at`), LIFO requires `stack_item`
-            //    to sit above it (`*stack_item > receipt.stack_item_id`).
-            // 3. If that spell resolves across `entry` (`at < entry < leave_idx`),
-            //    any later `LandAnimated` at `later_at > leave_idx` could not
-            //    have been allocated between the spell cast and `stack_item`
-            //    (`receipt.stack_item_id < later_item < *stack_item` is
-            //    impossible under LIFO).
-            // 4. Any later `LandAnimated` separated by an upkeep or end-step
-            //    boundary was allocated after an empty stack (`*stack_item < later_item`).
-            let full_history = &state.engine.event_history;
-            for (cast_idx, hist_ev) in full_history.iter().enumerate() {
-                let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = hist_ev else {
-                    continue;
-                };
-                if cast_idx > at {
-                    if *stack_item >= receipt.stack_item_id {
-                        return false;
-                    }
-                } else if cast_idx < at {
-                    let leave_idx = full_history[cast_idx + 1..]
-                        .iter()
-                        .position(|later| {
-                            matches!(
-                                later,
-                                event::CommittedEvent::ZoneChange {
-                                    object,
-                                    from: crate::state::Zone::Stack,
-                                    ..
-                                } if *object == receipt.spell
-                            )
-                        })
-                        .map_or(full_history.len(), |off| cast_idx + 1 + off);
-                    if at < leave_idx {
-                        if *stack_item <= receipt.stack_item_id {
-                            return false;
-                        }
-                        if entry < leave_idx {
-                            let lifo_inversion =
-                                full_history[leave_idx + 1..].iter().any(|later| {
-                                    matches!(
-                                        later,
-                                        event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                                            if matches!(
-                                                journal.as_ref(),
-                                                ProvenanceV1::LandAnimated {
-                                                    stack_item: later_item,
-                                                    ..
-                                                } if *later_item > receipt.stack_item_id
-                                                    && *later_item < *stack_item
-                                            )
-                                    )
-                                });
-                            if lifo_inversion {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            for (offset, later_ev) in full_history[at + 1..].iter().enumerate() {
-                let later_at = at + 1 + offset;
-                let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = later_ev else {
-                    continue;
-                };
-                let ProvenanceV1::LandAnimated {
-                    stack_item: later_item,
-                    ..
-                } = journal.as_ref()
-                else {
-                    continue;
-                };
-                let stack_emptied_between = full_history[at + 1..later_at].iter().any(|mid| {
-                    matches!(
-                        mid,
-                        event::CommittedEvent::UpkeepBegan { .. }
-                            | event::CommittedEvent::BeginningEndStep { .. }
-                    )
-                });
-                if stack_emptied_between && *stack_item >= *later_item {
-                    return false;
-                }
-            }
+            // No cast and no other animation is ordered against
+            // `stack_item` by number: a B21 rebuild renumbers stack
+            // identities consistently but may reverse their order (#1151).
+            // The activation leaves no record of its own, so nothing places
+            // it among the casts by history position; the record's place,
+            // its timestamp (above) and its turn (below) bind it in time.
             let latest_later_ts =
                 state.engine.event_history[at + 1..]
                     .iter()

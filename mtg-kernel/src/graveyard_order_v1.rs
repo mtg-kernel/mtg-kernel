@@ -431,6 +431,10 @@ pub(crate) fn public_boundary(
     // before any replay or projection (the public observations and a repeat
     // `choose_order` all start here).
     crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
+    // A restored game's saved original is range-checked before its replay
+    // or any projection reads it, as every restore entry does (review of
+    // PR #1173, finding 3). A native or checked game skips it.
+    crate::engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
     if !enabled(state) {
         return Err("Premodern ordered observation requires its native reset profile".into());
     }
@@ -2038,6 +2042,132 @@ mod tests {
         let mut legacy = round_trip(&legacy);
         pick_next(&mut legacy, owner, &[first, second], second);
         assert_eq!(legacy.players[owner.index()].graveyard, [second, first]);
+    }
+
+    /// #1152 (lead ruling 2026-12-08, item 1): the original world a pending
+    /// graveyard order keeps for its replay is range-checked by the restore
+    /// preflight, as the game around it is. Wrath of God waits on its
+    /// owner's graveyard order; the genuine save passes the preflight and
+    /// play goes on. A seat, a printing or an object reference outside the
+    /// nested world's own tables, planted there alone, is refused by the
+    /// preflight, before any check or replay reads that world, and by the
+    /// direct public observations and order choice (review of PR #1173,
+    /// finding 3), which replay the checkpoint without a restore entry.
+    #[test]
+    fn restore_preflight_range_checks_a_pending_graveyard_orders_original_world() {
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let first = put(&mut state, owner, "Birds of Paradise", Zone::Battlefield);
+        let second = put(&mut state, owner, "Wall of Roots", Zone::Battlefield);
+        let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
+        state.players[owner.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&wrath)
+        ));
+        step(&mut state, Action::CastSpell(wrath)).unwrap();
+        for _ in 0..4 {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::ChooseEffectTargets { .. } => break,
+                other => panic!("expected Wrath to suspend for graveyard order, got {other:?}"),
+            }
+        }
+        assert!(pending_original(&state).is_some());
+        let round_trip = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+        assert_eq!(
+            crate::engine::restore_preflight_v1(&round_trip(&state)),
+            Ok(())
+        );
+        let mut restored = round_trip(&state);
+        // The public observations of the restored checkpoint (review of
+        // PR #1173, finding 3) read it as the restore entries do.
+        let observed = crate::premodern_ordered_public_v1::observe(&restored, owner)
+            .unwrap()
+            .order_choice
+            .expect("the owner's order choice");
+        assert!(
+            crate::premodern_ordered_public_v1::observe_human_order(&restored, owner)
+                .unwrap()
+                .is_some()
+        );
+        pick_next(&mut restored, owner, &[first, second], second);
+        assert_eq!(
+            restored.players[owner.index()].graveyard,
+            [second, first, wrath]
+        );
+
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap() + 7);
+        // Plants an out-of-range value in a world: (world, card, absent object).
+        type Plant = fn(&mut GameState, ObjectId, ObjectId);
+        let cases: [(&str, ObjectId, Plant); 3] = [
+            (
+                "saved card names a player outside the game",
+                first,
+                |world, card, _| world.objects.get_mut(card).controller = PlayerId(2),
+            ),
+            (
+                "saved card names a card printing outside the catalog",
+                first,
+                |world, card, _| {
+                    world.objects.get_mut(card).card_def =
+                        u16::try_from(crate::card_def::CARD_DEFS.len()).unwrap();
+                },
+            ),
+            (
+                "saved game names an object outside the game",
+                ObjectId(0),
+                |world, _, absent| world.players[0].graveyard.push(absent),
+            ),
+        ];
+        for (reason, source, plant) in cases {
+            let mut altered = state.clone();
+            let pending = altered.engine.graveyard_order_v1.pending.as_mut().unwrap();
+            // Only the nested world is out of range: the refusal names it.
+            plant(pending.original.as_mut(), first, absent);
+            assert_eq!(
+                crate::engine::restore_preflight_v1(&round_trip(&altered)),
+                Err((
+                    source,
+                    format!("graveyard order's original world: {reason}")
+                )),
+                "{reason}"
+            );
+            let mut altered = round_trip(&altered);
+            // The direct public paths refuse it before any replay or
+            // projection reads the nested world (finding 3).
+            let refusal = Err(format!("graveyard order's original world: {reason}"));
+            assert_eq!(
+                crate::premodern_ordered_public_v1::observe(&altered, owner).map(|_| ()),
+                refusal,
+                "{reason}"
+            );
+            assert_eq!(
+                crate::premodern_ordered_public_v1::observe_human_order(&altered, owner)
+                    .map(|_| ()),
+                refusal,
+                "{reason}"
+            );
+            assert_eq!(
+                crate::premodern_ordered_public_v1::choose_order(
+                    &mut altered.clone(),
+                    owner,
+                    &observed,
+                    0
+                ),
+                refusal,
+                "{reason}"
+            );
+            assert!(
+                matches!(
+                    advance_until_decision(&mut altered),
+                    Decision::Halted { source: halted, .. } if halted == source
+                ),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
