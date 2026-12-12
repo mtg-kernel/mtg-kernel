@@ -9250,8 +9250,6 @@ fn donor_land_animated_at_entry(
     state: &GameState,
     donor: AbilitySourceContractV4,
     def: &crate::card_def::CardDef,
-    donor_same_incarnation: bool,
-    can_have_expired_eot: bool,
     entry: usize,
 ) -> bool {
     let Some(anim) = def.animation else {
@@ -9261,6 +9259,10 @@ fn donor_land_animated_at_entry(
         object: donor.source,
         zone_change_count: donor.zone_change_count,
     };
+    // Phasing keeps the activation on its original incarnation. Only a
+    // departure moves the same-turn uses into the archive.
+    let donor_same_incarnation = crate::state::battlefield_incarnation_holds(state, host_link);
+    let can_have_expired_eot = !donor_same_incarnation || has_cleanup_boundary_after(state, entry);
     state.engine.event_history[..entry]
         .iter()
         .enumerate()
@@ -9412,7 +9414,6 @@ fn donor_type_granted_at_entry(
     entry: usize,
 ) -> bool {
     use crate::card_def::CardType;
-    let can_have_expired_eot = !donor_same_incarnation || has_cleanup_boundary_after(state, entry);
 
     // Static battlefield permanents that were on the battlefield at `entry`
     // (covers cases where the static permanent left play after `entry`).
@@ -9524,16 +9525,7 @@ fn donor_type_granted_at_entry(
         }
     }
 
-    if def.animation.is_some()
-        && donor_land_animated_at_entry(
-            state,
-            donor,
-            def,
-            donor_same_incarnation,
-            can_have_expired_eot,
-            entry,
-        )
-    {
+    if def.animation.is_some() && donor_land_animated_at_entry(state, donor, def, entry) {
         return true;
     }
 
