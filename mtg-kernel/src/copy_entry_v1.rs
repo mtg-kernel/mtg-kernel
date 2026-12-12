@@ -3654,6 +3654,23 @@ fn springheart_fallback_runs_v1(
     let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
         return 0;
     };
+    let runs = springheart_insect_runs_v1(state, end, controller, paid, insect);
+    if runs.is_empty() {
+        return 0;
+    }
+    runs.len()
+        .saturating_sub(springheart_external_insect_credits_v1(
+            state, end, controller, insect, &runs,
+        ))
+}
+
+fn springheart_insect_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    paid: &std::collections::BTreeSet<usize>,
+    insect: u16,
+) -> Vec<Vec<usize>> {
     let mut runs: Vec<Vec<usize>> = Vec::new();
     let mut open = false;
     for (at, event) in state.engine.event_history[..end].iter().enumerate() {
@@ -3676,13 +3693,7 @@ fn springheart_fallback_runs_v1(
         }
         open = is_insect;
     }
-    if runs.is_empty() {
-        return 0;
-    }
-    runs.len()
-        .saturating_sub(springheart_external_insect_credits_v1(
-            state, end, controller, insect, &runs,
-        ))
+    runs
 }
 
 /// Match each run to at most one stack identity, with one additional
@@ -5801,61 +5812,122 @@ fn controlled_landfalls_v1(
         .collect()
 }
 
-/// A countered Nantuko trigger and a paid copy cannot spend the same
-/// landfall of the same source. Check each named outcome against a
-/// distinct earlier opportunity. Multiple tokens made by one stack item
-/// still spend only one opportunity. Unnamed Insects stay in the pool.
+/// A counter or paid copy names its Nantuko. An Insect usually does not.
+/// Reserve each named outcome's latest available earlier trigger on its
+/// own incarnation, in reverse outcome order. This leaves the largest
+/// possible number of early triggers for the unattributed Insects.
 fn springheart_counter_witnessed_v1(
     state: &GameState,
     at: usize,
     producer: &AbilitySourceContractV4,
 ) -> bool {
     let history = &state.engine.event_history;
-    let same = |other: &AbilitySourceContractV4| {
-        other.source == producer.source
-            && other.zone_change_count == producer.zone_change_count
-            && other.controller == producer.controller
-            && other.card_def == producer.card_def
-    };
+    let controller = producer.controller;
     let mut items = std::collections::BTreeSet::new();
-    let mut outcomes = Vec::new();
+    let mut named: std::collections::BTreeMap<_, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
         let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
             continue;
         };
-        match journal.as_ref() {
+        let (source, end) = match journal.as_ref() {
             ProvenanceV1::AbilityCountered {
                 kind: CounteredAbilityKindV1::SpringheartLandfall { producer: p },
                 ..
-            } if same(p) => {
-                // The first counter receipt checks this source's entire history.
+            } if p.controller == controller => {
+                // Receipts are checked in order. The first counter for this
+                // controller accounts for all the sources together.
                 if i < at {
                     return true;
                 }
-                outcomes.push(i);
+                (p, i)
             }
             ProvenanceV1::TokenCopyCreated {
                 producer: p,
                 stack_item,
                 create_at,
                 ..
-            } if same(p) && items.insert(*stack_item) => outcomes.push(*create_at),
-            _ => {}
+            } if p.controller == controller
+                && p.card_def == producer.card_def
+                && items.insert(*stack_item) =>
+            {
+                (p, *create_at)
+            }
+            _ => continue,
+        };
+        named
+            .entry((source.source, source.zone_change_count))
+            .or_default()
+            .push(end);
+    }
+    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+    let landfalls = controlled_landfalls_v1(state, controller, control.as_ref());
+    let mut reserved = vec![0usize; landfalls.len()];
+    let possible = |link, i| {
+        control
+            .as_ref()
+            .is_none_or(|facts| facts.possible(link, i, controller))
+    };
+    for (link, mut ends) in named {
+        ends.sort_unstable();
+        let mut available = landfalls.iter().enumerate().rev().filter(|&(_, &i)| {
+            zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
+                && possible(link, i)
+        });
+        for end in ends.into_iter().rev() {
+            let Some((index, _)) = available.find(|&(_, &i)| i < end) else {
+                return false;
+            };
+            reserved[index] += 1;
         }
     }
-    outcomes.sort_unstable();
-    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
-    let landfalls = controlled_landfalls_v1(state, producer.controller, control.as_ref());
-    let link = (producer.source, producer.zone_change_count);
-    let mut available = landfalls.into_iter().filter(|&i| {
-        zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
-            && control
-                .as_ref()
-                .is_none_or(|facts| facts.possible(link, i, producer.controller))
-    });
-    outcomes
-        .into_iter()
-        .all(|end| available.next().is_some_and(|i| i < end))
+
+    // A later land cannot account for an earlier fallback. Check the
+    // prefixes before each new opportunity, crediting external copies
+    // exactly as in the aggregate check. No source is guessed for a run.
+    let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
+        return true;
+    };
+    let paid = springheart_paid_insects_v1(state, history.len(), controller);
+    let runs = springheart_insect_runs_v1(state, history.len(), controller, &paid, insect);
+    let mut opportunities = landfalls.iter().copied().zip(reserved).peekable();
+    let mut spare = 0usize;
+    for (index, run) in runs.iter().enumerate() {
+        while let Some((i, used)) = opportunities.next_if(|&(i, _)| i < run[0]) {
+            let sources = state
+                .objects
+                .iter()
+                .filter(|&(id, _)| {
+                    object_was_named_on_battlefield_at(
+                        state,
+                        id,
+                        crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+                        i,
+                    ) && zone_and_zcc_at(state, id, i)
+                        .is_some_and(|(_, generation)| possible((id, generation), i))
+                })
+                .count();
+            spare = spare.saturating_add(sources.saturating_sub(used));
+        }
+        let count = index + 1;
+        if spare >= count
+            || runs
+                .get(count)
+                .is_some_and(|next| opportunities.peek().is_none_or(|&(i, _)| next[0] < i))
+        {
+            continue;
+        }
+        let external = springheart_external_insect_credits_v1(
+            state,
+            history.len(),
+            controller,
+            insect,
+            &runs[..count],
+        );
+        if count.saturating_sub(external) > spare {
+            return false;
+        }
+    }
+    true
 }
 
 /// Countered landfalls spend a trigger too. Use the same evidence when
