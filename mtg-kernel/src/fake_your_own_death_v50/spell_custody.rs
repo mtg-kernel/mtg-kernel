@@ -403,6 +403,8 @@ pub(super) fn copy_creation(
     }
 }
 pub(crate) fn publish_copy_created(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake copy creation lookup");
     let Some(item) = state
         .stack
         .iter()

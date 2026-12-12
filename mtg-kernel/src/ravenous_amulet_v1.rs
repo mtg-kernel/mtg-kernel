@@ -3,6 +3,7 @@
 use crate::event_history_v1::EventKindV1;
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::StopV1;
 use crate::{
     card_def::{
         ActivationTargetFilter, CardType, CostComponent, PermanentFilter, TargetSpec, CARD_DEFS,
@@ -447,7 +448,7 @@ fn remove_owned(
     state: &mut GameState,
     owner: &OwnerV1,
     kind: RemovalKindV1,
-) -> Result<Option<u64>, String> {
+) -> Result<u64, StopV1> {
     validate_item(state, &owner.item)?;
     if state.engine.event_history.len() as u64 != owner.history_index
         || operation_world(state)? != after_removal(&owner.world, &owner.item, kind)?
@@ -488,11 +489,11 @@ fn remove_owned(
         })
     {
         crossed.settle_at(state, owner.item.source);
-        return Ok(None);
+        return Err(crossed.into());
     }
-    Ok(Some(index))
+    Ok(index)
 }
-fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), String> {
+fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), StopV1> {
     let index = state.engine.event_history.len() as u64;
     let output_world = Box::new(operation_world(state)?);
     state
@@ -505,24 +506,24 @@ fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Resu
                 operation,
                 output_world,
             }),
-        })
-        .defer_crossing_v1();
-    crate::soul_counters_v1::validate(state)
+        })?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Amulet completion validation");
+    crate::soul_counters_v1::validate(state)?;
+    Ok(())
 }
-pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), String> {
+pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), StopV1> {
     let Some(owner) = owner else {
         return Ok(());
     };
-    let Some(removed) = remove_owned(state, &owner, RemovalKindV1::Countered)? else {
-        return Ok(());
-    };
+    let removed = remove_owned(state, &owner, RemovalKindV1::Countered)?;
     complete(state, removed, OperationV1::Countered)
 }
 pub(crate) fn resolve(
     state: &mut GameState,
     owner: OwnerV1,
     ctx: &crate::effect::ExecCtx,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let mut expected = crate::effect::ExecCtx::no_targets(owner.item.source, owner.item.controller);
     expected.stack_item_id = Some(owner.item.v4.stack_item_id);
     expected.paid_cost_refs = owner.item.v4.paid_cost_refs.clone();
@@ -530,11 +531,9 @@ pub(crate) fn resolve(
     if ctx != &expected {
         return Err("Amulet resolving context changed its whole paid input".into());
     }
-    let Some(removed) = remove_owned(state, &owner, RemovalKindV1::Resolving)? else {
-        return Ok(());
-    };
+    let removed = remove_owned(state, &owner, RemovalKindV1::Resolving)?;
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         owner
             .item
             .inline_effect
@@ -542,7 +541,7 @@ pub(crate) fn resolve(
             .ok_or("Amulet program absent")?,
         ctx,
         state,
-    );
+    )?;
     if state.engine.halted.is_some() || state.engine.pending_effect.is_some() {
         return Err("Amulet atomic program halted or suspended".into());
     }

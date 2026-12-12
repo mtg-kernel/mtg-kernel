@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 stops versionless damage-order replay and linked entry at the first
-/// crossing, before trying another order or recording another halt (#1133).
+/// 9 stops legacy damage replay, linked entry, Hunter, Ravenous Amulet and
+/// Faebloom copy publication at the first step over the limit (#1133).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).
