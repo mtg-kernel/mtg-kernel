@@ -33454,8 +33454,18 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     ));
                     return;
                 }
+                if stop_crossed_at_v1(state, source.source) {
+                    return;
+                }
+                step_bound_v1::with_processing_object_v1(
+                    state,
+                    source.source,
+                    collect_and_queue_triggers,
+                );
+                stop_crossed_at_v1(state, source.source);
+            } else {
+                collect_and_queue_triggers(state);
             }
-            collect_and_queue_triggers(state);
         }
         Step::Draw => {
             let p = state.active_player;

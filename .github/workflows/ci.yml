@@ -811,6 +811,9 @@ jobs:
             engine::t17_event_adapter_tests::selections::chain_of_vapor_ \
             engine::t17_r15_c1_tests::disruptor_flute_ \
             engine::t17_draw_continuation_tests::shanna_payment_ \
+            engine::t17_r15_a2_tests::eternal::upkeep_initiative_ \
+            engine::t17_r15_a2_tests::eternal::galvanic_relay_exile_ \
+            engine::t17_r15_a2_tests::eternal::highway_robbery_discard_ \
             engine::t17_r15_c2_tests::eternal::nacatl_avenger_crossing_ \
             engine::t17_r15_c2_tests::eternal::suspend_exile_ \
             engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \

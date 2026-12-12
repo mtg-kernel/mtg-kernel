@@ -234,6 +234,123 @@ mod eternal {
     use super::*;
 
     #[test]
+    fn upkeep_initiative_crossing_names_the_granter_before_collecting() {
+        let mut state = world(P0);
+        let source = put(&mut state, P0, "Seasoned Dungeoneer", Zone::Hand);
+        cast(&mut state, source, &[(ManaColor::C, 3), (ManaColor::W, 1)]);
+        finish(&mut state, None);
+        assert_eq!(state.initiative, Some(P0));
+        pass_to_end_of_step(&mut state, Step::End, P1);
+        let (fit, crossed) = at_bound(&state, source, pass_and_advance, |event| {
+            matches!(event, CommittedEvent::InitiativeTrigger { binding }
+                if binding.kind == InitiativeTriggerKindV1::VentureAtUpkeep
+                && binding.source.source == source && binding.player == P0)
+        });
+        assert_eq!(fit.step, Step::Upkeep);
+        assert!(fit.stack.iter().any(|item| item.source == source
+            && matches!(
+                item.inline_effect,
+                Some(EffectOp::ResolveInitiativeTrigger { .. })
+            )));
+        assert_eq!(crossed.step, Step::Upkeep);
+        assert!(crossed.stack.is_empty());
+        assert!(crossed.engine.pending_triggers.is_empty());
+    }
+
+    #[test]
+    fn galvanic_relay_exile_crossing_does_not_link_or_authorize_the_card() {
+        let mut state = world(P0);
+        let spell = put(&mut state, P0, "Galvanic Relay", Zone::Hand);
+        cast(&mut state, spell, &[(ManaColor::C, 2), (ManaColor::R, 1)]);
+        at_stack(&mut state, spell, StackItemKind::Spell);
+        let top = state.players[P0.index()].library[0];
+        let (fit, crossed) = at_bound(&state, spell, resolve, |event| {
+            moved(event, top, Zone::Library, Zone::Exile)
+        });
+        let permission = fit
+            .engine
+            .exile_play_permissions
+            .iter()
+            .find(|p| p.object == top)
+            .unwrap();
+        assert!(crate::eternal_legacy_e7a_v1::permission_dormant(
+            &fit, permission
+        ));
+        assert_eq!(fit.objects.get(top).zone, Zone::Exile);
+        assert_eq!(crossed.objects.get(top).zone, Zone::Exile);
+        assert!(crossed
+            .engine
+            .exile_play_permissions
+            .iter()
+            .all(|p| p.object != top));
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|e| e.e7a.relayed.is_empty()));
+    }
+
+    #[test]
+    fn highway_robbery_discard_keeps_the_spell_as_source_through_draws_and_departure() {
+        let mut state = world(P0);
+        let spell = put(&mut state, P0, "Highway Robbery", Zone::Hand);
+        let card = put(&mut state, P0, "Forest", Zone::Hand);
+        put(&mut state, P0, "Mountain", Zone::Hand);
+        cast(&mut state, spell, &[(ManaColor::C, 1), (ManaColor::R, 1)]);
+        drive_to(
+            &mut state,
+            |_, d| {
+                matches!(
+                    d,
+                    Decision::ChooseOptionalCost {
+                        discard_payable: true,
+                        ..
+                    }
+                )
+            },
+            None,
+        );
+        step(
+            &mut state,
+            Action::ChooseOptionalCost(OptionalCostChoice::Discard),
+        )
+        .unwrap();
+        assert!(matches!(advance_until_decision(&mut state),
+            Decision::Discard { player: P0, count: 1, choices } if choices.contains(&card)));
+        let top = &state.players[P0.index()].library[..2];
+        for point in 0..3 {
+            let (fit, crossed) = at_bound(
+                &state,
+                spell,
+                |branch| answer_and_advance(branch, Action::Discard(vec![card])),
+                |event| {
+                    if point == 2 {
+                        moved(event, spell, Zone::Stack, Zone::Graveyard)
+                    } else {
+                        matches!(event, CommittedEvent::Draw { player: P0, object: Some(id) } if *id == top[point])
+                    }
+                },
+            );
+            assert_eq!(fit.players[P0.index()].graveyard, [card, spell]);
+            assert!(top
+                .iter()
+                .all(|id| fit.players[P0.index()].hand.contains(id)));
+            assert_eq!(crossed.objects.get(card).zone, Zone::Graveyard);
+            assert_eq!(
+                crossed.objects.get(spell).zone,
+                if point == 2 {
+                    Zone::Graveyard
+                } else {
+                    Zone::Stack
+                }
+            );
+            assert_eq!(
+                crossed.players[P0.index()].draws_this_turn,
+                state.players[P0.index()].draws_this_turn + if point == 0 { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
     fn wheel_stops_before_observing_the_second_players_discards() {
         let mut state = world(P0);
         let wheel = put(&mut state, P0, "Wheel of Fortune", Zone::Hand);

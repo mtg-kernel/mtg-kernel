@@ -1766,7 +1766,9 @@ fn galvanic_relay_effect(ctx: &ExecCtx, state: &mut GameState) {
     let Some(&top) = state.players[player.index()].library.first() else {
         return;
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile)).is_err() {
+        return;
+    }
     let live = state.objects.get(top);
     if live.zone != Zone::Exile {
         return;
