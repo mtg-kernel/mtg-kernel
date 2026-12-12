@@ -1429,7 +1429,14 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             event::propose_and_commit_batch(state, events);
         }
         S1dOpV1::SagittarsVolleyV1 => {
-            crate::effect::execute(&destroy_target(), ctx, state);
+            if crate::effect::try_execute_v1(&destroy_target(), ctx, state).is_err() {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Sagittars' Volley flier scan",
+            );
             let events = battlefield(state)
                 .filter(|&object| {
                     state.objects.get(object).controller != ctx.controller

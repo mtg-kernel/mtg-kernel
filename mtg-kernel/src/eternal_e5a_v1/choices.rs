@@ -442,8 +442,13 @@ fn try_finish(
                 return Ok(false);
             };
             // Hidden: the opponent learns only that a card left the library.
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Hand),
+            )?;
             shuffle(state, player)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Beseech found card");
             if !bargained || state.objects.get(card.object).zone != Zone::Hand {
                 return Ok(false);
             }

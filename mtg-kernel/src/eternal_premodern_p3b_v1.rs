@@ -340,7 +340,11 @@ fn haunting_echoes_resolve(ctx: &ExecCtx, state: &mut GameState) {
         .copied()
         .filter(|&card| !state.objects.get(card).v4.is_token && !basic_land(state, card))
         .collect::<Vec<_>>();
-    exile_all(state, &graveyard);
+    if exile_all(state, &graveyard).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Haunting Echoes name scan");
     #[cfg(feature = "popular-202612-fixtures")]
     if player == ctx.controller {
         match crate::popular_w09_v1::shuffle_if_blocked(state, player) {
@@ -363,7 +367,9 @@ fn haunting_echoes_resolve(ctx: &ExecCtx, state: &mut GameState) {
         .copied()
         .filter(|&card| names.binary_search(&card_name(state, card)).is_ok())
         .collect::<Vec<_>>();
-    exile_all(state, &matching);
+    if exile_all(state, &matching).is_err() {
+        return;
+    }
     if state.shuffle_library(player).is_err() {
         halt(state, ctx.source);
     } else if player == ctx.controller {
@@ -373,17 +379,17 @@ fn haunting_echoes_resolve(ctx: &ExecCtx, state: &mut GameState) {
 }
 
 /// Exiles `cards` as one simultaneous event.
-fn exile_all(state: &mut GameState, cards: &[ObjectId]) {
+fn exile_all(state: &mut GameState, cards: &[ObjectId]) -> crate::step_bound_v1::ChargeV1 {
     if cards.is_empty() {
-        return;
+        return Ok(());
     }
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         cards
             .iter()
             .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
             .collect(),
-    );
+    )
 }
 
 /// Drives this module's choice-bearing leaves in the resumable interpreter.

@@ -362,6 +362,51 @@ fn dungeon_room(state: &mut GameState, dungeon: u16, previous: u16, next: Option
 }
 
 #[test]
+fn disruptor_flute_entry_crossing_stops_before_recording_the_name() {
+    let mut state = world();
+    let flute = put(&mut state, P0, "Disruptor Flute", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(&mut state, Action::CastSpell(flute)).unwrap();
+
+    let named = card_def::card_id_by_name("Strip Mine").unwrap();
+    let groups = crate::eternal_vintage_v1::nameable_definitions();
+    let group = groups.iter().position(|ids| ids.contains(&named)).unwrap();
+    let index = groups[group].iter().position(|&id| id == named).unwrap();
+    let expect_choice = |state: &mut GameState, count: usize| {
+        let prompt = pass_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert!(matches!(prompt,
+            Decision::ChooseEffectOption { player: P0, source, option_count }
+            if source == flute && usize::from(option_count) == count));
+    };
+    expect_choice(&mut state, groups.len());
+    step(&mut state, Action::ChooseEffectOption(group as u16)).unwrap();
+    expect_choice(&mut state, groups[group].len());
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        flute,
+        |state| answer_and_advance(state, Action::ChooseEffectOption(index as u16)),
+        |event| move_receipt(event, flute, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(stopped, bound_halt(flute));
+    let live = fit.objects.get(flute);
+    let link = crate::state::ObjectLinkV4 {
+        object: flute,
+        zone_change_count: live.zone_change_count,
+    };
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert_eq!(
+        fit.eternal_v1.as_ref().unwrap().s1a.flute_names,
+        [(link, named)]
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.s1a.flute_names.is_empty()));
+}
+
+#[test]
 fn dungeon_entry_receipt_crossing_keeps_the_prior_room_marker() {
     let mut state = world();
     let acererak = cast_acererak(&mut state);
@@ -1149,6 +1194,91 @@ fn portent_upkeep_receipt_crossing_stops_the_delayed_dispatch() {
         assert_eq!(
             crossed.stack.iter().any(|item| item.source == portent),
             published
+        );
+    }
+}
+
+fn token_standstill_at_final_pass(dredge: bool) -> (GameState, ObjectId, Option<ObjectId>) {
+    let mut state = world();
+    let imp = dredge.then(|| put(&mut state, P1, "Stinkweed Imp", Zone::Graveyard));
+    // Native token entry selects the ordinary Standstill recipe, separate
+    // from the physical source's bound sacrifice and draw receipts.
+    let def = card_def::card_id_by_name("Standstill").unwrap();
+    event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P1));
+    let token = *state.players[P1.index()].battlefield.last().unwrap();
+    assert!(state.objects.get(token).v4.is_token);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::R, 0);
+    cast_targeted(&mut state, P0, bolt, Target::Player(P1));
+    final_pass(&mut state, token, |_| true);
+    (state, token, imp)
+}
+
+#[test]
+fn token_standstill_crossings_stop_before_the_move_or_generated_draw() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let (state, token, _) = token_standstill_at_final_pass(false);
+    for (move_is_crossing, expected_zone) in [(false, Zone::Battlefield), (true, Zone::Graveyard)] {
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            token,
+            |state| {
+                late_reads_v1::take();
+                let decision = answer_and_advance(state, Action::Pass);
+                let reads = late_reads_v1::take();
+                assert!(reads.is_empty(), "{reads:?}");
+                decision
+            },
+            |event| {
+                if move_is_crossing {
+                    move_receipt(event, token, Zone::Battlefield, Zone::Graveyard)
+                } else {
+                    matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == token)
+                }
+            },
+        );
+        assert!(matches!(completed, Decision::CastSpellOrPass { .. }));
+        assert!(!fit
+            .engine
+            .event_history
+            .iter()
+            .any(|event| matches!(journal(event), Some(JournalV1::StandstillV1(_)))));
+        assert_eq!(
+            fit.players[P1.index()].hand,
+            state.players[P1.index()].library[..3]
+        );
+        assert_eq!(stopped, bound_halt(token));
+        assert_eq!(crossed.objects.get(token).zone, expected_zone);
+        assert!(crossed.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            crossed.players[P1.index()].library,
+            state.players[P1.index()].library
+        );
+    }
+}
+
+#[test]
+fn token_standstill_crossings_preserve_the_dredge_offer_only_on_fit() {
+    let (state, token, imp) = token_standstill_at_final_pass(true);
+    let ((fit, decision), (crossed, stopped)) = at_bound(
+        &state,
+        token,
+        |state| answer_and_advance(state, Action::Pass),
+        |event| matches!(journal(event), Some(JournalV1::GeneratedDrawV1 { .. })),
+    );
+    assert!(matches!(
+        decision,
+        Decision::ChooseEffectTargets { player: P1, source, legal_targets, .. }
+            if source == token && legal_targets == [Target::Object(imp.unwrap())]
+    ));
+    assert_eq!(stopped, bound_halt(token));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.objects.get(token).zone, Zone::Graveyard);
+        assert!(branch.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            branch.players[P1.index()].library,
+            state.players[P1.index()].library
         );
     }
 }

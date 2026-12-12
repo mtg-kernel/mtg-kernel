@@ -3338,9 +3338,16 @@ fn apply_replacements_inner(
         crate::standard_cards_v1::replace_damage(state, damage);
         // Nomads en-Kor's redirection (eternal wave E9a).
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage);
+        if crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage).is_err() {
+            return None;
+        }
     }
     if let ProposedEvent::Damage(damage) = &proposed {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(
+            state,
+            "damage prevention after redirection",
+        );
         if crate::effect::crystal_prevention_v1::needs_choice(state, damage) {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
