@@ -10342,19 +10342,35 @@ pub(crate) fn installed_values_match(
     let Some(live) = state.objects.try_get(entrant.source) else {
         return false;
     };
-    if live.zone_change_count != entrant.zone_change_count
-        || live.zone != crate::state::Zone::Battlefield
-        || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, entrant.source)
+    let host = ObjectLinkV4 {
+        object: entrant.source,
+        zone_change_count: entrant.zone_change_count,
+    };
+    if !crate::state::battlefield_incarnation_holds(state, host) {
+        return true;
+    }
+    if live.zone == crate::state::Zone::Command {
+        // Phasing preserves this incarnation. Saheeli saves the underlying
+        // marker on the first overlay and restores it even during phasing.
+        // Read those links directly here so gameplay still sees no ability.
+        let covered = read_state(state)
+            .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host));
+        let prototype = state.eternal_v1.as_ref().is_some_and(|eternal| {
+            if covered {
+                eternal.pf2c.saheeli_prev_prototyped.contains(&host)
+            } else {
+                eternal.pf2c.prototyped_permanents.contains(&host)
+            }
+        });
+        return prototype == copy.values.as_ref().is_some_and(|values| values.prototyped);
+    }
+    if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, entrant.source)
         || crate::standard_cards_v1::active_aegis_copy(state, entrant.source)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, entrant.source)
         || crate::eternal_legacy_e7a_v1::active_copy(state, entrant.source)
     {
         return true;
     }
-    let host = ObjectLinkV4 {
-        object: entrant.source,
-        zone_change_count: entrant.zone_change_count,
-    };
     let values = copy.values.as_ref();
     let mods = current_copy_mods(state, host);
     let expected_mods = values
