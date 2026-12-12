@@ -11758,16 +11758,12 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
         miracle_draw_remainder(state, pending, path, *drawn, *remaining, tail)?;
         return Ok(());
     }
+    // A draw can pause for Miracle with a discard still to run. Once the
+    // actual wait has been published, erasing the frame cannot pay it.
+    #[cfg(feature = "eternal-fixtures")]
     if is_eternal_spell_copy(&pending.resolving_item)
-        && pending.choice.is_none()
-        && pending.answered_choice_guard.is_none()
-        && matches!(
-            pending.frames.as_slice(),
-            [EffectFrame::Program {
-                op: EffectOp::DiscardCards { .. },
-                ..
-            }]
-        )
+        && (state.engine.pending_discard.is_some()
+            || copy_has_unpaid_discard(state, pending.resolving_item.v4.stack_item_id))
     {
         let discard = state
             .engine
@@ -11775,7 +11771,9 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             .as_ref()
             .ok_or("spell copy lost its pending discard")?;
         validate_resumable_discard_details(state, pending, discard)?;
-    } else if definition_has_nonterminal_discard(state, pending) {
+        return Ok(());
+    }
+    if definition_has_nonterminal_discard(state, pending) {
         if let Some(discard) = state.engine.pending_discard.as_ref() {
             validate_resumable_discard_details(state, pending, discard)?;
         } else {
@@ -19199,9 +19197,36 @@ fn drive_resumable_in_departure_scope_v1(
     )))
 }
 
-/// Authenticate the first supported nonterminal discard shape against its
-/// definition-owned root sequence. Every deferred instruction, the original
-/// hand incarnations and the resolving stack item must still agree.
+#[cfg(feature = "eternal-fixtures")]
+fn copy_has_unpaid_discard(state: &GameState, id: crate::ids::StackItemId) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ResolutionDiscardWaitsV1])
+        .any(|(_, event)| {
+            let event::CommittedEvent::ResolutionDiscardWaitsV1 {
+                stack_item_id,
+                player,
+                hand,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            *stack_item_id == id
+                && hand.len() == state.players[player.index()].hand.len()
+                && hand.iter().all(|link| {
+                    state.objects.try_get(link.object).is_some_and(|card| {
+                        card.zone == Zone::Hand
+                            && card.owner == *player
+                            && card.zone_change_count == link.zone_change_count
+                    })
+                })
+        })
+}
+
+/// Authenticate the discard against its definition-owned root program.
+/// The deferred instructions, original hand and resolving stack item must agree.
 pub(crate) fn validate_resumable_discard(
     state: &GameState,
     discard: &crate::engine::PendingDiscard,

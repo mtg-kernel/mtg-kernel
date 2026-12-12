@@ -1409,15 +1409,37 @@ fn lutri_copied_traumatic_critique_waits_for_its_own_discard_after_damage_and_dr
     )));
 
     let saved = serde_json::to_vec(&state).unwrap();
-    for mutation in 0..3 {
+    for mutation in 0..4 {
         let mut invalid: GameState = serde_json::from_slice(&saved).unwrap();
         let discard = &mut invalid.engine.pending_discard;
         match mutation {
             0 => *discard = None,
             1 => discard.as_mut().unwrap().resume = engine::DiscardResume::None,
-            _ => discard.as_mut().unwrap().count = 2,
+            2 => discard.as_mut().unwrap().count = 2,
+            _ => {
+                *discard = None;
+                invalid
+                    .engine
+                    .pending_effect
+                    .as_mut()
+                    .unwrap()
+                    .frames
+                    .clear();
+            }
         }
-        assert!(engine::step(&mut invalid, Action::Discard(vec![choices[0]])).is_err());
+        let answer = if mutation == 2 {
+            choices.clone()
+        } else {
+            vec![choices[0]]
+        };
+        assert!(engine::step(&mut invalid, Action::Discard(answer)).is_err());
+        assert!(matches!(
+            engine::advance_until_decision(&mut invalid),
+            Decision::Halted {
+                mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
         assert_eq!(invalid.players[0].hand, choices);
         assert_eq!(invalid.stack, state.stack);
     }

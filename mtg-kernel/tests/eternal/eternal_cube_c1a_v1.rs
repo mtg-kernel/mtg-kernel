@@ -2322,6 +2322,9 @@ fn lutri_faithless_looting_discard(counter_original: bool) {
             if legal_targets == [Target::Object(original)]
     ));
     act(&mut state, Action::ChooseTarget(Target::Object(original)));
+    // Resolve Lutri's trigger before anyone can counter the original.
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
     priority(&mut state);
     let [original_item, copy_item] = state.stack.as_slice() else {
         panic!("expected Faithless Looting and its copy");
