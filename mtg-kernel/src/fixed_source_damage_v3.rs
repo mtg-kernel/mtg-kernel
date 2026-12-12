@@ -343,34 +343,7 @@ fn recorded_absorbing_definition(
     }) else {
         return Ok(None);
     };
-    let applied = state
-        .engine
-        .event_history
-        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
-        .take_while(|(at, _)| *at < before)
-        .filter_map(|(_, event)| {
-            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
-                return None;
-            };
-            match journal.as_ref() {
-                crate::copy_entry_v1::ProvenanceV1::AbsorbingCopyApplied {
-                    host: copied,
-                    card_def,
-                    face_index,
-                    ..
-                } if *copied == host => Some((*card_def, *face_index)),
-                _ => None,
-            }
-        })
-        .last();
-    if applied != Some((source.card_def, 0))
-        || !crate::standard_cards_v1::had_card_def(
-            state,
-            host.object,
-            host.zone_change_count,
-            source.card_def,
-        )
-    {
+    if !crate::copy_entry_v1::absorbing_form_at_payment(state, host, before, source.card_def) {
         return Err("Bombardment lost its original Absorbing Man copy application".into());
     }
     Ok(Some(physical))

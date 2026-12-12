@@ -1759,6 +1759,20 @@ fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
             assert_eq!(cost.zone_change_count, generation + 1);
             let paid = item.v4.fixed_damage_paid_v3.0.unwrap() as usize;
             let saved = serde_json::to_vec(&state).unwrap();
+            let mut changed = serde_json::to_value(&state).unwrap();
+            let donor = changed["engine"]["event_history"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find_map(|event| {
+                    event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied/donor/zone_change_count")
+                })
+                .expect("the original copy records its donor");
+            *donor = serde_json::json!(donor.as_u64().unwrap() + 1);
+            let mut stale_donor: GameState = serde_json::from_value(changed).unwrap();
+            let before = stale_donor.state_hash();
+            assert!(engine::step(&mut stale_donor, Action::Pass).is_err());
+            assert_eq!(stale_donor.state_hash(), before);
             for stale in [false, true] {
                 let mut forged: GameState = serde_json::from_slice(&saved).unwrap();
                 if stale {
