@@ -614,6 +614,9 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
             },
         );
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(
         state,
         JournalV42::Cleanup {

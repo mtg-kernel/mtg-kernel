@@ -33712,6 +33712,22 @@ fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
 fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
+    // Some cleanup hooks propagate an overrun as a native error, others
+    // leave it in the meter. Both stop this sequence. The caller settles
+    // the crossing on the world that performed the expiration.
+    fn stopped(result: Result<(), String>, state: &mut GameState) -> Result<bool, ()> {
+        let invalid = crate::step_bound_v1::is_err_latched_v1(result, state);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(true);
+        }
+        if invalid {
+            state.engine.halted =
+                Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            return Err(());
+        }
+        Ok(false)
+    }
+
     #[cfg(feature = "popular-202612-fixtures")]
     {
         crate::popular_w05_v1::cleanup(state);
@@ -33747,27 +33763,11 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    if effect::frenzied_goblin_resolution_v1::expire(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
-    if effect::expire_vampire_gourmand_restrictions(state).is_err()
-        || crate::ashroot_dispatch_v2::expire(state).is_err()
+    if stopped(effect::frenzied_goblin_resolution_v1::expire(state), state)?
+        || stopped(effect::expire_vampire_gourmand_restrictions(state), state)?
+        || stopped(crate::ashroot_dispatch_v2::expire(state), state)?
+        || stopped(crate::ajani_full_v42::lifecycle::cleanup(state), state)?
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
-    if crate::ajani_full_v42::lifecycle::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
     let fake_cleanup = match crate::fake_your_own_death_v50::spell_custody::before_cleanup(state) {
@@ -33806,16 +33806,13 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     }
     clear_cleanup_prevention_and_land_count_v1(state);
     let p = state.active_player;
-    if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
+    if stopped(effect::chandra_flameshaper_v1::cleanup(state), state)?
+        || stopped(
+            crate::effect::strongbox_permission_v1::cleanup(state),
+            state,
+        )?
+    {
         return Ok(());
-    }
-    if crate::effect::strongbox_permission_v1::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
     }
     // `EndOfTurn` permissions expire at the very next Cleanup,
     // whoever's; `UntilHoldersNextTurn` only once it's the
@@ -33829,12 +33826,11 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    if crate::effect::sphinx_lore_v1::cleanup(state).is_err()
-        || crate::zul_ashur_v1::note_cleanup(state).is_err()
-        || crate::zul_ashur_v1::expire(state).is_err()
+    if stopped(crate::effect::sphinx_lore_v1::cleanup(state), state)?
+        || stopped(crate::zul_ashur_v1::note_cleanup(state), state)?
+        || stopped(crate::zul_ashur_v1::expire(state), state)?
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
+        return Ok(());
     }
     Ok(())
 }

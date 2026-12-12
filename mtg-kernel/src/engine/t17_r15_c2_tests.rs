@@ -216,6 +216,207 @@ mod limited {
         assert!(crossed.engine.pending_triggers.is_empty());
     }
 
+    // Exercise the expiration hook itself. The outer driver would settle a
+    // latched crossing and could mask a spurious InvalidEffectContinuation.
+    fn cleanup_pair(
+        state: &GameState,
+        receipt: impl Fn(&CommittedEvent) -> bool,
+    ) -> (GameState, GameState) {
+        let ((fit, completed), (crossed, stopped)) =
+            at_bound(state, ObjectId(0), expire_cleanup_effects_v1, receipt);
+        assert_eq!(completed, Ok(()));
+        assert_eq!(stopped, Ok(()));
+        assert!(crossed.engine.halted.is_none());
+        (fit, crossed)
+    }
+
+    fn invalid_cleanup(mut state: GameState) {
+        assert_eq!(expire_cleanup_effects_v1(&mut state), Err(()));
+        assert_eq!(
+            state.engine.halted,
+            Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
+        );
+        assert!(!crate::step_bound_v1::work_exceeded_v1(&state));
+    }
+
+    #[test]
+    fn gourmand_cleanup_stops_before_clearing_the_paid_restriction() {
+        let mut state = world();
+        let source = put(&mut state, P0, "Vampire Gourmand", Zone::Battlefield);
+        let other = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        state.step = Step::DeclareAttackers;
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+        let mut sacrificed = false;
+        for _ in 0..16 {
+            let action = match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectTargets { source: id, .. } if id == source && !sacrificed => {
+                    sacrificed = true;
+                    Action::ChooseEffectTarget(Target::Object(other))
+                }
+                Decision::ChooseEffectTargets {
+                    source: id,
+                    can_finish: true,
+                    ..
+                } if id == source => Action::FinishEffectSelection,
+                other => panic!("{other:?}"),
+            };
+            step(&mut state, action).unwrap();
+        }
+        assert_eq!(state.objects.get(other).zone, Zone::Graveyard);
+        assert!(crate::vampire_gourmand_v1::cant_be_blocked(&state, source));
+        pass_to_step_end(&mut state, P0, Step::End);
+        state.step = Step::Cleanup;
+        assert!(!state.engine.until_end_of_turn.is_empty());
+        let (fit, start) = cleanup_pair(&state, |e| {
+            matches!(e, CommittedEvent::VampireGourmandCleanupV2 { .. })
+        });
+        let (_, last) = cleanup_pair(&state, |e| {
+            matches!(e, CommittedEvent::VampireGourmandExpiredV2 { .. })
+        });
+        assert!(fit.engine.until_end_of_turn.is_empty());
+        for branch in [start, last] {
+            assert_eq!(
+                branch.engine.until_end_of_turn,
+                state.engine.until_end_of_turn
+            );
+        }
+        state.engine.until_end_of_turn.clear();
+        invalid_cleanup(state);
+    }
+
+    #[test]
+    fn strongbox_cleanup_stops_before_removing_the_next_turn_permission() {
+        let mut state = world();
+        let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        state.step = Step::DeclareAttackers;
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![elf])).unwrap();
+        for _ in 0..40 {
+            let action = match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { player: P0, .. } if state.step == Step::Main2 => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("{other:?}"),
+            };
+            step(&mut state, action).unwrap();
+        }
+        assert_eq!(state.step, Step::Main2);
+        let raider = put(&mut state, P0, "Strongbox Raider", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 2;
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+        cast(&mut state, raider);
+        for _ in 0..16 {
+            let action = match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    Action::ChooseEffectTarget(legal_targets[0])
+                }
+                other => panic!("{other:?}"),
+            };
+            step(&mut state, action).unwrap();
+        }
+        crate::policy_observation_v6::tests::advance_to_next_main_for(&mut state, P0);
+        pass_to_step_end(&mut state, P0, Step::End);
+        assert_eq!(state.engine.exile_play_permissions.len(), 1);
+        assert!(matches!(
+            state.engine.exile_play_permissions[0].expiry,
+            PlayPermissionExpiry::UntilHoldersNextTurn {
+                holder_turn_started: true
+            }
+        ));
+        state.step = Step::Cleanup;
+        let (fit, start) = cleanup_pair(&state, |e| {
+            matches!(e, CommittedEvent::StrongboxPermissionCleanupV1 { .. })
+        });
+        let (_, last) = cleanup_pair(&state, |e| {
+            matches!(e, CommittedEvent::StrongboxPermissionExpiredV1 { .. })
+        });
+        assert!(fit.engine.exile_play_permissions.is_empty());
+        for branch in [start, last] {
+            assert_eq!(
+                branch.engine.exile_play_permissions,
+                state.engine.exile_play_permissions
+            );
+        }
+        state.engine.exile_play_permissions.clear();
+        invalid_cleanup(state);
+    }
+
+    #[test]
+    fn ajani_cleanup_input_crossing_cannot_commit_the_second_receipt() {
+        use crate::ajani_full_v42::lifecycle::JournalV42;
+        use crate::engine::time_stop_v1::tests as paid;
+        let mut state = paid::ready(P0);
+        let ajani = paid::cast(&mut state, P0, "Ajani, Caller of the Pride", &[], 3);
+        paid::finish(&mut state);
+        let target = paid::cast(&mut state, P0, "Axgard Cavalry", &[], 2);
+        paid::finish(&mut state);
+        paid::priority(&mut state, P0);
+        activate(&mut state, ajani, 1);
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        paid::finish(&mut state);
+        assert!(has_effective_keyword(
+            &state,
+            target,
+            card_def::Keywords::DOUBLE_STRIKE
+        ));
+        pass_to_step_end(&mut state, P0, Step::End);
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            ObjectId(0),
+            |e| matches!(e, CommittedEvent::AjaniJournalV42 { journal } if matches!(journal.as_ref(), JournalV42::CleanupInput { .. })),
+        );
+        assert_eq!(
+            crossed.engine.until_end_of_turn,
+            state.engine.until_end_of_turn
+        );
+        assert!(!has_effective_keyword(
+            &fit,
+            target,
+            card_def::Keywords::DOUBLE_STRIKE
+        ));
+        resolve_at_bound(
+            &state,
+            ObjectId(0),
+            |e| matches!(e, CommittedEvent::AjaniJournalV42 { journal } if matches!(journal.as_ref(), JournalV42::Cleanup { .. })),
+        );
+    }
+
+    #[test]
+    fn sphinx_cleanup_crossing_stops_before_zul_ashur_marks_cleanup() {
+        use crate::effect::sphinx_lore_v1::{tests as paid, JournalV1};
+        let (mut state, _, bolt, _) = paid::scenario(P0, "Lightning Bolt");
+        let grant = paid::install(&mut state, P0, bolt);
+        let zul = put(&mut state, P0, "Zul Ashur, Lich Lord", Zone::Battlefield);
+        let zombie = put(&mut state, P0, "Soul-Shackled Zombie", Zone::Graveyard);
+        activate(&mut state, zul, 0);
+        before_resolution(
+            &mut state,
+            zul,
+            StackItemKind::ActivatedAbility,
+            &[Target::Object(zombie)],
+        );
+        step(&mut state, Action::Pass).unwrap();
+        pass_to_step_end(&mut state, P0, Step::End);
+        let start = state.engine.event_history.len();
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            ObjectId(0),
+            |e| matches!(e, CommittedEvent::SphinxLoreV1 { journal: JournalV1::Cleanup { installations, .. } } if installations.contains(&grant)),
+        );
+        let entered = |s: &GameState| {
+            s.engine
+                .event_history
+                .range_v2(start..)
+                .iter()
+                .any(|e| matches!(e, CommittedEvent::ZulAshurCleanupEnteredV1 { .. }))
+        };
+        assert!(entered(&fit));
+        assert!(!entered(&crossed));
+    }
+
     #[test]
     fn ashroot_cleanup_crossings_stop_before_later_expiries() {
         use crate::ashroot_dispatch_v2::JournalV2;
