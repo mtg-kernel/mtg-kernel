@@ -5895,3 +5895,573 @@ fn flat_v9_round8_popular_fractured_identity_grant() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// B21 for a game whose copies carry no receipt identity: the genuine game
+/// `state` (idle, `actor` to act) rebuilt under B21's seeds 1 to 3 and a
+/// full reversal of every stack identity it names keeps passing
+/// `validate_retained`, and each rebuilt session offers the live menu
+/// (`assert_renumbered_copy_entries_hold_v1` without its record edits).
+#[cfg(feature = "popular-202612-fixtures")]
+fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameState) {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
+
+    validate_retained(state).unwrap_or_else(|error| panic!("{label}: live: {error}"));
+    let run = RunV1::new(label.into(), actor, state.clone());
+    let ids: Vec<u64> = renumbering_v1(state, 1).1.into_keys().collect();
+    assert!(ids.len() > 1, "{label}: {ids:?}");
+    let reversal: std::collections::BTreeMap<u64, u64> =
+        ids.iter().copied().zip(ids.iter().rev().copied()).collect();
+    for (seed, full_reversal) in [(1, false), (2, false), (3, false), (1, true)] {
+        let (objects, mut stack_items) = renumbering_v1(state, seed);
+        if full_reversal {
+            stack_items = reversal.clone();
+        }
+        let label = format!("{label}, seed {seed}, full reversal {full_reversal}");
+        let renumbered = relabeled_state_v1(state, &objects, &stack_items);
+        validate_retained(&renumbered).unwrap_or_else(|error| panic!("{label}: {error}"));
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        let menu = rebuilt
+            .diagnostic_current_action_semantics()
+            .unwrap_or_else(|| panic!("{label}: {:?}", rebuilt.current_response()));
+        assert_eq!(
+            menu_rows_v1(&menu, None),
+            menu_rows_v1(&run.menu(), Some(&objects)),
+            "{label}"
+        );
+    }
+}
+
+/// The B21 verdict of `assert_relabeled_game_holds_v1` on a finished game,
+/// or a wrong "not reached" naming why there is none.
+#[cfg(feature = "popular-202612-fixtures")]
+fn finished_relabeled_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    actor: PlayerId,
+    finished: &Result<GameState, String>,
+) {
+    match finished {
+        Ok(game) => b21_verdict_v1(wrong, label, || {
+            assert_relabeled_game_holds_v1(label, actor, game);
+        }),
+        Err(reason) => {
+            let line = format!("WRONG {label}: B21 not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+}
+
+/// Whether `object` has the Mockingbird grant: a Bird with flying.
+#[cfg(feature = "popular-202612-fixtures")]
+fn bird_granted_v1(state: &GameState, object: ObjectId) -> bool {
+    engine::has_effective_subtype(state, object, crate::card_def::Subtype::Bird)
+        && engine::has_effective_keyword(state, object, crate::card_def::Keywords::FLYING)
+}
+
+/// The board of `flat_v9_round8_popular_fractured_identity_grant` before
+/// Fractured Identity: the opponent's Mockingbird entered as its Llanowar
+/// Elves, a Bird with flying (the grant its entry application records);
+/// `actor`'s next main phase, Fractured Identity in hand. Returns the game,
+/// the plain Elves, the Mockingbird and Fractured Identity.
+#[cfg(feature = "popular-202612-fixtures")]
+fn mockingbird_elves_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+    let bird = put(&mut state, opponent, "Mockingbird", Zone::Hand);
+    let fractured = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == opponent && state.step == Step::Main1 && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+    cast_v1(&mut state, bird, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(&mut state, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. } if *source == bird => {
+            let candidates =
+                crate::copy_entry_v1::creature_candidates(state, live_link_v1(state, bird))?;
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == elves)?;
+            chose.set(true);
+            Some(Action::ChooseEffectOption(
+                u16::try_from(index + 1).unwrap(),
+            ))
+        }
+        _ => None,
+    });
+    assert!(
+        chose.get()
+            && state.objects.get(bird).card_def == elves_def
+            && bird_granted_v1(&state, bird),
+        "the opponent's Mockingbird entered as its Llanowar Elves, a Bird with flying"
+    );
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    (state, [elves, bird, fractured])
+}
+
+/// `actor` casts Fractured Identity at `first`; with `retarget`, `actor`'s
+/// Misdirection then changes its target to `retarget` (recorded under
+/// Fractured Identity's identity). It resolves, exiling its final target.
+/// Asserts the exile and that no receipt names the token; returns the one
+/// new Elves token `actor` created.
+#[cfg(feature = "popular-202612-fixtures")]
+fn fractured_identity_token_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    fractured: ObjectId,
+    first: ObjectId,
+    retarget: Option<ObjectId>,
+) -> ObjectId {
+    let elves_def = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let before = token_copies_v1(state, actor, elves_def);
+    add_mana_v1(
+        state,
+        actor,
+        &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)],
+    );
+    cast_v1(state, fractured, &[Target::Object(first)]);
+    match retarget {
+        Some(retarget) => {
+            let misdirection = put(state, actor, "Misdirection", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+            let offered = next_v1(state);
+            assert!(
+                matches!(
+                    &offered,
+                    Decision::CastSpellOrPass { castable_spells, .. }
+                        if castable_spells.contains(&misdirection)
+                ),
+                "Misdirection is castable over Fractured Identity: {offered:?}"
+            );
+            act_v1(state, Action::CastSpell(misdirection));
+            let spell_targeted = std::cell::Cell::new(false);
+            let retargeted = std::cell::Cell::new(false);
+            run_until_v1(state, idle_v1, |_, decision| match decision {
+                Decision::ChooseCastMode { .. } => {
+                    Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+                }
+                Decision::ChooseTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(fractured)) =>
+                {
+                    spell_targeted.set(true);
+                    Some(Action::ChooseTarget(Target::Object(fractured)))
+                }
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(retarget)) =>
+                {
+                    retargeted.set(true);
+                    Some(Action::ChooseEffectTarget(Target::Object(retarget)))
+                }
+                _ => None,
+            });
+            assert!(
+                spell_targeted.get() && retargeted.get(),
+                "Misdirection targeted Fractured Identity and chose its new target"
+            );
+        }
+        None => settle_choosing_v1(state, None),
+    }
+    let made: Vec<ObjectId> = token_copies_v1(state, actor, elves_def)
+        .into_iter()
+        .filter(|token| !before.contains(token))
+        .collect();
+    let [token] = made.as_slice() else {
+        panic!("one Elves token for the actor: {made:?}");
+    };
+    let exiled = retarget.unwrap_or(first);
+    assert!(
+        state.objects.get(exiled).zone == Zone::Exile && token_receipts_v1(state).is_empty(),
+        "Fractured Identity exiled its final target; no receipt names the token"
+    );
+    *token
+}
+
+/// Ocelot Pride and nine Sol Rings are put onto `actor`'s battlefield (the
+/// city's blessing with `token`), `actor` gains 1 life, and the game plays
+/// on to `actor`'s next main phase: at the end step the Pride makes its Cat
+/// and copies each token that entered that turn, `token` among them.
+/// Asserts the order (the turn's upkeep, `token`'s creation, the end step,
+/// the Cat, then the copy) and returns the copy of `token`.
+#[cfg(feature = "popular-202612-fixtures")]
+fn pride_copying_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) -> ObjectId {
+    let definition = state.objects.get(token).card_def;
+    let cat_def = crate::card_def::card_id_by_name("Cat Token").unwrap();
+    let before = token_copies_v1(state, actor, definition);
+    put(state, actor, "Ocelot Pride", Zone::Battlefield);
+    for _ in 0..9 {
+        put(state, actor, "Sol Ring", Zone::Battlefield);
+    }
+    crate::event::propose_and_commit(state, crate::event::ProposedEvent::life_gain(actor, 1));
+    let turn = state.turn;
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == actor
+                && state.turn > turn
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    let copies: Vec<ObjectId> = token_copies_v1(state, actor, definition)
+        .into_iter()
+        .filter(|copy| !before.contains(copy))
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one copy of the token: {copies:?}");
+    };
+    let history = &state.engine.event_history;
+    let created = |object: ObjectId| {
+        (0..history.len())
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CreateToken { object: made, .. }) if *made == object
+                )
+            })
+            .expect("the creation")
+    };
+    let (original, copied) = (created(token), created(*copy));
+    let upkeep = (0..original)
+        .rev()
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+        .expect("the turn's upkeep");
+    let end_step = (original..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::BeginningEndStep { active_player, .. })
+                if *active_player == actor)
+        })
+        .expect("the actor's end step");
+    let cat = (end_step..history.len())
+        .find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                if *token_def == cat_def && *controller == actor)
+        })
+        .expect("the Pride's Cat");
+    assert!(
+        upkeep < original
+            && !(original..end_step)
+                .any(|at| matches!(history.get(at), Some(CommittedEvent::UpkeepBegan { .. })))
+            && end_step < cat
+            && cat < copied,
+        "the turn's upkeep {upkeep}, the token's creation {original}, the end step {end_step}, \
+         the Pride's Cat {cat}, then its copy {copied}"
+    );
+    *copy
+}
+
+/// Rulings 905-917 on PR #1173 (popular-202612-fixtures only), from the
+/// board of `flat_v9_round8_popular_fractured_identity_grant`. In execution
+/// order:
+/// - 1, 2: Fractured Identity exiles the opponent's Mockingbird; the
+///   Metamorph copying the receipt-free Elves token, a Bird with flying,
+///   holds; with Fractured Identity's publication naming Llanowar Elves as
+///   its printing (all else intact) it is refused.
+/// - 3, 4: Fractured Identity cast at the plain Elves, then `actor`'s
+///   Misdirection retargets it to the Mockingbird (a genuine retarget): the
+///   copy holds; with its two target rows exchanged, so the last names the
+///   plain Elves while the exile and an earlier row name the Mockingbird, it
+///   is refused.
+/// - 5 to 8: Esika's Chariot attacks and its trigger's final target is the
+///   granted Fractured Identity token: a distinct new Elves token, a Bird
+///   with flying, with no receipt. The Metamorph copying it holds, also
+///   under B21; with the trigger's final target row naming a crew Green Cat
+///   token, or with the Mockingbird's entry application (the grant's
+///   original evidence) replaced by an unrelated row, it is refused.
+/// - 9: the same Chariot copy, then Lightning Bolt kills the Fractured
+///   Identity token (the copy's source departs): the Metamorph copy holds.
+/// - 10 to 14: Ocelot Pride, with the city's blessing and a life gain that
+///   turn, copies the granted token, which entered that turn, at the end
+///   step: the Metamorph copying that copy holds, also under B21; with the
+///   turn's only life gain replaced by an unrelated row, with the granted
+///   token's creation recorded as a Cat Token (no eligible donor of that
+///   definition), or with the Mockingbird's entry application replaced, it
+///   is refused.
+/// - 15: Fractured Identity exiles the plain Elves and Esika's Chariot
+///   copies that plain token: the Metamorph copying the plain copy holds.
+///
+/// Every check runs and prints its verdict (fifteen); the test fails at the
+/// end on any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round8_popular_inherited_grant() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let elves_def = card("Llanowar Elves");
+    let row_where = |game: &GameState, test: &dyn Fn(&serde_json::Value) -> bool| {
+        (0..game.engine.event_history.len())
+            .find(|&at| {
+                test(&serde_json::to_value(game.engine.event_history.get(at).unwrap()).unwrap())
+            })
+            .expect("the evidence row")
+    };
+    let cast_identity = |game: &GameState, spell: ObjectId| {
+        game.engine
+            .event_history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("the cast's published identity")
+    };
+    let marks = |game: &GameState, identity: crate::ids::StackItemId| {
+        (0..game.engine.event_history.len())
+            .filter_map(|at| match game.engine.event_history.get(at) {
+                Some(CommittedEvent::Targeted {
+                    target,
+                    targeting_stack_item,
+                    ..
+                }) if *targeting_stack_item == identity => Some((at, *target)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (board, [elves, bird, fractured]) = mockingbird_elves_v1(actor);
+    let applied = row_where(&board, &|row| {
+        row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["host"]["object"].as_u64()
+            == Some(u64::from(bird.0))
+    });
+    let missing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, applied, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+
+    // 1, 2: the publication.
+    let mut granted = board.clone();
+    let token = fractured_identity_token_v1(&mut granted, actor, fractured, bird, None);
+    assert!(
+        bird_granted_v1(&granted, token),
+        "the Elves token inherited the grant: a Bird with flying"
+    );
+    let publication = row_where(&granted, &|row| {
+        row["PublishedCastIdentityV1"]["receipt"]["spell"].as_u64() == Some(u64::from(fractured.0))
+    });
+    let printing = serde_json::to_value(granted.engine.event_history.get(publication).unwrap())
+        .unwrap()["PublishedCastIdentityV1"]["receipt"]["public_identity"]
+        .clone();
+    assert_eq!(
+        printing,
+        serde_json::json!({"Known": {"card_def": card("Fractured Identity")}}),
+        "Fractured Identity published its printing"
+    );
+    let other_printing: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, publication, |row| {
+            row["PublishedCastIdentityV1"]["receipt"]["public_identity"]["Known"]["card_def"] =
+                elves_def.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "Fractured Identity copied the opponent's Mockingbird: its publication",
+        &reanimated_v1(&granted, actor, token),
+        &[(
+            "Fractured Identity's publication naming Llanowar Elves as its printing",
+            other_printing,
+        )],
+    );
+
+    // 3, 4: a genuine retarget, then its target rows exchanged.
+    let mut retargeted = board.clone();
+    let moved = fractured_identity_token_v1(&mut retargeted, actor, fractured, elves, Some(bird));
+    let identity = cast_identity(&retargeted, fractured);
+    let rows = marks(&retargeted, identity);
+    let (Some(&(original, named_first)), Some(&(last, named_last))) = (rows.first(), rows.last())
+    else {
+        panic!("Fractured Identity's target rows: {rows:?}");
+    };
+    assert!(
+        bird_granted_v1(&retargeted, moved)
+            && original < last
+            && named_first == elves
+            && named_last == bird,
+        "the original target row names the plain Elves, the retarget row the Mockingbird: \
+         {rows:?}"
+    );
+    let exchanged: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_rows_exchanged_v1(game, original, last);
+    finished_verdicts_v1(
+        &mut wrong,
+        "Misdirection retargeted Fractured Identity from the plain Elves to the Mockingbird",
+        &reanimated_v1(&retargeted, actor, moved),
+        &[(
+            "Fractured Identity's first and last target rows exchanged, the last naming the \
+             plain Elves",
+            exchanged,
+        )],
+    );
+
+    // 5 to 8: Esika's Chariot copies the granted token.
+    let mut chariot_game = granted.clone();
+    let chariot = chariot_attack_copying_v1(&mut chariot_game, actor, token);
+    let copies: Vec<ObjectId> = token_copies_v1(&chariot_game, actor, elves_def)
+        .into_iter()
+        .filter(|&copy| copy != token)
+        .collect();
+    let [copy] = copies.as_slice() else {
+        panic!("one Chariot copy: {copies:?}");
+    };
+    let copy = *copy;
+    let attack = row_where(&chariot_game, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let marker = targeted_after_v1(&chariot_game, attack, token);
+    let created = row_where(&chariot_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(copy.0))
+    });
+    let trigger = match chariot_game.engine.event_history.get(marker) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => *targeting_stack_item,
+        other => panic!("the Chariot trigger's target row: {other:?}"),
+    };
+    assert!(
+        attack < marker
+            && marker < created
+            && marks(&chariot_game, trigger).last() == Some(&(marker, token))
+            && bird_granted_v1(&chariot_game, copy)
+            && token_receipts_v1(&chariot_game).is_empty(),
+        "the attack, the trigger's final target row naming the granted token, then the distinct \
+         new token, a Bird with flying, with no receipt"
+    );
+    let cat = token_copies_v1(&chariot_game, actor, card("Green Cat Token"))[0];
+    let cat_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let link = live_link_v1(game, cat);
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["target"] = link.object.0.into();
+            row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+        })
+    };
+    let finished = reanimated_v1(&chariot_game, actor, copy);
+    let label = "Esika's Chariot copied the Fractured Identity token";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Chariot trigger's final target row naming a crew Green Cat token",
+                cat_target,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // 9: the copy's source departs before the Metamorph copies it.
+    let departed = continued_v1(&chariot_game, |game| {
+        let bolt = put(game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(game, bolt, &[Target::Object(token)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(token).zone == Zone::Battlefield {
+            return Err("setup: the Fractured Identity token survived".into());
+        }
+        reanimate_metamorph_copying_v1(game, actor, copy);
+        Ok(())
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the Fractured Identity token, then Lightning Bolt killed that \
+         token",
+        &departed,
+        &[],
+    );
+
+    // 10 to 14: Ocelot Pride copies the granted token at the end step.
+    let mut pride_game = granted.clone();
+    let pride_copy = pride_copying_v1(&mut pride_game, actor, token);
+    assert!(
+        bird_granted_v1(&pride_game, pride_copy) && token_receipts_v1(&pride_game).is_empty(),
+        "the Pride's copy is a Bird with flying, with no receipt"
+    );
+    let token_created = row_where(&pride_game, &|row| {
+        row["CreateToken"]["object"].as_u64() == Some(u64::from(token.0))
+    });
+    let gain = (token_created..pride_game.engine.event_history.len())
+        .find(|&at| {
+            matches!(pride_game.engine.event_history.get(at),
+                Some(CommittedEvent::LifeGain { player, amount }) if *player == actor && *amount > 0)
+        })
+        .expect("the turn's life gain");
+    let no_gain: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, gain, |row| {
+            *row = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+        })
+    };
+    let created_cat: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, token_created, |row| {
+            row["CreateToken"]["token_def"] = card("Cat Token").into();
+        })
+    };
+    let finished = reanimated_v1(&pride_game, actor, pride_copy);
+    let label = "Ocelot Pride copied the Fractured Identity token at the end step";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the turn's only life gain replaced by an unrelated row",
+                no_gain,
+            ),
+            (
+                "the granted token's creation recorded as a Cat Token",
+                created_cat,
+            ),
+            (
+                "the Mockingbird's entry application replaced by an unrelated row",
+                missing,
+            ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+
+    // 15: an unchanged plain copy.
+    let mut plain = board.clone();
+    let plain_token = fractured_identity_token_v1(&mut plain, actor, fractured, elves, None);
+    chariot_attack_copying_v1(&mut plain, actor, plain_token);
+    let plain_copies: Vec<ObjectId> = token_copies_v1(&plain, actor, elves_def)
+        .into_iter()
+        .filter(|&copy| copy != plain_token)
+        .collect();
+    let [plain_copy] = plain_copies.as_slice() else {
+        panic!("one Chariot copy of the plain token: {plain_copies:?}");
+    };
+    assert!(
+        !bird_granted_v1(&plain, plain_token) && !bird_granted_v1(&plain, *plain_copy),
+        "the plain token and its copy have no grant"
+    );
+    finished_verdicts_v1(
+        &mut wrong,
+        "Esika's Chariot copied the plain Fractured Identity token",
+        &reanimated_v1(&plain, actor, *plain_copy),
+        &[],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
