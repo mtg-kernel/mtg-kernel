@@ -6206,7 +6206,7 @@ fn countered_below_evidence_v1(
             }
             _ => None,
         })?;
-    let entered = sprite_entry_row_v1(state, after, targeted, spell)?;
+    let entered = sprite_entry_row_v1(state, after, targeted, spell, targeting_controller)?;
     let Some(CommittedEvent::ZoneChange {
         object: sprite,
         from,
@@ -6322,17 +6322,17 @@ fn countered_below_evidence_v1(
 /// row, so the Sprite may leave before its trigger targets (Engineered
 /// Plague, Flash's sacrifice).
 ///
-/// A spell that puts the Sprite in from elsewhere than the stack leaves the
-/// stack only after that entry (Flash): that latest row may be the one
-/// departure, not onto the battlefield, of a spell other than `spell`,
-/// published after `after` and on the stack at that cast's generation from
-/// the entry to the departure; the entry is then the latest such row before
-/// it, from elsewhere than the stack. Anything else shows no entry.
+/// A spell can put a Sprite onto the battlefield before leaving the stack
+/// itself. Look past that spell's departure only at its published stack
+/// generation. Flash puts one creature in. Show and Tell moves one card
+/// at most from each player's hand in active-player order. Its first entrant
+/// can supply the trigger even when the other player's card entered last.
 fn sprite_entry_row_v1(
     state: &GameState,
     after: usize,
     targeted: usize,
     spell: ObjectId,
+    targeting_controller: PlayerId,
 ) -> Option<usize> {
     let history = &state.engine.event_history;
     let mut crossed = (after + 1..targeted)
@@ -6360,22 +6360,52 @@ fn sprite_entry_row_v1(
             ..
         }) if *from != Zone::Stack
     );
-    let cast = history
+    let (cast_at, receipt) = history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
         .take_while(|(position, _)| *position < entered)
         .filter_map(|(position, event)| match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == resolving => {
-                Some((position, receipt.stack_zone_change_count))
+                Some((position, receipt))
             }
             _ => None,
         })
-        .last();
-    let on_stack = cast.is_some_and(|(cast_at, generation)| {
-        cast_at > after
-            && zone_and_zcc_before(state, resolving, entered) == Some((Zone::Stack, generation))
-            && zone_and_zcc_before(state, resolving, latest) == Some((Zone::Stack, generation))
-    });
-    (uncast && on_stack).then_some(entered)
+        .last()?;
+    let on_stack = |at| {
+        zone_and_zcc_before(state, resolving, at)
+            == Some((Zone::Stack, receipt.stack_zone_change_count))
+    };
+    if !uncast || cast_at <= after || !on_stack(entered) || !on_stack(latest) {
+        return None;
+    }
+    let Some(CommittedEvent::ZoneChange {
+        from: Zone::Hand,
+        controller_before,
+        ..
+    }) = history.get(entered)
+    else {
+        return Some(entered);
+    };
+    if *controller_before == targeting_controller {
+        return Some(entered);
+    }
+
+    // Two opposing hand entries are evidence for the earlier one only
+    // within that same Show and Tell. The caller binds the Sprite itself.
+    let owner = state.objects.try_get(resolving)?.owner;
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, owner).ok()??;
+    if !matches!(registered_route(printing), Some(Route::ShowAndTell)) {
+        return None;
+    }
+    let first = crossed.next()?;
+    (first > cast_at
+        && on_stack(first)
+        && matches!(history.get(first),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Hand, to: Zone::Battlefield, controller_before, ..
+            }) if *controller_before == targeting_controller
+        ))
+    .then_some(first)
 }
 
 /// Whether `ability`, the identity of the target row of the Spellstutter

@@ -1080,8 +1080,10 @@ pub(crate) fn execute(op: &E9bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(target) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
-            if state.objects.get(target).zone != Zone::Exile {
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))
+                .is_err()
+                || state.objects.get(target).zone != Zone::Exile
+            {
                 return;
             }
             // "If you do, Thief of Existence gains ...": the Thief is usually
