@@ -25733,6 +25733,17 @@ fn flat_v9_round14b_eternal_selected_paid_token_identity() {
 /// must agree even when Metamorph's values agree with the live Image.
 #[test]
 fn flat_v9_round14d_eternal_image_installed_prototype() {
+    image_installed_prototype_v1(false);
+}
+
+/// Round 15d of PR #1173. Once the Image is gone, Metamorph still
+/// records the values it took from that exact Image incarnation.
+#[test]
+fn flat_v9_round15d_eternal_departed_image_prototype() {
+    image_installed_prototype_v1(true);
+}
+
+fn image_installed_prototype_v1(departed: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
@@ -25753,6 +25764,15 @@ fn flat_v9_round14d_eternal_image_installed_prototype() {
         );
         assert_eq!(is_prototyped_permanent(&game, image), prototype);
         let at = entry_application_row_v1(&game, image, link.zone_change_count);
+        let game = if departed {
+            let after = r11a_bolted_v1(&game, actor, image).expect("targeting sacrificed Image");
+            assert_eq!(after.objects.get(image).zone, Zone::Graveyard);
+            assert!(!crate::state::battlefield_incarnation_holds(&after, link));
+            assert_eq!(is_prototyped_permanent(&after, golem), prototype);
+            after
+        } else {
+            game
+        };
         let set = |game: &GameState, mark: bool| {
             with_history_row_v1(game, at, |row| {
                 let values =
@@ -25761,7 +25781,11 @@ fn flat_v9_round14d_eternal_image_installed_prototype() {
                 values["prototyped"] = mark.into();
             })
         };
-        let label = format!("Image prototype={prototype}");
+        let label = if departed {
+            format!("R15d departed Image prototype={prototype}")
+        } else {
+            format!("Image prototype={prototype}")
+        };
         verdict_v1(&mut wrong, &label, &game, false);
         let changed = set(&game, !prototype);
         verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
