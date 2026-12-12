@@ -3462,6 +3462,105 @@ fn springheart_fallback_runs_v1(
         ))
 }
 
+/// Match each run to at most one stack identity, with one additional
+/// constraint for Chariot triggers: each needs its own attack. A response
+/// can produce the first run while an attack is waiting and be gone before
+/// the second. Assigning the attack irrevocably to the first run then loses
+/// a genuine copy. Use unit capacities and search for an augmenting path
+/// for each run in history order. Earlier credits stay covered but can move
+/// to other witnesses. The chosen runs are independent of identity order.
+fn matched_insect_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    insect: u16,
+    firsts: &[usize],
+) -> std::collections::BTreeSet<usize> {
+    use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Node {
+        Run(usize),
+        Identity(StackItemId),
+        Trigger(StackItemId),
+        Attack(usize),
+        Finish,
+    }
+
+    type Edges = BTreeMap<Node, BTreeSet<Node>>;
+    fn match_run(edges: &mut Edges, start: Node) -> bool {
+        let mut parent = BTreeMap::from([(start, start)]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            if node == Node::Finish {
+                let mut to = node;
+                while to != start {
+                    let from = parent[&to];
+                    edges.entry(from).or_default().remove(&to);
+                    edges.entry(to).or_default().insert(from);
+                    to = from;
+                }
+                return true;
+            }
+            for &next in edges.get(&node).into_iter().flatten() {
+                if let Entry::Vacant(entry) = parent.entry(next) {
+                    entry.insert(node);
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
+    }
+
+    if firsts.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut edges = Edges::new();
+    for copy in receipt_free_copy_opportunities_v1(state, end, controller) {
+        let identity = Node::Identity(copy.identity);
+        for &first in firsts {
+            if receipt_free_copy_definition_v1(state, &copy, first, controller) == Some(insect) {
+                edges.entry(Node::Run(first)).or_default().insert(identity);
+                edges.entry(identity).or_default().insert(Node::Finish);
+            }
+        }
+    }
+    for copy in chariot_opportunities_v1(state, end, controller) {
+        let identity = Node::Identity(copy.identity);
+        // A published spell cannot be an attack trigger. A possible
+        // Reflection tap can share the same final target marker. In that
+        // case use the tap's own checked runs and spend the identity once.
+        if edges
+            .get(&identity)
+            .is_some_and(|out| out.contains(&Node::Finish))
+        {
+            continue;
+        }
+        for &first in firsts {
+            if chariot_target_definition_v1(state, &copy, first, controller) != Some(insect) {
+                continue;
+            }
+            // All eligible attacks for one identity precede its first mark
+            // and share the final marker, target, generation and closing
+            // boundary. Any of them can supply this identity's attack.
+            let trigger = Node::Trigger(copy.identity);
+            let attack = Node::Attack(copy.attack);
+            edges.entry(Node::Run(first)).or_default().insert(identity);
+            edges.entry(identity).or_default().insert(trigger);
+            edges.entry(trigger).or_default().insert(attack);
+            edges.entry(attack).or_default().insert(Node::Finish);
+        }
+    }
+    firsts
+        .iter()
+        .copied()
+        .filter(|&first| {
+            let start = Node::Run(first);
+            edges.contains_key(&start) && match_run(&mut edges, start)
+        })
+        .collect()
+}
+
 /// How many of the fallback `runs` (Green Insect creation runs before `end`)
 /// a recorded receipt-free copy explains, each run matched at most once to
 /// one opportunity recorded before it (the lead's rulings on finding 1 of
@@ -3566,49 +3665,8 @@ fn springheart_external_insect_credits_v1(
         .filter(|run| creditable(run.as_slice()))
         .filter_map(|run| run.first().copied())
         .collect();
-    let chariot = chariot_opportunities_v1(state, end, controller);
-    let mut used_attacks = std::collections::BTreeSet::new();
-    let mut used_identities = std::collections::BTreeSet::new();
-    let mut chariot_credited = std::collections::BTreeSet::new();
-    for &first in &firsts {
-        // The Chariot rechecks the target's control and copies its
-        // definition as it resolves (`chariot_target_definition_v1`).
-        let pick = chariot
-            .iter()
-            .filter(|opportunity| {
-                !used_attacks.contains(&opportunity.attack)
-                    && !used_identities.contains(&opportunity.identity)
-                    && chariot_target_definition_v1(state, opportunity, first, controller)
-                        == Some(insect)
-            })
-            .min_by_key(|opportunity| opportunity.window);
-        if let Some(pick) = pick {
-            used_attacks.insert(pick.attack);
-            used_identities.insert(pick.identity);
-            chariot_credited.insert(first);
-        }
-    }
-    // Reflection of Kiki-Jiki's ability and Three Steps Ahead's copy mode,
-    // receipt-free writers too (round 9 of PR #1173, finding 2): a run their
-    // resolution can explain (`receipt_free_copy_definition_v1`) is credited,
-    // never one a Chariot already explains, and one set of spent identities
-    // serves both, so no identity is credited twice (round 9b, item 1).
-    let receipt_free = receipt_free_copy_opportunities_v1(state, end, controller);
-    for &first in &firsts {
-        if chariot_credited.contains(&first) {
-            continue;
-        }
-        let pick = receipt_free.iter().find(|opportunity| {
-            !used_identities.contains(&opportunity.identity)
-                && receipt_free_copy_definition_v1(state, opportunity, first, controller)
-                    == Some(insect)
-        });
-        if let Some(pick) = pick {
-            used_identities.insert(pick.identity);
-            chariot_credited.insert(first);
-        }
-    }
-    let mut credits = chariot_credited.len();
+    let credited = matched_insect_runs_v1(state, end, controller, insect, &firsts);
+    let mut credits = credited.len();
 
     // Ocelot Pride resolutions, per end step of `controller`.
     if !city_blessed_v1(state, controller) {
@@ -3641,9 +3699,7 @@ fn springheart_external_insect_credits_v1(
         let window_runs: Vec<usize> = firsts
             .iter()
             .copied()
-            .filter(|first| {
-                end_step < *first && *first < next_turn && !chariot_credited.contains(first)
-            })
+            .filter(|first| end_step < *first && *first < next_turn && !credited.contains(first))
             .collect();
         let Some(&last_run) = window_runs.last() else {
             continue;
