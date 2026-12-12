@@ -23913,6 +23913,55 @@ fn flat_v9_round14b_eternal_selected_paid_token_identity() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+fn phase_token_with_charm_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) {
+    let charm = put(state, actor, "Vision Charm", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+    cast_v1(state, charm, &[]);
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(token))),
+        _ => None,
+    });
+    assert!(crate::state::object_is_phased_out(state, token));
+}
+
+/// The donor is gone. The unselected token itself retains its exact
+/// prototype marker while Vision Charm keeps it out of play.
+#[test]
+fn flat_v9_round14c_eternal_parked_token_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, golem, _, token) = r12a_golem_copies_v1(actor, prototype);
+        let game = copy.expect("Metamorph copied the first paid Golem");
+        let donor = live_link_v1(&game, golem);
+        let link = live_link_v1(&game, token);
+        let mut game = r12a_cast_down_v1(&game, actor, golem).expect("the original Golem died");
+        assert!(!crate::state::battlefield_incarnation_holds(&game, donor));
+        phase_token_with_charm_v1(&mut game, actor, token);
+        assert!(crate::state::battlefield_incarnation_holds(&game, link));
+        assert!(!crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+            &game, token
+        ));
+        assert_eq!(
+            game.eternal_v1
+                .as_ref()
+                .unwrap()
+                .pf2c
+                .prototyped_permanents
+                .contains(&link),
+            prototype
+        );
+        let label = format!("phased token prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let changed = r12a_prototyped_v1(&game, token, !prototype);
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
+        let restored = r12a_prototyped_v1(&changed, token, prototype);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        finished_b21_verdict_v1(&mut wrong, &label, actor, &Ok(game));
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
 /// Vision Charm hides the token through the opponent's untap. The copy and
 /// its original prototype status must still agree at the next visible turn.
 #[test]
@@ -23942,17 +23991,7 @@ fn flat_v9_round12j_eternal_prototype_through_vision_charm() {
                     saheeli_copy_v1(state, saheeli, token, model);
                     assert!(!is_prototyped_permanent(state, token));
                 }
-                let charm = put(state, actor, "Vision Charm", Zone::Hand);
-                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
-                cast_v1(state, charm, &[]);
-                run_until_v1(state, idle_v1, |_, decision| match decision {
-                    Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
-                    Decision::ChooseTargets { .. } => {
-                        Some(Action::ChooseTarget(Target::Object(token)))
-                    }
-                    _ => None,
-                });
-                assert!(crate::state::object_is_phased_out(state, token));
+                phase_token_with_charm_v1(state, actor, token);
                 for player in [actor.opponent(), actor] {
                     let turn = state.turn;
                     run_until_v1(
