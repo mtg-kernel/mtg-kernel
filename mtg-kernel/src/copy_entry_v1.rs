@@ -1108,9 +1108,12 @@ pub(crate) fn validate_ability_countered_receipt(
     stack_item: crate::ids::StackItemId,
     kind: &CounteredAbilityKindV1,
 ) -> bool {
+    // Springheart's landfall has no targets. A spell can target that
+    // trigger, but the trigger can never own a targeting or crime row.
+    let allow_targeted = !matches!(kind, CounteredAbilityKindV1::SpringheartLandfall { .. });
     if at >= state.engine.event_history.len()
         || !stack_item_in_bounds(state, stack_item, None)
-        || stack_item_collides_in_history(state, stack_item, at, true)
+        || stack_item_collides_in_history(state, stack_item, at, allow_targeted)
     {
         return false;
     }
@@ -2430,6 +2433,24 @@ pub(crate) fn absorbing_form_at_payment(
         && donor_def_and_face_match(state, host, before, card_def, 0, 0)
 }
 
+/// A token can have a printed card's definition. Its creation still
+/// identifies the object, including after a copy effect or departure.
+fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CreateToken, EventKindV1::CopyEntryProvenanceV1])
+        .any(|(_, row)| match row {
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } => *created == object,
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
+                journal.as_ref(),
+                ProvenanceV1::TokenCopyCreated { token, .. } if token.object == object
+            ),
+            _ => false,
+        })
+}
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2448,6 +2469,12 @@ fn donor_def_and_face_match(
         return false;
     }
     if !link_could_have_card_def(state, donor, card_def) {
+        return false;
+    }
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if !live.v4.is_token && has_token_origin_v1(state, donor.object) {
         return false;
     }
     if let Some((s_at, applied)) = saheeli_applied_at_entry(state, donor, at, depth + 1) {
@@ -2531,9 +2558,6 @@ fn donor_def_and_face_match(
     {
         return false;
     }
-    let Some(live) = state.objects.try_get(donor.object) else {
-        return false;
-    };
     if live.v4.is_token {
         // A receipt is found by its token's object over the complete
         // history (`token_copy_receipt_of_v1`). One naming the object under
@@ -3337,7 +3361,7 @@ fn token_copy_receipt_admissible_v1(
 /// permanent's modifications or changes what the capture reads of them,
 /// and leaving the battlefield removes them; an Aegis or
 /// `eternal_legacy_e7a_v1` copy changes its definition, not them. So they
-/// stand while that incarnation is on the battlefield face up, no Saheeli
+/// stand while that battlefield incarnation remains face up (even phased out), no Saheeli
 /// or Absorbing Man copy covers it, no application of either ever named it
 /// as host, and no as-enters or Metamorph copy named it after `from`. None
 /// otherwise: a departed incarnation, an overlay or an overwritten value is
@@ -3349,8 +3373,7 @@ fn installed_values_since_v1(
 ) -> Option<CopiableValuesV1> {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let live = state.objects.try_get(link.object)?;
-    if live.zone != Zone::Battlefield
-        || live.zone_change_count != link.zone_change_count
+    if !crate::state::battlefield_incarnation_holds(state, link)
         || live.v4.face_down_v1.is_some()
         || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, link.object)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
@@ -3381,7 +3404,16 @@ fn installed_values_since_v1(
     if rewritten {
         return None;
     }
-    capture_battlefield_copiable_values(state, link.object)
+    let mut installed = capture_battlefield_copiable_values(state, link.object)?;
+    // Phasing leaves this incarnation's installed modifications and PF2c
+    // marker in place. The play query deliberately hides that marker.
+    if live.zone == Zone::Command {
+        installed.prototyped = state
+            .eternal_v1
+            .as_ref()
+            .is_some_and(|eternal| eternal.pf2c.prototyped_permanents.contains(&link));
+    }
+    Some(installed)
 }
 
 /// Whether a token-copy receipt's copied values are structurally possible,
@@ -4863,6 +4895,14 @@ fn entry_application_direct_v1(
     {
         return None;
     }
+    // The entry writer installs the prototype marker on this incarnation.
+    // A parked copy retains that evidence while the play query hides it.
+    if !host_still_same
+        && installed_values_since_v1(state, host, at)
+            .is_some_and(|installed| installed.prototyped != values.prototyped)
+    {
+        return None;
+    }
     // While the entry copy is the visible layer of that live incarnation (no
     // temporary or other copy over it), it installed exactly the recorded
     // definition and modifications (ruling of 22:28Z), and the recorded
@@ -4874,6 +4914,8 @@ fn entry_application_direct_v1(
         && !copy_layer_over_v1(state, host.object)
         && state.objects.try_get(host.object).is_some_and(|live| {
             live.card_def != values.card_def
+                || crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, host.object)
+                    != values.prototyped
                 || current_copy_mods(state, host).unwrap_or_default() != values.mods
                 || live.v4.copied_end_step_sacrifices_v1 != values.copied_end_step_sacrifices_v1
                 || live.v4.copied_nightmare_v1 != values.copied_nightmare_v1
@@ -7033,6 +7075,85 @@ fn graveyard_spell_response_v1(
     }) if *spell == receipt.spell)
 }
 
+/// A second Necromancy can resolve above a waiting return. Retain the
+/// responding Aura's exact entry until a graveyard card returns. Its
+/// attachment record can disappear when its cleanup sacrifice resolves.
+fn necromancy_response_v1(
+    state: &GameState,
+    cast_at: usize,
+    entered: usize,
+) -> Option<ObjectLinkV4> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast_at)? else {
+        return None;
+    };
+    let CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        controller_before,
+        ..
+    } = history.get(entered)?
+    else {
+        return None;
+    };
+    if *object != receipt.spell
+        || *controller_before != receipt.controller
+        || zone_and_zcc_before(state, *object, entered)
+            != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return None;
+    }
+    let owner = state.objects.try_get(*object)?.owner;
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, owner).ok()??;
+    if !unpublished_entry_return_v1(printing) {
+        return None;
+    }
+    let (Zone::Battlefield, since) = zone_and_zcc_at(state, *object, entered)? else {
+        return None;
+    };
+    Some(ObjectLinkV4 {
+        object: *object,
+        zone_change_count: since,
+    })
+}
+
+/// The Aura's trigger needs a live source when it returns the card. A
+/// surviving pair identifies its one host. After the Aura leaves, the
+/// original entry and the return still have to name the same incarnations.
+fn necromancy_can_explain_v1(
+    state: &GameState,
+    aura: ObjectLinkV4,
+    entered: usize,
+    (card, generation): (ObjectId, u32),
+    returned: usize,
+) -> bool {
+    if zone_and_zcc_before(state, aura.object, returned)
+        != Some((Zone::Battlefield, aura.zone_change_count))
+        || zone_and_zcc_at(state, card, entered) != Some((Zone::Graveyard, generation))
+    {
+        return false;
+    }
+    let Some(eternal) = state.eternal_v1.as_ref() else {
+        return false;
+    };
+    if let Some((_, host)) = eternal
+        .c5c
+        .necromancies
+        .iter()
+        .find(|(link, _)| *link == aura)
+    {
+        return host.is_some_and(|host| {
+            host.object == card && generation.checked_add(1) == Some(host.zone_change_count)
+        });
+    }
+    !crate::state::battlefield_incarnation_holds(state, aura)
+        && state.engine.event_history[returned + 1..].iter().any(|row| {
+            matches!(row, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, .. } if *object == aura.object)
+        })
+}
+
 /// Whether the entry trigger of a Necromancy that entered at the row
 /// `entered` still waited to resolve at `object`'s entry row `entry`
 /// (rulings 1369-1381, the rows between read as `completed_responses_v1`
@@ -7055,8 +7176,9 @@ fn graveyard_spell_response_v1(
 ///   1426-1436); the card could still have been its unrecorded target, so it
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
-///   So can a resolving Shallow Grave or Corpse Dance. In either case
-///   the trigger still needs the independent departure evidence.
+///   So can a second Necromancy or a resolving Shallow Grave or Corpse
+///   Dance. In each case the trigger still needs independent departure
+///   evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -7090,9 +7212,9 @@ fn unspent_entry_trigger_v1(
     // Whether a possible target left its graveyard for another zone, or a
     // completed ability counter possibly countered the trigger.
     let mut possibly_spent = false;
-    // Return-slot targets of graveyard-return publications in between, at
-    // their graveyard generation then; each accounts for one return.
+    // Each response can account for at most one return.
     let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
+    let mut necromancies = Vec::new();
     let mut guides = Vec::new();
     for i in entered + 1..entry {
         let event = history.get(i)?;
@@ -7123,6 +7245,9 @@ fn unspent_entry_trigger_v1(
             } => {
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
                     let (_, cast_at, counters) = open.remove(at);
+                    if let Some(aura) = necromancy_response_v1(state, cast_at, i) {
+                        necromancies.push((aura, i));
+                    }
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
@@ -7161,6 +7286,12 @@ fn unspent_entry_trigger_v1(
                         false
                     } else if let Some(at) = targeted.iter().position(|target| *target == card) {
                         targeted.remove(at);
+                        true
+                    } else if let Some(at) = necromancies.iter().rposition(|&(aura, since)| {
+                        !open.iter().any(|&(_, later, _)| later > since)
+                            && necromancy_can_explain_v1(state, aura, since, card, i)
+                    }) {
+                        necromancies.remove(at);
                         true
                     } else {
                         take_guide_return_v1(state, &mut guides, card)
@@ -9306,8 +9437,6 @@ fn donor_land_animated_at_entry(
     state: &GameState,
     donor: AbilitySourceContractV4,
     def: &crate::card_def::CardDef,
-    donor_same_incarnation: bool,
-    can_have_expired_eot: bool,
     entry: usize,
 ) -> bool {
     let Some(anim) = def.animation else {
@@ -9317,6 +9446,10 @@ fn donor_land_animated_at_entry(
         object: donor.source,
         zone_change_count: donor.zone_change_count,
     };
+    // Phasing keeps the activation on its original incarnation. Only a
+    // departure moves the same-turn uses into the archive.
+    let donor_same_incarnation = crate::state::battlefield_incarnation_holds(state, host_link);
+    let can_have_expired_eot = !donor_same_incarnation || has_cleanup_boundary_after(state, entry);
     state.engine.event_history[..entry]
         .iter()
         .enumerate()
@@ -9468,7 +9601,6 @@ fn donor_type_granted_at_entry(
     entry: usize,
 ) -> bool {
     use crate::card_def::CardType;
-    let can_have_expired_eot = !donor_same_incarnation || has_cleanup_boundary_after(state, entry);
 
     // Static battlefield permanents that were on the battlefield at `entry`
     // (covers cases where the static permanent left play after `entry`).
@@ -9580,16 +9712,7 @@ fn donor_type_granted_at_entry(
         }
     }
 
-    if def.animation.is_some()
-        && donor_land_animated_at_entry(
-            state,
-            donor,
-            def,
-            donor_same_incarnation,
-            can_have_expired_eot,
-            entry,
-        )
-    {
+    if def.animation.is_some() && donor_land_animated_at_entry(state, donor, def, entry) {
         return true;
     }
 
@@ -9781,6 +9904,9 @@ pub(crate) fn validate_completed_copy(
     let saheeli_covered = saheeli_at_entry.is_some();
 
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
+        if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
+            return false;
+        }
         if copy.copied.card_def != applied.card_def
             || face_after_transforms_between(
                 state,

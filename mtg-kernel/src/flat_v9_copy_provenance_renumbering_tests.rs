@@ -713,6 +713,72 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
     );
 }
 
+/// Phasing moves the animated donor out of sight without retiring its
+/// activation. The retained Metamorph copy still has the original evidence.
+#[test]
+fn flat_v9_round14e_eternal_animated_tar_pit_phases_out() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+    );
+    activate_v1(&mut state, land, 0, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert!(engine::object_has_type(
+        &state,
+        land,
+        crate::card_def::CardType::Creature
+    ));
+    let copy = reanimate_metamorph_copying_v1(&mut state, actor, land);
+    assert_eq!(
+        state.objects.get(copy).card_def,
+        state.objects.get(land).card_def
+    );
+    let link = live_link_v1(&state, land);
+    let timestamp = state.objects.get(land).v4.animation_timestamp.unwrap();
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "animated donor before phasing", &state, false);
+    let parked = continued_v1(&state, |game| {
+        let gates = put(game, actor, "Talon Gates of Madara", Zone::Hand);
+        act_v1(game, Action::PlayLand(gates));
+        assert!(matches!(next_v1(game), Decision::ChooseTargets { .. }));
+        act_v1(game, Action::ChooseTarget(Target::Object(land)));
+        settle_choosing_v1(game, None);
+        assert_eq!(game.objects.get(land).zone, Zone::Command);
+        assert!(crate::state::battlefield_incarnation_holds(game, link));
+        assert_eq!(
+            game.objects.get(land).v4.animation_timestamp,
+            Some(timestamp)
+        );
+        assert_eq!(
+            crate::eternal_sideboard_s1b_v1::departed_animate_uses_for(game, link),
+            0
+        );
+        Ok(())
+    });
+    let label = "phased animated donor";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &parked,
+        &[
+            ("lost animation timestamp", &|game| {
+                let mut edited = game.clone();
+                edited.objects.get_mut(land).v4.animation_timestamp = None;
+                edited
+            }),
+            ("animation names a cast", &|game| {
+                with_provenance_identity_v1(game, "LandAnimated", last_cast_identity_v1(game))
+            }),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &parked);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Review of PR #1173, finding 1: a Prepare copy, cast from exile, leaves
 /// the stack with no move of its card, so Saheeli's sorcery-speed check
 /// finds its departure by its cast identity (`PrepareCopyCeasedV1`).
@@ -7331,7 +7397,6 @@ fn flat_v9_round8_popular_fractured_identity_grant() {
 /// full reversal of every stack identity it names keeps passing
 /// `validate_retained`, and each rebuilt session offers the live menu
 /// (`assert_renumbered_copy_entries_hold_v1` without its record edits).
-#[cfg(feature = "popular-202612-fixtures")]
 fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameState) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
@@ -7363,7 +7428,6 @@ fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameStat
 
 /// The B21 verdict of `assert_relabeled_game_holds_v1` on a finished game,
 /// or a wrong "not reached" naming why there is none.
-#[cfg(feature = "popular-202612-fixtures")]
 fn finished_relabeled_verdict_v1(
     wrong: &mut Vec<String>,
     label: &str,
@@ -9457,9 +9521,14 @@ fn flat_v9_round10_popular_three_steps_in_response_to_chariot() {
     let actor = PlayerId::P0;
     let (mut state, [paid, chariot, insect, _], insect_def, before) =
         chariot_waiting_to_copy_v1(actor);
-    let attack = row_where(&state, &|row| {
-        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
-    });
+    let attack = state
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(row, CommittedEvent::DeclaredAttacker { source, .. } if *source == chariot)
+        })
+        .expect("Chariot attacked");
     let trigger = targeted_after_v1(&state, attack, insect);
     let steps = cast_three_steps_copy_v1(&mut state, actor, insect);
     run_until_v1(
@@ -15379,6 +15448,8 @@ enum R9lRouteV1 {
     /// Flash puts in Karmic Guide, whose trigger returns the caster's
     /// own Angler while Necromancy waits for the opponent's Image.
     Guided,
+    /// The opponent's Necromancy returns the Angler and stays attached.
+    SecondNecromancy,
     /// An instant returns the caster's own top creature while the trigger waits.
     SpellReturn(&'static str, Zone),
     /// Round 13b of PR #1173 (rulings 1539-1546): as `Direct`, with Emeritus
@@ -15564,6 +15635,7 @@ fn r9l_game_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SecondNecromancy
             | R9lRouteV1::SpellReturn(..)
             | R9lRouteV1::Prepared
             | R9lRouteV1::SpriteBelow(..)
@@ -15582,8 +15654,11 @@ fn r9l_game_v1(
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
-    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(..))
-        .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
+    let angler = matches!(
+        route,
+        R9lRouteV1::Guided | R9lRouteV1::SecondNecromancy | R9lRouteV1::SpellReturn(..)
+    )
+    .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
     let welder = (route == R9lRouteV1::Welded).then(|| {
         let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
         let stone = put(&mut state, owner, "Mind Stone", Zone::Battlefield);
@@ -15832,7 +15907,9 @@ fn r9l_game_v1(
             }
         }
         if let Some(angler) = angler {
-            if let R9lRouteV1::SpellReturn(name, origin) = route {
+            if route == R9lRouteV1::SecondNecromancy {
+                second_necromancy_response_v1(state, actor, necromancy, angler);
+            } else if let R9lRouteV1::SpellReturn(name, origin) = route {
                 return_angler_above_necromancy_v1(state, actor, necromancy, angler, name, origin);
             } else {
                 r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
@@ -17789,20 +17866,42 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
         "Flash",
         &[("Guide returned Arbor, landfall countered", true, false)],
         true,
-        true,
+        ArborLandfallV1::Counter,
     );
 }
 
+#[test]
+fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor after a targeted activation",
+            true,
+            false,
+        )],
+        true,
+        ArborLandfallV1::CounterAfterSpellbomb,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArborLandfallV1 {
+    Ordinary,
+    Counter,
+    CounterAfterSpellbomb,
+}
+
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
-    competing_arbor_return_with_counter_v1(response, cases, bolt, false);
+    competing_arbor_return_with_counter_v1(response, cases, bolt, ArborLandfallV1::Ordinary);
 }
 
 fn competing_arbor_return_with_counter_v1(
     response: &str,
     cases: &[(&str, bool, bool)],
     bolt: bool,
-    counter_landfall: bool,
+    landfall: ArborLandfallV1,
 ) {
+    let counter_landfall = landfall != ArborLandfallV1::Ordinary;
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -17814,6 +17913,24 @@ fn competing_arbor_return_with_counter_v1(
     let mut wrong = Vec::new();
     for &(name, aura, stifled) in cases {
         let mut game = ready_v1(actor);
+        let activation = (landfall == ArborLandfallV1::CounterAfterSpellbomb).then(|| {
+            let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
+            let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+            let start = game.engine.event_history.len();
+            activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(imp).zone, Zone::Hand);
+            let row = targeted_after_v1(&game, start, imp);
+            let Some(CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            }) = game.engine.event_history.get(row)
+            else {
+                unreachable!()
+            };
+            targeting_stack_item.0
+        });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
         let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -18046,12 +18163,29 @@ fn competing_arbor_return_with_counter_v1(
                 .count();
             assert_eq!(step_tokens, usize::from(!stifled && !counter_landfall));
         }
+        let finished = reanimated_v1(&game, actor, paid);
         finished_verdicts_v1(
             &mut wrong,
             name,
-            &reanimated_v1(&game, actor, paid),
+            &finished,
             &[("unexplained Insect", &extra)],
         );
+        if let Some(id) = activation {
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let kind = "AbilityCountered";
+            assert_eq!(provenance_identity_v1(good, kind), trigger.0);
+            assert_ne!(id, trigger.0);
+            let changed = with_provenance_identity_v1(good, kind, id);
+            verdict_v1(
+                &mut wrong,
+                "landfall claims Spellbomb targeting",
+                &changed,
+                true,
+            );
+            let restored = with_provenance_identity_v1(&changed, kind, trigger.0);
+            verdict_v1(&mut wrong, "restored landfall identity", &restored, false);
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
@@ -18460,6 +18594,218 @@ fn opposing_necromancy_response_v1(cases: &[(bool, bool)], guided: bool) {
             );
         }
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The opponent responds while the first Necromancy's Image trigger waits.
+fn second_necromancy_response_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    first: ObjectId,
+    angler: ObjectId,
+) {
+    let waiting = |game: &GameState| {
+        game.stack.last().is_some_and(|item| {
+            item.source == first && item.kind == crate::state::StackItemKind::TriggeredAbility
+        })
+    };
+    let opponent = actor.opponent();
+    run_until_v1(
+        game,
+        |state, decision| {
+            waiting(state)
+                && matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == opponent)
+        },
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
+    let second = put(game, opponent, "Necromancy", Zone::Hand);
+    add_mana_v1(game, opponent, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+    cast_v1(game, second, &[]);
+    run_until_v1(
+        game,
+        |state, decision| {
+            state.objects.get(angler).zone == Zone::Battlefield
+                && waiting(state)
+                && matches!(decision, Decision::CastSpellOrPass { .. })
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == second && legal_targets.contains(&Target::Object(angler)) => {
+                Some(Action::ChooseTarget(Target::Object(angler)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(angler).controller, opponent);
+    assert_eq!(
+        game.objects.get(second).v4.attached_to,
+        Some(live_link_v1(game, angler))
+    );
+}
+
+#[test]
+fn flat_v9_round14g_eternal_necromancy_above_departed_necromancy() {
+    two_necromancies_v1(false);
+}
+
+#[test]
+fn flat_v9_round14i_eternal_responding_necromancy_after_cleanup() {
+    two_necromancies_v1(true);
+}
+
+fn two_necromancies_v1(after_cleanup: bool) {
+    let actor = PlayerId::P0;
+    let (game, [image, first]) = r9l_game_v1(actor, true, R9lRouteV1::SecondNecromancy);
+    let game = game.expect("the first Necromancy returned Image after the second returned Angler");
+    let records = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+    let &[(second, Some(angler))] = records.as_slice() else {
+        panic!("expected just the second Necromancy pair: {records:?}");
+    };
+    assert_ne!(second.object, first);
+    assert_eq!(game.objects.get(second.object).v4.attached_to, Some(angler));
+    assert_eq!(game.objects.get(angler.object).controller, actor.opponent());
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entered, departed] = moves(first)[..] else {
+        panic!("first Aura")
+    };
+    let [response] = moves(second.object)[..] else {
+        panic!("second Aura")
+    };
+    let [returned] = moves(angler.object)[..] else {
+        panic!("Angler")
+    };
+    let [entry, left] = moves(image)[..] else {
+        panic!("Image")
+    };
+    assert!(entered < response && response < returned && returned < entry);
+    assert!(entry < departed && departed < left);
+    let cast = (entered + 1..response)
+        .find(|&at| {
+            matches!(
+                history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.spell == second.object && receipt.controller == actor.opponent()
+            )
+        })
+        .expect("the second Necromancy was cast in response");
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    assert!(entry < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    if after_cleanup {
+        let label = "both Necromancies gone after the responding Aura's cleanup";
+        let finished = finished.map(|mut state| {
+            let before = state.engine.event_history.len();
+            run_until_v1(
+                &mut state,
+                |game, decision| {
+                    game.active_player == actor.opponent()
+                        && game.step == Step::Main1
+                        && idle_v1(game, decision)
+                },
+                |_, _| None,
+            );
+            let after = state.engine.event_history.len();
+            let [lost] = r9e_moves_v1(&state, second.object, before..after)[..] else {
+                panic!("cleanup should remove the second Aura")
+            };
+            let [sacrificed] = r9e_moves_v1(&state, angler.object, before..after)[..] else {
+                panic!("the second Aura's leave trigger should sacrifice Angler")
+            };
+            assert!(lost < sacrificed);
+            assert_eq!(state.objects.get(second.object).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(angler.object).zone, Zone::Graveyard);
+            assert!(state
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .c5c
+                .necromancies
+                .is_empty());
+            state
+        });
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &finished,
+            &[
+                ("second cast missing", &|state| {
+                    r9_unrelated_row_v1(state, cast)
+                }),
+                ("second Aura entered too late", &|state| {
+                    with_history_row_moved_v1(state, response, returned)
+                }),
+                ("second Aura at another generation", &|state| {
+                    let mut changed = state.clone();
+                    changed.objects.get_mut(second.object).zone_change_count += 1;
+                    changed
+                }),
+                ("second Aura already gone at the return", &|state| {
+                    let at = r9e_moves_v1(
+                        state,
+                        second.object,
+                        entry..state.engine.event_history.len(),
+                    )[0];
+                    with_history_row_moved_v1(state, at, response + 1)
+                }),
+            ],
+        );
+        let restored = finished.clone().map(|state| {
+            let original =
+                serde_json::to_value(state.engine.event_history.get(cast).unwrap()).unwrap();
+            with_history_row_v1(&r9_unrelated_row_v1(&state, cast), cast, |row| {
+                *row = original
+            })
+        });
+        finished_verdicts_v1(
+            &mut wrong,
+            "second cast restored after cleanup",
+            &restored,
+            &[],
+        );
+        finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        return;
+    }
+    let label = "Angler bound to the responding Necromancy";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("second cast missing", &|state| {
+                r9_unrelated_row_v1(state, cast)
+            }),
+            ("second pair missing", &|state| {
+                let mut changed = state.clone();
+                changed
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .c5c
+                    .necromancies
+                    .clear();
+                changed
+            }),
+            ("second pair names another incarnation", &|state| {
+                let mut changed = state.clone();
+                changed.eternal_v1.as_mut().unwrap().c5c.necromancies[0]
+                    .1
+                    .as_mut()
+                    .unwrap()
+                    .zone_change_count += 1;
+                changed
+            }),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
@@ -24520,6 +24866,137 @@ fn flat_v9_round12i_eternal_paid_token_identity() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// The token actually selected by Metamorph must not take the physical
+/// donor path even when it copied an ordinary, unprototyped Golem.
+#[test]
+fn flat_v9_round14b_eternal_selected_paid_token_identity() {
+    let actor = PlayerId::P0;
+    let (copy, _, first, _) = r12a_golem_copies_v1(actor, false);
+    let game = copy.as_ref().expect("the first paid Golem was copied");
+    let at = r12a_created_at_v1(game, first).expect("selected token creation");
+    assert!(matches!(
+        game.engine.event_history.get(at),
+        Some(CommittedEvent::CreateToken { object, .. }) if *object == first
+    ));
+    let departed = r12a_cast_down_v1(game, actor, first).expect("selected token destroyed");
+    let mut wrong = Vec::new();
+    for (name, state) in [("live", game), ("departed", &departed)] {
+        assert!(state.objects.get(first).v4.is_token);
+        verdict_v1(&mut wrong, &format!("selected {name}"), state, false);
+        let mut changed = state.clone();
+        changed.objects.get_mut(first).v4.is_token = false;
+        verdict_v1(
+            &mut wrong,
+            &format!("selected {name} flag lost"),
+            &changed,
+            true,
+        );
+        changed.objects.get_mut(first).v4.is_token = true;
+        verdict_v1(
+            &mut wrong,
+            &format!("selected {name} restored"),
+            &changed,
+            false,
+        );
+    }
+    finished_b21_verdict_v1(&mut wrong, "selected paid Golem", actor, &copy);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Image's own entry record and its still-installed prototype status
+/// must agree even when Metamorph's values agree with the live Image.
+#[test]
+fn flat_v9_round14d_eternal_image_installed_prototype() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut state = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut state, actor, prototype);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut state, image, &[]);
+        entry_choosing_v1(&mut state, image, golem, idle_v1);
+        let link = live_link_v1(&state, image);
+        let game = reanimated_v1(&state, actor, image).expect("Metamorph copied Image");
+        assert_eq!(live_link_v1(&game, image), link);
+        assert_eq!(game.objects.get(image).zone, Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(image).card_def,
+            game.objects.get(golem).card_def
+        );
+        assert_eq!(is_prototyped_permanent(&game, image), prototype);
+        let at = entry_application_row_v1(&game, image, link.zone_change_count);
+        let set = |game: &GameState, mark: bool| {
+            with_history_row_v1(game, at, |row| {
+                let values =
+                    &mut row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"];
+                assert_eq!(values["prototyped"].as_bool().unwrap_or(false), !mark);
+                values["prototyped"] = mark.into();
+            })
+        };
+        let label = format!("Image prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let changed = set(&game, !prototype);
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
+        let restored = set(&changed, prototype);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, &game);
+        });
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn phase_token_with_charm_v1(state: &mut GameState, actor: PlayerId, token: ObjectId) {
+    let charm = put(state, actor, "Vision Charm", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+    cast_v1(state, charm, &[]);
+    run_until_v1(state, idle_v1, |_, decision| match decision {
+        Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(token))),
+        _ => None,
+    });
+    assert!(crate::state::object_is_phased_out(state, token));
+}
+
+/// The donor is gone. The unselected token itself retains its exact
+/// prototype marker while Vision Charm keeps it out of play.
+#[test]
+fn flat_v9_round14c_eternal_parked_token_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, golem, _, token) = r12a_golem_copies_v1(actor, prototype);
+        let game = copy.expect("Metamorph copied the first paid Golem");
+        let donor = live_link_v1(&game, golem);
+        let link = live_link_v1(&game, token);
+        let mut game = r12a_cast_down_v1(&game, actor, golem).expect("the original Golem died");
+        assert!(!crate::state::battlefield_incarnation_holds(&game, donor));
+        phase_token_with_charm_v1(&mut game, actor, token);
+        assert!(crate::state::battlefield_incarnation_holds(&game, link));
+        assert!(!crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+            &game, token
+        ));
+        assert_eq!(
+            game.eternal_v1
+                .as_ref()
+                .unwrap()
+                .pf2c
+                .prototyped_permanents
+                .contains(&link),
+            prototype
+        );
+        let label = format!("phased token prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let changed = r12a_prototyped_v1(&game, token, !prototype);
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
+        let restored = r12a_prototyped_v1(&changed, token, prototype);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        finished_b21_verdict_v1(&mut wrong, &label, actor, &Ok(game));
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
 /// Vision Charm hides the token through the opponent's untap. The copy and
 /// its original prototype status must still agree at the next visible turn.
 #[test]
@@ -24549,17 +25026,7 @@ fn flat_v9_round12j_eternal_prototype_through_vision_charm() {
                     saheeli_copy_v1(state, saheeli, token, model);
                     assert!(!is_prototyped_permanent(state, token));
                 }
-                let charm = put(state, actor, "Vision Charm", Zone::Hand);
-                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
-                cast_v1(state, charm, &[]);
-                run_until_v1(state, idle_v1, |_, decision| match decision {
-                    Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
-                    Decision::ChooseTargets { .. } => {
-                        Some(Action::ChooseTarget(Target::Object(token)))
-                    }
-                    _ => None,
-                });
-                assert!(crate::state::object_is_phased_out(state, token));
+                phase_token_with_charm_v1(state, actor, token);
                 for player in [actor.opponent(), actor] {
                     let turn = state.turn;
                     run_until_v1(
