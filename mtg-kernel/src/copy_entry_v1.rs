@@ -7168,6 +7168,50 @@ fn graveyard_spell_response_v1(
     }) if *spell == receipt.spell)
 }
 
+/// A targeted graveyard return spell cast above the waiting trigger
+/// (Reanimate, as though it had flash) can resolve the return of `card`
+/// (its graveyard incarnation) at the entry row `entry` itself (round 14l
+/// of PR #1173, rulings 1669-1676). Its graveyard target writes no
+/// `Targeted` row, so the resolution is shown instead: the checked
+/// published cast at `cast_at` of a printing whose registered route returns
+/// its target from a graveyard under its caster, and
+/// `spell_resolved_return_v1` for that exact incarnation, the spell on the
+/// stack at its cast generation, its caster's one identifying life loss and
+/// its own departure with no other return, cast or resolution between (one
+/// return only). A card of mana value zero leaves no loss, so it shows
+/// nothing here and `completed_responses_v1` is never read.
+fn targeted_spell_response_v1(
+    state: &GameState,
+    cast_at: usize,
+    card: (ObjectId, u32),
+    entry: usize,
+    copies: &EntryCopiesV1,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
+        return false;
+    };
+    let Some(caster_card) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let Ok(Some(printing)) =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, caster_card.owner)
+    else {
+        return false;
+    };
+    matches!(
+        registered_route(printing),
+        Some(Route::ResolvingSpell {
+            from: Zone::Graveyard,
+            targeted: true,
+            under_owner: false,
+        })
+    ) && physical_printing_v1(state, card.0)
+        .and_then(|printed| CARD_DEFS.get(usize::from(printed)))
+        .is_some_and(|definition| definition.mana_value > 0)
+        && spell_resolved_return_v1(state, cast_at, receipt, card, entry, copies).is_some()
+}
+
 /// A second Necromancy can resolve above a waiting return. Retain the
 /// responding Aura's exact entry until a graveyard card returns. Its
 /// attachment record can disappear when its cleanup sacrifice resolves.
@@ -7270,8 +7314,9 @@ fn necromancy_can_explain_v1(
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
 ///   So can a second Necromancy or a resolving Shallow Grave or Corpse
-///   Dance. In each case the trigger still needs independent departure
-///   evidence.
+///   Dance, or a resolving targeted return spell of positive mana value
+///   (`targeted_spell_response_v1`, round 14l). In each case the trigger
+///   still needs independent departure evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -7391,6 +7436,7 @@ fn unspent_entry_trigger_v1(
                         take_guide_return_v1(state, &mut guides, card)
                             || open.last().is_some_and(|&(_, cast_at, _)| {
                                 graveyard_spell_response_v1(state, cast_at, *moved, i)
+                                    || targeted_spell_response_v1(state, cast_at, card, i, copies)
                             })
                     };
                     if creature_card_v1(state, *moved)
