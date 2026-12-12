@@ -14679,6 +14679,9 @@ enum R9lRouteV1 {
     /// caster's Tormod's Crypt exiles the caster's own graveyard, an
     /// unrelated Gurmag Angler in it (rulings 1383-1393).
     DirectLost,
+    /// As `DirectLost`, and the owner's Stifle counters the Crypt's ability,
+    /// so the Angler stays (rulings 1394-1405).
+    CryptStifled,
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -14689,7 +14692,7 @@ enum R9lRouteV1 {
 /// its only landfall) and the opponent otherwise (after `actor`'s one
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
-/// casts Animate Dead on it; `DirectLost` plays as `Direct`.
+/// casts Animate Dead on it; `DirectLost` and `CryptStifled` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -14709,7 +14712,10 @@ fn r9l_game_v1(
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
-    let direct = matches!(route, R9lRouteV1::Direct | R9lRouteV1::DirectLost);
+    let direct = matches!(
+        route,
+        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled
+    );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -14718,7 +14724,7 @@ fn r9l_game_v1(
     let image = put(&mut state, owner, "Phantasmal Image", Zone::Graveyard);
     let necromancy = put(&mut state, caster, "Necromancy", Zone::Hand);
     let animate = (!direct).then(|| put(&mut state, owner, "Animate Dead", Zone::Hand));
-    let crypt = (route == R9lRouteV1::DirectLost).then(|| {
+    let crypt = matches!(route, R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled).then(|| {
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
@@ -14837,6 +14843,47 @@ fn r9l_game_v1(
         }
         if let Some(crypt) = crypt {
             activate_v1(state, crypt, 0, &[Target::Player(caster)]);
+            if route == R9lRouteV1::CryptStifled {
+                let ability = state
+                    .stack
+                    .iter()
+                    .find(|item| {
+                        item.source == crypt
+                            && item.kind == crate::state::StackItemKind::ActivatedAbility
+                            && item.targets == [Target::Player(caster)]
+                    })
+                    .map(|item| item.v4.stack_item_id);
+                let trigger_on_image = state.stack.iter().any(|item| {
+                    item.source == necromancy
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        && item.targets == [Target::Object(image)]
+                });
+                let (Some(ability), true) = (ability, trigger_on_image) else {
+                    return Err(format!(
+                        "setup: the Crypt's ability at its caster {ability:?}, Necromancy's \
+                         trigger at the Image {trigger_on_image}"
+                    ));
+                };
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == owner)
+                            && state
+                                .stack
+                                .iter()
+                                .any(|item| item.v4.stack_item_id == ability)
+                    },
+                    |_, _| None,
+                );
+                let stifle = put(state, owner, "Stifle", Zone::Hand);
+                add_mana_v1(state, owner, &[(ManaColor::U, 1)]);
+                cast_v1(state, stifle, &[Target::StackItem(ability)]);
+                if !state.stack.iter().any(|item| {
+                    item.source == stifle && item.targets == [Target::StackItem(ability)]
+                }) {
+                    return Err("setup: Stifle does not target the Crypt's ability".into());
+                }
+            }
         }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
@@ -14903,7 +14950,12 @@ fn r9l_game_v1(
 ///   both before the Image's entry. `DirectLost`: the caster's Gurmag
 ///   Angler's one move, from the caster's graveyard to exile, between
 ///   Necromancy's entry and the Image's, and the Image unmoved in the
-///   owner's graveyard over that time. No other cast and no copy-producer
+///   owner's graveyard over that time. `CryptStifled`: the caster's
+///   Crypt's one move in that time, from the battlefield to the graveyard
+///   under the caster (its cost), then Stifle's one cast by the owner and
+///   its move from the stack to the graveyard, both before the Image's
+///   entry; the caster's Angler never moved and still in its graveyard, and
+///   the Image unmoved over that time. No other cast and no copy-producer
 ///   publication from the trigger's publication (in the direct games,
 ///   Necromancy's entry) to the Image's entry.
 /// - The actual control, read apart from the owner: the Image's first move
@@ -14924,7 +14976,10 @@ fn r9l_facts_v1(
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
-    let direct = matches!(route, R9lRouteV1::Direct | R9lRouteV1::DirectLost);
+    let direct = matches!(
+        route,
+        R9lRouteV1::Direct | R9lRouteV1::DirectLost | R9lRouteV1::CryptStifled
+    );
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
     let casts_of = |printing: u16| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
@@ -15130,6 +15185,66 @@ fn r9l_facts_v1(
         format!(
             "the Angler of {caster:?} exiled from its graveyard at {exiled}, its only move; the \
              Image unmoved from Necromancy's entry to its own"
+        )
+    } else if route == R9lRouteV1::CryptStifled {
+        let kept = |name: &str| -> Vec<ObjectId> {
+            game.objects
+                .iter()
+                .filter(|(_, live)| {
+                    live.card_def == card(name)
+                        && live.owner == caster
+                        && live.zone == Zone::Graveyard
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let (anglers, crypts) = (kept("Gurmag Angler"), kept("Tormod's Crypt"));
+        let stifle_casts = casts_of(card("Stifle"));
+        let (&[angler], &[crypt], &[(stifle_at, stifle)]) = (
+            anglers.as_slice(),
+            crypts.as_slice(),
+            stifle_casts.as_slice(),
+        ) else {
+            return Err(format!(
+                "the Anglers {anglers:?} and Crypts {crypts:?} in the graveyard of {caster:?}, \
+                 the casts of Stifle {stifle_casts:?}"
+            ));
+        };
+        let angler_moves = r9e_moves_v1(game, angler, 0..history.len());
+        let crypt_moves = r9e_moves_v1(game, crypt, necromancy_entry..entry);
+        let stifle_moves = r9e_moves_v1(game, stifle.spell, stifle_at..history.len());
+        let image_between = r9e_moves_v1(game, image, necromancy_entry..entry);
+        let (&[sacrificed], Some(&stifle_left)) = (crypt_moves.as_slice(), stifle_moves.first())
+        else {
+            return Err(format!(
+                "the Crypt's moves {crypt_moves:?} from Necromancy's entry at {necromancy_entry} \
+                 to the Image's at {entry}, Stifle's moves {stifle_moves:?}"
+            ));
+        };
+        if !angler_moves.is_empty()
+            || !moved(crypt, sacrificed, Zone::Battlefield, Zone::Graveyard)
+            || !matches!(
+                history.get(sacrificed),
+                Some(CommittedEvent::ZoneChange { controller_before, .. }) if *controller_before == caster
+            )
+            || stifle.controller != owner
+            || sacrificed >= stifle_at
+            || stifle_left >= entry
+            || !moved(stifle.spell, stifle_left, Zone::Stack, Zone::Graveyard)
+            || !image_between.is_empty()
+        {
+            return Err(format!(
+                "the Angler's moves {angler_moves:?}; the Crypt's move at {sacrificed}; Stifle \
+                 cast at {stifle_at} by {:?}, its moves {stifle_moves:?}; the Image's moves \
+                 {image_between:?} before its entry at {entry}",
+                stifle.controller
+            ));
+        }
+        casts_expected.extend([stifle_at, stifle_at + 1]);
+        format!(
+            "the Crypt of {caster:?} sacrificed at {sacrificed}; Stifle cast at {stifle_at} by \
+             {owner:?}, off the stack at {stifle_left}; the Angler never moved and the Image \
+             unmoved from Necromancy's entry to its own"
         )
     } else {
         "no answer".to_string()
@@ -15446,6 +15561,45 @@ fn flat_v9_round9m_eternal_direct_lost_opposing_actors_image() {
         R9lRouteV1::DirectLost,
         "direct lost opposing, the actor's image",
         "the opponent's Tormod's Crypt exiled its own Angler and the opponent's Necromancy \
+         returned the actor's Image, the actor's next turn",
+    );
+}
+
+/// Rulings 1394-1405, the direct returning game with a countered loss: as
+/// `flat_v9_round9m_eternal_direct_lost_returning_opponents_image`, but the
+/// opponent's Stifle counters the actor's Tormod's Crypt ability, so the
+/// Crypt is sacrificed and the Angler stays. Necromancy returns the Image as
+/// the actor's land, its only landfall, which pays for the copy of the Elves
+/// (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9n_eternal_crypt_stifled_returning_opponents_image() {
+    r9l_verdicts_v1(
+        true,
+        R9lRouteV1::CryptStifled,
+        "crypt stifled returning, the opponent's image",
+        "the opponent's Stifle countered the actor's Tormod's Crypt and the actor's Necromancy \
+         returned the opponent's Image as the actor's land, the actor's next turn",
+    );
+}
+
+/// Rulings 1394-1405, the inverse: as
+/// `flat_v9_round9m_eternal_direct_lost_opposing_actors_image`, but the
+/// actor's Stifle counters the opponent's Tormod's Crypt ability, so the
+/// Angler stays. Necromancy returns the actor's Image under the opponent
+/// (`r9l_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9n_eternal_crypt_stifled_opposing_actors_image() {
+    r9l_verdicts_v1(
+        false,
+        R9lRouteV1::CryptStifled,
+        "crypt stifled opposing, the actor's image",
+        "the actor's Stifle countered the opponent's Tormod's Crypt and the opponent's Necromancy \
          returned the actor's Image, the actor's next turn",
     );
 }
