@@ -3261,9 +3261,18 @@ fn springheart_paid_insects_v1(
         .filter_map(|(at, ev)| match ev {
             event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
                 ProvenanceV1::TokenCopyCreated {
-                    producer, values, ..
+                    token,
+                    create_at,
+                    producer,
+                    values,
+                    ..
                 } if producer.card_def == springheart
-                    && producer.controller == controller
+                    && springheart_receipt_concerns_v1(
+                        state,
+                        producer,
+                        (*token, *create_at),
+                        controller,
+                    )
                     && values.card_def == insect =>
                 {
                     springheart_paid_insect_claim_v1(state, at)
@@ -3273,6 +3282,32 @@ fn springheart_paid_insects_v1(
             _ => None,
         })
         .collect()
+}
+
+/// Whether the Springheart Nantuko receipt of `producer`, naming `token`
+/// and its creation at `create_at`, concerns `controller`'s trigger
+/// conservation: it claims that controller, or the creation it names was
+/// made for that controller. A claim that contradicts its creation is so
+/// selected by the creation and refused by the receipt's direct checks,
+/// before any selection by the claim (review of PR #1173 at c1bcc9281,
+/// finding 4). An opponent's receipt that agrees with its creation stays
+/// the opponent's, and one naming no such creation is selected by its
+/// claim alone.
+fn springheart_receipt_concerns_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    (token, create_at): (ObjectLinkV4, usize),
+    controller: PlayerId,
+) -> bool {
+    producer.controller == controller
+        || matches!(
+            state.engine.event_history.get(create_at),
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                controller: created_for,
+                ..
+            }) if *object == token.object && *created_for == controller
+        )
 }
 
 /// The Green Insect creation runs before `end` that count as `controller`'s
@@ -3340,7 +3375,9 @@ fn springheart_fallback_runs_v1(
 /// Esika's Chariot (its windows end at the end step): a `DeclaredAttacker`
 /// of `controller` naming an Esika's Chariot on the battlefield at that
 /// incarnation; then, the same turn before the end step, a `Targeted` row of
-/// `controller` whose identity is a possible allocated trigger identity
+/// `controller`, the last one under its identity (the final target; review
+/// of PR #1173 at c1bcc9281, finding 5), whose identity is a possible
+/// allocated trigger identity
 /// (`stack_item_in_bounds`) owning no other live or archived record (not a
 /// published spell cast, a counter record or another owner) and marking
 /// targets only after the attack and before the run (round 7 of PR #1173,
@@ -3460,19 +3497,33 @@ fn springheart_external_insect_credits_v1(
         })
     };
     // The earliest and latest rows marking a target under `identity`
-    // anywhere in the history (round 7, finding 4).
+    // anywhere in the history (round 7, finding 4), and its latest
+    // `Targeted` row: the target it resolves with, a retarget recording the
+    // new target under the same identity; a `CrimeCommitted` row names no
+    // target (review of PR #1173 at c1bcc9281, finding 5). One pass.
     let identity_marks = |identity: StackItemId| {
-        let mut rows = history.iter().enumerate().filter_map(|(at, event)| {
-            matches!(
+        let mut marked: Option<(usize, usize)> = None;
+        let mut last_target = None;
+        for (at, event) in history.iter().enumerate() {
+            let target = matches!(
                 event,
                 event::CommittedEvent::Targeted { targeting_stack_item, .. }
-                    | event::CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
                     if *targeting_stack_item == identity
-            )
-            .then_some(at)
-        });
-        let first = rows.next()?;
-        Some((first, rows.next_back().unwrap_or(first)))
+            );
+            if target
+                || matches!(
+                    event,
+                    event::CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                        if *targeting_stack_item == identity
+                )
+            {
+                marked = Some((marked.map_or(at, |(first, _)| first), at));
+            }
+            if target {
+                last_target = Some(at);
+            }
+        }
+        Some((marked?, last_target?))
     };
 
     // Chariot opportunities, each a possible trigger of one attack.
@@ -3522,10 +3573,14 @@ fn springheart_external_insect_credits_v1(
             let Some(creator) = token_creator(*target, marker) else {
                 continue;
             };
-            let Some(marked) = identity_marks(*targeting_stack_item) else {
+            let Some((marked, final_target)) = identity_marks(*targeting_stack_item) else {
                 continue;
             };
-            if *targeting_controller == controller
+            // Only the identity's final target is the token the trigger
+            // copies: Esika's Chariot has one target, rechecked as it
+            // resolves (finding 5).
+            if final_target == marker
+                && *targeting_controller == controller
                 && may_control_at_v1(
                     state,
                     (*target, *target_zone_change_count),
@@ -4141,6 +4196,170 @@ fn copy_layer_over_v1(state: &GameState, object: ObjectId) -> bool {
             || crate::eternal_cube_c8c_v1::active_copy(state, object))
 }
 
+/// The physical printing of `object` as its card now records it (review of
+/// PR #1173 at c1bcc9281, findings 1 and 2): off the battlefield its own
+/// definition, every copy effect having ended as it left; on the
+/// battlefield the printing its current incarnation's copy records save,
+/// or its own definition when none applies
+/// (`standard_cards_v1::archived_copy_printing`). None when that evidence
+/// is contradictory.
+fn physical_printing_v1(state: &GameState, object: ObjectId) -> Option<u16> {
+    let live = state.objects.try_get(object)?;
+    crate::standard_cards_v1::archived_copy_printing(
+        state,
+        ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        },
+        live.card_def,
+    )
+}
+
+/// Whether `card_def` is a land on `face`, or on either face when the face
+/// is not recorded.
+fn definition_is_land_v1(card_def: u16, face: Option<u8>) -> bool {
+    let land = crate::card_def::CardType::Land;
+    CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|def| match face {
+            Some(face) => def.types_for_face(face).contains(&land),
+            None => {
+                def.has_type(land)
+                    || def
+                        .transform_face
+                        .as_ref()
+                        .is_some_and(|back| back.types.contains(&land))
+            }
+        })
+}
+
+/// The as-enters copy records of battlefield entries, read in one pass per
+/// trigger count (review of PR #1173 at c1bcc9281, finding 1): the
+/// `EntryCopyApplied` records by host incarnation, and each Phyrexian
+/// Metamorph copy (`MetamorphCopied`) by the history index of its entry.
+struct EntryCopiesV1 {
+    applied: BTreeMap<(ObjectId, u32), Vec<usize>>,
+    metamorph: BTreeMap<usize, usize>,
+}
+
+impl EntryCopiesV1 {
+    fn read(state: &GameState) -> Self {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        let mut copies = Self {
+            applied: BTreeMap::new(),
+            metamorph: BTreeMap::new(),
+        };
+        for (at, event) in state.engine.event_history.of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ]) {
+            match event {
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                    if let ProvenanceV1::EntryCopyApplied { host, .. } = journal.as_ref() {
+                        copies
+                            .applied
+                            .entry((host.object, host.zone_change_count))
+                            .or_default()
+                            .push(at);
+                    }
+                }
+                event::CommittedEvent::MeddlingMageEntryV1 { journal } => {
+                    if let JournalV1::MetamorphCopied {
+                        entry_history_index,
+                        ..
+                    } = journal.as_ref()
+                    {
+                        copies.metamorph.insert(*entry_history_index, at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        copies
+    }
+
+    /// The definition, with its face where recorded, that `object` entered
+    /// the battlefield as by the entry at `at` (a move onto the battlefield,
+    /// or a token creation of `created`), from that incarnation's own
+    /// records: the Phyrexian Metamorph copy recorded with that entry
+    /// (checked on every advance by `validate_retained`), or its as-enters
+    /// copy (`EntryCopyApplied`, unique and passing
+    /// `entry_application_direct_v1`; a contradictory one gives None); else
+    /// the token's creation, or the card's physical printing
+    /// (`physical_printing_v1`) on either face, since the face a card enters
+    /// on is not recorded. Never a definition a later incarnation or a later
+    /// copy effect gave it.
+    fn entered_as(
+        &self,
+        state: &GameState,
+        object: ObjectId,
+        at: usize,
+        created: Option<u16>,
+    ) -> Option<(u16, Option<u8>)> {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        let history = &state.engine.event_history;
+        if let Some(event::CommittedEvent::MeddlingMageEntryV1 { journal }) = self
+            .metamorph
+            .get(&at)
+            .and_then(|&position| history.get(position))
+        {
+            if let JournalV1::MetamorphCopied { entrant, copy, .. } = journal.as_ref() {
+                if entrant.source == object {
+                    return Some(
+                        copy.values
+                            .as_ref()
+                            .map_or((copy.copied.card_def, None), |values| {
+                                (values.card_def, Some(values.face_index))
+                            }),
+                    );
+                }
+            }
+        }
+        // Only an object with some as-enters copy has its entry's
+        // generation rewound.
+        if self
+            .applied
+            .range((object, 0)..=(object, u32::MAX))
+            .next()
+            .is_some()
+        {
+            let generation = match created {
+                Some(_) => Some(0),
+                None => match zone_and_zcc_at(state, object, at) {
+                    Some((Zone::Battlefield, generation)) => Some(generation),
+                    _ => None,
+                },
+            };
+            if let Some(positions) =
+                generation.and_then(|generation| self.applied.get(&(object, generation)))
+            {
+                let [position] = positions.as_slice() else {
+                    return None;
+                };
+                let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
+                    history.get(*position)
+                else {
+                    return None;
+                };
+                let ProvenanceV1::EntryCopyApplied {
+                    host,
+                    donor,
+                    values,
+                } = journal.as_ref()
+                else {
+                    return None;
+                };
+                return entry_application_direct_v1(state, *position, *host, *donor, values)
+                    .map(|_| (values.card_def, Some(values.face_index)));
+            }
+        }
+        match created {
+            Some(token_def) => Some((token_def, Some(0))),
+            None => physical_printing_v1(state, object).map(|card_def| (card_def, None)),
+        }
+    }
+}
+
 /// The checks of an `EntryCopyApplied` record at `at` that read the record
 /// and its own history only, never the donor's provenance (round 7 of PR
 /// #1173, rulings of 21:19Z and 22:12Z): the record unique for its host,
@@ -4153,7 +4372,8 @@ fn copy_layer_over_v1(state: &GameState, object: ObjectId) -> bool {
 /// (`entering_definition_v1`): Phantasmal Image copies a creature on the
 /// battlefield, possibly of the copied definition, as an Illusion that is
 /// sacrificed when targeted; Superior Spider-Man copies a creature card in a
-/// graveyard of that definition on face 0 with exactly his modifications.
+/// graveyard whose physical printing (`physical_printing_v1`) is that
+/// definition, on face 0 with exactly his modifications.
 /// A mana-bounded creature copy also keeps the grant from its entry rule.
 /// The caller authenticates inherited modifiers for battlefield donors.
 fn entry_application_direct_v1(
@@ -4230,13 +4450,18 @@ fn entry_application_direct_v1(
     }
     // While the entry copy is the visible layer of that live incarnation (no
     // temporary or other copy over it), it installed exactly the recorded
-    // definition and modifications (ruling of 22:28Z); a later layer's own
-    // record, its expiry and a departure are left to their own checks.
+    // definition and modifications (ruling of 22:28Z), and the recorded
+    // copied end-step sacrifice count and Nightmare flag, which the copied
+    // token ability and Harvester validators check against their native
+    // receipts (review of PR #1173 at c1bcc9281, finding 7). A later layer's
+    // own record, its expiry and a departure are left to their own checks.
     if host_still_same
         && !copy_layer_over_v1(state, host.object)
         && state.objects.try_get(host.object).is_some_and(|live| {
             live.card_def != values.card_def
                 || current_copy_mods(state, host).unwrap_or_default() != values.mods
+                || live.v4.copied_end_step_sacrifices_v1 != values.copied_end_step_sacrifices_v1
+                || live.v4.copied_nightmare_v1 != values.copied_nightmare_v1
         })
     {
         return None;
@@ -4255,14 +4480,14 @@ fn entry_application_direct_v1(
                 && values.mods.illusion_sacrifice
                 && link_could_have_card_def(state, donor, values.card_def)
         }
+        // The graveyard card's own printing, which a later copy layer of a
+        // later incarnation does not change (review of PR #1173 at
+        // c1bcc9281, finding 2).
         EntryCopyKindV1::SuperiorSpiderMan => {
             values.face_index == 0
                 && zone_and_zcc_at(state, donor.object, at)
                     == Some((crate::state::Zone::Graveyard, donor.zone_change_count))
-                && state
-                    .objects
-                    .try_get(donor.object)
-                    .is_some_and(|card| card.card_def == values.card_def)
+                && physical_printing_v1(state, donor.object) == Some(values.card_def)
                 && crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(copied_def)
                 && values.mods == spider_man_mods()
         }
@@ -4589,6 +4814,126 @@ fn springheart_bestow_target_v1(
         })
 }
 
+/// The creature grant a receipt-free token took from Fractured Identity
+/// (review of PR #1173 at c1bcc9281, finding 3), from recorded evidence
+/// only, never the token's live modifications: the token's creation before
+/// `before`; just before it in the same resolution (no other move, other
+/// creation, cast, upkeep or end step between; the batch's own creations
+/// excepted), the exile of a battlefield permanent controlled by the
+/// creating player's opponent ("each player other than its controller");
+/// that incarnation named before the exile by a `Targeted` row under the
+/// published cast of a Fractured Identity card; the permanent possibly of
+/// the token's definition there (`donor_def_and_face_match`); and the grant
+/// in its modifications as authenticated at the exile
+/// (`authenticated_mods_for_link`, which checks its entry application), as
+/// Fractured Identity's copy template captures it. None when any part is
+/// missing or contradictory, or the grant is empty: the plain token
+/// default. The other receipt-free copy writers record no link from the
+/// creation to its source (#1166).
+#[cfg(feature = "popular-202612-fixtures")]
+fn fractured_identity_grant_v1(
+    state: &GameState,
+    token: ObjectLinkV4,
+    before: usize,
+    depth: u8,
+) -> Option<CreatureGrantV1> {
+    let history = &state.engine.event_history;
+    let fractured = card_id_by_name("Fractured Identity")?;
+    let (created, definition, controller) =
+        (0..before.min(history.len())).find_map(|at| match history.get(at) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == token.object => Some((at, *token_def, *controller)),
+            _ => None,
+        })?;
+    let mut exiled_at = None;
+    for at in (0..created).rev() {
+        match history.get(at) {
+            Some(event::CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Exile,
+                ..
+            }) => {
+                exiled_at = Some(at);
+                break;
+            }
+            Some(event::CommittedEvent::CreateToken {
+                token_def,
+                controller: created_for,
+                ..
+            }) if *token_def == definition && *created_for == controller => {}
+            Some(
+                event::CommittedEvent::ZoneChange { .. }
+                | event::CommittedEvent::CreateToken { .. }
+                | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                | event::CommittedEvent::SpellCast { .. }
+                | event::CommittedEvent::UpkeepBegan { .. }
+                | event::CommittedEvent::BeginningEndStep { .. },
+            ) => return None,
+            _ => {}
+        }
+    }
+    let exiled_at = exiled_at?;
+    let Some(event::CommittedEvent::ZoneChange {
+        object: exiled,
+        controller_before,
+        ..
+    }) = history.get(exiled_at)
+    else {
+        return None;
+    };
+    let Some((Zone::Battlefield, generation)) = zone_and_zcc_before(state, *exiled, exiled_at)
+    else {
+        return None;
+    };
+    let casts: Vec<StackItemId> = history[..exiled_at]
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if state
+                    .objects
+                    .try_get(receipt.spell)
+                    .is_some_and(|spell| spell.card_def == fractured) =>
+            {
+                Some(receipt.stack_item_id)
+            }
+            _ => None,
+        })
+        .collect();
+    let targeted = !casts.is_empty()
+        && history[..exiled_at].iter().any(|event| {
+            matches!(
+                event,
+                event::CommittedEvent::Targeted {
+                    target,
+                    target_zone_change_count,
+                    targeting_stack_item,
+                    ..
+                } if target == exiled
+                    && *target_zone_change_count == generation
+                    && casts.contains(targeting_stack_item)
+            )
+        });
+    let link = ObjectLinkV4 {
+        object: *exiled,
+        zone_change_count: generation,
+    };
+    if *exiled == token.object
+        || controller != controller_before.opponent()
+        || !targeted
+        || ![0, 1].into_iter().any(|face| {
+            donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1)
+        })
+    {
+        return None;
+    }
+    let grant = authenticated_mods_for_link(state, link, exiled_at, depth + 1)?.creature_grant_v1;
+    (!grant.is_empty()).then_some(grant)
+}
+
 /// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
 /// strictly from committed copy/token receipts and donor lineage, never from
 /// global battlefield presence of unrelated cards.
@@ -4747,12 +5092,19 @@ fn authenticated_mods_for_link(
             if card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
                 == Some(producer.card_def)
             {
+                // The producer's recorded owner is its physical card's,
+                // which no zone change alters; its controller may differ
+                // (review of PR #1173 at c1bcc9281, finding 6).
                 if *donor
                     != (ObjectLinkV4 {
                         object: producer.source,
                         zone_change_count: producer.zone_change_count,
                     })
                     || !link_had_name(state, *donor, crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
+                    || state
+                        .objects
+                        .try_get(producer.source)
+                        .is_none_or(|card| card.owner != producer.owner)
                 {
                     return None;
                 }
@@ -4827,38 +5179,42 @@ fn authenticated_mods_for_link(
                 // Green Insect tokens (both prefix up to `at` and globally).
                 let springheart_id =
                     card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO);
-                let is_controller_landfall = |ev: &event::CommittedEvent| -> bool {
-                    match ev {
+                // An entry is a landfall when that incarnation entered as a
+                // land, by its own records (`EntryCopiesV1::entered_as`, read
+                // once): a land copied on entry stays a landfall after the
+                // copy ends, and neither a later incarnation's nor a later
+                // copy's land definition makes an earlier entry one (review
+                // of PR #1173 at c1bcc9281, finding 1).
+                let entry_copies = EntryCopiesV1::read(state);
+                let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
+                    let ((entrant, created), controlled) = match ev {
                         event::CommittedEvent::ZoneChange {
                             object: land,
                             to: crate::state::Zone::Battlefield,
                             controller_before,
                             ..
-                        } => state.objects.try_get(*land).is_some_and(|land_live| {
-                            let is_land = crate::card_def::CARD_DEFS
-                                .get(usize::from(land_live.card_def))
-                                .is_some_and(|d| {
-                                    d.has_type(crate::card_def::CardType::Land)
-                                        || d.transform_face.as_ref().is_some_and(|back| {
-                                            back.types.contains(&crate::card_def::CardType::Land)
-                                        })
-                                });
-                            is_land
-                                && (*controller_before == producer.controller
-                                    || land_live.controller == producer.controller)
-                        }),
+                        } => (
+                            (*land, None),
+                            state.objects.try_get(*land).is_some_and(|land_live| {
+                                *controller_before == producer.controller
+                                    || land_live.controller == producer.controller
+                            }),
+                        ),
                         event::CommittedEvent::CreateToken {
+                            object,
                             token_def,
                             controller,
                             ..
-                        } => {
-                            *controller == producer.controller
-                                && crate::card_def::CARD_DEFS
-                                    .get(usize::from(*token_def))
-                                    .is_some_and(|d| d.has_type(crate::card_def::CardType::Land))
-                        }
-                        _ => false,
-                    }
+                        } => (
+                            (*object, Some(*token_def)),
+                            *controller == producer.controller,
+                        ),
+                        _ => return false,
+                    };
+                    controlled
+                        && entry_copies
+                            .entered_as(state, entrant, lf_idx, created)
+                            .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
                 };
                 // A Springheart Nantuko incarnation is a possible trigger
                 // source of `producer.controller` at a landfall when it is on
@@ -4880,7 +5236,7 @@ fn authenticated_mods_for_link(
                     let mut producer_saw_landfall = false;
                     let mut triggers: usize = 0;
                     for (lf_idx, ev) in state.engine.event_history[..end].iter().enumerate() {
-                        if !is_controller_landfall(ev) {
+                        if !is_controller_landfall(lf_idx, ev) {
                             continue;
                         }
                         // The producer itself witnessed an eligible landfall:
@@ -4920,9 +5276,11 @@ fn authenticated_mods_for_link(
                 // receipt counted in the same bound authenticates it
                 // (`springheart_paid_insects_v1`; review of PR #1173 at
                 // 12afcb5ff). Fallback Insects, single or doubled, stay counted.
-                // Every Springheart receipt of this controller in the bound is
-                // present evidence, never an absent one: it must pass the
-                // direct checks its own copy would, its structure and its
+                // Every Springheart receipt of this controller in the bound,
+                // by its claim or by its creation
+                // (`springheart_receipt_concerns_v1`; review at c1bcc9281,
+                // finding 4), is present evidence, never an absent one: it
+                // must pass the direct checks its own copy would, its structure and its
                 // recorded producer and host (`springheart_receipt_direct_v1`),
                 // whether or not it is the selected donor, before it is
                 // counted; otherwise the copy is refused, whatever spare
@@ -4934,13 +5292,20 @@ fn authenticated_mods_for_link(
                         for (i, ev) in state.engine.event_history[..copy_end].iter().enumerate() {
                             if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
                                 if let ProvenanceV1::TokenCopyCreated {
+                                    token: named,
+                                    create_at: created,
                                     producer: p,
                                     stack_item: item,
                                     ..
                                 } = journal.as_ref()
                                 {
                                     if Some(p.card_def) == springheart_id
-                                        && p.controller == producer.controller
+                                        && springheart_receipt_concerns_v1(
+                                            state,
+                                            p,
+                                            (*named, *created),
+                                            producer.controller,
+                                        )
                                     {
                                         if !springheart_receipt_direct_v1(state, i) {
                                             return None;
@@ -5004,6 +5369,14 @@ fn authenticated_mods_for_link(
                 return (values.mods == expected).then_some(expected);
             }
             return None;
+        }
+        // A receipt-free token: the plain token default, or the creature
+        // grant its Fractured Identity creation evidences (finding 3).
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(grant) = fractured_identity_grant_v1(state, link, before, depth) {
+            let mut mods = C8bCopyModsV1::default();
+            grant.apply(&mut mods);
+            return Some(mods);
         }
         return Some(C8bCopyModsV1::default());
     }
