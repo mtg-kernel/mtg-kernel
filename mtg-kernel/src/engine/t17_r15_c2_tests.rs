@@ -183,6 +183,78 @@ mod limited {
     }
 
     #[test]
+    fn muldrotha_stops_at_the_menu_selection_and_paid_play_for_both_routes() {
+        use crate::engine::muldrotha_v1::tests::{paid, priority, ready, tapped};
+
+        let mut initial = ready(P0, "Forest");
+        let land = put(&mut initial, P0, "Forest", Zone::Graveyard);
+        let spell = put(&mut initial, P0, "Llanowar Elves", Zone::Graveyard);
+        let source = paid(&mut initial, P0);
+        priority(&mut initial, P0);
+        for (card, play) in [
+            (land, Action::PlayLand(land)),
+            (spell, Action::CastSpell(spell)),
+        ] {
+            let ((_, offered), (unoffered, stopped)) = at_bound(
+                &initial,
+                card,
+                |state| answer_and_advance(state, play.clone()),
+                |event| {
+                    matches!(event, CommittedEvent::MuldrothaOptionsV1 { options }
+                    if options.card.object == card && options.permissions.len() == 1
+                    && options.permissions[0].source.source == source)
+                },
+            );
+            assert!(
+                matches!(offered, Decision::ChooseEffectOption { source, option_count: 1, .. } if source == card)
+            );
+            assert_eq!(stopped, bound_halt(card));
+            assert!(unoffered.engine.muldrotha_v1.0.is_none());
+            assert_eq!(unoffered.objects.get(card).zone, Zone::Graveyard);
+
+            let mut state = initial.clone();
+            step(&mut state, play).unwrap();
+            assert_eq!(advance_until_decision(&mut state), offered);
+            let choose =
+                |state: &mut GameState| answer_and_advance(state, Action::ChooseEffectOption(0));
+            let ((_, _), (unplayed, stopped)) = at_bound(&state, card, choose, |event| {
+                matches!(event, CommittedEvent::MuldrothaSelectedV1 { .. })
+            });
+            assert_eq!(stopped, bound_halt(card));
+            assert_eq!(unplayed.engine.muldrotha_v1, state.engine.muldrotha_v1);
+            assert_eq!(unplayed.objects.get(card).zone, Zone::Graveyard);
+            assert!(unplayed.stack.is_empty());
+            assert_eq!(tapped(&unplayed, P0), tapped(&state, P0));
+
+            let ((fit, completed), (crossed, stopped)) = at_bound(&state, card, choose, |event| {
+                matches!(event, CommittedEvent::MuldrothaPlayedV1 { played }
+                    if played.card.object == card && played.permission.source.source == source)
+            });
+            assert!(matches!(
+                completed,
+                Decision::CastSpellOrPass { player: P0, .. }
+            ));
+            assert!(fit.engine.muldrotha_v1.0.is_none());
+            assert_eq!(stopped, bound_halt(card));
+            if card == land {
+                assert_eq!(fit.players[P0.index()].lands_played_this_turn, 1);
+                assert_eq!(crossed.players[P0.index()].lands_played_this_turn, 0);
+                assert_eq!(crossed.objects.get(card).zone, Zone::Battlefield);
+                assert_eq!(crossed.engine.muldrotha_v1.0.unwrap().selected, Some(0));
+            } else {
+                let published = |branch: &GameState| {
+                    branch.engine.event_history.iter()
+                    .any(|event| matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == card))
+                };
+                assert!(published(&fit));
+                assert!(!published(&crossed));
+                assert_eq!(crossed.objects.get(card).zone, Zone::Stack);
+                assert_eq!(tapped(&crossed, P0), tapped(&state, P0) + 1);
+            }
+        }
+    }
+
+    #[test]
     fn conqueror_borrow_crossing_stops_before_the_actual_gain() {
         let mut state = world();
         let conqueror = put(&mut state, P0, "Bloodthirsty Conqueror", Zone::Hand);

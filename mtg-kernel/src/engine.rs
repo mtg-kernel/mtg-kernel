@@ -41906,8 +41906,7 @@ fn try_play_land(
         );
         step_bound_v1::crossed_v1(state)?;
     }
-    muldrotha_v1::record_land(state, muldrotha_land);
-    step_bound_v1::crossed_v1(state)?;
+    muldrotha_v1::record_land(state, muldrotha_land)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
     tinybones_v72::record_land(state, tinybones_land, id);
@@ -42875,7 +42874,14 @@ fn finalize_owned_cast_in_scope(
         Err(crate::step_bound_v1::StopV1::Refused(error)) => return Err(error),
     };
     let omniscience_cast_v1 = omniscience_cast_v1::record_finalized(state, &pending)?;
-    muldrotha_v1::record_cast(state, &pending)?;
+    match muldrotha_v1::record_cast(state, &pending) {
+        Ok(()) => {}
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
+        Err(StopV1::Refused(error)) => return Err(error),
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_lurrus_v1::note_colors_spent(state, pending.spell, colors_spent);
     #[cfg(feature = "eternal-fixtures")]
