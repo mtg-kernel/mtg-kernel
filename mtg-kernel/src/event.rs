@@ -2362,11 +2362,15 @@ pub enum CommittedEvent {
     CopyProducerAbilityPublishedV1 {
         publication: Box<crate::copy_entry_v1::AbilityPublicationV1>,
     },
-    /// Issue #1030: an aborted cast returned `restored.object` to its origin
-    /// zone, two zone changes (to the stack and back) that commit no
-    /// `ZoneChange` or `SpellCast` event. A live stack payment or retained
-    /// copy-producer publication names that card and needs both moves for
-    /// generation checks. Harvester writes `HarvesterCastReversedV1` instead.
+    /// Issue #1030: an aborted cast returned `restored.object` to the zone it
+    /// names (its origin, or the graveyard for a failed Madness cast from
+    /// exile), two zone changes (to the stack and back) that commit no
+    /// `ZoneChange` or `SpellCast` event. A live stack payment, a retained
+    /// copy-producer publication or retained copy evidence that rewinds the
+    /// card (rulings 1017-1028 on PR #1173) names that card and needs both
+    /// moves for generation checks; the origin is the destination of the
+    /// card's nearest earlier movement. Harvester writes
+    /// `HarvesterCastReversedV1` instead.
     PaidCostCardCastAbortedV1 {
         restored: crate::effect::EffectObjectBinding,
     },

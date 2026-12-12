@@ -1700,7 +1700,11 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
 /// Reconstruct the zone and generation before history index `start`.
 /// Draws, zone changes and validated casts each move the object once.
 /// A pending cast has moved to the stack. Either rollback record covers
-/// both moves of an aborted cast. Phasing preserves the incarnation.
+/// both moves of an aborted cast, from the zone it announced from to the
+/// zone it restored: Harvester's from its checked announcement, the other
+/// from the object's nearest earlier movement (`abort_origin_v1`; rulings
+/// 1017-1028 on PR #1173), since a failed Madness cast restores to the
+/// graveyard what its discard exiled. Phasing preserves the incarnation.
 pub(crate) fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
@@ -1755,7 +1759,8 @@ pub(crate) fn zone_and_zcc_from(
                     return None;
                 }
                 // The matching Harvester announcement has no separate move.
-                // Madness can restore to a different zone from the origin.
+                // The restored zone, validated above, may differ from the
+                // origin: a failed Madness cast restores to the graveyard.
                 let origin =
                     if let CommittedEvent::HarvesterCastReversedV1 { announcement, .. } = event {
                         let at = usize::try_from(*announcement).ok()?;
@@ -1771,7 +1776,7 @@ pub(crate) fn zone_and_zcc_from(
                         }
                         cast.origin.origin_zone
                     } else {
-                        zone
+                        abort_origin_v1(state, object, start.checked_add(offset)?, zone)?
                     };
                 (origin, 2)
             }
@@ -1781,6 +1786,75 @@ pub(crate) fn zone_and_zcc_from(
         zone = from;
     }
     Some((zone, generation))
+}
+
+/// The zone an aborted cast of `object` announced from, for the rollback
+/// row at `at` that restored it to `restored` (rulings 1017-1028 on PR
+/// #1173): the destination of the object's nearest earlier movement (a zone
+/// change's destination, a draw's hand, or an earlier rollback's restored
+/// zone), read backwards from the row and stopping there, so a newer
+/// movement is never skipped for older evidence. A cast or a creation there
+/// is no origin (None). With no earlier movement in the history the cast
+/// left the zone it returned to. A failed Madness cast so reads the exile
+/// its discard made, and an ordinary graveyard cast its graveyard; the
+/// read is bounded by the distance back to that movement.
+fn abort_origin_v1(
+    state: &GameState,
+    object: ObjectId,
+    at: usize,
+    restored: crate::state::Zone,
+) -> Option<crate::state::Zone> {
+    for event in state.engine.event_history[..at].iter().rev() {
+        match event {
+            CommittedEvent::ZoneChange {
+                object: moved, to, ..
+            } if *moved == object => return Some(*to),
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => return Some(Zone::Hand),
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored: earlier }
+            | CommittedEvent::HarvesterCastReversedV1 {
+                restored: earlier, ..
+            } if earlier.object == object => return Some(earlier.expected_zone),
+            CommittedEvent::SpellCast { spell, .. } if *spell == object => return None,
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } if *created == object => return None,
+            _ => {}
+        }
+    }
+    Some(restored)
+}
+
+/// Whether retained copy evidence that rewinds `object`'s movement history
+/// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
+/// copied source (every producer), an entry, Absorbing Man or token copy's
+/// donor, or a Saheeli application's model. Indexed reads; a copy of
+/// something else, a card name or a Madness ability is no reference.
+pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .any(|(_, event)| match event {
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied { donor, .. }
+                | ProvenanceV1::AbsorbingCopyApplied { donor, .. }
+                | ProvenanceV1::TokenCopyCreated { donor, .. } => donor.object == object,
+                ProvenanceV1::SaheeliApplied { model, .. } => model.object == object,
+                _ => false,
+            },
+            CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::MetamorphCopied { copy, .. } if copy.copied.source == object
+            ),
+            _ => false,
+        })
 }
 
 fn zone_and_zcc_at(
