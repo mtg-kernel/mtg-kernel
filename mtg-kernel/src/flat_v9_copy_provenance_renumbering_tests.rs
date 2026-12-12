@@ -10018,22 +10018,34 @@ fn flat_v9_round9b_eternal_blue_suns_twilight_insect() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
-/// Round 9b, item 4: `r9_borrowed_image_v1` with Animate Dead instead of
-/// Reanimate. `actor` casts Animate Dead at the opponent's Phantasmal Image
-/// in its graveyard; the Aura enters, its trigger (published as a copy
-/// producer) returns the Image under `actor`'s control, which enters as a
-/// copy of the animated Tar Pit, and `actor` pays for the Elves copy.
-/// Returns the game, the Image, the paid copy and the opponent's Wasteland.
-fn r9b_animated_image_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+/// Round 9b, item 4, as corrected by rulings 1134-1145: `actor` bestows
+/// Springheart Nantuko on Llanowar Elves, animates Creeping Tar Pit and
+/// casts Animate Dead at the opponent's Phantasmal Image in its graveyard.
+/// The Aura enters, its trigger (published as a copy producer, its evidence
+/// that entry) returns the Image under `actor`'s control, and the Image
+/// enters as a copy of Tar Pit: a land, not a creature (the animation is no
+/// copiable value), so `actor`'s landfall trigger waits on the stack. At
+/// that first checkpoint the positions, states, stack and pending triggers
+/// are printed, and the borrowed Image, land and noncreature, the publication
+/// bound to the Aura and its entry, and the Image's entry after it are
+/// asserted. Then play settles to idle, in whatever order the triggers
+/// resolve: Animate Dead, enchanting no creature, goes to the graveyard and
+/// its leave trigger sacrifices the Image (`AnimateDeadLeavesV1`), and
+/// `actor` pays for the copy of the Elves. Asserted at idle: the Aura's move
+/// to the graveyard, the Image's `Sacrificed` row by `actor` and its move to
+/// the graveyard after it, the same Image now its owner's, one generation
+/// later and its printing again, and the one paid Elves token on the
+/// battlefield. Returns the game and the paid copy.
+fn r9b_animated_image_v1(actor: PlayerId) -> (GameState, ObjectId) {
     let opponent = actor.opponent();
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
-    let wasteland = put(&mut state, opponent, "Wasteland", Zone::Battlefield);
     let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
     let elves_def = state.objects.get(elves).card_def;
     let tar_pit_def = state.objects.get(tar_pit).card_def;
+    let image_def = state.objects.get(image).card_def;
     add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     assert!(matches!(
         next_v1(&mut state),
@@ -10055,44 +10067,133 @@ fn r9b_animated_image_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
     settle_choosing_v1(&mut state, None);
     let animate = put(&mut state, actor, "Animate Dead", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    let from = state.engine.event_history.len();
     cast_v1(&mut state, animate, &[Target::Object(image)]);
     add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     entry_choosing_v1(&mut state, image, tar_pit, |state, decision| {
         matches!(decision, Decision::CastSpellOrPass { .. })
             && state.stack.iter().any(|item| item.source == nantuko)
     });
+
+    // The first checkpoint: priority with the landfall trigger waiting.
+    let aura_entry = r9_row_v1(&state, from, |row| {
+        row["ZoneChange"]["object"].as_u64() == Some(u64::from(animate.0))
+            && row["ZoneChange"]["from"] == "Stack"
+            && row["ZoneChange"]["to"] == "Battlefield"
+    });
+    let publication = r9_row_v1(&state, aura_entry, |row| {
+        row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["source"].as_u64()
+            == Some(u64::from(animate.0))
+    });
+    let image_entry = r9_row_v1(&state, publication, |row| {
+        row["ZoneChange"]["object"].as_u64() == Some(u64::from(image.0))
+            && row["ZoneChange"]["to"] == "Battlefield"
+    });
+    let evidence = match state.engine.event_history.get(publication) {
+        Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication }) => {
+            (publication.evidence_at, publication.source.controller)
+        }
+        other => panic!("Animate Dead's publication: {other:?}"),
+    };
     let live = state.objects.get(image);
+    let (aura_zone, entered_at) = (state.objects.get(animate).zone, live.zone_change_count);
+    let land = engine::object_has_type(&state, image, crate::card_def::CardType::Land);
+    let creature = engine::object_has_type(&state, image, crate::card_def::CardType::Creature);
+    let stack: Vec<String> = state
+        .stack
+        .iter()
+        .map(|item| format!("{:?} of {}", item.kind, state.objects.get(item.source).name))
+        .collect();
+    println!(
+        "animate dead checkpoint: the Aura's entry at {aura_entry}, its trigger published at \
+         {publication} (evidence at {}, controller {:?}), the Image's entry at {image_entry}; the \
+         Aura {aura_zone:?}; the Image {:?} at {entered_at} as {:?}, controller {:?}, owner {:?}, \
+         land {land}, creature {creature}; stack {stack:?}; pending triggers {}",
+        evidence.0,
+        evidence.1,
+        live.zone,
+        live.name,
+        live.controller,
+        live.owner,
+        state.engine.pending_triggers.len()
+    );
     assert!(
         live.zone == Zone::Battlefield
             && live.card_def == tar_pit_def
             && live.controller == actor
-            && live.owner == opponent,
-        "Animate Dead returned the opponent's Image under the actor's control as a Tar Pit"
+            && live.owner == opponent
+            && land
+            && !creature
+            && evidence == (aura_entry, actor)
+            && aura_entry < publication
+            && publication < image_entry
+            && matches!(
+                state.engine.event_history.get(image_entry),
+                Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+                    if *controller_before == opponent
+            ),
+        "Animate Dead's trigger, published with the Aura's entry as its evidence, returned the \
+         opponent's Image under the actor's control as a copy of Tar Pit, a land and no creature, \
+         the landfall trigger waiting"
     );
-    assert!(
-        state.engine.event_history.iter().any(|event| matches!(
-            event,
-            CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
-                if publication.source.source == animate
-        )),
-        "Animate Dead's trigger was published"
-    );
+
+    // Idle: the natural sacrifice and the payment, in either order.
     settle_choosing_v1(&mut state, None);
+    let history = &state.engine.event_history;
+    let row_of = |test: &dyn Fn(&CommittedEvent) -> bool| {
+        (image_entry..history.len()).find(|&at| history.get(at).is_some_and(test))
+    };
+    let aura_left = row_of(&|event| {
+        matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. }
+            if *object == animate)
+    });
+    let sacrificed = row_of(&|event| {
+        matches!(event, CommittedEvent::Sacrificed { object, controller_before, .. }
+            if *object == image && *controller_before == actor)
+    });
+    let image_left = row_of(&|event| {
+        matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. }
+            if *object == image)
+    });
     let receipts = token_receipts_v1(&state);
-    let [(_, paid, _)] = receipts.as_slice() else {
+    let live = state.objects.get(image);
+    println!(
+        "animate dead at idle: the Aura left at {aura_left:?}, the Image sacrificed at \
+         {sacrificed:?} and moved to the graveyard at {image_left:?}; the Image {:?} at {} as \
+         {:?}, controller {:?}, owner {:?}; receipts {receipts:?}",
+        live.zone, live.zone_change_count, live.name, live.controller, live.owner
+    );
+    let [(_, paid, create_at)] = receipts.as_slice() else {
         panic!("one paid copy: {receipts:?}");
     };
-    assert_eq!(state.objects.get(*paid).card_def, elves_def);
-    (state, [image, *paid, wasteland])
+    assert!(
+        matches!((aura_left, sacrificed, image_left), (Some(a), Some(s), Some(z)) if a < s && s < z)
+            && live.zone == Zone::Graveyard
+            && live.owner == opponent
+            && live.controller == opponent
+            && live.zone_change_count == entered_at + 1
+            && live.card_def == image_def
+            && *create_at > image_entry
+            && state.objects.get(*paid).zone == Zone::Battlefield
+            && state.objects.get(*paid).card_def == elves_def,
+        "the Aura left, then Animate Dead's leave trigger sacrificed the Image by the actor and \
+         it went to its owner's graveyard one generation later as Phantasmal Image; the paid \
+         Elves copy remains"
+    );
+    (state, *paid)
 }
 
-/// Round 9b, item 4: the borrowed Image returned by Animate Dead. While it
-/// is still a Tar Pit the Metamorph copying the paid copy holds; after the
-/// opponent plays a land and its Wasteland makes the Image leave, on
-/// `actor`'s next turn it holds too (the trigger's controller, evidenced by
-/// the Aura's targeted cast, its entry and its trigger's publication), also
-/// under B21; an unexplained Green Insect token for `actor` after it is
-/// refused (the opponent's own land entry funds nothing).
+/// Round 9b, item 4, as corrected by rulings 1134-1145: the borrowed Image
+/// returned by Animate Dead (`r9b_animated_image_v1`), which has already
+/// been sacrificed naturally when play settles; its entry was `actor`'s
+/// landfall all the same. Animate Dead 1: the Metamorph copying the paid copy
+/// right away holds. Animate dead 2: from that same game, the opponent plays
+/// a Forest on its turn and the Metamorph copies the paid copy on `actor`'s
+/// next turn: it holds (the trigger's controller, evidenced by the Aura's
+/// targeted cast, its entry and its trigger's publication). Animate dead 3:
+/// an unexplained Green Insect token for `actor` after it is refused (the
+/// opponent's own land entry funds nothing). Animate dead 4: the second
+/// game under B21 holds.
 #[test]
 fn flat_v9_round9b_eternal_animate_dead_landfall() {
     let actor = PlayerId::P0;
@@ -10100,14 +10201,14 @@ fn flat_v9_round9b_eternal_animate_dead_landfall() {
     let mut wrong = Vec::new();
     let insect_def =
         crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
-    let (standing, [image, paid, wasteland]) = r9b_animated_image_v1(actor);
+    let (settled, paid) = r9b_animated_image_v1(actor);
     finished_verdicts_v1(
         &mut wrong,
-        "animate dead 1: the Image still a Tar Pit under the actor's control",
-        &reanimated_v1(&standing, actor, paid),
+        "animate dead 1: the Image sacrificed naturally, the Metamorph copying the paid copy",
+        &reanimated_v1(&settled, actor, paid),
         &[],
     );
-    let departed = continued_v1(&standing, |game| {
+    let next_turn = continued_v1(&settled, |game| {
         let turn = game.turn;
         run_until_v1(
             game,
@@ -10121,11 +10222,6 @@ fn flat_v9_round9b_eternal_animate_dead_landfall() {
         );
         let forest = put(game, opponent, "Forest", Zone::Hand);
         act_v1(game, Action::PlayLand(forest));
-        activate_v1(game, wasteland, 0, &[Target::Object(image)]);
-        settle_choosing_v1(game, None);
-        if game.objects.get(image).zone == Zone::Battlefield {
-            return Err("setup: the Image did not leave".into());
-        }
         let turn = game.turn;
         run_until_v1(
             game,
@@ -10139,7 +10235,7 @@ fn flat_v9_round9b_eternal_animate_dead_landfall() {
         );
         Ok(())
     });
-    let finished = departed.and_then(|game| reanimated_v1(&game, actor, paid));
+    let finished = next_turn.and_then(|game| reanimated_v1(&game, actor, paid));
     let unexplained: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
         let mut altered = game.clone();
         crate::event::propose_and_commit(
@@ -10148,16 +10244,19 @@ fn flat_v9_round9b_eternal_animate_dead_landfall() {
         );
         altered
     };
-    let label = "animate dead 2: the opponent played a land and its Wasteland made the Image leave";
+    let label =
+        "animate dead 2: the opponent played a Forest, the Metamorph copying the paid copy \
+                 on the actor's next turn";
     finished_verdicts_v1(
         &mut wrong,
         label,
         &finished,
         &[(
-            "an unexplained Green Insect token for the actor after the opponent's own land entry",
+            "animate dead 3: an unexplained Green Insect token for the actor after the \
+             opponent's own land entry",
             unexplained,
         )],
     );
-    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    finished_b21_verdict_v1(&mut wrong, "animate dead 4: under B21", actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
