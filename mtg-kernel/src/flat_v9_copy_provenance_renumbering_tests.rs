@@ -20373,6 +20373,108 @@ fn flat_v9_round13d_eternal_sprite_counters_ritual_below_reanimate() {
     r13d_reanimate_v1(false, "R13d Sprite countered Dark Ritual below Reanimate");
 }
 
+/// Round 15b of PR #1173. The Sprite has already countered Dark Ritual
+/// when the Spellbomb targets an opposing creature. The trigger cannot
+/// also own that activation, its crime marker or a later live ability.
+#[test]
+fn flat_v9_round15b_eternal_sprite_cannot_claim_a_later_spellbomb() {
+    let label = "R15b Sprite before Spellbomb";
+    let actor = PlayerId::P0;
+    let (result, _) = r13d_reanimate_above_v1(actor, false);
+    let mut game = result.expect("the Sprite countered Ritual and Reanimate returned the Arbor");
+    let (_, below, identity, generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (_, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    let (_, targeted, countered) =
+        r13d_counter_rows_v1(&game, actor, sprite, (below, identity, generation), false);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+
+    let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
+    let imp = put(
+        &mut game,
+        actor.opponent(),
+        "Kitchen Imp",
+        Zone::Battlefield,
+    );
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+    let start = game.engine.event_history.len();
+    activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(imp).zone, Zone::Hand);
+    let later = targeted_after_v1(&game, start, imp);
+    let history = &game.engine.event_history;
+    let id_at = |i| match history.get(i) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => targeting_stack_item.0,
+        _ => unreachable!(),
+    };
+    let trigger = id_at(targeted);
+    let activation = id_at(later);
+    assert_ne!(trigger, activation);
+    assert!(countered < later);
+    let crime = (later + 1..history.len())
+        .find(|&i| {
+            matches!(history.get(i), Some(CommittedEvent::CrimeCommitted {
+                player, targeting_stack_item,
+            }) if *player == actor && targeting_stack_item.0 == activation)
+        })
+        .expect("the Spellbomb targeted an opponent's creature");
+
+    let swap = |state: &GameState, id: u64| {
+        with_history_row_v1(state, targeted, |row| {
+            row["Targeted"]["targeting_stack_item"] = id.into();
+        })
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("later Spellbomb identity", &|s| swap(s, activation)),
+            ("later crime on the Sprite identity", &|s| {
+                with_history_row_v1(s, crime, |row| {
+                    row["CrimeCommitted"]["targeting_stack_item"] = trigger.into();
+                })
+            }),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    let mut live = finished.expect("Metamorph copied the paid token");
+    verdict_v1(
+        &mut wrong,
+        "R15b restored Sprite identity",
+        &swap(&swap(&live, activation), trigger),
+        false,
+    );
+
+    // The draw activation has no target record to give away the collision.
+    let draw = put(&mut live, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut live, actor, &[(ManaColor::C, 1)]);
+    activate_v1(&mut live, draw, 1, &[]);
+    assert!(matches!(
+        next_v1(&mut live),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let item = live.stack.last().unwrap();
+    assert_eq!(item.source, draw);
+    let other = item.v4.stack_item_id.0;
+    assert_ne!(trigger, other);
+    verdict_v1(&mut wrong, "R15b live draw", &live, false);
+    verdict_v1(
+        &mut wrong,
+        "R15b live draw identity",
+        &swap(&live, other),
+        true,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 13e of PR #1173 (rulings 1610-1619): the R13d game with the
 /// prepared Ancestral Recall below Necromancy
 /// (`R9lRouteV1::SpriteAnswered`). Once the owner's Sprite trigger waits on
