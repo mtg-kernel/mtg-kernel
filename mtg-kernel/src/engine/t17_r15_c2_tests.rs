@@ -1668,6 +1668,62 @@ mod eternal {
     }
 
     #[test]
+    fn nacatl_avenger_crossing_stops_before_the_reflexive_damage_trigger() {
+        let mut state = world();
+        let ajani = put(&mut state, P0, "Ajani, Nacatl Pariah", Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(ajani, Zone::Exile));
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::transformed_battlefield_return(ajani, 1, P0),
+        );
+        assert_eq!(state.objects.get(ajani).v4.face_index, 1);
+        put(&mut state, P0, "Amped Raptor", Zone::Battlefield);
+        activate(&mut state, ajani, 1);
+        before_resolution(&mut state, ajani, StackItemKind::ActivatedAbility, &[]);
+
+        let cat = card_def::card_id_by_name("Cat Warrior Token").unwrap();
+        let ((fit, offer), (crossed, stopped)) = at_bound(
+            &state,
+            ajani,
+            |s| answer_and_advance(s, Action::Pass),
+            |e| matches!(e, CommittedEvent::CreateToken { token_def, controller: P0, .. } if *token_def == cat),
+        );
+        assert_eq!(stopped, bound_halt(ajani));
+        // The crossing keeps the Cat's creation receipt. The reflexive
+        // trigger would still be in this private queue before collection.
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|eternal| eternal.e5b.queued_triggers.is_empty()));
+        assert_eq!(crossed.players[P1.index()].life, 20);
+        // Finish the same interval through the public driver to get a
+        // fresh budget for answering the exact-fit trigger's target.
+        step(&mut state, Action::Pass).unwrap();
+        assert_eq!(advance_until_decision(&mut state), offer);
+        assert_eq!(state, fit);
+        assert!(
+            matches!(offer, Decision::ChooseTargets { spell, ref legal_targets, .. }
+            if spell == ajani && legal_targets.contains(&Target::Player(P1)))
+        );
+        before_resolution(
+            &mut state,
+            ajani,
+            StackItemKind::TriggeredAbility,
+            &[Target::Player(P1)],
+        );
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            state.players[P1.index()].life,
+            18,
+            "Raptor and the Cat Warrior"
+        );
+    }
+
+    #[test]
     fn suspend_exile_crossing_stops_before_time_counters_and_tracking() {
         for (name, amount) in [("Gaea's Will", 4), ("Rift Sower", 2)] {
             let mut state = world();
