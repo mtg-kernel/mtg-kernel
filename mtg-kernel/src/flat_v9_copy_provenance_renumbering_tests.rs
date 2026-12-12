@@ -18558,6 +18558,15 @@ fn second_necromancy_response_v1(
 
 #[test]
 fn flat_v9_round14g_eternal_necromancy_above_departed_necromancy() {
+    two_necromancies_v1(false);
+}
+
+#[test]
+fn flat_v9_round14i_eternal_responding_necromancy_after_cleanup() {
+    two_necromancies_v1(true);
+}
+
+fn two_necromancies_v1(after_cleanup: bool) {
     let actor = PlayerId::P0;
     let (game, [image, first]) = r9l_game_v1(actor, true, R9lRouteV1::SecondNecromancy);
     let game = game.expect("the first Necromancy returned Image after the second returned Angler");
@@ -18599,6 +18608,81 @@ fn flat_v9_round14g_eternal_necromancy_above_departed_necromancy() {
     assert!(entry < created);
     let finished = reanimated_v1(&game, actor, paid);
     let mut wrong = Vec::new();
+    if after_cleanup {
+        let label = "both Necromancies gone after the responding Aura's cleanup";
+        let finished = finished.map(|mut state| {
+            let before = state.engine.event_history.len();
+            run_until_v1(
+                &mut state,
+                |game, decision| {
+                    game.active_player == actor.opponent()
+                        && game.step == Step::Main1
+                        && idle_v1(game, decision)
+                },
+                |_, _| None,
+            );
+            let after = state.engine.event_history.len();
+            let [lost] = r9e_moves_v1(&state, second.object, before..after)[..] else {
+                panic!("cleanup should remove the second Aura")
+            };
+            let [sacrificed] = r9e_moves_v1(&state, angler.object, before..after)[..] else {
+                panic!("the second Aura's leave trigger should sacrifice Angler")
+            };
+            assert!(lost < sacrificed);
+            assert_eq!(state.objects.get(second.object).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(angler.object).zone, Zone::Graveyard);
+            assert!(state
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .c5c
+                .necromancies
+                .is_empty());
+            state
+        });
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &finished,
+            &[
+                ("second cast missing", &|state| {
+                    r9_unrelated_row_v1(state, cast)
+                }),
+                ("second Aura entered too late", &|state| {
+                    with_history_row_moved_v1(state, response, returned)
+                }),
+                ("second Aura at another generation", &|state| {
+                    let mut changed = state.clone();
+                    changed.objects.get_mut(second.object).zone_change_count += 1;
+                    changed
+                }),
+                ("second Aura already gone at the return", &|state| {
+                    let at = r9e_moves_v1(
+                        state,
+                        second.object,
+                        entry..state.engine.event_history.len(),
+                    )[0];
+                    with_history_row_moved_v1(state, at, response + 1)
+                }),
+            ],
+        );
+        let restored = finished.clone().map(|state| {
+            let original =
+                serde_json::to_value(state.engine.event_history.get(cast).unwrap()).unwrap();
+            with_history_row_v1(&r9_unrelated_row_v1(&state, cast), cast, |row| {
+                *row = original
+            })
+        });
+        finished_verdicts_v1(
+            &mut wrong,
+            "second cast restored after cleanup",
+            &restored,
+            &[],
+        );
+        finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        return;
+    }
     let label = "Angler bound to the responding Necromancy";
     finished_verdicts_v1(
         &mut wrong,
