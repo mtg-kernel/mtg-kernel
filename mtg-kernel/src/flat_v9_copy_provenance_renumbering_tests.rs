@@ -15581,6 +15581,15 @@ enum R9lRouteV1 {
     /// life, and its trigger counters the caster's Dark Ritual
     /// (`r14l_reanimated_sprite_v1`).
     TeferiReanimate,
+    /// Round 15h of PR #1173 (rulings 1705-1712): as `Direct`, with no spell
+    /// below Necromancy and the caster's Teferi, Time Raveler as in
+    /// `TeferiReanimate`. With Necromancy's trigger waiting on top, aimed at
+    /// the Image, the caster casts Reanimate as though it had flash at the
+    /// owner's Walking Ballista, in the owner's graveyard from setup, of mana
+    /// value zero: it enters under the caster with no +1/+1 counter and no
+    /// life loss, and the state-based check puts it into its owner's
+    /// graveyard before the trigger resolves (`r15h_reanimated_ballista_v1`).
+    TeferiBallista,
 }
 
 /// Round 13e of PR #1173 (rulings 1610-1619): a spell answering
@@ -15742,8 +15751,8 @@ fn r14a_below_name_v1(delivery: R14aSpriteV1) -> &'static str {
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
 /// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded`,
-/// `Prepared`, `SpriteBelow`, `SpriteAnswered`, `SpriteDelivered` and
-/// `TeferiReanimate` play as `Direct`.
+/// `Prepared`, `SpriteBelow`, `SpriteAnswered`, `SpriteDelivered`,
+/// `TeferiReanimate` and `TeferiBallista` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15777,6 +15786,7 @@ fn r9l_game_v1(
             | R9lRouteV1::SpriteAnswered(..)
             | R9lRouteV1::SpriteDelivered(..)
             | R9lRouteV1::TeferiReanimate
+            | R9lRouteV1::TeferiBallista
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15827,7 +15837,12 @@ fn r9l_game_v1(
         _ => "Dark Ritual",
     };
     // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
-    let teferi = (route == R9lRouteV1::TeferiReanimate).then(|| {
+    // Round 15h: the owner's Walking Ballista there instead.
+    let teferi = matches!(
+        route,
+        R9lRouteV1::TeferiReanimate | R9lRouteV1::TeferiBallista
+    )
+    .then(|| {
         let teferi = put(
             &mut state,
             caster,
@@ -15835,8 +15850,13 @@ fn r9l_game_v1(
             Zone::Battlefield,
         );
         crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
-        let sprite = put(&mut state, owner, "Spellstutter Sprite", Zone::Graveyard);
-        [teferi, sprite]
+        let returned = if route == R9lRouteV1::TeferiBallista {
+            "Walking Ballista"
+        } else {
+            "Spellstutter Sprite"
+        };
+        let card = put(&mut state, owner, returned, Zone::Graveyard);
+        [teferi, card]
     });
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
@@ -16120,6 +16140,14 @@ fn r9l_game_v1(
                 return Err("setup: the Image left its graveyard before the return".into());
             }
         }
+        // Round 15h: the caster's Reanimate at the owner's Walking Ballista
+        // above the waiting trigger, with no spell below it.
+        if let (R9lRouteV1::TeferiBallista, Some([_, ballista])) = (route, teferi) {
+            r15h_reanimated_ballista_v1(state, caster, necromancy, ballista)?;
+            if state.objects.get(image).zone != Zone::Graveyard {
+                return Err("setup: the Image left its graveyard before the return".into());
+            }
+        }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
                 .stack
@@ -16216,6 +16244,59 @@ fn r14l_reanimated_sprite_v1(
         },
     );
     (sprite, offered.into_inner())
+}
+
+/// Round 15h of PR #1173 (rulings 1705-1712): at `player`'s priority with
+/// `necromancy`'s trigger waiting on top of the stack, `player`'s Reanimate,
+/// cast as though it had flash (Teferi's +1), at the other player's Walking
+/// Ballista `ballista` in that player's graveyard. Plays on to a priority
+/// with the trigger on top again and Reanimate gone: the Ballista, of mana
+/// value zero, entered with no +1/+1 counter and no life loss, and, a 0/0,
+/// went to its owner's graveyard by the state-based check. Why not,
+/// otherwise.
+fn r15h_reanimated_ballista_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    necromancy: ObjectId,
+    ballista: ObjectId,
+) -> Result<(), String> {
+    let trigger_on_top = |state: &GameState| {
+        state.stack.last().is_some_and(|item| {
+            item.source == necromancy && item.kind == crate::state::StackItemKind::TriggeredAbility
+        })
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && trigger_on_top(state)
+        },
+        |_, _| None,
+    );
+    let reanimate = put(game, player, "Reanimate", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::B, 1)]);
+    cast_v1(game, reanimate, &[Target::Object(ballista)]);
+    if !game
+        .stack
+        .last()
+        .is_some_and(|item| item.source == reanimate && item.targets == [Target::Object(ballista)])
+    {
+        return Err("setup: Reanimate does not target the Ballista on top".into());
+    }
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && trigger_on_top(state)
+                && !state.stack.iter().any(|item| item.source == reanimate)
+        },
+        |_, _| None,
+    );
+    let zone = game.objects.get(ballista).zone;
+    if zone != Zone::Graveyard || game.objects.get(reanimate).zone != Zone::Graveyard {
+        return Err(format!("setup: the Ballista {zone:?} after Reanimate"));
+    }
+    Ok(())
 }
 
 /// Rulings 1369-1381: the facts of an R9L game (`r9l_game_v1`, played on to
@@ -22680,6 +22761,296 @@ fn flat_v9_round14l_eternal_teferi_reanimate_returns_opposing_sprite_above_own_n
     r14l_teferi_reanimate_v1(
         "R14l the actor's Reanimate returned the opponent's Sprite above its own Necromancy, \
          countering Dark Ritual below Necromancy",
+    );
+}
+
+/// Round 15h of PR #1173 (rulings 1705-1712): the rows of the caster's
+/// Reanimate at the owner's Walking Ballista (`R9lRouteV1::TeferiBallista`)
+/// between Necromancy's entry `entered` and the Image's entry `entry`, by
+/// position:
+/// - The published casts before the Image's entry are Springheart
+///   Nantuko's, Necromancy's and Reanimate's, in that order: no spell below
+///   Necromancy. Reanimate's, by `caster`, is the one between the two
+///   entries, its `SpellCast` next.
+/// - The Ballista, of mana value zero, has two moves: from its owner's
+///   graveyard onto the battlefield, then from the battlefield to the
+///   graveyard. Reanimate has one, from the stack to the graveyard, between
+///   them or after both. All lie before the Image's entry.
+/// - No move onto the battlefield or off the stack, cast, publication or
+///   step boundary between Necromancy's entry and Reanimate's cast, from
+///   Reanimate's `SpellCast` to the Ballista's entry, from there to
+///   Reanimate's departure, or from it to the Image's entry; and no life
+///   loss at all.
+///
+/// Returns Reanimate's published cast, the Ballista's entry and Reanimate's
+/// departure.
+fn r15h_ballista_rows_v1(
+    game: &GameState,
+    caster: PlayerId,
+    [entered, entry]: [usize; 2],
+) -> [usize; 3] {
+    let history = &game.engine.event_history;
+    let casts: Vec<(usize, &str)> = (0..entry)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                Some((at, game.objects.get(receipt.spell).name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let names: Vec<&str> = casts.iter().map(|&(_, name)| name).collect();
+    assert_eq!(names, ["Springheart Nantuko", "Necromancy", "Reanimate"]);
+    let cast = casts[2].0;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast) else {
+        unreachable!()
+    };
+    let reanimate = receipt.spell;
+    assert_eq!(receipt.controller, caster);
+    assert_eq!(
+        history.get(cast + 1),
+        Some(&CommittedEvent::SpellCast {
+            spell: reanimate,
+            controller: caster,
+        })
+    );
+    let ballista = game
+        .objects
+        .iter()
+        .find(|(_, object)| object.name == "Walking Ballista")
+        .map(|(id, _)| id)
+        .expect("the Ballista");
+    assert_eq!(crate::engine::object_mana_value(game, ballista), 0);
+    let len = history.len();
+    let [returned, died] = r9e_moves_v1(game, ballista, 0..len)[..] else {
+        panic!("the Ballista entered and died")
+    };
+    let [resolved] = r9e_moves_v1(game, reanimate, 0..len)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(returned),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == caster.opponent()
+    ));
+    assert!(matches!(
+        history.get(died),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(
+        entered < cast
+            && cast + 1 < returned
+            && returned < resolved
+            && returned < died
+            && resolved < entry
+            && died < entry
+    );
+    let crossed = |range: std::ops::Range<usize>| {
+        history[range].iter().any(|row| {
+            matches!(
+                row,
+                CommittedEvent::ZoneChange {
+                    to: Zone::Battlefield,
+                    ..
+                } | CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    ..
+                } | CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::SpellCast { .. }
+                    | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+            ) || crate::copy_entry_v1::is_step_boundary(row)
+        })
+    };
+    assert!(
+        !crossed(entered + 1..cast)
+            && !crossed(cast + 2..returned)
+            && !crossed(returned + 1..resolved)
+            && !crossed(resolved + 1..entry)
+    );
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    [cast, returned, resolved]
+}
+
+/// Round 15h of PR #1173 (rulings 1705-1712, finding 3 of the review of
+/// 0ecf5cfab): the direct returning R9L game with no spell below
+/// Necromancy and the actor's Teferi, Time Raveler
+/// (`R9lRouteV1::TeferiBallista`). With Necromancy's trigger waiting, aimed
+/// at the Image, the actor's Reanimate, cast as though it had flash under
+/// Teferi's +1, returns the opponent's Walking Ballista, of mana value zero,
+/// under the actor with no life loss, and the Ballista dies at once.
+/// Necromancy then returns the Image as in R13d, its landfall paying for
+/// the Elves copy, and Necromancy and the Image leave.
+///
+/// - Facts, by history position only: the Image's and Necromancy's moves as
+///   in R14l, the pair gone, and Reanimate's and the Ballista's rows by
+///   `r15h_ballista_rows_v1`.
+/// - Held: the Metamorph copying the paid copy, Reanimate's departure moved
+///   after the Image's entry and back, and the B21 rebuild.
+/// - Refused, each against the record of a completed zero-value return
+///   above the waiting trigger: Reanimate's published cast replaced by an
+///   unrelated row; the Ballista's entry moved after Reanimate's departure;
+///   Reanimate's departure moved after the Image's entry, so it was still
+///   on the stack above the trigger; Reanimate's departure replaced by an
+///   unrelated row; a life loss of 1 for the actor inserted just before
+///   Reanimate leaves the stack; Reanimate's published cast naming its next
+///   stack generation. And the waiting trigger's own evidence lost:
+///   Necromancy's departure moved after the Image's.
+fn r15h_teferi_ballista_v1(label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::TeferiBallista);
+    let game = settled.expect("Necromancy returned the Image after the Ballista died");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+    assert!(pairs.is_empty(), "the Necromancy pairs: {pairs:?}");
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    assert_eq!(necro_spell, necro);
+    let [cast, returned, resolved] = r15h_ballista_rows_v1(&game, actor, [entered, entry]);
+    assert!(necro_cast < entered);
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
+    let late_return = |state: &GameState| with_history_row_moved_v1(state, returned, resolved);
+    let pending = |state: &GameState| with_history_row_moved_v1(state, resolved, entry);
+    let unresolved = |state: &GameState| r9_unrelated_row_v1(state, resolved);
+    let loss = |state: &GameState| {
+        with_history_row_inserted_v1(
+            state,
+            resolved,
+            serde_json::to_value(CommittedEvent::LifeLoss {
+                player: actor,
+                amount: 1,
+            })
+            .unwrap(),
+        )
+    };
+    let next_generation = |state: &GameState| {
+        with_history_row_v1(state, cast, |row| {
+            let named = &mut row["PublishedCastIdentityV1"]["receipt"]["stack_zone_change_count"];
+            if let Some(generation) = named.as_u64() {
+                *named = (generation + 1).into();
+            }
+        })
+    };
+    let edits: [GameEditV1<'_>; 6] = [
+        (
+            "Reanimate's published cast replaced by an unrelated row",
+            &uncast,
+        ),
+        (
+            "the Ballista's entry moved after Reanimate's departure",
+            &late_return,
+        ),
+        (
+            "Reanimate's departure moved after the Image's entry",
+            &pending,
+        ),
+        (
+            "Reanimate's departure replaced by an unrelated row",
+            &unresolved,
+        ),
+        (
+            "a life loss of 1 for the actor inserted just before Reanimate leaves the stack",
+            &loss,
+        ),
+        (
+            "Reanimate's published cast naming its next stack generation",
+            &next_generation,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, paid);
+    finished_verdicts_v1(&mut wrong, label, &finished, &edits);
+    // Restoration, and the waiting trigger's own evidence: Necromancy fell
+    // off first.
+    let restored_label =
+        format!("{label}: Reanimate's departure moved after the Image's entry and back");
+    let late_label = format!("{label}: Necromancy's departure moved after the Image's");
+    match &finished {
+        Ok(done) => {
+            verdict_v1(
+                &mut wrong,
+                &restored_label,
+                &with_history_row_moved_v1(&pending(done), entry, resolved),
+                false,
+            );
+            verdict_v1(
+                &mut wrong,
+                &late_label,
+                &with_history_row_moved_v1(done, departed, left),
+                true,
+            );
+        }
+        Err(reason) => {
+            for check in [&restored_label, &late_label] {
+                let line = format!("WRONG {check}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 15h of PR #1173 (rulings 1705-1712): with Necromancy's trigger
+/// waiting and no spell below it, the actor's Reanimate, cast as though it
+/// had flash under its Teferi's +1, returns the opponent's Walking Ballista,
+/// of mana value zero, under the actor with no life loss; the Ballista dies
+/// at once, and Necromancy then returns the Image.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round15h_eternal_teferi_reanimates_zero_value_ballista_above_own_necromancy() {
+    r15h_teferi_ballista_v1(
+        "R15h the actor's Reanimate returned the opponent's zero-value Walking Ballista above its \
+         own Necromancy, the Ballista dying at once",
     );
 }
 
