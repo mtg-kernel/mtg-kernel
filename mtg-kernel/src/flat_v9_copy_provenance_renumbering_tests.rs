@@ -18822,3 +18822,383 @@ fn flat_v9_round10h_popular_three_steps_unobserved_intermediate() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 11a: the facts of a receipt-free copy `token` of a Mockingbird
+/// `model` that entered as Llanowar Elves: a Bird with flying, an artifact
+/// by the added Artifact type exactly when `artifact`, no receipt naming
+/// it, and its installed modifications, with a creature grant, the
+/// Mockingbird's. A summary, or how they differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r11a_token_facts_v1(
+    game: &GameState,
+    token: ObjectId,
+    model: ObjectId,
+    artifact: bool,
+) -> Result<String, String> {
+    let live = game.objects.get(token);
+    let installed = crate::eternal_cube_c8b_v1::current_copy_mods(game, live_link_v1(game, token))
+        .unwrap_or_default();
+    let modeled = crate::eternal_cube_c8b_v1::current_copy_mods(game, live_link_v1(game, model))
+        .unwrap_or_default();
+    let is_artifact = engine::object_has_type(game, token, crate::card_def::CardType::Artifact);
+    if crate::card_def::card_id_by_name("Llanowar Elves") != Some(live.card_def)
+        || !live.v4.is_token
+        || live.zone != Zone::Battlefield
+        || is_artifact != artifact
+        || installed.added_artifact != artifact
+        || installed.creature_grant_v1 == Default::default()
+        || installed != modeled
+        || !bird_granted_v1(game, token)
+        || token_receipts_v1(game)
+            .iter()
+            .any(|&(_, named, _)| named == token)
+    {
+        return Err(format!(
+            "the token {} (artifact {is_artifact}, zone {:?}), installed {installed:?}, the \
+             Mockingbird's {modeled:?}",
+            live.name, live.zone
+        ));
+    }
+    Ok(format!(
+        "a receipt-free Llanowar Elves token, a Bird with flying{}, its installed modifications \
+         the copied Mockingbird's",
+        if artifact {
+            " and an artifact"
+        } else {
+            ", not an artifact"
+        }
+    ))
+}
+
+/// Round 11a: the facts of the Saheeli game after a Mockingbird copied Mind
+/// Stone and Three Steps Ahead copied that Mockingbird: Saheeli's one
+/// application names Mind Stone as its host and the plain Elves as its
+/// model, its values with the added Artifact type; the first Mockingbird's
+/// one entry application names Mind Stone as its donor and records
+/// Llanowar Elves with the added Artifact type and its grant
+/// (`r10h_entry_facts_v1`); Three Steps Ahead's one target row names the
+/// first Mockingbird; and its copy is a receipt-free artifact Bird
+/// (`r11a_token_facts_v1`). Returns the positions of the application, the
+/// entry application and the target row, and a summary, or how they
+/// differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r11a_facts_v1(
+    game: &GameState,
+    [stone, elves, first_bird, steps, token]: [ObjectId; 5],
+) -> Result<([usize; 3], String), String> {
+    let history = &game.engine.event_history;
+    let json = |at: usize| serde_json::to_value(history.get(at).unwrap()).unwrap();
+    let applications: Vec<usize> = (0..history.len())
+        .filter(|&at| json(at)["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].is_object())
+        .collect();
+    let [application] = applications.as_slice() else {
+        return Err(format!("Saheeli applications at {applications:?}"));
+    };
+    let applied = json(*application)["CopyEntryProvenanceV1"]["journal"]["SaheeliApplied"].clone();
+    if applied["host"]["object"].as_u64() != Some(u64::from(stone.0))
+        || applied["model"]["object"].as_u64() != Some(u64::from(elves.0))
+        || applied["values"]["mods"]["added_artifact"].as_bool() != Some(true)
+    {
+        return Err(format!("Saheeli's application: {applied}"));
+    }
+    let (entry, _) = r10h_entry_facts_v1(game, first_bird, stone, "creature_grant_v1")?;
+    let (_, marks) = r9_cast_marks_v1(game, steps);
+    let [(marker, named)] = marks.as_slice() else {
+        return Err(format!("Three Steps Ahead's target rows: {marks:?}"));
+    };
+    if *named != first_bird {
+        return Err(format!("Three Steps Ahead targeted {named:?}"));
+    }
+    let token_facts = r11a_token_facts_v1(game, token, first_bird, true)?;
+    Ok((
+        [*application, entry, *marker],
+        format!(
+            "Saheeli's application at {application}; the first Mockingbird's entry application \
+             at {entry} names Mind Stone as its donor and records Llanowar Elves with the added \
+             Artifact type and its grant; Three Steps Ahead's target row at {marker} names the \
+             first Mockingbird; {token_facts}"
+        ),
+    ))
+}
+
+/// Round 11a: the facts of the plain game: Three Steps Ahead's copy
+/// `token` of the Mockingbird `first`, which entered as a plain Llanowar
+/// Elves, is a receipt-free Bird that is not an artifact
+/// (`r11a_token_facts_v1`), and the one entry application of the
+/// Mockingbird `second` names it as its donor and records Llanowar Elves
+/// with its grant and no added Artifact type. A summary, or how they
+/// differ.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r11a_plain_facts_v1(
+    game: &GameState,
+    [first, token, second]: [ObjectId; 3],
+) -> Result<String, String> {
+    let token_facts = r11a_token_facts_v1(game, token, first, false)?;
+    let history = &game.engine.event_history;
+    let elves = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let rows: Vec<(usize, serde_json::Value)> = (0..history.len())
+        .filter_map(|at| {
+            let applied = serde_json::to_value(history.get(at).unwrap()).unwrap()
+                ["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]
+                .clone();
+            (applied["host"]["object"].as_u64() == Some(u64::from(second.0)))
+                .then_some((at, applied))
+        })
+        .collect();
+    let [(row, applied)] = rows.as_slice() else {
+        let at: Vec<usize> = rows.iter().map(|(at, _)| *at).collect();
+        return Err(format!("the entry applications of {second:?} at {at:?}"));
+    };
+    let mods = &applied["values"]["mods"];
+    if applied["donor"]["object"].as_u64() != Some(u64::from(token.0))
+        || applied["values"]["card_def"].as_u64() != Some(u64::from(elves))
+        || mods["added_artifact"].as_bool() == Some(true)
+        || matches!(
+            mods["creature_grant_v1"],
+            serde_json::Value::Null | serde_json::Value::Bool(false)
+        )
+    {
+        return Err(format!("the entry application at {row}: {applied}"));
+    }
+    Ok(format!(
+        "{token_facts}; the second Mockingbird's entry application at {row} names the token as \
+         its donor and records Llanowar Elves with its grant and no added Artifact type"
+    ))
+}
+
+/// Round 11a: `game` with the Mockingbird `bird`'s entry application, its
+/// installed modifications, and the Phyrexian Metamorph's copy of it (its
+/// prepared and final records and its installed modifications,
+/// `r10d_claimed_v1`) given `added_artifact` = `artifact`. Without a
+/// Metamorph copy record with values, only the Mockingbird's own are
+/// changed.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r11a_demanded_v1(game: &GameState, bird: ObjectId, artifact: bool) -> GameState {
+    let history = &game.engine.event_history;
+    let entry = (0..history.len()).find(|&at| {
+        serde_json::to_value(history.get(at).unwrap()).unwrap()["CopyEntryProvenanceV1"]["journal"]
+            ["EntryCopyApplied"]["host"]["object"]
+            .as_u64()
+            == Some(u64::from(bird.0))
+    });
+    let mut altered = match entry {
+        Some(at) => with_history_row_v1(game, at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["EntryCopyApplied"]["values"]["mods"]
+                ["added_artifact"] = artifact.into();
+        }),
+        None => game.clone(),
+    };
+    match r10d_claim_v1(&altered, bird) {
+        Ok((_, copy)) if !copy["values"].is_null() => {
+            let mut values = copy["values"].clone();
+            values["mods"]["added_artifact"] = artifact.into();
+            r10d_claimed_v1(&altered, bird, &values, true)
+        }
+        _ => {
+            let link = live_link_v1(&altered, bird);
+            let c8b = &mut altered.eternal_v1.as_mut().expect("the eternal state").c8b;
+            if let Some(entry) = c8b.copy_mods.iter_mut().find(|(host, _)| *host == link) {
+                entry.1.added_artifact = artifact;
+            }
+            altered
+        }
+    }
+}
+
+/// Round 11a of PR #1173 (rulings 1455-1462; finding 4 of the review at
+/// dec9bec72): a receipt-free token whose grant nothing observes. As in
+/// round 10d, Saheeli's -2 makes `actor`'s Mind Stone a copy of Llanowar
+/// Elves, an artifact in addition. A Mockingbird copies Mind Stone, a Bird
+/// with flying and the added Artifact type, and Three Steps Ahead copies
+/// that Mockingbird: a receipt-free artifact Elves token with the Bird
+/// grant. A second Mockingbird copies the token. It preserves the Artifact
+/// type and applies its own grant, which replaces the token's, so its
+/// record observes nothing of the token's grant. The reanimated Phyrexian
+/// Metamorph copies the second Mockingbird. After Lightning Bolt kills the
+/// token its grant is unobserved, which is no empty grant: the first
+/// Mockingbird, which Three Steps Ahead copied just before the creation,
+/// is an independently supported earlier source whose values the second
+/// Mockingbird's record admits.
+///
+/// - R11a facts 1: Saheeli's one application (host Mind Stone, model the
+///   plain Elves, the added Artifact type), the first Mockingbird's one
+///   entry application (donor Mind Stone; Llanowar Elves, the added
+///   Artifact type and its grant), Three Steps Ahead's one target row (the
+///   first Mockingbird) and its receipt-free token, an artifact Bird with
+///   flying whose installed modifications are the first Mockingbird's.
+/// - R11a facts 2: the second Mockingbird's one entry application names
+///   the token and records Llanowar Elves, the added Artifact type and its
+///   grant.
+/// - R11a 1 (held): the Metamorph copying the second Mockingbird, the
+///   token live.
+/// - R11a 2 (held): that game after Lightning Bolt killed the token.
+/// - R11a 3 (refused) and 4 (held): that departed game with Three Steps
+///   Ahead's target row naming the plain Elves, then restored.
+/// - R11a 5 to 7 (refused): that departed game with Three Steps Ahead's
+///   target row, the first Mockingbird's entry application or Saheeli's
+///   application replaced by an unrelated row: no supported earlier
+///   source.
+/// - R11a 8 (B21 holds): that departed game rebuilt.
+/// - R11a facts 3, R11a 9 to 11: the same sequence from a plain Llanowar
+///   Elves, a plain Bird token. After the Bolt the Metamorph copying the
+///   second Mockingbird holds (9). With the second Mockingbird's entry
+///   application, its installed modifications and the Metamorph's values
+///   given the added Artifact type, refused (10): a later demand with no
+///   earlier source of the type is no support. Restored, held (11).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round11a_popular_two_mockingbirds_departed_three_steps_donor() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, [stone, elves]) = r10d_saheeli_stone_v1(actor);
+    let first_bird = r9_mockingbird_copying_v1(&mut state, actor, stone);
+    let (steps, token) = r9_three_steps_copying_v1(&mut state, actor, first_bird);
+    let facts = r11a_facts_v1(&state, [stone, elves, first_bird, steps, token]);
+    r10d_fact_v1(
+        &mut wrong,
+        "R11a facts 1",
+        facts
+            .as_ref()
+            .map(|(_, summary)| summary.clone())
+            .map_err(Clone::clone),
+    );
+    let rows = facts.ok().map(|(rows, _)| rows);
+    let second_bird = r9_mockingbird_copying_v1(&mut state, actor, token);
+    r10d_fact_v1(
+        &mut wrong,
+        "R11a facts 2",
+        r10h_entry_facts_v1(&state, second_bird, token, "creature_grant_v1")
+            .map(|(_, summary)| summary),
+    );
+    let finished = reanimated_v1(&state, actor, second_bird);
+    finished_verdicts_v1(
+        &mut wrong,
+        "R11a 1: the Metamorph copying the second Mockingbird, which copied Three Steps Ahead's \
+         copy of the first Mockingbird, which copied Mind Stone, which Saheeli made Llanowar \
+         Elves",
+        &finished,
+        &[],
+    );
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|game| r10d_bolted_v1(game, actor, token));
+    finished_verdicts_v1(
+        &mut wrong,
+        "R11a 2: that game after Lightning Bolt killed the token, which only the second \
+         Mockingbird copied",
+        &departed,
+        &[],
+    );
+    let plain_target: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_retargeted_v1(game, at, elves);
+    let restored: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| r10h_restored_v1(game, at, elves);
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        rows.map(|[_, _, marker]| marker),
+        &[
+            (
+                "R11a 3: that departed game, Three Steps Ahead's target row naming the plain \
+                 Elves",
+                plain_target,
+                true,
+            ),
+            (
+                "R11a 4: that departed game, the target row naming the plain Elves, then restored",
+                restored,
+                false,
+            ),
+            (
+                "R11a 5: that departed game, Three Steps Ahead's target row replaced by an \
+                 unrelated row",
+                unrelated,
+                true,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        rows.map(|[_, entry, _]| entry),
+        &[(
+            "R11a 6: that departed game, the first Mockingbird's entry application replaced by \
+             an unrelated row",
+            unrelated,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &departed,
+        rows.map(|[application, _, _]| application),
+        &[(
+            "R11a 7: that departed game, Saheeli's application record replaced by an unrelated \
+             row",
+            unrelated,
+            true,
+        )],
+    );
+    finished_relabeled_verdict_v1(
+        &mut wrong,
+        "R11a 8: that departed game, rebuilt",
+        actor,
+        &departed,
+    );
+
+    // The same sequence from a plain Llanowar Elves.
+    let mut plain = ready_v1(actor);
+    let plain_elves = put(&mut plain, actor, "Llanowar Elves", Zone::Battlefield);
+    let plain_first = r9_mockingbird_copying_v1(&mut plain, actor, plain_elves);
+    let (_, plain_token) = r9_three_steps_copying_v1(&mut plain, actor, plain_first);
+    let plain_second = r9_mockingbird_copying_v1(&mut plain, actor, plain_token);
+    r10d_fact_v1(
+        &mut wrong,
+        "R11a facts 3",
+        r11a_plain_facts_v1(&plain, [plain_first, plain_token, plain_second]),
+    );
+    let plain_departed = reanimated_v1(&plain, actor, plain_second)
+        .and_then(|game| r10d_bolted_v1(&game, actor, plain_token));
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| game.clone();
+    let demanded: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r11a_demanded_v1(game, plain_second, true);
+    let undemanded: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        r11a_demanded_v1(
+            &r11a_demanded_v1(game, plain_second, true),
+            plain_second,
+            false,
+        )
+    };
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &plain_departed,
+        Some(0),
+        &[
+            (
+                "R11a 9: the plain game, the Metamorph copying the second Mockingbird after \
+                 Lightning Bolt killed the token",
+                unchanged,
+                false,
+            ),
+            (
+                "R11a 10: that departed game, the second Mockingbird's entry application, its \
+                 installed modifications and the Metamorph's values with the added Artifact type",
+                demanded,
+                true,
+            ),
+            (
+                "R11a 11: that departed game, those values with the added Artifact type, then \
+                 restored",
+                undemanded,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
