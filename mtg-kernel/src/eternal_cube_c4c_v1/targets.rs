@@ -5,7 +5,6 @@
 //!
 //! Esika's Chariot: "target token you control".
 
-use crate::card_def::CARD_DEFS;
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::StandardTargetV1;
 use crate::state::{GameState, Target, Zone};
@@ -15,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum C4cTargetV1 {
     /// Exactly one token on the battlefield that the announcing player
-    /// controls (a copy of a token is a token too).
+    /// controls. Copying a token's values does not make a card a token.
     ControlledTokenV1,
 }
 
@@ -50,14 +49,9 @@ pub(crate) fn target_matches(
     let Some(live) = state.objects.try_get(object) else {
         return Some(false);
     };
-    Some(
-        live.zone == Zone::Battlefield
-            && live.controller == controller
-            && (live.v4.is_token
-                || CARD_DEFS
-                    .get(usize::from(live.card_def))
-                    .is_some_and(|def| def.is_token)),
-    )
+    // Both token creation and resolving a permanent spell copy set this
+    // flag. A physical card can use the same definition without being a token.
+    Some(live.zone == Zone::Battlefield && live.controller == controller && live.v4.is_token)
 }
 
 /// The legal choices for this module's filter after the already chosen

@@ -349,17 +349,6 @@ fn is_creature(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Creature)
 }
 
-/// Whether `object` is a physical card rather than a token or a spell copy.
-fn is_card(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        !live.v4.is_token
-            && live.spell_copy_origin.is_none()
-            && CARD_DEFS
-                .get(live.card_def as usize)
-                .is_some_and(|def| !def.is_token)
-    })
-}
-
 /// Target `index` if it still names its announced incarnation, in `zone`.
 fn bound_target_in(ctx: &ExecCtx, state: &GameState, index: usize, zone: Zone) -> Option<ObjectId> {
     let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
@@ -2078,10 +2067,11 @@ pub(crate) fn void_source(
     state: &GameState,
     change: &event::ZoneChangeProposed,
 ) -> Option<ObjectId> {
-    if change.to_zone != Zone::Graveyard || !is_card(state, change.object) {
+    let live = state.objects.try_get(change.object)?;
+    if change.to_zone != Zone::Graveyard || !live.is_physical_card() {
         return None;
     }
-    let owner = state.objects.try_get(change.object)?.owner;
+    let owner = live.owner;
     battlefield(state).find(|&object| {
         active_named(state, object, DAUTHI_VOIDWALKER)
             && state.objects.get(object).controller != owner

@@ -4396,6 +4396,7 @@ mod tests {
     /// re-pins this value; a Standard append would also move it.
     #[test]
     #[cfg(feature = "eternal-fixtures")]
+    #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
     fn card_db_hash_eternal_v1_is_frozen() {
         const EXPECTED_ETERNAL: u64 = 0x3629_1805_5ae2_4c1d;
         assert_eq!(

@@ -549,6 +549,92 @@ fn c8b_cards_are_full() {
 // ---- Phantasmal Image ----------------------------------------------------------
 
 #[test]
+fn phantasmal_image_blocking_enduring_innocence_restores_both_death_triggers() {
+    use mtg_kernel::state::{AbilitySourceContractV4, StackItemKind};
+
+    // #945, drafted game 2632. The defending Image blocked its original.
+    let mut state = plains();
+    let innocence = put(&mut state, P0, "Enduring Innocence", Zone::Battlefield);
+    let crypt = put(&mut state, P0, "Tormod's Crypt", Zone::Battlefield);
+    let mother = put(&mut state, P0, "Mother of Runes", Zone::Hand);
+    let image = put(&mut state, P1, "Phantasmal Image", Zone::Hand);
+    pass_until(&mut state, |s| {
+        s.active_player == P1 && s.step == Step::Main1
+    });
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    cast(&mut state, image, &[]);
+    settle_option(&mut state, 1);
+    let copied = AbilitySourceContractV4::capture(&state, image);
+    assert_eq!(copied.card_def, id("Enduring Innocence"));
+    assert_eq!(copied.zone, Zone::Battlefield);
+    assert!(has_subtype(&state, image, Subtype::Illusion));
+
+    pass_until(&mut state, |s| {
+        s.active_player == P0 && s.step == Step::Main1
+    });
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, mother, &[]);
+    settled(&mut state);
+    assert!(legal_blockers(&mut state, innocence).contains(&image));
+    act(
+        &mut state,
+        Action::DeclareBlockers(vec![(image, innocence)]),
+    );
+    pass_until(&mut state, |s| {
+        s.step == Step::CombatDamage && !s.stack.is_empty()
+    });
+
+    // Both die. The nonactive player's trigger is above the original's,
+    // and still belongs to the copy's battlefield incarnation.
+    assert_eq!(zone(&state, innocence), Zone::Graveyard);
+    assert_eq!(zone(&state, image), Zone::Graveyard);
+    assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+    assert_eq!(state.stack.len(), 2);
+    let original = &state.stack[0];
+    let copy = &state.stack[1];
+    assert_eq!(original.kind, StackItemKind::TriggeredAbility);
+    assert_eq!((original.source, original.controller), (innocence, P0));
+    assert_eq!(copy.kind, StackItemKind::TriggeredAbility);
+    assert_eq!((copy.source, copy.controller), (image, P1));
+    assert_eq!(copy.v4.ability_source_contract, Some(copied));
+
+    let snapshot = serde_json::to_vec(&state).unwrap();
+    let mut restored: GameState = serde_json::from_slice(&snapshot).unwrap();
+    for branch in [&mut state, &mut restored] {
+        // Mother of Runes is the sole creature left. Decline the new copy.
+        assert!(matches!(
+            settle(branch),
+            Some(Decision::ChooseEffectOption { player: P1, source, option_count: 2 })
+                if source == image
+        ));
+        act(branch, Action::ChooseEffectOption(0));
+        settled(branch);
+        for card in [image, innocence] {
+            assert_eq!(zone(branch, card), Zone::Battlefield);
+            assert!(has_type(branch, card, CardType::Enchantment));
+            assert!(!has_type(branch, card, CardType::Creature));
+        }
+        let returned = branch.objects.get(image);
+        assert_eq!(returned.card_def, id("Phantasmal Image"));
+        assert_eq!(returned.controller, P1);
+        assert_eq!(returned.zone_change_count, copied.zone_change_count + 2);
+    }
+    assert_eq!(
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&restored).unwrap()
+    );
+
+    // Removing only P1's card in response leaves P0's return unaffected.
+    let mut exiled: GameState = serde_json::from_slice(&snapshot).unwrap();
+    activate(&mut exiled, crypt, 0, &[Target::Player(P1)]);
+    settled(&mut exiled);
+    assert_eq!(zone(&exiled, crypt), Zone::Graveyard);
+    assert_eq!(zone(&exiled, image), Zone::Exile);
+    assert_eq!(zone(&exiled, innocence), Zone::Battlefield);
+    assert!(!has_type(&exiled, innocence, CardType::Creature));
+}
+
+#[test]
 fn phantasmal_image_copies_creature_adds_illusion_triggers_etb_and_sacrifices_when_targeted() {
     let mut state = plains();
     let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);

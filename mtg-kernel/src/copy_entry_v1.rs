@@ -2276,6 +2276,10 @@ fn donor_def_and_face_match(
         {
             return false;
         }
+    } else if crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
+        && !anonymous_origin_at_entry(state, donor, card_def, at)
+    {
+        return false;
     }
     let Some(live) = state.objects.try_get(donor.object) else {
         return false;
@@ -3882,6 +3886,46 @@ fn donor_type_granted_at_entry(
     false
 }
 
+/// At the root of an anonymous copy chain, check the physical Metamorph
+/// or the token's own creation. A later Image can inherit the token's
+/// intrinsic artifact type without an added-artifact modifier. Its entry
+/// receipt and exact inherited modifiers are checked along the donor chain
+/// by `authenticated_mods_for_link`.
+fn anonymous_origin_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    card_def: u16,
+    entry: usize,
+) -> bool {
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if !live.v4.is_token {
+        return link_had_name(state, donor, "Phyrexian Metamorph")
+            && (live.zone != Zone::Battlefield
+                || live.zone_change_count != donor.zone_change_count
+                || crate::eternal_vintage_v1::active_copy(state, donor.object));
+    }
+    if donor.zone_change_count != 0
+        || zone_and_zcc_before(state, donor.object, entry) != Some((Zone::Battlefield, 0))
+    {
+        return false;
+    }
+    let Some(history) = state.engine.event_history.get_range_v2(..entry) else {
+        return false;
+    };
+    let mut creations = history.iter().filter_map(|event| match event {
+        CommittedEvent::CreateToken {
+            object,
+            token_def,
+            controller,
+            ..
+        } if *object == donor.object => Some((*token_def, *controller)),
+        _ => None,
+    });
+    creations.next() == Some((card_def, live.owner)) && creations.next().is_none()
+}
+
 /// Authenticates a completed `MetamorphCopyV1` against the copied face's entry
 /// replacement contract, `CopiableValuesV1` bounds and provenance, and donor
 /// artifact/creature legality (CR 614.12, 707.2, 707.9).
@@ -3912,7 +3956,8 @@ pub(crate) fn validate_completed_copy(
     let Some(def) = CARD_DEFS.get(usize::from(copy.copied.card_def)) else {
         return false;
     };
-    if def.object_name.is_empty()
+    if (def.object_name.is_empty()
+        && !crate::eternal_vintage_v1::anonymous_metamorph_is_exact(copy.copied.card_def))
         || !(def.is_executable() || def.is_token)
         || def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT
     {
