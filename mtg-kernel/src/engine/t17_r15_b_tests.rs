@@ -1309,16 +1309,19 @@ mod limited {
         );
         let cost = steps_since_decision_v1(&pilot);
         assert!((1..=64).contains(&cost));
-        let first_receipt = pilot
+        let receipts: Vec<_> = pilot
             .engine
             .event_history
             .range_v2(start..)
             .iter()
-            .position(|event| {
+            .enumerate()
+            .filter_map(|(at, event)| {
                 matches!(event, CommittedEvent::BlasphemousEdictReceiptV1 { journal }
                     if matches!(journal.as_ref(), crate::edict_receipts_v1::JournalV1::Sacrifice { .. }))
+                    .then_some(at)
             })
-            .expect("the paid Edict emits its first owner receipt");
+            .collect();
+        assert_eq!(receipts.len(), 2, "one sacrifice receipt per victim");
         assert_eq!(pilot.objects.get(first).zone, Zone::Graveyard);
         assert_eq!(pilot.objects.get(second).zone, Zone::Graveyard);
 
@@ -1328,20 +1331,26 @@ mod limited {
         assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
         assert_eq!(fit, pilot);
 
-        // A single resumable frame precedes the transaction. Cut at the
-        // first complete sacrifice receipt, after its ordinary marker.
-        let receipt_step = 2 + first_receipt as u64;
-        let before = state.clone();
-        arm(&mut state, STEP_BOUND_V1 + 1 - receipt_step);
-        let _ = resolve_top_of_stack(&mut state);
-        assert_eq!(state.engine.event_history, before.engine.event_history);
-        assert_eq!(
-            state.observation_journal.notes(),
-            before.observation_journal.notes()
-        );
-        assert_eq!(state.objects.get(first).zone, Zone::Battlefield);
-        assert_eq!(state.objects.get(second).zone, Zone::Battlefield);
-        expect_halt(&mut state, edict);
+        // A single resumable frame precedes the transaction. Even reads
+        // of the second victim or of the destinations on the discarded
+        // world must stop when the preceding receipt crosses.
+        for receipt in receipts {
+            let mut crossed = state.clone();
+            let receipt_step = 2 + receipt as u64;
+            arm(&mut crossed, STEP_BOUND_V1 + 1 - receipt_step);
+            crate::step_bound_v1::late_reads_v1::take();
+            let _ = resolve_top_of_stack(&mut crossed);
+            let reads = crate::step_bound_v1::late_reads_v1::take();
+            assert!(reads.is_empty(), "receipt {receipt}: {reads:?}");
+            assert_eq!(crossed.engine.event_history, state.engine.event_history);
+            assert_eq!(
+                crossed.observation_journal.notes(),
+                state.observation_journal.notes()
+            );
+            assert_eq!(crossed.objects.get(first).zone, Zone::Battlefield);
+            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
+            expect_halt(&mut crossed, edict);
+        }
     }
 
     #[test]

@@ -31750,12 +31750,22 @@ pub(crate) mod blasphemous_edict_v1 {
                 }
                 for b in &sacrificed {
                     if let Some(owner) = edict_owner {
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                            committed,
+                            "Edict victim lookup",
+                        );
                         crate::edict_receipts_v1::record_sacrifice(committed, owner, *b)?;
                         crossed_v1(committed)?;
                     } else {
                         event::log_sacrifice_owned(committed, b.object, None)?;
                     }
                 }
+                #[cfg(test)]
+                crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                    committed,
+                    "sacrifice destination batch",
+                );
                 event::try_propose_and_commit_batch(
                     committed,
                     destinations

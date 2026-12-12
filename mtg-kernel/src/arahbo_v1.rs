@@ -639,6 +639,8 @@ pub(crate) fn resolve_removed(
     let Some(removal) = record_removal(state, &owner, RemovalKindV1::Resolving)? else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Arahbo token proposal");
     let start = state.engine.event_history.len();
     if let Err(crossed) = crate::event::try_propose_and_commit(
         state,

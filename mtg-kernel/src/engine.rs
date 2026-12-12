@@ -30930,7 +30930,9 @@ fn counter_stack_item_in_zone(
     crate::ravenous_amulet_v1::countered(state, ravenous_counter_owner)?;
     if let Some(owner) = arahbo_counter_owner {
         crate::arahbo_v1::record_counter_input(state, &owner)?;
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::arahbo_v1::counter_removed(state, owner)?;
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     if let Some(owner) = garruk_counter_owner {
         crate::garruks_uprising_v1::counter_removed(state, owner)?;

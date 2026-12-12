@@ -1319,6 +1319,38 @@ mod limited {
         });
     }
 
+    // Counter a genuinely published trigger by its stack identity. Other
+    // triggers with the same source must survive removal of the top one.
+    fn counter_trigger_at_bound(
+        state: &GameState,
+        receipt: impl Fn(&CommittedEvent) -> bool,
+    ) -> (GameState, GameState) {
+        let item = state.stack.last().unwrap();
+        assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+        let ((fit, removed), (crossed, stopped)) = at_bound(
+            state,
+            item.source,
+            |branch| match counter_stack_item_by_id(branch, item.v4.stack_item_id) {
+                Ok(removed) => removed,
+                Err(crate::step_bound_v1::StopV1::Crossed(crossing)) => {
+                    crossing.settle_at(branch, item.source);
+                    None
+                }
+                Err(other) => panic!("unexpected counter refusal {other:?}"),
+            },
+            receipt,
+        );
+        assert_eq!(removed.as_ref(), Some(item));
+        assert!(stopped.is_none());
+        for branch in [&fit, &crossed] {
+            assert_eq!(
+                branch.stack.as_slice(),
+                &state.stack[..state.stack.len() - 1]
+            );
+        }
+        (fit, crossed)
+    }
+
     #[test]
     fn arahbo_collection_crossing_stops_before_the_second_receipt() {
         let mut state = world();
@@ -1344,6 +1376,22 @@ mod limited {
         );
         let arahbo = next_trigger_after_pass(&mut state);
         before_resolution(&mut state, arahbo, StackItemKind::TriggeredAbility, &[]);
+        for cut in 0..3 {
+            let (fit, crossed) = counter_trigger_at_bound(&state, |e| match cut {
+                0 => matches!(e, CommittedEvent::ArahboCounterInputV1 { .. }),
+                1 => matches!(e, CommittedEvent::ArahboTokenRemovedV1 { .. }),
+                _ => matches!(
+                    e,
+                    CommittedEvent::ArahboTokenCompletedV1 {
+                        token_history_index: None,
+                        ..
+                    }
+                ),
+            });
+            for branch in [&fit, &crossed] {
+                assert_eq!(branch.players[0].battlefield, state.players[0].battlefield);
+            }
+        }
         resolve_at_bound(&state, arahbo, |event| {
             matches!(event, CommittedEvent::ArahboTokenRemovedV1 { .. })
         });
