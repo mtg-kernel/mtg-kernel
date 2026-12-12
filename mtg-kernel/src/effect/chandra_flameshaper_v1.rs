@@ -985,6 +985,8 @@ pub(crate) fn record_not_resolved(
     item: &StackItem,
     countered: bool,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Chandra nonresolution selection");
     if !selected(state, item) {
         return Ok(());
     }

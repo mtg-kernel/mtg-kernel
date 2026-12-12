@@ -24176,7 +24176,9 @@ fn resume_owned_pending_effect_in_scope(
             if stop_crossed_at_v1(state, item.source) {
                 return crate::step_bound_v1::crossed_terminal_v1(state);
             }
-            crate::source_power_activation_v1::finish(state, &item);
+            if let Err(crossed) = crate::source_power_activation_v1::finish(state, &item) {
+                return Some(crossed.settle_decision_at(state, Some(item.source)));
+            }
             crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             let finished = if let Some(owner) = inspiration_owner.as_ref() {
                 effect::finish_owned_inspiration_resolution(
@@ -30998,10 +31000,8 @@ fn counter_stack_item_in_zone(
         &item,
         effect::FrenziedGoblinOutcomeV1::Countered,
     )?;
-    effect::kaito_cunning_v75::record_not_resolved(state, &item, true)?;
-    effect::chandra_flameshaper_v1::record_not_resolved(state, &item, true)?;
-    crate::source_power_activation_v1::finish(state, &item);
-    crate::step_bound_v1::crossed_v1(state)?;
+    record_unresolved_loyalty_v1(state, &item, true)?;
+    crate::source_power_activation_v1::finish(state, &item)?;
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     crate::authority_of_the_consuls_v1::record_countered(state, &item);
     crate::step_bound_v1::crossed_v1(state)?;
@@ -31038,6 +31038,9 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
     #[cfg(feature = "eternal-fixtures")]
     retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
+    if stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
         return Ok(());
@@ -31116,13 +31119,26 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
     effect::genesis_wave_v1::finish_terminal(state, genesis_terminal, destination)
 }
 
+// Both countering and losing the last legal target end an activation.
+// Stop before checking another owner's history when either receipt crosses.
+fn record_unresolved_loyalty_v1(
+    state: &mut GameState,
+    item: &StackItem,
+    countered: bool,
+) -> Result<(), StopV1> {
+    effect::kaito_cunning_v75::record_not_resolved(state, item, countered)?;
+    step_bound_v1::crossed_v1(state)?;
+    effect::chandra_flameshaper_v1::record_not_resolved(state, item, countered)?;
+    step_bound_v1::crossed_v1(state)?;
+    Ok(())
+}
+
 /// A spell countered by the rules for having no legal targets performs none
 /// of its resolution effects. In particular, an Omen or Adventure card goes
 /// to the graveyard here rather than applying its successful post-resolution
 /// departure (library shuffle, or exile-with-permission).
 fn finish_failed_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
-    effect::kaito_cunning_v75::record_not_resolved(state, item, false)?;
-    effect::chandra_flameshaper_v1::record_not_resolved(state, item, false)?;
+    record_unresolved_loyalty_v1(state, item, false).map_err(StopV1::into_native_v1)?;
     if item.kind == StackItemKind::Spell && item.v4.cast_method == Some(CastMethodV4::Omen) {
         let departure = plan_spell_departure(state, item, Zone::Graveyard)?;
         return apply_spell_departure(state, departure);
@@ -31487,6 +31503,26 @@ fn keep_spell_on_stack_until_resolved(state: &mut GameState, item: StackItem) {
     if item.v4.source_contract.is_some() {
         state.stack.push(item);
     }
+}
+
+// A completion receipt can itself be the last step. Do not consult another
+// ability, release a color capture or resume a discard after that charge.
+fn finish_resolved_ability_hooks_v1(
+    state: &mut GameState,
+    item: &StackItem,
+) -> step_bound_v1::ChargeV1 {
+    crate::banishing_light_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::source_power_activation_v1::finish(state, item)?;
+    crate::librarian_activation_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::authority_of_the_consuls_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::cerberus_capture_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
+    crate::wildwood_capture_v1::close(state, item, false);
+    step_bound_v1::crossed_v1(state)
 }
 
 // An atomic ability has already left the stack. A step overrun ends its
@@ -32434,13 +32470,15 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             return ResolutionProgress::Complete;
         }
-        if effect::frenzied_goblin_resolution_v1::complete_unstarted(
+        if let Err(stop) = effect::frenzied_goblin_resolution_v1::complete_unstarted(
             state,
             &item,
             effect::FrenziedGoblinOutcomeV1::NoLegalTarget,
-        )
-        .is_err()
-        {
+        ) {
+            if let StopV1::Crossed(crossed) = stop {
+                crossed.settle_at(state, item.source);
+                return ResolutionProgress::Suspended;
+            }
             state.stack.push(item.clone());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
@@ -32469,6 +32507,9 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             return ResolutionProgress::Suspended;
         }
         crate::banishing_light_v1::finish(state, &item);
+        if stop_crossed_resolution_v1(state, &item) {
+            return ResolutionProgress::Suspended;
+        }
         if crate::fixed_source_damage_v3::record_removed(
             state,
             fixed_removal_owner,
@@ -32483,7 +32524,10 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         if stop_crossed_resolution_v1(state, &item) {
             return ResolutionProgress::Suspended;
         }
-        crate::source_power_activation_v1::finish(state, &item);
+        if let Err(crossed) = crate::source_power_activation_v1::finish(state, &item) {
+            crossed.settle_at(state, item.source);
+            return ResolutionProgress::Suspended;
+        }
         crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
         return ResolutionProgress::Complete;
     }
@@ -32658,13 +32702,10 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             #[cfg(feature = "eternal-fixtures")]
             retire_storm_targets_v1(state, &item);
-            crate::banishing_light_v1::finish(state, &item);
-            crate::source_power_activation_v1::finish(state, &item);
-            crate::librarian_activation_v1::finish(state, &item);
-            crate::authority_of_the_consuls_v1::finish(state, &item);
-            crate::cerberus_capture_v1::finish(state, &item);
-            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
-            crate::wildwood_capture_v1::close(state, &item, false);
+            if let Err(crossed) = finish_resolved_ability_hooks_v1(state, &item) {
+                crossed.settle_at(state, item.source);
+                return ResolutionProgress::Suspended;
+            }
             keep_ability_on_stack_until_discarded(state, &item);
         }
         return progress;
