@@ -1131,14 +1131,20 @@ pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             crate::engine::attempt_untap(state, creature);
-            crate::effect::execute(
+            // An untap can cross the bound even when it succeeds. The
+            // keyword grant checks that charge before changing the creature.
+            if crate::effect::try_execute_v1(
                 &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                     object: ObjectRef::Target(0),
                     keyword: Keywords(Keywords::REACH.0 | Keywords::HEXPROOF.0),
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.objects.get(creature).zone != Zone::Battlefield {
                 return;
             }

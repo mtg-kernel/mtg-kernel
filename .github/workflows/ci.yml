@@ -796,6 +796,9 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+          # Check that countering a spell, accepting a draw count or revealing
+          # a card cannot start another effect after the step bound.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::t17_r15_c1_tests::arcane_denial_ engine::t17_r16_h2_tests::ad_nauseam_
           # Check an effect payment above the ordinary pool limit.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
           # Reuse the Eternal library binary for Storm restore, replay,

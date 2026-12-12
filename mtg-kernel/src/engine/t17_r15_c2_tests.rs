@@ -774,8 +774,7 @@ mod limited {
         }
     }
 
-    #[test]
-    fn fishing_pole_crossing_stops_before_later_capture_dispatch() {
+    fn tapped_creature_with_fishing_poles() -> (GameState, ObjectId, [ObjectId; 2]) {
         let mut state = world();
         let host = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
         let poles = [
@@ -802,6 +801,53 @@ mod limited {
             assert_eq!(state.objects.get(pole).v4.attached_to.unwrap().object, host);
         }
         issue_and_step_for_test(&mut state, Action::ActivateManaAbility(host)).unwrap();
+        (state, host, poles)
+    }
+
+    #[test]
+    fn legolas_untap_crossing_stops_before_granting_reflexes() {
+        // The two cards live in separate catalogs. Drive the real effect
+        // directly against a metered untap, without adding a card to FDN.
+        let (state, host, poles) = tapped_creature_with_fishing_poles();
+        let source = poles[0];
+        let mut ctx = ExecCtx::no_targets(source, P0);
+        let target = Target::Object(host);
+        ctx.targets.push(target);
+        ctx.target_contracts
+            .push(StackTargetContractV4::capture(&state, target));
+        let op = crate::eternal_legacy_e9a_v1::legolas_quick_reflexes();
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            source,
+            |state| effect::try_execute_v1(&op, &ctx, state),
+            |event| {
+                matches!(event, CommittedEvent::FishingPoleJournalV39 { journal }
+                if matches!(journal.as_ref(), JournalV39::Untapped { host: source, .. }
+                    if source.source == host))
+            },
+        );
+        completed.unwrap();
+        assert!(stopped.is_err());
+        assert!(!fit.objects.get(host).tapped);
+        assert!(!crossed.objects.get(host).tapped);
+        for keyword in [Keywords::REACH, Keywords::HEXPROOF] {
+            assert!(has_effective_keyword(&fit, host, keyword));
+            assert!(!has_effective_keyword(&crossed, host, keyword));
+        }
+        assert_eq!(
+            crate::eternal_legacy_e9a_v1::read_state(&fit)
+                .unwrap()
+                .reflexes
+                .len(),
+            1
+        );
+        assert!(crate::eternal_legacy_e9a_v1::read_state(&crossed)
+            .is_none_or(|e9a| e9a.reflexes.is_empty()));
+    }
+
+    #[test]
+    fn fishing_pole_crossing_stops_before_later_capture_dispatch() {
+        let (mut state, host, poles) = tapped_creature_with_fishing_poles();
         pass_to_step_end(&mut state, P1, Step::End);
         let capture = |event: &CommittedEvent| {
             matches!(event, CommittedEvent::FishingPoleJournalV39 { journal }

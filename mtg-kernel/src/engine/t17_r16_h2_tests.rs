@@ -167,6 +167,77 @@ fn improvised_act_discard_crossing_stops_before_the_draw_frame() {
 
 #[cfg(feature = "eternal-fixtures")]
 #[test]
+fn ad_nauseam_crossings_stop_before_the_next_reveal_offer() {
+    let mut state = world();
+    let spell = put(&mut state, P0, "Ad Nauseam", Zone::Hand);
+    let top = put(&mut state, P0, "Lightning Bolt", Zone::Library);
+    state.players[P0.index()].library.rotate_right(1);
+    assert_eq!(state.players[P0.index()].library[0], top);
+    state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 5;
+    issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let item = state.stack.pop().unwrap();
+    assert_eq!(item.source, spell);
+    let ctx = resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+    let continuation = EffectContinuation {
+        resolving_item: item,
+        ctx,
+        frames: Vec::new(),
+        choice: None,
+        answered_choice_guard: None,
+    };
+    let definition = &card_def::CARD_DEFS[state.objects.get(spell).card_def as usize];
+    let Some(EffectOp::StandardV1(StandardOpV1::EternalV1(op))) = (definition.spell_effect)()
+    else {
+        panic!("Ad Nauseam must use the Eternal reveal leaf");
+    };
+    for on_loss in [false, true] {
+        let ((fit, (completed, frames)), (crossed, (stopped, interrupted))) = at_bound(
+            &state,
+            spell,
+            |state| {
+                let mut pending = continuation.clone();
+                let result = e3::drive(state, &mut pending, &op, Vec::new());
+                (result, pending.frames)
+            },
+            |event| {
+                if on_loss {
+                    matches!(
+                        event,
+                        CommittedEvent::LifeLoss {
+                            player: P0,
+                            amount: 1
+                        }
+                    )
+                } else {
+                    moved(event, top, Zone::Library, Zone::Hand)
+                }
+            },
+        );
+        assert!(!completed.unwrap());
+        assert_eq!(fit.players[P0.index()].life, 19);
+        assert!(matches!(
+            frames.as_slice(),
+            [EffectFrame::Program {
+                op: EffectOp::Choice { .. },
+                ..
+            }]
+        ));
+        assert!(stopped.is_err());
+        assert!(interrupted.is_empty());
+        assert_eq!(crossed.objects.get(top).zone, Zone::Hand);
+        assert_eq!(
+            crossed.players[P0.index()].life,
+            if on_loss { 19 } else { 20 }
+        );
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
 fn erode_destroy_crossing_stops_before_the_search_frame() {
     let mut state = world();
     let erode = put(&mut state, P0, "Erode", Zone::Hand);

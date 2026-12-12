@@ -5174,6 +5174,9 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                         }
                         return Err(err);
                     }
+                    // The Denial answer itself is a charged history event.
+                    // Keep a crossing answer without scheduling its draw.
+                    crate::step_bound_v1::crossed_native_v1(state)?;
                     path.push(option_index);
                     if matches!(
                         pending.resolving_item.inline_effect,
@@ -5189,6 +5192,9 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                         crate::eternal_cards_v1::owned_draws_v1::staged::enter_generated(
                             state, &pending, &path, player,
                         );
+                        // A copied Denial can instead charge the generated
+                        // draw receipt when a replacement is available.
+                        crate::step_bound_v1::crossed_native_v1(state)?;
                     }
                     if let Some(continuation) = state.engine.pending_effect.as_mut() {
                         continuation

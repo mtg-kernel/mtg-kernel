@@ -820,6 +820,58 @@ fn arcane_denial_paid_receipt_crossing_stops_the_cast_dispatch() {
     assert_eq!(crossed.objects.get(denial).zone, Zone::Stack);
 }
 
+fn arcane_denial_copy_before_resolution() -> (GameState, ObjectId, ObjectId) {
+    let mut state = world();
+    let chandra = put(&mut state, P1, "Chandra, Hope's Beacon", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(chandra, Zone::Battlefield),
+    );
+    let (_, target) = arcane_denial_offer(&mut state);
+    let Target::Object(bolt) = target else {
+        unreachable!()
+    };
+    step(&mut state, Action::ChooseTarget(target)).unwrap();
+    expect_effect_target(&mut state, chandra, bolt, 0);
+    step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
+    pass_until(&mut state, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.engine.priority_passes.contains(&true)
+            && state
+                .stack
+                .last()
+                .is_some_and(|row| row.is_copy && row.targets == [target])
+    });
+    let copy = state.stack.last().unwrap().source;
+    (state, copy, bolt)
+}
+
+#[test]
+fn arcane_denial_copy_crossing_stops_before_delayed_draws() {
+    let (state, copy, bolt) = arcane_denial_copy_before_resolution();
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        copy,
+        |state| answer_and_advance(state, Action::Pass),
+        |event| move_receipt(event, bolt, Zone::Stack, Zone::Graveyard),
+    );
+    let draws = &fit.eternal_v1.as_ref().unwrap().e9b.denial_draws;
+    assert_eq!(draws.len(), 1);
+    assert_eq!(
+        (draws[0].card, draws[0].controller, draws[0].player),
+        (copy, P1, P0)
+    );
+    assert_eq!(stopped, bound_halt(copy));
+    assert_eq!(crossed.objects.get(bolt).zone, Zone::Graveyard);
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .e9b
+        .denial_draws
+        .is_empty());
+}
+
 #[test]
 fn standstill_crossings_stop_before_the_sacrifice_tail() {
     let mut state = world();
@@ -967,6 +1019,84 @@ fn arcane_denial_publication_crossing_stops_later_observers() {
             .count(),
         1
     );
+}
+
+fn check_denial_draw_frame(
+    mut state: GameState,
+    denial: ObjectId,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) {
+    pass_before_next_upkeep(&mut state);
+    step(&mut state, Action::Pass).unwrap();
+    let Decision::OrderTriggers { pending, .. } = advance_until_decision(&mut state) else {
+        panic!("Denial must queue both draws");
+    };
+    assert_eq!(pending.len(), 2);
+    let optional = pending
+        .iter()
+        .position(|row| {
+            matches!(
+                row.effect,
+                EffectOp::Choice { .. }
+                    | EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
+                        crate::eternal_cards_v1::EternalOpV1::E9bV1(
+                            crate::eternal_e9b_v1::E9bOpV1::DenialMayDrawV1 { .. }
+                        )
+                    ))
+            )
+        })
+        .unwrap();
+    step(
+        &mut state,
+        Action::OrderTriggers(vec![1 - optional, optional]),
+    )
+    .unwrap();
+    pass_until(&mut state, |_, decision| {
+        matches!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: P0,
+                option_count: 3,
+                source
+            } if *source == denial
+        )
+    });
+    let ((fit, ()), (crossed, ())) = at_bound(
+        &state,
+        denial,
+        |state| step(state, Action::ChooseEffectOption(2)).unwrap(),
+        receipt,
+    );
+    assert_eq!(fit.engine.pending_effect.as_ref().unwrap().frames.len(), 1);
+    let interrupted = crossed.engine.pending_effect.as_ref().unwrap();
+    assert!(interrupted.choice.is_none());
+    assert!(interrupted.frames.is_empty());
+}
+
+#[test]
+fn arcane_denial_answer_crossing_stops_before_the_draw_frame() {
+    let mut state = world();
+    let (denial, target) = arcane_denial_offer(&mut state);
+    step(&mut state, Action::ChooseTarget(target)).unwrap();
+    check_denial_draw_frame(state, denial, |event| {
+        matches!(
+            journal(event),
+            Some(JournalV1::DenialV1(denial::JournalV1::Answered {
+                count: 2,
+                ..
+            }))
+        )
+    });
+}
+
+#[test]
+fn arcane_denial_copy_crossing_stops_at_the_generated_draw_receipt() {
+    let (mut state, copy, _) = arcane_denial_copy_before_resolution();
+    step(&mut state, Action::Pass).unwrap();
+    put(&mut state, P0, "Golgari Thug", Zone::Graveyard);
+    check_denial_draw_frame(state, copy, |event| {
+        matches!(journal(event), Some(JournalV1::GeneratedDrawV1 { .. }))
+    });
 }
 
 #[test]

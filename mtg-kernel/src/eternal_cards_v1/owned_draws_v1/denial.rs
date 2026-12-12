@@ -18,6 +18,7 @@ use crate::state::{
     AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackSourceContractV4,
     StackStateV4, StackTargetContractV4, Zone,
 };
+use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -343,7 +344,7 @@ pub(crate) fn resolve(
     state: &mut GameState,
     pending: &EffectContinuation,
     path: &[u16],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     if !path.is_empty()
         || !pending.frames.is_empty()
         || state
@@ -363,7 +364,7 @@ pub(crate) fn resolve(
         {
             return Err("Denial copy lacks its native source".into());
         }
-        e9b::resolve_denial_legacy(&pending.ctx, state);
+        e9b::resolve_denial_legacy(&pending.ctx, state)?;
         return Ok(());
     }
     let (paid_at, source) = paid(state, pending).ok_or("Denial lacks its actual paid spell")?;
@@ -406,8 +407,7 @@ pub(crate) fn resolve(
             turn,
         },
     );
-    crate::engine::counter_stack_item_by_id(state, target_item)
-        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+    crate::engine::counter_stack_item_by_id(state, target_item)?
         .ok_or("Denial target disappeared before counter")?;
     note(
         state,
