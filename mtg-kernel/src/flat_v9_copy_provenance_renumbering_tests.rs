@@ -16589,6 +16589,54 @@ fn r10a_arbor_facts_v1(
     ))
 }
 
+/// Put Guide in with Flash and sacrifice it. Stop with the targeted
+/// trigger on top of the waiting spell or Aura trigger.
+fn r10_flash_guide_v1(
+    game: &mut GameState,
+    owner: PlayerId,
+    waiting: ObjectId,
+    flash: ObjectId,
+    guide: ObjectId,
+    target: ObjectId,
+) {
+    cast_v1(game, flash, &[]);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.iter().any(|item| item.source == waiting)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == guide
+                        && item.controller == owner
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        && item.targets == [Target::Object(target)]
+                })
+        },
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                ..
+            } if *source == flash && legal_targets.contains(&Target::Object(guide)) => {
+                Some(Action::ChooseEffectTarget(Target::Object(guide)))
+            }
+            Decision::ChooseEffectOption { source, .. } if *source == flash => {
+                Some(Action::ChooseEffectOption(1))
+            }
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == guide && legal_targets.contains(&Target::Object(target)) => {
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(guide).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(flash).zone, Zone::Graveyard);
+}
+
 /// Flash puts Karmic Guide above a zero-value Reanimate and sacrifices
 /// it. The Guide can still return the Arbor itself, in which case the
 /// paid copy is already made when Reanimate leaves the stack. If the
@@ -16639,42 +16687,7 @@ fn flat_v9_round10_eternal_guide_above_zero_value_return() {
             },
             |_, _| None,
         );
-        cast_v1(&mut game, flash, &[]);
-        run_until_v1(
-            &mut game,
-            |state, decision| {
-                matches!(decision, Decision::CastSpellOrPass { .. })
-                    && state.stack.iter().any(|item| item.source == reanimate)
-                    && state.stack.last().is_some_and(|item| {
-                        item.source == guide
-                            && item.controller == owner
-                            && item.kind == crate::state::StackItemKind::TriggeredAbility
-                            && item.targets == [Target::Object(target)]
-                    })
-            },
-            |_, decision| match decision {
-                Decision::ChooseEffectTargets {
-                    source,
-                    legal_targets,
-                    ..
-                } if *source == flash && legal_targets.contains(&Target::Object(guide)) => {
-                    Some(Action::ChooseEffectTarget(Target::Object(guide)))
-                }
-                Decision::ChooseEffectOption { source, .. } if *source == flash => {
-                    Some(Action::ChooseEffectOption(1))
-                }
-                Decision::ChooseTargets {
-                    spell,
-                    legal_targets,
-                    ..
-                } if *spell == guide && legal_targets.contains(&Target::Object(target)) => {
-                    Some(Action::ChooseTarget(Target::Object(target)))
-                }
-                _ => None,
-            },
-        );
-        assert_eq!(game.objects.get(guide).zone, Zone::Graveyard);
-        assert_eq!(game.objects.get(flash).zone, Zone::Graveyard);
+        r10_flash_guide_v1(&mut game, owner, reanimate, flash, guide, target);
         assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
         add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         settle_choosing_v1(&mut game, None);
@@ -16714,6 +16727,160 @@ fn flat_v9_round10_eternal_guide_above_zero_value_return() {
         finished_verdicts_v1(
             &mut wrong,
             label,
+            &reanimated_v1(&game, actor, paid),
+            &[("unexplained Insect", &|state: &GameState| {
+                let mut altered = state.clone();
+                let insect = crate::card_def::card_id_by_name(
+                    crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN,
+                )
+                .unwrap();
+                crate::event::propose_and_commit(
+                    &mut altered,
+                    crate::event::ProposedEvent::create_token(insect, actor),
+                );
+                altered
+            })],
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The Guide's target cannot explain an extra landfall when Stifle
+/// counters its trigger. Check both a spell that resolves after Stifle
+/// and a surviving Aura bound to the Arbor. Without Stifle, Guide can
+/// really return its controller's Arbor before the Aura's trigger.
+#[test]
+fn flat_v9_round10_eternal_stifled_guide_before_arbor() {
+    let actor = PlayerId::P0;
+    let caster = actor.opponent();
+    let main = |game: &GameState, decision: &Decision, player: PlayerId| {
+        game.active_player == player
+            && game.step == Step::Main1
+            && idle_v1(game, decision)
+            && matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+    };
+    let mut wrong = Vec::new();
+    for (name, aura, stifled) in [
+        ("Guide stifled before Reanimate", false, true),
+        ("Guide stifled before Animate Dead", true, true),
+        ("Guide returned Arbor before Animate Dead", true, false),
+    ] {
+        let mut game = ready_v1(actor);
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(nantuko));
+        act_v1(&mut game, Action::ChooseSpellMode(1));
+        settle_choosing_v1(&mut game, Some(elves));
+        if stifled {
+            springheart_landfall_v1(&mut game, actor, false);
+        }
+        run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+        let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Graveyard);
+        let target = if stifled {
+            put(&mut game, actor, "Gurmag Angler", Zone::Graveyard)
+        } else {
+            arbor
+        };
+        let flash = put(&mut game, actor, "Flash", Zone::Hand);
+        let guide = put(&mut game, actor, "Karmic Guide", Zone::Hand);
+        let spell = if aura { "Animate Dead" } else { "Reanimate" };
+        let waiting = put(&mut game, caster, spell, Zone::Hand);
+        add_mana_v1(&mut game, caster, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut game, waiting, &[Target::Object(arbor)]);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        run_until_v1(
+            &mut game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && state.stack.last().is_some_and(|item| {
+                        item.source == waiting
+                            && (!aura || item.kind == crate::state::StackItemKind::TriggeredAbility)
+                    })
+            },
+            |_, _| None,
+        );
+        r10_flash_guide_v1(&mut game, actor, waiting, flash, guide, target);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        let trigger = game.stack.last().unwrap().v4.stack_item_id;
+        let counter = if stifled {
+            let stifle = put(&mut game, caster, "Stifle", Zone::Hand);
+            add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state
+                            .stack
+                            .last()
+                            .is_some_and(|item| item.v4.stack_item_id == trigger)
+                },
+                |_, _| None,
+            );
+            cast_v1(&mut game, stifle, &[Target::StackItem(trigger)]);
+            assert!(game.stack.iter().any(|item| {
+                item.source == stifle && item.targets == [Target::StackItem(trigger)]
+            }));
+            Some(stifle)
+        } else {
+            add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            None
+        };
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(arbor).controller,
+            if stifled { caster } else { actor }
+        );
+        let moves = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len());
+        let entry = moves(arbor)[0];
+        if let Some(stifle) = counter {
+            assert_eq!(game.objects.get(target).zone, Zone::Graveyard);
+            assert!(moves(flash)[0] < moves(stifle)[0] && moves(stifle)[0] < entry);
+        }
+        if aura {
+            let link = |object| crate::state::ObjectLinkV4 {
+                object,
+                zone_change_count: game.objects.get(object).zone_change_count,
+            };
+            let pair = (link(waiting), link(arbor));
+            assert_eq!(
+                game.eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .e7a
+                    .animated
+                    .contains(&pair),
+                stifled
+            );
+            assert_eq!(
+                game.objects.get(waiting).v4.attached_to,
+                stifled.then_some(link(arbor))
+            );
+            assert_eq!(
+                game.objects.get(waiting).zone,
+                if stifled {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                }
+            );
+        } else {
+            let end = moves(waiting)[0];
+            assert!(entry < end);
+            assert!(!game.engine.event_history[entry + 1..end]
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::CreateToken { .. })));
+        }
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, created)] = receipts.as_slice() else {
+            panic!("one paid copy: {receipts:?}");
+        };
+        assert_eq!(created < entry, stifled);
+        run_until_v1(&mut game, |g, d| main(g, d, actor), |_, _| None);
+        finished_verdicts_v1(
+            &mut wrong,
+            name,
             &reanimated_v1(&game, actor, paid),
             &[("unexplained Insect", &|state: &GameState| {
                 let mut altered = state.clone();
