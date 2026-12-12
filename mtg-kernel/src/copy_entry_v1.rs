@@ -5677,7 +5677,9 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// trigger), so any other record (another card's, another generation's, one
 /// with no card) or none shows that its trigger did not return `object`.
 /// Once it has left, the record can be gone legitimately, and the reading
-/// below stands.
+/// below stands. That pair also rules out a different creature card's
+/// return in between as the one that spent the trigger (rulings
+/// 1416-1425); every other check on the trigger still applies.
 ///
 /// A possible target of the trigger lost in between (rulings 1383-1393),
 /// or a completed ability counter (rulings 1394-1405), never proves the
@@ -5773,14 +5775,15 @@ fn entry_trigger_return_controllers_v1(
         {
             continue;
         }
-        let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry) else {
-            continue;
-        };
         let aura = ObjectLinkV4 {
             object: receipt.spell,
             zone_change_count: since,
         };
-        if entrant.is_some_and(|entrant| records.contains(&(aura, Some(entrant)))) {
+        let bound = entrant.is_some_and(|entrant| records.contains(&(aura, Some(entrant))));
+        let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry, bound) else {
+            continue;
+        };
+        if bound {
             return Some((vec![receipt.controller], true));
         }
         if crate::state::battlefield_incarnation_holds(state, aura) {
@@ -5876,7 +5879,10 @@ fn departed_with_entry_return_v1(
 /// countered ability was this trigger's), and None when it cannot have
 /// waited unspent:
 /// - No creature card in a graveyard at `entered` left it at that
-///   generation for the battlefield (possibly this trigger's one return).
+///   generation for the battlefield (possibly this trigger's one return),
+///   unless `bound`: the engine's record pairing this Necromancy
+///   incarnation with `object`'s entering incarnation shows that a
+///   different card's return did not spend the trigger (rulings 1416-1425).
 ///   One that left it for another zone is a possible lost target.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
@@ -5894,6 +5900,7 @@ fn unspent_entry_trigger_v1(
     entered: usize,
     object: ObjectId,
     entry: usize,
+    bound: bool,
 ) -> Option<bool> {
     let history = &state.engine.event_history;
     // Spells cast after the entry still on the stack, each with its cast and
@@ -5949,10 +5956,11 @@ fn unspent_entry_trigger_v1(
                         zone_and_zcc_at(state, *moved, entered) == Some(before)
                     })
                 {
-                    if *to == Zone::Battlefield {
+                    if *to != Zone::Battlefield {
+                        possibly_spent = true;
+                    } else if !bound || *moved == object {
                         return None;
                     }
-                    possibly_spent = true;
                 }
             }
             CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
