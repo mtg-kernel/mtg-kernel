@@ -23871,6 +23871,43 @@ fn flat_v9_round12i_eternal_paid_token_identity() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// The token actually selected by Metamorph must not take the physical
+/// donor path even when it copied an ordinary, unprototyped Golem.
+#[test]
+fn flat_v9_round14b_eternal_selected_paid_token_identity() {
+    let actor = PlayerId::P0;
+    let (copy, _, first, _) = r12a_golem_copies_v1(actor, false);
+    let game = copy.as_ref().expect("the first paid Golem was copied");
+    let at = r12a_created_at_v1(game, first).expect("selected token creation");
+    assert!(matches!(
+        game.engine.event_history.get(at),
+        Some(CommittedEvent::CreateToken { object, .. }) if *object == first
+    ));
+    let departed = r12a_cast_down_v1(game, actor, first).expect("selected token destroyed");
+    let mut wrong = Vec::new();
+    for (name, state) in [("live", game), ("departed", &departed)] {
+        assert!(state.objects.get(first).v4.is_token);
+        verdict_v1(&mut wrong, &format!("selected {name}"), state, false);
+        let mut changed = state.clone();
+        changed.objects.get_mut(first).v4.is_token = false;
+        verdict_v1(
+            &mut wrong,
+            &format!("selected {name} flag lost"),
+            &changed,
+            true,
+        );
+        changed.objects.get_mut(first).v4.is_token = true;
+        verdict_v1(
+            &mut wrong,
+            &format!("selected {name} restored"),
+            &changed,
+            false,
+        );
+    }
+    finished_b21_verdict_v1(&mut wrong, "selected paid Golem", actor, &copy);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Vision Charm hides the token through the opponent's untap. The copy and
 /// its original prototype status must still agree at the next visible turn.
 #[test]
