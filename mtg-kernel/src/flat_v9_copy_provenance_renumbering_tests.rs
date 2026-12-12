@@ -10355,3 +10355,663 @@ fn flat_v9_round9b_eternal_animate_dead_landfall() {
     finished_b21_verdict_v1(&mut wrong, "animate dead 4: under B21", actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Rulings 1229-1241: the two graveyard returns of the opponent's Phantasmal
+/// Image under the actor's control, by Reanimate (`r9_borrowed_image_v1`)
+/// and by Animate Dead's trigger (`r9b_animated_image_v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R9eReturnV1 {
+    Reanimate,
+    AnimateDead,
+}
+
+/// Rulings 1229-1241: the variant name of the history row at `at`.
+fn r9e_row_name_v1(game: &GameState, at: usize) -> String {
+    match serde_json::to_value(game.engine.event_history.get(at).unwrap()) {
+        Ok(serde_json::Value::Object(map)) => map.keys().next().cloned().unwrap_or_default(),
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+/// Rulings 1229-1241: whether `event` could stand for another return, cast
+/// or resolution between a return's evidence and the entry it explains: a
+/// move onto the battlefield or off the stack, a published or bare cast, or
+/// a copy-producer publication.
+fn r9e_interferes_v1(event: Option<&CommittedEvent>) -> bool {
+    matches!(
+        event,
+        Some(
+            CommittedEvent::ZoneChange {
+                to: Zone::Battlefield,
+                ..
+            } | CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                ..
+            } | CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCast { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+        )
+    )
+}
+
+/// Rulings 1229-1241: the positions in `range` of `object`'s moves.
+fn r9e_moves_v1(game: &GameState, object: ObjectId, range: std::ops::Range<usize>) -> Vec<usize> {
+    range
+        .filter(|&at| {
+            matches!(
+                game.engine.event_history.get(at),
+                Some(CommittedEvent::ZoneChange { object: moved, .. }) if *moved == object
+            )
+        })
+        .collect()
+}
+
+/// Rulings 1229-1241: the facts of `image`'s graveyard return by `route` in
+/// `game` (its one battlefield entry, the Image departed since), read from
+/// the actual history: the position of the return's evidence row
+/// (Reanimate's life loss, Animate Dead's trigger publication) and a
+/// summary, or the first fact that differs.
+/// - The entry, from the opponent's graveyard with its `controller_before`
+///   the opponent. No `Targeted` row before it names the Image or has the
+///   returning spell's identity: an ordinary graveyard target writes none
+///   (`engine.rs`: only battlefield targets and Zul Ashur's graveyard ones).
+/// - Reanimate: one published cast by `actor`, no move of the spell from
+///   the cast to the entry (it is on the stack there), the spell's own next
+///   move from the stack to the graveyard, and between the entry and that
+///   move `actor`'s one life loss, of the Image's printed mana value, with
+///   no other entry, move off the stack, cast or copy-producer publication.
+/// - Animate Dead: one published cast by `actor`, the Aura's first move
+///   after it, from the stack to the battlefield, before the entry and its
+///   next one after it (the Aura there at the return), its trigger's one
+///   publication between, with that entry as evidence, the Aura as source
+///   and `actor` as controller, and nothing of those kinds between that
+///   publication and the entry.
+/// - The Image's one move after the entry, from the battlefield to the
+///   graveyard under `actor`; today it is in the graveyard, its owner's,
+///   under its owner.
+fn r9e_return_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    image: ObjectId,
+    route: R9eReturnV1,
+) -> Result<(usize, String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let entries = battlefield_entries_v1(game, image);
+    let &[entry] = entries.as_slice() else {
+        return Err(format!("the Image's battlefield entries {entries:?}"));
+    };
+    if !matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+            if *controller_before == opponent
+    ) {
+        return Err(format!(
+            "the Image's entry at {entry}: {:?}",
+            history.get(entry)
+        ));
+    }
+    let printing = crate::card_def::card_id_by_name(match route {
+        R9eReturnV1::Reanimate => "Reanimate",
+        R9eReturnV1::AnimateDead => "Animate Dead",
+    })
+    .unwrap();
+    let casts: Vec<(usize, crate::cast_identity_v1::ReceiptV1)> = (0..entry)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if game.objects.get(receipt.spell).card_def == printing =>
+            {
+                Some((at, *receipt))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(cast_at, receipt)] = casts.as_slice() else {
+        return Err(format!("the returning spell's published casts {casts:?}"));
+    };
+    if receipt.controller != actor {
+        return Err(format!(
+            "the returning spell's caster {:?}",
+            receipt.controller
+        ));
+    }
+    let marks: Vec<usize> = (0..entry)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::Targeted { target, targeting_stack_item, .. })
+                    if *target == image || *targeting_stack_item == receipt.stack_item_id
+            )
+        })
+        .collect();
+    if !marks.is_empty() {
+        return Err(format!(
+            "Targeted rows naming the Image or of the spell's identity before the entry: {marks:?}"
+        ));
+    }
+    let names = |range: std::ops::Range<usize>| -> Vec<String> {
+        range.map(|at| r9e_row_name_v1(game, at)).collect()
+    };
+    let interfering = |range: std::ops::Range<usize>| -> Vec<usize> {
+        range
+            .filter(|&at| r9e_interferes_v1(history.get(at)))
+            .collect()
+    };
+    let (evidence, summary) = match route {
+        R9eReturnV1::Reanimate => {
+            let spell = receipt.spell;
+            let before = r9e_moves_v1(game, spell, cast_at..entry);
+            let after = r9e_moves_v1(game, spell, entry + 1..history.len());
+            let Some(&resolved) = after.first() else {
+                return Err("the spell never left the stack".into());
+            };
+            if !before.is_empty()
+                || !matches!(
+                    history.get(resolved),
+                    Some(CommittedEvent::ZoneChange {
+                        from: Zone::Stack,
+                        to: Zone::Graveyard,
+                        ..
+                    })
+                )
+            {
+                return Err(format!(
+                    "the spell's moves {before:?} before the entry and {after:?} after it"
+                ));
+            }
+            let value = i32::from(
+                crate::card_def::CARD_DEFS[usize::from(game.objects.get(image).card_def)]
+                    .mana_value,
+            );
+            let losses: Vec<usize> = (entry + 1..resolved)
+                .filter(|&at| {
+                    matches!(
+                        history.get(at),
+                        Some(CommittedEvent::LifeLoss { player, .. }) if *player == actor
+                    )
+                })
+                .collect();
+            let others = interfering(entry + 1..resolved);
+            let &[loss] = losses.as_slice() else {
+                return Err(format!(
+                    "the actor's life losses {losses:?} between the entry and {resolved}"
+                ));
+            };
+            if value <= 0
+                || !others.is_empty()
+                || !matches!(
+                    history.get(loss),
+                    Some(CommittedEvent::LifeLoss { amount, .. }) if *amount == value
+                )
+            {
+                return Err(format!(
+                    "the life loss {:?} for the Image's mana value {value}, other rows {others:?}",
+                    history.get(loss)
+                ));
+            }
+            (
+                loss,
+                format!(
+                    "Reanimate cast at {cast_at} by {:?} (stack generation {}), on the stack at \
+                     the Image's entry at {entry}, then rows {:?}, the actor's life loss of \
+                     {value} at {loss}, the spell from the stack to the graveyard at {resolved}",
+                    receipt.controller,
+                    receipt.stack_zone_change_count,
+                    names(entry + 1..resolved)
+                ),
+            )
+        }
+        R9eReturnV1::AnimateDead => {
+            let aura = receipt.spell;
+            let moves = r9e_moves_v1(game, aura, cast_at..history.len());
+            let (Some(&aura_entry), Some(&aura_left)) = (moves.first(), moves.get(1)) else {
+                return Err(format!("the Aura's moves {moves:?}"));
+            };
+            if aura_entry >= entry
+                || aura_left <= entry
+                || !matches!(
+                    history.get(aura_entry),
+                    Some(CommittedEvent::ZoneChange {
+                        from: Zone::Stack,
+                        to: Zone::Battlefield,
+                        ..
+                    })
+                )
+            {
+                return Err(format!(
+                    "the Aura's moves {moves:?} around the Image's entry at {entry}"
+                ));
+            }
+            let publications: Vec<usize> = (aura_entry + 1..entry)
+                .filter(|&at| {
+                    matches!(
+                        history.get(at),
+                        Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                            if publication.source.source == aura
+                                && publication.evidence_at == aura_entry
+                                && publication.source.controller == actor
+                    )
+                })
+                .collect();
+            let &[published] = publications.as_slice() else {
+                return Err(format!("the Aura's trigger publications {publications:?}"));
+            };
+            let others = interfering(published + 1..entry);
+            if !others.is_empty() {
+                return Err(format!(
+                    "rows {others:?} between the publication and the entry"
+                ));
+            }
+            (
+                published,
+                format!(
+                    "Animate Dead cast at {cast_at} by {:?}, the Aura's entry at {aura_entry}, \
+                     its trigger published at {published} by the actor with that entry as \
+                     evidence, then rows {:?}, the Image's entry at {entry}, the Aura's next \
+                     move at {aura_left}",
+                    receipt.controller,
+                    names(published + 1..entry)
+                ),
+            )
+        }
+    };
+    let after = r9e_moves_v1(game, image, entry + 1..history.len());
+    let &[left] = after.as_slice() else {
+        return Err(format!("the Image's moves after its entry {after:?}"));
+    };
+    let live = game.objects.get(image);
+    if !matches!(
+        history.get(left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ) || live.zone != Zone::Graveyard
+        || live.controller != opponent
+        || live.owner != opponent
+    {
+        return Err(format!(
+            "the Image's departure at {left}: {:?}; today {:?} under {:?}, owner {:?}",
+            history.get(left),
+            live.zone,
+            live.controller,
+            live.owner
+        ));
+    }
+    Ok((
+        evidence,
+        format!(
+            "{summary}; no Targeted row naming the Image or of the spell's identity before the \
+             entry; the Image left the battlefield at {left} under the actor, today in the \
+             graveyard at generation {} under {:?}, owner {:?}",
+            live.zone_change_count, live.controller, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1229-1241: `r9e_return_facts_v1` on `game`, printed and recorded
+/// as one verdict (a diagnostic, never stopping the test, so the genuine
+/// verdicts are always reached), or a wrong "not reached" when there is no
+/// game. The position of the return's evidence row when the facts hold.
+fn r9e_facts_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &Result<GameState, String>,
+    actor: PlayerId,
+    image: ObjectId,
+    route: R9eReturnV1,
+) -> Option<usize> {
+    let (line, evidence) = match game {
+        Ok(game) => match r9e_return_facts_v1(game, actor, image, route) {
+            Ok((evidence, summary)) => (format!("ok {label}: {summary}"), Some(evidence)),
+            Err(differs) => (format!("WRONG {label}: facts differ: {differs}"), None),
+        },
+        Err(reason) => (format!("WRONG {label}: not reached: {reason}"), None),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    evidence
+}
+
+/// Rulings 1229-1241: one edit of a finished departed game at the return's
+/// evidence row: its label, the edit (given that row's position) and
+/// whether it must be refused (else it must hold: a restored positive).
+type R9eEditV1<'a> = (&'a str, &'a dyn Fn(&GameState, usize) -> GameState, bool);
+
+/// Rulings 1229-1241: each edit's verdict on `finished`, or a wrong "not
+/// reached" naming why there is no finished game, or that there is no
+/// evidence row (the facts differed).
+fn r9e_edit_verdicts_v1(
+    wrong: &mut Vec<String>,
+    finished: &Result<GameState, String>,
+    evidence: Option<usize>,
+    edits: &[R9eEditV1<'_>],
+) {
+    for &(label, apply, refuse) in edits {
+        let reason = match (finished, evidence) {
+            (Ok(game), Some(at)) => {
+                verdict_v1(wrong, label, &apply(game, at), refuse);
+                continue;
+            }
+            (Err(reason), _) => reason.clone(),
+            (Ok(_), None) => "the return's facts differ".to_string(),
+        };
+        let line = format!("WRONG {label}: not reached: {reason}");
+        println!("{line}");
+        wrong.push(line);
+    }
+}
+
+/// Rulings 1229-1241: the borrowed Image game (`r9_borrowed_image_v1`)
+/// played on as for borrowed 2: on the opponent's next turn it plays a
+/// Forest and its Wasteland makes the Image leave to its owner, then play
+/// reaches `actor`'s next main phase. A setup refusal, halt or panic is the
+/// reason there is no game.
+fn r9e_borrowed_departed_v1(
+    standing: &GameState,
+    actor: PlayerId,
+    image: ObjectId,
+    wasteland: ObjectId,
+) -> Result<GameState, String> {
+    let opponent = actor.opponent();
+    continued_v1(standing, |game| {
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let forest = put(game, opponent, "Forest", Zone::Hand);
+        act_v1(game, Action::PlayLand(forest));
+        activate_v1(game, wasteland, 0, &[Target::Object(image)]);
+        settle_choosing_v1(game, None);
+        let live = game.objects.get(image);
+        if live.zone == Zone::Battlefield || live.controller != opponent {
+            return Err(format!(
+                "setup: the Image did not leave to its owner: {:?}, {:?}",
+                live.zone, live.controller
+            ));
+        }
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        Ok(())
+    })
+}
+
+/// Rulings 1229-1241: the Animate Dead game (`r9b_animated_image_v1`, the
+/// Image sacrificed naturally) played on as for animate dead 2: the
+/// opponent plays a Forest on its turn, then play reaches `actor`'s next
+/// main phase. A setup halt or panic is the reason there is no game.
+fn r9e_animated_next_turn_v1(settled: &GameState, actor: PlayerId) -> Result<GameState, String> {
+    let opponent = actor.opponent();
+    continued_v1(settled, |game| {
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let forest = put(game, opponent, "Forest", Zone::Hand);
+        act_v1(game, Action::PlayLand(forest));
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        Ok(())
+    })
+}
+
+/// Rulings 1229-1241: `game` with the opponent's Forest entry (its land
+/// play) rewritten as a return from its graveyard, and an unexplained Green
+/// Insect token for `actor` after it: no return of the actor's explains
+/// that later land, so nothing funds the token.
+fn r9e_forest_returned_v1(game: &GameState, actor: PlayerId) -> GameState {
+    let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+    let insect =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let history = &game.engine.event_history;
+    let at = (0..history.len())
+        .rev()
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Hand,
+                    to: Zone::Battlefield,
+                    controller_before,
+                }) if *controller_before == actor.opponent()
+                    && game.objects.get(*object).card_def == forest
+            )
+        })
+        .expect("the opponent's Forest entry");
+    let mut altered = with_history_row_v1(game, at, |row| {
+        row["ZoneChange"]["from"] = serde_json::to_value(Zone::Graveyard).unwrap();
+    });
+    crate::event::propose_and_commit(
+        &mut altered,
+        crate::event::ProposedEvent::create_token(insect, actor),
+    );
+    altered
+}
+
+/// Rulings 1229-1241, the Reanimate route of the R9E stop (borrowed 2): the
+/// borrowed Image game played on as for borrowed 2
+/// (`r9e_borrowed_departed_v1`), the Image gone back to its owner.
+/// - Reanimate return facts: the actual history's entry, marker, return and
+///   departure facts (`r9e_return_facts_v1`), one diagnostic verdict that
+///   never stops the test.
+/// - Reanimate return 1: the Metamorph copying the paid copy holds:
+///   Reanimate's published cast, the Image's graveyard incarnation from that
+///   cast to the entry and the spell's resolution there (its caster's life
+///   loss of the Image's mana value, then its move off the stack) put the
+///   Image onto the battlefield under the actor's control, whatever the
+///   entry's `controller_before` and the departed card's controller now.
+/// - Reanimate return 2 and 3 (refused): that life loss replaced by an
+///   unrelated row (the spell merely on the stack at the entry), or one more
+///   than the Image's mana value (an unrelated loss).
+/// - Reanimate return 4 (refused): the opponent's later Forest entry
+///   rewritten as a return from its graveyard, with an unexplained Green
+///   Insect token for the actor: Reanimate's earlier return explains no
+///   later land.
+/// - Reanimate return 5 (held): that life loss row rewritten unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9e_eternal_reanimate_return_controller() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (standing, [image, paid, wasteland]) = r9_borrowed_image_v1(actor);
+    let departed = r9e_borrowed_departed_v1(&standing, actor, image, wasteland);
+    let loss = r9e_facts_verdict_v1(
+        &mut wrong,
+        "reanimate return facts",
+        &departed,
+        actor,
+        image,
+        R9eReturnV1::Reanimate,
+    );
+    let finished = departed.and_then(|game| reanimated_v1(&game, actor, paid));
+    finished_verdicts_v1(
+        &mut wrong,
+        "reanimate return 1: the Wasteland made the Image leave, the Metamorph copying the paid \
+         copy",
+        &finished,
+        &[],
+    );
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let more: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            let amount = row["LifeLoss"]["amount"].as_i64().unwrap();
+            row["LifeLoss"]["amount"] = (amount + 1).into();
+        })
+    };
+    let forest: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r9e_forest_returned_v1(game, actor);
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        loss,
+        &[
+            (
+                "reanimate return 2: Reanimate's life loss replaced by an unrelated row",
+                unrelated,
+                true,
+            ),
+            (
+                "reanimate return 3: Reanimate's life loss one more than the Image's mana value",
+                more,
+                true,
+            ),
+            (
+                "reanimate return 4: the opponent's Forest entry rewritten as a return from its \
+                 graveyard, with an unexplained Green Insect token for the actor",
+                forest,
+                true,
+            ),
+            (
+                "reanimate return 5: Reanimate's life loss row rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Rulings 1229-1241, the Animate Dead route of the R9E stop (animate dead
+/// 1 and 2): the Animate Dead game (`r9b_animated_image_v1`, the Image
+/// sacrificed naturally) played on as for animate dead 2
+/// (`r9e_animated_next_turn_v1`: the opponent's Forest, the actor's next
+/// turn).
+/// - Animate dead return facts: as for Reanimate (`r9e_return_facts_v1`).
+/// - Animate dead return 1: the Metamorph copying the paid copy holds: the
+///   Aura's published cast, the Image's graveyard incarnation from that
+///   cast to the entry, the Aura's entry, its trigger's publication bound to
+///   that entry, that Aura incarnation and the caster, nothing between it
+///   and the Image's entry, and the Aura still there at the entry.
+/// - Animate dead return 2 and 3 (refused): the trigger's publication
+///   naming the row before the Aura's entry as its evidence (stale), or
+///   under the opponent's control (a contradicting controller).
+/// - Animate dead return 4 (refused): as reanimate return 4.
+/// - Animate dead return 5 (held): the trigger's publication rewritten
+///   unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9e_eternal_animate_dead_return_controller() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let image_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE).unwrap();
+    let (settled, paid) = r9b_animated_image_v1(actor);
+    let images: Vec<ObjectId> = settled
+        .objects
+        .iter()
+        .filter(|(_, live)| live.card_def == image_def && live.owner == opponent)
+        .map(|(id, _)| id)
+        .collect();
+    let &[image] = images.as_slice() else {
+        panic!("setup: the opponent's one Phantasmal Image: {images:?}");
+    };
+    let next_turn = r9e_animated_next_turn_v1(&settled, actor);
+    let published = r9e_facts_verdict_v1(
+        &mut wrong,
+        "animate dead return facts",
+        &next_turn,
+        actor,
+        image,
+        R9eReturnV1::AnimateDead,
+    );
+    let finished = next_turn.and_then(|game| reanimated_v1(&game, actor, paid));
+    finished_verdicts_v1(
+        &mut wrong,
+        "animate dead return 1: the Image sacrificed naturally and the opponent played a Forest, \
+         the Metamorph copying the paid copy on the actor's next turn",
+        &finished,
+        &[],
+    );
+    let stale: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            let evidence = &mut row["CopyProducerAbilityPublishedV1"]["publication"]["evidence_at"];
+            let aura_entry = evidence.as_u64().unwrap();
+            *evidence = (aura_entry - 1).into();
+        })
+    };
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let forest: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, _: usize| r9e_forest_returned_v1(game, actor);
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        published,
+        &[
+            (
+                "animate dead return 2: the trigger's publication naming the row before the \
+                 Aura's entry as its evidence",
+                stale,
+                true,
+            ),
+            (
+                "animate dead return 3: the trigger's publication under the opponent's control",
+                opposing,
+                true,
+            ),
+            (
+                "animate dead return 4: the opponent's Forest entry rewritten as a return from \
+                 its graveyard, with an unexplained Green Insect token for the actor",
+                forest,
+                true,
+            ),
+            (
+                "animate dead return 5: the trigger's publication rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
