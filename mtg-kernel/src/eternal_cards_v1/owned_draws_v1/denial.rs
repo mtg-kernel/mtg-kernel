@@ -259,7 +259,7 @@ fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, Stack
 }
 /// Only the native control and retarget mutation endpoints call this, with
 /// their pre-mutation row. A caller-authored continuation cannot renew payment.
-pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), String> {
+pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), StopV1> {
     if before.is_copy || cast_source(before).is_none() {
         return Ok(());
     }
@@ -287,17 +287,17 @@ pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result
     let item = row.v4.stack_item_id;
     let target = row.v4.target_contracts[0];
     let stack_sha256 = digest(row).ok_or("Denial mutation could not bind its row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Rebound {
+        DrawJournal::DenialV1(JournalV1::Rebound {
             paid_at,
             previous_at,
             item,
             source,
             target,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 fn target_matches(

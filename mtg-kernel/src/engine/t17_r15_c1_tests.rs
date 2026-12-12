@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::t17_r12_open_sites_tests::at_bound;
 use crate::eternal_cards_v1::e3::dungeons::{self, occurrences::RoomJournalV1};
-use crate::eternal_cards_v1::owned_draws_v1::{denial, portent, standstill, JournalV1};
+use crate::eternal_cards_v1::owned_draws_v1::{denial, knowledge, portent, standstill, JournalV1};
 use crate::policy_observation_v6::tests::put;
 
 const P0: PlayerId = PlayerId::P0;
@@ -1027,6 +1027,96 @@ fn arcane_denial_paid_receipt_crossing_stops_the_cast_dispatch() {
     assert_eq!(fit.objects.get(denial).zone, Zone::Stack);
     assert_eq!(stopped, bound_halt(denial));
     assert_eq!(crossed.objects.get(denial).zone, Zone::Stack);
+}
+
+#[test]
+fn knowledge_paid_crossing_stops_before_the_next_cast_observer() {
+    let mut state = world();
+    let spell = put(&mut state, P0, "Accumulated Knowledge", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::U, 1);
+    assert!(matches!(advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, castable_spells, .. }
+            if castable_spells.contains(&spell)));
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        spell,
+        |state| answer_and_advance(state, Action::CastSpell(spell)),
+        |event| {
+            matches!(
+                journal(event),
+                Some(JournalV1::KnowledgeV1(knowledge::JournalV1::Paid { .. }))
+            )
+        },
+    );
+    assert_eq!(stopped, bound_halt(spell));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.objects.get(spell).zone, Zone::Stack);
+        assert_eq!(branch.stack.last().unwrap().source, spell);
+    }
+}
+
+#[test]
+fn commandeer_rebind_crossing_stops_before_retarget_or_departure() {
+    for is_denial in [true, false] {
+        let mut state = world();
+        let thief = if is_denial { P0 } else { P1 };
+        let commandeer = put(&mut state, thief, "Commandeer", Zone::Hand);
+        let spell = if is_denial {
+            let (spell, target) = arcane_denial_offer(&mut state);
+            step(&mut state, Action::ChooseTarget(target)).unwrap();
+            spell
+        } else {
+            let spell = put(&mut state, P0, "Accumulated Knowledge", Zone::Hand);
+            pay_from_pool(&mut state, P0, ManaColor::U, 1);
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            spell
+        };
+        pay_from_pool(&mut state, thief, ManaColor::U, 5);
+        state.players[thief.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        pass_until(&mut state, |_, d| {
+            matches!(d,
+            Decision::CastSpellOrPass { player, .. } if *player == thief)
+        });
+        let original = state.stack.last().unwrap().clone();
+        assert_eq!(original.source, spell);
+        assert_eq!(original.controller, thief.opponent());
+        cast_targeted(&mut state, thief, commandeer, Target::Object(spell));
+        final_pass(&mut state, commandeer, |_| true);
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            commandeer,
+            |state| answer_and_advance(state, Action::Pass),
+            |event| match journal(event) {
+                Some(JournalV1::DenialV1(denial::JournalV1::Rebound { item, .. })) => {
+                    is_denial && *item == original.v4.stack_item_id
+                }
+                Some(JournalV1::KnowledgeV1(knowledge::JournalV1::Rebound { item, .. })) => {
+                    !is_denial && *item == original.v4.stack_item_id
+                }
+                _ => false,
+            },
+        );
+        assert_eq!(stopped, bound_halt(commandeer));
+        assert_eq!(crossed.objects.get(commandeer).zone, Zone::Stack);
+        for branch in [&fit, &crossed] {
+            let row = branch
+                .stack
+                .iter()
+                .find(|row| row.v4.stack_item_id == original.v4.stack_item_id)
+                .unwrap();
+            assert_eq!(row.controller, thief);
+            assert_eq!(row.v4.source_contract.unwrap().controller, thief);
+            assert_eq!(row.targets, original.targets);
+            assert_eq!(row.v4.target_contracts, original.v4.target_contracts);
+        }
+        if is_denial {
+            assert!(matches!(completed,
+                Decision::ChooseEffectTargets { player, legal_targets, .. }
+                    if player == thief && legal_targets.contains(&original.targets[0])));
+        } else {
+            assert_eq!(fit.objects.get(commandeer).zone, Zone::Graveyard);
+        }
+    }
 }
 
 fn arcane_denial_copy_before_resolution() -> (GameState, ObjectId, ObjectId) {

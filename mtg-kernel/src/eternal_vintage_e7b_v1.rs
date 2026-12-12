@@ -1970,10 +1970,16 @@ pub(crate) fn drive(
             let Some(spell) = bound_target_in(&ctx, state, 0, Zone::Stack) else {
                 return Ok(false);
             };
-            let Some(item) = crate::engine::gain_control_of_spell_v1(state, spell, controller)
-            else {
+            let item = crate::engine::gain_control_of_spell_v1(state, spell, controller);
+            crate::step_bound_v1::crossed_v1(state)?;
+            let Some(item) = item else {
                 return Ok(false);
             };
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Commandeer retarget dispatch",
+            );
             stage_retarget_slot(state, continuation, item, 0, Vec::new(), path)
                 .map_err(StopV1::from)
         }

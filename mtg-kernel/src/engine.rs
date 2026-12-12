@@ -39847,11 +39847,15 @@ pub(crate) fn gain_control_of_spell_v1(
             contract.controller = player;
         }
         state.objects.get_mut(spell).controller = player;
-        if crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before).is_err()
-            || crate::eternal_cards_v1::owned_draws_v1::knowledge::record_rebind(state, &before)
-                .is_err()
+        use crate::eternal_cards_v1::owned_draws_v1::{denial, knowledge};
+        if let Err(stop) = denial::record_rebind(state, &before)
+            .and_then(|()| knowledge::record_rebind(state, &before))
         {
-            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+            // The resolving Commandeer owns a crossing. Only a malformed
+            // rebind is a refusal of the spell whose controller changed.
+            if matches!(stop, StopV1::Refused(_)) {
+                state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+            }
             return None;
         }
     }
@@ -39942,7 +39946,8 @@ pub(crate) fn retarget_spell_targets_v1(
     {
         retire_unused_storm_cast_v1(state, cast);
     }
-    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
+    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)
+        .map_err(StopV1::into_native_v1)?;
     log_final_targeting_events(state, stack_item)?;
     // Even a player target can cross on a crime marker. The paid binding
     // must not be looked up and hashed again after that charge.
