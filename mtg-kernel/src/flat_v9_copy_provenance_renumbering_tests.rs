@@ -15247,6 +15247,22 @@ enum R9lRouteV1 {
     /// owner's Spellstutter Sprite, cast above the waiting trigger, entering
     /// and countering that earlier spell.
     SpriteBelow(bool),
+    /// Round 13e of PR #1173 (rulings 1610-1619): as `SpriteBelow(true)`,
+    /// and with the Sprite's trigger waiting on top, aimed at the prepared
+    /// Ancestral Recall, the caster answers it with a spell
+    /// (`R13eAnswerV1`) that completes before the trigger resolves.
+    SpriteAnswered(R13eAnswerV1),
+}
+
+/// Round 13e of PR #1173 (rulings 1610-1619): a spell answering
+/// Spellstutter Sprite's waiting trigger and completing before it resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R13eAnswerV1 {
+    /// Dark Ritual, unrelated to the counter.
+    Ritual,
+    /// Lightning Bolt at the other player's Gurmag Angler, which survives:
+    /// a response with its own `Targeted` row.
+    Bolt,
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15258,7 +15274,7 @@ enum R9lRouteV1 {
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
 /// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded`,
-/// `Prepared` and `SpriteBelow` play as `Direct`.
+/// `Prepared`, `SpriteBelow` and `SpriteAnswered` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15288,6 +15304,7 @@ fn r9l_game_v1(
             | R9lRouteV1::SpellReturn(..)
             | R9lRouteV1::Prepared
             | R9lRouteV1::SpriteBelow(..)
+            | R9lRouteV1::SpriteAnswered(..)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15309,8 +15326,15 @@ fn r9l_game_v1(
         let hollow = put(&mut state, owner, "Hollow One", Zone::Graveyard);
         [welder, stone, hollow]
     });
-    let emeritus = matches!(route, R9lRouteV1::Prepared | R9lRouteV1::SpriteBelow(true))
-        .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
+    let emeritus = matches!(
+        route,
+        R9lRouteV1::Prepared | R9lRouteV1::SpriteBelow(true) | R9lRouteV1::SpriteAnswered(..)
+    )
+    .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
+    // Round 13e: the owner's Gurmag Angler, which the caster's Lightning
+    // Bolt damages without killing.
+    let bolt_target = (route == R9lRouteV1::SpriteAnswered(R13eAnswerV1::Bolt))
+        .then(|| put(&mut state, owner, "Gurmag Angler", Zone::Battlefield));
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -15407,7 +15431,12 @@ fn r9l_game_v1(
         };
         // Round 13d: the caster's earlier spell, still on the stack at its
         // own priority when Necromancy is cast above it.
-        let below = if let R9lRouteV1::SpriteBelow(prepared_below) = route {
+        let below_prepared = match route {
+            R9lRouteV1::SpriteBelow(prepared_below) => Some(prepared_below),
+            R9lRouteV1::SpriteAnswered(_) => Some(true),
+            _ => None,
+        };
+        let below = if let Some(prepared_below) = below_prepared {
             let spell = match prepared {
                 Some(copy) if prepared_below => copy,
                 _ => put(state, caster, "Dark Ritual", Zone::Hand),
@@ -15551,7 +15580,14 @@ fn r9l_game_v1(
                         && item.kind == crate::state::StackItemKind::TriggeredAbility
                 })
             };
-            let (_, offered) = sprite_counters_spell_v1(state, owner, trigger_on_top, spell);
+            let (_, offered) = match route {
+                R9lRouteV1::SpriteAnswered(answer) => {
+                    sprite_answered_v1(state, (owner, caster), trigger_on_top, spell, |state| {
+                        r13e_answer_v1(state, caster, answer, bolt_target)
+                    })
+                }
+                _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
+            };
             if !offered.is_empty() && offered != [Target::Object(spell)] {
                 return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
             }
@@ -18608,6 +18644,233 @@ fn sprite_counters_spell_v1(
     (sprite, offered.into_inner())
 }
 
+/// Round 13e of PR #1173 (rulings 1610-1619): as `sprite_counters_spell_v1`
+/// for `player`'s Sprite, and once its trigger, aimed at `spell`, waits on
+/// top at `responder`'s priority, `respond` casts a spell there, which
+/// completes before the trigger resolves.
+fn sprite_answered_v1(
+    game: &mut GameState,
+    (player, responder): (PlayerId, PlayerId),
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+    respond: impl FnOnce(&mut GameState),
+) -> (ObjectId, Vec<Target>) {
+    let on_stack =
+        |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && waiting(state)
+                && on_stack(state, spell)
+        },
+        |_, _| None,
+    );
+    let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, sprite, &[]);
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == responder)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == sprite
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+                && on_stack(state, spell)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == sprite => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        },
+    );
+    respond(game);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && state.objects.get(sprite).zone == Zone::Battlefield
+                && !on_stack(state, sprite)
+                && !on_stack(state, spell)
+        },
+        |_, _| None,
+    );
+    (sprite, offered.into_inner())
+}
+
+/// Round 13e: `responder` casts `answer` at its priority: Dark Ritual, or
+/// Lightning Bolt at `bolt_target`.
+fn r13e_answer_v1(
+    game: &mut GameState,
+    responder: PlayerId,
+    answer: R13eAnswerV1,
+    bolt_target: Option<ObjectId>,
+) {
+    match answer {
+        R13eAnswerV1::Ritual => {
+            let ritual = put(game, responder, "Dark Ritual", Zone::Hand);
+            add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+            cast_v1(game, ritual, &[]);
+        }
+        R13eAnswerV1::Bolt => {
+            let target = bolt_target.expect("the Bolt's Gurmag Angler");
+            let bolt = put(game, responder, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(game, responder, &[(ManaColor::R, 1)]);
+            cast_v1(game, bolt, &[Target::Object(target)]);
+        }
+    }
+}
+
+/// Round 13e: the rows of the completed response `answer` by `responder` to
+/// the Sprite's trigger, by position: its first published cast after the
+/// trigger's target row `targeted` and its one move, from the stack to the
+/// graveyard, before the counter at `countered`; for Lightning Bolt also
+/// its `Targeted` row naming `bolt_target`, before that move. No step
+/// boundary from `targeted` to `countered`, and no other cast, move off the
+/// stack or move off the battlefield there.
+fn r13e_response_rows_v1(
+    game: &GameState,
+    responder: PlayerId,
+    (answer, bolt_target): (R13eAnswerV1, Option<ObjectId>),
+    (targeted, countered): (usize, usize),
+) -> (usize, usize, Option<usize>) {
+    let history = &game.engine.event_history;
+    let name = match answer {
+        R13eAnswerV1::Ritual => "Dark Ritual",
+        R13eAnswerV1::Bolt => "Lightning Bolt",
+    };
+    let (cast, response) = (targeted + 1..countered)
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == responder
+                    && game.objects.get(receipt.spell).name == name =>
+            {
+                Some((at, receipt.spell))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name}'s cast answering the trigger"));
+    let [left] = r9e_moves_v1(game, response, 0..history.len())[..] else {
+        panic!("{name} left the stack once")
+    };
+    assert!(matches!(
+        history.get(left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(cast < left && left < countered);
+    let aimed = bolt_target.map(|target| {
+        let aimed = (targeted + 1..left)
+            .find(|&at| {
+                matches!(history.get(at),
+                    Some(CommittedEvent::Targeted { target: named, .. }) if *named == target)
+            })
+            .expect("the Bolt's target row");
+        assert_eq!(
+            game.objects.get(target).zone,
+            Zone::Battlefield,
+            "the Angler survived"
+        );
+        aimed
+    });
+    let casts = (targeted + 1..countered)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+            )
+        })
+        .count();
+    assert_eq!(casts, 1, "one response");
+    assert!(!history[targeted + 1..countered].iter().any(|row| {
+        crate::copy_entry_v1::is_step_boundary(row)
+            || matches!(
+                row,
+                CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    ..
+                }
+            )
+    }));
+    (cast, left, aimed)
+}
+
+/// Round 13e: the verdicts on `game`'s Metamorph copying the paid copy
+/// `paid`, labelled `label`, with the Sprite trigger's target row at
+/// `targeted` and the response's move off the stack at `left` (its target
+/// row at `aimed`, for Lightning Bolt). Held: the genuine game, and the
+/// response's move removed and restored. Refused: the Sprite trigger's
+/// target row moved after the response's move (the trigger then aimed only
+/// once the response had left, no longer bound to the Sprite's entry); the
+/// response's move replaced by an unrelated row (the response never
+/// completing); Lightning Bolt's target row naming the Sprite instead of
+/// the Angler; and the published cast at `cast` replaced by an unrelated
+/// row (`what`). Then the B21 rebuild.
+fn r13e_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (game, actor, paid, sprite): (&GameState, PlayerId, ObjectId, ObjectId),
+    (targeted, left, aimed): (usize, usize, Option<usize>),
+    (what, cast): (&str, usize),
+) {
+    let original = serde_json::to_value(game.engine.event_history.get(left).unwrap()).unwrap();
+    let at_sprite = |state: &GameState| match aimed {
+        Some(aimed) => with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["target"] = serde_json::to_value(sprite).unwrap();
+        }),
+        None => state.clone(),
+    };
+    let late = |state: &GameState| with_history_row_moved_v1(state, targeted, left);
+    let unfinished = |state: &GameState| r9_unrelated_row_v1(state, left);
+    let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
+    let finished = reanimated_v1(game, actor, paid);
+    let edits: [GameEditV1<'_>; 4] = [
+        (
+            "the Sprite trigger's target row moved after the response's move off the stack",
+            &late,
+        ),
+        (
+            "the response's move off the stack replaced by an unrelated row",
+            &unfinished,
+        ),
+        (what, &uncast),
+        ("Lightning Bolt's target row naming the Sprite", &at_sprite),
+    ];
+    let edits = if aimed.is_some() {
+        &edits[..]
+    } else {
+        &edits[..3]
+    };
+    finished_verdicts_v1(wrong, label, &finished, edits);
+    let restored_label = format!("{label}: the response's move off the stack removed and restored");
+    match &finished {
+        Ok(done) => {
+            let restored = with_history_row_v1(&r9_unrelated_row_v1(done, left), left, |row| {
+                *row = original.clone();
+            });
+            verdict_v1(wrong, &restored_label, &restored, false);
+        }
+        Err(reason) => {
+            let line = format!("WRONG {restored_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: under B21"), actor, &finished);
+}
+
 /// Round 13d: the first published cast by `controller` of a spell named
 /// `name`, by history position: its row, the spell, its cast identity and
 /// the stack incarnation it was cast to.
@@ -18644,6 +18907,30 @@ fn r13d_cast_v1(
 /// prepared copy ceases by its cast identity with no move of its card off
 /// the stack; a card moves from the stack to the graveyard.
 fn r13d_counter_rows_v1(
+    game: &GameState,
+    controller: PlayerId,
+    sprite: ObjectId,
+    spell: (ObjectId, crate::ids::StackItemId, u32),
+    prepared: bool,
+) -> (usize, usize, usize) {
+    let (sprite_entry, targeted, countered) =
+        sprite_counter_rows_v1(game, controller, sprite, spell, prepared);
+    let history = &game.engine.event_history;
+    assert!(!history[targeted + 1..countered].iter().any(|row| {
+        matches!(
+            row,
+            CommittedEvent::ZoneChange { .. }
+                | CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCast { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+        ) || crate::copy_entry_v1::is_step_boundary(row)
+    }));
+    (sprite_entry, targeted, countered)
+}
+
+/// Rounds 13d and 13e: as `r13d_counter_rows_v1`, whatever lies between the
+/// target row and the counter.
+fn sprite_counter_rows_v1(
     game: &GameState,
     controller: PlayerId,
     sprite: ObjectId,
@@ -18713,15 +19000,6 @@ fn r13d_counter_rows_v1(
         gone
     };
     assert!(targeted < countered);
-    assert!(!history[targeted + 1..countered].iter().any(|row| {
-        matches!(
-            row,
-            CommittedEvent::ZoneChange { .. }
-                | CommittedEvent::PublishedCastIdentityV1 { .. }
-                | CommittedEvent::SpellCast { .. }
-                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
-        ) || crate::copy_entry_v1::is_step_boundary(row)
-    }));
     (sprite_entry, targeted, countered)
 }
 
@@ -18921,6 +19199,21 @@ fn r13d_reanimate_above_v1(
     actor: PlayerId,
     prepared: bool,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
+    let (game, [arbor, reanimate, _]) = reanimate_above_sprite_v1(actor, prepared, None);
+    (game, [arbor, reanimate])
+}
+
+/// Rounds 13d and 13e: the game of `r13d_reanimate_above_v1`; with an
+/// `answer` (round 13e, rulings 1610-1619), once the Sprite's trigger waits
+/// on top `actor` answers it with that spell, which completes before the
+/// trigger resolves (Lightning Bolt at the opponent's Gurmag Angler, which
+/// survives). Returns the game, or why there is none, the Arbor, Reanimate
+/// and the Angler (or the Arbor again, with no Bolt).
+fn reanimate_above_sprite_v1(
+    actor: PlayerId,
+    prepared: bool,
+    answer: Option<R13eAnswerV1>,
+) -> (Result<GameState, String>, [ObjectId; 3]) {
     let opponent = actor.opponent();
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -18930,6 +19223,8 @@ fn r13d_reanimate_above_v1(
     crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
     let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
     let emeritus = prepared.then(|| put(&mut state, actor, "Emeritus of Ideation", Zone::Hand));
+    let bolt_target = (answer == Some(R13eAnswerV1::Bolt))
+        .then(|| put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield));
     let departed = continued_v1(&state, |state| {
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
@@ -18980,8 +19275,15 @@ fn r13d_reanimate_above_v1(
         );
         add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
         cast_v1(state, reanimate, &[Target::Object(arbor)]);
-        let (_, offered) =
-            sprite_counters_spell_v1(state, actor, |state| on_top(state, reanimate), spell);
+        let reanimate_on_top = |state: &GameState| on_top(state, reanimate);
+        let (_, offered) = match answer {
+            Some(answer) => {
+                sprite_answered_v1(state, (actor, actor), reanimate_on_top, spell, |state| {
+                    r13e_answer_v1(state, actor, answer, bolt_target)
+                })
+            }
+            None => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
+        };
         if !offered.is_empty()
             && !(offered.contains(&Target::Object(spell))
                 && offered.contains(&Target::Object(reanimate)))
@@ -19010,7 +19312,7 @@ fn r13d_reanimate_above_v1(
         }
         Ok(())
     });
-    (departed, [arbor, reanimate])
+    (departed, [arbor, reanimate, bolt_target.unwrap_or(arbor)])
 }
 
 /// Round 13d: the facts and verdicts of `r13d_reanimate_above_v1`, where
@@ -19126,6 +19428,255 @@ fn flat_v9_round13d_eternal_sprite_counters_prepared_recall_below_reanimate() {
 #[test]
 fn flat_v9_round13d_eternal_sprite_counters_ritual_below_reanimate() {
     r13d_reanimate_v1(false, "R13d Sprite countered Dark Ritual below Reanimate");
+}
+
+/// Round 13e of PR #1173 (rulings 1610-1619): the R13d game with the
+/// prepared Ancestral Recall below Necromancy
+/// (`R9lRouteV1::SpriteAnswered`). Once the owner's Sprite trigger waits on
+/// top, aimed at the copy, the actor answers it with `answer` (Dark Ritual,
+/// or Lightning Bolt at the owner's Gurmag Angler, which survives). The
+/// answer resolves first; the trigger then counters the copy, and
+/// Necromancy returns the Image as in R13d.
+///
+/// - Facts, by history position only: the R13d facts, except that between
+///   the trigger's target row and the counter lie the answer's one cast, its
+///   move to the graveyard and, for the Bolt, its own target row
+///   (`r13e_response_rows_v1`).
+/// - Verdicts: `r13e_verdicts_v1`.
+fn r13e_departed_necromancy_v1(answer: R13eAnswerV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::SpriteAnswered(answer));
+    let game = settled.expect("the Sprite countered the prepared Recall after the answer");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, "Ancestral Recall");
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, opponent, "Spellstutter Sprite");
+    assert_eq!(necro_spell, necro);
+    let (sprite_entry, targeted, countered) = sprite_counter_rows_v1(
+        &game,
+        opponent,
+        sprite,
+        (below, below_identity, below_generation),
+        true,
+    );
+    let angler = game.players[opponent.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| game.objects.get(object).name == "Gurmag Angler");
+    let bolt_target = (answer == R13eAnswerV1::Bolt).then(|| angler.expect("the Angler"));
+    let (response_cast, response_left, aimed) =
+        r13e_response_rows_v1(&game, actor, (answer, bolt_target), (targeted, countered));
+    assert!(
+        below_cast < necro_cast
+            && necro_cast < entered
+            && entered < sprite_cast
+            && sprite_cast < sprite_entry
+            && targeted < response_cast
+            && response_left < countered
+            && countered < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let mut wrong = Vec::new();
+    r13e_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid, sprite),
+        (targeted, response_left, aimed),
+        (
+            "Necromancy's published cast replaced by an unrelated row",
+            necro_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13e: Dark Ritual answering the Sprite's trigger, below
+/// Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13e_eternal_ritual_answers_sprite_below_necromancy() {
+    r13e_departed_necromancy_v1(
+        R13eAnswerV1::Ritual,
+        "R13e Dark Ritual answered the Sprite below Necromancy",
+    );
+}
+
+/// Round 13e: Lightning Bolt at the owner's Gurmag Angler answering the
+/// Sprite's trigger, below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13e_eternal_bolt_answers_sprite_below_necromancy() {
+    r13e_departed_necromancy_v1(
+        R13eAnswerV1::Bolt,
+        "R13e Lightning Bolt answered the Sprite below Necromancy",
+    );
+}
+
+/// Round 13e of PR #1173 (rulings 1610-1619): the R13d zero-value
+/// Reanimate game with the prepared Ancestral Recall below Reanimate
+/// (`reanimate_above_sprite_v1`). Once the actor's Sprite trigger waits on
+/// top, aimed at the copy, the actor answers it with `answer` (Dark Ritual,
+/// or Lightning Bolt at the opponent's Gurmag Angler, which survives). The
+/// answer resolves first; the trigger then counters the copy, and Reanimate
+/// returns the Arbor as in R13d.
+///
+/// - Facts, by history position only: the R13d facts, except that between
+///   the trigger's target row and the counter lie the answer's one cast, its
+///   move to the graveyard and, for the Bolt, its own target row
+///   (`r13e_response_rows_v1`).
+/// - Verdicts: `r13e_verdicts_v1`.
+fn r13e_reanimate_v1(answer: R13eAnswerV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (result, [arbor, reanimate, angler]) = reanimate_above_sprite_v1(actor, true, Some(answer));
+    let game = result.expect("the Sprite countered the prepared Recall after the answer");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, killed] = moves(arbor)[..] else {
+        panic!("the Arbor entered and died")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    assert!(matches!(
+        history.get(killed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, "Ancestral Recall");
+    let (reanimate_cast, reanimate_spell, ..) = r13d_cast_v1(&game, actor, "Reanimate");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    assert_eq!(reanimate_spell, reanimate);
+    let (sprite_entry, targeted, countered) = sprite_counter_rows_v1(
+        &game,
+        actor,
+        sprite,
+        (below, below_identity, below_generation),
+        true,
+    );
+    let bolt_target = (answer == R13eAnswerV1::Bolt).then_some(angler);
+    let (response_cast, response_left, aimed) =
+        r13e_response_rows_v1(&game, actor, (answer, bolt_target), (targeted, countered));
+    let [resolved] = moves(reanimate)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(
+        below_cast < reanimate_cast
+            && reanimate_cast < sprite_cast
+            && sprite_cast < sprite_entry
+            && targeted < response_cast
+            && response_left < countered
+            && countered < entry
+            && entry < resolved
+    );
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(resolved < created && created < killed);
+    let mut wrong = Vec::new();
+    r13e_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid, sprite),
+        (targeted, response_left, aimed),
+        (
+            "Reanimate's published cast replaced by an unrelated row",
+            reanimate_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13e: Dark Ritual answering the Sprite's trigger, below
+/// Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13e_eternal_ritual_answers_sprite_below_reanimate() {
+    r13e_reanimate_v1(
+        R13eAnswerV1::Ritual,
+        "R13e Dark Ritual answered the Sprite below Reanimate",
+    );
+}
+
+/// Round 13e: Lightning Bolt at the opponent's Gurmag Angler answering the
+/// Sprite's trigger, below Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13e_eternal_bolt_answers_sprite_below_reanimate() {
+    r13e_reanimate_v1(
+        R13eAnswerV1::Bolt,
+        "R13e Lightning Bolt answered the Sprite below Reanimate",
+    );
 }
 
 #[test]
