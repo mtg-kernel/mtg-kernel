@@ -5571,9 +5571,6 @@ fn animate_dead_return_controller_v1(
             let mut possible = vec![controller];
             let responses =
                 completed_responses_v1(state, published, card.0, controller, entry, copies)?;
-            if responses.guide.is_none() && responses.necromancies.is_empty() {
-                return Some(possible);
-            }
             // The exact pair recorded when Animate Dead attached after
             // returning this incarnation settles the competing triggers.
             // A later attachment by itself says nothing about the return.
@@ -5593,10 +5590,39 @@ fn animate_dead_return_controller_v1(
                 {
                     return Some(possible);
                 }
+                // Pruning cannot erase the pair while these two
+                // incarnations are still attached. The attachment alone
+                // cannot stand in for the missing return record.
+                if crate::state::battlefield_incarnation_holds(state, aura)
+                    && crate::state::battlefield_incarnation_holds(state, entrant)
+                    && state.objects.try_get(aura.object)?.v4.attached_to == Some(entrant)
+                    && state.eternal_v1.as_ref().is_some_and(|eternal| {
+                        !eternal
+                            .e7a
+                            .animated
+                            .iter()
+                            .any(|(source, _)| *source == aura)
+                    })
+                {
+                    return Some(Vec::new());
+                }
             }
-            possible.extend(responses.necromancies);
-            if let Some(owner) = responses.guide.filter(|owner| !possible.contains(owner)) {
-                possible.push(owner);
+            // If a response made this return, a landfall paying for
+            // a token has to resolve in the same step. The waiting Aura
+            // can fall off before the trigger resolves, so its departure
+            // alone is not the end of this window.
+            for rival in responses.necromancies.into_iter().chain(responses.guide) {
+                if !possible.contains(&rival) && history[entry + 1..history.len()].iter()
+                    .take_while(|row| !is_step_boundary(row))
+                    .any(|row| {
+                        matches!(
+                            row,
+                            CommittedEvent::CreateToken { controller, .. } if *controller == rival
+                        )
+                    })
+                {
+                    possible.push(rival);
+                }
             }
             Some(possible)
         })
