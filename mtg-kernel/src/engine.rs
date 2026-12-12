@@ -38061,7 +38061,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 state.players[p.index()].lands_played_this_turn += 1;
                 crate::eternal_cards_v1::e3::note_land_played(state, p, id);
                 crate::eternal_e5a_v1::note_land_played(state, p);
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_object_v1(state, id, collect_and_queue_triggers);
                 if let Err(crossed) = step_bound_v1::crossed_v1(state) {
                     crossed.settle_at(state, id);
                     return Ok(());
@@ -38178,7 +38178,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
