@@ -5,7 +5,10 @@ For a cast Phyrexian Metamorph to copy a face-down creature, build with
 definition after Eternal, or after Popular when both features are enabled.
 Existing card IDs keep their meanings. The form has no name, color, cost,
 subtypes or abilities. Metamorph enters face up as a 2/2 artifact creature
-and is still a physical card. The donor stays face down.
+and is still a physical card. The donor stays face down. The artifact type
+is part of this form so further token copies keep it. Esika's Chariot can
+target a token made from the form. The physical Metamorph and Phantasmal
+Image remain ineligible even while using that same definition.
 
 The v1 catalogs used by the frozen Cube tables do not have that form.
 They report `AnonymousMetamorphOutsideCatalogV1` if the player chooses the

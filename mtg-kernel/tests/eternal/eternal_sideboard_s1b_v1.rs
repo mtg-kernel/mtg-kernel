@@ -3985,6 +3985,19 @@ mod anonymous_metamorph {
             Decision::CastSpellOrPass { .. }
         ));
         assert_anonymous(&restored, host);
+
+        // The second token has no separate artifact modifier. Its creation
+        // must still identify the same form as the saved donor.
+        let mut changed = serde_json::to_value(&state).unwrap();
+        let creation = changed["engine"]["event_history"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|row| row.get_mut("CreateToken"))
+            .find(|row| row["object"] == donor.0)
+            .unwrap();
+        creation["token_def"] = id("Green Cat Token").into();
+        assert_copy_restore_refused(changed, Action::Pass);
     }
 
     #[test]

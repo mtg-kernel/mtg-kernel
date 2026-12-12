@@ -3869,6 +3869,38 @@ fn donor_type_granted_at_entry(
     false
 }
 
+/// An ordinary token copy can carry the anonymous form without a separate
+/// artifact modifier. Require its own creation and the same incarnation at
+/// entry. The creator is the token's owner even if control later changed.
+fn anonymous_token_at_entry(
+    state: &GameState,
+    donor: AbilitySourceContractV4,
+    entry: usize,
+) -> bool {
+    if donor.zone_change_count != 0
+        || !state
+            .objects
+            .try_get(donor.source)
+            .is_some_and(|live| live.v4.is_token)
+        || zone_and_zcc_before(state, donor.source, entry) != Some((Zone::Battlefield, 0))
+    {
+        return false;
+    }
+    let Some(history) = state.engine.event_history.get_range_v2(..entry) else {
+        return false;
+    };
+    let mut creations = history.iter().filter_map(|event| match event {
+        CommittedEvent::CreateToken {
+            object,
+            token_def,
+            controller,
+            ..
+        } if *object == donor.source => Some((*token_def, *controller)),
+        _ => None,
+    });
+    creations.next() == Some((donor.card_def, donor.owner)) && creations.next().is_none()
+}
+
 /// Authenticates a completed `MetamorphCopyV1` against the copied face's entry
 /// replacement contract, `CopiableValuesV1` bounds and provenance, and donor
 /// artifact/creature legality (CR 614.12, 707.2, 707.9).
@@ -3899,13 +3931,12 @@ pub(crate) fn validate_completed_copy(
     let Some(def) = CARD_DEFS.get(usize::from(copy.copied.card_def)) else {
         return false;
     };
-    // A face-up Metamorph (or an Image that copied it) can itself be
-    // copied. The artifact modification is copiable. The donor's identity
-    // and exact modifications are still checked against its history below.
-    // A directly face-down donor remains unsupported on noncast entry.
-    let anonymous_artifact = def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
-        && crate::self_reflection_v1::has_anonymous_creature_values(copy.copied.card_def)
-        && copy.values.as_ref().is_some_and(|v| v.mods.added_artifact);
+    // Physical copies carry the artifact modification. Check the donor and
+    // its exact modifiers against their history below in both cases.
+    let anonymous_artifact =
+        crate::eternal_vintage_v1::anonymous_metamorph_is_exact(copy.copied.card_def)
+            && (copy.values.as_ref().is_some_and(|v| v.mods.added_artifact)
+                || anonymous_token_at_entry(state, copy.copied, entry));
     if (def.object_name.is_empty() && !anonymous_artifact)
         || !(def.is_executable() || def.is_token)
         || def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT

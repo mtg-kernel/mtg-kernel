@@ -6,7 +6,7 @@
       "engine_capability": "full",
       "mana_cost": "",
       "mana_value": 0,
-      "types": ["Creature"],
+      "types": ["Artifact", "Creature"],
       "power": 2,
       "toughness": 2,
       "is_land": false,

@@ -1098,6 +1098,16 @@ fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) -> crate::step_bound_
 /// This catalog key is neither the creature's name nor a concealment marker.
 pub(crate) const ANONYMOUS_METAMORPH: &str = "Nameless Metamorph Copy";
 
+/// The artifact exception belongs to Metamorph's copiable values. Carry it
+/// on the form itself so subsequent ordinary token copies keep it too.
+pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
+    CARD_DEFS[usize::from(card_def)].name == ANONYMOUS_METAMORPH
+        && crate::self_reflection_v1::has_anonymous_creature_values(
+            card_def,
+            &[CardType::Artifact, CardType::Creature],
+        )
+}
+
 /// The form is excluded from decks like a token blueprint. A physical card
 /// with that form still pays costs as a nontoken (CR 707.2). Bind the saved
 /// printing to this incarnation, including an Image copying the Metamorph.
@@ -1143,9 +1153,7 @@ fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
         ));
         return;
     };
-    if !crate::self_reflection_v1::has_anonymous_creature_values(def)
-        || state.objects.get(ctx.source).zone != Zone::Stack
-    {
+    if !anonymous_metamorph_is_exact(def) || state.objects.get(ctx.source).zone != Zone::Stack {
         halt(state, ctx.source);
         return;
     }
