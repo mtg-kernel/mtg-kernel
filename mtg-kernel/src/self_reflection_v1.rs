@@ -24,12 +24,18 @@ fn copiable_values(state: &GameState, object: crate::ids::ObjectId) -> CopyToken
 
 pub(crate) const ANONYMOUS_BLUEPRINT: &str = "Nameless Creature Copy Token";
 pub(crate) fn anonymous_blueprint_is_exact(card_def: u16) -> bool {
+    CARD_DEFS[card_def as usize].name == ANONYMOUS_BLUEPRINT
+        && has_anonymous_creature_values(card_def, &[CardType::Creature])
+}
+
+/// CR 708.2. Each catalog admits its own blueprint by name. Sharing this
+/// check must not enable Self-Reflection or other FDN copy paths in Eternal.
+pub(crate) fn has_anonymous_creature_values(card_def: u16, types: &[CardType]) -> bool {
     let def = &CARD_DEFS[card_def as usize];
-    def.name == ANONYMOUS_BLUEPRINT
-        && def.object_name.is_empty()
+    def.object_name.is_empty()
         && def.has_full_support()
         && def.is_token
-        && def.types == [CardType::Creature]
+        && def.types == types
         && def.subtypes.is_empty()
         && def.supertypes.is_empty()
         && def.colors.is_empty()

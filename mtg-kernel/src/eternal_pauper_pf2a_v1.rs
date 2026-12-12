@@ -365,13 +365,10 @@ fn card_left_your_graveyard(
     else {
         return false;
     };
-    state.objects.try_get(object).is_some_and(|card| {
-        let def = &CARD_DEFS[card.card_def as usize];
-        card.owner == controller
-            && !card.v4.is_token
-            && !def.is_token
-            && card.spell_copy_origin.is_none()
-    })
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|card| card.owner == controller && card.is_physical_card())
 }
 
 /// Trigger condition matcher for `Pf2aTriggerV1`.

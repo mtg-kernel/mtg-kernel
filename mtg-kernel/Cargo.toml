@@ -46,6 +46,9 @@ standard-magezero-fixtures = ["limited-fdn-fixtures"]
 eternal-fixtures = ["standard-magezero-fixtures"]
 # December challenge cards append to the existing Eternal catalog.
 popular-202612-fixtures = ["eternal-fixtures"]
+# Successor catalog for a face-up copy of a face-down permanent (#945).
+# Append after every selected registry. Frozen Cube tables use eternal-fixtures.
+eternal-anonymous-copy-fixtures = ["eternal-fixtures"]
 # Test builds only: lets the eternal driver tests open an `m5-train` plan without
 # its M5 binding (RunConfig::m5_unbound_fixture). Never enable it in an M5 build.
 m5-driver-fixtures = ["eternal-fixtures"]

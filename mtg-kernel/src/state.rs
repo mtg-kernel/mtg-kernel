@@ -633,6 +633,17 @@ impl Hash for GameObject {
 }
 
 impl GameObject {
+    /// Copying changes the active definition, never whether this object is
+    /// a card. A physical permanent can use a token blueprint and a token
+    /// can use an ordinary card definition. Spell copies are neither.
+    pub(crate) fn is_physical_card(&self) -> bool {
+        !self.v4.is_token
+            && self.spell_copy_origin.is_none()
+            && crate::card_def::CARD_DEFS
+                .get(usize::from(self.card_def))
+                .is_some()
+    }
+
     /// Resolve a Pathway's printed mana from the live face, including copies.
     /// Color-choice sources retain their existing incarnation-local selector.
     pub(crate) fn mana_choice_color(&self) -> Option<ManaColor> {
