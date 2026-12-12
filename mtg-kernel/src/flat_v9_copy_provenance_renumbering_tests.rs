@@ -17358,7 +17358,26 @@ fn flat_v9_round11_eternal_departed_animated_arbor() {
     );
 }
 
+#[test]
+fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("Guide returned Arbor, landfall countered", true, false)],
+        true,
+        true,
+    );
+}
+
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
+    competing_arbor_return_with_counter_v1(response, cases, bolt, false);
+}
+
+fn competing_arbor_return_with_counter_v1(
+    response: &str,
+    cases: &[(&str, bool, bool)],
+    bolt: bool,
+    counter_landfall: bool,
+) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -17376,7 +17395,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         act_v1(&mut game, Action::CastSpell(nantuko));
         act_v1(&mut game, Action::ChooseSpellMode(1));
         settle_choosing_v1(&mut game, Some(elves));
-        if stifled {
+        if stifled || counter_landfall {
             springheart_landfall_v1(&mut game, actor, false);
         }
         run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
@@ -17438,8 +17457,24 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
             );
         }
         assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        if counter_landfall {
+            assert!(aura && !stifled && guide.is_some());
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.objects.get(arbor).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| {
+                            item.source == nantuko
+                                && item.controller == actor
+                                && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        })
+                },
+                |_, _| None,
+            );
+        }
         let trigger = game.stack.last().unwrap().v4.stack_item_id;
-        let counter = if stifled {
+        let counter = if stifled || counter_landfall {
             let stifle = put(&mut game, caster, "Stifle", Zone::Hand);
             add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
             run_until_v1(
@@ -17471,8 +17506,29 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         let moves = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len());
         let entry = moves(arbor)[0];
         if let Some(stifle) = counter {
-            assert_eq!(game.objects.get(target).zone, Zone::Graveyard);
-            assert!(moves(answer)[0] < moves(stifle)[0] && moves(stifle)[0] < entry);
+            if counter_landfall {
+                use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+                assert!(entry < moves(stifle)[0]);
+                assert!(
+                    game.engine.event_history[entry + 1..game.engine.event_history.len()]
+                        .iter()
+                        .any(|row| match row {
+                            CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
+                                journal.as_ref(),
+                                ProvenanceV1::AbilityCountered {
+                                    stack_item,
+                                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                                } if *stack_item == trigger
+                                    && producer.source == nantuko
+                                    && producer.controller == actor
+                            ),
+                            _ => false,
+                        })
+                );
+            } else {
+                assert_eq!(game.objects.get(target).zone, Zone::Graveyard);
+                assert!(moves(answer)[0] < moves(stifle)[0] && moves(stifle)[0] < entry);
+            }
         }
         if aura {
             let link = |object| crate::state::ObjectLinkV4 {
@@ -17512,7 +17568,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
         let &[(_, paid, created)] = receipts.as_slice() else {
             panic!("one paid copy: {receipts:?}");
         };
-        assert_eq!(created < entry, stifled);
+        assert_eq!(created < entry, stifled || counter_landfall);
         run_until_v1(&mut game, |g, d| main(g, d, actor), |_, _| None);
         if guide.is_none() {
             assert_eq!(game.objects.get(answer).zone, Zone::Graveyard);
@@ -17563,7 +17619,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
                     matches!(row, CommittedEvent::CreateToken { controller, .. } if *controller == actor)
                 })
                 .count();
-            assert_eq!(step_tokens, usize::from(!stifled));
+            assert_eq!(step_tokens, usize::from(!stifled && !counter_landfall));
         }
         finished_verdicts_v1(
             &mut wrong,
