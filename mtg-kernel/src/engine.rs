@@ -14422,9 +14422,11 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        let is_token = def.is_token
-            && !(def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
-                && crate::eternal_vintage_v1::physical_anonymous_copy(state, object_id));
+        let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH {
+            crate::eternal_vintage_v1::anonymous_copy_is_token(state, object_id)
+        } else {
+            def.is_token
+        };
         #[cfg(feature = "popular-202612-fixtures")]
         let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
         if object.v4.is_token != is_token {

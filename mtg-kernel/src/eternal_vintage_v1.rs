@@ -1108,15 +1108,15 @@ pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
         )
 }
 
-/// The form is excluded from decks like a token blueprint. A physical card
-/// with that form still pays costs as a nontoken (CR 707.2). Bind the saved
-/// printing to this incarnation, including an Image copying the Metamorph.
-pub(crate) fn physical_anonymous_copy(state: &GameState, object: ObjectId) -> bool {
+/// Recover the base printing for Bargain's token consistency check. The
+/// anonymous form can cover a permanent copy, Absorbing Man, or a temporary
+/// Saheeli copy. Read the innermost layer for this incarnation first.
+pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bool {
     let Some(eternal) = &state.eternal_v1 else {
-        return false;
+        return true;
     };
     let host = live_link(state, object);
-    let physical = eternal
+    let original = eternal
         .vintage
         .copies
         .iter()
@@ -1132,15 +1132,37 @@ pub(crate) fn physical_anonymous_copy(state: &GameState, object: ObjectId) -> bo
         })
         .or_else(|| {
             eternal
+                .c8c
+                .absorbing_copies
+                .iter()
+                .find(|copy| copy.host == host)
+                .map(|copy| copy.orig_card_def)
+        })
+        .or_else(|| {
+            eternal
                 .c8b
                 .saheeli_copies
                 .iter()
                 .find(|copy| copy.host == host)
                 .map(|copy| copy.card_def)
         });
-    physical
-        .and_then(|id| CARD_DEFS.get(usize::from(id)))
-        .is_some_and(|card| !card.is_token)
+    let Some(printing) = original else {
+        // An ordinary token of the anonymous form has no copy overlay.
+        return true;
+    };
+    if CARD_DEFS
+        .get(usize::from(printing))
+        .is_none_or(|def| def.is_token)
+    {
+        return true;
+    }
+    // A created token can itself have a nontoken printing, e.g. the
+    // artifact copy left by Vaultborn Tyrant under Saheeli's -2.
+    let owner = state.objects.get(object).owner;
+    host.zone_change_count == 0 && state.engine.event_history.iter().any(|event| {
+        matches!(event, CommittedEvent::CreateToken { object: created, token_def, controller, .. }
+            if *created == object && *token_def == printing && *controller == owner)
+    })
 }
 
 /// CR 707.2 and 708.2. Stage just the public copiable values so that entry
