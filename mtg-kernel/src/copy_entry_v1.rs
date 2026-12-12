@@ -5681,12 +5681,15 @@ fn animate_dead_return_controller_v1(
                     object: card.0,
                     zone_change_count: generation,
                 };
-                if state
-                    .eternal_v1
-                    .as_ref()
-                    .is_some_and(|eternal| eternal.e7a.animated.contains(&(aura, entrant)))
-                {
-                    return Some(possible);
+                let returned = state.eternal_v1.as_ref().and_then(|eternal| {
+                    eternal.e7a.animated.iter().find_map(|(source, host)| {
+                        (*source == aura).then_some(*host)
+                    })
+                });
+                if let Some(host) = returned {
+                    // The single return is spent on that exact incarnation.
+                    // A different entry must stand on its own evidence.
+                    return (host == entrant).then_some(possible);
                 }
                 // Pruning cannot erase the pair while these two
                 // incarnations are still attached. The attachment alone
@@ -5694,13 +5697,7 @@ fn animate_dead_return_controller_v1(
                 if crate::state::battlefield_incarnation_holds(state, aura)
                     && crate::state::battlefield_incarnation_holds(state, entrant)
                     && state.objects.try_get(aura.object)?.v4.attached_to == Some(entrant)
-                    && state.eternal_v1.as_ref().is_some_and(|eternal| {
-                        !eternal
-                            .e7a
-                            .animated
-                            .iter()
-                            .any(|(source, _)| *source == aura)
-                    })
+                    && state.eternal_v1.is_some()
                 {
                     return Some(Vec::new());
                 }
