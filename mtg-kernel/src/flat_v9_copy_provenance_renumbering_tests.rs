@@ -6676,6 +6676,155 @@ fn flat_v9_round9_madness_rollback_evidence() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Rulings 1039-1048, item 2: the aborted Kitchen Imp game of
+/// `flat_v9_round9_madness_rollback_evidence` (the Metamorph copied the Imp
+/// at g; the discard exiled it at g+2; the failed Madness cast restored it
+/// to the graveyard at g+4, with its one rollback row). An aborted cast
+/// restores to its origin, or a failed Madness cast from exile to the
+/// graveyard (`engine::abort_cast`); no other pair.
+/// - Origin 1: the genuine game rewinds from the rollback row to exile at
+///   g+2 and from the copy to the battlefield at g.
+/// - Origin 2 and 3: with only the discard row's destination changed from
+///   exile to the library, the rollback row and the live graveyard
+///   incarnation unchanged, the direct rewind from the rollback row has no
+///   legal origin (None), and the retained copy is refused (its message
+///   printed).
+/// - Origin 4 (isolated): after the abort, the Imp's generation raised by two
+///   and one more rollback row restoring it to the graveyard appended, as an
+///   ordinary graveyard cast's abort leaves it: the nearest evidence is the
+///   earlier rollback row (an intervening newer move than the discard), so
+///   the rewind from the new row gives the graveyard at g+4, and from the
+///   copy the battlefield at g.
+#[test]
+fn flat_v9_round9_madness_origin_pair() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut base = ready_v1(actor);
+    let imp = put(&mut base, actor, "Kitchen Imp", Zone::Battlefield);
+    let g = base.objects.get(imp).zone_change_count;
+    let copied = reanimated_v1(&base, actor, imp);
+    let entry = copied
+        .as_ref()
+        .ok()
+        .and_then(|game| madness_copy_record_v1(game, imp))
+        .map(|(_, entry, _, _)| entry);
+    let (outcome, aborted) = match &copied {
+        Ok(game) => unfunded_madness_attempt_v1(game, actor, imp, entry, "origin pair"),
+        Err(reason) => (format!("not reached: {reason}"), None),
+    };
+    let setup = match (aborted, entry) {
+        (Some((game, offer_at, exiled)), Some(entry)) => {
+            let (paid, harvester) = madness_rollbacks_v1(&game, imp);
+            match paid.as_slice() {
+                [(row, Zone::Graveyard, restored)] if *restored == exiled + 2 && harvester == 0 => {
+                    Ok((game, *row, offer_at, exiled, entry))
+                }
+                _ => Err(format!(
+                    "no single rollback row after the abort ({outcome}): {paid:?}, Harvester \
+                     reversals {harvester}"
+                )),
+            }
+        }
+        _ => Err(format!("no confirmed abort: {outcome}")),
+    };
+    let (game, row, offer_at, exiled, entry) = match setup {
+        Ok(found) => found,
+        Err(reason) => {
+            for label in ["origin 1", "origin 2", "origin 3", "origin 4"] {
+                let line = format!("WRONG {label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+            panic!("wrong verdicts:\n{}", wrong.join("\n"));
+        }
+    };
+
+    // Origin 1: the genuine Madness transition.
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "origin 1: the genuine abort",
+        "exile at g+2 from the rollback row, the battlefield at g from the copy",
+        madness_rewinds_v1(
+            &game,
+            imp,
+            &[
+                ("from the rollback row", row, (Zone::Exile, exiled)),
+                ("from the copy", entry + 1, (Zone::Battlefield, g)),
+            ],
+        )
+        .map(|()| "as expected".to_string()),
+    );
+
+    // Origin 2 and 3: the discard's destination alone changed to the library.
+    let discard = (entry + 1..offer_at)
+        .find(|&at| {
+            matches!(
+                game.engine.event_history.get(at),
+                Some(CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Exile, .. })
+                    if *object == imp
+            )
+        })
+        .expect("the discard into exile");
+    let to_library = with_history_row_v1(&game, discard, |value| {
+        value["ZoneChange"]["to"] = serde_json::json!("Library");
+    });
+    let read = crate::copy_entry_v1::zone_and_zcc_from(&to_library, imp, row);
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "origin 2: the discard row's destination the library, the direct rewind",
+        "no legal origin (None) for a graveyard restoration",
+        if read.is_none() {
+            Ok("None".to_string())
+        } else {
+            Err(format!("wrong reading: rewound to {read:?}"))
+        },
+    );
+    println!(
+        "origin 3: copied token abilities {:?}",
+        crate::event::validate_copied_token_abilities_v1(&to_library)
+    );
+    verdict_v1(
+        &mut wrong,
+        "origin 3: the discard row's destination the library, the retained copy",
+        &to_library,
+        true,
+    );
+
+    // Origin 4: a later ordinary graveyard restoration.
+    let mut later = game.clone();
+    later.objects.get_mut(imp).zone_change_count = exiled + 4;
+    let end = later.engine.event_history.len();
+    later
+        .engine
+        .event_history
+        .insert(
+            end,
+            CommittedEvent::PaidCostCardCastAbortedV1 {
+                restored: crate::effect::EffectObjectBinding {
+                    object: imp,
+                    expected_zone: Zone::Graveyard,
+                    expected_zone_change_count: exiled + 4,
+                },
+            },
+        )
+        .unwrap();
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "origin 4: a later ordinary graveyard restoration after the Madness abort",
+        "the graveyard at g+4 from the new row, the battlefield at g from the copy",
+        madness_rewinds_v1(
+            &later,
+            imp,
+            &[
+                ("from the new row", end, (Zone::Graveyard, exiled + 2)),
+                ("from the copy", entry + 1, (Zone::Battlefield, g)),
+            ],
+        )
+        .map(|()| "as expected".to_string()),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Review of PR #1173 at c1bcc9281, finding 3 (rulings 887-903), under
 /// `popular-202612-fixtures` only. The opponent casts Mockingbird, which
 /// enters as a copy of its Llanowar Elves (a Bird with flying: the creature
