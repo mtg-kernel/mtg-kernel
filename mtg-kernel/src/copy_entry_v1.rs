@@ -5408,7 +5408,6 @@ fn resolving_return_controllers_v1(
     state: &GameState,
     object: ObjectId,
     entry: usize,
-    entered_creature: &dyn Fn() -> bool,
     copies: &EntryCopiesV1,
 ) -> Option<Vec<PlayerId>> {
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
@@ -5437,30 +5436,14 @@ fn resolving_return_controllers_v1(
             if !returns {
                 return None;
             }
-            let responses =
-                spell_resolved_return_v1(state, at, receipt, (object, generation), entry, copies)?;
-            // A landfall that made a token above the waiting spell was
-            // already excluded by spell_resolved_return_v1. An unassigned
-            // Guide or a departed Necromancy cannot supply a later token
-            // for that entry. Preserve a surviving exact Necromancy pair.
-            if responses.guide.is_some() || !responses.necromancies.is_empty() {
-                if let Some((bound, true)) =
-                    entry_trigger_return_controllers_v1(state, object, entry, entered_creature)
-                {
-                    return Some(bound);
-                }
-            }
+            // The resolution check excludes a token made above the
+            // waiting spell. A surviving Necromancy pair was already
+            // checked before considering the spell.
+            spell_resolved_return_v1(state, at, receipt, (object, generation), entry, copies)?;
             Some(vec![receipt.controller])
         });
-    reanimated.or_else(|| {
-        animate_dead_return_controller_v1(
-            state,
-            (object, generation),
-            entry,
-            copies,
-            entered_creature,
-        )
-    })
+    reanimated
+        .or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry, copies))
 }
 
 /// Whether a row between a return's evidence and the entry it explains
@@ -5517,7 +5500,7 @@ fn spell_resolved_return_v1(
     card: (ObjectId, u32),
     entry: usize,
     copies: &EntryCopiesV1,
-) -> Option<ResponseReturnsV1> {
+) -> Option<()> {
     let history = &state.engine.event_history;
     if zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
         || zone_and_zcc_before(state, receipt.spell, entry)
@@ -5551,7 +5534,7 @@ fn spell_resolved_return_v1(
         })
         .collect();
     if value > 0 {
-        return (losses == [value]).then(ResponseReturnsV1::default);
+        return (losses == [value]).then_some(());
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -5571,6 +5554,7 @@ fn spell_resolved_return_v1(
         entry,
         copies,
     )
+    .map(|_| ())
 }
 
 /// Animate Dead's return of `card` (its graveyard incarnation) at the entry
@@ -5599,7 +5583,6 @@ fn animate_dead_return_controller_v1(
     card: (ObjectId, u32),
     entry: usize,
     copies: &EntryCopiesV1,
-    entered_creature: &dyn Fn() -> bool,
 ) -> Option<Vec<PlayerId>> {
     let animate = card_id_by_name("Animate Dead")?;
     let history = &state.engine.event_history;
@@ -5663,9 +5646,6 @@ fn animate_dead_return_controller_v1(
             let mut possible = vec![controller];
             let responses =
                 completed_responses_v1(state, published, card.0, controller, entry, copies)?;
-            if responses.guide.is_none() && responses.necromancies.is_empty() {
-                return Some(possible);
-            }
             // The exact pair recorded when Animate Dead attached after
             // returning this incarnation settles the competing triggers.
             // A later attachment by itself says nothing about the return.
@@ -5685,15 +5665,39 @@ fn animate_dead_return_controller_v1(
                 {
                     return Some(possible);
                 }
+                // Pruning cannot erase the pair while these two
+                // incarnations are still attached. The attachment alone
+                // cannot stand in for the missing return record.
+                if crate::state::battlefield_incarnation_holds(state, aura)
+                    && crate::state::battlefield_incarnation_holds(state, entrant)
+                    && state.objects.try_get(aura.object)?.v4.attached_to == Some(entrant)
+                    && state.eternal_v1.as_ref().is_some_and(|eternal| {
+                        !eternal
+                            .e7a
+                            .animated
+                            .iter()
+                            .any(|(source, _)| *source == aura)
+                    })
+                {
+                    return Some(Vec::new());
+                }
             }
-            if let Some((bound, true)) =
-                entry_trigger_return_controllers_v1(state, card.0, entry, entered_creature)
-            {
-                return Some(bound);
-            }
-            possible.extend(responses.necromancies);
-            if let Some(owner) = responses.guide.filter(|owner| !possible.contains(owner)) {
-                possible.push(owner);
+            // If a response made this return, a landfall paying for
+            // a token has to resolve in the same step. The waiting Aura
+            // can fall off before the trigger resolves, so its departure
+            // alone is not the end of this window.
+            for rival in responses.necromancies.into_iter().chain(responses.guide) {
+                if !possible.contains(&rival) && history[entry + 1..history.len()].iter()
+                    .take_while(|row| !is_step_boundary(row))
+                    .any(|row| {
+                        matches!(
+                            row,
+                            CommittedEvent::CreateToken { controller, .. } if *controller == rival
+                        )
+                    })
+                {
+                    possible.push(rival);
+                }
             }
             Some(possible)
         })
@@ -5701,7 +5705,6 @@ fn animate_dead_return_controller_v1(
 
 /// Possible competing controllers, kept separate because only
 /// Necromancy needs a surviving Aura to make a return.
-#[derive(Default)]
 struct ResponseReturnsV1 {
     guide: Option<PlayerId>,
     necromancies: Vec<PlayerId>,
@@ -5739,6 +5742,29 @@ fn guide_entry_v1(
         .then_some(controller)
 }
 
+/// One Guide can return one creature card from its controller's
+/// graveyard. The same graveyard incarnation must have been there
+/// when this Guide entered. Its trigger survives the Guide leaving.
+fn take_guide_return_v1(
+    state: &GameState,
+    guides: &mut Vec<(PlayerId, usize)>,
+    (card, generation): (ObjectId, u32),
+) -> bool {
+    if guides.is_empty() || !creature_card_v1(state, card) {
+        return false;
+    }
+    let Some(live) = state.objects.try_get(card) else {
+        return false;
+    };
+    let Some(at) = guides.iter().position(|&(player, at)| {
+        player == live.owner
+            && zone_and_zcc_at(state, card, at) == Some((Zone::Graveyard, generation))
+    }) else {
+        return false;
+    };
+    guides.remove(at);
+    true
+}
 /// Check the responses between a waiting return and the entry of `card`.
 /// `published` is the Animate Dead trigger's publication or Reanimate's
 /// finalized cast. All responses above it must finish before the entry
@@ -5911,16 +5937,10 @@ fn completed_responses_v1(
                     targeted.remove(at);
                 } else if let Some(at) = by_entry {
                     returned_under = Some(entered.remove(at).3);
-                } else if open.is_empty() {
-                    let owner = state.objects.try_get(*object)?.owner;
-                    let generation = generation?;
-                    let guide = guides.iter().position(|&(player, at)| {
-                        player == owner
-                            && creature_card_v1(state, *object)
-                            && zone_and_zcc_at(state, *object, at)
-                                == Some((Zone::Graveyard, generation))
-                    })?;
-                    guides.remove(guide);
+                } else if open.is_empty()
+                    && !take_guide_return_v1(state, &mut guides, (*object, generation?))
+                {
+                    return None;
                 }
             }
             CommittedEvent::ZoneChange {
@@ -6065,7 +6085,8 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 
 /// The controllers of Necromancy entry triggers (`unpublished_entry_return_v1`)
 /// that must have made the return of `object` at its entry row `entry`,
-/// where no resolving spell or Animate Dead shows the return
+/// with a retained pair taking precedence over any waiting spell
+/// or Aura. Without that pair, try the resolving spell and Aura first
 /// (`resolving_return_controllers_v1`; rulings 1369-1381). Necromancy's
 /// trigger writes no row and its target goes unrecorded, but it puts a
 /// creature card from either graveyard onto the battlefield under its own
@@ -6100,7 +6121,7 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// unrecorded trigger spent:
 /// - The recorded departures right after the entry show the return
 ///   (`departed_with_entry_return_v1`): that controller counts as above.
-/// - Otherwise, where `object` entered as a creature (`entered_creature`),
+/// - Otherwise, where the permanent entered as a creature,
 ///   nothing shows whether this trigger or something unrecorded made the
 ///   return: that controller and the entry row's `controller_before` are
 ///   both possible, unless another Necromancy counts as above.
@@ -6113,7 +6134,7 @@ fn entry_trigger_return_controllers_v1(
     state: &GameState,
     object: ObjectId,
     entry: usize,
-    entered_creature: &dyn Fn() -> bool,
+    copies: &EntryCopiesV1,
 ) -> Option<(Vec<PlayerId>, bool)> {
     let history = &state.engine.event_history;
     if !matches!(
@@ -6194,7 +6215,8 @@ fn entry_trigger_return_controllers_v1(
             zone_change_count: since,
         };
         let bound = entrant.is_some_and(|entrant| records.contains(&(aura, Some(entrant))));
-        let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry, bound) else {
+        let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry, bound, copies)
+        else {
             continue;
         };
         if bound {
@@ -6215,7 +6237,11 @@ fn entry_trigger_return_controllers_v1(
             if !returned.contains(&receipt.controller) {
                 returned.push(receipt.controller);
             }
-        } else if !unattributed.contains(&receipt.controller) && entered_creature() {
+        } else if !unattributed.contains(&receipt.controller)
+            && copies
+                .entered_as(state, object, entry, None)
+                .is_some_and(|(definition, face)| definition_is_creature_v1(definition, face))
+        {
             unattributed.push(receipt.controller);
         }
     }
@@ -6303,7 +6329,8 @@ fn departed_with_entry_return_v1(
 ///   (`graveyard_target_slot_v1`, as `completed_responses_v1` reads it, each
 ///   slot used once), need not have spent the trigger either (rulings
 ///   1426-1436); the card could still have been its unrecorded target, so it
-///   too is a possible lost target.
+///   too is a possible lost target. An intervening Guide can likewise
+///   explain one creature return from its controller's graveyard.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -6321,6 +6348,7 @@ fn unspent_entry_trigger_v1(
     object: ObjectId,
     entry: usize,
     bound: bool,
+    copies: &EntryCopiesV1,
 ) -> Option<bool> {
     let history = &state.engine.event_history;
     // Spells cast after the entry still on the stack, each with its cast and
@@ -6332,6 +6360,7 @@ fn unspent_entry_trigger_v1(
     // Return-slot targets of graveyard-return publications in between, at
     // their graveyard generation then; each accounts for one return.
     let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
+    let mut guides = Vec::new();
     for i in entered + 1..entry {
         let event = history.get(i)?;
         match event {
@@ -6374,24 +6403,31 @@ fn unspent_entry_trigger_v1(
                 to,
                 ..
             } => {
-                let before = zone_and_zcc_before(state, *moved, i);
-                if creature_card_v1(state, *moved)
-                    && before.is_some_and(|before| {
-                        zone_and_zcc_at(state, *moved, entered) == Some(before)
-                    })
-                {
-                    let slot = targeted.iter().position(|&(card, generation)| {
-                        card == *moved && before == Some((Zone::Graveyard, generation))
-                    });
-                    if *to != Zone::Battlefield {
-                        possibly_spent = true;
-                    } else if *moved == object {
-                        return None;
-                    } else if let Some(at) = slot {
+                if let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, *moved, i) {
+                    let card = (*moved, generation);
+                    // Consume a slot even if the card came to the graveyard
+                    // too late to have been Necromancy's own target.
+                    let explained = if *to != Zone::Battlefield {
+                        false
+                    } else if let Some(at) = targeted.iter().position(|target| *target == card) {
                         targeted.remove(at);
-                        possibly_spent = true;
-                    } else if !bound {
-                        return None;
+                        true
+                    } else {
+                        take_guide_return_v1(state, &mut guides, card)
+                    };
+                    if creature_card_v1(state, *moved)
+                        && zone_and_zcc_at(state, *moved, entered)
+                            == Some((Zone::Graveyard, generation))
+                    {
+                        if *to != Zone::Battlefield {
+                            possibly_spent = true;
+                        } else if *moved == object {
+                            return None;
+                        } else if explained {
+                            possibly_spent = true;
+                        } else if !bound {
+                            return None;
+                        }
                     }
                 }
             }
@@ -6421,6 +6457,9 @@ fn unspent_entry_trigger_v1(
                 }
             }
             _ => {}
+        }
+        if let Some(controller) = guide_entry_v1(state, copies, event, i) {
+            guides.push((controller, i));
         }
     }
     open.is_empty().then_some(!possibly_spent)
@@ -7684,48 +7723,38 @@ fn authenticated_mods_for_link(
                 // entering player.
                 let entry_controlled =
                     |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
-                        let creature = || {
-                            entry_copies
-                                .entered_as(state, land, lf_idx, None)
-                                .is_some_and(|(card_def, face)| {
-                                    definition_is_creature_v1(card_def, face)
-                                })
-                        };
-                        match resolving_return_controllers_v1(
-                            state,
-                            land,
-                            lf_idx,
-                            &creature,
-                            &entry_copies,
-                        ) {
-                            Some(possible) => possible.contains(&producer.controller),
-                            None => {
-                                match entry_trigger_return_controllers_v1(
-                                    state, land, lf_idx, &creature,
-                                ) {
-                                    Some((bound, true)) => bound.contains(&producer.controller),
-                                    returned => {
-                                        returned.map_or(
-                                            controller_before == producer.controller,
-                                            |(returned, _)| returned.contains(&producer.controller),
-                                        ) || match recorded_control.as_ref() {
-                                            Some(facts) => zone_and_zcc_at(state, land, lf_idx)
-                                                .is_some_and(|(_, generation)| {
-                                                    facts.possible(
-                                                        (land, generation),
-                                                        lf_idx,
-                                                        producer.controller,
-                                                    )
-                                                }),
-                                            None => {
-                                                live_entrant_controller_v1(state, land, lf_idx)
-                                                    == Some(producer.controller)
-                                            }
-                                        }
-                                    }
+                        // An exact surviving pair records who made this return.
+                        // Check it before assigning any other return to a
+                        // response or crediting a waiting spell or Aura.
+                        let returned =
+                            entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
+                        if let Some((bound, true)) = &returned {
+                            return bound.contains(&producer.controller);
+                        }
+                        if let Some(possible) =
+                            resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
+                        {
+                            return possible.contains(&producer.controller);
+                        }
+                        returned
+                            .map_or(controller_before == producer.controller, |(returned, _)| {
+                                returned.contains(&producer.controller)
+                            })
+                            || match recorded_control.as_ref() {
+                                Some(facts) => zone_and_zcc_at(state, land, lf_idx).is_some_and(
+                                    |(_, generation)| {
+                                        facts.possible(
+                                            (land, generation),
+                                            lf_idx,
+                                            producer.controller,
+                                        )
+                                    },
+                                ),
+                                None => {
+                                    live_entrant_controller_v1(state, land, lf_idx)
+                                        == Some(producer.controller)
                                 }
                             }
-                        }
                     };
                 let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
                     let ((entrant, created), controlled) = match ev {
