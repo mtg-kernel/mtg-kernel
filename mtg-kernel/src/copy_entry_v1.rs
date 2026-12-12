@@ -3115,7 +3115,13 @@ fn token_copy_receipt_of_v1(
 /// #1173 at 873dfc8af): its token is new (generation 0), the creation it
 /// names is a `CreateToken` of that object, with the copied definition,
 /// under the producer's controller, before the record, and no other record
-/// names the same token or the same creation.
+/// names the same token or the same creation. The created object is owned
+/// by that creation's controller: the commit makes a token's owner the
+/// controller it records (`event.rs`, `ProposedEvent::CreateToken`), the
+/// arena keeps every object after it leaves, and nothing reassigns an
+/// owner, so another owner contradicts the creation, live or departed,
+/// whoever controls the token now (round 12a of PR #1173, finding 6 of the
+/// review at ffb7a3db2, rulings 1511-1518).
 fn token_copy_receipt_owns_its_creation_v1(
     state: &GameState,
     at: usize,
@@ -3137,6 +3143,10 @@ fn token_copy_receipt_owns_its_creation_v1(
             }) if *object == token.object
                 && *token_def == values.card_def
                 && *controller == producer.controller
+                && state
+                    .objects
+                    .try_get(token.object)
+                    .is_some_and(|created| created.owner == *controller)
         )
         && !history.iter().enumerate().any(|(i, other)| {
             i != at
@@ -3273,7 +3283,10 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
 /// creation (`installed_values_since_v1`): the writer
 /// (`eternal_cube_c8b_v1::create_token_copy`) records what it captures
 /// from that token (round 11a of PR #1173, finding 5 of the review at
-/// dec9bec72, rulings 1455-1462). Returns the batch.
+/// dec9bec72, rulings 1455-1462), and so with its prototype status as far
+/// as that status shows the capture's (`installed_prototype_agrees_v1`,
+/// round 12a, finding 5 of the review at ffb7a3db2, rulings 1511-1518).
+/// Returns the batch.
 fn token_copy_receipt_admissible_v1(
     state: &GameState,
     at: usize,
@@ -3304,8 +3317,15 @@ fn token_copy_receipt_admissible_v1(
                     values.copied_end_step_sacrifices_v1,
                     values.copied_nightmare_v1,
                 ))
-            && installed_values_since_v1(state, *token, *create_at)
-                .is_none_or(|installed| installed.mods == values.mods)
+            && installed_values_since_v1(state, *token, *create_at).is_none_or(|installed| {
+                installed.mods == values.mods
+                    && installed_prototype_agrees_v1(
+                        state,
+                        installed.prototyped,
+                        values.prototyped,
+                        *create_at,
+                    )
+            })
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
@@ -3368,6 +3388,46 @@ fn installed_values_since_v1(
         return None;
     }
     capture_battlefield_copiable_values(state, link.object)
+}
+
+/// Whether the prototype status `recorded` in a token-copy receipt agrees
+/// with `installed`, the status `installed_values_since_v1` reads now from
+/// the token or its donor, an incarnation nothing can have rewritten since
+/// the creation at `from` (round 12a of PR #1173, finding 5 of the review
+/// at ffb7a3db2, rulings 1511-1518). The writer
+/// (`eternal_cube_c8b_v1::create_token_copy`) records the status it
+/// captures from the new token, which takes the one captured from its
+/// donor (`eternal_pauper_pf2c_v1::apply_pending_token_prototyped`). Since
+/// then only an entry as a new incarnation, or a Saheeli, as-enters or
+/// Metamorph copy that those conditions exclude, marks an incarnation
+/// prototyped (`eternal_pauper_pf2c_v1::note_prototyped_entry`), so one
+/// marked now was marked at the capture. Besides leaving the battlefield
+/// and a Saheeli copy, only the prune in a turn's untap step
+/// (`eternal_pauper_pf2c_v1::begin_turn`) removes the mark, from a
+/// permanent then phased out, and leaves no record. So one unmarked now
+/// was unmarked at the capture unless a turn may have begun since: an
+/// upkeep recorded after `from`, or the untap or upkeep step now (an
+/// interval that crosses its bound between them records no upkeep and
+/// advances no further). Where a turn may have begun, a recorded mark the
+/// incarnation lacks stands: a floor, not the whole history.
+fn installed_prototype_agrees_v1(
+    state: &GameState,
+    installed: bool,
+    recorded: bool,
+    from: usize,
+) -> bool {
+    installed == recorded
+        || (recorded
+            && (matches!(
+                state.step,
+                crate::state::Step::Untap | crate::state::Step::Upkeep
+            ) || state
+                .engine
+                .event_history
+                .of_kinds_v2(&[EventKindV1::UpkeepBegan])
+                .any(|(at, event)| {
+                    at > from && matches!(event, CommittedEvent::UpkeepBegan { .. })
+                })))
 }
 
 /// Whether a token-copy receipt's copied values are structurally possible,
@@ -4988,8 +5048,10 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
 /// (`installed_values_since_v1`), its modifications are the recorded ones:
 /// evidence independent of the token that survives its departure (round
 /// 11a of PR #1173, finding 5 of the review at dec9bec72, rulings
-/// 1455-1462). Nothing is authenticated recursively, and no attachment
-/// today and no later receipt is required.
+/// 1455-1462). Its prototype status there bounds the recorded one in the
+/// same way (`installed_prototype_agrees_v1`, round 12a, finding 5 of the
+/// review at ffb7a3db2, rulings 1511-1518). Nothing is authenticated
+/// recursively, and no attachment today and no later receipt is required.
 fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
     let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
         state.engine.event_history.get(at)
@@ -5029,7 +5091,13 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
             == Some((battlefield, donor.zone_change_count))
         && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
             (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                || installed.mods == values.mods
+                || (installed.mods == values.mods
+                    && installed_prototype_agrees_v1(
+                        state,
+                        installed.prototyped,
+                        values.prototyped,
+                        *create_at,
+                    ))
         })
 }
 
