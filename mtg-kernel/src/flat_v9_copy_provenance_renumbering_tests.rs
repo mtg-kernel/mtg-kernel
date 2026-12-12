@@ -9547,6 +9547,180 @@ fn flat_v9_round9_popular_three_steps_ahead_insect() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// A copied Three Steps Ahead has its own creation, target and departure,
+/// but no cast. Each resolution can explain only one run of new Insects.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round11_popular_chandra_copies_three_steps() {
+    let actor = PlayerId::P0;
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let chandra = put(
+        &mut state,
+        actor,
+        "Chandra, Hope's Beacon",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, chandra, 5);
+    let before = token_copies_v1(&state, actor, insect_def).len();
+    let steps = cast_three_steps_copy_v1(&mut state, actor, insects[0]);
+    // Keep the target on the copy.
+    settle_choosing_v1(&mut state, None);
+    let (original, marks) = r9_cast_marks_v1(&state, steps);
+    let &[(first, target)] = marks.as_slice() else {
+        panic!("one cast target: {marks:?}");
+    };
+    assert_eq!(target, insects[0]);
+    let history = &state.engine.event_history;
+    let (start, copy, id) = (first + 1..history.len())
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            }) if origin.parent == steps => Some((at, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("Chandra's spell copy");
+    assert_ne!(id, original);
+    assert_eq!(casts_of_v1(&state, copy, start), 0);
+    let marker = (start + 1..history.len())
+        .find(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::Targeted { targeting_stack_item, target, .. })
+                    if *targeting_stack_item == id && *target == insects[0]
+            )
+        })
+        .expect("the spell copy kept the target");
+    let runs: Vec<_> = (marker + 1..history.len())
+        .filter(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                    if *token_def == insect_def && *controller == actor
+            )
+        })
+        .collect();
+    let &[early, late] = runs.as_slice() else {
+        panic!("two Insects: {runs:?}");
+    };
+    assert!((early + 1..late).any(|at| matches!(history.get(at),
+        Some(CommittedEvent::SpellCopyCeasedV1 { copy: object, stack_item_id })
+            if *object == copy && *stack_item_id == id
+    )));
+    assert!((late + 1..history.len()).any(|at| matches!(history.get(at),
+        Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, .. }) if *object == steps
+    )));
+    assert_eq!(token_copies_v1(&state, actor, insect_def).len(), before + 2);
+    assert_eq!(token_receipts_v1(&state).len(), 1);
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&state, actor, paid);
+    let label = "Chandra's copy and Three Steps each copied an Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("without the cast target", &|game| {
+                r9_unrelated_row_v1(game, first)
+            }),
+            ("without the copy target", &|game| {
+                r9_unrelated_row_v1(game, marker)
+            }),
+            ("without the copy creation", &|game| {
+                r9_unrelated_row_v1(game, start)
+            }),
+            ("third Insect", &|game| {
+                r11c_extra_insect_v1(game, actor, insect_def)
+            }),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn r11c_extra_insect_v1(game: &GameState, actor: PlayerId, insect: u16) -> GameState {
+    let mut altered = game.clone();
+    crate::event::propose_and_commit(
+        &mut altered,
+        crate::event::ProposedEvent::create_token(insect, actor),
+    );
+    altered
+}
+
+/// At priority the spells still on the stack have not made any tokens.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round11_popular_waiting_three_steps() {
+    let actor = PlayerId::P0;
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    reanimate_metamorph_copying_v1(&mut state, actor, paid);
+    let turn = state.turn;
+    run_until_v1(
+        &mut state,
+        |game, decision| {
+            game.active_player == actor
+                && game.turn > turn
+                && game.step == Step::Main1
+                && idle_v1(game, decision)
+        },
+        |_, _| None,
+    );
+    let before = token_copies_v1(&state, actor, insect_def).len();
+    let mut wrong = Vec::new();
+    for copied in [false, true] {
+        let mut game = state.clone();
+        if copied {
+            let chandra = put(
+                &mut game,
+                actor,
+                "Chandra, Hope's Beacon",
+                Zone::Battlefield,
+            );
+            crate::planeswalker_v1::add_loyalty_counters(&mut game, chandra, 5);
+        }
+        let steps = cast_three_steps_copy_v1(&mut game, actor, insects[0]);
+        for unresolved in (1..=1 + usize::from(copied)).rev() {
+            run_until_v1(
+                &mut game,
+                |g, d| {
+                    matches!(d, Decision::CastSpellOrPass { .. })
+                        && g.stack.len() == unresolved
+                        && g.stack[0].source == steps
+                        && g.stack[unresolved - 1].is_copy == (unresolved == 2)
+                        && g.engine.pending_effect.is_none()
+                        && g.engine.pending_triggers.is_empty()
+                },
+                |_, _| None,
+            );
+            assert_eq!(
+                token_copies_v1(&game, actor, insect_def).len(),
+                before + 1 + usize::from(copied) - unresolved
+            );
+            let label = format!("Three Steps copied={copied} waiting={unresolved}");
+            verdict_v1(&mut wrong, &label, &game, false);
+            let extra = r11c_extra_insect_v1(&game, actor, insect_def);
+            verdict_v1(&mut wrong, &format!("{label} extra Insect"), &extra, true);
+        }
+        // The two-resolution control is in chandra_copies_three_steps.
+        if !copied {
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(token_copies_v1(&game, actor, insect_def).len(), before + 1);
+            verdict_v1(&mut wrong, "Three Steps alone resolved", &game, false);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 9, finding 2 (Popular route, Reflection and an inherited grant):
 /// `actor`'s Mockingbird enters as its Llanowar Elves and Reflection of
 /// Kiki-Jiki copies it: a receipt-free Elves token with the grant (and
