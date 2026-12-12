@@ -1138,6 +1138,7 @@ pub(crate) fn validate_ability_countered_receipt(
                         )
                 })
                 && object_was_link_on_battlefield_prior_to(state, link, at)
+                && springheart_counter_witnessed_v1(state, at, producer)
         }
         CounteredAbilityKindV1::LandAnimate { host } => {
             let has_animate = |card_def: u16| -> bool {
@@ -5716,6 +5717,147 @@ fn spell_resolved_return_v1(
     .map(|_| ())
 }
 
+/// The same entry and controller evidence supplies the global pool
+/// and each named trigger. Keep history order even under B21.
+fn controlled_landfalls_v1(
+    state: &GameState,
+    player: PlayerId,
+    recorded_control: Option<&ControlFactsV1>,
+) -> Vec<usize> {
+    let entry_copies = EntryCopiesV1::read(state);
+    // The controller an entry put the permanent under, from that
+    // incarnation's evidence (round 9 of PR #1173, finding 1): a
+    // supported noncast return names it
+    // (`resolving_return_controllers_v1`: Reanimate's caster,
+    // whatever the card's graveyard, or Animate Dead's with every
+    // controller its responses leave possible, rulings
+    // 1353-1367); otherwise a Necromancy trigger that must have
+    // made the return names its controller in place of the
+    // graveyard's (`entry_trigger_return_controllers_v1`, rulings
+    // 1369-1381), or, where a lost possible target or a
+    // completed ability counter leaves the return of an entrant
+    // that entered as a creature unattributed, with it (rulings
+    // 1383-1393 and 1394-1405), or else the
+    // entry kept the controller before it; or, unless the
+    // engine's own Necromancy record binds the return (rulings
+    // 1406-1415), where every control change is
+    // recorded, its observed control in that interval
+    // (`ControlFactsV1`, the live controller among the
+    // observations); elsewhere the live controller of that same
+    // incarnation shows it possible (`live_entrant_controller_v1`,
+    // rulings 1255-1268). A departed card's or a later
+    // incarnation's present controller never stands in for the
+    // entering player.
+    let entry_controlled = |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
+        // An exact surviving pair records who made this return.
+        // Check it before assigning any other return to a
+        // response or crediting a waiting spell or Aura.
+        let returned = entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
+        if let Some((bound, true)) = &returned {
+            return bound.contains(&player);
+        }
+        if let Some(possible) = resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
+        {
+            return possible.contains(&player);
+        }
+        returned.map_or(controller_before == player, |(returned, _)| {
+            returned.contains(&player)
+        }) || match recorded_control {
+            Some(facts) => zone_and_zcc_at(state, land, lf_idx)
+                .is_some_and(|(_, generation)| facts.possible((land, generation), lf_idx, player)),
+            None => live_entrant_controller_v1(state, land, lf_idx) == Some(player),
+        }
+    };
+    let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
+        let ((entrant, created), controlled) = match ev {
+            event::CommittedEvent::ZoneChange {
+                object: land,
+                to: crate::state::Zone::Battlefield,
+                controller_before,
+                ..
+            } => (
+                (*land, None),
+                entry_controlled(*land, lf_idx, *controller_before),
+            ),
+            event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            } => ((*object, Some(*token_def)), *controller == player),
+            _ => return false,
+        };
+        controlled
+            && entry_copies
+                .entered_as(state, entrant, lf_idx, created)
+                .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
+    };
+    state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| is_controller_landfall(i, event).then_some(i))
+        .collect()
+}
+
+/// A countered Nantuko trigger and a paid copy cannot spend the same
+/// landfall of the same source. Check each named outcome against a
+/// distinct earlier opportunity. Multiple tokens made by one stack item
+/// still spend only one opportunity. Unnamed Insects stay in the pool.
+fn springheart_counter_witnessed_v1(
+    state: &GameState,
+    at: usize,
+    producer: &AbilitySourceContractV4,
+) -> bool {
+    let history = &state.engine.event_history;
+    let same = |other: &AbilitySourceContractV4| {
+        other.source == producer.source
+            && other.zone_change_count == producer.zone_change_count
+            && other.controller == producer.controller
+            && other.card_def == producer.card_def
+    };
+    let mut items = std::collections::BTreeSet::new();
+    let mut outcomes = Vec::new();
+    for (i, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::AbilityCountered {
+                kind: CounteredAbilityKindV1::SpringheartLandfall { producer: p },
+                ..
+            } if same(p) => {
+                // The first counter receipt checks this source's entire history.
+                if i < at {
+                    return true;
+                }
+                outcomes.push(i);
+            }
+            ProvenanceV1::TokenCopyCreated {
+                producer: p,
+                stack_item,
+                create_at,
+                ..
+            } if same(p) && items.insert(*stack_item) => outcomes.push(*create_at),
+            _ => {}
+        }
+    }
+    outcomes.sort_unstable();
+    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+    let landfalls = controlled_landfalls_v1(state, producer.controller, control.as_ref());
+    let link = (producer.source, producer.zone_change_count);
+    let mut available = landfalls.into_iter().filter(|&i| {
+        zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
+            && control
+                .as_ref()
+                .is_none_or(|facts| facts.possible(link, i, producer.controller))
+    });
+    outcomes
+        .into_iter()
+        .all(|end| available.next().is_some_and(|i| i < end))
+}
+
 /// Countered landfalls spend a trigger too. Use the same evidence when
 /// finding an entry's controller and counting that controller's outcomes.
 fn countered_landfall_v1(row: &CommittedEvent, controller: PlayerId) -> Option<StackItemId> {
@@ -8908,94 +9050,10 @@ fn authenticated_mods_for_link(
                 // copy ends, and neither a later incarnation's nor a later
                 // copy's land definition makes an earlier entry one (review
                 // of PR #1173 at c1bcc9281, finding 1).
-                let entry_copies = EntryCopiesV1::read(state);
                 let recorded_control =
                     crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
-                // The controller an entry put the permanent under, from that
-                // incarnation's evidence (round 9 of PR #1173, finding 1): a
-                // supported noncast return names it
-                // (`resolving_return_controllers_v1`: Reanimate's caster,
-                // whatever the card's graveyard, or Animate Dead's with every
-                // controller its responses leave possible, rulings
-                // 1353-1367); otherwise a Necromancy trigger that must have
-                // made the return names its controller in place of the
-                // graveyard's (`entry_trigger_return_controllers_v1`, rulings
-                // 1369-1381), or, where a lost possible target or a
-                // completed ability counter leaves the return of an entrant
-                // that entered as a creature unattributed, with it (rulings
-                // 1383-1393 and 1394-1405), or else the
-                // entry kept the controller before it; or, unless the
-                // engine's own Necromancy record binds the return (rulings
-                // 1406-1415), where every control change is
-                // recorded, its observed control in that interval
-                // (`ControlFactsV1`, the live controller among the
-                // observations); elsewhere the live controller of that same
-                // incarnation shows it possible (`live_entrant_controller_v1`,
-                // rulings 1255-1268). A departed card's or a later
-                // incarnation's present controller never stands in for the
-                // entering player.
-                let entry_controlled =
-                    |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
-                        // An exact surviving pair records who made this return.
-                        // Check it before assigning any other return to a
-                        // response or crediting a waiting spell or Aura.
-                        let returned =
-                            entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
-                        if let Some((bound, true)) = &returned {
-                            return bound.contains(&producer.controller);
-                        }
-                        if let Some(possible) =
-                            resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
-                        {
-                            return possible.contains(&producer.controller);
-                        }
-                        returned
-                            .map_or(controller_before == producer.controller, |(returned, _)| {
-                                returned.contains(&producer.controller)
-                            })
-                            || match recorded_control.as_ref() {
-                                Some(facts) => zone_and_zcc_at(state, land, lf_idx).is_some_and(
-                                    |(_, generation)| {
-                                        facts.possible(
-                                            (land, generation),
-                                            lf_idx,
-                                            producer.controller,
-                                        )
-                                    },
-                                ),
-                                None => {
-                                    live_entrant_controller_v1(state, land, lf_idx)
-                                        == Some(producer.controller)
-                                }
-                            }
-                    };
-                let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
-                    let ((entrant, created), controlled) = match ev {
-                        event::CommittedEvent::ZoneChange {
-                            object: land,
-                            to: crate::state::Zone::Battlefield,
-                            controller_before,
-                            ..
-                        } => (
-                            (*land, None),
-                            entry_controlled(*land, lf_idx, *controller_before),
-                        ),
-                        event::CommittedEvent::CreateToken {
-                            object,
-                            token_def,
-                            controller,
-                            ..
-                        } => (
-                            (*object, Some(*token_def)),
-                            *controller == producer.controller,
-                        ),
-                        _ => return false,
-                    };
-                    controlled
-                        && entry_copies
-                            .entered_as(state, entrant, lf_idx, created)
-                            .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
-                };
+                let landfalls =
+                    controlled_landfalls_v1(state, producer.controller, recorded_control.as_ref());
                 // A Springheart Nantuko incarnation is a possible trigger
                 // source of `producer.controller` at a landfall when it is on
                 // the battlefield there and possibly theirs then: the most
@@ -9013,10 +9071,7 @@ fn authenticated_mods_for_link(
                 let count_springheart_triggers = |end: usize| -> (bool, usize) {
                     let mut producer_saw_landfall = false;
                     let mut triggers: usize = 0;
-                    for (lf_idx, ev) in state.engine.event_history[..end].iter().enumerate() {
-                        if !is_controller_landfall(lf_idx, ev) {
-                            continue;
-                        }
+                    for &lf_idx in landfalls.iter().take_while(|&&i| i < end) {
                         // The producer itself witnessed an eligible landfall:
                         // its exact incarnation, possibly its controller's.
                         if zone_and_zcc_at(state, producer.source, lf_idx)
