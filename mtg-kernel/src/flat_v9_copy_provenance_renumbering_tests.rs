@@ -20058,7 +20058,7 @@ fn flat_v9_round12_eternal_reanimated_angler_after_animated_arbor() {
     delta_arbor_return_v1(
         "Flash",
         &[("Guide stifled, later Reanimate and Delta", true, false)],
-        true,
+        DeltaSpellV1::ReanimateAngler,
     );
 }
 
@@ -20067,19 +20067,62 @@ fn flat_v9_round12_eternal_reanimated_angler_after_stifled_necromancy() {
     delta_arbor_return_v1(
         "Necromancy",
         &[("Necromancy stifled, later Reanimate and Delta", true, false)],
-        true,
+        DeltaSpellV1::ReanimateAngler,
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaSpellV1 {
+    None,
+    ReanimateAngler,
+    ReanimateArbor,
+    Exhume,
+    Ritual,
+}
+
+#[test]
+fn flat_v9_round12_eternal_zero_value_return_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide stifled, later zero-value Reanimate and Delta",
+            true,
+            false,
+        )],
+        DeltaSpellV1::ReanimateArbor,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_exhume_after_animated_arbor() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Exhume and Delta", true, false)],
+        DeltaSpellV1::Exhume,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_ritual_before_animated_angler() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor, Ritual before Animate Dead returned Angler",
+            false,
+            true,
+        )],
+        DeltaSpellV1::Ritual,
+    );
+}
 /// The R11 departed-Arbor game for each case (its label, whether Stifle
 /// counters the response's trigger, and whether Animate Dead enchants the
 /// Angler rather than the Arbor), with the actor's Polluted Delta cracked
 /// for an Insect in the caster's main phase after the Arbor's return.
 fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
-    delta_arbor_return_v1(response, cases, false);
+    delta_arbor_return_v1(response, cases, DeltaSpellV1::None);
 }
 
-fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate_angler: bool) {
+fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: DeltaSpellV1) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -20113,8 +20156,10 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate
         let delta = put(&mut game, actor, "Polluted Delta", Zone::Battlefield);
         let island = put(&mut game, actor, "Island", Zone::Library);
         let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Graveyard);
-        // The only other creature card in a graveyard: the stifled
-        // response's target, or the card Animate Dead enchants.
+        // Keep the Guide target in the actor's graveyard even when the
+        // later spell returns the caster's own zero-value creature.
+        let second_arbor = (later == DeltaSpellV1::ReanimateArbor)
+            .then(|| put(&mut game, caster, "Dryad Arbor", Zone::Graveyard));
         let angler =
             (stifled || elsewhere).then(|| put(&mut game, actor, "Gurmag Angler", Zone::Graveyard));
         let target = if stifled { angler.unwrap() } else { arbor };
@@ -20191,6 +20236,24 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
             None
         };
+        // A response that has already finished leaves the Aura free to
+        // return the Angler, even though the spell was cast after entry.
+        let ritual = (later == DeltaSpellV1::Ritual).then(|| {
+            assert!(elsewhere);
+            run_until_v1(
+                &mut game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.objects.get(arbor).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| item.source == waiting)
+                },
+                |_, _| None,
+            );
+            let spell = put(&mut game, caster, "Dark Ritual", Zone::Hand);
+            add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
+            cast_v1(&mut game, spell, &[]);
+            spell
+        });
         settle_choosing_v1(&mut game, None);
         // The actual controllers and order of the returns.
         let live = game.objects.get(arbor);
@@ -20223,6 +20286,10 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate
             let returned = moves(&game, angler);
             if elsewhere {
                 assert!(entry < returned[0]);
+                if let Some(ritual) = ritual {
+                    let end = moves(&game, ritual)[0];
+                    assert!(entry < end && end < returned[0]);
+                }
             } else {
                 assert!(returned.is_empty());
             }
@@ -20237,22 +20304,50 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate
             let left = moves(&game, waiting)[1];
             assert!(entry < left && left < created);
         }
-        if reanimate_angler {
+        let returns_angler = matches!(later, DeltaSpellV1::ReanimateAngler | DeltaSpellV1::Exhume);
+        if returns_angler || second_arbor.is_some() {
             assert!(stifled && !elsewhere);
-            let angler = angler.unwrap();
+            let other = second_arbor.unwrap_or_else(|| angler.unwrap());
             run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
-            let spell = put(&mut game, caster, "Reanimate", Zone::Hand);
-            add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
+            let exhume = later == DeltaSpellV1::Exhume;
+            let card = if exhume { "Exhume" } else { "Reanimate" };
+            let spell = put(&mut game, caster, card, Zone::Hand);
+            add_mana_v1(
+                &mut game,
+                caster,
+                &[(ManaColor::B, if exhume { 2 } else { 1 })],
+            );
             let before = game.engine.event_history.len();
-            cast_v1(&mut game, spell, &[Target::Object(angler)]);
-            settle_choosing_v1(&mut game, None);
-            let returned = moves(&game, angler)[0];
+            if exhume {
+                cast_v1(&mut game, spell, &[]);
+                settle_choosing_v1(&mut game, Some(other));
+            } else {
+                cast_v1(&mut game, spell, &[Target::Object(other)]);
+                settle_choosing_v1(&mut game, None);
+            }
+            let returned = moves(&game, other)[0];
             let resolved = moves(&game, spell)[0];
             assert!(entry < before && before < returned && returned < resolved);
-            assert!(game.engine.event_history[returned + 1..resolved].iter().any(|row| {
-                matches!(row, CommittedEvent::LifeLoss { player, amount: 7 } if *player == caster)
+            let history = &game.engine.event_history;
+            assert!(history[before..returned].iter().any(|row| {
+                matches!(row, CommittedEvent::SpellCast { spell: id, .. } if *id == spell)
             }));
-            assert_eq!(game.objects.get(angler).controller, caster);
+            let losses: Vec<_> = history[returned + 1..resolved]
+                .iter()
+                .filter_map(|row| match row {
+                    CommittedEvent::LifeLoss { player, amount } => Some((*player, *amount)),
+                    _ => None,
+                })
+                .collect();
+            if later == DeltaSpellV1::ReanimateAngler {
+                assert_eq!(losses, vec![(caster, 7)]);
+            } else {
+                assert!(losses.is_empty());
+            }
+            assert_eq!(
+                game.objects.get(other).controller,
+                if exhume { actor } else { caster }
+            );
             assert_eq!(
                 game.objects.get(waiting).v4.attached_to,
                 Some(link(&game, arbor))
@@ -20369,7 +20464,7 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], reanimate
                 assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
                 assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
                 assert!(killed < fell[0]);
-                let zone = if reanimate_angler {
+                let zone = if returns_angler {
                     Zone::Battlefield
                 } else {
                     Zone::Graveyard
