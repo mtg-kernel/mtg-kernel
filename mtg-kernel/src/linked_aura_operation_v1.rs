@@ -1617,6 +1617,8 @@ thread_local! {
     static BOUND_WORK_COUNTS_V1: std::cell::Cell<BoundWorkCountsV1> =
         const { std::cell::Cell::new(BoundWorkCountsV1 {
             entry_crossings: 0,
+            banner_charges: 0,
+            first_banner_charge: None,
             stages: 0,
             crossed_stages: 0,
             snapshots: 0,
@@ -1635,6 +1637,10 @@ thread_local! {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BoundWorkCountsV1 {
     pub(crate) entry_crossings: u64,
+    pub(crate) banner_charges: u64,
+    /// Step and crossing status of the first Banner receipt, including a
+    /// receipt in a discarded characteristic preview.
+    pub(crate) first_banner_charge: Option<(u64, bool)>,
     pub(crate) stages: u64,
     pub(crate) crossed_stages: u64,
     pub(crate) snapshots: u64,
@@ -5556,12 +5562,25 @@ pub(crate) fn commit_entry_color(
     state.objects.get_mut(object).v4.chosen_color = Some(color);
     let marker =
         u32::try_from(state.engine.event_history.len()).map_err(|_| "Banner marker overflow")?;
-    hook_append(
+    let result = hook_append(
         state,
         CommittedEvent::BannerEntryColorCommittedV1 {
             entered: Box::new(entered),
         },
-    )?;
+    );
+    #[cfg(all(
+        test,
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    note_bound_work_v1(|counts| {
+        counts.banner_charges += 1;
+        counts.first_banner_charge.get_or_insert((
+            crate::step_bound_v1::steps_since_decision_v1(state),
+            result.is_err(),
+        ));
+    });
+    result?;
     state
         .engine
         .linked_aura_operation_v1

@@ -21917,11 +21917,26 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
     })
 }
 
+/// Reconstruction charges belong to the open validation frame until
+/// `validate_metered_v1` returns. Check that frame before preflight turns
+/// a native refusal into a halt and discards its reason.
+fn preflight_replay_v1(
+    state: &GameState,
+    validate: impl FnOnce(&GameState) -> Result<(), String>,
+) -> Result<(), String> {
+    validate(state).inspect_err(|refusal| {
+        step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+            step_bound_v1::frame_meter_v1(state),
+            refusal,
+        );
+    })
+}
+
 /// The halt the driver's preflight records for a world whose saved state
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
 fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
-    if let Err(_error) = guarded_time_stop_validate_v1(state)
+    if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
         .and_then(|()| {
@@ -21958,7 +21973,11 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     if let Err(source) = validate_battlefield_pt(state) {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
-    if native_validation_stage("drake", crate::drake_hatcher_v1::custody::validate(state)).is_err()
+    if native_validation_stage(
+        "drake",
+        preflight_replay_v1(state, crate::drake_hatcher_v1::custody::validate),
+    )
+    .is_err()
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
@@ -21970,7 +21989,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
-    if let Err(_error) = crate::fiendish_panda_v1::validate_state(state) {
+    if let Err(_error) = preflight_replay_v1(state, crate::fiendish_panda_v1::validate_state) {
         #[cfg(test)]
         eprintln!("Panda prework validation rejected: {_error}");
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
@@ -32159,10 +32178,16 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = ravenous_owner {
-        if crate::ravenous_amulet_v1::resolve(state, owner, &ctx).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
+        match crate::ravenous_amulet_v1::resolve(state, owner, &ctx) {
+            Ok(()) => {}
+            Err(StopV1::Crossed(crossed)) => {
+                crossed.settle_at(state, item.source);
+            }
+            Err(StopV1::Refused(_)) => {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+                return ResolutionProgress::Suspended;
+            }
         }
         return ResolutionProgress::Complete;
     }
@@ -39519,7 +39544,7 @@ fn expected_spell_copy(
 /// Copies the live, cast spell `spell` for `controller` (707.10): the copy
 /// keeps its targets, mode, X and kicker, is put on top of the stack, and
 /// is not cast. Returns the copy's source and stack incarnation, or `None`
-/// once the spell has left the stack.
+/// if the spell has left the stack or the copy crossed the step bound.
 pub(crate) fn copy_spell_for(
     state: &mut GameState,
     spell: ObjectId,
@@ -39588,19 +39613,26 @@ pub(crate) fn copy_spell_for(
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w04_v1::inherit_casualty_copy(state, spell, copy_source);
     state.stack.push(copy);
-    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
-        return None;
-    }
-    if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
-        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
-            state,
-            copy_stack_item,
-        )
-        .is_err()
-    {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, copy_source));
-    }
+    record_copy_publication_v1(state, copy_source, copy_stack_item).ok()?;
     Some((copy_source, copy_stack_item))
+}
+
+// Both copy producers publish the stack row before its card-specific history.
+// A receipt can exhaust the budget even when the hook itself reports success.
+fn record_copy_publication_v1(
+    state: &mut GameState,
+    source: ObjectId,
+    id: StackItemId,
+) -> step_bound_v1::ChargeV1 {
+    crate::extra_turn_v1::record_publication(state, id)?;
+    let faebloom = crate::faebloom_trick_v43::publish_spell(state, id);
+    step_bound_v1::crossed_v1(state)?;
+    if faebloom.is_err()
+        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(state, id).is_err()
+    {
+        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+    }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// Whether `slot` of `spell` (with target `spec`) is an X-bounded creature
@@ -40054,18 +40086,9 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         return (copy_source, copy_stack_item);
     }
     state.stack.push(copy);
-    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
-        return (copy_source, copy_stack_item);
-    }
-    if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
-        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
-            state,
-            copy_stack_item,
-        )
-        .is_err()
-    {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, copy_source));
-    }
+    // The caller needs the created identity even on a crossing and checks
+    // the meter before it can continue with target selection.
+    record_copy_publication_v1(state, copy_source, copy_stack_item).defer_crossing_v1();
     (copy_source, copy_stack_item)
 }
 
@@ -43112,6 +43135,9 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, stack_item_id)?;
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());

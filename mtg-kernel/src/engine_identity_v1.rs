@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 stops follow-up damage, shuffles, choices and record updates when
-/// a card effect first crosses the step limit (#1133).
+/// 9 stops card effects, linked entry and legacy damage replay on the first
+/// step overrun, before later choices, shuffles or history reads (#1133).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).

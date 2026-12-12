@@ -29,6 +29,46 @@ fn pad(state: &mut GameState, steps: u64) {
     state.engine.event_history.set_step_budget_v1(budget);
 }
 
+#[test]
+fn preflight_checks_the_producing_frame_before_the_world_receives_its_meter() {
+    let mut state = world();
+    put(&mut state, P0, "Guttersnipe", Zone::Battlefield);
+    let source = put(&mut state, P0, "Guttersnipe", Zone::Battlefield);
+    let mut meter = state.engine.event_history.step_budget_v1();
+    let result = step_bound_v1::validate_with_meter_v1(&state, &mut meter, |world| {
+        preflight_replay_v1(world, |world| {
+            let mut replay = world.clone();
+            let charge = step_bound_v1::reconstruction_v1(world, &mut replay)?;
+            pad(&mut replay, STEP_BOUND_V1 + 1);
+            charge.finish_for(world, &replay, source)
+        })
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        step_bound_v1::RECONSTRUCTION_CROSSED_V1
+    );
+    assert_eq!(meter.steps, STEP_BOUND_V1 + 1);
+    assert_eq!(meter.halt_source, Some(source));
+    assert!(!step_bound_v1::work_exceeded_v1(&state));
+    let mut clean = state.engine.event_history.step_budget_v1();
+    let ordinary = step_bound_v1::validate_with_meter_v1(&state, &mut clean, |world| {
+        preflight_replay_v1(world, |_| Err("invalid journal".into()))
+    });
+    assert_eq!(ordinary.unwrap_err(), "invalid journal");
+    assert_eq!(clean, state.engine.event_history.step_budget_v1());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a crossing refusal came from a metered budget that holds no crossing")]
+fn preflight_rejects_a_reserved_error_without_a_frame_crossing() {
+    let state = world();
+    let mut meter = state.engine.event_history.step_budget_v1();
+    let _ = step_bound_v1::validate_with_meter_v1(&state, &mut meter, |world| {
+        preflight_replay_v1(world, |_| Err(step_bound_v1::INTERVAL_CROSSED_V1.into()))
+    });
+}
+
 /// The halt the settlement recorded, and the driver returns it without
 /// appending.
 fn assert_settled_halt(state: &mut GameState) {

@@ -1035,6 +1035,89 @@ mod limited {
     }
 
     #[test]
+    fn paid_amulet_stops_at_the_first_effect_or_completion_crossing() {
+        use crate::event::ravenous_amulet_paid_future_tests::{cast_amulet, finish, paid_priority};
+        use crate::policy_observation_v6::tests::advance_to_next_main_for;
+
+        let (mut state, source) = cast_amulet(P0);
+        let victim = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let spare = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+        act(&mut state, Action::ActivateAbility(source, 0));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseCostTargets { ref candidates, remaining: 1, .. }
+                if candidates.contains(&victim) && candidates.contains(&spare)
+        ));
+        step(&mut state, Action::ChooseCostTarget(victim)).unwrap();
+        assert_eq!(state.objects.get(spare).zone, Zone::Battlefield);
+        paid_priority(&mut state, P0);
+        assert_eq!(state.objects.get(victim).zone, Zone::Graveyard);
+        assert!(state.objects.get(source).tapped);
+        assert_eq!(
+            state.players[P0.index()].mana_pool[ManaColor::C.pool_index()],
+            0
+        );
+        let hand = state.players[P0.index()].hand.len();
+
+        let resolve = |branch: &mut GameState| {
+            late_charges_v1::take_crossings();
+            assert_eq!(branch.stack.last().unwrap().source, source);
+            // The resolution scope can restore the halt after a spurious refusal.
+            // Check progress as well as the halt before the next driver pass.
+            assert_eq!(resolve_top_of_stack(branch), ResolutionProgress::Complete);
+            if crossed_v1(branch).is_err() {
+                assert_eq!(late_charges_v1::take_crossings(), 1);
+                assert_eq!(
+                    branch.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, source))
+                );
+            }
+        };
+        let (fit, draw) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(
+                event,
+                CommittedEvent::Draw {
+                    player: P0,
+                    object: Some(_)
+                }
+            )
+        });
+        assert_eq!(fit.players[P0.index()].hand.len(), hand + 1);
+        assert_eq!(fit.objects.get(source).counters.soul, 1);
+        assert_eq!(draw.players[P0.index()].hand.len(), hand + 1);
+        assert_eq!(draw.objects.get(source).counters.soul, 0);
+        assert!(draw.stack.is_empty());
+
+        // The completion itself stays committed. expect_halt also checks the
+        // late-work probe immediately before completion validation.
+        let (_, completed) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(event, CommittedEvent::RavenousCompletedV1 { .. })
+        });
+        assert_eq!(completed.objects.get(source).counters.soul, 1);
+
+        finish(&mut state);
+        advance_to_next_main_for(&mut state, P0);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 4;
+        act(&mut state, Action::ActivateAbility(source, 1));
+        paid_priority(&mut state, P0);
+        assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+        let life = state.players[P1.index()].life;
+        let (fit, loss) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(
+                event,
+                CommittedEvent::LifeLoss {
+                    player: P1,
+                    amount: 1
+                }
+            )
+        });
+        assert_eq!(fit.players[P1.index()].life, life - 1);
+        assert_eq!(loss.players[P1.index()].life, life - 1);
+        assert!(loss.stack.is_empty());
+    }
+
+    #[test]
     fn ravenous_amulet_soul_input_crossing_does_not_place_the_counter() {
         let (mut state, source) = crate::event::ravenous_amulet_paid_future_tests::cast_amulet(P0);
         let victim = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
