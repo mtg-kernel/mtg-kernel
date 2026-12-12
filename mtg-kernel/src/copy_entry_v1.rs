@@ -6821,11 +6821,15 @@ fn counter_trigger_identity_v1(
 /// 14j of PR #1173, rulings 1659-1668). The entry row's `controller_before`
 /// is the graveyard's controller, which need not be the entering player:
 /// - Necromancy: the latest entry onto the battlefield from `after` to the
-///   entry is the Aura's own entry from the stack, and every row between
-///   them that could stand for another return, cast or resolution
+///   entry, past any creature spell's own checked entry of a card that
+///   makes no return (`unrelated_creature_entry_v1`, round 15j, rulings
+///   1725-1732), is the Aura's own entry from the stack, and every row
+///   between them that could stand for another return, cast or resolution
 ///   (`return_interval_crossed_v1`) belongs to a spell cast after that entry
 ///   that completed before the return (`completed_spells_between_v1`, round
-///   15a of PR #1173, rulings 1689-1696: a response to the Aura's trigger).
+///   15a of PR #1173, rulings 1689-1696: a response to the Aura's trigger;
+///   round 15j: such a creature's entry completes it). A later Aura's entry
+///   is never passed, so an earlier Aura is never read past it.
 ///   The Aura's checked published cast is after `after`
 ///   (`necromancy_response_v1`), with no step boundary from it to the entry,
 ///   and that Aura can explain this return
@@ -6854,7 +6858,8 @@ fn sprite_returned_under_v1(
     };
     let card = (sprite, generation);
     // Round 15a: the latest entry onto the battlefield before the return,
-    // with only completed spells between them.
+    // with only completed spells between them. Round 15j: past an
+    // unrelated creature spell's own checked entry, which completed there.
     let aura = (after + 1..entered)
         .rev()
         .find(|&i| {
@@ -6864,7 +6869,7 @@ fn sprite_returned_under_v1(
                     to: Zone::Battlefield,
                     ..
                 })
-            )
+            ) && !unrelated_creature_entry_v1(state, copies, i)
         })
         .and_then(|i| match history.get(i) {
             Some(CommittedEvent::ZoneChange {
@@ -6875,7 +6880,7 @@ fn sprite_returned_under_v1(
             }) => Some((*object, i)),
             _ => None,
         })
-        .filter(|&(_, aura_entry)| completed_spells_between_v1(state, aura_entry, entered));
+        .filter(|&(_, aura_entry)| completed_spells_between_v1(state, copies, aura_entry, entered));
     if let Some((aura, aura_entry)) = aura {
         let explained = |&(cast_at, _): &(usize, PlayerId)| {
             cast_at > after
@@ -6919,14 +6924,22 @@ fn sprite_returned_under_v1(
 ///   the publication; a bare cast with none refuses.
 /// - Its departure before `to`: its move off the stack, not onto the
 ///   battlefield, at its cast's stack generation, or a Prepare copy's
-///   cessation naming its cast identity (`PrepareCopyCeasedV1`).
+///   cessation naming its cast identity (`PrepareCopyCeasedV1`). Round 15j
+///   (rulings 1725-1732): or a creature spell's own checked entry, onto the
+///   battlefield under its cast's controller at that generation, of a card
+///   that makes no return (`unrelated_creature_entry_v1`).
 ///
-/// Anything else refuses: a permanent entering between (Karmic Guide) could
-/// have made the return, a copy-producer publication could stand for
-/// another, a spell still on the stack at the return was not out of the
-/// way, and a spell cast before `from` leaving the stack is not read as a
-/// response.
-fn completed_spells_between_v1(state: &GameState, from: usize, to: usize) -> bool {
+/// Anything else refuses: any other permanent entering between (Karmic
+/// Guide, another Necromancy) could have made the return, a copy-producer
+/// publication could stand for another, a spell still on the stack at the
+/// return was not out of the way, and a spell cast before `from` leaving
+/// the stack is not read as a response.
+fn completed_spells_between_v1(
+    state: &GameState,
+    copies: &EntryCopiesV1,
+    from: usize,
+    to: usize,
+) -> bool {
     let history = &state.engine.event_history;
     // Spells cast after `from` still on the stack: the spell, its cast
     // identity and its stack generation.
@@ -6962,7 +6975,8 @@ fn completed_spells_between_v1(state: &GameState, from: usize, to: usize) -> boo
                 let Some(at) = open.iter().position(|&(spell, ..)| spell == *object) else {
                     return false;
                 };
-                if *left_for == Zone::Battlefield
+                if (*left_for == Zone::Battlefield
+                    && !unrelated_creature_entry_v1(state, copies, i))
                     || zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, open[at].2))
                 {
                     return false;
@@ -6983,6 +6997,66 @@ fn completed_spells_between_v1(state: &GameState, from: usize, to: usize) -> boo
         }
     }
     open.is_empty()
+}
+
+/// Whether the row `at` is a creature spell's own checked entry, of a card
+/// that makes no return (round 15j of PR #1173, rulings 1725-1732): the
+/// move of a spell from the stack onto the battlefield under the controller
+/// of its latest published cast before `at`, at that cast's stack
+/// generation, its checked printing (`checked_printing`) a creature card
+/// with no return from a graveyard: not Necromancy
+/// (`unpublished_entry_return_v1`), no registered route
+/// (`registered_route`), and, by the definition it entered as
+/// (`EntryCopiesV1::entered_as`), neither Karmic Guide nor Tishana's
+/// Tidebinder (`response_entry_v1`). Read by cast identity and generation,
+/// never by proximity, identity number or a live name. Such an entry
+/// completes that spell, as a flashed Faerie Mastermind's does when it
+/// answers a waiting Necromancy trigger; it is not that trigger's Aura.
+fn unrelated_creature_entry_v1(state: &GameState, copies: &EntryCopiesV1, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    let Some(event) = history.get(at) else {
+        return false;
+    };
+    let CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        controller_before,
+    } = event
+    else {
+        return false;
+    };
+    let Some((cast_at, receipt)) = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < at)
+        .filter_map(|(position, cast)| match cast {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *object => {
+                Some((position, receipt))
+            }
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    let Some(owner) = state.objects.try_get(*object).map(|card| card.owner) else {
+        return false;
+    };
+    let Ok(Some(printing)) =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, owner)
+    else {
+        return false;
+    };
+    receipt.controller == *controller_before
+        && zone_and_zcc_before(state, *object, at)
+            == Some((Zone::Stack, receipt.stack_zone_change_count))
+        && CARD_DEFS
+            .get(usize::from(printing))
+            .is_some_and(|definition| definition.has_type(crate::card_def::CardType::Creature))
+        && !unpublished_entry_return_v1(printing)
+        && registered_route(printing).is_none()
+        && copies.entered_as(state, *object, at, None).is_some()
+        && response_entry_v1(state, copies, event, at).is_none()
 }
 
 /// Possible competing controllers, kept separate because only
