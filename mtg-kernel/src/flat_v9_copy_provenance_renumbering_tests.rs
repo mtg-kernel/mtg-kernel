@@ -18090,11 +18090,30 @@ fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
     );
 }
 
+/// Round 15f of PR #1173. Each Stifled trigger needs its own
+/// opportunity on the named incarnation. The earlier Nantuko either
+/// missed all the land entries or spent its sole trigger on a paid copy.
+#[test]
+fn flat_v9_round15f_eternal_countered_landfall_needs_its_own_source() {
+    for (name, paid) in [
+        ("R15f earlier Nantuko saw no land", false),
+        ("R15f earlier Nantuko already paid", true),
+    ] {
+        competing_arbor_return_with_counter_v1(
+            "Flash",
+            &[(name, true, false)],
+            true,
+            ArborLandfallV1::CounterAfterDeparted { paid },
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
     CounterAfterSpellbomb,
+    CounterAfterDeparted { paid: bool },
 }
 
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
@@ -18138,12 +18157,46 @@ fn competing_arbor_return_with_counter_v1(
             targeting_stack_item.0
         });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let earlier = if let ArborLandfallV1::CounterAfterDeparted { paid } = landfall {
+            let first = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            act_v1(&mut game, Action::CastSpell(first));
+            act_v1(&mut game, Action::ChooseSpellMode(1));
+            settle_choosing_v1(&mut game, Some(elves));
+            let host = live_link_v1(&game, elves);
+            let source = live_link_v1(&game, first);
+            assert_eq!(game.objects.get(first).v4.attached_to, Some(host));
+            if paid {
+                springheart_landfall_v1(&mut game, actor, false);
+            }
+            assert_eq!(token_receipts_v1(&game).len(), usize::from(paid));
+            let disenchant = put(&mut game, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, disenchant, &[Target::Object(first)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(first).zone, Zone::Graveyard);
+            assert_eq!(live_link_v1(&game, elves), host);
+            Some(source)
+        } else {
+            None
+        };
         let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         act_v1(&mut game, Action::CastSpell(nantuko));
         act_v1(&mut game, Action::ChooseSpellMode(1));
         settle_choosing_v1(&mut game, Some(elves));
-        if stifled || counter_landfall {
+        if let Some(link) = earlier {
+            assert_eq!(
+                link.zone_change_count,
+                game.objects.get(nantuko).zone_change_count
+            );
+        }
+        if (stifled || counter_landfall)
+            && !matches!(
+                landfall,
+                ArborLandfallV1::CounterAfterDeparted { paid: true }
+            )
+        {
             springheart_landfall_v1(&mut game, actor, false);
         }
         run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
@@ -18376,6 +18429,40 @@ fn competing_arbor_return_with_counter_v1(
             &finished,
             &[("unexplained Insect", &extra)],
         );
+        if let Some(link) = earlier {
+            use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let row = good
+                .engine
+                .event_history
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                            journal.as_ref(),
+                            ProvenanceV1::AbilityCountered {
+                                kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                                stack_item,
+                            } if *stack_item == trigger && producer.source == nantuko
+                                && producer.zone_change_count == link.zone_change_count
+                        )
+                    )
+                })
+                .expect("the second Nantuko's countered trigger");
+            let change = |s: &GameState, from: ObjectId, to: ObjectId| {
+                with_history_row_v1(s, row, |record| {
+                    let source = &mut record["CopyEntryProvenanceV1"]["journal"]
+                        ["AbilityCountered"]["kind"]["SpringheartLandfall"]["producer"]["source"];
+                    assert_eq!(source.as_u64(), Some(u64::from(from.0)));
+                    *source = to.0.into();
+                })
+            };
+            let changed = change(good, nantuko, link.object);
+            verdict_v1(&mut wrong, &format!("{name} substituted"), &changed, true);
+            let restored = change(&changed, link.object, nantuko);
+            verdict_v1(&mut wrong, &format!("{name} restored"), &restored, false);
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
         if let Some(id) = activation {
             let good = finished.as_ref().expect("the paid copy was reanimated");
             let kind = "AbilityCountered";
