@@ -5168,11 +5168,9 @@ fn commit_with_entry_batch_and_source_color(
         .is_some_and(|plan| plan.same_library())
     {
         let plan = progenitus_plan.expect("private same-library plan");
-        let input = plan.record_input(state);
-        // The input receipt may be the crossing: the plan is not finished.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        let Ok(input) = plan.record_input(state) else {
             return;
-        }
+        };
         if let Some(queue) = progenitus_completions.as_mut() {
             queue.push(crate::progenitus_v1::CompletionV1::new(plan, input, None));
         } else if let Err(error) = plan.finish(state, input, None) {
@@ -5399,9 +5397,13 @@ fn commit_with_entry_batch_and_source_color(
         }
         _ => None,
     };
-    let progenitus_input = progenitus_plan
+    let Ok(progenitus_input) = progenitus_plan
         .as_ref()
-        .map(|plan| plan.record_input(state));
+        .map(|plan| plan.record_input(state))
+        .transpose()
+    else {
+        return;
+    };
     let linked_exile_departure = crate::linked_exile_v4::capture_departure(state, &event);
     // Exile does not have the battlefield/stack reveal-on-exit rule. A
     // concealed exiled card can enter a hidden zone without naming itself.

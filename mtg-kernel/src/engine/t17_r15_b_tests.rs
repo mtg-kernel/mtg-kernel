@@ -1477,3 +1477,38 @@ mod eternal {
         assert_eq!(refused.players[P0.index()].library, cards);
     }
 }
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn progenitus_input_crossing_stops_before_moving_the_discard() {
+    let mut state = world();
+    put(&mut state, P0, "Forest", Zone::Library);
+    put(&mut state, P0, "Island", Zone::Library);
+    let card = put(&mut state, P0, "Progenitus", Zone::Hand);
+    // A single cleanup discard has no resolving spell or ability.
+    let (fit, crossed) = at_live_receipt(
+        &state,
+        ObjectId(0),
+        |branch| commit_discarded_card(branch, card),
+        |row| matches!(row, CommittedEvent::ProgenitusInputV1 { input } if input.source.source == card),
+    );
+    assert_eq!(fit.objects.get(card).zone, Zone::Library);
+    assert!(fit.engine.event_history.iter().any(|row| matches!(
+        row, CommittedEvent::ProgenitusShuffledV1 { source, .. } if source.source == card
+    )));
+    assert_eq!(crossed.objects.get(card), state.objects.get(card));
+    assert_eq!(
+        crossed.players[P0.index()].hand,
+        state.players[P0.index()].hand
+    );
+    assert_eq!(
+        crossed.players[P0.index()].library,
+        state.players[P0.index()].library
+    );
+    assert_eq!(crossed.engine.event_log, state.engine.event_log);
+    assert_ne!(fit.legacy_rng(), state.legacy_rng());
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
