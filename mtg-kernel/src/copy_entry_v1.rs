@@ -5849,7 +5849,8 @@ fn response_return_left_aura_v1(
             && zone_and_zcc_before(state, object, at) == zone_and_zcc_at(state, object, cast_at)
     };
     // The return can also be attributed directly, for instance when a
-    // Necromancy pair survives or Reanimate recorded its life loss.
+    // Necromancy pair survives, Reanimate recorded its life loss, or a
+    // later ability's published target binds it (Recurring Nightmare).
     let independent = |object: ObjectId, at: usize| {
         if matches!(
             entry_trigger_return_controllers_v1(state, object, at, copies),
@@ -5860,6 +5861,9 @@ fn response_return_left_aura_v1(
         let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, object, at) else {
             return false;
         };
+        if ability_bound_return_v1(state, (object, generation), entry, at) {
+            return true;
+        }
         physical_printing_v1(state, object)
             .and_then(|id| CARD_DEFS.get(usize::from(id)))
             .is_some_and(|def| def.mana_value > 0)
@@ -5909,6 +5913,54 @@ fn response_return_left_aura_v1(
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
     }
+}
+
+/// Whether the return of `card` (that graveyard incarnation) at `at` is
+/// bound to a registered graveyard-return ability published after `entry`
+/// (round 13a of PR #1173): the publication's return slot names that
+/// incarnation (`graveyard_target_slot_v1`), its route returns under the
+/// activator (Recurring Nightmare), its paid evidence matches, and nothing
+/// is cast between it and the return. That ability sits above anything
+/// still waiting and resolves first, and only a countering spell keeps it
+/// from returning a target still legal, so the return is that ability's.
+/// This reads the writer's binding, never the ability's timing.
+fn ability_bound_return_v1(
+    state: &GameState,
+    (card, generation): (ObjectId, u32),
+    entry: usize,
+    at: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    history
+        .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
+        .take_while(|(position, _)| *position < at)
+        .any(|(position, event)| {
+            let CommittedEvent::CopyProducerAbilityPublishedV1 { publication } = event else {
+                return false;
+            };
+            position > entry
+                && matches!(
+                    registered_route(publication.source.card_def),
+                    Some(Route::ResolvingAbility {
+                        from: Zone::Graveyard,
+                        targeted: true,
+                        under_owner: false,
+                        ..
+                    })
+                )
+                && graveyard_target_slot_v1(publication.source.card_def)
+                    .and_then(|slot| publication.targets.get(slot))
+                    == Some(&Target::Object(card))
+                && zone_and_zcc_at(state, card, position) == Some((Zone::Graveyard, generation))
+                && ability_publication_evidence_matches(state, position, publication)
+                && !history[position + 1..at].iter().any(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::PublishedCastIdentityV1 { .. }
+                            | CommittedEvent::SpellCast { .. }
+                    )
+                })
+        })
 }
 
 /// The spell whose cast the `PrepareCopyCeasedV1 { stack_item_id }` row at
