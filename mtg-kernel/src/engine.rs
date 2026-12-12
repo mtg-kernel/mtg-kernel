@@ -44556,7 +44556,7 @@ fn spell_mana_needs_wide_commit_v59(
     player: PlayerId,
     plan: &mana::PaymentPlan,
 ) -> bool {
-    #[cfg(feature = "popular-202612-fixtures")]
+    #[cfg(feature = "eternal-fixtures")]
     if plan.tap_bonus_needs_wide_commit {
         return true;
     }
@@ -44594,7 +44594,7 @@ fn observe_payment_tap(
 
 /// Private synchronous accounting for the same already-checked payment.
 /// Make room for each yield without changing the tap or mana receipts.
-/// A Tablet can move a mixed plan onto this path, so the other sources
+/// A multi-mana tap can move a mixed plan onto this path, so the other sources
 /// still have to run their mana abilities and queue their triggers.
 fn pay_spell_plan_wide_v59(
     state: &mut GameState,
@@ -44636,7 +44636,7 @@ fn pay_spell_plan_wide_v59(
             return 0;
         }
         state.players[player.index()].mana_pool[index] -= amount - spent_before_add;
-        #[cfg(feature = "popular-202612-fixtures")]
+        #[cfg(feature = "eternal-fixtures")]
         if observe_payment_tap(state, player, id).is_err() {
             return 0;
         }
@@ -44673,6 +44673,8 @@ fn pay_spell_plan_wide_v59(
             .0
             .remove(index);
     }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
     #[cfg(feature = "standard-magezero-fixtures")]
@@ -44696,6 +44698,19 @@ fn pay_spell_plan_wide_v59(
 /// tap, mana, pool spend or life payment follows, nothing is spent, and the
 /// caller stops at the same latch (`step_bound_v1`).
 pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
+    u16::try_from(commit_mana_plan(state, player, plan)).unwrap_or(u16::MAX)
+}
+
+// Effect, activation and spell payments all need the same headroom check.
+fn commit_mana_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u32 {
+    if spell_mana_needs_wide_commit_v59(state, player, plan) {
+        pay_spell_plan_wide_v59(state, player, plan)
+    } else {
+        u32::from(pay_plan_ordinary(state, player, plan))
+    }
+}
+
+fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
         if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err()

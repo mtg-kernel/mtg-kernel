@@ -1,13 +1,13 @@
-//! The automatic payment planner for a permanent whose printed abilities an
-//! effect removed and that has granted mana abilities instead (Blood Moon,
-//! Harbinger of the Seas, Spreading Seas, Alpine Moon): it plans the
-//! permanent only for what tapping it by hand adds, one mana a tap (305.7).
+//! Automatic payment must account for what tapping a permanent by hand adds.
+//! Assembled Urza lands produce multiple mana. When Blood Moon, Harbinger of
+//! the Seas, Spreading Seas or Alpine Moon replaces printed abilities with
+//! granted mana abilities, the planner counts one mana per tap (305.7).
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::eternal_sideboard_s1g_v1::{alpine_name_options, alpine_option_name};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{self, ManaColor};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -475,6 +475,342 @@ fn urza_lands_under_blood_moon_pay_one_red_each_both_seats() {
         settled(&mut state);
         assert!(lands.iter().all(|&land| state.objects.get(land).tapped));
     }
+}
+
+/// Start with {U}{U} and check both the cast and the actual choice Deluge offers.
+/// Count mana units across events without requiring a particular event grouping.
+fn check_deluge_payment(
+    state: &mut GameState,
+    float_mine: Option<ObjectId>,
+    expected_taps: &[ObjectId],
+    expected_mana: &[ManaColor],
+    expected_spent: u16,
+    remaining_colorless: u8,
+) {
+    let spell = put(state, P0, "Memory Deluge", Zone::Hand);
+    pool(state, P0, &[ManaColor::U; 2], 0);
+    let start = state.engine.event_history.len();
+    // Replaying from before payment must reproduce the tap, the full mana
+    // events and the cast receipt for this particular way of paying.
+    let mut replay: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for game in [&mut *state, &mut replay] {
+        if let Some(mine) = float_mine {
+            act(game, Action::ActivateManaAbility(mine));
+            assert_eq!(game.players[0].mana_pool, [0, 2, 0, 0, 0, 2]);
+        }
+        cast(game, spell, &[]);
+        assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+    }
+    assert_eq!(*state, replay);
+    assert_eq!(state.state_hash(), replay.state_hash());
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    let spent = item.v4.mana_spent.0;
+    assert_eq!(
+        state.players[0].mana_pool,
+        [0, 0, 0, 0, 0, remaining_colorless]
+    );
+    assert!(state.players[0].restricted_mana_pool.0.is_empty());
+
+    let mut taps = Vec::new();
+    let mut added = Vec::new();
+    for event in state.engine.event_history.range_v2(start..) {
+        match event {
+            CommittedEvent::Tap { object } => taps.push(*object),
+            CommittedEvent::ManaAdded { player, colors } => {
+                assert_eq!(*player, P0);
+                added.extend_from_slice(colors);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(taps.len(), expected_taps.len());
+    for land in expected_taps {
+        assert!(taps.contains(land) && state.objects.get(*land).tapped);
+    }
+
+    let top = state.players[0].library[..usize::from(expected_spent)].to_vec();
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    let prompt = settle(state);
+    assert_eq!(settle(&mut replay), prompt);
+    assert_eq!(settle(&mut restored), prompt);
+    assert_eq!(*state, restored);
+    let Some(Decision::ChooseEffectTargets {
+        player: P0,
+        source,
+        selected_count: 0,
+        min_targets: 2,
+        max_targets: 2,
+        legal_targets,
+        can_finish: false,
+    }) = prompt
+    else {
+        panic!("expected Memory Deluge's two-card selection");
+    };
+    assert_eq!(source, spell);
+    assert_eq!(
+        (spent, legal_targets.len()),
+        (expected_spent, top.len()),
+        "floated Mine {float_mine:?}"
+    );
+    assert!(top
+        .iter()
+        .all(|&id| legal_targets.contains(&Target::Object(id))));
+    added.sort_by_key(|color| color.pool_index());
+    let mut expected = expected_mana.to_vec();
+    expected.sort_by_key(|color| color.pool_index());
+    assert_eq!(added, expected);
+
+    // Selecting the last card makes the observed look count matter. The
+    // remaining cards go to the bottom in a deterministic random order.
+    let last = *top.last().unwrap();
+    for game in [&mut *state, &mut replay, &mut restored] {
+        act(game, Action::ChooseEffectTarget(Target::Object(top[0])));
+        act(game, Action::ChooseEffectTarget(Target::Object(last)));
+        settled(game);
+        assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+        assert!(game.players[0].hand.contains(&top[0]));
+        assert!(game.players[0].hand.contains(&last));
+    }
+    assert_eq!(*state, replay);
+    assert_eq!(*state, restored);
+    assert_eq!(state.state_hash(), replay.state_hash());
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn deluge_looks_at_four_with_automatic_or_explicit_mine_payment() {
+    for float in [true, false] {
+        let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+        state.objects.get_mut(tower).tapped = true;
+        state.objects.get_mut(plant).tapped = true;
+        check_deluge_payment(
+            &mut state,
+            float.then_some(mine),
+            &[mine],
+            &[ManaColor::C; 2],
+            4,
+            0,
+        );
+    }
+}
+
+#[test]
+fn deluge_pays_three_generic_with_mine_and_mountain_under_sphere() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    check_deluge_payment(
+        &mut state,
+        None,
+        &[mine, mountain],
+        &[ManaColor::C, ManaColor::C, ManaColor::R],
+        5,
+        0,
+    );
+}
+
+#[test]
+fn deluge_spends_only_two_of_towers_three_mana() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(mine).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    check_deluge_payment(&mut state, None, &[tower], &[ManaColor::C; 3], 4, 1);
+}
+
+#[test]
+fn deluge_counts_one_from_an_unassembled_mine() {
+    let mut state = game(P0);
+    let mine = put(&mut state, P0, "Urza's Mine", Zone::Battlefield);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    check_deluge_payment(
+        &mut state,
+        None,
+        &[mine, mountain],
+        &[ManaColor::C, ManaColor::R],
+        4,
+        0,
+    );
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    let tablet = put(&mut state, P0, "Tablet of Discovery", Zone::Battlefield);
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Memory Deluge", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U; 2], 0);
+    cast(&mut state, spell, &[]);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert!(state.objects.get(mine).tapped && state.objects.get(tablet).tapped);
+    assert_eq!(state.stack.last().unwrap().v4.mana_spent.0, 5);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+    let restricted = &state.players[0].restricted_mana_pool.0;
+    assert_eq!(restricted.len(), 1);
+    assert_eq!(restricted[0].source.object, tablet);
+    assert_eq!(restricted[0].color, ManaColor::R);
+    assert_eq!(
+        restricted[0].restriction,
+        mtg_kernel::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1
+    );
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { legal_targets, .. }) if legal_targets.len() == 5)
+    );
+}
+
+fn gwenna_and_figure(mut state: GameState) -> (GameState, ObjectId, ObjectId) {
+    let land = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    let growth = put(&mut state, P0, "Wild Growth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, growth, &[Target::Object(land)]);
+    settled(&mut state);
+    let figure = put(&mut state, P0, "Figure of Destiny", Zone::Battlefield);
+    let gwenna = put(&mut state, P0, "Gwenna, Eyes of Gaea", Zone::Battlefield);
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 253;
+    act(&mut state, Action::ActivateAbility(gwenna, 14)); // GG
+    assert_eq!(mana(&state, P0, ManaColor::G), 253);
+    let restricted = &state.players[0].restricted_mana_pool.0;
+    assert_eq!(restricted.len(), 2);
+    assert!(restricted
+        .iter()
+        .all(|unit| unit.color == ManaColor::G && unit.source.object == gwenna));
+    (state, land, figure)
+}
+
+#[test]
+fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
+    let (state, land, figure) = gwenna_and_figure(game(P0));
+    let restricted = &state.players[0].restricted_mana_pool.0;
+
+    // The Mountain is the only source of {R/W}. The two green units from
+    // Gwenna cannot pay that pip and stay in their separate pool.
+    for green in [253, 254, 255] {
+        let mut s = state.clone();
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = next(&mut s)
+        else {
+            panic!("expected priority");
+        };
+        assert_eq!(activatable_abilities.contains(&(figure, 0)), green < 255);
+        if green < 255 {
+            act(&mut s, Action::ActivateAbility(figure, 0));
+            settled(&mut s);
+            assert_eq!(engine::effective_power(&s, figure), 2);
+            assert!(s.objects.get(land).tapped);
+            assert_eq!(s.players[0].mana_pool, [0, 0, 0, 0, green + 1, 0]);
+        } else {
+            assert!(!s.objects.get(land).tapped);
+        }
+        assert_eq!(&s.players[0].restricted_mana_pool.0, restricted);
+    }
+}
+
+#[test]
+fn taxed_figure_spends_ordinary_green_only_when_wild_growth_needs_room() {
+    let mut state = game(P0);
+    let keeper = put(&mut state, P0, "Anointed Peacekeeper", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 2);
+    cast(&mut state, keeper, &[]);
+    let (group, name) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
+        .iter()
+        .enumerate()
+        .find_map(|(group, ids)| {
+            ids.iter()
+                .position(|&id| CARD_DEFS[usize::from(id)].object_name == "Figure of Destiny")
+                .map(|name| (group, name))
+        })
+        .unwrap();
+    for choice in [group, name] {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectOption { player: P0, .. })
+        ));
+        act(
+            &mut state,
+            Action::ChooseEffectOption(u16::try_from(choice).unwrap()),
+        );
+    }
+    settled(&mut state);
+    assert_eq!(state.objects.get(keeper).zone, Zone::Battlefield);
+
+    // The activation costs {2}{R/W}. At 254 green both restricted units
+    // can pay the tax. At 255 use one ordinary green to fit the bonus.
+    let (state, land, figure) = gwenna_and_figure(state);
+    for (green, left) in [(254, 0), (255, 1)] {
+        let mut s = state.clone();
+        s.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        assert!(matches!(
+            next(&mut s),
+            Decision::CastSpellOrPass { activatable_abilities, .. }
+                if activatable_abilities.contains(&(figure, 0))
+        ));
+        act(&mut s, Action::ActivateAbility(figure, 0));
+        settled(&mut s);
+        assert_eq!(engine::effective_power(&s, figure), 2);
+        assert!(s.objects.get(land).tapped);
+        assert_eq!(s.players[0].mana_pool, [0, 0, 0, 0, 255, 0]);
+        assert_eq!(
+            s.players[0].restricted_mana_pool.0.as_slice(),
+            &state.players[0].restricted_mana_pool.0[2 - left..]
+        );
+    }
+}
+
+#[test]
+fn wide_mine_payment_preserves_growth_and_records_both_colorless_units() {
+    let (mut state, [tower, mine, plant]) = urza_lands(P0, false);
+    state.objects.get_mut(tower).tapped = true;
+    state.objects.get_mut(plant).tapped = true;
+    let growth = put(&mut state, P0, "Wild Growth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, growth, &[Target::Object(mine)]);
+    settled(&mut state);
+    put(&mut state, P1, "Sphere of Resistance", Zone::Battlefield);
+    let quake = put(&mut state, P0, "Earthquake", Zone::Hand);
+    // {255}{R} plus the tax needs all 254 floating colorless and both
+    // Mine units. The mana trigger still adds one green during payment.
+    pool(&mut state, P0, &[ManaColor::R], 254);
+    let start = state.engine.event_history.len();
+    cast(&mut state, quake, &[]);
+    assert!(matches!(
+        next(&mut state),
+        Decision::ChooseEffectOption {
+            option_count: 256,
+            ..
+        }
+    ));
+    act(&mut state, Action::ChooseEffectOption(255));
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.last().unwrap().v4.x_value, 255);
+    let record = state
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .vintage
+        .cast_mana
+        .iter()
+        .find(|record| record.spell.object == quake)
+        .unwrap();
+    assert_eq!(record.total, 257);
+    assert_eq!(state.players[0].mana_pool, [0, 0, 0, 0, 1, 0]);
+    assert!(state.objects.get(mine).tapped);
+    let mut added = Vec::new();
+    for event in state.engine.event_history.range_v2(start..) {
+        if let CommittedEvent::ManaAdded { player: P0, colors } = event {
+            added.extend_from_slice(colors);
+        }
+    }
+    assert_eq!(added, [ManaColor::C, ManaColor::C, ManaColor::G]);
 }
 
 /// An Urza's Saga whose chapter grants an Alpine Moon removed has only "{T}:

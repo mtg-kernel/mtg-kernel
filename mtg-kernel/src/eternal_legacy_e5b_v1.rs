@@ -1806,30 +1806,17 @@ pub(crate) fn eldrazi_spell_yield(
     (colorless_eldrazi_spell && definition_name(state, source) == Some(ELDRAZI_TEMPLE)).then_some(2)
 }
 
-/// Eldrazi Temple's mana that a colorless Eldrazi spell's payment left
-/// over stays restricted: up to one unit per Temple the plan tapped becomes
-/// a restricted unit instead of floating freely.
+/// Convert only the units the successful payment traced to a doubled
+/// Temple tap. A tapped Temple alone says nothing about another tap's mana.
+#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn restrict_temple_surplus(
     state: &mut GameState,
     player: PlayerId,
     plan: &crate::mana::PaymentPlan,
 ) {
     let colorless = ManaColor::C.pool_index();
-    let leftover = plan.surplus[colorless].saturating_sub(plan.pool_used[colorless]);
-    if leftover == 0 {
-        return;
-    }
-    let temples = plan
-        .taps
-        .iter()
-        .filter(|(source, _)| definition_name(state, *source) == Some(ELDRAZI_TEMPLE))
-        .map(|(source, _)| *source)
-        .collect::<Vec<_>>();
-    for temple in temples.into_iter().take(usize::from(leftover)) {
+    for &temple in &plan.temple_surplus {
         let seat = &mut state.players[player.index()];
-        if seat.mana_pool[colorless] == 0 {
-            break;
-        }
         seat.mana_pool[colorless] -= 1;
         let unit = crate::mana::RestrictedManaUnitV1 {
             color: ManaColor::C,

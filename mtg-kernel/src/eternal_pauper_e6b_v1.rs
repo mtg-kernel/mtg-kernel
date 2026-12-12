@@ -1698,7 +1698,7 @@ fn sprawl_colors(state: &GameState, land: ObjectId) -> impl Iterator<Item = Mana
 
 /// Read-only counterpart of the mana additions below. Depletion lands
 /// leave before Wild Growth, Gemstone Mine leaves after it.
-#[cfg(feature = "popular-202612-fixtures")]
+#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn tap_bonus(state: &GameState, land: ObjectId) -> [usize; 6] {
     let mut bonus = [0; 6];
     if crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land) {
