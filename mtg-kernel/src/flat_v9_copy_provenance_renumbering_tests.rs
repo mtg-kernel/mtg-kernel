@@ -713,6 +713,72 @@ fn flat_v9_rebuild_keeps_a_renumbered_land_animation_copy_entry() {
     );
 }
 
+/// Phasing moves the animated donor out of sight without retiring its
+/// activation. The retained Metamorph copy still has the original evidence.
+#[test]
+fn flat_v9_round14e_eternal_animated_tar_pit_phases_out() {
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+    );
+    activate_v1(&mut state, land, 0, &[]);
+    settle_choosing_v1(&mut state, None);
+    assert!(engine::object_has_type(
+        &state,
+        land,
+        crate::card_def::CardType::Creature
+    ));
+    let copy = reanimate_metamorph_copying_v1(&mut state, actor, land);
+    assert_eq!(
+        state.objects.get(copy).card_def,
+        state.objects.get(land).card_def
+    );
+    let link = live_link_v1(&state, land);
+    let timestamp = state.objects.get(land).v4.animation_timestamp.unwrap();
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "animated donor before phasing", &state, false);
+    let parked = continued_v1(&state, |game| {
+        let gates = put(game, actor, "Talon Gates of Madara", Zone::Hand);
+        act_v1(game, Action::PlayLand(gates));
+        assert!(matches!(next_v1(game), Decision::ChooseTargets { .. }));
+        act_v1(game, Action::ChooseTarget(Target::Object(land)));
+        settle_choosing_v1(game, None);
+        assert_eq!(game.objects.get(land).zone, Zone::Command);
+        assert!(crate::state::battlefield_incarnation_holds(game, link));
+        assert_eq!(
+            game.objects.get(land).v4.animation_timestamp,
+            Some(timestamp)
+        );
+        assert_eq!(
+            crate::eternal_sideboard_s1b_v1::departed_animate_uses_for(game, link),
+            0
+        );
+        Ok(())
+    });
+    let label = "phased animated donor";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &parked,
+        &[
+            ("lost animation timestamp", &|game| {
+                let mut edited = game.clone();
+                edited.objects.get_mut(land).v4.animation_timestamp = None;
+                edited
+            }),
+            ("animation names a cast", &|game| {
+                with_provenance_identity_v1(game, "LandAnimated", last_cast_identity_v1(game))
+            }),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &parked);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Review of PR #1173, finding 1: a Prepare copy, cast from exile, leaves
 /// the stack with no move of its card, so Saheeli's sorcery-speed check
 /// finds its departure by its cast identity (`PrepareCopyCeasedV1`).
@@ -7362,7 +7428,6 @@ fn assert_relabeled_game_holds_v1(label: &str, actor: PlayerId, state: &GameStat
 
 /// The B21 verdict of `assert_relabeled_game_holds_v1` on a finished game,
 /// or a wrong "not reached" naming why there is none.
-#[cfg(feature = "popular-202612-fixtures")]
 fn finished_relabeled_verdict_v1(
     wrong: &mut Vec<String>,
     label: &str,
