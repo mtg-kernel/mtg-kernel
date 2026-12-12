@@ -31299,7 +31299,11 @@ fn execute_resolving_program_in_scope(
             ctx,
             item.is_copy,
         );
-    if crystal_owner.is_none() && !effect::contains_player_choice(program) && !dredge {
+    if crystal_owner.is_none()
+        && !effect::contains_player_choice(program)
+        && !effect::copy_ends_in_discard(item, program)
+        && !dredge
+    {
         if let Some(owner) = native_row {
             if effect::execute_owned_native_row_v1(state, item, ctx, program, owner).is_err() {
                 state.engine.halted =

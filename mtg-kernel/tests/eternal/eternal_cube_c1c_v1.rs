@@ -1366,6 +1366,95 @@ fn traumatic_critique_deals_x_damage_then_draws_two_and_discards_one() {
 }
 
 #[test]
+fn lutri_copied_traumatic_critique_waits_for_its_own_discard_after_damage_and_draws() {
+    let mut state = plains();
+    let critique = put(&mut state, P0, "Traumatic Critique", Zone::Hand);
+    let lutri = put(&mut state, P0, "Lutri, the Spellchaser", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::R], 3);
+    cast_x(&mut state, critique, 3, &[Target::Player(P1)]);
+    pool(&mut state, P0, &[ManaColor::U; 2], 1);
+    cast(&mut state, lutri, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { player: P0, legal_targets, .. })
+            if legal_targets == [Target::Object(critique)]
+    ));
+    choose_target(&mut state, Target::Object(critique));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption { player: P0, source, .. }) if source == lutri
+    ));
+    act(&mut state, Action::ChooseEffectOption(0));
+    let Some(Decision::Discard {
+        player: P0,
+        count: 1,
+        choices,
+    }) = settle(&mut state)
+    else {
+        panic!("the copy should wait for one discard");
+    };
+    assert_eq!(choices, state.players[0].hand);
+    assert_eq!(choices.len(), 2);
+    assert_eq!(life(&state, P1), 17);
+    let [original, copy] = state.stack.as_slice() else {
+        panic!("both spells must still be on the stack");
+    };
+    assert_eq!(original.source, critique);
+    assert!(copy.is_copy);
+    let copy_id = copy.v4.stack_item_id;
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        event::CommittedEvent::ResolutionDiscardWaitsV1 { stack_item_id, player: P0, .. }
+            if *stack_item_id == copy_id
+    )));
+
+    let saved = serde_json::to_vec(&state).unwrap();
+    for mutation in 0..3 {
+        let mut invalid: GameState = serde_json::from_slice(&saved).unwrap();
+        let discard = &mut invalid.engine.pending_discard;
+        match mutation {
+            0 => *discard = None,
+            1 => discard.as_mut().unwrap().resume = engine::DiscardResume::None,
+            _ => discard.as_mut().unwrap().count = 2,
+        }
+        assert!(engine::step(&mut invalid, Action::Discard(vec![choices[0]])).is_err());
+        assert_eq!(invalid.players[0].hand, choices);
+        assert_eq!(invalid.stack, state.stack);
+    }
+
+    let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+    for branch in [&mut state, &mut restored] {
+        act(branch, Action::Discard(vec![choices[0]]));
+        priority(branch);
+        assert_eq!(branch.stack.len(), 1);
+        assert_eq!(branch.stack[0].source, critique);
+        assert_eq!(branch.players[0].hand, [choices[1]]);
+        assert_eq!(life(branch, P1), 17);
+        let Some(Decision::Discard {
+            player: P0,
+            count: 1,
+            choices: remaining,
+        }) = settle(branch)
+        else {
+            panic!("the original should offer its own discard");
+        };
+        assert_eq!(remaining.len(), 3);
+        act(branch, Action::Discard(vec![choices[1]]));
+        settled(branch);
+        assert_eq!(life(branch, P1), 14);
+        assert_eq!(branch.players[0].draws_this_turn, 4);
+        assert_eq!(
+            branch.players[0].graveyard,
+            [choices[0], choices[1], critique]
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&state).unwrap()
+    );
+}
+
+#[test]
 fn traumatic_critique_with_x_zero_still_draws_and_discards() {
     let mut state = plains();
     let critique = put(&mut state, P0, "Traumatic Critique", Zone::Hand);

@@ -10625,6 +10625,29 @@ fn validate_answered_choice_guard(
     Ok(())
 }
 
+fn is_eternal_spell_copy(item: &StackItem) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && item.kind == crate::state::StackItemKind::Spell
+        && item.is_copy
+}
+
+/// A physical spell can defer its zone change until the discard is paid.
+/// A copy must instead resume its resolution and cease exactly once.
+pub(crate) fn copy_ends_in_discard(item: &StackItem, program: &EffectOp) -> bool {
+    is_eternal_spell_copy(item)
+        && match program {
+            EffectOp::Sequence(ops) => matches!(ops.last(), Some(EffectOp::DiscardCards { .. })),
+            EffectOp::DiscardCards { .. } => true,
+            _ => false,
+        }
+}
+
+fn terminal_discard_waits(state: &GameState, pending: &EffectContinuation) -> bool {
+    is_eternal_spell_copy(&pending.resolving_item)
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state))
+}
+
 pub(super) fn definition_has_nonterminal_discard(
     state: &GameState,
     pending: &EffectContinuation,
@@ -11735,7 +11758,24 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
         miracle_draw_remainder(state, pending, path, *drawn, *remaining, tail)?;
         return Ok(());
     }
-    if definition_has_nonterminal_discard(state, pending) {
+    if is_eternal_spell_copy(&pending.resolving_item)
+        && pending.choice.is_none()
+        && pending.answered_choice_guard.is_none()
+        && matches!(
+            pending.frames.as_slice(),
+            [EffectFrame::Program {
+                op: EffectOp::DiscardCards { .. },
+                ..
+            }]
+        )
+    {
+        let discard = state
+            .engine
+            .pending_discard
+            .as_ref()
+            .ok_or("spell copy lost its pending discard")?;
+        validate_resumable_discard_details(state, pending, discard)?;
+    } else if definition_has_nonterminal_discard(state, pending) {
         if let Some(discard) = state.engine.pending_discard.as_ref() {
             validate_resumable_discard_details(state, pending, discard)?;
         } else {
@@ -19089,12 +19129,10 @@ fn drive_resumable_in_departure_scope_v1(
                     {
                         continue;
                     }
-                    // A terminal discard waits inside the resolution only
-                    // while a draw's captures are deferred, and only where
-                    // its validator can authenticate it.
+                    // Keep a copy on the stack until its discard is paid.
+                    // Deferred draw captures need the same checkpoint.
                     if !continuation.frames.is_empty()
-                        || (cfg!(feature = "eternal-fixtures")
-                            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)
+                        || (terminal_discard_waits(state, &continuation)
                             && resumable_discard_below(state, &continuation, &leaf, &path)
                                 .is_ok_and(|below| below.is_empty()))
                     {
@@ -19212,9 +19250,7 @@ fn validate_resumable_discard_details(
         return Err("resumable discard lost its definition-owned leaf".to_string());
     }
     let expected = resumable_discard_below(state, pending, leaf, path)?;
-    if (expected.is_empty()
-        && !(cfg!(feature = "eternal-fixtures")
-            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)))
+    if (expected.is_empty() && !terminal_discard_waits(state, pending))
         || pending.ctx.resolve_player(*player, state) != discard.player
         || *count != discard.count
         || original_hand.is_empty()
@@ -19254,7 +19290,7 @@ fn validate_resumable_discard_details(
 /// carry this resolution's receipt (`ResolutionDiscardWaitsV1`), committed
 /// when the interpreter reached it: a nested leaf (a chosen option, a
 /// condition's branch, an unpaid payment's branch, a loot's staged discard)
-/// or a `terminal` one, waiting only while a draw's captures are deferred.
+/// or a `terminal` one waiting for a copy or deferred draw captures.
 /// The program's shape does not prove that control reached either. A
 /// printed instruction of a root `Sequence` with more instructions after
 /// it keeps the shape-only rule that builds without Eternal programs share.
