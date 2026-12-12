@@ -39882,6 +39882,11 @@ pub(crate) fn retarget_spell_targets_v1(
     }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
     log_final_targeting_events(state, stack_item)?;
+    // Even a player target can cross on a crime marker. The paid binding
+    // must not be looked up and hashed again after that charge.
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(
         state,
         stack_item,
@@ -40035,15 +40040,20 @@ pub(crate) fn finish_spell_copy_targets(
     copy_stack_item: StackItemId,
     target: Option<Target>,
 ) -> Result<(), String> {
-    if let Some(target) = target {
-        if !spell_copy_retarget_candidates(state, copy_stack_item).contains(&target) {
-            return Err(format!("{target:?} is not a legal spell-copy target"));
+    if let Some(requested) = target {
+        if !spell_copy_retarget_candidates(state, copy_stack_item).contains(&requested) {
+            return Err(format!("{requested:?} is not a legal spell-copy target"));
         }
-        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-            state,
-            copy_stack_item,
-            Some(target),
-        )?;
+    }
+    crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
+        state,
+        copy_stack_item,
+        target,
+    )?;
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
+    if let Some(target) = target {
         let contract = StackTargetContractV4::try_capture(state, target)
             .ok_or("the chosen stack target records no source")?;
         let copy = state
@@ -40053,14 +40063,11 @@ pub(crate) fn finish_spell_copy_targets(
             .ok_or("the spell copy is no longer on the stack")?;
         copy.targets = vec![target];
         copy.v4.target_contracts = vec![contract];
-    } else {
-        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-            state,
-            copy_stack_item,
-            None,
-        )?;
     }
     log_final_targeting_events(state, copy_stack_item)?;
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)
 }
 
@@ -40916,6 +40923,9 @@ fn apply_choose_spell_copy_retarget(
             copy_stack_item,
             None,
         )?;
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
         log_final_targeting_events(state, copy_stack_item)?;
         // A crossing targeting marker ends the answer: the copy keeps its stage,
         // and the crossing settles with the resolving spell, as the payment
@@ -40964,6 +40974,9 @@ fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Resu
             copy_stack_item,
             Some(target),
         )?;
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
         let copy = state
             .stack
             .iter_mut()

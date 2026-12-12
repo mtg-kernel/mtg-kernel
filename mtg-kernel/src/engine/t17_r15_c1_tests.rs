@@ -795,6 +795,69 @@ fn portent_paid_receipt_crossing_stops_the_cast_dispatch() {
 }
 
 #[test]
+fn portent_retarget_crime_stops_before_refreshing_the_paid_digest() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let mut state = world();
+    let spell = put(&mut state, P0, "Portent", Zone::Hand);
+    let redirect = put(&mut state, P0, "Misdirection", Zone::Hand);
+    let pitch = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::U, 0);
+    cast_targeted(&mut state, P0, spell, Target::Player(P0));
+    assert!(matches!(advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, castable_spells, .. }
+            if castable_spells.contains(&redirect)));
+    let row = state.stack.last().unwrap().v4.stack_item_id;
+    let paid = portent::retarget_binding(&state, row).unwrap();
+    step(&mut state, Action::CastSpell(redirect)).unwrap();
+    for _ in 0..8 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(spell)));
+                Action::ChooseTarget(Target::Object(spell))
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&pitch));
+                Action::ChooseCostTarget(pitch)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("Misdirection cast: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(pitch).zone, Zone::Exile);
+    assert!(matches!(
+        pass_until(&mut state, |_, d| matches!(d, Decision::ChooseEffectTargets { .. })),
+        Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets == [Target::Player(P1)]
+    ));
+    let ((fit, _), (crossed, halted)) = at_bound(
+        &state,
+        redirect,
+        |branch| {
+            late_reads_v1::take();
+            answer_and_advance(branch, Action::ChooseEffectTarget(Target::Player(P1)))
+        },
+        |event| {
+            matches!(event, CommittedEvent::CrimeCommitted {
+            player: P0, targeting_stack_item
+        } if *targeting_stack_item == row)
+        },
+    );
+    assert!(late_reads_v1::take().is_empty());
+    assert_eq!(halted, bound_halt(redirect));
+    assert_eq!(portent::retarget_binding(&fit, row), Some(paid));
+    let recorded = |world: &GameState| {
+        world.engine.event_history.iter().any(|event| {
+            matches!(journal(event), Some(JournalV1::PortentV1(
+            portent::JournalV1::Retargeted { paid_at, .. }
+        )) if *paid_at == paid)
+        })
+    };
+    assert!(recorded(&fit));
+    assert!(!recorded(&crossed));
+}
+
+#[test]
 fn portent_look_receipt_crossing_stops_before_revealing_the_top_card() {
     let island = card_def::card_id_by_name("Island").unwrap();
     let mut state =

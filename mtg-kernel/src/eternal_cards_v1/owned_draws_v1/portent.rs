@@ -237,6 +237,8 @@ pub(crate) fn record_retarget(
     let Some(paid_at) = paid_at else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Portent retarget binding");
     let Some(row) = state.stack.iter().find(|row| row.v4.stack_item_id == item) else {
         return Err("retargeted Portent left the stack".into());
     };

@@ -323,6 +323,8 @@ pub(super) fn publication_for(state: &GameState, item: &StackItem) -> Result<Opt
     }
 }
 pub(crate) fn publish_spell(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake spell publication");
     let Some(item) = state
         .stack
         .iter()
