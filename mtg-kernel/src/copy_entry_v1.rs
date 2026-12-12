@@ -5354,11 +5354,13 @@ fn spell_resolved_return_v1(
 /// trigger's copy-producer publication after that entry, with that entry as
 /// its evidence, that Aura incarnation as its source and the caster as its
 /// controller, before the card's entry; that Aura incarnation still on the
-/// battlefield at the entry (the trigger resolves only while it is); and
-/// nothing between the publication and the entry that could stand for
-/// another return, cast or resolution (`return_interval_crossed_v1`). That
-/// trigger's controller; None otherwise (a stale trigger, the Aura gone or
-/// another controller shows nothing).
+/// battlefield at the entry (the trigger resolves only while it is); and,
+/// between the publication and the entry, only completed responses
+/// (`completed_responses_v1`, rulings 1242-1254): the trigger waits on the
+/// stack, so a response may resolve first without disturbing the Aura, the
+/// trigger or the card. That trigger's controller; None otherwise (a stale
+/// trigger, the Aura gone, another controller, an unfinished response or a
+/// return outside any response shows nothing).
 fn animate_dead_return_controller_v1(
     state: &GameState,
     card: (ObjectId, u32),
@@ -5415,10 +5417,48 @@ fn animate_dead_return_controller_v1(
                     }
                     _ => None,
                 })?;
-            (controller == receipt.controller
-                && !(published + 1..entry).any(|i| return_interval_crossed_v1(history.get(i))))
-            .then_some(controller)
+            (controller == receipt.controller && completed_responses_v1(state, published, entry))
+                .then_some(controller)
         })
+}
+
+/// Whether the rows after a waiting trigger's publication at `published` and
+/// before the entry row `entry` are only completed responses, so that the
+/// trigger can be resolving at the entry (rulings 1242-1254). Each spell
+/// cast after the publication (its published identity or its bare
+/// `SpellCast`) has left the stack before the entry. Any other row that
+/// could stand for a return, cast or resolution
+/// (`return_interval_crossed_v1`: a battlefield entry, a move off the stack
+/// or a copy-producer publication) lies within such a response's
+/// resolution, while it is still on the stack; with none there it would be
+/// something below the trigger resolving first, or another return the
+/// trigger did not make. Activated and triggered abilities write no rows,
+/// so their responses are not seen here either way.
+fn completed_responses_v1(state: &GameState, published: usize, entry: usize) -> bool {
+    let history = &state.engine.event_history;
+    let mut open: Vec<ObjectId> = Vec::new();
+    for i in published + 1..entry {
+        match history.get(i) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                if !open.contains(&receipt.spell) {
+                    open.push(receipt.spell);
+                }
+            }
+            Some(CommittedEvent::SpellCast { spell, .. }) => {
+                if !open.contains(spell) {
+                    open.push(*spell);
+                }
+            }
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            }) if open.contains(object) => open.retain(|spell| spell != object),
+            event if open.is_empty() && return_interval_crossed_v1(event) => return false,
+            _ => {}
+        }
+    }
+    open.is_empty()
 }
 
 /// The controller of the one `Targeted` row of `identity` logged before its

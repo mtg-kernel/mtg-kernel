@@ -11015,3 +11015,423 @@ fn flat_v9_round9e_eternal_animate_dead_return_controller() {
     );
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Rulings 1242-1254: the Animate Dead game of `r9b_animated_image_v1`,
+/// played the same way to Animate Dead's cast, with a completed response:
+/// at the first priority after the Aura's entry, its trigger waiting on the
+/// stack and the opponent's Image still in its graveyard, `actor` casts
+/// Dark Ritual and the players pass, so it resolves first. The trigger then
+/// returns the Image as a copy of Creeping Tar Pit, Animate Dead's leave
+/// trigger sacrifices it and `actor` pays for the copy of the Elves, as
+/// before, and play settles. Returns that game, or why there is none (a
+/// setup panic or a halt in play), and the Image.
+fn r9f_ritual_response_v1(actor: PlayerId) -> (Result<GameState, String>, ObjectId) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let settled = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        add_mana_v1(
+            state,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(state, tar_pit, 0, &[]);
+        settle_choosing_v1(state, None);
+        let animate = put(state, actor, "Animate Dead", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+        cast_v1(state, animate, &[Target::Object(image)]);
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && state.stack.iter().any(|item| {
+                        item.source == animate
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    })
+                    && state.objects.get(image).zone == Zone::Graveyard
+            },
+            |_, _| None,
+        );
+        let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+        cast_v1(state, ritual, &[]);
+        entry_choosing_v1(state, image, tar_pit, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.iter().any(|item| item.source == nantuko)
+        });
+        settle_choosing_v1(state, None);
+        Ok(())
+    });
+    (settled, image)
+}
+
+/// Rulings 1242-1254: the facts of the Dark Ritual response game
+/// (`r9f_ritual_response_v1`, played on as for animate dead 2), read from
+/// the actual history: the positions of the trigger's publication and of
+/// the Ritual's move off the stack, and a summary, or the first fact that
+/// differs.
+/// - The Image's one entry, from the opponent's graveyard with its
+///   `controller_before` the opponent, and no move of the Image from
+///   Animate Dead's cast to it.
+/// - Animate Dead's one cast by `actor`; the Aura's first move after it,
+///   from the stack to the battlefield, before the entry and its next one
+///   after it (one Aura incarnation throughout); the trigger's one
+///   publication between, with that entry as evidence and `actor` as
+///   controller.
+/// - Dark Ritual's one cast by `actor` after the publication, its bare cast
+///   right after, its one move, from the stack to the graveyard, before the
+///   Image's entry, and nothing else between the publication and the entry
+///   that could stand for another return, cast or resolution.
+/// - The Image's sacrifice by `actor` and its one move after the entry,
+///   from the battlefield to the graveyard under `actor`; one paid copy of
+///   the Elves created after the entry; today the Image is in the
+///   graveyard, its owner's, under its owner.
+fn r9f_response_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    image: ObjectId,
+) -> Result<(usize, usize, String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let casts = |printing: u16| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
+        (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if game.objects.get(receipt.spell).card_def == printing =>
+                {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let entries = battlefield_entries_v1(game, image);
+    let &[entry] = entries.as_slice() else {
+        return Err(format!("the Image's battlefield entries {entries:?}"));
+    };
+    if !matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+            if *controller_before == opponent
+    ) {
+        return Err(format!(
+            "the Image's entry at {entry}: {:?}",
+            history.get(entry)
+        ));
+    }
+    let animate_casts = casts(card("Animate Dead"));
+    let &[(animate_at, animate)] = animate_casts.as_slice() else {
+        return Err(format!("Animate Dead's published casts {animate_casts:?}"));
+    };
+    let ritual_casts = casts(card("Dark Ritual"));
+    let &[(ritual_at, ritual)] = ritual_casts.as_slice() else {
+        return Err(format!("Dark Ritual's published casts {ritual_casts:?}"));
+    };
+    if animate.controller != actor
+        || ritual.controller != actor
+        || animate_at >= entry
+        || !r9e_moves_v1(game, image, animate_at..entry).is_empty()
+    {
+        return Err(format!(
+            "the casters {:?} and {:?}, Animate Dead cast at {animate_at}, the Image's moves \
+             before its entry at {entry}",
+            animate.controller, ritual.controller
+        ));
+    }
+    let aura_moves = r9e_moves_v1(game, animate.spell, animate_at..history.len());
+    let (Some(&aura_entry), Some(&aura_left)) = (aura_moves.first(), aura_moves.get(1)) else {
+        return Err(format!("the Aura's moves {aura_moves:?}"));
+    };
+    if aura_entry >= entry
+        || aura_left <= entry
+        || !matches!(
+            history.get(aura_entry),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            })
+        )
+    {
+        return Err(format!(
+            "the Aura's moves {aura_moves:?} around the Image's entry at {entry}"
+        ));
+    }
+    let publications: Vec<usize> = (aura_entry + 1..entry)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                    if publication.source.source == animate.spell
+                        && publication.evidence_at == aura_entry
+                        && publication.source.controller == actor
+            )
+        })
+        .collect();
+    let &[published] = publications.as_slice() else {
+        return Err(format!("the Aura's trigger publications {publications:?}"));
+    };
+    let ritual_moves = r9e_moves_v1(game, ritual.spell, ritual_at..history.len());
+    let &[ritual_left] = ritual_moves.as_slice() else {
+        return Err(format!("Dark Ritual's moves {ritual_moves:?}"));
+    };
+    let others: Vec<usize> = (published + 1..entry)
+        .filter(|&at| {
+            r9e_interferes_v1(history.get(at))
+                && at != ritual_at
+                && at != ritual_at + 1
+                && at != ritual_left
+        })
+        .collect();
+    if ritual_at <= published
+        || ritual_left >= entry
+        || !matches!(
+            history.get(ritual_at + 1),
+            Some(CommittedEvent::SpellCast { spell, .. }) if *spell == ritual.spell
+        )
+        || !matches!(
+            history.get(ritual_left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        )
+        || !others.is_empty()
+    {
+        return Err(format!(
+            "Dark Ritual cast at {ritual_at}, its move at {ritual_left}, the publication at \
+             {published}, the entry at {entry}, other rows {others:?}"
+        ));
+    }
+    let after = r9e_moves_v1(game, image, entry + 1..history.len());
+    let &[left] = after.as_slice() else {
+        return Err(format!("the Image's moves after its entry {after:?}"));
+    };
+    let sacrificed: Vec<usize> = (entry + 1..left)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::Sacrificed { object, controller_before, .. })
+                    if *object == image && *controller_before == actor
+            )
+        })
+        .collect();
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let live = game.objects.get(image);
+    if sacrificed.len() != 1
+        || !matches!(
+            history.get(left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Graveyard,
+                controller_before,
+                ..
+            }) if *controller_before == actor
+        )
+        || created <= entry
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || live.zone != Zone::Graveyard
+        || live.controller != opponent
+        || live.owner != opponent
+    {
+        return Err(format!(
+            "the Image's sacrifices {sacrificed:?} and departure at {left}: {:?}; the paid copy \
+             {paid:?} created at {created}; today {:?} under {:?}, owner {:?}",
+            history.get(left),
+            live.zone,
+            live.controller,
+            live.owner
+        ));
+    }
+    let names: Vec<String> = (published + 1..entry)
+        .map(|at| r9e_row_name_v1(game, at))
+        .collect();
+    Ok((
+        published,
+        ritual_left,
+        format!(
+            "Animate Dead cast at {animate_at}, the Aura's entry at {aura_entry}, its trigger \
+             published at {published}; Dark Ritual cast at {ritual_at} by the actor, from the \
+             stack to the graveyard at {ritual_left}; rows from the publication to the Image's \
+             entry at {entry} {names:?}; the Aura's next move at {aura_left}; the Image \
+             sacrificed at {sacrificed:?} and to the graveyard at {left} under the actor; the \
+             paid Elves copy {paid:?} created at {created}; today the Image in the graveyard at \
+             generation {} under {:?}, owner {:?}",
+            live.zone_change_count, live.controller, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1242-1254: `r9f_response_facts_v1` on `game`, printed and
+/// recorded as one verdict (a diagnostic, never stopping the test), or a
+/// wrong "not reached" when there is no game. The positions of the
+/// trigger's publication and of the Ritual's move off the stack when the
+/// facts hold.
+fn r9f_facts_verdict_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &Result<GameState, String>,
+    actor: PlayerId,
+    image: ObjectId,
+) -> Option<(usize, usize)> {
+    let (line, evidence) = match game {
+        Ok(game) => match r9f_response_facts_v1(game, actor, image) {
+            Ok((published, left, summary)) => {
+                (format!("ok {label}: {summary}"), Some((published, left)))
+            }
+            Err(differs) => (format!("WRONG {label}: facts differ: {differs}"), None),
+        },
+        Err(reason) => (format!("WRONG {label}: not reached: {reason}"), None),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    evidence
+}
+
+/// Rulings 1242-1254: Animate Dead's trigger with a completed response
+/// (`r9f_ritual_response_v1`: Dark Ritual cast and resolved while the
+/// trigger waits), played on as for animate dead 2
+/// (`r9e_animated_next_turn_v1`: the opponent's Forest, the actor's next
+/// turn).
+/// - Animate dead response facts: the actual history's order, generations,
+///   response, sacrifice and paid outcome (`r9f_response_facts_v1`), one
+///   diagnostic verdict that never stops the test.
+/// - Animate dead response 1: the Metamorph copying the paid copy holds:
+///   the completed response leaves the Aura, its bound trigger and the
+///   Image's graveyard incarnation intact, and the trigger's resolution put
+///   the Image onto the battlefield under the actor's control.
+/// - Animate dead response 2 and 3 (refused): the trigger's publication
+///   naming the row before the Aura's entry as its evidence (stale), or
+///   under the opponent's control (a contradicting controller).
+/// - Animate dead response 4 (refused): Dark Ritual's move off the stack
+///   replaced by an unrelated row: the Image's entry then lies within an
+///   unfinished response, not the trigger's resolution.
+/// - Animate dead response 5 (refused): an unexplained Green Insect token
+///   for the actor.
+/// - Animate dead response 6 (held): the trigger's publication rewritten
+///   unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9f_eternal_animate_dead_response() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (settled, image) = r9f_ritual_response_v1(actor);
+    let next_turn = settled.and_then(|game| r9e_animated_next_turn_v1(&game, actor));
+    let evidence = r9f_facts_verdict_v1(
+        &mut wrong,
+        "animate dead response facts",
+        &next_turn,
+        actor,
+        image,
+    );
+    let finished = next_turn.and_then(|game| {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    });
+    finished_verdicts_v1(
+        &mut wrong,
+        "animate dead response 1: Dark Ritual resolved while the trigger waited, the Image \
+         sacrificed naturally and the opponent played a Forest, the Metamorph copying the paid \
+         copy on the actor's next turn",
+        &finished,
+        &[],
+    );
+    let stale: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            let evidence = &mut row["CopyProducerAbilityPublishedV1"]["publication"]["evidence_at"];
+            let aura_entry = evidence.as_u64().unwrap();
+            *evidence = (aura_entry - 1).into();
+        })
+    };
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let unfinished: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let published = evidence.map(|(published, _)| published);
+    let ritual_left = evidence.map(|(_, left)| left);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        published,
+        &[
+            (
+                "animate dead response 2: the trigger's publication naming the row before the \
+                 Aura's entry as its evidence",
+                stale,
+                true,
+            ),
+            (
+                "animate dead response 3: the trigger's publication under the opponent's control",
+                opposing,
+                true,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        ritual_left,
+        &[(
+            "animate dead response 4: Dark Ritual's move off the stack replaced by an unrelated \
+             row",
+            unfinished,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        published,
+        &[
+            (
+                "animate dead response 5: an unexplained Green Insect token for the actor",
+                unexplained,
+                true,
+            ),
+            (
+                "animate dead response 6: the trigger's publication rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
