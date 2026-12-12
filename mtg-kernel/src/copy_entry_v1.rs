@@ -5223,15 +5223,16 @@ fn last_target_before_v1(
 /// 1, as corrected by rulings 1229-1241): the entry lies within the
 /// resolution of a published spell whose registered route returns its
 /// targeted card from a graveyard under its caster's control (Reanimate),
-/// as `spell_resolved_return_v1` shows it. That spell's controller.
+/// as `spell_resolved_return_v1` shows it: that spell's controller alone.
 /// Otherwise Animate Dead's return (`animate_dead_return_controller_v1`,
-/// round 9b, item 4). None when no such return is shown, and the entry
-/// row's own `controller_before` stands.
-fn resolving_return_controller_v1(
+/// round 9b, item 4): its trigger's controller, with every controller the
+/// evidence leaves possible (rulings 1353-1367). None when no such return is
+/// shown, and the entry row's own `controller_before` stands.
+fn resolving_return_controllers_v1(
     state: &GameState,
     object: ObjectId,
     entry: usize,
-) -> Option<PlayerId> {
+) -> Option<Vec<PlayerId>> {
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
         return None;
     };
@@ -5256,7 +5257,7 @@ fn resolving_return_controller_v1(
                 })
             );
             (returns && spell_resolved_return_v1(state, at, receipt, (object, generation), entry))
-                .then_some(receipt.controller)
+                .then(|| vec![receipt.controller])
         });
     reanimated.or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry))
 }
@@ -5358,14 +5359,17 @@ fn spell_resolved_return_v1(
 /// between the publication and the entry, only completed responses
 /// (`completed_responses_v1`, rulings 1242-1254): the trigger waits on the
 /// stack, so a response may resolve first without disturbing the Aura, the
-/// trigger or the card. That trigger's controller; None otherwise (a stale
-/// trigger, the Aura gone, another controller, an unfinished response or a
-/// return outside any response shows nothing).
+/// trigger or the card. That trigger's controller, followed by the
+/// controller of each returning permanent whose trigger the responses leave
+/// possibly unspent and whose unrecorded target could be this card (rulings
+/// 1353-1367): a possible controller never displaces another evidenced one.
+/// None otherwise (a stale trigger, the Aura gone, another controller, an
+/// unfinished response or a return outside any response shows nothing).
 fn animate_dead_return_controller_v1(
     state: &GameState,
     card: (ObjectId, u32),
     entry: usize,
-) -> Option<PlayerId> {
+) -> Option<Vec<PlayerId>> {
     let animate = card_id_by_name("Animate Dead")?;
     let history = &state.engine.event_history;
     history
@@ -5422,16 +5426,23 @@ fn animate_dead_return_controller_v1(
                     }
                     _ => None,
                 })?;
-            (controller == receipt.controller
-                && completed_responses_v1(state, published, card.0, controller, entry))
-            .then_some(controller)
+            if controller != receipt.controller {
+                return None;
+            }
+            let mut possible = vec![controller];
+            possible.extend(completed_responses_v1(
+                state, published, card.0, controller, entry,
+            )?);
+            Some(possible)
         })
 }
 
 /// Whether the rows after a waiting Animate Dead trigger's publication at
 /// `published` and before the entry row `entry` of `card` are consistent with
 /// that trigger still waiting there and then resolving at the entry, every
-/// response above it completed first (rulings 1242-1254 and 1255-1268):
+/// response above it completed first (rulings 1242-1254 and 1255-1268): the
+/// other controllers the entry is then still possible under (rulings
+/// 1353-1367), or None when it is not consistent.
 /// - No step boundary (`is_step_boundary`): a trigger cannot wait across
 ///   one, as the live check of `validate_retained_abilities` requires.
 /// - Each spell cast after the publication (its published identity or its
@@ -5467,9 +5478,14 @@ fn animate_dead_return_controller_v1(
 ///   that graveyard, not for the battlefield, before the entry (its lost
 ///   target), or a spell countering a target triggered ability
 ///   (`ability_counter_v1`: Stifle, Consign to Memory) cast after its entry
-///   and gone from the stack before the entry (its trigger possibly
-///   countered; rulings 1340-1351). Otherwise its unrecorded target could
-///   be `card`, under another controller, which refuses.
+///   that resolved before the entry (its trigger possibly countered;
+///   rulings 1340-1351). A spell resolves only from the top of the stack, so
+///   one that left while a spell cast after it was still there was removed
+///   (countered), not resolved, and counters nothing (rulings 1353-1367).
+///   Otherwise its unrecorded target could be `card`, under another
+///   controller, which refuses. Even when explained, its target stays
+///   unrecorded and could still be `card`, so its controller stays possible
+///   for the entry beside `controller`; neither displaces the other.
 ///
 /// A move onto the battlefield from another zone is no Animate Dead return
 /// and needs no explanation. Abilities write no resolution rows, so an
@@ -5480,7 +5496,7 @@ fn completed_responses_v1(
     card: ObjectId,
     controller: PlayerId,
     entry: usize,
-) -> bool {
+) -> Option<Vec<PlayerId>> {
     let history = &state.engine.event_history;
     // Spells cast after the publication still on the stack, each with its
     // cast, whether its printing returns a graveyard card from its own
@@ -5500,10 +5516,10 @@ fn completed_responses_v1(
     let mut lost: Vec<(ObjectId, u32, usize)> = Vec::new();
     for i in published + 1..entry {
         let Some(event) = history.get(i) else {
-            return false;
+            return None;
         };
         if is_step_boundary(event) {
-            return false;
+            return None;
         }
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
@@ -5538,19 +5554,23 @@ fn completed_responses_v1(
             } => {
                 if let Some(at) = open.iter().position(|(spell, ..)| spell == object) {
                     let (_, cast_at, returns, counters, caster) = open.remove(at);
-                    if counters {
+                    // A spell resolves only from the top of the stack: one
+                    // leaving while a spell cast after it is still there was
+                    // removed, not resolved, and counters nothing.
+                    let resolved = !open.iter().any(|&(_, later, ..)| later > cast_at);
+                    if counters && resolved {
                         countered.push(cast_at);
                     }
                     if returns && *to == Zone::Battlefield {
                         let Some((Zone::Battlefield, generation)) =
                             zone_and_zcc_at(state, *object, i)
                         else {
-                            return false;
+                            return None;
                         };
                         entered.push((*object, generation, i, caster));
                     }
                 } else if open.is_empty() {
-                    return false;
+                    return None;
                 }
             }
             CommittedEvent::ZoneChange {
@@ -5583,7 +5603,7 @@ fn completed_responses_v1(
                 } else if let Some(at) = by_entry {
                     entered.remove(at);
                 } else if open.is_empty() {
-                    return false;
+                    return None;
                 }
             }
             CommittedEvent::ZoneChange {
@@ -5613,10 +5633,10 @@ fn completed_responses_v1(
                         None
                     };
                     let Some(Target::Object(returned)) = slot else {
-                        return false;
+                        return None;
                     };
                     if publication.targets.contains(&Target::Object(card)) {
-                        return false;
+                        return None;
                     }
                     if let Some((Zone::Graveyard, generation)) =
                         zone_and_zcc_at(state, *returned, i)
@@ -5629,37 +5649,37 @@ fn completed_responses_v1(
         }
     }
     if !open.is_empty() {
-        return false;
+        return None;
     }
     // A source gone before the entry cannot make this return, and one of
     // the trigger's own controller contradicts nothing; the rest each need
-    // an explanation of their own.
-    let unexplained: Vec<usize> = entered
-        .into_iter()
-        .filter(|&(permanent, since, _, returner)| {
-            zone_and_zcc_before(state, permanent, entry) == Some((Zone::Battlefield, since))
-                && returner != controller
-        })
-        .map(|(_, _, entered_at, _)| entered_at)
-        .collect();
-    unexplained.into_iter().all(|entered_at| {
+    // an explanation of their own, and their controllers stay possible.
+    let mut possible = Vec::new();
+    for (permanent, since, entered_at, returner) in entered {
+        if zone_and_zcc_before(state, permanent, entry) != Some((Zone::Battlefield, since))
+            || returner == controller
+        {
+            continue;
+        }
         // Its target lost: a compatible graveyard incarnation that left
-        // after this permanent entered.
+        // after this permanent entered. Or its trigger possibly countered:
+        // an ability-countering spell cast after it entered that resolved
+        // before the entry.
         if let Some(at) = lost.iter().position(|&(object, generation, left_at)| {
             left_at > entered_at
                 && zone_and_zcc_at(state, object, entered_at) == Some((Zone::Graveyard, generation))
         }) {
             lost.remove(at);
-            return true;
-        }
-        // Its trigger possibly countered: an ability-countering spell cast
-        // after it entered and gone from the stack before the entry.
-        if let Some(at) = countered.iter().position(|&cast_at| cast_at > entered_at) {
+        } else if let Some(at) = countered.iter().position(|&cast_at| cast_at > entered_at) {
             countered.remove(at);
-            return true;
+        } else {
+            return None;
         }
-        false
-    })
+        if !possible.contains(&returner) {
+            possible.push(returner);
+        }
+    }
+    Some(possible)
 }
 
 /// Whether `printing` is a spell that counters a target triggered ability
@@ -6954,8 +6974,10 @@ fn authenticated_mods_for_link(
                 // The controller an entry put the permanent under, from that
                 // incarnation's evidence (round 9 of PR #1173, finding 1): a
                 // supported noncast return names it
-                // (`resolving_return_controller_v1`: Reanimate's caster, whatever
-                // the card's graveyard), and otherwise the entry kept the
+                // (`resolving_return_controllers_v1`: Reanimate's caster,
+                // whatever the card's graveyard, or Animate Dead's with every
+                // controller its responses leave possible, rulings
+                // 1353-1367), and otherwise the entry kept the
                 // controller before it; or, where every control change is
                 // recorded, its observed control in that interval
                 // (`ControlFactsV1`, the live controller among the
@@ -6966,8 +6988,8 @@ fn authenticated_mods_for_link(
                 // entering player.
                 let entry_controlled =
                     |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
-                        match resolving_return_controller_v1(state, land, lf_idx) {
-                            Some(returned_under) => returned_under == producer.controller,
+                        match resolving_return_controllers_v1(state, land, lf_idx) {
+                            Some(possible) => possible.contains(&producer.controller),
                             None => {
                                 controller_before == producer.controller
                                     || match recorded_control.as_ref() {
