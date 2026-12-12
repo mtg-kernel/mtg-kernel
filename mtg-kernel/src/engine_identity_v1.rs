@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 9 preserves copies when the donor changes zones or is recast
-/// and checks their recorded origins during play and restore (#1151).
+/// 9 keeps copies valid across donor movement, including aborted casts,
+/// and checks recorded copy origins during play and restore (#1151).
 ///
 /// 8 places the reflexive Guide of Souls trigger before priority after
 /// the energy payment, even when that payment emits no event (#1131).
