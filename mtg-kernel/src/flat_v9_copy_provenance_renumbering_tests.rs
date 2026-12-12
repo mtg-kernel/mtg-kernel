@@ -15477,6 +15477,15 @@ enum R9lRouteV1 {
     /// 14j (rulings 1659-1668): or the caster's Sprite, returned under the
     /// owner by the owner's Necromancy.
     SpriteDelivered(R14aSpriteV1),
+    /// Round 14l of PR #1173 (rulings 1669-1676): as `SpriteBelow(false)`,
+    /// with the caster's Teferi, Time Raveler there from setup and its +1
+    /// activated in the caster's main phase before Dark Ritual. With
+    /// Necromancy's trigger waiting on top, the caster casts Reanimate as
+    /// though it had flash at the owner's Spellstutter Sprite, in the owner's
+    /// graveyard from setup; the Sprite enters under the caster, who loses 2
+    /// life, and its trigger counters the caster's Dark Ritual
+    /// (`r14l_reanimated_sprite_v1`).
+    TeferiReanimate,
 }
 
 /// Round 13e of PR #1173 (rulings 1610-1619): a spell answering
@@ -15626,8 +15635,8 @@ fn r14a_below_name_v1(delivery: R14aSpriteV1) -> &'static str {
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
 /// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded`,
-/// `Prepared`, `SpriteBelow`, `SpriteAnswered` and `SpriteDelivered` play
-/// as `Direct`.
+/// `Prepared`, `SpriteBelow`, `SpriteAnswered`, `SpriteDelivered` and
+/// `TeferiReanimate` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15660,6 +15669,7 @@ fn r9l_game_v1(
             | R9lRouteV1::SpriteBelow(..)
             | R9lRouteV1::SpriteAnswered(..)
             | R9lRouteV1::SpriteDelivered(..)
+            | R9lRouteV1::TeferiReanimate
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15709,6 +15719,18 @@ fn r9l_game_v1(
         }
         _ => "Dark Ritual",
     };
+    // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
+    let teferi = (route == R9lRouteV1::TeferiReanimate).then(|| {
+        let teferi = put(
+            &mut state,
+            caster,
+            "Teferi, Time Raveler",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
+        let sprite = put(&mut state, owner, "Spellstutter Sprite", Zone::Graveyard);
+        [teferi, sprite]
+    });
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -15781,6 +15803,15 @@ fn r9l_game_v1(
                 |_, _| None,
             );
         }
+        // Round 14l: Teferi's +1 in the caster's main phase, sorceries as
+        // though they had flash until the caster's next turn.
+        if let Some([teferi, _]) = teferi {
+            activate_v1(state, teferi, 0, &[]);
+            settle_choosing_v1(state, None);
+            if !crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(state, caster) {
+                return Err("setup: Teferi's +1 gave no sorcery flash".into());
+            }
+        }
         // Emeritus of Ideation enters prepared for Necromancy's caster, its
         // Ancestral Recall copy waiting in exile.
         let prepared = match emeritus {
@@ -15808,7 +15839,7 @@ fn r9l_game_v1(
         let below_prepared = match route {
             R9lRouteV1::SpriteBelow(prepared_below) => Some(prepared_below),
             R9lRouteV1::SpriteAnswered(_) => Some(true),
-            R9lRouteV1::SpriteDelivered(_) => Some(false),
+            R9lRouteV1::SpriteDelivered(_) | R9lRouteV1::TeferiReanimate => Some(false),
             _ => None,
         };
         let below = if let Some(prepared_below) = below_prepared {
@@ -15969,6 +16000,10 @@ fn r9l_game_v1(
                 R9lRouteV1::SpriteDelivered(delivery) => {
                     sprite_delivered_v1(state, owner, trigger_on_top, spell, delivery)
                 }
+                R9lRouteV1::TeferiReanimate => {
+                    let [_, sprite] = teferi.expect("round 14l's setup");
+                    r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
+                }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
             };
             if !offered.is_empty() && offered != [Target::Object(spell)] {
@@ -16020,6 +16055,60 @@ fn r9l_game_v1(
         Ok(())
     });
     (settled, [image, necromancy])
+}
+
+/// Round 14l of PR #1173 (rulings 1669-1676): as `sprite_counters_spell_v1`,
+/// with the other player's Spellstutter Sprite `sprite`, in that player's
+/// graveyard, returned under `player` by `player`'s Reanimate, cast as
+/// though it had flash (Teferi's +1) at `player`'s priority while `waiting`
+/// holds and `spell` is on the stack; the Sprite's trigger targets `spell`.
+/// Plays on to a priority with `waiting` holding again and neither
+/// Reanimate, `spell` nor any item of the Sprite's on the stack. Returns the
+/// Sprite and the legal targets its trigger offered (none if no choice was
+/// asked).
+fn r14l_reanimated_sprite_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    (spell, sprite): (ObjectId, ObjectId),
+) -> (ObjectId, Vec<Target>) {
+    let on_stack =
+        |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && waiting(state)
+                && on_stack(state, spell)
+        },
+        |_, _| None,
+    );
+    let reanimate = put(game, player, "Reanimate", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::B, 1)]);
+    cast_v1(game, reanimate, &[Target::Object(sprite)]);
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && !on_stack(state, reanimate)
+                && !on_stack(state, sprite)
+                && !on_stack(state, spell)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == sprite => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        },
+    );
+    (sprite, offered.into_inner())
 }
 
 /// Rulings 1369-1381: the facts of an R9L game (`r9l_game_v1`, played on to
@@ -21848,6 +21937,122 @@ fn flat_v9_round14j_eternal_teferi_reanimate_returns_opposing_sprite_below_reani
         R14aSpriteV1::Reanimate,
         "R14j the actor's second Reanimate returned the opponent's Sprite, countering Dark \
          Ritual below Reanimate",
+    );
+}
+
+/// Round 14l of PR #1173 (rulings 1669-1676): the direct returning R9L game
+/// with Dark Ritual below Necromancy and the actor's Teferi, Time Raveler
+/// (`R9lRouteV1::TeferiReanimate`). With Necromancy's trigger waiting, the
+/// actor's Reanimate, cast as though it had flash under Teferi's +1,
+/// returns the opponent's Sprite from the opponent's graveyard under the
+/// actor at a loss of 2 life, and the Sprite's trigger counters Dark Ritual.
+/// Necromancy then returns the Image as in R13d.
+///
+/// - Facts, by history position only: the R13d facts, with the Sprite's
+///   rows by `r14a_rows_v1` and Reanimate's by `r14j_returner_rows_v1`,
+///   Reanimate cast after Necromancy's entry.
+/// - Verdicts: `r14a_verdicts_v1`, and refused too with the waiting
+///   trigger's own evidence lost: Necromancy's departure moved after the
+///   Image's.
+fn r14l_teferi_reanimate_v1(label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::TeferiReanimate);
+    let game = settled.expect("the reanimated Sprite countered Dark Ritual");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+    assert!(pairs.is_empty(), "the Necromancy pairs: {pairs:?}");
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    assert_eq!(necro_spell, necro);
+    let [sprite_entry, targeted, countered] = r14a_rows_v1(
+        &game,
+        actor,
+        R14aSpriteV1::Reanimate,
+        (below, below_identity, below_generation),
+    );
+    let (_, [reanimate_cast, loss]) =
+        r14j_returner_rows_v1(&game, actor, R14aSpriteV1::Reanimate, sprite_entry);
+    assert!(
+        below_cast < necro_cast
+            && necro_cast < entered
+            && entered < reanimate_cast
+            && reanimate_cast < sprite_entry
+            && loss < countered
+            && countered < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let mut wrong = Vec::new();
+    r14a_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid),
+        (R14aSpriteV1::Reanimate, [sprite_entry, targeted]),
+        (
+            "Necromancy's published cast replaced by an unrelated row",
+            necro_cast,
+        ),
+    );
+    // The waiting trigger's own evidence: Necromancy fell off first.
+    let late_label = format!("{label}: Necromancy's departure moved after the Image's");
+    match reanimated_v1(&game, actor, paid) {
+        Ok(done) => verdict_v1(
+            &mut wrong,
+            &late_label,
+            &with_history_row_moved_v1(&done, departed, left),
+            true,
+        ),
+        Err(reason) => {
+            let line = format!("WRONG {late_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 14l of PR #1173 (rulings 1669-1676): with Necromancy's trigger
+/// waiting, the actor's Reanimate, cast as though it had flash under its
+/// Teferi's +1, returns the opponent's Sprite under the actor at a loss of 2
+/// life; its trigger counters Dark Ritual below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round14l_eternal_teferi_reanimate_returns_opposing_sprite_above_own_necromancy() {
+    r14l_teferi_reanimate_v1(
+        "R14l the actor's Reanimate returned the opponent's Sprite above its own Necromancy, \
+         countering Dark Ritual below Necromancy",
     );
 }
 
