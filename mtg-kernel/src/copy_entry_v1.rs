@@ -2451,6 +2451,95 @@ fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
             _ => false,
         })
 }
+
+/// Aegis writes both definitions for the exact host incarnation. Its
+/// attachment record ends when it falls off, but the definitions survive.
+/// Check that the source and an eligible exiled card could supply the
+/// borrowed face by the copy. The history has no equip-resolution row.
+fn aegis_definition_at_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    original: u16,
+    borrowed: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    let Some(def) = CARD_DEFS.get(usize::from(borrowed)) else {
+        return false;
+    };
+    let recorded = |id| {
+        crate::standard_cards_v1::had_card_def(state, donor.object, donor.zone_change_count, id)
+    };
+    if !recorded(original)
+        || !recorded(borrowed)
+        || !(def.has_type(crate::card_def::CardType::Creature)
+            || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
+    {
+        return false;
+    }
+    let Some(equipment) = card_id_by_name("Assimilation Aegis") else {
+        return false;
+    };
+    // Check the Equipment at the copy, including after it has left play
+    // in the save. An Aegis arriving only later cannot explain this copy.
+    let source = |object| {
+        let (Zone::Battlefield, generation) = zone_and_zcc_before(state, object, at)? else {
+            return None;
+        };
+        (object != donor.object
+            && incarnation_had_card_def_v1(state, object, generation, equipment))
+        .then_some(ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        })
+    };
+    let history = &state.engine.event_history[..at];
+    if face != 0
+        && history[since..].iter().rev().find_map(|event| match event {
+            CommittedEvent::Transformed { object, face_index } if *object == donor.object => {
+                Some(*face_index)
+            }
+            _ => None,
+        }) != Some(face)
+    {
+        return false;
+    }
+    history.iter().enumerate().any(|(i, event)| {
+        let CommittedEvent::ZoneChange {
+            object,
+            to: Zone::Exile,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let Some(card) = state.objects.try_get(*object) else {
+            return false;
+        };
+        if card.v4.is_token || physical_printing_v1(state, *object) != Some(borrowed) {
+            return false;
+        }
+        let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
+            return false;
+        };
+        let eligible = |aegis: ObjectId| {
+            source(aegis).filter(|link| {
+                zone_and_zcc_before(state, aegis, i)
+                    == Some((Zone::Battlefield, link.zone_change_count))
+            })
+        };
+        if card.zone == Zone::Exile && card.zone_change_count == generation {
+            return card
+                .v4
+                .exiled_by
+                .is_some_and(|link| eligible(link.object) == Some(link));
+        }
+        // Leaving exile clears exiled_by, so only the interval survives.
+        state.objects.iter().any(|(id, _)| eligible(id).is_some())
+    })
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2543,24 +2632,18 @@ fn donor_def_and_face_match(
         };
         (*host == donor).then_some((i, values))
     });
-    if let Some((entry_at, entry_values)) = entry {
-        if entry_values.card_def != card_def
-            || prototyped.is_some_and(|expected| expected != entry_values.prototyped)
-            || face_after_transforms_between(
-                state,
-                donor.object,
-                entry_values.face_index,
-                entry_at + 1,
-                at,
-            ) != Some(face_index)
-        {
-            return false;
-        }
-    } else if crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
+    if entry
+        .is_some_and(|(_, values)| prototyped.is_some_and(|expected| expected != values.prototyped))
+    {
+        return false;
+    }
+    if entry.is_none()
+        && crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
         && !anonymous_origin_at_entry(state, donor, card_def, at)
     {
         return false;
     }
+    let mut origin = entry;
     if live.v4.is_token {
         // A receipt is found by its token's object over the complete
         // history (`token_copy_receipt_of_v1`). One naming the object under
@@ -2608,20 +2691,26 @@ fn donor_def_and_face_match(
                         return false;
                     }
                 }
-                None => {
-                    if tok_values.card_def != card_def
-                        || face_after_transforms_between(
-                            state,
-                            donor.object,
-                            tok_values.face_index,
-                            tok_create_at + 1,
-                            at,
-                        ) != Some(face_index)
-                    {
-                        return false;
-                    }
-                }
+                None => origin = Some((tok_create_at, tok_values)),
             }
+        }
+    }
+    if let Some((start, values)) = origin {
+        if values.card_def != card_def {
+            return aegis_definition_at_v1(
+                state,
+                donor,
+                values.card_def,
+                card_def,
+                face_index,
+                start + 1,
+                at,
+            );
+        }
+        if face_after_transforms_between(state, donor.object, values.face_index, start + 1, at)
+            != Some(face_index)
+        {
+            return false;
         }
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
