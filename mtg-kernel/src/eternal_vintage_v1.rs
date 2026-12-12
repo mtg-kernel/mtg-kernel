@@ -1095,6 +1095,78 @@ fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) -> crate::step_bound_
     Ok(())
 }
 
+/// This catalog key is neither the creature's name nor a concealment marker.
+pub(crate) const ANONYMOUS_METAMORPH: &str = "Nameless Metamorph Copy";
+
+/// The form is excluded from decks like a token blueprint. A physical card
+/// with that form still pays costs as a nontoken (CR 707.2). Bind the saved
+/// printing to this incarnation, including an Image copying the Metamorph.
+pub(crate) fn physical_anonymous_copy(state: &GameState, object: ObjectId) -> bool {
+    let Some(eternal) = &state.eternal_v1 else {
+        return false;
+    };
+    let host = live_link(state, object);
+    let physical = eternal
+        .vintage
+        .copies
+        .iter()
+        .find(|copy| copy.host == host)
+        .map(|copy| copy.card_def)
+        .or_else(|| {
+            eternal
+                .c8b
+                .permanent_copies
+                .iter()
+                .find(|copy| copy.host == host)
+                .map(|copy| copy.card_def)
+        })
+        .or_else(|| {
+            eternal
+                .c8b
+                .saheeli_copies
+                .iter()
+                .find(|copy| copy.host == host)
+                .map(|copy| copy.card_def)
+        });
+    physical
+        .and_then(|id| CARD_DEFS.get(usize::from(id)))
+        .is_some_and(|card| !card.is_token)
+}
+
+/// CR 707.2 and 708.2. Stage just the public copiable values so that entry
+/// observers never see the hidden printing. The original stays face down.
+fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
+    let Some(def) = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH) else {
+        state.engine.halted = Some((
+            crate::engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
+            ctx.source,
+        ));
+        return;
+    };
+    if !crate::self_reflection_v1::has_anonymous_creature_values(def)
+        || state.objects.get(ctx.source).zone != Zone::Stack
+    {
+        halt(state, ctx.source);
+        return;
+    }
+    let pending = (live_link(state, ctx.source), def);
+    let c7a = &mut state.eternal_v1.get_or_insert_with(Default::default).c7a;
+    if c7a.pending_metamorph_copy.is_some() || c7a.pending_lifelink_entry.is_some() {
+        halt(state, ctx.source);
+        return;
+    }
+    c7a.pending_metamorph_copy = Some(pending);
+    if enter_battlefield(ctx, state).is_err() {
+        return;
+    }
+    // A replacement can divert the entry. Do not touch a crossed operation.
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        if eternal.c7a.pending_metamorph_copy == Some(pending) {
+            eternal.c7a.pending_metamorph_copy = None;
+        }
+    }
+}
+
 /// Phyrexian Metamorph: "You may have this creature enter as a copy of any
 /// artifact or creature on the battlefield, except it's an artifact in
 /// addition to its other types." The resolving spell enters, then takes
@@ -1110,6 +1182,10 @@ pub(crate) fn enter_as_copy(
     if original.zone != copied.expected_zone
         || original.zone_change_count != copied.expected_zone_change_count
     {
+        return;
+    }
+    if original.v4.face_down_v1.is_some() {
+        enter_anonymous_metamorph(state, ctx);
         return;
     }
     let copied_def = original.card_def;

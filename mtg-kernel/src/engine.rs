@@ -988,6 +988,9 @@ pub enum UnsupportedMechanic {
     /// item being processed (`step_bound_v1`). Appended to preserve prior
     /// unsupported-state discriminants.
     StepBoundExceeded,
+    /// A cast Metamorph chose a face-down permanent in a catalog without
+    /// the face-up, nameless copy definition. The source is the spell.
+    AnonymousMetamorphOutsideCatalogV1,
 }
 
 /// Applies a session's optional `max_stack_objects` cap to a decision leaving
@@ -14419,7 +14422,9 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        let is_token = def.is_token;
+        let is_token = def.is_token
+            && !(def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+                && crate::eternal_vintage_v1::physical_anonymous_copy(state, object_id));
         #[cfg(feature = "popular-202612-fixtures")]
         let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
         if object.v4.is_token != is_token {

@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "cards": [
+    {
+      "name": "Nameless Metamorph Copy",
+      "engine_capability": "full",
+      "mana_cost": "",
+      "mana_value": 0,
+      "types": ["Creature"],
+      "power": 2,
+      "toughness": 2,
+      "is_land": false,
+      "decks": [],
+      "is_token": true
+    }
+  ]
+}

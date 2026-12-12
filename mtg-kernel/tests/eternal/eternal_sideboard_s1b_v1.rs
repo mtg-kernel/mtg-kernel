@@ -3706,6 +3706,211 @@ fn meddling_mage_manifest_does_not_expose_hidden_printing_as_a_name_choice() {
     }
 }
 
+mod anonymous_metamorph {
+    use super::*;
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::{observe_policy_v5, ObservationV5};
+
+    fn observe(state: &GameState, viewer: PlayerId) -> ObservationV5 {
+        observe_policy_v5(state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1).unwrap()
+    }
+
+    // The non-looker casts Metamorph after the opponent's Oculus manifests
+    // the chosen printing on their upkeep. Suplex is the game 142806 case.
+    fn paid_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, ObjectId) {
+        let owner = actor.opponent();
+        let mut state = islands();
+        state.public_shroud_v1 = true;
+        state.active_player = owner;
+        state.priority_player = owner;
+        let oculus = put(&mut state, owner, "Abhorrent Oculus", Zone::Hand);
+        for _ in 0..6 {
+            put(&mut state, owner, "Island", Zone::Graveyard);
+        }
+        let donor = put(&mut state, owner, hidden, Zone::Library);
+        pool(&mut state, owner, &[ManaColor::U], 2);
+        cast(&mut state, oculus, &[]);
+        settle_first(&mut state);
+        run_until(
+            &mut state,
+            |s| s.active_player == actor && s.step == Step::Main1,
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    ..
+                } if *player == owner && legal_targets.contains(&Target::Object(donor)) => {
+                    Some(Action::ChooseEffectTarget(Target::Object(donor)))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(zone(&state, donor), Zone::Battlefield);
+        assert_eq!(
+            state.objects.get(donor).v4.face_down_v1.unwrap().lookers,
+            1 << owner.index()
+        );
+        let copy = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, copy, &[]);
+        assert!(matches!(settle(&mut state),
+            Some(Decision::ChooseEffectTargets { player, legal_targets, .. })
+            if player == actor && legal_targets.contains(&Target::Object(donor))));
+        assert_eq!(zone(&state, copy), Zone::Stack);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        (state, copy, donor)
+    }
+
+    #[test]
+    fn declining_a_manifested_donor_keeps_the_original_metamorph() {
+        let (mut state, copy, _) = paid_choice(P0, "Suplex");
+        act(&mut state, Action::FinishEffectSelection);
+        settled(&mut state);
+        assert_eq!(zone(&state, copy), Zone::Graveyard);
+        assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
+    fn frozen_catalog_refuses_before_copying_any_hidden_printing() {
+        for actor in [P0, P1] {
+            let mut previous = None;
+            for hidden in ["Suplex", "Meddling Mage"] {
+                let (mut state, copy, donor) = paid_choice(actor, hidden);
+                let observation = observe(&state, actor);
+                assert!(observation.known_face_down_cards.is_empty());
+                if let Some(other) = previous.replace(observation.clone()) {
+                    assert_eq!(other, observation);
+                }
+                act(
+                    &mut state,
+                    Action::ChooseEffectTarget(Target::Object(donor)),
+                );
+                assert!(matches!(engine::advance_until_decision(&mut state),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
+                        source,
+                    } if source == copy));
+                assert_eq!(zone(&state, copy), Zone::Stack);
+                assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+                assert!(state.eternal_v1.as_ref().unwrap().vintage.copies.is_empty());
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn assert_anonymous(state: &GameState, object: ObjectId) {
+        let live = state.objects.get(object);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.card_def, id("Nameless Metamorph Copy"));
+        assert!(!live.v4.is_token);
+        assert!(live.v4.face_down_v1.is_none());
+        assert!(engine::effective_names(state, object).is_empty());
+        assert_eq!(live.v4.effective_color_mask, 0);
+        assert_eq!(live.v4.ward_generic, 0);
+        assert_eq!(power_toughness(state, object), (2, 2));
+        assert!(engine::object_has_type(state, object, CardType::Artifact));
+        assert!(engine::object_has_type(state, object, CardType::Creature));
+        for viewer in [P0, P1] {
+            let obs = observe(state, viewer);
+            let row = obs.projection.surface.battlefield[live.controller.index()]
+                .iter()
+                .find(|row| row.stable.arena_id == object.0)
+                .unwrap();
+            assert_eq!(row.stable.card_db_id, live.card_def);
+            assert!(row.card_name.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn paid_copy_is_face_up_nameless_and_independent_of_the_hidden_printing() {
+        for actor in [P0, P1] {
+            let mut previous = None;
+            for hidden in ["Suplex", "Meddling Mage"] {
+                let (mut state, copy, donor) = paid_choice(actor, hidden);
+                let mut restored = roundtrip_snapshot(&state);
+                for branch in [&mut state, &mut restored] {
+                    act(branch, Action::ChooseEffectTarget(Target::Object(donor)));
+                    settled(branch);
+                    assert_anonymous(branch, copy);
+                }
+                assert_eq!(state.state_hash(), restored.state_hash());
+                assert!(state.objects.get(copy).v4.effective_subtype_ids.is_empty());
+                assert!(state
+                    .eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .c7a
+                    .pending_metamorph_copy
+                    .is_none());
+                let owner = observe(&state, actor.opponent());
+                assert_eq!(owner.known_face_down_cards.len(), 1);
+                assert_eq!(owner.known_face_down_cards[0].card_db_id, id(hidden));
+                let obs = observe(&state, actor);
+                assert!(obs.known_face_down_cards.is_empty());
+                if let Some(other) = previous.replace(obs.clone()) {
+                    assert_eq!(other, obs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn image_keeps_the_anonymous_artifact_after_metamorph_leaves() {
+        let (mut state, copy, donor) = paid_choice(P0, "Suplex");
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        settled(&mut state);
+        let image = put(&mut state, P0, "Phantasmal Image", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        // The Metamorph is P0's first creature. Option zero declines.
+        settle_option(&mut state, 1);
+        let mut state = roundtrip_snapshot(&state);
+        assert_anonymous(&state, copy);
+        assert_anonymous(&state, image);
+        assert!(!engine::objects_share_name(&state, copy, image));
+        assert!(engine::has_effective_subtype(
+            &state,
+            image,
+            mtg_kernel::card_def::Subtype::Illusion
+        ));
+
+        let mut bargain = state.clone();
+        let beseech = put(&mut bargain, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut bargain, P0, &[ManaColor::B; 3], 1);
+        cast(&mut bargain, beseech, &[]);
+        assert!(
+            matches!(next(&mut bargain), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut bargain, Action::ChooseEffectOption(1));
+        assert!(
+            matches!(next(&mut bargain), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&copy) && candidates.contains(&image))
+        );
+
+        let disenchant = put(&mut state, P0, "Disenchant", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::W], 1);
+        cast(&mut state, disenchant, &[Target::Object(copy)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, copy), Zone::Graveyard);
+        assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+        assert_anonymous(&state, image);
+        // One damage cannot kill the 2/2. Being targeted sacrifices the Image.
+        let dart = put(&mut state, P0, "Lava Dart", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 0);
+        cast(&mut state, dart, &[Target::Object(image)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, image), Zone::Graveyard);
+        assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+        assert!(state.objects.get(donor).v4.face_down_v1.is_some());
+    }
+}
+
 fn def_is_land(named: u16) -> bool {
     CARD_DEFS[named as usize].types.contains(&CardType::Land)
 }
