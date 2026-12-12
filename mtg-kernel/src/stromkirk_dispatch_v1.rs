@@ -7,7 +7,7 @@ use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Target, Zone,
 };
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{ChargeV1, DeferCrossingV1 as _, StopV1};
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -331,7 +331,7 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .defer_crossing_v1();
     Ok(())
 }
-fn complete(state: &mut GameState, capture: u64, operation: usize) {
+fn complete(state: &mut GameState, capture: u64, operation: usize) -> ChargeV1 {
     state
         .engine
         .event_history
@@ -339,7 +339,6 @@ fn complete(state: &mut GameState, capture: u64, operation: usize) {
             capture_history_index: capture,
             operation_history_index: operation as u64,
         })
-        .defer_crossing_v1();
 }
 pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Result<(), String> {
     let Some(capture) = capture_of(&pending.effect) else {
@@ -374,7 +373,7 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
     {
         return Ok(());
     }
-    complete(state, capture, operation);
+    complete(state, capture, operation).defer_crossing_v1();
     Ok(())
 }
 
@@ -459,7 +458,7 @@ pub(crate) fn preflight_resolution(
     }
     Ok(owner)
 }
-pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Result<(), String> {
+pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Result<(), StopV1> {
     if state
         .stack
         .iter()
@@ -476,15 +475,14 @@ pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Re
             capture_history_index: owner.capture,
             item: Box::new(owner.item.clone()),
             input: Box::new(input.clone()),
-        })
-        .defer_crossing_v1();
+        })?;
     let counter_event_index =
         if input.target_legal && input.loss_flags[owner.item.controller.opponent().index()] {
             let Target::Object(target) = owner.item.targets[0] else {
                 return Err("Stromkirk target changed".into());
             };
             let at = state.engine.event_history.len();
-            crate::event::add_plus_one_counters(state, target, owner.item.controller, 1)?;
+            crate::event::try_add_plus_one_counters(state, target, owner.item.controller, 1)?;
             Some(at as u64)
         } else {
             None
@@ -499,16 +497,15 @@ pub(crate) fn resolve_owned(state: &mut GameState, owner: &RemovedOwnerV2) -> Re
             outcome: OutcomeV2::Resolved {
                 counter_event_index,
             },
-        })
-        .defer_crossing_v1();
-    complete(state, owner.capture, operation);
+        })?;
+    complete(state, owner.capture, operation)?;
     Ok(())
 }
 pub(crate) fn counter_removed(
     state: &mut GameState,
     owner: Option<&RemovedOwnerV2>,
     item: &StackItem,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let Some(owner) = owner else {
         return Ok(());
     };
@@ -527,8 +524,7 @@ pub(crate) fn counter_removed(
         .push(CommittedEvent::StromkirkCounterRemovedV2 {
             capture_history_index: owner.capture,
             item: Box::new(item.clone()),
-        })
-        .defer_crossing_v1();
+        })?;
     let operation = state.engine.event_history.len();
     state
         .engine
@@ -537,9 +533,8 @@ pub(crate) fn counter_removed(
             capture_history_index: owner.capture,
             removal_history_index: removal as u64,
             outcome: OutcomeV2::Countered,
-        })
-        .defer_crossing_v1();
-    complete(state, owner.capture, operation);
+        })?;
+    complete(state, owner.capture, operation)?;
     Ok(())
 }
 

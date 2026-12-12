@@ -32398,12 +32398,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = garruk_owner {
-        if crate::garruks_uprising_v1::resolve_removed(state, owner, &ctx).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::garruks_uprising_v1::resolve_removed(state, owner, &ctx);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = zul_owner {
         let outcome = if targets_legal {
@@ -32423,12 +32419,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = stromkirk_owner.as_ref() {
-        if crate::stromkirk_dispatch_v1::resolve_owned(state, owner).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::stromkirk_dispatch_v1::resolve_owned(state, owner);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = ashroot_owner {
         if crate::ashroot_dispatch_v2::resolve(state, &owner, targets_legal).is_err() {

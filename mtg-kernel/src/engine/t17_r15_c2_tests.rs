@@ -1403,8 +1403,7 @@ mod limited {
         );
     }
 
-    #[test]
-    fn garruks_uprising_collection_crossing_stops_before_the_second_receipt() {
+    fn terror_before_two_uprisings() -> GameState {
         let mut state = world();
         for _ in 0..2 {
             put(&mut state, P0, "Garruk's Uprising", Zone::Battlefield);
@@ -1414,6 +1413,12 @@ mod limited {
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 6;
         cast(&mut state, terror);
         before_resolution(&mut state, terror, StackItemKind::Spell, &[]);
+        state
+    }
+
+    #[test]
+    fn garruks_uprising_collection_crossing_stops_before_the_second_receipt() {
+        let state = terror_before_two_uprisings();
         let (fit, _) = resolve_at_bound(&state, resolving_source(&state), |event| {
             matches!(event, CommittedEvent::GarrukDrawCollectedV1 { .. })
         });
@@ -1425,6 +1430,51 @@ mod limited {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn garruks_uprising_stops_at_removal_draw_or_completion() {
+        let mut state = terror_before_two_uprisings();
+        let source = next_trigger_after_pass(&mut state);
+        before_resolution(&mut state, source, StackItemKind::TriggeredAbility, &[]);
+        assert_eq!(state.stack.len(), 2);
+        let hand = &state.players[0].hand;
+        for cut in 0..3 {
+            let (fit, crossed) = owned_trigger_at_bound(&state, source, |e| match cut {
+                0 => matches!(e, CommittedEvent::GarrukDrawRemovedV1 { .. }),
+                1 => matches!(e, CommittedEvent::Draw { player: P0, .. }),
+                _ => matches!(
+                    e,
+                    CommittedEvent::GarrukDrawCompletedV1 {
+                        draw_history_index: Some(_),
+                        ..
+                    }
+                ),
+            });
+            assert_eq!(fit.players[0].hand.len(), hand.len() + 1);
+            assert_eq!(
+                crossed.players[0].hand.len(),
+                hand.len() + usize::from(cut > 0)
+            );
+            assert_eq!(crossed.stack.as_slice(), &state.stack[..1]);
+        }
+        for removed in [true, false] {
+            let (fit, crossed) = counter_trigger_at_bound(&state, |e| {
+                if removed {
+                    matches!(e, CommittedEvent::GarrukDrawRemovedV1 { .. })
+                } else {
+                    matches!(
+                        e,
+                        CommittedEvent::GarrukDrawCompletedV1 {
+                            draw_history_index: None,
+                            ..
+                        }
+                    )
+                }
+            });
+            assert_eq!(&fit.players[0].hand, hand);
+            assert_eq!(&crossed.players[0].hand, hand);
+        }
     }
 
     #[test]
@@ -1753,6 +1803,46 @@ mod limited {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn stromkirk_trigger_stops_at_removal_counter_operation_or_completion() {
+        let mut state = world();
+        let thief = put(&mut state, P0, "Stromkirk Bloodthief", Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::life_loss(P1, 1));
+        pass_to_step_end(&mut state, P0, Step::Main2);
+        step(&mut state, Action::Pass).unwrap();
+        before_resolution(
+            &mut state,
+            thief,
+            StackItemKind::TriggeredAbility,
+            &[Target::Object(thief)],
+        );
+        for cut in 0..4 {
+            let (fit, crossed) = owned_trigger_at_bound(&state, thief, |e| match cut {
+                0 => matches!(e, CommittedEvent::StromkirkResolutionRemovedV2 { .. }),
+                1 => {
+                    matches!(e, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == thief)
+                }
+                2 => matches!(e, CommittedEvent::StromkirkOperationV2 { .. }),
+                _ => matches!(e, CommittedEvent::StromkirkCompletedV2 { .. }),
+            });
+            assert_eq!(fit.objects.get(thief).counters.plus1_plus1, 1);
+            assert_eq!(
+                crossed.objects.get(thief).counters.plus1_plus1,
+                i32::from(cut > 0)
+            );
+        }
+        for cut in 0..3 {
+            let (fit, crossed) = counter_trigger_at_bound(&state, |e| match cut {
+                0 => matches!(e, CommittedEvent::StromkirkCounterRemovedV2 { .. }),
+                1 => matches!(e, CommittedEvent::StromkirkOperationV2 { .. }),
+                _ => matches!(e, CommittedEvent::StromkirkCompletedV2 { .. }),
+            });
+            for branch in [&fit, &crossed] {
+                assert_eq!(branch.objects.get(thief).counters.plus1_plus1, 0);
+            }
+        }
     }
 
     #[test]
