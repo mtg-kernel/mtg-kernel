@@ -5685,7 +5685,9 @@ fn animate_dead_return_controller_v1(
             // If a response made this return, a landfall paying for
             // a token has to resolve in the same step. The waiting Aura
             // can fall off before the trigger resolves, so its departure
-            // alone is not the end of this window.
+            // alone is not the end of this window. The Aura's own later
+            // moves must still allow a response's return (round 11e).
+            let mut unattached = None;
             for rival in responses.necromancies.into_iter().chain(responses.guide) {
                 if !possible.contains(&rival) && history[entry + 1..history.len()].iter()
                     .take_while(|row| !is_step_boundary(row))
@@ -5695,12 +5697,80 @@ fn animate_dead_return_controller_v1(
                             CommittedEvent::CreateToken { controller, .. } if *controller == rival
                         )
                     })
+                    && *unattached.get_or_insert_with(|| {
+                        response_return_left_aura_v1(state, at, receipt.spell, card.0, entry)
+                    })
                 {
                     possible.push(rival);
                 }
             }
             Some(possible)
         })
+}
+
+/// Whether Animate Dead's Aura `aura`, cast at `cast_at`, can have been
+/// left unattached by a response's return of `card` at `entry` (round 11e
+/// of PR #1173). The Aura's graveyard target goes unrecorded, so its own
+/// later moves decide.
+/// - Enchanting `card`, it stops waiting once `card` leaves the graveyard
+///   and falls at the check right after the entry: before anything is
+///   cast, published, leaves the stack or enters, and before the step
+///   ends. The entrant may fall in that same check, before or after it.
+/// - Enchanting another creature card, that card stayed in a graveyard
+///   from the cast to the entry. The Aura's trigger cannot wait across a
+///   step boundary, so the Aura stays past the next one only on such a
+///   card that left that graveyard incarnation for the battlefield first.
+///
+/// An Aura still on the battlefield at the next step boundary with no
+/// such return was attached by its own trigger's return of `card`.
+fn response_return_left_aura_v1(
+    state: &GameState,
+    cast_at: usize,
+    aura: ObjectId,
+    card: ObjectId,
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let after = entry + 1..history.len();
+    let left = after.clone().find(|&i| {
+        matches!(history.get(i), Some(CommittedEvent::ZoneChange { object, .. }) if *object == aura)
+    });
+    let crossed = |i: usize| {
+        history.get(i).is_some_and(is_step_boundary) || return_interval_crossed_v1(history.get(i))
+    };
+    if left.is_some_and(|left| !(entry + 1..left).any(crossed)) {
+        return true;
+    }
+    // Another creature card in a graveyard from the cast to `at`, at one
+    // generation.
+    let held = |object: ObjectId, at: usize| {
+        object != card
+            && creature_card_v1(state, object)
+            && matches!(
+                zone_and_zcc_at(state, object, cast_at),
+                Some((Zone::Graveyard, _))
+            )
+            && zone_and_zcc_before(state, object, at) == zone_and_zcc_at(state, object, cast_at)
+    };
+    let boundary = after
+        .clone()
+        .find(|&i| history.get(i).is_some_and(is_step_boundary));
+    match boundary {
+        Some(boundary) if left.is_none_or(|left| boundary < left) => {
+            (entry + 1..boundary).any(|i| {
+                matches!(
+                    history.get(i),
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Graveyard,
+                        to: Zone::Battlefield,
+                        ..
+                    }) if held(*object, i)
+                )
+            })
+        }
+        _ => state.objects.iter().any(|(object, _)| held(object, entry)),
+    }
 }
 
 /// Possible competing controllers, kept separate because only
