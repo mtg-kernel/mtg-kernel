@@ -6425,6 +6425,57 @@ fn departed_with_entry_return_v1(
     false
 }
 
+/// A response cast above the waiting trigger can itself put the top
+/// creature of its caster's graveyard onto the battlefield (Shallow Grave
+/// or Corpse Dance). Require the checked spell on the stack at the return
+/// and its own departure before another return, spell or step. This gives
+/// it at most one return even after the delayed exile record is consumed.
+fn graveyard_spell_response_v1(
+    state: &GameState,
+    cast_at: usize,
+    object: ObjectId,
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
+        return false;
+    };
+    let Some(caster_card) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let Ok(Some(printing)) =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, caster_card.owner)
+    else {
+        return false;
+    };
+    if !matches!(
+        registered_route(printing),
+        Some(Route::ResolvingSpell {
+            from: Zone::Graveyard,
+            targeted: false,
+            under_owner: false,
+        })
+    ) || !state
+        .objects
+        .try_get(object)
+        .is_some_and(|card| card.owner == receipt.controller && !card.v4.is_token)
+        || !creature_card_v1(state, object)
+        || zone_and_zcc_before(state, receipt.spell, entry)
+            != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return false;
+    }
+    let next = history[entry + 1..history.len()]
+        .iter()
+        .find(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)));
+    matches!(next, Some(CommittedEvent::ZoneChange {
+        object: spell,
+        from: Zone::Stack,
+        to: Zone::Graveyard | Zone::Hand,
+        ..
+    }) if *spell == receipt.spell)
+}
+
 /// Whether the entry trigger of a Necromancy that entered at the row
 /// `entered` still waited to resolve at `object`'s entry row `entry`
 /// (rulings 1369-1381, the rows between read as `completed_responses_v1`
@@ -6447,6 +6498,8 @@ fn departed_with_entry_return_v1(
 ///   1426-1436); the card could still have been its unrecorded target, so it
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
+///   So can a resolving Shallow Grave or Corpse Dance. In either case
+///   the trigger still needs the independent departure evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
 ///   cast after it still there, its departure and not its printing alone
@@ -6530,6 +6583,9 @@ fn unspent_entry_trigger_v1(
                         true
                     } else {
                         take_guide_return_v1(state, &mut guides, card)
+                            || open.last().is_some_and(|&(_, cast_at, _)| {
+                                graveyard_spell_response_v1(state, cast_at, *moved, i)
+                            })
                     };
                     if creature_card_v1(state, *moved)
                         && zone_and_zcc_at(state, *moved, entered)
