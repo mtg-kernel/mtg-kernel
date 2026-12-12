@@ -5667,8 +5667,9 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// controller is possible, and together they rule out the graveyard's
 /// controller. None when there is none.
 ///
-/// A possible target of the trigger lost in between (rulings 1383-1393)
-/// never proves the unrecorded trigger spent on it:
+/// A possible target of the trigger lost in between (rulings 1383-1393),
+/// or a completed ability counter (rulings 1394-1405), never proves the
+/// unrecorded trigger spent:
 /// - The recorded departures right after the entry show the return
 ///   (`departed_with_entry_return_v1`): that controller counts as above.
 /// - Otherwise, where `object` entered as a creature (`entered_creature`),
@@ -5835,15 +5836,18 @@ fn departed_with_entry_return_v1(
 /// (rulings 1369-1381, the rows between read as `completed_responses_v1`
 /// reads a waiting Animate Dead trigger's): `Some(true)` when nothing
 /// between could have spent it, `Some(false)` when only the loss of a
-/// possible target could have (rulings 1383-1393: a lost card never shows
-/// that the unrecorded target was that card), and None when it cannot have
+/// possible target or a completed ability counter could have (rulings
+/// 1383-1393 and 1394-1405: neither shows that the unrecorded target or the
+/// countered ability was this trigger's), and None when it cannot have
 /// waited unspent:
 /// - No creature card in a graveyard at `entered` left it at that
 ///   generation for the battlefield (possibly this trigger's one return).
 ///   One that left it for another zone is a possible lost target.
-/// - No spell countering a target triggered ability (`ability_counter_v1`)
-///   cast after the entry resolved, leaving the stack with no spell cast
-///   after it still there; one removed under a later spell counters nothing.
+/// - A spell countering a target triggered ability (`ability_counter_v1`)
+///   cast after the entry completes when it leaves the stack with no spell
+///   cast after it still there, its departure and not its printing alone
+///   showing that it resolved: it possibly countered the trigger. One
+///   removed under a later spell counters nothing.
 /// - No spell from below the trigger left the stack with none cast after
 ///   the entry still there: had it resolved, the trigger had left first.
 /// - No copy-producer publication whose registered route returns a card
@@ -5860,8 +5864,9 @@ fn unspent_entry_trigger_v1(
     // Spells cast after the entry still on the stack, each with its cast and
     // whether it counters a target triggered ability.
     let mut open: Vec<(ObjectId, usize, bool)> = Vec::new();
-    // Whether a possible target left its graveyard for another zone.
-    let mut lost = false;
+    // Whether a possible target left its graveyard for another zone, or a
+    // completed ability counter possibly countered the trigger.
+    let mut possibly_spent = false;
     for i in entered + 1..entry {
         let event = history.get(i)?;
         match event {
@@ -5892,7 +5897,7 @@ fn unspent_entry_trigger_v1(
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
                     let (_, cast_at, counters) = open.remove(at);
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
-                        return None;
+                        possibly_spent = true;
                     }
                 } else if open.is_empty() {
                     return None;
@@ -5912,7 +5917,7 @@ fn unspent_entry_trigger_v1(
                     if *to == Zone::Battlefield {
                         return None;
                     }
-                    lost = true;
+                    possibly_spent = true;
                 }
             }
             CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
@@ -5930,7 +5935,7 @@ fn unspent_entry_trigger_v1(
             _ => {}
         }
     }
-    open.is_empty().then_some(!lost)
+    open.is_empty().then_some(!possibly_spent)
 }
 
 /// The live controller of `object` when it can stand for the controller its
@@ -7183,9 +7188,10 @@ fn authenticated_mods_for_link(
                 // 1353-1367); otherwise a Necromancy trigger that must have
                 // made the return names its controller in place of the
                 // graveyard's (`entry_trigger_return_controllers_v1`, rulings
-                // 1369-1381), or, where a lost possible target leaves the
-                // return of an entrant that entered as a creature
-                // unattributed, with it (rulings 1383-1393), or else the
+                // 1369-1381), or, where a lost possible target or a
+                // completed ability counter leaves the return of an entrant
+                // that entered as a creature unattributed, with it (rulings
+                // 1383-1393 and 1394-1405), or else the
                 // entry kept the controller before it; or, where every
                 // control change is
                 // recorded, its observed control in that interval
