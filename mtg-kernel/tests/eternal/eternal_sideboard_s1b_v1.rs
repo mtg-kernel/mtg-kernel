@@ -3890,29 +3890,52 @@ mod anonymous_metamorph {
         (state, copy, image)
     }
 
-    #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
-    fn chariot_can_copy_its_cats_but_neither_physical_anonymous_copy() {
-        let (mut state, metamorph, image) = physical_anonymous_copies();
-        let chariot = put(&mut state, P0, "Esika's Chariot", Zone::Hand);
-        pool(&mut state, P0, &[ManaColor::G], 3);
-        cast(&mut state, chariot, &[]);
-        settled(&mut state);
-        let cats = named(&state, P0, "Green Cat Token");
+    fn crew(state: &mut GameState, chariot: ObjectId, members: &[ObjectId]) {
+        activate(state, chariot, 0, &[]);
+        for &member in members {
+            act(state, Action::ChooseEffectTarget(Target::Object(member)));
+        }
+        act(state, Action::FinishEffectSelection);
+        settled(state);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn crew_chariot_on_next_turn(state: &mut GameState) -> (ObjectId, Vec<ObjectId>) {
+        let chariot = put(state, P0, "Esika's Chariot", Zone::Hand);
+        pool(state, P0, &[ManaColor::G], 3);
+        cast(state, chariot, &[]);
+        settled(state);
+        let cats = named(state, P0, "Green Cat Token");
         assert_eq!(cats.len(), 2);
         assert!(cats.iter().all(|&cat| state.objects.get(cat).v4.is_token));
 
         // Let the Vehicle start a turn under its controller, then crew it.
-        pass_until(&mut state, |s| s.active_player == P1);
-        pass_until(&mut state, |s| {
-            s.active_player == P0 && s.step == Step::Main1
+        pass_until(state, |s| s.active_player == P1);
+        pass_until(state, |s| s.active_player == P0 && s.step == Step::Main1);
+        crew(state, chariot, &cats);
+        (chariot, cats)
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_without_tokens_never_targets_the_physical_image() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let chariot = put(&mut state, P0, "Esika's Chariot", Zone::Battlefield);
+        crew(&mut state, chariot, &[metamorph, image]);
+        attack_with(&mut state, vec![chariot], |_, decision| {
+            assert!(!matches!(decision, Decision::ChooseTargets { .. }));
+            None
         });
-        activate(&mut state, chariot, 0, &[]);
-        for &cat in &cats {
-            act(&mut state, Action::ChooseEffectTarget(Target::Object(cat)));
-        }
-        act(&mut state, Action::FinishEffectSelection);
-        settled(&mut state);
+        assert_anonymous(&state, metamorph);
+        assert_anonymous(&state, image);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_can_copy_its_cats_but_neither_physical_anonymous_copy() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let (chariot, cats) = crew_chariot_on_next_turn(&mut state);
         let mut offered = false;
         attack_with(&mut state, vec![chariot], |s, decision| match decision {
             Decision::ChooseTargets {
@@ -3938,6 +3961,88 @@ mod anonymous_metamorph {
         assert_eq!(named(&state, P0, "Green Cat Token").len(), 3);
         assert_anonymous(&state, metamorph);
         assert_anonymous(&state, image);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn assert_donor_after_restore(mut state: GameState, donor: ObjectId) {
+        let host = put(&mut state, P0, "Phyrexian Metamorph", Zone::Graveyard);
+        let spell = put(&mut state, P0, "Reanimate", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, spell, &[Target::Object(host)]);
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+            source, legal_targets, ..
+        }) if source == host && legal_targets.contains(&Target::Object(donor)))
+        );
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        settled(&mut state);
+        let mut restored = roundtrip_snapshot(&state);
+        assert!(matches!(
+            next(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_anonymous(&restored, host);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_copy_of_nantukos_anonymous_token_still_pays_an_artifact_cost() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let nantuko = put(&mut state, P0, "Springheart Nantuko", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 1);
+        cast_mode(&mut state, nantuko, 1, &[Target::Object(metamorph)]);
+        settled(&mut state);
+        pool(&mut state, P0, &[ManaColor::G], 1);
+        let land = put(&mut state, P0, "Forest", Zone::Hand);
+        act(&mut state, Action::PlayLand(land));
+        settle_option(&mut state, 0);
+        let tokens = |s: &GameState| {
+            named(s, P0, "Nameless Metamorph Copy")
+                .into_iter()
+                .filter(|&obj| s.objects.get(obj).v4.is_token)
+                .collect::<Vec<_>>()
+        };
+        let first = tokens(&state);
+        assert_eq!(first.len(), 1);
+        let donor = first[0];
+        assert!(engine::object_has_type(&state, donor, CardType::Artifact));
+        let (chariot, _) = crew_chariot_on_next_turn(&mut state);
+        attack_with(&mut state, vec![chariot], |_, decision| match decision {
+            Decision::ChooseTargets {
+                player: P0,
+                legal_targets,
+                ..
+            } => {
+                assert!(legal_targets.contains(&Target::Object(donor)));
+                assert!(!legal_targets.contains(&Target::Object(metamorph)));
+                assert!(!legal_targets.contains(&Target::Object(image)));
+                Some(Action::ChooseTarget(Target::Object(donor)))
+            }
+            _ => None,
+        });
+        let mut state = roundtrip_snapshot(&state);
+        let after = tokens(&state);
+        assert_eq!(after.len(), 2);
+        let second = *after.iter().find(|&&obj| obj != donor).unwrap();
+        for &obj in &after {
+            assert!(engine::object_has_type(&state, obj, CardType::Artifact));
+            assert!(engine::effective_names(&state, obj).is_empty());
+            assert_eq!(power_toughness(&state, obj), (2, 2));
+        }
+        assert_donor_after_restore(state.clone(), second);
+        let demand = put(&mut state, P0, "Demand Answers", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 1);
+        cast_mode(&mut state, demand, 0, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&donor) && candidates.contains(&second))
+        );
+        act(&mut state, Action::ChooseCostTarget(second));
+        settled(&mut state);
+        assert_eq!(tokens(&state), first);
     }
 
     #[test]
