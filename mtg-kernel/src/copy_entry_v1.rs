@@ -5423,7 +5423,7 @@ fn animate_dead_return_controller_v1(
                     _ => None,
                 })?;
             (controller == receipt.controller
-                && completed_responses_v1(state, published, card.0, entry))
+                && completed_responses_v1(state, published, card.0, controller, entry))
             .then_some(controller)
         })
 }
@@ -5456,8 +5456,16 @@ fn animate_dead_return_controller_v1(
 /// - Any other return from a graveyard lies within an outstanding spell's
 ///   resolution; otherwise it could be this trigger's own return, so one
 ///   Aura never explains two.
-/// - At the entry no such returning permanent is left unmatched: its
-///   unrecorded target could be `card`.
+/// - A returning permanent that explained no return leaves its trigger
+///   unaccounted for (rulings 1281-1293; `necromancy_resolve_enters` does
+///   nothing when its source has left or its target is no longer legal).
+///   Its incarnation gone from the battlefield before the entry cannot make
+///   this return. Otherwise a creature card in a graveyard at the same
+///   generation since its entry that left that graveyard, not for the
+///   battlefield, before the entry, is its lost target (each such card
+///   accounts for one). Otherwise its unrecorded target could be `card`:
+///   that contradicts nothing when it is `controller`'s, the trigger's own
+///   controller, and refuses for anyone else.
 ///
 /// A move onto the battlefield from another zone is no Animate Dead return
 /// and needs no explanation. Abilities write no resolution rows, so an
@@ -5466,18 +5474,24 @@ fn completed_responses_v1(
     state: &GameState,
     published: usize,
     card: ObjectId,
+    controller: PlayerId,
     entry: usize,
 ) -> bool {
     let history = &state.engine.event_history;
     // Spells cast after the publication still on the stack, each with
-    // whether its printing returns a graveyard card from its own entry.
-    let mut open: Vec<(ObjectId, bool)> = Vec::new();
+    // whether its printing returns a graveyard card from its own entry and
+    // its caster.
+    let mut open: Vec<(ObjectId, bool, PlayerId)> = Vec::new();
     // Such spells that entered from the stack: the permanent, its
-    // battlefield generation and its entry; each explains one return.
-    let mut entered: Vec<(ObjectId, u32, usize)> = Vec::new();
+    // battlefield generation, its entry and its controller; each explains
+    // one return.
+    let mut entered: Vec<(ObjectId, u32, usize, PlayerId)> = Vec::new();
     // Return-slot targets of response publications, at their graveyard
     // generation then; each explains one return.
     let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
+    // Creature cards that left a graveyard, not for the battlefield: the
+    // card, its graveyard generation and the move.
+    let mut lost: Vec<(ObjectId, u32, usize)> = Vec::new();
     for i in published + 1..entry {
         let Some(event) = history.get(i) else {
             return false;
@@ -5487,19 +5501,22 @@ fn completed_responses_v1(
         }
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                if !open.iter().any(|&(spell, _)| spell == receipt.spell) {
+                if !open.iter().any(|&(spell, _, _)| spell == receipt.spell) {
                     let returns = state.objects.try_get(receipt.spell).is_some_and(|live| {
                         crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
                             .ok()
                             .flatten()
                             .is_some_and(unpublished_entry_return_v1)
                     });
-                    open.push((receipt.spell, returns));
+                    open.push((receipt.spell, returns, receipt.controller));
                 }
             }
-            CommittedEvent::SpellCast { spell, .. } => {
-                if !open.iter().any(|(open_spell, _)| open_spell == spell) {
-                    open.push((*spell, false));
+            CommittedEvent::SpellCast {
+                spell,
+                controller: caster,
+            } => {
+                if !open.iter().any(|(open_spell, _, _)| open_spell == spell) {
+                    open.push((*spell, false, *caster));
                 }
             }
             CommittedEvent::ZoneChange {
@@ -5508,15 +5525,15 @@ fn completed_responses_v1(
                 to,
                 ..
             } => {
-                if let Some(at) = open.iter().position(|(spell, _)| spell == object) {
-                    let (_, returns) = open.remove(at);
+                if let Some(at) = open.iter().position(|(spell, _, _)| spell == object) {
+                    let (_, returns, caster) = open.remove(at);
                     if returns && *to == Zone::Battlefield {
                         let Some((Zone::Battlefield, generation)) =
                             zone_and_zcc_at(state, *object, i)
                         else {
                             return false;
                         };
-                        entered.push((*object, generation, i));
+                        entered.push((*object, generation, i, caster));
                     }
                 } else if open.is_empty() {
                     return false;
@@ -5538,11 +5555,14 @@ fn completed_responses_v1(
                         .position(|&target| target == (*object, generation))
                 });
                 let by_entry = generation.and_then(|generation| {
-                    entered.iter().position(|&(permanent, since, entered_at)| {
-                        zone_and_zcc_before(state, permanent, i) == Some((Zone::Battlefield, since))
-                            && zone_and_zcc_at(state, *object, entered_at)
-                                == Some((Zone::Graveyard, generation))
-                    })
+                    entered
+                        .iter()
+                        .position(|&(permanent, since, entered_at, _)| {
+                            zone_and_zcc_before(state, permanent, i)
+                                == Some((Zone::Battlefield, since))
+                                && zone_and_zcc_at(state, *object, entered_at)
+                                    == Some((Zone::Graveyard, generation))
+                        })
                 });
                 if let Some(at) = by_slot {
                     targeted.remove(at);
@@ -5550,6 +5570,19 @@ fn completed_responses_v1(
                     entered.remove(at);
                 } else if open.is_empty() {
                     return false;
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                ..
+            } => {
+                let generation = match zone_and_zcc_before(state, *object, i) {
+                    Some((Zone::Graveyard, generation)) => Some(generation),
+                    _ => None,
+                };
+                if let Some(generation) = generation.filter(|_| creature_card_v1(state, *object)) {
+                    lost.push((*object, generation, i));
                 }
             }
             CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
@@ -5581,7 +5614,38 @@ fn completed_responses_v1(
             _ => {}
         }
     }
-    open.is_empty() && entered.is_empty()
+    open.is_empty()
+        && entered
+            .into_iter()
+            .all(|(permanent, since, entered_at, returner)| {
+                // A source gone before the entry cannot make this return.
+                if zone_and_zcc_before(state, permanent, entry) != Some((Zone::Battlefield, since))
+                {
+                    return true;
+                }
+                // Its target lost: a compatible graveyard incarnation that
+                // left after this permanent entered.
+                if let Some(at) = lost.iter().position(|&(object, generation, left_at)| {
+                    left_at > entered_at
+                        && zone_and_zcc_at(state, object, entered_at)
+                            == Some((Zone::Graveyard, generation))
+                }) {
+                    lost.remove(at);
+                    return true;
+                }
+                // Its unrecorded target could be `card`: under the
+                // trigger's own controller that contradicts nothing.
+                returner == controller
+            })
+}
+
+/// Whether `object`'s physical printing is a creature card (rulings
+/// 1281-1293): a possible target of Necromancy's entry trigger in a
+/// graveyard.
+fn creature_card_v1(state: &GameState, object: ObjectId) -> bool {
+    physical_printing_v1(state, object)
+        .and_then(|printing| CARD_DEFS.get(usize::from(printing)))
+        .is_some_and(|definition| definition.has_type(crate::card_def::CardType::Creature))
 }
 
 /// The target slot whose card a registered targeted graveyard-return
