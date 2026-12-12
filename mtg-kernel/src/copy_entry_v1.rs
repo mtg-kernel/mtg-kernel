@@ -6608,6 +6608,8 @@ struct ReceiptFreeCopyV1 {
     marked: (usize, usize),
     opens: usize,
     closes: usize,
+    #[cfg(feature = "popular-202612-fixtures")]
+    spell_printing: Option<u16>,
 }
 
 /// The receipt-free copy opportunities of `controller` before `end`
@@ -6623,11 +6625,12 @@ struct ReceiptFreeCopyV1 {
 /// Three Steps Ahead's counter target is a spell, logged before it), by
 /// `controller`. The final copy target is the last row of the identity that
 /// names a battlefield permanent while the spell is on the stack (a later
-/// redirect may be anyone's). It explains creations while the spell is on
-/// the stack at its cast generation (from its publication to its first move
-/// off the stack). Blue Sun's Twilight copies only at X five or more and no
-/// row records X: a cast still on the stack or resolving with a known lower
-/// X explains nothing, and an unrecorded X is a possibility.
+/// redirect may be anyone's). A virtual copy has a separate identity, a
+/// creation before its targets, and a cease record instead of an ordinary
+/// departure. Each can account for creations after its own final targeting
+/// and before its own departure, only once it has left the waiting stack.
+/// Blue Sun's Twilight copies only at X five or more. A known lower X
+/// rules it out, while an unrecorded X leaves it possible.
 ///
 /// Reflection of Kiki-Jiki: an activation pays its {T} before its targets
 /// are logged (`engine.rs`: the cost payment, then
@@ -6707,72 +6710,116 @@ fn receipt_free_copy_opportunities_v1(
         card_id_by_name("Blue Sun's Twilight"),
     ];
     let blue_sun = card_id_by_name("Blue Sun's Twilight");
+    // A spell is popped before its effect runs. While it is still waiting,
+    // its target cannot explain an earlier creation, even if a copy of it
+    // has resolved. A popped spell can have made a token before suspending.
+    let can_explain = |id: StackItemId, printing: u16| {
+        copying.contains(&Some(printing))
+            && !state.stack.iter().any(|item| item.v4.stack_item_id == id)
+            && !(Some(printing) == blue_sun
+                && state.engine.pending_effect.as_ref().is_some_and(|pending| {
+                    let item = &pending.resolving_item;
+                    item.v4.stack_item_id == id && item.v4.x_value < 5
+                }))
+    };
     let mut opportunities = Vec::new();
     let mut published = std::collections::BTreeSet::new();
     for (at, event) in history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
         .take_while(|(at, _)| *at < end)
     {
-        let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
-            continue;
+        let (source, identity, printing, virtual_copy) = match event {
+            event::CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                published.insert(receipt.stack_item_id);
+                let Some(printing) = state.objects.try_get(receipt.spell).and_then(|spell| {
+                    crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
+                        .ok()
+                        .flatten()
+                }) else {
+                    continue;
+                };
+                if receipt.controller != controller {
+                    continue;
+                }
+                (receipt.spell, receipt.stack_item_id, printing, false)
+            }
+            event::CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            } => {
+                published.insert(*stack_item_id);
+                // The arena object retains the exact origin after ceasing.
+                // The copy's owner can differ from the parent's controller.
+                let Some(spell) = state.objects.try_get(*copy) else {
+                    continue;
+                };
+                if spell.owner != controller
+                    || spell.spell_copy_origin != Some(*origin)
+                    || spell.card_def != origin.parent_card_def
+                    || stack_item_id.0 == 0
+                    || stack_item_id.0 > state.engine.next_stack_item_id
+                {
+                    continue;
+                }
+                (*copy, *stack_item_id, spell.card_def, true)
+            }
+            _ => continue,
         };
-        published.insert(receipt.stack_item_id);
-        let Some(printing) = state.objects.try_get(receipt.spell).and_then(|spell| {
-            crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
-                .ok()
-                .flatten()
-        }) else {
-            continue;
-        };
-        if receipt.controller != controller || !copying.contains(&Some(printing)) {
-            continue;
-        }
-        if Some(printing) == blue_sun
-            && state
-                .stack
-                .iter()
-                .chain(
-                    state
-                        .engine
-                        .pending_effect
-                        .as_ref()
-                        .map(|pending| &pending.resolving_item),
-                )
-                .find(|item| item.v4.stack_item_id == receipt.stack_item_id)
-                .is_some_and(|item| item.v4.x_value < 5)
-        {
-            continue;
-        }
-        let identity = receipt.stack_item_id;
-        let start = history[..at]
-            .iter()
-            .rposition(|previous| {
-                matches!(
-                    previous,
-                    event::CommittedEvent::SpellCast { .. }
-                        | event::CommittedEvent::PublishedCastIdentityV1 { .. }
-                )
-            })
-            .map_or(0, |previous| previous + 1);
-        let originals: Vec<(ObjectLinkV4, PlayerId)> = (start..at)
-            .filter_map(|i| copy_target(i, identity))
-            .collect();
-        let [(_, original_controller)] = originals.as_slice() else {
-            continue;
-        };
-        if *original_controller != controller {
+        if !can_explain(identity, printing) {
             continue;
         }
         let closes = (at + 1..end)
-            .find(|&i| {
-                matches!(row(i), Some(event::CommittedEvent::ZoneChange { object, .. })
-                    if *object == receipt.spell)
+            .find(|&i| match row(i) {
+                Some(event::CommittedEvent::ZoneChange { object, .. }) => *object == source,
+                Some(event::CommittedEvent::SpellCopyCeasedV1 { copy, .. }) => *copy == source,
+                _ => false,
             })
             .unwrap_or(end);
-        let (Some(marked), Some((target, _))) = (
-            marks(identity),
-            (start..closes).rev().find_map(|i| copy_target(i, identity)),
-        ) else {
+        let Some(marked) = marks(identity) else {
+            continue;
+        };
+        let start = if virtual_copy {
+            // Unlike a cast, a copied spell publishes its own targets AFTER
+            // its creation. A counter mode may target the stack first.
+            if marked.0 <= at {
+                continue;
+            }
+            let Some((_, original_controller)) =
+                (at + 1..closes).find_map(|i| copy_target(i, identity))
+            else {
+                continue;
+            };
+            if original_controller != controller {
+                continue;
+            }
+            at + 1
+        } else {
+            let start = history[..at]
+                .iter()
+                .rposition(|previous| {
+                    matches!(
+                        previous,
+                        event::CommittedEvent::SpellCast { .. }
+                            | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                    )
+                })
+                .map_or(0, |previous| previous + 1);
+            let originals: Vec<(ObjectLinkV4, PlayerId)> = (start..at)
+                .filter_map(|i| copy_target(i, identity))
+                .collect();
+            let [(_, original_controller)] = originals.as_slice() else {
+                continue;
+            };
+            if *original_controller != controller {
+                continue;
+            }
+            start
+        };
+        let Some((target, _)) = (start..closes).rev().find_map(|i| copy_target(i, identity)) else {
             continue;
         };
         opportunities.push(ReceiptFreeCopyV1 {
@@ -6781,6 +6828,8 @@ fn receipt_free_copy_opportunities_v1(
             marked,
             opens: at,
             closes,
+            #[cfg(feature = "popular-202612-fixtures")]
+            spell_printing: Some(printing),
         });
     }
     let mut used = std::collections::BTreeSet::new();
@@ -6840,6 +6889,8 @@ fn receipt_free_copy_opportunities_v1(
             marked,
             opens: marker,
             closes: stop,
+            #[cfg(feature = "popular-202612-fixtures")]
+            spell_printing: None,
         });
     }
     opportunities
@@ -8299,7 +8350,6 @@ fn three_steps_origins_v1(
     let Some(three_steps) = card_id_by_name("Three Steps Ahead") else {
         return found;
     };
-    let history = &state.engine.event_history;
     let mut visited = std::collections::BTreeSet::new();
     let mut pending = vec![creation];
     while let Some((created, definition, controller)) = pending.pop() {
@@ -8307,22 +8357,7 @@ fn three_steps_origins_v1(
             receipt_free_copy_opportunities_v1(state, created + 1, controller)
                 .iter()
                 .filter(|opportunity| {
-                    let three_steps_cast = matches!(
-                        history.get(opportunity.opens),
-                        Some(event::CommittedEvent::PublishedCastIdentityV1 { receipt })
-                            if receipt.stack_item_id == opportunity.identity
-                                && state.objects.try_get(receipt.spell).and_then(|spell| {
-                                    crate::cast_identity_v1::checked_printing(
-                                        state,
-                                        opportunity.opens,
-                                        receipt,
-                                        spell.owner,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                }) == Some(three_steps)
-                    );
-                    three_steps_cast
+                    opportunity.spell_printing == Some(three_steps)
                         && receipt_free_copy_definition_v1(state, opportunity, created, controller)
                             == Some(definition)
                 })
