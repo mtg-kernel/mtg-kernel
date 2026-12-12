@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 11 keeps copies valid across donor movement, including aborted casts,
-/// and checks recorded copy origins during play and restore (#1151).
+/// preserves prototype status through phasing, and checks recorded copy
+/// origins during play and restore (#1151).
 ///
 /// 10 keeps a cast Metamorph's face-down donor anonymous and distinguishes
 /// physical cards from created tokens through copy effects (#945).

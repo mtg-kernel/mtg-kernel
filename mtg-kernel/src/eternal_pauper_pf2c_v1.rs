@@ -322,14 +322,11 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
             .contains(&live_link(state, object))
 }
 
-/// Records that `object` just entered the battlefield as a prototyped spell
-/// (called right after `materialize_zone_change_v1`, before ETB triggers
-/// collect).
+/// Installs the prototype of a battlefield incarnation on entry or copy.
+/// When Saheeli expires at cleanup the host may be phased out. Restore its
+/// marker then, keeping it invisible to `is_prototyped_permanent` until phase-in.
 pub(crate) fn note_prototyped_entry(state: &mut GameState, object: ObjectId) {
-    let Some(live) = state.objects.try_get(object) else {
-        return;
-    };
-    if live.zone != Zone::Battlefield {
+    if !crate::state::incarnation_zone_holds(state, object, Zone::Battlefield) {
         return;
     }
     let Some(profile) = definition(state, object).and_then(prototype_profile) else {
@@ -569,15 +566,12 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: crate::ids::PlayerId) {
         return;
     }
     let now = TurnV1::now(state);
+    // Phasing preserves the same permanent across another player's untap.
     let live_proto: Vec<ObjectLinkV4> = pf2c
         .prototyped_permanents
         .iter()
         .copied()
-        .filter(|link| {
-            state.objects.try_get(link.object).is_some_and(|live| {
-                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
-            })
-        })
+        .filter(|&link| crate::state::battlefield_incarnation_holds(state, link))
         .collect();
     let live_switches: Vec<(ObjectLinkV4, TurnV1)> = pf2c
         .pt_switches
@@ -595,11 +589,7 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: crate::ids::PlayerId) {
         .saheeli_prev_prototyped
         .iter()
         .copied()
-        .filter(|link| {
-            state.objects.try_get(link.object).is_some_and(|live| {
-                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
-            })
-        })
+        .filter(|&link| crate::state::battlefield_incarnation_holds(state, link))
         .collect();
     let has_pending_golem_trigger = state.stack.iter().any(|item| {
         item.kind == StackItemKind::TriggeredAbility
