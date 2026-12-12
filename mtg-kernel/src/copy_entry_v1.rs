@@ -6730,6 +6730,10 @@ fn graveyard_spell_response_v1(
 ///   from a graveyard names `object`: that ability could be the return.
 /// - Every spell cast after the entry left the stack before `entry`: the
 ///   trigger resolves only after them.
+///
+/// A Prepare copy leaves the stack by its own cast identity
+/// (`PrepareCopyCeasedV1`, `prepare_copy_cast_v1`), never by a move of its
+/// card, and its departure counts as a move off the stack does.
 fn unspent_entry_trigger_v1(
     state: &GameState,
     entered: usize,
@@ -6777,6 +6781,21 @@ fn unspent_entry_trigger_v1(
                 ..
             } => {
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
+                    let (_, cast_at, counters) = open.remove(at);
+                    if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
+                        possibly_spent = true;
+                    }
+                } else if open.is_empty() {
+                    return None;
+                }
+            }
+            // A Prepare copy, cast from exile, leaves the stack by its own
+            // cast identity with no move of its card (rulings 1539-1546).
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let copy = prepare_copy_cast_v1(state, i, *stack_item_id);
+                if let Some(at) =
+                    copy.and_then(|copy| open.iter().position(|&(spell, ..)| spell == copy))
+                {
                     let (_, cast_at, counters) = open.remove(at);
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
