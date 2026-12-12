@@ -486,6 +486,140 @@ fn choice_at_receipt(
 }
 
 #[test]
+fn ringleader_stops_at_each_goblin_before_building_the_bottom_order() {
+    use crate::eternal_premodern_p1a_v1::{P1aChoiceV1, P1aOpV1};
+
+    let mut state = world();
+    let first = put(&mut state, P0, "Mogg Fanatic", Zone::Library);
+    let island = put(&mut state, P0, "Island", Zone::Library);
+    let second = put(&mut state, P0, "Goblin Lackey", Zone::Library);
+    let swamp = put(&mut state, P0, "Swamp", Zone::Library);
+    let source = put(&mut state, P0, "Goblin Ringleader", Zone::Hand);
+    let item = enter_with_trigger(&mut state, source, &[]);
+    let pending = held(&state, item);
+    let op = EternalOpV1::P1aV1(P1aOpV1::RingleaderV1);
+    let run = |s: &mut GameState, p: &mut EffectContinuation| e3::drive(s, p, &op, vec![]);
+    let (_, stopped) = choice_at_receipt(
+        &state,
+        &pending,
+        run,
+        moved(first, Zone::Library, Zone::Hand),
+    );
+    assert_eq!(stopped.objects.get(first).zone, Zone::Hand);
+    assert_eq!(stopped.objects.get(second).zone, Zone::Library);
+
+    let ((fits, mut offered), stopped) = choice_at_receipt(
+        &state,
+        &pending,
+        run,
+        moved(second, Zone::Library, Zone::Hand),
+    );
+    for s in [&fits, &stopped] {
+        assert_eq!(s.players[0].hand, [first, second]);
+        assert_eq!(s.players[0].library, [island, swamp]);
+    }
+    let choice = take_choice(&mut offered);
+    assert_eq!(
+        choice.kind,
+        e3::E3ChoiceKindV1::P1aV1(P1aChoiceV1::RingleaderBottomV1)
+    );
+    assert_eq!(
+        choice.candidates,
+        [Target::Object(island), Target::Object(swamp)]
+    );
+    assert!(choice.ordered);
+    assert_eq!((choice.min, choice.max), (2, 2));
+}
+
+#[test]
+fn ice_tap_stops_before_scheduling_the_draw() {
+    use crate::eternal_premodern_p1a_v1::P1aOpV1;
+
+    let mut state = world();
+    let top = put(&mut state, P0, "Island", Zone::Library);
+    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let source = put(&mut state, P0, "Fire // Ice", Zone::Hand);
+    // Fund either half so that the driver asks which one to cast.
+    add_mana(&mut state, &[(ManaColor::U, 1), (ManaColor::R, 1)]);
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseSpellMode(1)).unwrap();
+    drive_to_item(
+        &mut state,
+        source,
+        StackItemKind::Spell,
+        Some(Target::Object(elves)),
+        &[],
+    );
+    let item = resolving(&mut state, source, StackItemKind::Spell);
+    let pending = held(&state, item);
+    let op = EternalOpV1::P1aV1(P1aOpV1::IceV1);
+    let (fit, stopped) = around_receipt(
+        &state,
+        |s| {
+            let mut p = pending.clone();
+            let result = e3::drive(s, &mut p, &op, vec![]);
+            (result, p.frames)
+        },
+        |e| matches!(e, CommittedEvent::Tap { object } if *object == elves),
+    );
+    let (fits, (result, frames)) = fit;
+    assert!(!result.unwrap());
+    assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+    assert!(matches!(
+        frames.as_slice(),
+        [crate::effect::EffectFrame::Program {
+            op: EffectOp::DrawCards { count: 1, .. },
+            ..
+        }]
+    ));
+    let (crossed, (result, frames)) = stopped;
+    assert_eq!(
+        result.unwrap_err(),
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1
+    );
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, source))
+    );
+    assert!(frames.is_empty());
+    for s in [&fits, &crossed] {
+        assert!(s.objects.get(elves).tapped);
+        assert_eq!(s.objects.get(top).zone, Zone::Library);
+    }
+}
+
+#[test]
+fn ichorid_stops_when_its_chosen_black_creature_moves_to_exile() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Ichorid", Zone::Graveyard);
+    let other = put(&mut state, P0, "Gurmag Angler", Zone::Graveyard);
+    let item = resolving_item(&state, source, StackItemKind::TriggeredAbility, &[]);
+    let (pending, choice) = offer(&mut state, item, EternalOpV1::E7bV1(E7bOpV1::IchoridV1));
+    assert_eq!(choice.candidates, [Target::Object(other)]);
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| {
+            let mut p = pending.clone();
+            let answer = e3::finish_selection(s, &mut p, &choice, &[Target::Object(other)]);
+            if crate::step_bound_v1::work_exceeded_v1(s) {
+                assert_eq!(
+                    answer.unwrap_err(),
+                    crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1
+                );
+            } else {
+                assert!(!answer.unwrap());
+            }
+        },
+        moved(other, Zone::Graveyard, Zone::Exile),
+    );
+    assert_eq!(fits.objects.get(other).zone, Zone::Exile);
+    assert_eq!(fits.objects.get(source).zone, Zone::Battlefield);
+    assert_eq!(crossed.objects.get(other).zone, Zone::Exile);
+    assert_eq!(crossed.objects.get(source).zone, Zone::Graveyard);
+}
+
+#[test]
 fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
     use crate::eternal_vintage_e7b_v1::E7bChoiceV1;
 
