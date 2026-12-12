@@ -4357,6 +4357,24 @@ fn definition_is_land_v1(card_def: u16, face: Option<u8>) -> bool {
         })
 }
 
+/// Whether `card_def` is a creature on `face`, or on either face when the
+/// face is not recorded (as `definition_is_land_v1` reads a land).
+fn definition_is_creature_v1(card_def: u16, face: Option<u8>) -> bool {
+    let creature = crate::card_def::CardType::Creature;
+    CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|def| match face {
+            Some(face) => def.types_for_face(face).contains(&creature),
+            None => {
+                def.has_type(creature)
+                    || def
+                        .transform_face
+                        .as_ref()
+                        .is_some_and(|back| back.types.contains(&creature))
+            }
+        })
+}
+
 /// The as-enters copy records of battlefield entries, read in one pass per
 /// trigger count (review of PR #1173 at c1bcc9281, finding 1): the
 /// `EntryCopyApplied` records by host incarnation, and each Phyrexian
@@ -5648,10 +5666,25 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// kept from resolving there (`unspent_entry_trigger_v1`). Each such
 /// controller is possible, and together they rule out the graveyard's
 /// controller. None when there is none.
+///
+/// A possible target of the trigger lost in between (rulings 1383-1393)
+/// never proves the unrecorded trigger spent on it:
+/// - The recorded departures right after the entry show the return
+///   (`departed_with_entry_return_v1`): that controller counts as above.
+/// - Otherwise, where `object` entered as a creature (`entered_creature`),
+///   nothing shows whether this trigger or something unrecorded made the
+///   return: that controller and the entry row's `controller_before` are
+///   both possible, unless another Necromancy counts as above.
+/// - Otherwise this Necromancy is no evidence: a return of a permanent that
+///   is no creature leaves exactly those departures (Necromancy falls off
+///   its host and its leave trigger has the controller sacrifice it,
+///   `eternal_cube_c5c_v1` `invalid_necromancy_aura`,
+///   `necromancy_resolve_leaves`).
 fn entry_trigger_return_controllers_v1(
     state: &GameState,
     object: ObjectId,
     entry: usize,
+    entered_creature: &dyn Fn() -> bool,
 ) -> Option<Vec<PlayerId>> {
     let history = &state.engine.event_history;
     if !matches!(
@@ -5673,7 +5706,10 @@ fn entry_trigger_return_controllers_v1(
         .rev()
         .find(|&i| history.get(i).is_some_and(is_step_boundary))
         .map_or(0, |boundary| boundary + 1);
-    let mut possible = Vec::new();
+    // Controllers of a trigger that must have made the return, and of one
+    // that may have where nothing attributes the return.
+    let mut returned = Vec::new();
+    let mut unattributed = Vec::new();
     for cast_at in start..entry {
         let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
             continue;
@@ -5684,7 +5720,7 @@ fn entry_trigger_return_controllers_v1(
                 .flatten()
         });
         if !printing.is_some_and(unpublished_entry_return_v1)
-            || possible.contains(&receipt.controller)
+            || returned.contains(&receipt.controller)
         {
             continue;
         }
@@ -5707,24 +5743,104 @@ fn entry_trigger_return_controllers_v1(
         else {
             continue;
         };
-        if *controller_before == receipt.controller
-            && zone_and_zcc_before(state, receipt.spell, entry) == Some((Zone::Battlefield, since))
-            && zone_and_zcc_at(state, object, entered) == Some((Zone::Graveyard, generation))
-            && unspent_entry_trigger_v1(state, entered, object, entry)
+        if *controller_before != receipt.controller
+            || zone_and_zcc_before(state, receipt.spell, entry) != Some((Zone::Battlefield, since))
+            || zone_and_zcc_at(state, object, entered) != Some((Zone::Graveyard, generation))
         {
-            possible.push(receipt.controller);
+            continue;
+        }
+        let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry) else {
+            continue;
+        };
+        if unspent
+            || departed_with_entry_return_v1(
+                state,
+                receipt.spell,
+                object,
+                entry,
+                receipt.controller,
+            )
+        {
+            returned.push(receipt.controller);
+        } else if !unattributed.contains(&receipt.controller) && entered_creature() {
+            unattributed.push(receipt.controller);
         }
     }
-    (!possible.is_empty()).then_some(possible)
+    if !returned.is_empty() {
+        return Some(returned);
+    }
+    let Some(CommittedEvent::ZoneChange {
+        controller_before, ..
+    }) = history.get(entry)
+    else {
+        return None;
+    };
+    if !unattributed.is_empty() && !unattributed.contains(controller_before) {
+        unattributed.push(*controller_before);
+    }
+    (!unattributed.is_empty()).then_some(unattributed)
+}
+
+/// Whether the recorded departures right after `object`'s entry row `entry`
+/// show its return by the entry trigger of `necromancy`, on the battlefield
+/// at `entry`, under that trigger's controller `caster` (rulings
+/// 1383-1393): in the entry's step, Necromancy's first move after the
+/// entry, from the battlefield, and only after it `object`'s first, from the
+/// battlefield under `caster`. Necromancy attached to a returned permanent
+/// that is no creature falls off at once, and its leave trigger has that
+/// permanent's controller sacrifice it (`eternal_cube_c5c_v1`
+/// `invalid_necromancy_aura`, `necromancy_resolve_leaves`). A departure in
+/// a later step, or one of `object` first, is never read as its entry
+/// controller.
+fn departed_with_entry_return_v1(
+    state: &GameState,
+    necromancy: ObjectId,
+    object: ObjectId,
+    entry: usize,
+    caster: PlayerId,
+) -> bool {
+    let history = &state.engine.event_history;
+    let mut left = false;
+    for i in entry + 1..history.len() {
+        let Some(event) = history.get(i) else {
+            return false;
+        };
+        if is_step_boundary(event) {
+            return false;
+        }
+        let CommittedEvent::ZoneChange {
+            object: moved,
+            from,
+            controller_before,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *moved == object {
+            return left && *from == Zone::Battlefield && *controller_before == caster;
+        }
+        if *moved == necromancy && !left {
+            if *from != Zone::Battlefield {
+                return false;
+            }
+            left = true;
+        }
+    }
+    false
 }
 
 /// Whether the entry trigger of a Necromancy that entered at the row
-/// `entered` still waited, unspent, to resolve at `object`'s entry row
-/// `entry` (rulings 1369-1381, the rows between read as
-/// `completed_responses_v1` reads a waiting Animate Dead trigger's):
+/// `entered` still waited to resolve at `object`'s entry row `entry`
+/// (rulings 1369-1381, the rows between read as `completed_responses_v1`
+/// reads a waiting Animate Dead trigger's): `Some(true)` when nothing
+/// between could have spent it, `Some(false)` when only the loss of a
+/// possible target could have (rulings 1383-1393: a lost card never shows
+/// that the unrecorded target was that card), and None when it cannot have
+/// waited unspent:
 /// - No creature card in a graveyard at `entered` left it at that
-///   generation, for the battlefield (possibly this trigger's one return)
-///   or elsewhere (possibly its lost target).
+///   generation for the battlefield (possibly this trigger's one return).
+///   One that left it for another zone is a possible lost target.
 /// - No spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry resolved, leaving the stack with no spell cast
 ///   after it still there; one removed under a later spell counters nothing.
@@ -5739,15 +5855,15 @@ fn unspent_entry_trigger_v1(
     entered: usize,
     object: ObjectId,
     entry: usize,
-) -> bool {
+) -> Option<bool> {
     let history = &state.engine.event_history;
     // Spells cast after the entry still on the stack, each with its cast and
     // whether it counters a target triggered ability.
     let mut open: Vec<(ObjectId, usize, bool)> = Vec::new();
+    // Whether a possible target left its graveyard for another zone.
+    let mut lost = false;
     for i in entered + 1..entry {
-        let Some(event) = history.get(i) else {
-            return false;
-        };
+        let event = history.get(i)?;
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
                 if !open.iter().any(|&(spell, ..)| spell == receipt.spell) {
@@ -5776,15 +5892,16 @@ fn unspent_entry_trigger_v1(
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
                     let (_, cast_at, counters) = open.remove(at);
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
-                        return false;
+                        return None;
                     }
                 } else if open.is_empty() {
-                    return false;
+                    return None;
                 }
             }
             CommittedEvent::ZoneChange {
                 object: moved,
                 from: Zone::Graveyard,
+                to,
                 ..
             } => {
                 if creature_card_v1(state, *moved)
@@ -5792,7 +5909,10 @@ fn unspent_entry_trigger_v1(
                         zone_and_zcc_at(state, *moved, entered) == Some(before)
                     })
                 {
-                    return false;
+                    if *to == Zone::Battlefield {
+                        return None;
+                    }
+                    lost = true;
                 }
             }
             CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
@@ -5804,13 +5924,13 @@ fn unspent_entry_trigger_v1(
                     })
                 ) && publication.targets.contains(&Target::Object(object))
                 {
-                    return false;
+                    return None;
                 }
             }
             _ => {}
         }
     }
-    open.is_empty()
+    open.is_empty().then_some(!lost)
 }
 
 /// The live controller of `object` when it can stand for the controller its
@@ -7063,8 +7183,11 @@ fn authenticated_mods_for_link(
                 // 1353-1367); otherwise a Necromancy trigger that must have
                 // made the return names its controller in place of the
                 // graveyard's (`entry_trigger_return_controllers_v1`, rulings
-                // 1369-1381), or else the entry kept the controller before
-                // it; or, where every control change is
+                // 1369-1381), or, where a lost possible target leaves the
+                // return of an entrant that entered as a creature
+                // unattributed, with it (rulings 1383-1393), or else the
+                // entry kept the controller before it; or, where every
+                // control change is
                 // recorded, its observed control in that interval
                 // (`ControlFactsV1`, the live controller among the
                 // observations); elsewhere the live controller of that same
@@ -7077,7 +7200,14 @@ fn authenticated_mods_for_link(
                         match resolving_return_controllers_v1(state, land, lf_idx) {
                             Some(possible) => possible.contains(&producer.controller),
                             None => {
-                                entry_trigger_return_controllers_v1(state, land, lf_idx)
+                                let creature = || {
+                                    entry_copies
+                                        .entered_as(state, land, lf_idx, None)
+                                        .is_some_and(|(card_def, face)| {
+                                            definition_is_creature_v1(card_def, face)
+                                        })
+                                };
+                                entry_trigger_return_controllers_v1(state, land, lf_idx, &creature)
                                     .map_or(controller_before == producer.controller, |returned| {
                                         returned.contains(&producer.controller)
                                     })
