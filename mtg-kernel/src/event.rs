@@ -7380,6 +7380,8 @@ fn materialize_event_v1(
                     z.battlefield_revival_v1,
                 ),
             );
+            // A nested Aura attachment may have charged the last receipt.
+            crossed_v1(state).ok()?;
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c6b_v1::record_graveyard_entry(state, z.object, from);
             #[cfg(feature = "limited-fdn-fixtures")]
@@ -7650,6 +7652,7 @@ fn materialize_event_v1(
                         ));
                         return None;
                     }
+                    crossed_v1(state).ok()?;
                 }
                 if init.haste_until_end_of_turn {
                     let timestamp = crate::engine::next_timestamp(state);
@@ -10306,6 +10309,9 @@ fn materialize_zone_change_v1(
                     ));
                     return;
                 }
+                if crossed_v1(state).is_err() {
+                    return;
+                }
             }
         }
         // 614.12: the entry rules below check the permanent as it exists on
@@ -10880,6 +10886,84 @@ mod tests {
 
     fn fresh_state() -> GameState {
         GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6], |c| format!("card-{c}"), 1)
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn step_bound_season_preview_stops_on_nested_attachment_before_entry_receipt() {
+        use crate::doubling_season_v48::{entry_input, EffectXEntryV48, TokenEntryV48};
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::step_bound_v1::{late_charges_v1, STEP_BOUND_V1};
+        for token in [false, true] {
+            let actor = PlayerId::P0;
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Doubling Season", Zone::Battlefield);
+            let creature = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            let host = crate::state::ObjectLinkV4 {
+                object: creature,
+                zone_change_count: state.objects.get(creature).zone_change_count,
+            };
+            // Exercise the shared entry primitives, using a real Aura for both forms.
+            let proposal = if token {
+                let mut proposal = ProposedEvent::create_token(
+                    crate::card_def::card_id_by_name("Witness Protection").unwrap(),
+                    actor,
+                );
+                let ProposedEvent::CreateToken(t) = &mut proposal else {
+                    unreachable!()
+                };
+                t.initialization_v48 = Some(TokenEntryV48 {
+                    copied: true,
+                    attached_to: Some(host),
+                    ..Default::default()
+                });
+                proposal
+            } else {
+                let aura = put(&mut state, actor, "Witness Protection", Zone::Hand);
+                let mut proposal = ProposedEvent::zone_change(aura, Zone::Battlefield);
+                let ProposedEvent::ZoneChange(z) = &mut proposal else {
+                    unreachable!()
+                };
+                z.battlefield_x_v48 = Some(EffectXEntryV48 {
+                    original: 2,
+                    host: Some(host),
+                });
+                proposal
+            };
+            let inputs = [entry_input(&state, &proposal)];
+            let preview = |steps| {
+                let mut branch = state.clone();
+                let mut budget = branch.engine.event_history.step_budget_v1();
+                budget.steps = steps;
+                branch.engine.event_history.set_step_budget_v1(budget);
+                late_charges_v1::take();
+                let result = FinalZonePtPlanV1::capture(
+                    &branch,
+                    std::slice::from_ref(&proposal),
+                    None,
+                    None,
+                    &inputs,
+                    &[],
+                    &[],
+                );
+                assert!(late_charges_v1::take().is_empty());
+                assert_eq!(branch, state);
+                result
+            };
+            // The attachment and the entry are two separate preview charges.
+            let pilot = preview(0);
+            assert!(pilot.plan.is_ok());
+            assert_eq!(pilot.meter.steps, 2);
+            let fit = preview(STEP_BOUND_V1 - pilot.meter.steps);
+            assert!(fit.plan.is_ok());
+            assert_eq!(fit.meter.steps, STEP_BOUND_V1);
+            let crossed = preview(STEP_BOUND_V1);
+            assert!(crossed.plan.is_err());
+            assert_eq!(crossed.meter.steps, STEP_BOUND_V1 + 1);
+        }
     }
 
     #[cfg(all(
