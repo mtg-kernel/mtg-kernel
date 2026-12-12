@@ -2430,6 +2430,24 @@ pub(crate) fn absorbing_form_at_payment(
         && donor_def_and_face_match(state, host, before, card_def, 0, 0)
 }
 
+/// A token can have a printed card's definition. Its creation still
+/// identifies the object, including after a copy effect or departure.
+fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CreateToken, EventKindV1::CopyEntryProvenanceV1])
+        .any(|(_, row)| match row {
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } => *created == object,
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
+                journal.as_ref(),
+                ProvenanceV1::TokenCopyCreated { token, .. } if token.object == object
+            ),
+            _ => false,
+        })
+}
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2448,6 +2466,12 @@ fn donor_def_and_face_match(
         return false;
     }
     if !link_could_have_card_def(state, donor, card_def) {
+        return false;
+    }
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if !live.v4.is_token && has_token_origin_v1(state, donor.object) {
         return false;
     }
     if let Some((s_at, applied)) = saheeli_applied_at_entry(state, donor, at, depth + 1) {
@@ -2531,9 +2555,6 @@ fn donor_def_and_face_match(
     {
         return false;
     }
-    let Some(live) = state.objects.try_get(donor.object) else {
-        return false;
-    };
     if live.v4.is_token {
         // A receipt is found by its token's object over the complete
         // history (`token_copy_receipt_of_v1`). One naming the object under
@@ -9686,6 +9707,9 @@ pub(crate) fn validate_completed_copy(
     let saheeli_covered = saheeli_at_entry.is_some();
 
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
+        if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
+            return false;
+        }
         if copy.copied.card_def != applied.card_def
             || face_after_transforms_between(
                 state,
