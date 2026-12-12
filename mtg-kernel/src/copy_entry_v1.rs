@@ -5104,27 +5104,36 @@ fn grant_origin_recorded_v1(
 }
 
 /// The creature grant observed on the receipt-free token `token`, created
-/// at `created` (rulings 918-933 on PR #1173): while that incarnation is on
-/// the battlefield with no copy layer over it (`copy_layer_over_v1`), its
-/// own installed grant (`creature_grant`); otherwise, after it departed or
-/// while a layer covers it, the grant in the values that every later copy
-/// taken from it records (a Phyrexian Metamorph copy naming it as copied,
-/// an entry application or a token receipt naming it as donor, a Saheeli
-/// application naming it as model), the default when there is none, and
-/// None when they disagree.
+/// at `created` with `definition` (rulings 918-945 on PR #1173):
+/// `Ok(Some(grant))` while that incarnation is on the battlefield with no
+/// copy layer over it (`copy_layer_over_v1`), its own installed grant
+/// (`creature_grant`); otherwise, after it departed or while a layer covers
+/// it, the grant in the values that every later copy taken from it with
+/// its definition records, which preserves the source's grant: a Phyrexian
+/// Metamorph copy naming it as copied, a token receipt naming it as donor,
+/// a Saheeli application naming it as model, or the entry application of a
+/// Phantasmal Image naming it as donor. A recipient with its own creature
+/// copy rule (Mockingbird) records its own grant, never the donor's, so its
+/// entry application observes nothing. `Ok(None)` when nothing observes it
+/// (the absence of an observation is no empty grant), `Err(())` when the
+/// retained copies disagree.
 #[cfg(feature = "popular-202612-fixtures")]
 fn observed_token_grant_v1(
     state: &GameState,
     token: ObjectLinkV4,
     created: usize,
-) -> Option<CreatureGrantV1> {
+    definition: u16,
+) -> Result<Option<CreatureGrantV1>, ()> {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     if state.objects.try_get(token.object).is_some_and(|live| {
         live.zone == Zone::Battlefield && live.zone_change_count == token.zone_change_count
     }) && !copy_layer_over_v1(state, token.object)
     {
-        return Some(creature_grant(state, token.object));
+        return Ok(Some(creature_grant(state, token.object)));
     }
+    let preserved = |values: &CopiableValuesV1| {
+        (values.card_def == definition).then_some(values.mods.creature_grant_v1)
+    };
     let mut recorded = state
         .engine
         .event_history
@@ -5135,14 +5144,18 @@ fn observed_token_grant_v1(
         .filter(|(at, _)| *at > created)
         .filter_map(|(_, event)| match event {
             event::CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
-                ProvenanceV1::EntryCopyApplied { donor, values, .. }
-                | ProvenanceV1::TokenCopyCreated { donor, values, .. }
-                    if *donor == token =>
-                {
-                    Some(values.mods.creature_grant_v1)
+                ProvenanceV1::EntryCopyApplied {
+                    host,
+                    donor,
+                    values,
+                } if *donor == token && entry_rule_for_link(state, *host).is_none() => {
+                    preserved(values)
+                }
+                ProvenanceV1::TokenCopyCreated { donor, values, .. } if *donor == token => {
+                    preserved(values)
                 }
                 ProvenanceV1::SaheeliApplied { model, values, .. } if *model == token => {
-                    Some(values.mods.creature_grant_v1)
+                    preserved(values)
                 }
                 _ => None,
             },
@@ -5151,26 +5164,27 @@ fn observed_token_grant_v1(
                     if copy.copied.source == token.object
                         && copy.copied.zone_change_count == token.zone_change_count =>
                 {
-                    Some(
-                        copy.values
-                            .as_ref()
-                            .map_or_else(CreatureGrantV1::default, |values| {
-                                values.mods.creature_grant_v1
-                            }),
-                    )
+                    match copy.values.as_ref() {
+                        Some(values) => preserved(values),
+                        None => (copy.copied.card_def == definition).then(CreatureGrantV1::default),
+                    }
                 }
                 _ => None,
             },
             _ => None,
         });
     let Some(first) = recorded.next() else {
-        return Some(CreatureGrantV1::default());
+        return Ok(None);
     };
-    recorded.all(|grant| grant == first).then_some(first)
+    if recorded.all(|grant| grant == first) {
+        Ok(Some(first))
+    } else {
+        Err(())
+    }
 }
 
 /// The creature grant of a receipt-free token that Esika's Chariot or Ocelot
-/// Pride can have copied (rulings 905-933 on PR #1173). Both copy their
+/// Pride can have copied (rulings 905-945 on PR #1173). Both copy their
 /// source's grant (`standard_cards_v1::try_create_token_copy`), and no
 /// record links a creation to its source (#1166), so the grant is
 /// validated, never derived: the grant observed on the token
@@ -5178,10 +5192,10 @@ fn observed_token_grant_v1(
 /// token's, and a nonempty one only when a copy record before the token's
 /// creation gives its definition that grant (`grant_origin_recorded_v1`)
 /// and some token a recorded opportunity can have copied into that creation
-/// has it in its modifications as authenticated there
-/// (`copied_grant_supported_v1`). An observation alone creates no grant.
-/// None refuses: retained copies that disagree, or an observed grant with
-/// no such support.
+/// possibly had it (`copied_grant_supported_v1`). An observation alone
+/// creates no grant; with none, the default stands here. None refuses:
+/// retained copies that disagree, or an observed grant with no such
+/// support.
 #[cfg(feature = "popular-202612-fixtures")]
 fn copied_token_grant_v1(
     state: &GameState,
@@ -5203,7 +5217,11 @@ fn copied_token_grant_v1(
     else {
         return Some(CreatureGrantV1::default());
     };
-    let observed = observed_token_grant_v1(state, token, created)?;
+    let observed = match observed_token_grant_v1(state, token, created, definition) {
+        Err(()) => return None,
+        Ok(None) => return Some(CreatureGrantV1::default()),
+        Ok(Some(observed)) => observed,
+    };
     if observed.is_empty() {
         return Some(observed);
     }
@@ -5212,10 +5230,82 @@ fn copied_token_grant_v1(
     .then_some(observed)
 }
 
+/// Whether the token `source` (generation 0) possibly had the creature
+/// grant `grant` at `at` as a copy source (rulings 934-945 on PR #1173,
+/// item 2): its modifications as authenticated there carry it; or it is a
+/// receipt-free token that no Fractured Identity resolution created, with
+/// no copy application on it before `at`, that nothing observes
+/// (`observed_token_grant_v1`: it departed and no copy taken from it was
+/// retained), and the demanded nonempty grant has earlier support of its
+/// own: a recorded origin and a possible earlier Esika's Chariot or Ocelot
+/// Pride source with it (`copied_grant_supported_v1`). The absence of an
+/// observation is no empty grant, and the demand alone gives none.
+#[cfg(feature = "popular-202612-fixtures")]
+fn source_grant_possible_v1(
+    state: &GameState,
+    source: ObjectId,
+    at: usize,
+    grant: CreatureGrantV1,
+    depth: u8,
+) -> bool {
+    let link = ObjectLinkV4 {
+        object: source,
+        zone_change_count: 0,
+    };
+    if authenticated_mods_for_link(state, link, at, depth)
+        .is_some_and(|mods| mods.creature_grant_v1 == grant)
+    {
+        return true;
+    }
+    if grant.is_empty() || depth > 8 {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let Some((created, definition, controller)) =
+        (0..at.min(history.len())).find_map(|position| match history.get(position) {
+            Some(event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            }) if *object == source => Some((position, *token_def, *controller)),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    let applied = history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(position, _)| *position < at)
+        .any(|(_, event)| {
+            matches!(
+                event,
+                event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::EntryCopyApplied { host, .. }
+                            | ProvenanceV1::SaheeliApplied { host, .. }
+                            | ProvenanceV1::AbsorbingCopyApplied { host, .. }
+                            if *host == link
+                    )
+            )
+        });
+    state
+        .objects
+        .try_get(source)
+        .is_some_and(|live| live.v4.is_token)
+        && !applied
+        && token_copy_receipt_of_v1(state, source, at) == Some(None)
+        && fractured_identity_grant_v1(state, link, at, depth).is_none()
+        && observed_token_grant_v1(state, link, created, definition) == Ok(None)
+        && grant_origin_recorded_v1(state, created, definition, grant)
+        && copied_grant_supported_v1(state, (created, definition, controller), grant, depth)
+}
+
 /// Whether a token that a recorded opportunity can have copied into the
-/// creation at `created` of `definition` for `controller` has `grant` in its
-/// modifications as authenticated there (`authenticated_mods_for_link`, one
-/// level deeper), with the checks of Springheart's trigger conservation: an
+/// creation at `created` of `definition` for `controller` possibly had
+/// `grant` there (`source_grant_possible_v1`, one level deeper), with the
+/// checks of Springheart's trigger conservation: an
 /// Esika's Chariot trigger's final target (`chariot_opportunities_v1`,
 /// `chariot_target_definition_v1`) or, at that player's end step with a
 /// life gain, Ocelot Prides and the city's blessing, a token created that
@@ -5235,17 +5325,7 @@ fn copied_grant_supported_v1(
     let end = created + 1;
     let mut checked = std::collections::BTreeSet::new();
     let mut supports = |source: ObjectId| {
-        checked.insert(source)
-            && authenticated_mods_for_link(
-                state,
-                ObjectLinkV4 {
-                    object: source,
-                    zone_change_count: 0,
-                },
-                created,
-                depth + 1,
-            )
-            .is_some_and(|mods| mods.creature_grant_v1 == grant)
+        checked.insert(source) && source_grant_possible_v1(state, source, created, grant, depth + 1)
     };
     if chariot_opportunities_v1(state, end, controller)
         .iter()
