@@ -5769,7 +5769,8 @@ fn animate_dead_return_controller_v1(
 ///   step boundary, so the Aura stays past the next one only on such a
 ///   card that left that graveyard incarnation for the battlefield first.
 ///   A spell cast above the waiting trigger must leave the stack
-///   before that trigger can return the other card.
+///   before that trigger can return the other card. A cast requiring an
+///   empty stack puts all later returns outside the trigger's window.
 ///
 /// An Aura still on the battlefield at the next step boundary with no
 /// such return was attached by its own trigger's return of `card`.
@@ -5835,9 +5836,12 @@ fn response_return_left_aura_v1(
             // even if it costs no life or has no target. A Prepare copy
             // leaves by its own cast identity, with no move of its card.
             let mut open = std::collections::BTreeSet::new();
-            (entry + 1..boundary).any(|i| {
+            for i in entry + 1..boundary {
                 match history.get(i) {
                     Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                        if held_guide_needs_empty_stack_v1(state, cast_at, i, receipt) {
+                            return false;
+                        }
                         open.insert(receipt.spell);
                     }
                     Some(CommittedEvent::SpellCast { spell, .. }) => {
@@ -5860,14 +5864,46 @@ fn response_return_left_aura_v1(
                         from: Zone::Graveyard,
                         to: Zone::Battlefield,
                         ..
-                    }) => return open.is_empty() && held(*object, i) && !independent(*object, i),
+                    }) if open.is_empty() && held(*object, i) && !independent(*object, i) => {
+                        return true;
+                    }
                     _ => {}
                 }
-                false
-            })
+            }
+            false
         }
         _ => state.objects.iter().any(|(object, _)| held(object, entry)),
     }
+}
+
+/// Whether a cast of Karmic Guide proves that Animate Dead's trigger had
+/// left the stack (round 13c). Check the cast independently
+/// of whether the Guide triggered or what its trigger targeted. Flash
+/// putting a Guide onto the battlefield produces no such cast.
+///
+/// A Guide held in hand since the Aura was cast cannot be a card drawn
+/// by Mad Wizard or found by Beseech. It has no miracle, sneak or flash,
+/// is too expensive for Aluren, and Omniscience still needs normal
+/// timing. Keep a possible High Fae Trickster flash permission.
+fn held_guide_needs_empty_stack_v1(
+    state: &GameState,
+    aura_cast: usize,
+    at: usize,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+) -> bool {
+    let Some(guide) = card_id_by_name(crate::eternal_premodern_p2c_v1::KARMIC_GUIDE) else {
+        return false;
+    };
+    receipt.origin_zone == Zone::Hand
+        && matches!(receipt.public_identity,
+            crate::cast_identity_v1::PublicIdentityV1::Known { card_def } if card_def == guide)
+        && state.objects.try_get(receipt.spell).is_some_and(|live| {
+            crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+                == Ok(Some(guide))
+        })
+        && zone_and_zcc_at(state, receipt.spell, aura_cast)
+            == Some((Zone::Hand, receipt.origin_zone_change_count))
+        && !any_permanent_named_on_battlefield_at(state, "High Fae Trickster", None, at)
 }
 
 /// Whether Animate Dead's single return, its Aura `aura` cast at `cast_at`,

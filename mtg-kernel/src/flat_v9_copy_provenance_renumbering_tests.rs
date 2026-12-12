@@ -20497,6 +20497,8 @@ enum DeltaSpellV1 {
     /// Round 13a: the caster's Karmic Guide, cast later in that main phase,
     /// returns that card instead.
     LaterGuide,
+    /// A second Guide enters through Flash while the Aura still waits.
+    SuppressedGuide,
 }
 
 impl DeltaSpellV1 {
@@ -20504,13 +20506,16 @@ impl DeltaSpellV1 {
     fn waits(self) -> bool {
         matches!(
             self,
-            Self::Ritual | Self::RitualPruned | Self::PreparedPruned
+            Self::Ritual | Self::RitualPruned | Self::PreparedPruned | Self::SuppressedGuide
         )
     }
 
     /// The Angler leaves after the step.
     fn prunes(self) -> bool {
-        matches!(self, Self::RitualPruned | Self::PreparedPruned)
+        matches!(
+            self,
+            Self::RitualPruned | Self::PreparedPruned | Self::SuppressedGuide
+        )
     }
 
     /// Emeritus of Ideation enters prepared for the caster first.
@@ -20618,16 +20623,29 @@ fn flat_v9_round13_eternal_later_nightmare_after_animated_arbor() {
     );
 }
 
-/// Round 13a: the caster's Karmic Guide, cast later in that main phase,
-/// returns that card instead. Its trigger's target goes unrecorded, and an
-/// entry-trigger suppressor can keep a Guide's trigger from firing at all,
-/// so the records do not show that this return was not Animate Dead's.
+/// A Guide cast from hand after the entry needs an empty stack here.
+/// The waiting trigger had finished before this cast, whatever the Guide targeted.
 #[test]
 fn flat_v9_round13_eternal_later_guide_after_animated_arbor() {
     delta_arbor_return_v1(
         "Flash",
         &[("Guide stifled, later Guide and Delta", true, false)],
         DeltaSpellV1::LaterGuide,
+    );
+}
+
+/// With the Aura still waiting, Flash can instead put a Guide onto the
+/// battlefield. Thrull stops its trigger, then the Aura brings back Angler.
+#[test]
+fn flat_v9_round13_eternal_suppressed_guide_before_pruned_angler() {
+    delta_arbor_return_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor, second Guide suppressed before Animate Dead returned Angler",
+            false,
+            true,
+        )],
+        DeltaSpellV1::SuppressedGuide,
     );
 }
 
@@ -20728,8 +20746,16 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
         // later spell returns the caster's own zero-value creature.
         let second_arbor = (later == DeltaSpellV1::ReanimateArbor)
             .then(|| put(&mut game, caster, "Dryad Arbor", Zone::Graveyard));
-        let angler =
-            (stifled || elsewhere).then(|| put(&mut game, actor, "Gurmag Angler", Zone::Graveyard));
+        let angler = (stifled || elsewhere).then(|| {
+            let owner = if later == DeltaSpellV1::SuppressedGuide {
+                caster
+            } else {
+                actor
+            };
+            put(&mut game, owner, "Gurmag Angler", Zone::Graveyard)
+        });
+        let second = (later == DeltaSpellV1::LaterGuide || later == DeltaSpellV1::SuppressedGuide)
+            .then(|| put(&mut game, caster, "Karmic Guide", Zone::Hand));
         let target = if stifled { angler.unwrap() } else { arbor };
         let enchanted = if elsewhere { angler.unwrap() } else { arbor };
         let answer = put(&mut game, actor, response, Zone::Hand);
@@ -20825,7 +20851,7 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
         });
         // A response that has already finished leaves the Aura free to
         // return the Angler, even though the spell was cast after entry.
-        let ritual = later.waits().then(|| {
+        let intervening = later.waits().then(|| {
             assert!(elsewhere);
             run_until_v1(
                 &mut game,
@@ -20836,6 +20862,50 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
                 },
                 |_, _| None,
             );
+            if later == DeltaSpellV1::SuppressedGuide {
+                let thrull = put(&mut game, caster, "Doorkeeper Thrull", Zone::Hand);
+                add_mana_v1(&mut game, caster, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(&mut game, thrull, &[]);
+                run_until_v1(
+                    &mut game,
+                    |state, decision| {
+                        state.objects.get(thrull).zone == Zone::Battlefield
+                            && matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                            && state.stack.last().is_some_and(|item| item.source == waiting)
+                    },
+                    |_, _| None,
+                );
+                let flash = put(&mut game, caster, "Flash", Zone::Hand);
+                let second = second.unwrap();
+                add_mana_v1(&mut game, caster, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+                cast_v1(&mut game, flash, &[]);
+                run_until_v1(
+                    &mut game,
+                    |state, decision| {
+                        state.objects.get(flash).zone == Zone::Graveyard
+                            && matches!(decision, Decision::CastSpellOrPass { .. })
+                            && state.stack.last().is_some_and(|item| item.source == waiting)
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseEffectTargets { source, legal_targets, .. }
+                            if *source == flash && legal_targets.contains(&Target::Object(second)) =>
+                            Some(Action::ChooseEffectTarget(Target::Object(second))),
+                        Decision::ChooseEffectOption { source, .. } if *source == flash =>
+                            Some(Action::ChooseEffectOption(1)),
+                        Decision::ChooseTargets { spell, .. } if *spell == second =>
+                            panic!("Thrull should have suppressed the second Guide"),
+                        _ => None,
+                    },
+                );
+                assert_eq!(game.objects.get(enchanted).zone, Zone::Graveyard);
+                assert_eq!(game.objects.get(second).zone, Zone::Graveyard);
+                assert!(moves(&game, thrull)[0] < moves(&game, second)[0]);
+                assert!(moves(&game, second)[1] < moves(&game, flash)[0]);
+                assert!(!game.engine.event_history.iter().any(|row| matches!(
+                    row, CommittedEvent::SpellCast { spell, .. } if *spell == second
+                )));
+                return flash;
+            }
             if let Some(copy) = prepared {
                 add_mana_v1(&mut game, caster, &[(ManaColor::U, 1)]);
                 cast_v1(&mut game, copy, &[Target::Player(caster)]);
@@ -20883,10 +20953,10 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             let returned = moves(&game, angler);
             if elsewhere {
                 assert!(entry < returned[0]);
-                if let Some(ritual) = ritual {
+                if let Some(response_spell) = intervening {
                     let end = match prepared {
-                        Some(_) => ceased(&game, ritual),
-                        None => moves(&game, ritual)[0],
+                        Some(_) => ceased(&game, response_spell),
+                        None => moves(&game, response_spell)[0],
                     };
                     assert!(entry < end && end < returned[0]);
                 }
@@ -20972,12 +21042,27 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
                 assert_eq!(game.objects.get(fodder).zone, Zone::Graveyard);
                 assert_eq!(game.objects.get(nightmare).zone, Zone::Hand);
             } else {
-                let guide = put(&mut game, caster, "Karmic Guide", Zone::Hand);
+                let guide = second.unwrap();
                 add_mana_v1(&mut game, caster, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
                 cast_v1(&mut game, guide, &[]);
                 settle_choosing_v1(&mut game, Some(own));
                 assert_eq!(game.objects.get(guide).zone, Zone::Battlefield);
                 assert!(before < moves(&game, guide)[0]);
+                let cast = (before..moves(&game, guide)[0])
+                    .find_map(|i| match game.engine.event_history.get(i) {
+                        Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                            if receipt.spell == guide =>
+                        {
+                            Some(receipt)
+                        }
+                        _ => None,
+                    })
+                    .expect("the second Guide was cast");
+                assert_eq!(cast.origin_zone, Zone::Hand);
+                assert_eq!(
+                    crate::copy_entry_v1::zone_and_zcc_from(&game, guide, entry + 1),
+                    Some((Zone::Hand, cast.origin_zone_change_count))
+                );
             }
             let returned = moves(&game, own)[0];
             assert!(entry < before && before < returned);
@@ -21148,30 +21233,12 @@ fn delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], later: De
             altered
         };
         let finished = reanimated_v1(&game, actor, paid);
-        if later == DeltaSpellV1::LaterGuide {
-            // Open (round 13a): this Guide's trigger target goes unrecorded,
-            // and an entry-trigger suppressor put in at instant speed
-            // (Doorkeeper Thrull) can stop a Guide's trigger outright, so the
-            // return stays possible for Animate Dead's waiting trigger and
-            // the actor stays possible for the Arbor. Genuine play is kept;
-            // the Insect is held until the suppressor read is ruled on.
-            finished_verdicts_v1(&mut wrong, name, &finished, &[]);
-            if let Ok(done) = &finished {
-                verdict_v1(
-                    &mut wrong,
-                    &format!("{name}: unexplained Insect, held while a later Guide is unread"),
-                    &extra(done),
-                    false,
-                );
-            }
-        } else {
-            finished_verdicts_v1(
-                &mut wrong,
-                name,
-                &finished,
-                &[("unexplained Insect", &extra)],
-            );
-        }
+        finished_verdicts_v1(
+            &mut wrong,
+            name,
+            &finished,
+            &[("unexplained Insect", &extra)],
+        );
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
