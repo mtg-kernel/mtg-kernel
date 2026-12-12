@@ -15250,7 +15250,9 @@ enum R9lRouteV1 {
     /// Round 13e of PR #1173 (rulings 1610-1619): as `SpriteBelow(true)`,
     /// and with the Sprite's trigger waiting on top, aimed at the prepared
     /// Ancestral Recall, the caster answers it with a spell
-    /// (`R13eAnswerV1`) that completes before the trigger resolves.
+    /// (`R13eAnswerV1`) that completes before the trigger resolves. Round
+    /// 13g (rulings 1620-1629): the answer may kill a permanent, the Sprite
+    /// included (`R13eAnswerV1::BoltKills`).
     SpriteAnswered(R13eAnswerV1),
 }
 
@@ -15263,6 +15265,46 @@ enum R13eAnswerV1 {
     /// Lightning Bolt at the other player's Gurmag Angler, which survives:
     /// a response with its own `Targeted` row.
     Bolt,
+    /// Round 13g of PR #1173 (rulings 1620-1629): Lightning Bolt killing a
+    /// permanent (`R13gKillV1`) before the trigger resolves.
+    BoltKills(R13gKillV1),
+}
+
+/// Round 13g of PR #1173 (rulings 1620-1629): the permanent that Lightning
+/// Bolt, answering Spellstutter Sprite's waiting trigger, kills before the
+/// trigger resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R13gKillV1 {
+    /// A Kitchen Imp of the player who did not cast the Bolt, unrelated to
+    /// the counter.
+    Unrelated,
+    /// The Sprite itself. A second Spellstutter Sprite, on the battlefield
+    /// of the first one's controller from setup, keeps one Faerie there, so
+    /// the trigger's target stays legal and it still counters the spell.
+    Sprite,
+}
+
+/// Round 13g: the setup for `kill`. Returns `imp_owner`'s Kitchen Imp, the
+/// Bolt's target. For the Sprite it returns nothing (the Bolt targets the
+/// entering Sprite) and puts a second Spellstutter Sprite on
+/// `sprite_controller`'s battlefield.
+fn r13g_setup_v1(
+    state: &mut GameState,
+    (imp_owner, sprite_controller): (PlayerId, PlayerId),
+    kill: R13gKillV1,
+) -> Option<ObjectId> {
+    match kill {
+        R13gKillV1::Unrelated => Some(put(state, imp_owner, "Kitchen Imp", Zone::Battlefield)),
+        R13gKillV1::Sprite => {
+            put(
+                state,
+                sprite_controller,
+                "Spellstutter Sprite",
+                Zone::Battlefield,
+            );
+            None
+        }
+    }
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15332,9 +15374,17 @@ fn r9l_game_v1(
     )
     .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
     // Round 13e: the owner's Gurmag Angler, which the caster's Lightning
-    // Bolt damages without killing.
-    let bolt_target = (route == R9lRouteV1::SpriteAnswered(R13eAnswerV1::Bolt))
-        .then(|| put(&mut state, owner, "Gurmag Angler", Zone::Battlefield));
+    // Bolt damages without killing. Round 13g: the owner's Kitchen Imp,
+    // which it kills, or the owner's second Sprite.
+    let bolt_target = match route {
+        R9lRouteV1::SpriteAnswered(R13eAnswerV1::Bolt) => {
+            Some(put(&mut state, owner, "Gurmag Angler", Zone::Battlefield))
+        }
+        R9lRouteV1::SpriteAnswered(R13eAnswerV1::BoltKills(kill)) => {
+            r13g_setup_v1(&mut state, (owner, owner), kill)
+        }
+        _ => None,
+    };
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -18647,7 +18697,8 @@ fn sprite_counters_spell_v1(
 /// Round 13e of PR #1173 (rulings 1610-1619): as `sprite_counters_spell_v1`
 /// for `player`'s Sprite, and once its trigger, aimed at `spell`, waits on
 /// top at `responder`'s priority, `respond` casts a spell there, which
-/// completes before the trigger resolves.
+/// completes before the trigger resolves. The Sprite need not stay on the
+/// battlefield: in round 13g (rulings 1620-1629) the answer may kill it.
 fn sprite_answered_v1(
     game: &mut GameState,
     (player, responder): (PlayerId, PlayerId),
@@ -18698,7 +18749,6 @@ fn sprite_answered_v1(
         |state, decision| {
             matches!(decision, Decision::CastSpellOrPass { .. })
                 && waiting(state)
-                && state.objects.get(sprite).zone == Zone::Battlefield
                 && !on_stack(state, sprite)
                 && !on_stack(state, spell)
         },
@@ -18708,7 +18758,9 @@ fn sprite_answered_v1(
 }
 
 /// Round 13e: `responder` casts `answer` at its priority: Dark Ritual, or
-/// Lightning Bolt at `bolt_target`.
+/// Lightning Bolt at `bolt_target`. Round 13g: Lightning Bolt at
+/// `bolt_target` (the Kitchen Imp) or at the Sprite whose trigger waits on
+/// top.
 fn r13e_answer_v1(
     game: &mut GameState,
     responder: PlayerId,
@@ -18723,6 +18775,18 @@ fn r13e_answer_v1(
         }
         R13eAnswerV1::Bolt => {
             let target = bolt_target.expect("the Bolt's Gurmag Angler");
+            let bolt = put(game, responder, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(game, responder, &[(ManaColor::R, 1)]);
+            cast_v1(game, bolt, &[Target::Object(target)]);
+        }
+        R13eAnswerV1::BoltKills(kill) => {
+            let target = match kill {
+                R13gKillV1::Unrelated => bolt_target.expect("the Bolt's Kitchen Imp"),
+                R13gKillV1::Sprite => {
+                    let trigger = game.stack.last().expect("the Sprite's trigger on top");
+                    trigger.source
+                }
+            };
             let bolt = put(game, responder, "Lightning Bolt", Zone::Hand);
             add_mana_v1(game, responder, &[(ManaColor::R, 1)]);
             cast_v1(game, bolt, &[Target::Object(target)]);
@@ -18746,7 +18810,7 @@ fn r13e_response_rows_v1(
     let history = &game.engine.event_history;
     let name = match answer {
         R13eAnswerV1::Ritual => "Dark Ritual",
-        R13eAnswerV1::Bolt => "Lightning Bolt",
+        R13eAnswerV1::Bolt | R13eAnswerV1::BoltKills(_) => "Lightning Bolt",
     };
     let (cast, response) = (targeted + 1..countered)
         .find_map(|at| match history.get(at) {
@@ -18934,13 +18998,29 @@ fn sprite_counter_rows_v1(
     game: &GameState,
     controller: PlayerId,
     sprite: ObjectId,
-    (spell, identity, generation): (ObjectId, crate::ids::StackItemId, u32),
+    spell: (ObjectId, crate::ids::StackItemId, u32),
     prepared: bool,
 ) -> (usize, usize, usize) {
     let history = &game.engine.event_history;
     let [sprite_entry] = r9e_moves_v1(game, sprite, 0..history.len())[..] else {
         panic!("the Sprite entered once")
     };
+    let (targeted, countered) =
+        sprite_entry_counter_rows_v1(game, controller, sprite_entry, spell, prepared);
+    (sprite_entry, targeted, countered)
+}
+
+/// Rounds 13d to 13g: as `sprite_counter_rows_v1` from the Sprite's entry
+/// at `sprite_entry`, whatever its later moves (round 13g: the answer may
+/// kill it). Returns the trigger's target row and the counter.
+fn sprite_entry_counter_rows_v1(
+    game: &GameState,
+    controller: PlayerId,
+    sprite_entry: usize,
+    (spell, identity, generation): (ObjectId, crate::ids::StackItemId, u32),
+    prepared: bool,
+) -> (usize, usize) {
+    let history = &game.engine.event_history;
     assert!(matches!(
         history.get(sprite_entry),
         Some(CommittedEvent::ZoneChange {
@@ -19000,7 +19080,7 @@ fn sprite_counter_rows_v1(
         gone
     };
     assert!(targeted < countered);
-    (sprite_entry, targeted, countered)
+    (targeted, countered)
 }
 
 /// Round 13d: the verdicts on `game`'s Metamorph copying the paid copy
@@ -19207,8 +19287,11 @@ fn r13d_reanimate_above_v1(
 /// `answer` (round 13e, rulings 1610-1619), once the Sprite's trigger waits
 /// on top `actor` answers it with that spell, which completes before the
 /// trigger resolves (Lightning Bolt at the opponent's Gurmag Angler, which
-/// survives). Returns the game, or why there is none, the Arbor, Reanimate
-/// and the Angler (or the Arbor again, with no Bolt).
+/// survives). Round 13g (rulings 1620-1629): the Bolt kills the opponent's
+/// Kitchen Imp, or the actor's own Sprite while a second Sprite of the
+/// actor's, there from setup, keeps the counter legal. Returns the game, or
+/// why there is none, the Arbor, Reanimate and the Angler or the Imp (or
+/// the Arbor again, with neither).
 fn reanimate_above_sprite_v1(
     actor: PlayerId,
     prepared: bool,
@@ -19223,8 +19306,16 @@ fn reanimate_above_sprite_v1(
     crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
     let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
     let emeritus = prepared.then(|| put(&mut state, actor, "Emeritus of Ideation", Zone::Hand));
-    let bolt_target = (answer == Some(R13eAnswerV1::Bolt))
-        .then(|| put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield));
+    let bolt_target = match answer {
+        Some(R13eAnswerV1::Bolt) => Some(put(
+            &mut state,
+            opponent,
+            "Gurmag Angler",
+            Zone::Battlefield,
+        )),
+        Some(R13eAnswerV1::BoltKills(kill)) => r13g_setup_v1(&mut state, (opponent, actor), kill),
+        _ => None,
+    };
     let departed = continued_v1(&state, |state| {
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
@@ -19676,6 +19767,512 @@ fn flat_v9_round13e_eternal_bolt_answers_sprite_below_reanimate() {
     r13e_reanimate_v1(
         R13eAnswerV1::Bolt,
         "R13e Lightning Bolt answered the Sprite below Reanimate",
+    );
+}
+
+/// Round 13g of PR #1173 (rulings 1620-1629): the Bolt's target in a
+/// finished game. For `R13gKillV1::Unrelated` it is the Kitchen Imp, now in
+/// `imp_owner`'s graveyard. Otherwise it is the Sprite, and the second
+/// Spellstutter Sprite is still on `sprite_controller`'s battlefield,
+/// never moved.
+fn r13g_victim_v1(
+    game: &GameState,
+    (imp_owner, sprite_controller): (PlayerId, PlayerId),
+    kill: R13gKillV1,
+    sprite: ObjectId,
+) -> ObjectId {
+    match kill {
+        R13gKillV1::Unrelated => game.players[imp_owner.index()]
+            .graveyard
+            .iter()
+            .copied()
+            .find(|&object| game.objects.get(object).name == "Kitchen Imp")
+            .expect("the Kitchen Imp in its owner's graveyard"),
+        R13gKillV1::Sprite => {
+            let second = game.players[sprite_controller.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&object| {
+                    object != sprite && game.objects.get(object).name == "Spellstutter Sprite"
+                })
+                .expect("the second Sprite on the battlefield");
+            assert!(
+                r9e_moves_v1(game, second, 0..game.engine.event_history.len()).is_empty(),
+                "the second Sprite never moved"
+            );
+            sprite
+        }
+    }
+}
+
+/// Round 13g: the rows of the Sprite's counter after `responder`'s
+/// Lightning Bolt, answering its waiting trigger, killed `victim`, by
+/// position. `controller`'s Sprite entered once
+/// (`sprite_entry_counter_rows_v1` gives its trigger's target row and the
+/// counter of `spell`, a prepared copy) and moved again only if it is
+/// `victim`, by that death. Between the target row and the counter lie:
+/// - the Bolt's one published cast;
+/// - its `Targeted` row, of `responder`, naming `victim` at the
+///   battlefield incarnation it then had;
+/// - its 3 damage to `victim` (`CommittedEvent::Damage`, its source the
+///   Bolt);
+/// - `victim`'s one move after the target row, from the battlefield to
+///   the graveyard, after that damage;
+/// - the Bolt's one move, from the stack to the graveyard.
+///
+/// No other cast, move off the battlefield or step boundary lies there.
+/// Returns the Sprite's entry, the target row and the counter, then the
+/// Bolt's cast, its target row, its move and the death.
+fn r13g_rows_v1(
+    game: &GameState,
+    (controller, responder): (PlayerId, PlayerId),
+    (sprite, victim): (ObjectId, ObjectId),
+    spell: (ObjectId, crate::ids::StackItemId, u32),
+) -> ([usize; 3], [usize; 4]) {
+    let history = &game.engine.event_history;
+    let sprite_moves = r9e_moves_v1(game, sprite, 0..history.len());
+    let (&sprite_entry, later) = sprite_moves.split_first().expect("the Sprite entered");
+    let (targeted, countered) =
+        sprite_entry_counter_rows_v1(game, controller, sprite_entry, spell, true);
+    let (cast, bolt) = (targeted + 1..countered)
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == responder
+                    && game.objects.get(receipt.spell).name == "Lightning Bolt" =>
+            {
+                Some((at, receipt.spell))
+            }
+            _ => None,
+        })
+        .expect("Lightning Bolt's cast answering the trigger");
+    let [left] = r9e_moves_v1(game, bolt, 0..history.len())[..] else {
+        panic!("Lightning Bolt left the stack once")
+    };
+    assert!(matches!(
+        history.get(left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let aimed = (targeted + 1..left)
+        .find(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::Targeted { target, .. }) if *target == victim)
+        })
+        .expect("the Bolt's target row");
+    let Some(CommittedEvent::Targeted {
+        target_zone_change_count,
+        targeting_controller,
+        ..
+    }) = history.get(aimed)
+    else {
+        unreachable!()
+    };
+    assert_eq!(*targeting_controller, responder);
+    assert_eq!(
+        crate::copy_entry_v1::zone_and_zcc_from(game, victim, aimed),
+        Some((Zone::Battlefield, *target_zone_change_count)),
+        "the Bolt's target row names the incarnation its target then had"
+    );
+    let damage = (aimed + 1..countered)
+        .find(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::Damage { source, target: Target::Object(hit), amount: 3 })
+                    if *source == bolt && *hit == victim)
+        })
+        .expect("the Bolt's damage to its target");
+    let [died] = r9e_moves_v1(game, victim, targeted + 1..history.len())[..] else {
+        panic!("the Bolt's target moved once after the trigger's target row")
+    };
+    assert!(matches!(
+        history.get(died),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let expected = if victim == sprite {
+        vec![died]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        later,
+        expected.as_slice(),
+        "the Sprite's moves after its entry"
+    );
+    assert!(damage < died && died < countered && cast < left && left < countered);
+    let casts = (targeted + 1..countered)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+            )
+        })
+        .count();
+    assert_eq!(casts, 1, "one response");
+    let off_battlefield: Vec<usize> = (targeted + 1..countered)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    ..
+                })
+            )
+        })
+        .collect();
+    assert_eq!(
+        off_battlefield,
+        [died],
+        "only the Bolt's target left the battlefield"
+    );
+    assert!(!history[targeted + 1..countered]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    (
+        [sprite_entry, targeted, countered],
+        [cast, aimed, left, died],
+    )
+}
+
+/// Round 13g: the verdicts on `game`'s Metamorph copying the paid copy
+/// `paid`, labelled `label`. The Sprite trigger's target row is at
+/// `targeted`, Lightning Bolt's target row at `aimed` and its move off the
+/// stack at `left`, and the death of the Bolt's target at `died`.
+/// - Held: the genuine game, and the Bolt's move removed and restored.
+/// - Refused: the Sprite trigger's target row moved after the Bolt's move
+///   (the trigger then aimed only after the answer, no longer bound to the
+///   Sprite's entry); the Bolt's move replaced by an unrelated row (the
+///   answer never completing); the published cast at `cast` replaced by an
+///   unrelated row (`what`).
+/// - Refused: the Bolt's target row naming an incarnation that was not
+///   there. For the Kitchen Imp that is the Sprite with the Imp's
+///   generation, round 13e's edit; for the Sprite, its stack incarnation.
+/// - Refused, when the Bolt killed the Sprite: that death moved to just
+///   before the trigger's target row (the Sprite gone when its trigger
+///   aimed).
+///
+/// Then the B21 rebuild.
+fn r13g_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (game, actor, paid, sprite): (&GameState, PlayerId, ObjectId, ObjectId),
+    (kill, [targeted, aimed, left, died]): (R13gKillV1, [usize; 4]),
+    (what, cast): (&str, usize),
+) {
+    let original = serde_json::to_value(game.engine.event_history.get(left).unwrap()).unwrap();
+    let late = |state: &GameState| with_history_row_moved_v1(state, targeted, left);
+    let unfinished = |state: &GameState| r9_unrelated_row_v1(state, left);
+    let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
+    let misnamed = |state: &GameState| {
+        with_history_row_v1(state, aimed, |row| match kill {
+            R13gKillV1::Unrelated => {
+                row["Targeted"]["target"] = serde_json::to_value(sprite).unwrap();
+            }
+            R13gKillV1::Sprite => {
+                let named = &mut row["Targeted"]["target_zone_change_count"];
+                if let Some(generation) = named.as_u64().and_then(|count| count.checked_sub(1)) {
+                    *named = generation.into();
+                }
+            }
+        })
+    };
+    let dead_first = |state: &GameState| {
+        let mut altered = state.clone();
+        let history = &mut altered.engine.event_history;
+        let row = history.remove(died);
+        history.insert(targeted, row).unwrap();
+        altered
+    };
+    let misnamed_label = match kill {
+        R13gKillV1::Unrelated => {
+            "Lightning Bolt's target row naming the Sprite with the Kitchen Imp's generation"
+        }
+        R13gKillV1::Sprite => "Lightning Bolt's target row naming the Sprite's stack incarnation",
+    };
+    let finished = reanimated_v1(game, actor, paid);
+    let edits: [GameEditV1<'_>; 5] = [
+        (
+            "the Sprite trigger's target row moved after Lightning Bolt's move off the stack",
+            &late,
+        ),
+        (
+            "Lightning Bolt's move off the stack replaced by an unrelated row",
+            &unfinished,
+        ),
+        (what, &uncast),
+        (misnamed_label, &misnamed),
+        (
+            "the Sprite's death moved to just before its trigger's target row",
+            &dead_first,
+        ),
+    ];
+    let edits = match kill {
+        R13gKillV1::Unrelated => &edits[..4],
+        R13gKillV1::Sprite => &edits[..],
+    };
+    finished_verdicts_v1(wrong, label, &finished, edits);
+    let restored_label =
+        format!("{label}: Lightning Bolt's move off the stack removed and restored");
+    match &finished {
+        Ok(done) => {
+            let restored = with_history_row_v1(&r9_unrelated_row_v1(done, left), left, |row| {
+                *row = original.clone();
+            });
+            verdict_v1(wrong, &restored_label, &restored, false);
+        }
+        Err(reason) => {
+            let line = format!("WRONG {restored_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: under B21"), actor, &finished);
+}
+
+/// Round 13g of PR #1173 (rulings 1620-1629): the R13e game with the
+/// prepared Ancestral Recall below Necromancy. The actor's Lightning Bolt
+/// answers the owner's waiting Sprite trigger and kills `kill`
+/// (`R13eAnswerV1::BoltKills`): the owner's Kitchen Imp, or the Sprite
+/// itself while the owner's second Sprite, there from setup, remains. The
+/// trigger then still counters the copy: on resolution the engine counts
+/// the owner's Faeries on the battlefield. Necromancy returns the Image as
+/// in R13d.
+///
+/// - Facts, by history position only: the R13e facts, except that the Bolt
+///   kills its target before the counter (`r13g_rows_v1`), and the second
+///   Sprite never moves (`r13g_victim_v1`).
+/// - Verdicts: `r13g_verdicts_v1`.
+fn r13g_departed_necromancy_v1(kill: R13gKillV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(
+        actor,
+        true,
+        R9lRouteV1::SpriteAnswered(R13eAnswerV1::BoltKills(kill)),
+    );
+    let game = settled.expect("the Sprite countered the prepared Recall after the Bolt's kill");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, "Ancestral Recall");
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, opponent, "Spellstutter Sprite");
+    assert_eq!(necro_spell, necro);
+    let victim = r13g_victim_v1(&game, (opponent, opponent), kill, sprite);
+    let ([sprite_entry, targeted, countered], [response_cast, aimed, response_left, died]) =
+        r13g_rows_v1(
+            &game,
+            (opponent, actor),
+            (sprite, victim),
+            (below, below_identity, below_generation),
+        );
+    assert!(
+        below_cast < necro_cast
+            && necro_cast < entered
+            && entered < sprite_cast
+            && sprite_cast < sprite_entry
+            && targeted < response_cast
+            && countered < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let mut wrong = Vec::new();
+    r13g_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid, sprite),
+        (kill, [targeted, aimed, response_left, died]),
+        (
+            "Necromancy's published cast replaced by an unrelated row",
+            necro_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13g of PR #1173 (rulings 1620-1629): the R13e zero-value Reanimate
+/// game with the prepared Ancestral Recall below Reanimate. The actor's
+/// Lightning Bolt answers its own waiting Sprite trigger and kills `kill`:
+/// the opponent's Kitchen Imp, or the actor's Sprite itself while the
+/// actor's second Sprite, there from setup, remains. The trigger then still
+/// counters the copy, and Reanimate returns the Arbor as in R13d.
+///
+/// - Facts, by history position only: the R13e facts, except that the Bolt
+///   kills its target before the counter (`r13g_rows_v1`), and the second
+///   Sprite never moves (`r13g_victim_v1`).
+/// - Verdicts: `r13g_verdicts_v1`.
+fn r13g_reanimate_v1(kill: R13gKillV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (result, [arbor, reanimate, _]) =
+        reanimate_above_sprite_v1(actor, true, Some(R13eAnswerV1::BoltKills(kill)));
+    let game = result.expect("the Sprite countered the prepared Recall after the Bolt's kill");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, killed] = moves(arbor)[..] else {
+        panic!("the Arbor entered and died")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    assert!(matches!(
+        history.get(killed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, "Ancestral Recall");
+    let (reanimate_cast, reanimate_spell, ..) = r13d_cast_v1(&game, actor, "Reanimate");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    assert_eq!(reanimate_spell, reanimate);
+    let victim = r13g_victim_v1(&game, (opponent, actor), kill, sprite);
+    let ([sprite_entry, targeted, countered], [response_cast, aimed, response_left, died]) =
+        r13g_rows_v1(
+            &game,
+            (actor, actor),
+            (sprite, victim),
+            (below, below_identity, below_generation),
+        );
+    let [resolved] = moves(reanimate)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(
+        below_cast < reanimate_cast
+            && reanimate_cast < sprite_cast
+            && sprite_cast < sprite_entry
+            && targeted < response_cast
+            && countered < entry
+            && entry < resolved
+    );
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(resolved < created && created < killed);
+    let mut wrong = Vec::new();
+    r13g_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid, sprite),
+        (kill, [targeted, aimed, response_left, died]),
+        (
+            "Reanimate's published cast replaced by an unrelated row",
+            reanimate_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13g: Lightning Bolt killing the owner's Kitchen Imp in answer to
+/// the Sprite's trigger, below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13g_eternal_bolt_kills_imp_answering_sprite_below_necromancy() {
+    r13g_departed_necromancy_v1(
+        R13gKillV1::Unrelated,
+        "R13g Lightning Bolt killed a Kitchen Imp answering the Sprite below Necromancy",
+    );
+}
+
+/// Round 13g: Lightning Bolt killing the owner's Sprite in answer to its
+/// trigger, the owner's second Sprite remaining, below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13g_eternal_bolt_kills_sprite_second_faerie_below_necromancy() {
+    r13g_departed_necromancy_v1(
+        R13gKillV1::Sprite,
+        "R13g Lightning Bolt killed the Sprite, a second Sprite remaining, below Necromancy",
+    );
+}
+
+/// Round 13g: Lightning Bolt killing the opponent's Kitchen Imp in answer
+/// to the Sprite's trigger, below Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13g_eternal_bolt_kills_imp_answering_sprite_below_reanimate() {
+    r13g_reanimate_v1(
+        R13gKillV1::Unrelated,
+        "R13g Lightning Bolt killed a Kitchen Imp answering the Sprite below Reanimate",
+    );
+}
+
+/// Round 13g: Lightning Bolt killing the actor's own Sprite in answer to its
+/// trigger, the actor's second Sprite remaining, below Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13g_eternal_bolt_kills_sprite_second_faerie_below_reanimate() {
+    r13g_reanimate_v1(
+        R13gKillV1::Sprite,
+        "R13g Lightning Bolt killed the Sprite, a second Sprite remaining, below Reanimate",
     );
 }
 
