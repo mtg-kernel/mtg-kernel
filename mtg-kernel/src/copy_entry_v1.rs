@@ -3114,8 +3114,9 @@ fn token_copy_receipt_of_v1(
 /// A `TokenCopyCreated` record at `at` binds its own creation (review of PR
 /// #1173 at 873dfc8af): its token is new (generation 0), the creation it
 /// names is a `CreateToken` of that object, with the copied definition,
-/// under the producer's controller, before the record, and no other record
-/// names the same token or the same creation. The created object is owned
+/// under the producer's controller, before the record. Only one creation
+/// can allocate that object. Its token flag survives every departure, and
+/// no other receipt can use it or its creation. The object is owned
 /// by that creation's controller: the commit makes a token's owner the
 /// controller it records (`event.rs`, `ProposedEvent::CreateToken`), the
 /// arena keeps every object after it leaves, and nothing reassigns an
@@ -3146,22 +3147,21 @@ fn token_copy_receipt_owns_its_creation_v1(
                 && state
                     .objects
                     .try_get(token.object)
-                    .is_some_and(|created| created.owner == *controller)
+                    .is_some_and(|created| created.v4.is_token && created.owner == *controller)
         )
-        && !history.iter().enumerate().any(|(i, other)| {
-            i != at
-                && matches!(
-                    other,
-                    event::CommittedEvent::CopyEntryProvenanceV1 { journal }
-                        if matches!(
-                            journal.as_ref(),
-                            ProvenanceV1::TokenCopyCreated {
-                                token: other_token,
-                                create_at: other_create,
-                                ..
-                            } if other_token.object == token.object || *other_create == create_at
-                        )
-                )
+        && !history.iter().enumerate().any(|(i, other)| match other {
+            event::CommittedEvent::CreateToken { object, .. } => {
+                i != create_at && *object == token.object
+            }
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal } if i != at => matches!(
+                journal.as_ref(),
+                ProvenanceV1::TokenCopyCreated {
+                    token: other_token,
+                    create_at: other_create,
+                    ..
+                } if other_token.object == token.object || *other_create == create_at
+            ),
+            _ => false,
         })
 }
 
