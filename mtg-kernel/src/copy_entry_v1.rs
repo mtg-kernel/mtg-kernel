@@ -3654,6 +3654,23 @@ fn springheart_fallback_runs_v1(
     let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
         return 0;
     };
+    let runs = springheart_insect_runs_v1(state, end, controller, paid, insect);
+    if runs.is_empty() {
+        return 0;
+    }
+    runs.len()
+        .saturating_sub(springheart_external_insect_credits_v1(
+            state, end, controller, insect, &runs,
+        ))
+}
+
+fn springheart_insect_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    paid: &std::collections::BTreeSet<usize>,
+    insect: u16,
+) -> Vec<Vec<usize>> {
     let mut runs: Vec<Vec<usize>> = Vec::new();
     let mut open = false;
     for (at, event) in state.engine.event_history[..end].iter().enumerate() {
@@ -3676,13 +3693,7 @@ fn springheart_fallback_runs_v1(
         }
         open = is_insect;
     }
-    if runs.is_empty() {
-        return 0;
-    }
-    runs.len()
-        .saturating_sub(springheart_external_insect_credits_v1(
-            state, end, controller, insect, &runs,
-        ))
+    runs
 }
 
 /// Match each run to at most one stack identity, with one additional
@@ -5808,61 +5819,122 @@ fn controlled_landfalls_v1(
         .collect()
 }
 
-/// A countered Nantuko trigger and a paid copy cannot spend the same
-/// landfall of the same source. Check each named outcome against a
-/// distinct earlier opportunity. Multiple tokens made by one stack item
-/// still spend only one opportunity. Unnamed Insects stay in the pool.
+/// A counter or paid copy names its Nantuko. An Insect usually does not.
+/// Reserve each named outcome's latest available earlier trigger on its
+/// own incarnation, in reverse outcome order. This leaves the largest
+/// possible number of early triggers for the unattributed Insects.
 fn springheart_counter_witnessed_v1(
     state: &GameState,
     at: usize,
     producer: &AbilitySourceContractV4,
 ) -> bool {
     let history = &state.engine.event_history;
-    let same = |other: &AbilitySourceContractV4| {
-        other.source == producer.source
-            && other.zone_change_count == producer.zone_change_count
-            && other.controller == producer.controller
-            && other.card_def == producer.card_def
-    };
+    let controller = producer.controller;
     let mut items = std::collections::BTreeSet::new();
-    let mut outcomes = Vec::new();
+    let mut named: std::collections::BTreeMap<_, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
         let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
             continue;
         };
-        match journal.as_ref() {
+        let (source, end) = match journal.as_ref() {
             ProvenanceV1::AbilityCountered {
                 kind: CounteredAbilityKindV1::SpringheartLandfall { producer: p },
                 ..
-            } if same(p) => {
-                // The first counter receipt checks this source's entire history.
+            } if p.controller == controller => {
+                // Receipts are checked in order. The first counter for this
+                // controller accounts for all the sources together.
                 if i < at {
                     return true;
                 }
-                outcomes.push(i);
+                (p, i)
             }
             ProvenanceV1::TokenCopyCreated {
                 producer: p,
                 stack_item,
                 create_at,
                 ..
-            } if same(p) && items.insert(*stack_item) => outcomes.push(*create_at),
-            _ => {}
+            } if p.controller == controller
+                && p.card_def == producer.card_def
+                && items.insert(*stack_item) =>
+            {
+                (p, *create_at)
+            }
+            _ => continue,
+        };
+        named
+            .entry((source.source, source.zone_change_count))
+            .or_default()
+            .push(end);
+    }
+    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+    let landfalls = controlled_landfalls_v1(state, controller, control.as_ref());
+    let mut reserved = vec![0usize; landfalls.len()];
+    let possible = |link, i| {
+        control
+            .as_ref()
+            .is_none_or(|facts| facts.possible(link, i, controller))
+    };
+    for (link, mut ends) in named {
+        ends.sort_unstable();
+        let mut available = landfalls.iter().enumerate().rev().filter(|&(_, &i)| {
+            zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
+                && possible(link, i)
+        });
+        for end in ends.into_iter().rev() {
+            let Some((index, _)) = available.find(|&(_, &i)| i < end) else {
+                return false;
+            };
+            reserved[index] += 1;
         }
     }
-    outcomes.sort_unstable();
-    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
-    let landfalls = controlled_landfalls_v1(state, producer.controller, control.as_ref());
-    let link = (producer.source, producer.zone_change_count);
-    let mut available = landfalls.into_iter().filter(|&i| {
-        zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
-            && control
-                .as_ref()
-                .is_none_or(|facts| facts.possible(link, i, producer.controller))
-    });
-    outcomes
-        .into_iter()
-        .all(|end| available.next().is_some_and(|i| i < end))
+
+    // A later land cannot account for an earlier fallback. Check the
+    // prefixes before each new opportunity, crediting external copies
+    // exactly as in the aggregate check. No source is guessed for a run.
+    let Some(insect) = card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN) else {
+        return true;
+    };
+    let paid = springheart_paid_insects_v1(state, history.len(), controller);
+    let runs = springheart_insect_runs_v1(state, history.len(), controller, &paid, insect);
+    let mut opportunities = landfalls.iter().copied().zip(reserved).peekable();
+    let mut spare = 0usize;
+    for (index, run) in runs.iter().enumerate() {
+        while let Some((i, used)) = opportunities.next_if(|&(i, _)| i < run[0]) {
+            let sources = state
+                .objects
+                .iter()
+                .filter(|&(id, _)| {
+                    object_was_named_on_battlefield_at(
+                        state,
+                        id,
+                        crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO,
+                        i,
+                    ) && zone_and_zcc_at(state, id, i)
+                        .is_some_and(|(_, generation)| possible((id, generation), i))
+                })
+                .count();
+            spare = spare.saturating_add(sources.saturating_sub(used));
+        }
+        let count = index + 1;
+        if spare >= count
+            || runs
+                .get(count)
+                .is_some_and(|next| opportunities.peek().is_none_or(|&(i, _)| next[0] < i))
+        {
+            continue;
+        }
+        let external = springheart_external_insect_credits_v1(
+            state,
+            history.len(),
+            controller,
+            insect,
+            &runs[..count],
+        );
+        if count.saturating_sub(external) > spare {
+            return false;
+        }
+    }
+    true
 }
 
 /// Countered landfalls spend a trigger too. Use the same evidence when
@@ -6340,20 +6412,19 @@ fn prepare_copy_cast_v1(
 }
 
 /// Whether the row `at`, the departure from the stack of `spell`, cast
-/// before the row `after` where a return began to wait, shows Spellstutter
-/// Sprite's entry trigger countering that spell from below the waiting
-/// return, so that it left without resolving (round 13d of PR #1173,
-/// rulings 1600-1609). An ability writes no resolution row, so its counter
-/// is read from its target row. By history position and exact
-/// incarnation, never by identity number:
+/// before the row that began a waiting return, is explained by a counter
+/// from Spellstutter Sprite or a cycled Decree of Silence. Neither trigger
+/// writes a resolution row. Match the target by history position and
+/// exact incarnation, without ordering stack identities by number.
 /// - `spell`'s latest published cast before `at` lies before `after`, and
 ///   `at` is that incarnation's departure: its move off the stack at that
 ///   cast's stack generation, or a Prepare copy's cessation naming that
 ///   cast's identity (`PrepareCopyCeasedV1`).
 /// - The latest `Targeted` row after `after` and before `at` naming exactly
 ///   that incarnation for an item that is no published cast's (an
-///   ability's) is bound to a Spellstutter Sprite's entry after `after`
-///   (`sprite_entry_row_v1`), with no step boundary from it to `at`. From
+///   ability's) can follow the cycling discard of a Decree of Silence
+///   (round 15g) or a Spellstutter Sprite's entry after the return began
+///   waiting. For Sprite, bind the entry with sprite_entry_row_v1. From
 ///   the stack, the entry is of the printing of its published cast after
 ///   `after`, at the stack generation it entered from, by the target row's
 ///   controller. With no cast (round 14a, rulings 1630-1639: Aether Vial,
@@ -6366,7 +6437,7 @@ fn prepare_copy_cast_v1(
 ///   Sprite enters and survives its leaving before the trigger targets
 ///   (Engineered Plague, Flash's sacrifice), so only the entry binds it.
 ///   The target row's identity can be that trigger's
-///   (`sprite_trigger_identity_v1`).
+///   (counter_trigger_identity_v1).
 /// - Responses to the trigger complete first (round 13e, rulings
 ///   1610-1619): every spell cast after the target row leaves the stack
 ///   before `at`, by a move at its own cast generation or a cessation naming
@@ -6447,6 +6518,14 @@ fn countered_below_evidence_v1(
             }
             _ => None,
         })?;
+    if !counter_trigger_identity_v1(state, ability, targeted, targeting_controller, at)
+        || history[targeted..at].iter().any(is_step_boundary)
+    {
+        return None;
+    }
+    if cycled_decree_before_v1(state, after, targeted, targeting_controller) {
+        return completed_counter_responses_v1(state, targeted, at, None);
+    }
     let entered = sprite_entry_row_v1(state, after, targeted, spell, targeting_controller)?;
     let Some(CommittedEvent::ZoneChange {
         object: sprite,
@@ -6461,11 +6540,83 @@ fn countered_below_evidence_v1(
         return None;
     };
     // The Sprite may have left before its trigger chose a target.
-    if !sprite_trigger_identity_v1(state, ability, targeted, targeting_controller, at)
-        || history[entered..at].iter().any(is_step_boundary)
-    {
+    if history[entered..targeted].iter().any(is_step_boundary) {
         return None;
     }
+    completed_counter_responses_v1(state, targeted, at, Some(*sprite))?;
+    // An entry no cast made (Aether Vial, Flash): its incarnation's
+    // printing, under the target row's controller. A return from a
+    // graveyard is under the player its own evidence names (round 14j).
+    if *from != Zone::Stack {
+        let entering = sprite_returned_under_v1(state, after, entered, *sprite, copies)
+            .unwrap_or(*controller_before);
+        return (entering == targeting_controller
+            && object_was_named_on_battlefield_at(state, *sprite, "Spellstutter Sprite", entered))
+        .then_some(());
+    }
+    let (sprite_cast, sprite_receipt) = casts()
+        .filter(|(position, cast)| cast.spell == *sprite && *position < entered)
+        .last()?;
+    let owner = state.objects.try_get(*sprite)?.owner;
+    let printing = card_id_by_name("Spellstutter Sprite")?;
+    (sprite_cast > after
+        && sprite_receipt.controller == targeting_controller
+        && zone_and_zcc_before(state, *sprite, entered)
+            == Some((Zone::Stack, sprite_receipt.stack_zone_change_count))
+        && crate::cast_identity_v1::checked_printing(state, sprite_cast, sprite_receipt, owner)
+            == Ok(Some(printing)))
+    .then_some(())
+}
+
+/// Cycling Decree of Silence discards the card as a cost and queues
+/// its owner's optional counter. The target row has no source field.
+/// Require the actual printing leaving that owner's hand, a target
+/// chosen before another cast or resolution and the exact lower spell.
+/// The discard list is cleared each turn, so use the permanent history.
+fn cycled_decree_before_v1(
+    state: &GameState,
+    after: usize,
+    targeted: usize,
+    controller: PlayerId,
+) -> bool {
+    let history = &state.engine.event_history;
+    for i in (after + 1..targeted).rev() {
+        let Some(event) = history.get(i) else {
+            return false;
+        };
+        if return_interval_crossed_v1(Some(event))
+            || is_step_boundary(event)
+            || matches!(event, CommittedEvent::PrepareCopyCeasedV1 { .. })
+        {
+            return false;
+        }
+        if let CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Hand,
+            to: Zone::Graveyard | Zone::Exile,
+            controller_before,
+        } = event
+        {
+            return *controller_before == controller
+                && state
+                    .objects
+                    .try_get(*object)
+                    .is_some_and(|card| !card.v4.is_token && card.owner == controller)
+                && physical_printing_v1(state, *object).is_some_and(|printing| {
+                    Some(printing) == card_id_by_name("Decree of Silence")
+                });
+        }
+    }
+    false
+}
+
+fn completed_counter_responses_v1(
+    state: &GameState,
+    targeted: usize,
+    at: usize,
+    sprite: Option<ObjectId>,
+) -> Option<()> {
+    let history = &state.engine.event_history;
     // Responses to the trigger: spells cast after its target row, each
     // with its cast identity and stack generation once published, still on
     // the stack.
@@ -6517,8 +6668,8 @@ fn countered_below_evidence_v1(
                 target,
                 target_zone_change_count,
                 ..
-            } if target == sprite => {
-                if zone_and_zcc_before(state, *sprite, i)
+            } if Some(*target) == sprite => {
+                if zone_and_zcc_before(state, *target, i)
                     .is_none_or(|(_, generation)| generation != *target_zone_change_count)
                 {
                     return None;
@@ -6530,28 +6681,7 @@ fn countered_below_evidence_v1(
     if !responses.is_empty() {
         return None;
     }
-    // An entry no cast made (Aether Vial, Flash): its incarnation's
-    // printing, under the target row's controller. A return from a
-    // graveyard is under the player its own evidence names (round 14j).
-    if *from != Zone::Stack {
-        let entering = sprite_returned_under_v1(state, after, entered, *sprite, copies)
-            .unwrap_or(*controller_before);
-        return (entering == targeting_controller
-            && object_was_named_on_battlefield_at(state, *sprite, "Spellstutter Sprite", entered))
-        .then_some(());
-    }
-    let (sprite_cast, sprite_receipt) = casts()
-        .filter(|(position, cast)| cast.spell == *sprite && *position < entered)
-        .last()?;
-    let owner = state.objects.try_get(*sprite)?.owner;
-    let printing = card_id_by_name("Spellstutter Sprite")?;
-    (sprite_cast > after
-        && sprite_receipt.controller == targeting_controller
-        && zone_and_zcc_before(state, *sprite, entered)
-            == Some((Zone::Stack, sprite_receipt.stack_zone_change_count))
-        && crate::cast_identity_v1::checked_printing(state, sprite_cast, sprite_receipt, owner)
-            == Ok(Some(printing)))
-    .then_some(())
+    Some(())
 }
 
 /// The row where the Spellstutter Sprite whose trigger targets at the row
@@ -6648,12 +6778,12 @@ fn sprite_entry_row_v1(
     .then_some(first)
 }
 
-/// A resolved Sprite trigger owns its one target marker and may also
+/// A resolved counter trigger owns its one target marker and may also
 /// commit a crime when aimed at the opponent's spell. The crime is
 /// logged after targeting and before the counter, under the same player.
 /// No other use can share this identity, including a later activation
 /// whose only trace is its own target marker. B21 preserves row order.
-fn sprite_trigger_identity_v1(
+fn counter_trigger_identity_v1(
     state: &GameState,
     ability: StackItemId,
     targeted: usize,

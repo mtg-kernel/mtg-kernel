@@ -15688,6 +15688,8 @@ enum R14aSpriteV1 {
     /// the Aura's controller's opponent; in the Reanimate game, the Aura's
     /// controller.
     AnsweredNecromancy(bool),
+    /// Round 15g runs the same games with a cycling trigger instead.
+    CycleDecree,
 }
 
 /// Round 14a: the setup for `delivery`: `sprite_controller`'s Aether Vial
@@ -15700,7 +15702,7 @@ fn r14a_setup_v1(
     delivery: R14aSpriteV1,
 ) {
     match delivery {
-        R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell => {}
+        R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell | R14aSpriteV1::CycleDecree => {}
         R14aSpriteV1::Vial => {
             let vial = put(state, sprite_controller, "Aether Vial", Zone::Battlefield);
             state.objects.get_mut(vial).counters.charge = 2;
@@ -18198,12 +18200,46 @@ fn flat_v9_round15f_eternal_countered_landfall_needs_its_own_source() {
     }
 }
 
+/// A fallback Insect uses the only land entry the first Nantuko saw.
+/// The other case keeps one Nantuko for all three land entries.
+#[test]
+fn flat_v9_round15i_eternal_insect_spends_the_earlier_landfall() {
+    for (name, landfall) in [
+        (
+            "R15i fallback, paid, countered on one source",
+            ArborLandfallV1::SameInsect,
+        ),
+        (
+            "R15i fallback on the departed source",
+            ArborLandfallV1::EarlierInsect,
+        ),
+    ] {
+        competing_arbor_return_with_counter_v1("Flash", &[(name, true, false)], true, landfall);
+    }
+}
+
+fn r15i_fallback_v1(game: &mut GameState, actor: PlayerId) {
+    let forest = put(game, actor, "Forest", Zone::Hand);
+    assert!(matches!(next_v1(game), Decision::CastSpellOrPass { .. }));
+    act_v1(game, Action::PlayLand(forest));
+    run_until_v1(game, idle_v1, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(1)),
+        _ => None,
+    });
+    let insect =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    assert_eq!(token_copies_v1(game, actor, insect).len(), 1);
+    assert!(token_receipts_v1(game).is_empty());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
+    EarlierInsect,
+    SameInsect,
 }
 
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
@@ -18247,7 +18283,11 @@ fn competing_arbor_return_with_counter_v1(
             targeting_stack_item.0
         });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
-        let earlier = if let ArborLandfallV1::CounterAfterDeparted { paid } = landfall {
+        let earlier = if matches!(
+            landfall,
+            ArborLandfallV1::CounterAfterDeparted { .. } | ArborLandfallV1::EarlierInsect
+        ) {
+            let paid = landfall == ArborLandfallV1::CounterAfterDeparted { paid: true };
             let first = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
             act_v1(&mut game, Action::CastSpell(first));
@@ -18258,6 +18298,8 @@ fn competing_arbor_return_with_counter_v1(
             assert_eq!(game.objects.get(first).v4.attached_to, Some(host));
             if paid {
                 springheart_landfall_v1(&mut game, actor, false);
+            } else if landfall == ArborLandfallV1::EarlierInsect {
+                r15i_fallback_v1(&mut game, actor);
             }
             assert_eq!(token_receipts_v1(&game).len(), usize::from(paid));
             let disenchant = put(&mut game, actor, "Disenchant", Zone::Hand);
@@ -18281,7 +18323,16 @@ fn competing_arbor_return_with_counter_v1(
                 game.objects.get(nantuko).zone_change_count
             );
         }
-        if (stifled || counter_landfall)
+        if matches!(
+            landfall,
+            ArborLandfallV1::SameInsect | ArborLandfallV1::EarlierInsect
+        ) {
+            if landfall == ArborLandfallV1::SameInsect {
+                r15i_fallback_v1(&mut game, actor);
+            }
+            let paid = next_turn_landfall_v1(&mut game, actor);
+            assert_eq!(paid.len(), 1);
+        } else if (stifled || counter_landfall)
             && !matches!(
                 landfall,
                 ArborLandfallV1::CounterAfterDeparted { paid: true }
@@ -19608,6 +19659,172 @@ fn flat_v9_round13b_eternal_prepared_recall_before_departed_necromancy() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Cycle Decree of Silence with both the waiting return and Dark Ritual
+/// on the stack. Cycling still draws after its trigger counters Ritual.
+fn r15g_cycle_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+) -> (ObjectId, Vec<Target>) {
+    let before = game.players[player.index()].hand.len();
+    let decree = put(game, player, "Decree of Silence", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+    activate_v1(game, decree, 0, &[]);
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && !state
+                    .stack
+                    .iter()
+                    .any(|item| item.source == decree || item.source == spell)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == decree => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(1)),
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(decree).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    assert_eq!(game.players[player.index()].hand.len(), before + 1);
+    (decree, offered.into_inner())
+}
+
+fn r15g_decree_below_v1(necromancy: bool, label: &str) {
+    let actor = PlayerId::P0;
+    let route = R14aSpriteV1::CycleDecree;
+    let (game, land, caster, returning) = if necromancy {
+        let (result, [image, _]) = r9l_game_v1(actor, true, R9lRouteV1::SpriteDelivered(route));
+        (
+            result.expect("Necromancy returned the Image"),
+            image,
+            actor.opponent(),
+            "Necromancy",
+        )
+    } else {
+        let (result, [arbor, _, _]) = reanimate_above_sprite_v1(actor, false, None, Some(route));
+        (
+            result.expect("Reanimate returned the Arbor"),
+            arbor,
+            actor,
+            "Reanimate",
+        )
+    };
+    let history = &game.engine.event_history;
+    let (cast, ritual, _, generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (above, source, ..) = r13d_cast_v1(&game, actor, returning);
+    let [returned, left] = r9e_moves_v1(&game, land, 0..history.len())[..] else {
+        panic!("the land entered and left")
+    };
+    let [countered] = r9e_moves_v1(&game, ritual, 0..history.len())[..] else {
+        panic!("Ritual left the stack")
+    };
+    let discarded: Vec<_> = game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .s1b
+        .resolution_effect_discards
+        .iter()
+        .copied()
+        .filter(|&(_, _, id)| game.objects.get(id).name == "Decree of Silence")
+        .collect();
+    let &[(controller, discard, decree)] = discarded.as_slice() else {
+        panic!("the cycling discard: {discarded:?}")
+    };
+    assert_eq!(controller, caster);
+    assert!(
+        matches!(history.get(discard), Some(CommittedEvent::ZoneChange {
+        object, from: Zone::Hand, to: Zone::Graveyard, controller_before,
+    }) if *object == decree && *controller_before == caster)
+    );
+    let targeted = targeted_after_v1(&game, discard + 1, ritual);
+    assert!(
+        matches!(history.get(targeted), Some(CommittedEvent::Targeted {
+        targeting_controller, target_zone_change_count, ..
+    }) if *targeting_controller == caster && *target_zone_change_count == generation)
+    );
+    assert!(matches!(
+        history.get(countered),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(cast < above && above < discard && discard < targeted && targeted < countered);
+    assert!(countered < returned && returned < left);
+    let responses = r9e_moves_v1(&game, source, above..history.len());
+    if necromancy {
+        assert!(responses[0] < discard && returned < responses[1]);
+    } else {
+        assert!(returned < responses[0]);
+    }
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(returned < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    let swap = |state: &GameState, player: PlayerId| {
+        with_history_row_v1(state, targeted, |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::to_value(player).unwrap();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("no cycling move", &|s| r9_unrelated_row_v1(s, discard)),
+            ("no counter target", &|s| r9_unrelated_row_v1(s, targeted)),
+            ("other controller", &|s| swap(s, caster.opponent())),
+            ("other generation", &|s| {
+                with_history_row_v1(s, targeted, |row| {
+                    row["Targeted"]["target_zone_change_count"] = (generation + 1).into();
+                })
+            }),
+            ("unissued target identity", &|s| {
+                with_history_row_v1(s, targeted, |row| {
+                    row["Targeted"]["targeting_stack_item"] = 0.into();
+                })
+            }),
+        ],
+    );
+    if let Ok(genuine) = &finished {
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: restored controller"),
+            &swap(&swap(genuine, caster.opponent()), caster),
+            false,
+        );
+    }
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round15g_eternal_cycled_decree_below_necromancy() {
+    r15g_decree_below_v1(true, "R15g Decree below Necromancy");
+}
+
+#[test]
+fn flat_v9_round15g_eternal_cycled_decree_below_reanimate() {
+    r15g_decree_below_v1(false, "R15g Decree below Reanimate");
+}
+
 /// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
 /// `waiting` holding and `spell` on the stack, `player` casts Spellstutter
 /// Sprite; once it enters, its trigger targets `spell` and counters it.
@@ -19736,6 +19953,7 @@ fn sprite_answered_v1(
 /// nor what delivered it (Necromancy's trigger included) on the stack,
 /// wherever the Sprite then is. Returns the Sprite and the legal targets its
 /// trigger offered (none if no choice was asked).
+/// Round 15g returns the cycled Decree and its offered targets.
 fn sprite_delivered_v1(
     game: &mut GameState,
     player: PlayerId,
@@ -19754,6 +19972,9 @@ fn sprite_delivered_v1(
         },
         |_, _| None,
     );
+    if delivery == R14aSpriteV1::CycleDecree {
+        return r15g_cycle_v1(game, player, waiting, spell);
+    }
     let sprite = match delivery {
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
@@ -19768,6 +19989,7 @@ fn sprite_delivered_v1(
     let imp = (delivery == R14aSpriteV1::ShowAndTell)
         .then(|| put(game, player.opponent(), "Kitchen Imp", Zone::Hand));
     let deliverer = match delivery {
+        R14aSpriteV1::CycleDecree => unreachable!("cycling has no Sprite"),
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
             add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
             cast_v1(game, sprite, &[]);
@@ -21590,6 +21812,7 @@ fn r14a_rows_v1(
         other => panic!("the Sprite's moves: {other:?}"),
     };
     let (from, before) = match delivery {
+        R14aSpriteV1::CycleDecree => unreachable!("cycling has no Sprite"),
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => (Zone::Stack, controller),
         R14aSpriteV1::Vial | R14aSpriteV1::Flash | R14aSpriteV1::ShowAndTell => {
             (Zone::Hand, controller)
@@ -21606,6 +21829,7 @@ fn r14a_rows_v1(
         _ => false,
     });
     match delivery {
+        R14aSpriteV1::CycleDecree => unreachable!("cycling has no Sprite"),
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
             let (cast, cast_spell, ..) = r13d_cast_v1(game, controller, "Spellstutter Sprite");
             assert_eq!(cast_spell, sprite);
@@ -21622,6 +21846,7 @@ fn r14a_rows_v1(
         }
     }
     match delivery {
+        R14aSpriteV1::CycleDecree => unreachable!("cycling has no Sprite"),
         R14aSpriteV1::Cast
         | R14aSpriteV1::Vial
         | R14aSpriteV1::ShowAndTell
