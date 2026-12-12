@@ -138,6 +138,13 @@ fn cast_v1(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
     }
 }
 
+/// ChooseTarget writes the pending cast. Advance to priority to publish
+/// Stifle's target on the spell before inspecting it, without passing.
+fn cast_stifle_v1(state: &mut GameState, spell: ObjectId, target: crate::ids::StackItemId) {
+    cast_v1(state, spell, &[Target::StackItem(target)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+}
+
 /// Activates `source`'s ability `index` at a priority decision, answering
 /// its targets with `targets` in order.
 fn activate_v1(state: &mut GameState, source: ObjectId, index: u8, targets: &[Target]) {
@@ -13988,7 +13995,7 @@ fn r9j_opposing_necromancy_v1(
                 };
                 let stifle = put(state, actor, "Stifle", Zone::Hand);
                 add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
-                cast_v1(state, stifle, &[Target::StackItem(trigger)]);
+                cast_stifle_v1(state, stifle, trigger);
                 if !state.stack.iter().any(|item| {
                     item.source == stifle && item.targets == [Target::StackItem(trigger)]
                 }) {
@@ -14761,7 +14768,7 @@ fn r9k_game_v1(actor: PlayerId, kind: R9kGameV1) -> (Result<GameState, String>, 
                 };
                 let stifle = put(state, aura_player, "Stifle", Zone::Hand);
                 add_mana_v1(state, aura_player, &[(ManaColor::U, 1)]);
-                cast_v1(state, stifle, &[Target::StackItem(trigger)]);
+                cast_stifle_v1(state, stifle, trigger);
                 if !state.stack.iter().any(|item| {
                     item.source == stifle && item.targets == [Target::StackItem(trigger)]
                 }) {
@@ -15434,7 +15441,7 @@ fn r9l_game_v1(
                 );
                 let stifle = put(state, owner, "Stifle", Zone::Hand);
                 add_mana_v1(state, owner, &[(ManaColor::U, 1)]);
-                cast_v1(state, stifle, &[Target::StackItem(ability)]);
+                cast_stifle_v1(state, stifle, ability);
                 if !state.stack.iter().any(|item| {
                     item.source == stifle && item.targets == [Target::StackItem(ability)]
                 }) {
@@ -15475,7 +15482,7 @@ fn r9l_game_v1(
             };
             let stifle = put(state, owner, "Stifle", Zone::Hand);
             add_mana_v1(state, owner, &[(ManaColor::U, 1)]);
-            cast_v1(state, stifle, &[Target::StackItem(trigger)]);
+            cast_stifle_v1(state, stifle, trigger);
             if !state
                 .stack
                 .iter()
@@ -17444,7 +17451,7 @@ fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt:
                 },
                 |_, _| None,
             );
-            cast_v1(&mut game, stifle, &[Target::StackItem(trigger)]);
+            cast_stifle_v1(&mut game, stifle, trigger);
             assert!(game.stack.iter().any(|item| {
                 item.source == stifle && item.targets == [Target::StackItem(trigger)]
             }));
@@ -19913,7 +19920,7 @@ fn r11e_delta_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)]) {
                 },
                 |_, _| None,
             );
-            cast_v1(&mut game, stifle, &[Target::StackItem(trigger)]);
+            cast_stifle_v1(&mut game, stifle, trigger);
             Some(stifle)
         } else {
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
