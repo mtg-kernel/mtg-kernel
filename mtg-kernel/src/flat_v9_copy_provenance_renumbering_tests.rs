@@ -15240,6 +15240,13 @@ enum R9lRouteV1 {
     /// and that caster answering the trigger aimed at the Image with the
     /// prepared Ancestral Recall, cast from exile.
     Prepared,
+    /// Round 13d of PR #1173 (rulings 1600-1609): as `Direct`, with
+    /// Necromancy cast as though it had flash above an earlier spell of its
+    /// caster's still on the stack (`true`: the prepared Ancestral Recall,
+    /// Emeritus of Ideation entering first; `false`: Dark Ritual), and the
+    /// owner's Spellstutter Sprite, cast above the waiting trigger, entering
+    /// and countering that earlier spell.
+    SpriteBelow(bool),
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15250,8 +15257,8 @@ enum R9lRouteV1 {
 /// its only landfall) and the opponent otherwise (after `actor`'s one
 /// Forest landfall paid copy). The Image lies in the other player's
 /// graveyard, its owner's, and in `route`'s Animate Dead games the owner
-/// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded` and
-/// `Prepared` play as `Direct`.
+/// casts Animate Dead on it; `DirectLost`, `CryptStifled`, `Welded`,
+/// `Prepared` and `SpriteBelow` play as `Direct`.
 /// - On the actor's turn: the opposing Animate Dead games (the actor
 ///   animates Tar Pit and casts Animate Dead, and the opponent casts
 ///   Necromancy with the trigger waiting) and the returning direct game
@@ -15280,6 +15287,7 @@ fn r9l_game_v1(
             | R9lRouteV1::Guided
             | R9lRouteV1::SpellReturn(..)
             | R9lRouteV1::Prepared
+            | R9lRouteV1::SpriteBelow(..)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15301,7 +15309,7 @@ fn r9l_game_v1(
         let hollow = put(&mut state, owner, "Hollow One", Zone::Graveyard);
         [welder, stone, hollow]
     });
-    let emeritus = (route == R9lRouteV1::Prepared)
+    let emeritus = matches!(route, R9lRouteV1::Prepared | R9lRouteV1::SpriteBelow(true))
         .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
@@ -15396,6 +15404,32 @@ fn r9l_game_v1(
                 copy
             }
             None => None,
+        };
+        // Round 13d: the caster's earlier spell, still on the stack at its
+        // own priority when Necromancy is cast above it.
+        let below = if let R9lRouteV1::SpriteBelow(prepared_below) = route {
+            let spell = match prepared {
+                Some(copy) if prepared_below => copy,
+                _ => put(state, caster, "Dark Ritual", Zone::Hand),
+            };
+            if prepared_below {
+                add_mana_v1(state, caster, &[(ManaColor::U, 1)]);
+                cast_v1(state, spell, &[Target::Player(caster)]);
+            } else {
+                add_mana_v1(state, caster, &[(ManaColor::B, 1)]);
+                cast_v1(state, spell, &[]);
+            }
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == caster)
+                        && state.stack.last().is_some_and(|item| item.source == spell)
+                },
+                |_, _| None,
+            );
+            Some(spell)
+        } else {
+            None
         };
         add_mana_v1(state, caster, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
         cast_v1(state, necromancy, &[]);
@@ -15507,8 +15541,23 @@ fn r9l_game_v1(
                 &[Target::Object(stone), Target::Object(hollow)],
             );
         }
-        if let Some(copy) = prepared {
+        if let (R9lRouteV1::Prepared, Some(copy)) = (route, prepared) {
             prepared_recall_above_necromancy_v1(state, caster, necromancy, image, copy);
+        }
+        if let Some(spell) = below {
+            let trigger_on_top = |state: &GameState| {
+                state.stack.last().is_some_and(|item| {
+                    item.source == necromancy
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+            };
+            let (_, offered) = sprite_counters_spell_v1(state, owner, trigger_on_top, spell);
+            if !offered.is_empty() && offered != [Target::Object(spell)] {
+                return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
+            }
+            if state.objects.get(image).zone != Zone::Graveyard {
+                return Err("setup: the Image left its graveyard before the return".into());
+            }
         }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
@@ -18505,6 +18554,578 @@ fn flat_v9_round13b_eternal_prepared_recall_before_departed_necromancy() {
     );
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
+/// `waiting` holding and `spell` on the stack, `player` casts Spellstutter
+/// Sprite; once it enters, its trigger targets `spell` and counters it.
+/// Plays on to a priority with `waiting` holding again, the Sprite on the
+/// battlefield and neither `spell` nor any item of the Sprite's on the
+/// stack. Returns the Sprite and the legal targets its trigger offered
+/// (none if no choice was asked).
+fn sprite_counters_spell_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+) -> (ObjectId, Vec<Target>) {
+    let on_stack =
+        |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && waiting(state)
+                && on_stack(state, spell)
+        },
+        |_, _| None,
+    );
+    let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, sprite, &[]);
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && state.objects.get(sprite).zone == Zone::Battlefield
+                && !on_stack(state, sprite)
+                && !on_stack(state, spell)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == sprite => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        },
+    );
+    (sprite, offered.into_inner())
+}
+
+/// Round 13d: the first published cast by `controller` of a spell named
+/// `name`, by history position: its row, the spell, its cast identity and
+/// the stack incarnation it was cast to.
+fn r13d_cast_v1(
+    game: &GameState,
+    controller: PlayerId,
+    name: &str,
+) -> (usize, ObjectId, crate::ids::StackItemId, u32) {
+    let history = &game.engine.event_history;
+    (0..history.len())
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == controller
+                    && game.objects.get(receipt.spell).name == name =>
+            {
+                Some((
+                    at,
+                    receipt.spell,
+                    receipt.stack_item_id,
+                    receipt.stack_zone_change_count,
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{name}'s published cast"))
+}
+
+/// Round 13d: the rows of the Sprite's counter of `spell` (cast with the
+/// identity `identity` to its stack incarnation `generation`), by position:
+/// the Sprite's one move, from the stack onto the battlefield under
+/// `controller`; the first `Targeted` row after it, of `controller`, naming
+/// exactly that incarnation; and that incarnation's departure after it,
+/// with no zone change, cast, publication or step boundary between. A
+/// prepared copy ceases by its cast identity with no move of its card off
+/// the stack; a card moves from the stack to the graveyard.
+fn r13d_counter_rows_v1(
+    game: &GameState,
+    controller: PlayerId,
+    sprite: ObjectId,
+    (spell, identity, generation): (ObjectId, crate::ids::StackItemId, u32),
+    prepared: bool,
+) -> (usize, usize, usize) {
+    let history = &game.engine.event_history;
+    let [sprite_entry] = r9e_moves_v1(game, sprite, 0..history.len())[..] else {
+        panic!("the Sprite entered once")
+    };
+    assert!(matches!(
+        history.get(sprite_entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == controller
+    ));
+    let targeted = (sprite_entry + 1..history.len())
+        .find(|&at| matches!(history.get(at), Some(CommittedEvent::Targeted { .. })))
+        .expect("the Sprite trigger's target row");
+    assert!(
+        matches!(
+            history.get(targeted),
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_controller,
+                ..
+            }) if *target == spell
+                && *target_zone_change_count == generation
+                && *targeting_controller == controller
+        ),
+        "the target row binds the earlier spell's stack incarnation: {:?}",
+        history.get(targeted)
+    );
+    let left_stack: Vec<usize> = (0..history.len())
+        .filter(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, .. }) if *object == spell)
+        })
+        .collect();
+    let countered = if prepared {
+        assert!(
+            left_stack.is_empty(),
+            "the copy's card moved: {left_stack:?}"
+        );
+        (0..history.len())
+            .find(|&at| {
+                matches!(history.get(at),
+                    Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id })
+                        if *stack_item_id == identity)
+            })
+            .expect("the copy ceased by its cast identity")
+    } else {
+        let &[gone] = left_stack.as_slice() else {
+            panic!("one move off the stack: {left_stack:?}")
+        };
+        assert!(matches!(
+            history.get(gone),
+            Some(CommittedEvent::ZoneChange {
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        gone
+    };
+    assert!(targeted < countered);
+    assert!(!history[targeted + 1..countered].iter().any(|row| {
+        matches!(
+            row,
+            CommittedEvent::ZoneChange { .. }
+                | CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCast { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+        ) || crate::copy_entry_v1::is_step_boundary(row)
+    }));
+    (sprite_entry, targeted, countered)
+}
+
+/// Round 13d: the verdicts on `game`'s Metamorph copying the paid copy
+/// `paid`, labelled `label`. Held: the genuine game, and the Sprite
+/// trigger's `Targeted` row at `targeted` removed and restored. Refused:
+/// that row replaced by an unrelated row (missing), naming the countered
+/// card's next incarnation (wrong), or moved after the counter at
+/// `countered` (mistimed), and the published cast at `cast` replaced by an
+/// unrelated row (`what`). Then the B21 rebuild.
+fn r13d_verdicts_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    (game, actor, paid): (&GameState, PlayerId, ObjectId),
+    (targeted, countered): (usize, usize),
+    (what, cast): (&str, usize),
+) {
+    let original = serde_json::to_value(game.engine.event_history.get(targeted).unwrap()).unwrap();
+    let other_incarnation = |state: &GameState| {
+        with_history_row_v1(state, targeted, |row| {
+            let named = &mut row["Targeted"]["target_zone_change_count"];
+            if let Some(generation) = named.as_u64() {
+                *named = (generation + 1).into();
+            }
+        })
+    };
+    let finished = reanimated_v1(game, actor, paid);
+    finished_verdicts_v1(
+        wrong,
+        label,
+        &finished,
+        &[
+            (
+                "the Sprite trigger's target row replaced by an unrelated row",
+                &|state| r9_unrelated_row_v1(state, targeted),
+            ),
+            (
+                "the Sprite trigger's target row naming the countered card's next incarnation",
+                &other_incarnation,
+            ),
+            (
+                "the Sprite trigger's target row moved after the counter",
+                &|state| with_history_row_moved_v1(state, targeted, countered),
+            ),
+            (what, &|state| r9_unrelated_row_v1(state, cast)),
+        ],
+    );
+    let restored_label = format!("{label}: the Sprite trigger's target row removed and restored");
+    match &finished {
+        Ok(done) => {
+            let restored =
+                with_history_row_v1(&r9_unrelated_row_v1(done, targeted), targeted, |row| {
+                    *row = original.clone();
+                });
+            verdict_v1(wrong, &restored_label, &restored, false);
+        }
+        Err(reason) => {
+            let line = format!("WRONG {restored_label}: not reached: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: under B21"), actor, &finished);
+}
+
+/// Round 13d of PR #1173 (rulings 1600-1609): the direct returning R9L game
+/// (`R9lRouteV1::SpriteBelow`). The actor casts an earlier spell (the
+/// prepared Ancestral Recall, or Dark Ritual), then Necromancy above it as
+/// though it had flash, and aims the trigger at the opponent's Image. The
+/// opponent's Spellstutter Sprite enters above the waiting trigger and its
+/// trigger counters the earlier spell, its only legal target. Necromancy
+/// then returns the Image as the actor's land, its only landfall, which
+/// pays for the copy of the Elves, and Necromancy and the Image both
+/// depart, so no record binds the return.
+///
+/// - Facts, by history position only: the earlier spell's cast, then
+///   Necromancy's cast and entry, then the Sprite's cast and entry, its
+///   trigger's `Targeted` row binding exactly the earlier spell's stack
+///   incarnation, the counter, the return, and both departures under the
+///   actor, in one step; one paid copy after the return.
+/// - Verdicts: `r13d_verdicts_v1`.
+fn r13d_departed_necromancy_v1(prepared: bool, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::SpriteBelow(prepared));
+    let game =
+        settled.expect("the Sprite countered the earlier spell and Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    for at in [departed, left] {
+        assert!(matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == actor));
+    }
+    let below_name = if prepared {
+        "Ancestral Recall"
+    } else {
+        "Dark Ritual"
+    };
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, below_name);
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, opponent, "Spellstutter Sprite");
+    assert_eq!(necro_spell, necro);
+    let (sprite_entry, targeted, countered) = r13d_counter_rows_v1(
+        &game,
+        opponent,
+        sprite,
+        (below, below_identity, below_generation),
+        prepared,
+    );
+    assert!(
+        below_cast < necro_cast
+            && necro_cast < entered
+            && entered < sprite_cast
+            && sprite_cast < sprite_entry
+            && countered < entry
+    );
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let mut wrong = Vec::new();
+    r13d_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid),
+        (targeted, countered),
+        (
+            "Necromancy's published cast replaced by an unrelated row",
+            necro_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13d: the prepared Ancestral Recall below Necromancy.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13d_eternal_sprite_counters_prepared_recall_below_necromancy() {
+    r13d_departed_necromancy_v1(
+        true,
+        "R13d Sprite countered the prepared Recall below Necromancy",
+    );
+}
+
+/// Round 13d: Dark Ritual below Necromancy, the physical case.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13d_eternal_sprite_counters_ritual_below_necromancy() {
+    r13d_departed_necromancy_v1(false, "R13d Sprite countered Dark Ritual below Necromancy");
+}
+
+/// Round 13d of PR #1173 (rulings 1600-1609): the zero-value Reanimate game
+/// of `r10a_reanimated_arbor_v1` (from hand), with Reanimate waiting above
+/// an earlier spell of `actor`'s (`prepared`: Emeritus of Ideation's
+/// prepared Ancestral Recall; otherwise Dark Ritual). `actor`'s Teferi,
+/// Time Raveler (+1) lets it cast Reanimate as though it had flash above
+/// that spell. Teferi's static keeps the opponent to sorcery timing, so
+/// `actor`'s own Spellstutter Sprite enters above Reanimate and its trigger
+/// counters the earlier spell (Reanimate, also of mana value one, is the
+/// other legal target). Reanimate then returns the opponent's Arbor under
+/// `actor` and Lightning Bolt kills it. Returns the game, or why there is
+/// none, the Arbor and Reanimate.
+fn r13d_reanimate_above_v1(
+    actor: PlayerId,
+    prepared: bool,
+) -> (Result<GameState, String>, [ObjectId; 2]) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let arbor = put(&mut state, opponent, "Dryad Arbor", Zone::Graveyard);
+    let teferi = put(&mut state, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    let emeritus = prepared.then(|| put(&mut state, actor, "Emeritus of Ideation", Zone::Hand));
+    let departed = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        // Teferi's +1: sorceries as though they had flash until the next turn.
+        activate_v1(state, teferi, 0, &[]);
+        settle_choosing_v1(state, None);
+        if !crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(state, actor) {
+            return Err("setup: Teferi's +1 gave no sorcery flash".into());
+        }
+        let spell = match emeritus {
+            Some(emeritus) => {
+                add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+                cast_v1(state, emeritus, &[]);
+                settle_choosing_v1(state, None);
+                let Some(copy) = state
+                    .exile
+                    .iter()
+                    .copied()
+                    .find(|&id| state.objects.get(id).name == "Ancestral Recall")
+                else {
+                    return Err("setup: Emeritus of Ideation entered unprepared".into());
+                };
+                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+                cast_v1(state, copy, &[Target::Player(actor)]);
+                copy
+            }
+            None => {
+                let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+                cast_v1(state, ritual, &[]);
+                ritual
+            }
+        };
+        let on_top = |state: &GameState, source: ObjectId| {
+            state.stack.last().is_some_and(|item| item.source == source)
+        };
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && on_top(state, spell)
+            },
+            |_, _| None,
+        );
+        add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+        cast_v1(state, reanimate, &[Target::Object(arbor)]);
+        let (_, offered) =
+            sprite_counters_spell_v1(state, actor, |state| on_top(state, reanimate), spell);
+        if !offered.is_empty()
+            && !(offered.contains(&Target::Object(spell))
+                && offered.contains(&Target::Object(reanimate)))
+        {
+            return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
+        }
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Battlefield || live.controller != actor {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Reanimate",
+                live.zone, live.controller
+            ));
+        }
+        let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+        cast_v1(state, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Graveyard || live.controller != opponent {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Lightning Bolt",
+                live.zone, live.controller
+            ));
+        }
+        Ok(())
+    });
+    (departed, [arbor, reanimate])
+}
+
+/// Round 13d: the facts and verdicts of `r13d_reanimate_above_v1`, where
+/// `completed_responses_v1` reads the responses to the zero-value return.
+/// Facts, by history position only: the earlier spell's cast, Reanimate's
+/// cast, the Sprite's cast and entry, its trigger's `Targeted` row binding
+/// exactly the earlier spell's stack incarnation, the counter, the Arbor's
+/// return from the opponent's graveyard, Reanimate's move to the graveyard,
+/// no life loss, one paid copy, then the Arbor's death under the actor.
+/// Verdicts: `r13d_verdicts_v1`.
+fn r13d_reanimate_v1(prepared: bool, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (result, [arbor, reanimate]) = r13d_reanimate_above_v1(actor, prepared);
+    let game =
+        result.expect("the Sprite countered the earlier spell and Reanimate returned the Arbor");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, killed] = moves(arbor)[..] else {
+        panic!("the Arbor entered and died")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    assert!(matches!(
+        history.get(killed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let below_name = if prepared {
+        "Ancestral Recall"
+    } else {
+        "Dark Ritual"
+    };
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, below_name);
+    let (reanimate_cast, reanimate_spell, ..) = r13d_cast_v1(&game, actor, "Reanimate");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    assert_eq!(reanimate_spell, reanimate);
+    let (sprite_entry, targeted, countered) = r13d_counter_rows_v1(
+        &game,
+        actor,
+        sprite,
+        (below, below_identity, below_generation),
+        prepared,
+    );
+    let [resolved] = moves(reanimate)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(
+        below_cast < reanimate_cast
+            && reanimate_cast < sprite_cast
+            && sprite_cast < sprite_entry
+            && countered < entry
+            && entry < resolved
+    );
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(resolved < created && created < killed);
+    let mut wrong = Vec::new();
+    r13d_verdicts_v1(
+        &mut wrong,
+        label,
+        (&game, actor, paid),
+        (targeted, countered),
+        (
+            "Reanimate's published cast replaced by an unrelated row",
+            reanimate_cast,
+        ),
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 13d: the prepared Ancestral Recall below Reanimate.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13d_eternal_sprite_counters_prepared_recall_below_reanimate() {
+    r13d_reanimate_v1(
+        true,
+        "R13d Sprite countered the prepared Recall below Reanimate",
+    );
+}
+
+/// Round 13d: Dark Ritual below Reanimate, the physical case.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round13d_eternal_sprite_counters_ritual_below_reanimate() {
+    r13d_reanimate_v1(false, "R13d Sprite countered Dark Ritual below Reanimate");
 }
 
 #[test]
