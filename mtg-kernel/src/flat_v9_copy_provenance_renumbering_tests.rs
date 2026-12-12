@@ -17767,20 +17767,42 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
         "Flash",
         &[("Guide returned Arbor, landfall countered", true, false)],
         true,
-        true,
+        ArborLandfallV1::Counter,
     );
 }
 
+#[test]
+fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[(
+            "Guide returned Arbor after a targeted activation",
+            true,
+            false,
+        )],
+        true,
+        ArborLandfallV1::CounterAfterSpellbomb,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArborLandfallV1 {
+    Ordinary,
+    Counter,
+    CounterAfterSpellbomb,
+}
+
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
-    competing_arbor_return_with_counter_v1(response, cases, bolt, false);
+    competing_arbor_return_with_counter_v1(response, cases, bolt, ArborLandfallV1::Ordinary);
 }
 
 fn competing_arbor_return_with_counter_v1(
     response: &str,
     cases: &[(&str, bool, bool)],
     bolt: bool,
-    counter_landfall: bool,
+    landfall: ArborLandfallV1,
 ) {
+    let counter_landfall = landfall != ArborLandfallV1::Ordinary;
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -17792,6 +17814,24 @@ fn competing_arbor_return_with_counter_v1(
     let mut wrong = Vec::new();
     for &(name, aura, stifled) in cases {
         let mut game = ready_v1(actor);
+        let activation = (landfall == ArborLandfallV1::CounterAfterSpellbomb).then(|| {
+            let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
+            let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+            let start = game.engine.event_history.len();
+            activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(imp).zone, Zone::Hand);
+            let row = targeted_after_v1(&game, start, imp);
+            let Some(CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            }) = game.engine.event_history.get(row)
+            else {
+                unreachable!()
+            };
+            targeting_stack_item.0
+        });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
         let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -18024,12 +18064,29 @@ fn competing_arbor_return_with_counter_v1(
                 .count();
             assert_eq!(step_tokens, usize::from(!stifled && !counter_landfall));
         }
+        let finished = reanimated_v1(&game, actor, paid);
         finished_verdicts_v1(
             &mut wrong,
             name,
-            &reanimated_v1(&game, actor, paid),
+            &finished,
             &[("unexplained Insect", &extra)],
         );
+        if let Some(id) = activation {
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let kind = "AbilityCountered";
+            assert_eq!(provenance_identity_v1(good, kind), trigger.0);
+            assert_ne!(id, trigger.0);
+            let changed = with_provenance_identity_v1(good, kind, id);
+            verdict_v1(
+                &mut wrong,
+                "landfall claims Spellbomb targeting",
+                &changed,
+                true,
+            );
+            let restored = with_provenance_identity_v1(&changed, kind, trigger.0);
+            verdict_v1(&mut wrong, "restored landfall identity", &restored, false);
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
