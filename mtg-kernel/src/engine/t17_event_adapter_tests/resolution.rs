@@ -537,6 +537,205 @@ fn resolve_without_late_reads(state: &mut GameState) {
 }
 
 #[test]
+fn incinerate_stops_on_damage_before_forbidding_regeneration() {
+    let mut state = world();
+    let target = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let source = put(&mut state, P0, "Incinerate", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    drive_to_item(
+        &mut state,
+        source,
+        StackItemKind::Spell,
+        Some(Target::Object(target)),
+        &[],
+    );
+
+    let (fits, crossed) = boundary(&state, source, resolve_without_late_reads, |event| {
+        matches!(event, CommittedEvent::Damage {
+            source: spell, target: Target::Object(id), amount: 3
+        } if *spell == source && *id == target)
+    });
+    let forbidden = |s: &GameState| {
+        s.eternal_v1.as_ref().is_some_and(|e| {
+            e.p1a
+                .no_regeneration
+                .iter()
+                .any(|(id, _)| *id == link(s, target))
+        })
+    };
+    assert_eq!(fits.objects.get(target).damage, 3);
+    assert!(forbidden(&fits));
+    assert_eq!(crossed.objects.get(target).damage, 3);
+    assert!(!forbidden(&crossed));
+}
+
+#[test]
+fn brushhopper_exile_stops_before_scheduling_its_return() {
+    let mut state = world();
+    let hopper = put(&mut state, P0, "Anurid Brushhopper", Zone::Battlefield);
+    let first = put(&mut state, P0, "Island", Zone::Hand);
+    let second = put(&mut state, P0, "Swamp", Zone::Hand);
+    put(&mut state, P0, "Forest", Zone::Hand);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(hopper, 0)).unwrap();
+    issue_and_step_for_test(&mut state, Action::Discard(vec![first, second])).unwrap();
+    drive_to_item(
+        &mut state,
+        hopper,
+        StackItemKind::ActivatedAbility,
+        None,
+        &[],
+    );
+    assert_eq!(state.players[0].graveyard.len(), 2);
+
+    let (fits, crossed) = boundary(
+        &state,
+        hopper,
+        resolve_without_late_reads,
+        moved(hopper, Zone::Battlefield, Zone::Exile),
+    );
+    for s in [&fits, &crossed] {
+        assert_eq!(s.objects.get(hopper).zone, Zone::Exile);
+    }
+    let returns = &fits.eternal_v1.as_ref().unwrap().p1a.end_step_returns;
+    assert_eq!(returns.len(), 1);
+    assert_eq!(returns[0].card, link(&fits, hopper));
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.p1a.end_step_returns.is_empty()));
+}
+
+#[test]
+fn thief_of_existence_stops_on_exile_before_granting_the_leaves_trigger() {
+    let mut state = world();
+    let ring = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+    let thief = put(&mut state, P0, "Thief of Existence", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(&mut state, Action::CastSpell(thief)).unwrap();
+    drive_to_item(
+        &mut state,
+        thief,
+        StackItemKind::TriggeredAbility,
+        Some(Target::Object(ring)),
+        &[],
+    );
+    let (fits, crossed) = boundary(
+        &state,
+        thief,
+        resolve_without_late_reads,
+        moved(ring, Zone::Battlefield, Zone::Exile),
+    );
+    for s in [&fits, &crossed] {
+        assert_eq!(s.objects.get(ring).zone, Zone::Exile);
+        assert_eq!(s.objects.get(thief).zone, Zone::Stack);
+    }
+    let grants = &fits.eternal_v1.as_ref().unwrap().e9b.thief_grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].object, thief);
+    assert_eq!(
+        grants[0].zone_change_count,
+        state.objects.get(thief).zone_change_count + 1
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.e9b.thief_grants.is_empty()));
+}
+
+#[test]
+fn consultation_stops_before_searching_or_exiling_the_remaining_reveals() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let mut state = world();
+    let six = (0..6)
+        .map(|_| put(&mut state, P0, "Island", Zone::Library))
+        .collect::<Vec<_>>();
+    let miss = put(&mut state, P0, "Swamp", Zone::Library);
+    let found = put(&mut state, P0, "Lightning Bolt", Zone::Library);
+    let last = put(&mut state, P0, "Mountain", Zone::Library);
+    let source = put(&mut state, P0, "Demonic Consultation", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    let context = stack_context(&mut state, source, StackItemKind::Spell, None, &[]);
+    let named = state.objects.get(found).card_def;
+    let op = standard(EternalOpV1::E7bV1(E7bOpV1::ConsultationV1 { named }));
+    let run = |s: &mut GameState| {
+        late_reads_v1::take();
+        standard_cards_v1::execute(&op, &context, s);
+        let reads = late_reads_v1::take();
+        assert!(reads.is_empty(), "{reads:?}");
+    };
+    for (card, to) in [
+        (six[0], Zone::Exile),
+        (six[5], Zone::Exile),
+        (found, Zone::Hand),
+    ] {
+        let (fits, crossed) = boundary(&state, source, run, moved(card, Zone::Library, to));
+        assert_eq!(fits.players[0].library, [last]);
+        assert_eq!(fits.players[0].hand, [found]);
+        assert_eq!(fits.objects.get(miss).zone, Zone::Exile);
+        assert!(six
+            .iter()
+            .all(|&id| fits.objects.get(id).zone == Zone::Exile));
+        assert_eq!(crossed.objects.get(card).zone, to);
+        assert_eq!(crossed.objects.get(miss).zone, Zone::Library);
+        if card == six[0] {
+            assert_eq!(crossed.objects.get(six[1]).zone, Zone::Library);
+        }
+        if card != found {
+            assert_eq!(crossed.objects.get(found).zone, Zone::Library);
+        }
+    }
+}
+
+#[test]
+fn creeping_chill_stops_on_exile_before_drain() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Creeping Chill", Zone::Graveyard);
+    let context = ctx(&state, source, &[]);
+    let op = standard(EternalOpV1::E7bV1(E7bOpV1::ExileSourceThenDrainV1));
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| standard_cards_v1::execute(&op, &context, s),
+        moved(source, Zone::Graveyard, Zone::Exile),
+    );
+    assert_eq!(fits.players[0].life, state.players[0].life + 3);
+    assert_eq!(fits.players[1].life, state.players[1].life - 3);
+    assert_eq!(crossed.objects.get(source).zone, Zone::Exile);
+    assert_eq!(crossed.players[0].life, state.players[0].life);
+    assert_eq!(crossed.players[1].life, state.players[1].life);
+}
+
+#[test]
+fn master_of_death_stops_at_life_payment_before_returning_to_hand() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Master of Death", Zone::Graveyard);
+    let context = ctx(&state, source, &[]);
+    let op = standard(EternalOpV1::E7bV1(E7bOpV1::MasterOfDeathV1));
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| standard_cards_v1::execute(&op, &context, s),
+        |e| {
+            matches!(
+                e,
+                CommittedEvent::LifeLoss {
+                    player: P0,
+                    amount: 1
+                }
+            )
+        },
+    );
+    assert_eq!(fits.players[0].life, state.players[0].life - 1);
+    assert_eq!(crossed.players[0].life, fits.players[0].life);
+    assert_eq!(fits.objects.get(source).zone, Zone::Hand);
+    assert_eq!(crossed.objects.get(source).zone, Zone::Graveyard);
+}
+
+#[test]
 fn haunting_echoes_stops_in_either_exile_batch_before_shuffling() {
     use crate::environment_randomization_v2::PhysicalOwnerV2;
 
