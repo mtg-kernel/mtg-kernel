@@ -5243,8 +5243,8 @@ fn last_target_before_v1(
 /// targeted card from a graveyard under its caster's control (Reanimate),
 /// as `spell_resolved_return_v1` shows it. A zero-value return can also
 /// fit the response of an opposing Necromancy. Its exact pair decides
-/// the return while retained. A lost target alone cannot displace the
-/// caster, since the trigger could have targeted that other card.
+/// the return while retained. An earlier trigger that made a token
+/// while the spell waited is handled outside the spell path.
 /// Otherwise Animate Dead's return (`animate_dead_return_controller_v1`,
 /// round 9b, item 4): its trigger's controller, with every controller the
 /// evidence leaves possible (rulings 1353-1367). None when no such return is
@@ -5284,26 +5284,18 @@ fn resolving_return_controllers_v1(
             }
             let responses =
                 spell_resolved_return_v1(state, at, receipt, (object, generation), entry, copies)?;
-            let mut possible = vec![receipt.controller];
-            if let Some(owner) = responses.guide {
-                possible.push(owner);
-            }
+            // A landfall that made a token above the waiting spell was
+            // already excluded by spell_resolved_return_v1. An unassigned
+            // Guide or a departed Necromancy cannot supply a later token
+            // for that entry. Preserve a surviving exact Necromancy pair.
             if responses.guide.is_some() || !responses.necromancies.is_empty() {
-                match entry_trigger_return_controllers_v1(state, object, entry, entered_creature) {
-                    Some((bound, true)) => return Some(bound),
-                    Some((candidates, false)) => {
-                        for other in responses.necromancies {
-                            if candidates.contains(&other) && !possible.contains(&other) {
-                                possible.push(other);
-                            }
-                        }
-                    }
-                    // A live responding Necromancy without its pair did
-                    // not make this return.
-                    None => {}
+                if let Some((bound, true)) =
+                    entry_trigger_return_controllers_v1(state, object, entry, entered_creature)
+                {
+                    return Some(bound);
                 }
             }
-            Some(possible)
+            Some(vec![receipt.controller])
         });
     reanimated.or_else(|| {
         animate_dead_return_controller_v1(
@@ -5516,13 +5508,33 @@ fn animate_dead_return_controller_v1(
             let mut possible = vec![controller];
             let responses =
                 completed_responses_v1(state, published, card.0, controller, entry, copies)?;
-            // Only a retained pair can settle the competing trigger here.
-            if responses.guide.is_some() {
-                if let Some((bound, true)) =
-                    entry_trigger_return_controllers_v1(state, card.0, entry, entered_creature)
+            if responses.guide.is_none() && responses.necromancies.is_empty() {
+                return Some(possible);
+            }
+            // The exact pair recorded when Animate Dead attached after
+            // returning this incarnation settles the competing triggers.
+            // A later attachment by itself says nothing about the return.
+            let aura = ObjectLinkV4 {
+                object: receipt.spell,
+                zone_change_count: aura_generation,
+            };
+            if let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, card.0, entry) {
+                let entrant = ObjectLinkV4 {
+                    object: card.0,
+                    zone_change_count: generation,
+                };
+                if state
+                    .eternal_v1
+                    .as_ref()
+                    .is_some_and(|eternal| eternal.e7a.animated.contains(&(aura, entrant)))
                 {
-                    return Some(bound);
+                    return Some(possible);
                 }
+            }
+            if let Some((bound, true)) =
+                entry_trigger_return_controllers_v1(state, card.0, entry, entered_creature)
+            {
+                return Some(bound);
             }
             possible.extend(responses.necromancies);
             if let Some(owner) = responses.guide.filter(|owner| !possible.contains(owner)) {
