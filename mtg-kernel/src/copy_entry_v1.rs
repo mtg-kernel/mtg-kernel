@@ -3484,20 +3484,20 @@ fn springheart_external_insect_credits_v1(
     // Reflection of Kiki-Jiki's ability and Three Steps Ahead's copy mode,
     // receipt-free writers too (round 9 of PR #1173, finding 2): a run their
     // resolution can explain (`receipt_free_copy_definition_v1`) is credited,
-    // each identity once, never one a Chariot already explains.
+    // never one a Chariot already explains, and one set of spent identities
+    // serves both, so no identity is credited twice (round 9b, item 1).
     let receipt_free = receipt_free_copy_opportunities_v1(state, end, controller);
-    let mut used_receipt_free = std::collections::BTreeSet::new();
     for &first in &firsts {
         if chariot_credited.contains(&first) {
             continue;
         }
         let pick = receipt_free.iter().find(|opportunity| {
-            !used_receipt_free.contains(&opportunity.identity)
+            !used_identities.contains(&opportunity.identity)
                 && receipt_free_copy_definition_v1(state, opportunity, first, controller)
                     == Some(insect)
         });
         if let Some(pick) = pick {
-            used_receipt_free.insert(pick.identity);
+            used_identities.insert(pick.identity);
             chariot_credited.insert(first);
         }
     }
@@ -5122,8 +5122,10 @@ fn last_target_before_v1(
 /// registered route returns its targeted card from a graveyard under its
 /// caster's control (Reanimate), still on the stack at its cast generation
 /// there, whose final target names the card's graveyard incarnation just
-/// before the entry. That spell's controller; None when no such resolution
-/// is shown, and the entry row's own `controller_before` stands.
+/// before the entry. That spell's controller. Otherwise Animate Dead's
+/// return (`animate_dead_return_controller_v1`, round 9b, item 4). None when
+/// no such return is shown, and the entry row's own `controller_before`
+/// stands.
 fn resolving_return_controller_v1(
     state: &GameState,
     object: ObjectId,
@@ -5132,7 +5134,7 @@ fn resolving_return_controller_v1(
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
         return None;
     };
-    state
+    let reanimated = state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
@@ -5158,6 +5160,71 @@ fn resolving_return_controller_v1(
                 && last_target_before_v1(state, receipt.stack_item_id, entry)
                     == Some((object, generation)))
             .then_some(receipt.controller)
+        });
+    reanimated.or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry))
+}
+
+/// Animate Dead's return of `card` (its graveyard incarnation) at the entry
+/// row `entry` (round 9b of PR #1173, item 4): its trigger puts the card
+/// onto the battlefield under the trigger's controller
+/// (`eternal_legacy_e7a_v1`, `AnimateDeadReturnV1`). Shown by a published
+/// cast whose checked printing is Animate Dead and whose final target before
+/// the Aura's entry names that incarnation; the Aura's first move after the
+/// publication, from the stack to the battlefield; and its trigger's
+/// copy-producer publication after that entry, with that entry as its
+/// evidence and that Aura incarnation as its source, before the card's
+/// entry. That trigger's controller; None otherwise.
+fn animate_dead_return_controller_v1(
+    state: &GameState,
+    card: (ObjectId, u32),
+    entry: usize,
+) -> Option<PlayerId> {
+    let animate = card_id_by_name("Animate Dead")?;
+    let history = &state.engine.event_history;
+    history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(at, _)| *at < entry)
+        .find_map(|(at, event)| {
+            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return None;
+            };
+            let owner = state.objects.try_get(receipt.spell)?.owner;
+            if crate::cast_identity_v1::checked_printing(state, at, receipt, owner)
+                != Ok(Some(animate))
+            {
+                return None;
+            }
+            let aura_entry = (at + 1..entry).find(|&i| {
+                matches!(history.get(i), Some(event::CommittedEvent::ZoneChange { object, .. })
+                    if *object == receipt.spell)
+            })?;
+            if !matches!(
+                history.get(aura_entry),
+                Some(event::CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    to: Zone::Battlefield,
+                    ..
+                })
+            ) || last_target_before_v1(state, receipt.stack_item_id, aura_entry) != Some(card)
+            {
+                return None;
+            }
+            let (_, aura_generation) = zone_and_zcc_at(state, receipt.spell, aura_entry)?;
+            history
+                .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
+                .take_while(|(position, _)| *position < entry)
+                .find_map(|(position, published)| match published {
+                    event::CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+                        if position > aura_entry
+                            && publication.kind == StackItemKind::TriggeredAbility
+                            && publication.evidence_at == aura_entry
+                            && publication.source.source == receipt.spell
+                            && publication.source.zone_change_count == aura_generation =>
+                    {
+                        Some(publication.source.controller)
+                    }
+                    _ => None,
+                })
         })
 }
 
@@ -5265,9 +5332,10 @@ fn reflection_definition_v1(card_def: u16) -> bool {
         .is_some_and(|face| face.name == "Reflection of Kiki-Jiki")
 }
 
-/// A possible receipt-free token copy of Reflection of Kiki-Jiki's ability
-/// or of Three Steps Ahead's copy mode for one controller (round 9 of PR
-/// #1173, finding 2), from recorded evidence only: the identity, its final
+/// A possible receipt-free token copy for one controller (round 9 of PR
+/// #1173, finding 2, and round 9b, items 1 and 3) by Reflection of
+/// Kiki-Jiki's ability, Three Steps Ahead's copy mode or Blue Sun's Twilight
+/// at X five or more, from recorded evidence only: the identity, its final
 /// copy target's incarnation, the rows marking targets under it (first and
 /// last), and where a creation it explains may lie (after `opens`, before
 /// `closes`).
@@ -5280,26 +5348,35 @@ struct ReceiptFreeCopyV1 {
 }
 
 /// The receipt-free copy opportunities of `controller` before `end`
-/// (`ReceiptFreeCopyV1`). Both writers copy their target's live copiable
+/// (`ReceiptFreeCopyV1`). These writers copy their target's live copiable
 /// values as they resolve, through `standard_cards_v1::try_create_token_copy`
 /// or `eternal_cube_c8b_v1::create_token_copy` without a receipt, so no
 /// record links a creation to them (#1166); each is a bounded possibility.
 ///
-/// Three Steps Ahead: a cast `controller` published whose checked printing
-/// is Three Steps Ahead, its last `Targeted` row naming a permanent on the
-/// battlefield at that row's generation (the copy mode's target; the
-/// counter mode targets a spell on the stack), by `controller`; it explains
-/// creations while the spell is still on the stack at its cast generation
-/// (from its publication to its first move off the stack).
+/// Spells (Three Steps Ahead, Blue Sun's Twilight): a cast `controller`
+/// published whose checked printing is one of them. `engine::finalize_cast`
+/// logs the original target rows before the publication; exactly one of them
+/// names a permanent on the battlefield at its generation (the copy target;
+/// Three Steps Ahead's counter target is a spell, logged before it), by
+/// `controller`. The final copy target is the last row of the identity that
+/// names a battlefield permanent while the spell is on the stack (a later
+/// redirect may be anyone's). It explains creations while the spell is on
+/// the stack at its cast generation (from its publication to its first move
+/// off the stack). Blue Sun's Twilight copies only at X five or more and no
+/// row records X: a cast still on the stack or resolving with a known lower
+/// X explains nothing, and an unrecorded X is a possibility.
 ///
-/// Reflection of Kiki-Jiki: a `Targeted` row of `controller` whose identity
-/// is no published cast, a possible allocated identity owning no other live
-/// or archived record, its final target another permanent on the battlefield
-/// at the marked generation, with a `Tap` row of a Reflection of Kiki-Jiki
-/// (Fable of the Mirror-Breaker transformed, on the battlefield there and
-/// possibly `controller`'s) in the same step, each tap used once; it explains
-/// creations after both rows in that step (the ability resolves before the
-/// step ends).
+/// Reflection of Kiki-Jiki: an activation pays its {T} before its targets
+/// are logged (`engine.rs`: the cost payment, then
+/// `log_final_targeting_events`). Each `Tap` row of a Reflection (Fable of
+/// the Mirror-Breaker transformed, on the battlefield at that incarnation and
+/// possibly `controller`'s) is bound to the first `Targeted` row after it in
+/// the same step, with no other Reflection tap between: that row's identity
+/// is no published cast, a possible allocated identity owning no other
+/// record, marked last there, by `controller`, naming another permanent on
+/// the battlefield. An earlier target row is never bound to a later tap, and
+/// each tap and identity is used once. It explains creations after that row
+/// in the step (the ability resolves before the step ends).
 fn receipt_free_copy_opportunities_v1(
     state: &GameState,
     end: usize,
@@ -5317,15 +5394,10 @@ fn receipt_free_copy_opportunities_v1(
                 | event::CommittedEvent::BeginningEndStep { .. }
         )
     };
-    let step_of = |at: usize| {
-        let start = (0..at)
-            .rev()
+    let step_end = |at: usize| {
+        (at + 1..end)
             .find(|&i| row(i).is_some_and(boundary))
-            .map_or(0, |i| i + 1);
-        let stop = (at + 1..end)
-            .find(|&i| row(i).is_some_and(boundary))
-            .unwrap_or(end);
-        (start, stop)
+            .unwrap_or(end)
     };
     let marks = |identity: StackItemId| {
         let rows: Vec<usize> = (0..end)
@@ -5336,8 +5408,39 @@ fn receipt_free_copy_opportunities_v1(
             .collect();
         Some((*rows.first()?, *rows.last()?))
     };
+    // The battlefield target a row of `identity` at `at` names, if any.
+    let copy_target = |at: usize, identity: StackItemId| match row(at) {
+        Some(event::CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+        }) if *targeting_stack_item == identity
+            && zone_and_zcc_at(state, *target, at)
+                == Some((battlefield, *target_zone_change_count)) =>
+        {
+            Some((
+                ObjectLinkV4 {
+                    object: *target,
+                    zone_change_count: *target_zone_change_count,
+                },
+                *targeting_controller,
+            ))
+        }
+        _ => None,
+    };
+    let is_reflection = |object: ObjectId| {
+        state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| reflection_definition_v1(live.card_def))
+    };
+    let copying = [
+        card_id_by_name("Three Steps Ahead"),
+        card_id_by_name("Blue Sun's Twilight"),
+    ];
+    let blue_sun = card_id_by_name("Blue Sun's Twilight");
     let mut opportunities = Vec::new();
-    let steps = card_id_by_name("Three Steps Ahead");
     let mut published = std::collections::BTreeSet::new();
     for (at, event) in history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
@@ -5347,13 +5450,50 @@ fn receipt_free_copy_opportunities_v1(
             continue;
         };
         published.insert(receipt.stack_item_id);
-        if steps.is_none()
-            || receipt.controller != controller
-            || state.objects.try_get(receipt.spell).is_none_or(|spell| {
-                crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
-                    != Ok(steps)
-            })
+        let Some(printing) = state.objects.try_get(receipt.spell).and_then(|spell| {
+            crate::cast_identity_v1::checked_printing(state, at, receipt, spell.owner)
+                .ok()
+                .flatten()
+        }) else {
+            continue;
+        };
+        if receipt.controller != controller || !copying.contains(&Some(printing)) {
+            continue;
+        }
+        if Some(printing) == blue_sun
+            && state
+                .stack
+                .iter()
+                .chain(
+                    state
+                        .engine
+                        .pending_effect
+                        .as_ref()
+                        .map(|pending| &pending.resolving_item),
+                )
+                .find(|item| item.v4.stack_item_id == receipt.stack_item_id)
+                .is_some_and(|item| item.v4.x_value < 5)
         {
+            continue;
+        }
+        let identity = receipt.stack_item_id;
+        let start = history[..at]
+            .iter()
+            .rposition(|previous| {
+                matches!(
+                    previous,
+                    event::CommittedEvent::SpellCast { .. }
+                        | event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                )
+            })
+            .map_or(0, |previous| previous + 1);
+        let originals: Vec<(ObjectLinkV4, PlayerId)> = (start..at)
+            .filter_map(|i| copy_target(i, identity))
+            .collect();
+        let [(_, original_controller)] = originals.as_slice() else {
+            continue;
+        };
+        if *original_controller != controller {
             continue;
         }
         let closes = (at + 1..end)
@@ -5362,92 +5502,78 @@ fn receipt_free_copy_opportunities_v1(
                     if *object == receipt.spell)
             })
             .unwrap_or(end);
-        let Some(marked) = marks(receipt.stack_item_id) else {
+        let (Some(marked), Some((target, _))) = (
+            marks(identity),
+            (start..closes).rev().find_map(|i| copy_target(i, identity)),
+        ) else {
             continue;
         };
-        let Some(event::CommittedEvent::Targeted {
+        opportunities.push(ReceiptFreeCopyV1 {
+            identity,
             target,
-            target_zone_change_count,
-            targeting_controller,
-            ..
-        }) = row(marked.1)
+            marked,
+            opens: at,
+            closes,
+        });
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for tap in 0..end {
+        let Some(event::CommittedEvent::Tap { object: reflection }) = row(tap) else {
+            continue;
+        };
+        let Some((zone, generation)) = zone_and_zcc_at(state, *reflection, tap) else {
+            continue;
+        };
+        if zone != battlefield
+            || !is_reflection(*reflection)
+            || !may_control_at_v1(state, (*reflection, generation), tap, controller, None)
+        {
+            continue;
+        }
+        let stop = step_end(tap);
+        let Some(marker) = (tap + 1..stop)
+            .find(|&i| matches!(row(i), Some(event::CommittedEvent::Targeted { .. })))
         else {
             continue;
         };
-        if *targeting_controller == controller
-            && marked.1 < closes
-            && zone_and_zcc_at(state, *target, marked.1)
-                == Some((battlefield, *target_zone_change_count))
-        {
-            opportunities.push(ReceiptFreeCopyV1 {
-                identity: receipt.stack_item_id,
-                target: ObjectLinkV4 {
-                    object: *target,
-                    zone_change_count: *target_zone_change_count,
-                },
-                marked,
-                opens: at,
-                closes,
-            });
+        if (tap + 1..marker).any(|i| {
+            matches!(row(i), Some(event::CommittedEvent::Tap { object }) if is_reflection(*object))
+        }) {
+            continue;
         }
-    }
-    let mut used_taps = std::collections::BTreeSet::new();
-    for marker in 0..end {
         let Some(event::CommittedEvent::Targeted {
-            target,
-            target_zone_change_count,
-            targeting_stack_item,
-            targeting_controller,
+            targeting_stack_item: identity,
+            ..
         }) = row(marker)
         else {
             continue;
         };
-        let Some(marked) = marks(*targeting_stack_item) else {
+        let Some((target, marker_controller)) = copy_target(marker, *identity) else {
             continue;
         };
-        if *targeting_controller != controller
+        let Some(marked) = marks(*identity) else {
+            continue;
+        };
+        // Every row of the identity lies in this activation: none before
+        // its tap, the last at the bound row.
+        if marker_controller != controller
+            || marked.0 < tap
             || marked.1 != marker
-            || published.contains(targeting_stack_item)
-            || zone_and_zcc_at(state, *target, marker)
-                != Some((battlefield, *target_zone_change_count))
-            || !stack_item_in_bounds(state, *targeting_stack_item, None)
+            || target.object == *reflection
+            || published.contains(identity)
+            || !stack_item_in_bounds(state, *identity, None)
             || history
                 .iter()
-                .any(|event| event_uses_stack_item(event, *targeting_stack_item, true))
+                .any(|event| event_uses_stack_item(event, *identity, true))
+            || !used.insert(*identity)
         {
             continue;
         }
-        let (start, stop) = step_of(marker);
-        let tap = (start..stop).find(|&at| {
-            !used_taps.contains(&at)
-                && matches!(row(at), Some(event::CommittedEvent::Tap { object })
-                if *object != *target
-                    && state.objects.try_get(*object).is_some_and(|live| {
-                        reflection_definition_v1(live.card_def)
-                    })
-                    && zone_and_zcc_at(state, *object, at).is_some_and(|(zone, generation)| {
-                        zone == battlefield
-                            && may_control_at_v1(
-                                state,
-                                (*object, generation),
-                                at,
-                                controller,
-                                None,
-                            )
-                    }))
-        });
-        let Some(tap) = tap else {
-            continue;
-        };
-        used_taps.insert(tap);
         opportunities.push(ReceiptFreeCopyV1 {
-            identity: *targeting_stack_item,
-            target: ObjectLinkV4 {
-                object: *target,
-                zone_change_count: *target_zone_change_count,
-            },
+            identity: *identity,
+            target,
             marked,
-            opens: tap.max(marker),
+            opens: marker,
             closes: stop,
         });
     }
@@ -5457,10 +5583,11 @@ fn receipt_free_copy_opportunities_v1(
 /// The definition the target of `opportunity` has just before the creation
 /// at `first`, when that opportunity can explain it: `first` within its
 /// window, after its last target row, the target there at the marked
-/// generation and possibly `controller`'s just before (both writers recheck
-/// the target as they resolve). A token's definition then
-/// (`token_def_at_v1`); a nontoken permanent's live definition while that
-/// incarnation remains, else the one it entered as. None otherwise.
+/// generation and possibly `controller`'s just before (each writer rechecks
+/// its target as it resolves). A token's definition then
+/// (`token_def_at_v1`); a nontoken permanent's, by that incarnation's own
+/// records then (`incarnation_def_at_v1`, round 9b, item 2), never its live
+/// or later definition. None otherwise.
 fn receipt_free_copy_definition_v1(
     state: &GameState,
     opportunity: &ReceiptFreeCopyV1,
@@ -5483,15 +5610,122 @@ fn receipt_free_copy_definition_v1(
     if !explains {
         return None;
     }
-    let live = state.objects.try_get(target.object)?;
-    if live.v4.is_token {
-        return token_def_at_v1(state, target.object, first);
-    }
-    if live.zone == Zone::Battlefield && live.zone_change_count == target.zone_change_count {
-        Some(live.card_def)
+    if state.objects.try_get(target.object)?.v4.is_token {
+        token_def_at_v1(state, target.object, first)
     } else {
-        entering_definition_v1(state, target)
+        incarnation_def_at_v1(state, target, first)
     }
+}
+
+/// The definition the nontoken permanent incarnation `link` had just before
+/// `at`, by its own records (round 9b of PR #1173, item 2), never a later or
+/// borrowed one: the latest copy record on that incarnation since it entered
+/// that still applies there (a Saheeli application that turn and an Absorbing
+/// Man application before its expiry, each checked directly; an entry
+/// application, checked by `entry_application_direct_v1`, lasting the
+/// incarnation; a Phyrexian Metamorph's copy as it entered); else the
+/// definition it entered as (`entering_definition_v1`: its cast or physical
+/// printing). None when the applicable record fails its check.
+fn incarnation_def_at_v1(state: &GameState, link: ObjectLinkV4, at: usize) -> Option<u16> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let history = &state.engine.event_history;
+    let at = at.min(history.len());
+    let entered = (0..at)
+        .rev()
+        .find(|&i| {
+            matches!(
+                history.get(i),
+                Some(event::CommittedEvent::ZoneChange {
+                    object,
+                    to: Zone::Battlefield,
+                    ..
+                }) if *object == link.object
+            ) && zone_and_zcc_at(state, link.object, i)
+                == Some((Zone::Battlefield, link.zone_change_count))
+        })
+        .unwrap_or(0);
+    for i in (entered..at).rev() {
+        match history.get(i) {
+            Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) => {
+                match journal.as_ref() {
+                    ProvenanceV1::SaheeliApplied {
+                        source,
+                        stack_item,
+                        host,
+                        model,
+                        values,
+                    } if *host == link => {
+                        if (i + 1..at).any(|k| {
+                            matches!(
+                                history.get(k),
+                                Some(event::CommittedEvent::UpkeepBegan { .. })
+                            )
+                        }) {
+                            continue;
+                        }
+                        let agrees = saheeli_application_direct_v1(
+                            state,
+                            i,
+                            *source,
+                            *stack_item,
+                            *host,
+                            *model,
+                            values,
+                        ) && link_could_have_card_def(state, *model, values.card_def);
+                        return agrees.then_some(values.card_def);
+                    }
+                    ProvenanceV1::EntryCopyApplied {
+                        host,
+                        donor,
+                        values,
+                    } if *host == link => {
+                        return entry_application_direct_v1(state, i, *host, *donor, values)
+                            .map(|_| values.card_def);
+                    }
+                    ProvenanceV1::AbsorbingCopyApplied {
+                        host,
+                        donor,
+                        until_turn_of,
+                        card_def,
+                        face_index,
+                        stack_item,
+                        ..
+                    } if *host == link => {
+                        if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
+                            continue;
+                        }
+                        let agrees = absorbing_application_direct_v1(
+                            state,
+                            i,
+                            *host,
+                            *donor,
+                            *until_turn_of,
+                            *card_def,
+                            *face_index,
+                            *stack_item,
+                        ) && link_could_have_card_def(state, *donor, *card_def);
+                        return agrees.then_some(*card_def);
+                    }
+                    _ => {}
+                }
+            }
+            Some(event::CommittedEvent::MeddlingMageEntryV1 { journal }) => {
+                if let JournalV1::MetamorphCopied { entrant, copy, .. } = journal.as_ref() {
+                    if entrant.source == link.object
+                        && entrant.zone_change_count == link.zone_change_count
+                    {
+                        return Some(
+                            copy.values
+                                .as_ref()
+                                .map_or(copy.copied.card_def, |values| values.card_def),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entering_definition_v1(state, link)
 }
 
 /// Whether a copy record before `before` gives `definition` the creature
