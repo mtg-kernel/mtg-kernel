@@ -2853,11 +2853,22 @@ fn reanimated_metamorph_chooses_painter_color_before_lethal_life_loss_both_seats
 
 #[test]
 fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
+    // The debug build overflows libtest's default stack during this paid
+    // copy and restore sequence, even with separate snapshot helpers.
+    let worker = std::thread::Builder::new()
+        .name("meddling-mage-metamorph".into())
+        .stack_size(8 << 20)
+        .spawn(check_paid_metamorph_mage_entry)
+        .expect("spawn paid copy fixture");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn check_paid_metamorph_mage_entry() {
     use mtg_kernel::card_def::CardType;
     use mtg_kernel::event::CommittedEvent;
 
-    // Keep the Dress Down branch and the two snapshot decodes in separate
-    // frames. Their GameState temporaries overflow a debug test thread together.
     fn check_suppressed(state: &GameState, actor: PlayerId, metamorph: ObjectId) {
         let mut suppressed = state.clone();
         let dress = put(&mut suppressed, actor, "Dress Down", Zone::Hand);
