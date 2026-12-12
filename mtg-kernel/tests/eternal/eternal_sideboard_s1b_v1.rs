@@ -4000,9 +4000,16 @@ mod anonymous_metamorph {
         assert_copy_restore_refused(changed, Action::Pass);
     }
 
-    #[test]
     #[cfg(feature = "eternal-anonymous-copy-fixtures")]
-    fn chariot_copy_of_nantukos_anonymous_token_still_pays_an_artifact_cost() {
+    fn anonymous_tokens(state: &GameState) -> Vec<ObjectId> {
+        named(state, P0, "Nameless Metamorph Copy")
+            .into_iter()
+            .filter(|&obj| state.objects.get(obj).v4.is_token)
+            .collect()
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn nantuko_copy() -> (GameState, ObjectId, ObjectId, ObjectId) {
         let (mut state, metamorph, image) = physical_anonymous_copies();
         let nantuko = put(&mut state, P0, "Springheart Nantuko", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::G], 1);
@@ -4012,16 +4019,15 @@ mod anonymous_metamorph {
         let land = put(&mut state, P0, "Forest", Zone::Hand);
         act(&mut state, Action::PlayLand(land));
         settle_option(&mut state, 0);
-        let tokens = |s: &GameState| {
-            named(s, P0, "Nameless Metamorph Copy")
-                .into_iter()
-                .filter(|&obj| s.objects.get(obj).v4.is_token)
-                .collect::<Vec<_>>()
-        };
-        let first = tokens(&state);
-        assert_eq!(first.len(), 1);
-        let donor = first[0];
+        let [donor]: [ObjectId; 1] = anonymous_tokens(&state).try_into().unwrap();
         assert!(engine::object_has_type(&state, donor, CardType::Artifact));
+        (state, metamorph, image, donor)
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_copy_of_nantukos_anonymous_token_still_pays_an_artifact_cost() {
+        let (mut state, metamorph, image, donor) = nantuko_copy();
         let (chariot, _) = crew_chariot_on_next_turn(&mut state);
         attack_with(&mut state, vec![chariot], |_, decision| match decision {
             Decision::ChooseTargets {
@@ -4037,7 +4043,7 @@ mod anonymous_metamorph {
             _ => None,
         });
         let mut state = roundtrip_snapshot(&state);
-        let after = tokens(&state);
+        let after = anonymous_tokens(&state);
         assert_eq!(after.len(), 2);
         let second = *after.iter().find(|&&obj| obj != donor).unwrap();
         for &obj in &after {
@@ -4055,7 +4061,214 @@ mod anonymous_metamorph {
         );
         act(&mut state, Action::ChooseCostTarget(second));
         settled(&mut state);
-        assert_eq!(tokens(&state), first);
+        assert_eq!(anonymous_tokens(&state), [donor]);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn only_physical_anonymous_copies_are_exiled_by_will_or_voidwalker() {
+        use mtg_kernel::eternal_e9b_v1::has_void_counter;
+        use mtg_kernel::event::CommittedEvent;
+
+        for void in [false, true] {
+            let (mut state, metamorph, image, token) = nantuko_copy();
+            if void {
+                put(&mut state, P1, "Dauthi Voidwalker", Zone::Battlefield);
+            } else {
+                let will = put(&mut state, P0, "Yawgmoth's Will", Zone::Hand);
+                pool(&mut state, P0, &[ManaColor::B], 2);
+                cast(&mut state, will, &[]);
+                settled(&mut state);
+            }
+            // Destroy the token first, while the otherwise identical physical
+            // copy and its attached Nantuko are both still on the battlefield.
+            for (target, destination) in [(token, Zone::Graveyard), (metamorph, Zone::Exile)] {
+                let spell = put(&mut state, P0, "Disenchant", Zone::Hand);
+                pool(&mut state, P0, &[ManaColor::W], 1);
+                cast(&mut state, spell, &[Target::Object(target)]);
+                settled(&mut state);
+                assert!(state
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(|event| matches!(event,
+                    CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to, .. }
+                    if *object == target && *to == destination)));
+                assert_eq!(
+                    has_void_counter(&state, target),
+                    void && target == metamorph
+                );
+                assert!(!state
+                    .descended_v1
+                    .is_some_and(|d| d.turn.turn == state.turn && d.players[P0.index()]));
+            }
+            let state = roundtrip_snapshot(&state);
+            assert_eq!(zone(&state, metamorph), Zone::Exile);
+            assert_eq!(
+                state.objects.get(metamorph).card_def,
+                id("Phyrexian Metamorph")
+            );
+            assert_eq!(has_void_counter(&state, metamorph), void);
+            assert_anonymous(&state, image);
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "eternal-anonymous-copy-fixtures",
+        feature = "popular-202612-fixtures"
+    ))]
+    fn ketramose_sees_the_exiled_anonymous_card_but_not_its_token() {
+        let (mut state, metamorph, _, token) = nantuko_copy();
+        put(&mut state, P0, "Ketramose, the New Dawn", Zone::Battlefield);
+        for (target, draws) in [(token, 0), (metamorph, 1)] {
+            let swords = put(&mut state, P0, "Swords to Plowshares", Zone::Hand);
+            let library = state.players[0].library.len();
+            let life = state.players[0].life;
+            let power = engine::effective_power(&state, target);
+            pool(&mut state, P0, &[ManaColor::W], 0);
+            cast(&mut state, swords, &[Target::Object(target)]);
+            settled(&mut state);
+            assert_eq!(state.players[0].library.len(), library - draws);
+            assert_eq!(state.players[0].life, life + power - draws as i32);
+        }
+        assert_eq!(zone(&state, metamorph), Zone::Exile);
+        assert_eq!(
+            state.objects.get(metamorph).card_def,
+            id("Phyrexian Metamorph")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn physical_anonymous_copies_die_in_owner_chosen_order_and_count_for_descend() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        state.engine.runtime_rules = engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+        let pyroclasm = put(&mut state, P0, "Pyroclasm", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 1);
+        cast(&mut state, pyroclasm, &[]);
+
+        let order = settle(&mut state).expect("order both physical cards after lethal damage");
+        assert!(matches!(&order, Decision::ChooseEffectTargets {
+            player: P0, min_targets: 2, max_targets: 2, can_finish: false, legal_targets, ..
+        } if legal_targets.len() == 2
+            && legal_targets.contains(&Target::Object(metamorph))
+            && legal_targets.contains(&Target::Object(image))));
+        assert!(!state.descended_v1.is_some_and(|d| d.players[P0.index()]));
+        let mut restored = roundtrip_snapshot(&state);
+        assert_eq!(next(&mut restored), order);
+        for branch in [&mut state, &mut restored] {
+            // Put Image below Metamorph, reversing their battlefield order.
+            act(branch, Action::ChooseEffectTarget(Target::Object(image)));
+            settled(branch);
+            assert_eq!(branch.players[0].graveyard, [pyroclasm, image, metamorph]);
+            for (card, name) in [
+                (image, "Phantasmal Image"),
+                (metamorph, "Phyrexian Metamorph"),
+            ] {
+                assert_eq!(zone(branch, card), Zone::Graveyard);
+                assert_eq!(branch.objects.get(card).card_def, id(name));
+            }
+            let descended = branch.descended_v1.expect("permanent cards died");
+            assert_eq!(descended.turn.active_player, P0);
+            assert_eq!(descended.turn.turn, branch.turn);
+            assert!(descended.players[P0.index()]);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn absorbing_man_copying_a_nameless_metamorph_can_pay_bargain() {
+        let (mut state, metamorph, _) = physical_anonymous_copies();
+        let man = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
+        let turn = state.turn;
+        pass_until(&mut state, |s| {
+            s.turn > turn && s.active_player == P0 && s.step == Step::Main1
+        });
+        settle_target(&mut state, Target::Object(metamorph));
+
+        let mut state = roundtrip_snapshot(&state);
+        assert_eq!(
+            state.objects.get(man).card_def,
+            id("Nameless Metamorph Copy")
+        );
+        assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+        assert!(!state.objects.get(man).v4.is_token);
+        assert!(engine::object_has_type(&state, man, CardType::Artifact));
+
+        let beseech = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B; 3], 1);
+        cast(&mut state, beseech, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut state, Action::ChooseEffectOption(1));
+        assert!(
+            matches!(next(&mut state), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&man))
+        );
+        act(&mut state, Action::ChooseCostTarget(man));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(zone(&state, beseech), Zone::Stack);
+        assert_eq!(zone(&state, man), Zone::Graveyard);
+        assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        settle_first(&mut state);
+        assert_eq!(zone(&state, beseech), Zone::Graveyard);
+        assert_anonymous(&state, metamorph);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn saheeli_anonymous_vaultborn_token_can_pay_bargain_after_restore() {
+        let (mut state, metamorph, image) = physical_anonymous_copies();
+        let tyrant = put(&mut state, P0, "Vaultborn Tyrant", Zone::Battlefield);
+        let grasp = put(&mut state, P0, "Infernal Grasp", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 1);
+        cast(&mut state, grasp, &[Target::Object(tyrant)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, tyrant), Zone::Graveyard);
+        let [token]: [ObjectId; 1] = named(&state, P0, "Vaultborn Tyrant").try_into().unwrap();
+        assert!(state.objects.get(token).v4.is_token);
+        assert!(engine::object_has_type(&state, token, CardType::Artifact));
+
+        let saheeli = put(&mut state, P0, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U; 2], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        activate(
+            &mut state,
+            saheeli,
+            0,
+            &[Target::Object(token), Target::Object(metamorph)],
+        );
+        settled(&mut state);
+
+        let beseech = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B; 3], 1);
+        cast(&mut state, beseech, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut state, Action::ChooseEffectOption(1));
+        let mut restored = roundtrip_snapshot(&state);
+        for branch in [&mut state, &mut restored] {
+            assert_eq!(
+                branch.objects.get(token).card_def,
+                id("Nameless Metamorph Copy")
+            );
+            assert!(branch.objects.get(token).v4.is_token);
+            assert!(
+                matches!(next(branch), Decision::ChooseCostTargets { candidates, .. }
+                if [token, metamorph, image].iter().all(|id| candidates.contains(id)))
+            );
+            act(branch, Action::ChooseCostTarget(token));
+            next(branch);
+            assert_ne!(zone(branch, token), Zone::Battlefield);
+            assert_anonymous(branch, metamorph);
+            assert_anonymous(branch, image);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
     }
 
     #[test]
@@ -4092,6 +4305,7 @@ mod anonymous_metamorph {
 
         // The donor for Reanimate is now the face-up Image. The original
         // manifest still cannot be chosen directly by a noncast Metamorph.
+        let mascot = put(&mut state, P0, "Spirit Mascot", Zone::Battlefield);
         let reanimate = put(&mut state, P0, "Reanimate", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::B], 0);
         cast(&mut state, reanimate, &[Target::Object(copy)]);
@@ -4106,6 +4320,7 @@ mod anonymous_metamorph {
         );
         settled(&mut state);
         let mut state = roundtrip_snapshot(&state);
+        assert_eq!(state.objects.get(mascot).counters.plus1_plus1, 1);
         assert_anonymous(&state, copy);
         assert!(engine::has_effective_subtype(
             &state,
