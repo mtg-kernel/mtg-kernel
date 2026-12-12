@@ -1138,6 +1138,7 @@ pub(crate) fn validate_ability_countered_receipt(
                         )
                 })
                 && object_was_link_on_battlefield_prior_to(state, link, at)
+                && springheart_counter_witnessed_v1(state, at, producer)
         }
         CounteredAbilityKindV1::LandAnimate { host } => {
             let has_animate = |card_def: u16| -> bool {
@@ -2392,7 +2393,7 @@ fn validate_absorbing_provenance(
     // Casts published before its first target or after it resolved are
     // ordered by their history positions alone, and none shares its
     // identity (`stack_item_collides_in_history`).
-    if !donor_def_and_face_match(state, donor, at, card_def, face_index, depth + 1) {
+    if !donor_def_and_face_match(state, donor, at, card_def, face_index, None, depth + 1) {
         return false;
     }
     authenticated_mods_for_link(state, donor, at, depth + 1)
@@ -2430,7 +2431,7 @@ pub(crate) fn absorbing_form_at_payment(
 ) -> bool {
     before <= state.engine.event_history.len()
         && has_unexpired_absorbing_before(state, host, before)
-        && donor_def_and_face_match(state, host, before, card_def, 0, 0)
+        && donor_def_and_face_match(state, host, before, card_def, 0, None, 0)
 }
 
 /// A token can have a printed card's definition. Its creation still
@@ -2451,12 +2452,102 @@ fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
             _ => false,
         })
 }
+
+/// Aegis writes both definitions for the exact host incarnation. Its
+/// attachment record ends when it falls off, but the definitions survive.
+/// Check that the source and an eligible exiled card could supply the
+/// borrowed face by the copy. The history has no equip-resolution row.
+fn aegis_definition_at_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    original: u16,
+    borrowed: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    let Some(def) = CARD_DEFS.get(usize::from(borrowed)) else {
+        return false;
+    };
+    let recorded = |id| {
+        crate::standard_cards_v1::had_card_def(state, donor.object, donor.zone_change_count, id)
+    };
+    if !recorded(original)
+        || !recorded(borrowed)
+        || !(def.has_type(crate::card_def::CardType::Creature)
+            || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
+    {
+        return false;
+    }
+    let Some(equipment) = card_id_by_name("Assimilation Aegis") else {
+        return false;
+    };
+    // Check the Equipment at the copy, including after it has left play
+    // in the save. An Aegis arriving only later cannot explain this copy.
+    let source = |object| {
+        let (Zone::Battlefield, generation) = zone_and_zcc_before(state, object, at)? else {
+            return None;
+        };
+        (object != donor.object
+            && incarnation_had_card_def_v1(state, object, generation, equipment))
+        .then_some(ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        })
+    };
+    let history = &state.engine.event_history[..at];
+    if face != 0
+        && history[since..].iter().rev().find_map(|event| match event {
+            CommittedEvent::Transformed { object, face_index } if *object == donor.object => {
+                Some(*face_index)
+            }
+            _ => None,
+        }) != Some(face)
+    {
+        return false;
+    }
+    history.iter().enumerate().any(|(i, event)| {
+        let CommittedEvent::ZoneChange {
+            object,
+            to: Zone::Exile,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let Some(card) = state.objects.try_get(*object) else {
+            return false;
+        };
+        if card.v4.is_token || physical_printing_v1(state, *object) != Some(borrowed) {
+            return false;
+        }
+        let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
+            return false;
+        };
+        let eligible = |aegis: ObjectId| {
+            source(aegis).filter(|link| {
+                zone_and_zcc_before(state, aegis, i)
+                    == Some((Zone::Battlefield, link.zone_change_count))
+            })
+        };
+        if card.zone == Zone::Exile && card.zone_change_count == generation {
+            return card
+                .v4
+                .exiled_by
+                .is_some_and(|link| eligible(link.object) == Some(link));
+        }
+        // Leaving exile clears exiled_by, so only the interval survives.
+        state.objects.iter().any(|(id, _)| eligible(id).is_some())
+    })
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
     at: usize,
     card_def: u16,
     face_index: u8,
+    prototyped: Option<bool>,
     depth: u8,
 ) -> bool {
     if depth > 8 || face_index > 1 {
@@ -2530,8 +2621,9 @@ fn donor_def_and_face_match(
             && face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
                 == Some(face_index);
     }
-    // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
-    // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy.
+    // A receiver that captured prototype status also witnesses this
+    // entry copy after its donor leaves. The intervening Saheeli and
+    // Absorbing Man layers have their own branches above.
     let entry = history.iter().enumerate().rev().find_map(|(i, ev)| {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             return None;
@@ -2541,23 +2633,18 @@ fn donor_def_and_face_match(
         };
         (*host == donor).then_some((i, values))
     });
-    if let Some((entry_at, entry_values)) = entry {
-        if entry_values.card_def != card_def
-            || face_after_transforms_between(
-                state,
-                donor.object,
-                entry_values.face_index,
-                entry_at + 1,
-                at,
-            ) != Some(face_index)
-        {
-            return false;
-        }
-    } else if crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
+    if entry
+        .is_some_and(|(_, values)| prototyped.is_some_and(|expected| expected != values.prototyped))
+    {
+        return false;
+    }
+    if entry.is_none()
+        && crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
         && !anonymous_origin_at_entry(state, donor, card_def, at)
     {
         return false;
     }
+    let mut origin = entry;
     if live.v4.is_token {
         // A receipt is found by its token's object over the complete
         // history (`token_copy_receipt_of_v1`). One naming the object under
@@ -2605,20 +2692,26 @@ fn donor_def_and_face_match(
                         return false;
                     }
                 }
-                None => {
-                    if tok_values.card_def != card_def
-                        || face_after_transforms_between(
-                            state,
-                            donor.object,
-                            tok_values.face_index,
-                            tok_create_at + 1,
-                            at,
-                        ) != Some(face_index)
-                    {
-                        return false;
-                    }
-                }
+                None => origin = Some((tok_create_at, tok_values)),
             }
+        }
+    }
+    if let Some((start, values)) = origin {
+        if values.card_def != card_def {
+            return aegis_definition_at_v1(
+                state,
+                donor,
+                values.card_def,
+                card_def,
+                face_index,
+                start + 1,
+                at,
+            );
+        }
+        if face_after_transforms_between(state, donor.object, values.face_index, start + 1, at)
+            != Some(face_index)
+        {
+            return false;
         }
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
@@ -2870,6 +2963,7 @@ fn validate_saheeli_provenance(
         saheeli_at,
         values.card_def,
         values.face_index,
+        Some(values.prototyped),
         depth + 1,
     ) {
         return false;
@@ -5399,10 +5493,9 @@ fn fractured_identity_grant_v1(
         object: *exiled,
         zone_change_count: generation,
     };
-    if ![0, 1]
-        .into_iter()
-        .any(|face| donor_def_and_face_match(state, link, exiled_at, definition, face, depth + 1))
-    {
+    if ![0, 1].into_iter().any(|face| {
+        donor_def_and_face_match(state, link, exiled_at, definition, face, None, depth + 1)
+    }) {
         return Some(None);
     }
     let evidenced = authenticated_mods_for_link(state, link, exiled_at, depth + 1)
@@ -5622,6 +5715,147 @@ fn spell_resolved_return_v1(
         copies,
     )
     .map(|_| ())
+}
+
+/// The same entry and controller evidence supplies the global pool
+/// and each named trigger. Keep history order even under B21.
+fn controlled_landfalls_v1(
+    state: &GameState,
+    player: PlayerId,
+    recorded_control: Option<&ControlFactsV1>,
+) -> Vec<usize> {
+    let entry_copies = EntryCopiesV1::read(state);
+    // The controller an entry put the permanent under, from that
+    // incarnation's evidence (round 9 of PR #1173, finding 1): a
+    // supported noncast return names it
+    // (`resolving_return_controllers_v1`: Reanimate's caster,
+    // whatever the card's graveyard, or Animate Dead's with every
+    // controller its responses leave possible, rulings
+    // 1353-1367); otherwise a Necromancy trigger that must have
+    // made the return names its controller in place of the
+    // graveyard's (`entry_trigger_return_controllers_v1`, rulings
+    // 1369-1381), or, where a lost possible target or a
+    // completed ability counter leaves the return of an entrant
+    // that entered as a creature unattributed, with it (rulings
+    // 1383-1393 and 1394-1405), or else the
+    // entry kept the controller before it; or, unless the
+    // engine's own Necromancy record binds the return (rulings
+    // 1406-1415), where every control change is
+    // recorded, its observed control in that interval
+    // (`ControlFactsV1`, the live controller among the
+    // observations); elsewhere the live controller of that same
+    // incarnation shows it possible (`live_entrant_controller_v1`,
+    // rulings 1255-1268). A departed card's or a later
+    // incarnation's present controller never stands in for the
+    // entering player.
+    let entry_controlled = |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
+        // An exact surviving pair records who made this return.
+        // Check it before assigning any other return to a
+        // response or crediting a waiting spell or Aura.
+        let returned = entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
+        if let Some((bound, true)) = &returned {
+            return bound.contains(&player);
+        }
+        if let Some(possible) = resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
+        {
+            return possible.contains(&player);
+        }
+        returned.map_or(controller_before == player, |(returned, _)| {
+            returned.contains(&player)
+        }) || match recorded_control {
+            Some(facts) => zone_and_zcc_at(state, land, lf_idx)
+                .is_some_and(|(_, generation)| facts.possible((land, generation), lf_idx, player)),
+            None => live_entrant_controller_v1(state, land, lf_idx) == Some(player),
+        }
+    };
+    let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
+        let ((entrant, created), controlled) = match ev {
+            event::CommittedEvent::ZoneChange {
+                object: land,
+                to: crate::state::Zone::Battlefield,
+                controller_before,
+                ..
+            } => (
+                (*land, None),
+                entry_controlled(*land, lf_idx, *controller_before),
+            ),
+            event::CommittedEvent::CreateToken {
+                object,
+                token_def,
+                controller,
+                ..
+            } => ((*object, Some(*token_def)), *controller == player),
+            _ => return false,
+        };
+        controlled
+            && entry_copies
+                .entered_as(state, entrant, lf_idx, created)
+                .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
+    };
+    state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| is_controller_landfall(i, event).then_some(i))
+        .collect()
+}
+
+/// A countered Nantuko trigger and a paid copy cannot spend the same
+/// landfall of the same source. Check each named outcome against a
+/// distinct earlier opportunity. Multiple tokens made by one stack item
+/// still spend only one opportunity. Unnamed Insects stay in the pool.
+fn springheart_counter_witnessed_v1(
+    state: &GameState,
+    at: usize,
+    producer: &AbilitySourceContractV4,
+) -> bool {
+    let history = &state.engine.event_history;
+    let same = |other: &AbilitySourceContractV4| {
+        other.source == producer.source
+            && other.zone_change_count == producer.zone_change_count
+            && other.controller == producer.controller
+            && other.card_def == producer.card_def
+    };
+    let mut items = std::collections::BTreeSet::new();
+    let mut outcomes = Vec::new();
+    for (i, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::AbilityCountered {
+                kind: CounteredAbilityKindV1::SpringheartLandfall { producer: p },
+                ..
+            } if same(p) => {
+                // The first counter receipt checks this source's entire history.
+                if i < at {
+                    return true;
+                }
+                outcomes.push(i);
+            }
+            ProvenanceV1::TokenCopyCreated {
+                producer: p,
+                stack_item,
+                create_at,
+                ..
+            } if same(p) && items.insert(*stack_item) => outcomes.push(*create_at),
+            _ => {}
+        }
+    }
+    outcomes.sort_unstable();
+    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+    let landfalls = controlled_landfalls_v1(state, producer.controller, control.as_ref());
+    let link = (producer.source, producer.zone_change_count);
+    let mut available = landfalls.into_iter().filter(|&i| {
+        zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
+            && control
+                .as_ref()
+                .is_none_or(|facts| facts.possible(link, i, producer.controller))
+    });
+    outcomes
+        .into_iter()
+        .all(|end| available.next().is_some_and(|i| i < end))
 }
 
 /// Countered landfalls spend a trigger too. Use the same evidence when
@@ -6219,9 +6453,8 @@ fn countered_below_evidence_v1(
     let (Zone::Battlefield, _) = zone_and_zcc_at(state, *sprite, entered)? else {
         return None;
     };
-    // Bound at its entry, the trigger may target after the Sprite left
-    // (round 14a); its target row's identity can be the trigger's.
-    if !sprite_trigger_identity_v1(state, ability, entered)
+    // The Sprite may have left before its trigger chose a target.
+    if !sprite_trigger_identity_v1(state, ability, targeted, targeting_controller, at)
         || history[entered..at].iter().any(is_step_boundary)
     {
         return None;
@@ -6408,25 +6641,41 @@ fn sprite_entry_row_v1(
     .then_some(first)
 }
 
-/// Whether `ability`, the identity of the target row of the Spellstutter
-/// Sprite trigger whose Sprite entered at the row `entered`, can be that
-/// trigger's (round 14a of PR #1173, review of e4f95849c, finding 7): an
-/// identity the allocator issued, positive and at most its last
-/// (`engine.rs` `next_stack_item_id`), that no record owns
-/// (`event_uses_stack_item`; target and crime rows only name it), and that
-/// no target or crime row names before the entry, when the trigger did not
-/// yet exist. Not by its order among other identities, which renumbering
-/// changes, and with no source read from the target row, which records
-/// none.
-fn sprite_trigger_identity_v1(state: &GameState, ability: StackItemId, entered: usize) -> bool {
-    ability.0 > 0
-        && ability.0 <= state.engine.next_stack_item_id
-        && state
-            .engine
-            .event_history
-            .iter()
-            .enumerate()
-            .all(|(i, event)| !event_uses_stack_item(event, ability, i >= entered))
+/// A resolved Sprite trigger owns its one target marker and may also
+/// commit a crime when aimed at the opponent's spell. The crime is
+/// logged after targeting and before the counter, under the same player.
+/// No other use can share this identity, including a later activation
+/// whose only trace is its own target marker. B21 preserves row order.
+fn sprite_trigger_identity_v1(
+    state: &GameState,
+    ability: StackItemId,
+    targeted: usize,
+    controller: PlayerId,
+    countered: usize,
+) -> bool {
+    if !stack_item_in_bounds(state, ability, None) {
+        return false;
+    }
+    let mut crime = false;
+    for (i, event) in state.engine.event_history.iter().enumerate() {
+        if i == targeted {
+            continue;
+        }
+        match event {
+            CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            } if *targeting_stack_item == ability => {
+                if crime || *player != controller || i <= targeted || i >= countered {
+                    return false;
+                }
+                crime = true;
+            }
+            _ if event_uses_stack_item(event, ability, false) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The player that a return from a graveyard put the Spellstutter Sprite
@@ -8716,6 +8965,7 @@ fn authenticated_mods_for_link(
                 at,
                 values.card_def,
                 values.face_index,
+                Some(values.prototyped),
                 depth + 1,
             ) {
                 return None;
@@ -8845,6 +9095,7 @@ fn authenticated_mods_for_link(
                     died_at,
                     values.card_def,
                     values.face_index,
+                    Some(values.prototyped),
                     depth + 1,
                 ) {
                     return None;
@@ -8873,6 +9124,7 @@ fn authenticated_mods_for_link(
                         *create_at,
                         values.card_def,
                         values.face_index,
+                        Some(values.prototyped),
                         depth + 1,
                     )
                 {
@@ -8892,94 +9144,10 @@ fn authenticated_mods_for_link(
                 // copy ends, and neither a later incarnation's nor a later
                 // copy's land definition makes an earlier entry one (review
                 // of PR #1173 at c1bcc9281, finding 1).
-                let entry_copies = EntryCopiesV1::read(state);
                 let recorded_control =
                     crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
-                // The controller an entry put the permanent under, from that
-                // incarnation's evidence (round 9 of PR #1173, finding 1): a
-                // supported noncast return names it
-                // (`resolving_return_controllers_v1`: Reanimate's caster,
-                // whatever the card's graveyard, or Animate Dead's with every
-                // controller its responses leave possible, rulings
-                // 1353-1367); otherwise a Necromancy trigger that must have
-                // made the return names its controller in place of the
-                // graveyard's (`entry_trigger_return_controllers_v1`, rulings
-                // 1369-1381), or, where a lost possible target or a
-                // completed ability counter leaves the return of an entrant
-                // that entered as a creature unattributed, with it (rulings
-                // 1383-1393 and 1394-1405), or else the
-                // entry kept the controller before it; or, unless the
-                // engine's own Necromancy record binds the return (rulings
-                // 1406-1415), where every control change is
-                // recorded, its observed control in that interval
-                // (`ControlFactsV1`, the live controller among the
-                // observations); elsewhere the live controller of that same
-                // incarnation shows it possible (`live_entrant_controller_v1`,
-                // rulings 1255-1268). A departed card's or a later
-                // incarnation's present controller never stands in for the
-                // entering player.
-                let entry_controlled =
-                    |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
-                        // An exact surviving pair records who made this return.
-                        // Check it before assigning any other return to a
-                        // response or crediting a waiting spell or Aura.
-                        let returned =
-                            entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
-                        if let Some((bound, true)) = &returned {
-                            return bound.contains(&producer.controller);
-                        }
-                        if let Some(possible) =
-                            resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
-                        {
-                            return possible.contains(&producer.controller);
-                        }
-                        returned
-                            .map_or(controller_before == producer.controller, |(returned, _)| {
-                                returned.contains(&producer.controller)
-                            })
-                            || match recorded_control.as_ref() {
-                                Some(facts) => zone_and_zcc_at(state, land, lf_idx).is_some_and(
-                                    |(_, generation)| {
-                                        facts.possible(
-                                            (land, generation),
-                                            lf_idx,
-                                            producer.controller,
-                                        )
-                                    },
-                                ),
-                                None => {
-                                    live_entrant_controller_v1(state, land, lf_idx)
-                                        == Some(producer.controller)
-                                }
-                            }
-                    };
-                let is_controller_landfall = |lf_idx: usize, ev: &event::CommittedEvent| -> bool {
-                    let ((entrant, created), controlled) = match ev {
-                        event::CommittedEvent::ZoneChange {
-                            object: land,
-                            to: crate::state::Zone::Battlefield,
-                            controller_before,
-                            ..
-                        } => (
-                            (*land, None),
-                            entry_controlled(*land, lf_idx, *controller_before),
-                        ),
-                        event::CommittedEvent::CreateToken {
-                            object,
-                            token_def,
-                            controller,
-                            ..
-                        } => (
-                            (*object, Some(*token_def)),
-                            *controller == producer.controller,
-                        ),
-                        _ => return false,
-                    };
-                    controlled
-                        && entry_copies
-                            .entered_as(state, entrant, lf_idx, created)
-                            .is_some_and(|(card_def, face)| definition_is_land_v1(card_def, face))
-                };
+                let landfalls =
+                    controlled_landfalls_v1(state, producer.controller, recorded_control.as_ref());
                 // A Springheart Nantuko incarnation is a possible trigger
                 // source of `producer.controller` at a landfall when it is on
                 // the battlefield there and possibly theirs then: the most
@@ -8997,10 +9165,7 @@ fn authenticated_mods_for_link(
                 let count_springheart_triggers = |end: usize| -> (bool, usize) {
                     let mut producer_saw_landfall = false;
                     let mut triggers: usize = 0;
-                    for (lf_idx, ev) in state.engine.event_history[..end].iter().enumerate() {
-                        if !is_controller_landfall(lf_idx, ev) {
-                            continue;
-                        }
+                    for &lf_idx in landfalls.iter().take_while(|&&i| i < end) {
                         // The producer itself witnessed an eligible landfall:
                         // its exact incarnation, possibly its controller's.
                         if zone_and_zcc_at(state, producer.source, lf_idx)
@@ -10193,6 +10358,7 @@ pub(crate) fn validate_completed_copy(
             entry,
             copy.copied.card_def,
             face_index,
+            Some(prototyped),
             0,
         ) {
             return false;
@@ -10421,19 +10587,35 @@ pub(crate) fn installed_values_match(
     let Some(live) = state.objects.try_get(entrant.source) else {
         return false;
     };
-    if live.zone_change_count != entrant.zone_change_count
-        || live.zone != crate::state::Zone::Battlefield
-        || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, entrant.source)
+    let host = ObjectLinkV4 {
+        object: entrant.source,
+        zone_change_count: entrant.zone_change_count,
+    };
+    if !crate::state::battlefield_incarnation_holds(state, host) {
+        return true;
+    }
+    if live.zone == crate::state::Zone::Command {
+        // Phasing preserves this incarnation. Saheeli saves the underlying
+        // marker on the first overlay and restores it even during phasing.
+        // Read those links directly here so gameplay still sees no ability.
+        let covered = read_state(state)
+            .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host));
+        let prototype = state.eternal_v1.as_ref().is_some_and(|eternal| {
+            if covered {
+                eternal.pf2c.saheeli_prev_prototyped.contains(&host)
+            } else {
+                eternal.pf2c.prototyped_permanents.contains(&host)
+            }
+        });
+        return prototype == copy.values.as_ref().is_some_and(|values| values.prototyped);
+    }
+    if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, entrant.source)
         || crate::standard_cards_v1::active_aegis_copy(state, entrant.source)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, entrant.source)
         || crate::eternal_legacy_e7a_v1::active_copy(state, entrant.source)
     {
         return true;
     }
-    let host = ObjectLinkV4 {
-        object: entrant.source,
-        zone_change_count: entrant.zone_change_count,
-    };
     let values = copy.values.as_ref();
     let mods = current_copy_mods(state, host);
     let expected_mods = values

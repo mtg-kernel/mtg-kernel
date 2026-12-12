@@ -9001,6 +9001,101 @@ fn flat_v9_round10_eternal_vaultborn_before_aegis() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 15e of PR #1173. The copied Vaultborn token itself wears
+/// Assimilation Aegis. Metamorph takes the Elves definition while the
+/// token's creation still records the Tyrant.
+#[test]
+fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let link = live_link_v1(&game, token);
+    let original = game.objects.get(token).card_def;
+    r10_aegis_after_action_v1(&mut game, actor, token);
+    let model = game.objects.get(token).card_def;
+    let aegis = game.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+        .expect("equipped Aegis");
+    assert_eq!(game.objects.get(aegis).v4.attached_to, Some(link));
+    assert!(crate::standard_cards_v1::active_aegis_copy(&game, token));
+    assert_eq!(
+        token_receipt_json_v1(&game, token)["values"]["card_def"].as_u64(),
+        Some(u64::from(original))
+    );
+    let exile = game
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(row,
+        CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..}
+        if game.objects.get(*object).card_def == model)
+        })
+        .expect("the exiled Elves");
+    let finished = reanimated_v1(&game, actor, token);
+    let removed = finished.as_ref().map_err(Clone::clone).and_then(|state| {
+        continued_v1(state, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aegis)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+            assert_eq!(live_link_v1(state, token), link);
+            assert_eq!(state.objects.get(token).card_def, original);
+            assert!(!crate::standard_cards_v1::active_aegis_copy(state, token));
+            Ok(())
+        })
+    });
+    let departed = finished
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| r12a_cast_down_v1(state, actor, token));
+    let mut wrong = Vec::new();
+    for (label, result) in [
+        ("R15e active Aegis", &finished),
+        ("R15e after Disenchant", &removed),
+        ("R15e token died equipped", &departed),
+    ] {
+        if let Ok(state) = result {
+            assert!(state.objects.get(token).v4.is_token);
+            assert!(crate::standard_cards_v1::had_card_def(
+                state,
+                token,
+                link.zone_change_count,
+                model
+            ));
+        }
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            result,
+            &[
+                ("no exile of that model", &|s| r9_unrelated_row_v1(s, exile)),
+                ("creation claims the overlay", &|s| {
+                    with_receipt_part_field_v1(s, token, ("values", "card_def"), model.into())
+                }),
+                ("producer in hand", &|s| {
+                    with_receipt_part_field_v1(
+                        s,
+                        token,
+                        ("producer", "zone"),
+                        serde_json::json!("Hand"),
+                    )
+                }),
+                ("token flag lost", &|s| {
+                    let mut changed = s.clone();
+                    changed.objects.get_mut(token).v4.is_token = false;
+                    changed
+                }),
+            ],
+        );
+        finished_b21_verdict_v1(&mut wrong, label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
@@ -18004,11 +18099,30 @@ fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
     );
 }
 
+/// Round 15f of PR #1173. Each Stifled trigger needs its own
+/// opportunity on the named incarnation. The earlier Nantuko either
+/// missed all the land entries or spent its sole trigger on a paid copy.
+#[test]
+fn flat_v9_round15f_eternal_countered_landfall_needs_its_own_source() {
+    for (name, paid) in [
+        ("R15f earlier Nantuko saw no land", false),
+        ("R15f earlier Nantuko already paid", true),
+    ] {
+        competing_arbor_return_with_counter_v1(
+            "Flash",
+            &[(name, true, false)],
+            true,
+            ArborLandfallV1::CounterAfterDeparted { paid },
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
     CounterAfterSpellbomb,
+    CounterAfterDeparted { paid: bool },
 }
 
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
@@ -18052,12 +18166,46 @@ fn competing_arbor_return_with_counter_v1(
             targeting_stack_item.0
         });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let earlier = if let ArborLandfallV1::CounterAfterDeparted { paid } = landfall {
+            let first = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            act_v1(&mut game, Action::CastSpell(first));
+            act_v1(&mut game, Action::ChooseSpellMode(1));
+            settle_choosing_v1(&mut game, Some(elves));
+            let host = live_link_v1(&game, elves);
+            let source = live_link_v1(&game, first);
+            assert_eq!(game.objects.get(first).v4.attached_to, Some(host));
+            if paid {
+                springheart_landfall_v1(&mut game, actor, false);
+            }
+            assert_eq!(token_receipts_v1(&game).len(), usize::from(paid));
+            let disenchant = put(&mut game, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, disenchant, &[Target::Object(first)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(first).zone, Zone::Graveyard);
+            assert_eq!(live_link_v1(&game, elves), host);
+            Some(source)
+        } else {
+            None
+        };
         let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         act_v1(&mut game, Action::CastSpell(nantuko));
         act_v1(&mut game, Action::ChooseSpellMode(1));
         settle_choosing_v1(&mut game, Some(elves));
-        if stifled || counter_landfall {
+        if let Some(link) = earlier {
+            assert_eq!(
+                link.zone_change_count,
+                game.objects.get(nantuko).zone_change_count
+            );
+        }
+        if (stifled || counter_landfall)
+            && !matches!(
+                landfall,
+                ArborLandfallV1::CounterAfterDeparted { paid: true }
+            )
+        {
             springheart_landfall_v1(&mut game, actor, false);
         }
         run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
@@ -18290,6 +18438,40 @@ fn competing_arbor_return_with_counter_v1(
             &finished,
             &[("unexplained Insect", &extra)],
         );
+        if let Some(link) = earlier {
+            use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let row = good
+                .engine
+                .event_history
+                .iter()
+                .position(|event| {
+                    matches!(
+                        event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                            journal.as_ref(),
+                            ProvenanceV1::AbilityCountered {
+                                kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                                stack_item,
+                            } if *stack_item == trigger && producer.source == nantuko
+                                && producer.zone_change_count == link.zone_change_count
+                        )
+                    )
+                })
+                .expect("the second Nantuko's countered trigger");
+            let change = |s: &GameState, from: ObjectId, to: ObjectId| {
+                with_history_row_v1(s, row, |record| {
+                    let source = &mut record["CopyEntryProvenanceV1"]["journal"]
+                        ["AbilityCountered"]["kind"]["SpringheartLandfall"]["producer"]["source"];
+                    assert_eq!(source.as_u64(), Some(u64::from(from.0)));
+                    *source = to.0.into();
+                })
+            };
+            let changed = change(good, nantuko, link.object);
+            verdict_v1(&mut wrong, &format!("{name} substituted"), &changed, true);
+            let restored = change(&changed, link.object, nantuko);
+            verdict_v1(&mut wrong, &format!("{name} restored"), &restored, false);
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
         if let Some(id) = activation {
             let good = finished.as_ref().expect("the paid copy was reanimated");
             let kind = "AbilityCountered";
@@ -20417,6 +20599,108 @@ fn flat_v9_round13d_eternal_sprite_counters_prepared_recall_below_reanimate() {
 #[test]
 fn flat_v9_round13d_eternal_sprite_counters_ritual_below_reanimate() {
     r13d_reanimate_v1(false, "R13d Sprite countered Dark Ritual below Reanimate");
+}
+
+/// Round 15b of PR #1173. The Sprite has already countered Dark Ritual
+/// when the Spellbomb targets an opposing creature. The trigger cannot
+/// also own that activation, its crime marker or a later live ability.
+#[test]
+fn flat_v9_round15b_eternal_sprite_cannot_claim_a_later_spellbomb() {
+    let label = "R15b Sprite before Spellbomb";
+    let actor = PlayerId::P0;
+    let (result, _) = r13d_reanimate_above_v1(actor, false);
+    let mut game = result.expect("the Sprite countered Ritual and Reanimate returned the Arbor");
+    let (_, below, identity, generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (_, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    let (_, targeted, countered) =
+        r13d_counter_rows_v1(&game, actor, sprite, (below, identity, generation), false);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+
+    let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
+    let imp = put(
+        &mut game,
+        actor.opponent(),
+        "Kitchen Imp",
+        Zone::Battlefield,
+    );
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+    let start = game.engine.event_history.len();
+    activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(imp).zone, Zone::Hand);
+    let later = targeted_after_v1(&game, start, imp);
+    let history = &game.engine.event_history;
+    let id_at = |i| match history.get(i) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => targeting_stack_item.0,
+        _ => unreachable!(),
+    };
+    let trigger = id_at(targeted);
+    let activation = id_at(later);
+    assert_ne!(trigger, activation);
+    assert!(countered < later);
+    let crime = (later + 1..history.len())
+        .find(|&i| {
+            matches!(history.get(i), Some(CommittedEvent::CrimeCommitted {
+                player, targeting_stack_item,
+            }) if *player == actor && targeting_stack_item.0 == activation)
+        })
+        .expect("the Spellbomb targeted an opponent's creature");
+
+    let swap = |state: &GameState, id: u64| {
+        with_history_row_v1(state, targeted, |row| {
+            row["Targeted"]["targeting_stack_item"] = id.into();
+        })
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("later Spellbomb identity", &|s| swap(s, activation)),
+            ("later crime on the Sprite identity", &|s| {
+                with_history_row_v1(s, crime, |row| {
+                    row["CrimeCommitted"]["targeting_stack_item"] = trigger.into();
+                })
+            }),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    let mut live = finished.expect("Metamorph copied the paid token");
+    verdict_v1(
+        &mut wrong,
+        "R15b restored Sprite identity",
+        &swap(&swap(&live, activation), trigger),
+        false,
+    );
+
+    // The draw activation has no target record to give away the collision.
+    let draw = put(&mut live, actor, "Aether Spellbomb", Zone::Battlefield);
+    add_mana_v1(&mut live, actor, &[(ManaColor::C, 1)]);
+    activate_v1(&mut live, draw, 1, &[]);
+    assert!(matches!(
+        next_v1(&mut live),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let item = live.stack.last().unwrap();
+    assert_eq!(item.source, draw);
+    let other = item.v4.stack_item_id.0;
+    assert_ne!(trigger, other);
+    verdict_v1(&mut wrong, "R15b live draw", &live, false);
+    verdict_v1(
+        &mut wrong,
+        "R15b live draw identity",
+        &swap(&live, other),
+        true,
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// Round 13e of PR #1173 (rulings 1610-1619): the R13d game with the
@@ -25889,6 +26173,17 @@ fn flat_v9_round14b_eternal_selected_paid_token_identity() {
 /// must agree even when Metamorph's values agree with the live Image.
 #[test]
 fn flat_v9_round14d_eternal_image_installed_prototype() {
+    image_installed_prototype_v1(false);
+}
+
+/// Round 15d of PR #1173. Once the Image is gone, Metamorph still
+/// records the values it took from that exact Image incarnation.
+#[test]
+fn flat_v9_round15d_eternal_departed_image_prototype() {
+    image_installed_prototype_v1(true);
+}
+
+fn image_installed_prototype_v1(departed: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
@@ -25909,6 +26204,15 @@ fn flat_v9_round14d_eternal_image_installed_prototype() {
         );
         assert_eq!(is_prototyped_permanent(&game, image), prototype);
         let at = entry_application_row_v1(&game, image, link.zone_change_count);
+        let game = if departed {
+            let after = r11a_bolted_v1(&game, actor, image).expect("targeting sacrificed Image");
+            assert_eq!(after.objects.get(image).zone, Zone::Graveyard);
+            assert!(!crate::state::battlefield_incarnation_holds(&after, link));
+            assert_eq!(is_prototyped_permanent(&after, golem), prototype);
+            after
+        } else {
+            game
+        };
         let set = |game: &GameState, mark: bool| {
             with_history_row_v1(game, at, |row| {
                 let values =
@@ -25917,7 +26221,11 @@ fn flat_v9_round14d_eternal_image_installed_prototype() {
                 values["prototyped"] = mark.into();
             })
         };
-        let label = format!("Image prototype={prototype}");
+        let label = if departed {
+            format!("R15d departed Image prototype={prototype}")
+        } else {
+            format!("Image prototype={prototype}")
+        };
         verdict_v1(&mut wrong, &label, &game, false);
         let changed = set(&game, !prototype);
         verdict_v1(&mut wrong, &format!("{label} reversed"), &changed, true);
@@ -25979,6 +26287,90 @@ fn flat_v9_round14c_eternal_parked_token_prototype() {
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 15c of PR #1173. A phased Metamorph keeps the prototype
+/// it installed on entry, including under a temporary Saheeli copy.
+#[test]
+fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
+        let base = copy.expect("Metamorph copied the first paid Golem");
+        let recipient = base
+            .engine
+            .event_history
+            .iter()
+            .find_map(|event| {
+                let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    JournalV1::MetamorphCopied { entrant, copy, .. }
+                        if copy.copied.source == first =>
+                    {
+                        assert_eq!(
+                            copy.values.as_ref().is_some_and(|v| v.prototyped),
+                            prototype
+                        );
+                        Some(entrant.source)
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the Metamorph receipt");
+        let link = live_link_v1(&base, recipient);
+        assert_eq!(is_prototyped_permanent(&base, recipient), prototype);
+        for overlay in [false, true] {
+            let mut game = base.clone();
+            if overlay {
+                let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+                let model = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+                add_mana_v1(
+                    &mut game,
+                    actor,
+                    &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+                );
+                cast_v1(&mut game, saheeli, &[]);
+                settle_choosing_v1(&mut game, None);
+                saheeli_copy_v1(&mut game, saheeli, recipient, model);
+                assert!(!is_prototyped_permanent(&game, recipient));
+            }
+            phase_token_with_charm_v1(&mut game, actor, recipient);
+            assert!(crate::state::battlefield_incarnation_holds(&game, link));
+            assert!(!is_prototyped_permanent(&game, recipient));
+            let label = format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}");
+            verdict_v1(&mut wrong, &label, &game, false);
+            let mut altered = game.clone();
+            let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+            let markers = if overlay {
+                &mut pf.saheeli_prev_prototyped
+            } else {
+                &mut pf.prototyped_permanents
+            };
+            let saved = markers.clone();
+            assert_eq!(markers.contains(&link), prototype);
+            if prototype {
+                markers.retain(|&m| m != link);
+            } else {
+                markers.push(link);
+            }
+            verdict_v1(&mut wrong, &format!("{label} reversed"), &altered, true);
+            let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+            if overlay {
+                pf.saheeli_prev_prototyped = saved;
+            } else {
+                pf.prototyped_permanents = saved;
+            }
+            verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+            finished_b21_verdict_v1(&mut wrong, &label, actor, &Ok(game));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Vision Charm hides the token through the opponent's untap. The copy and
 /// its original prototype status must still agree at the next visible turn.
 #[test]
