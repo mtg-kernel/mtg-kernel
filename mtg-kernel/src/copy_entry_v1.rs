@@ -5483,7 +5483,9 @@ fn animate_dead_return_controller_v1(
 ///   one that left while a spell cast after it was still there was removed
 ///   (countered), not resolved, and counters nothing (rulings 1353-1367).
 ///   Otherwise its unrecorded target could be `card`, under another
-///   controller, which refuses. Even when explained, its target stays
+///   controller, which refuses: its trigger then made the return, not
+///   Animate Dead's (`entry_trigger_return_controllers_v1` reads that return
+///   on its own, rulings 1369-1381). Even when explained, its target stays
 ///   unrecorded and could still be `card`, so its controller stays possible
 ///   for the entry beside `controller`; neither displaces the other.
 ///
@@ -5515,9 +5517,7 @@ fn completed_responses_v1(
     // card, its graveyard generation and the move.
     let mut lost: Vec<(ObjectId, u32, usize)> = Vec::new();
     for i in published + 1..entry {
-        let Some(event) = history.get(i) else {
-            return None;
-        };
+        let event = history.get(i)?;
         if is_step_boundary(event) {
             return None;
         }
@@ -5728,6 +5728,188 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
         && CARD_DEFS
             .get(usize::from(printing))
             .is_some_and(|definition| definition.name == "Necromancy")
+}
+
+/// The controllers of Necromancy entry triggers (`unpublished_entry_return_v1`)
+/// that must have made the return of `object` at its entry row `entry`,
+/// where no resolving spell or Animate Dead shows the return
+/// (`resolving_return_controllers_v1`; rulings 1369-1381). Necromancy's
+/// trigger writes no row and its target goes unrecorded, but it puts a
+/// creature card from either graveyard onto the battlefield under its own
+/// controller (`eternal_cube_c5c_v1` `necromancy_resolve_enters`), which
+/// the entry row's `controller_before`, the graveyard's controller, never
+/// shows. A Necromancy counts when, in the entry's step, its checked
+/// published cast is followed by its own move from the stack onto the
+/// battlefield under its caster (the trigger's controller); `object`, a
+/// creature card, already lay in that graveyard incarnation then; that
+/// Necromancy incarnation is still on the battlefield at the entry (its
+/// trigger does nothing otherwise); and its trigger was neither spent nor
+/// kept from resolving there (`unspent_entry_trigger_v1`). Each such
+/// controller is possible, and together they rule out the graveyard's
+/// controller. None when there is none.
+fn entry_trigger_return_controllers_v1(
+    state: &GameState,
+    object: ObjectId,
+    entry: usize,
+) -> Option<Vec<PlayerId>> {
+    let history = &state.engine.event_history;
+    if !matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            ..
+        })
+    ) || !creature_card_v1(state, object)
+    {
+        return None;
+    }
+    let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
+        return None;
+    };
+    // Neither a spell nor a trigger waits across a step boundary.
+    let start = (0..entry)
+        .rev()
+        .find(|&i| history.get(i).is_some_and(is_step_boundary))
+        .map_or(0, |boundary| boundary + 1);
+    let mut possible = Vec::new();
+    for cast_at in start..entry {
+        let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
+            continue;
+        };
+        let printing = state.objects.try_get(receipt.spell).and_then(|live| {
+            crate::cast_identity_v1::checked_printing(state, cast_at, receipt, live.owner)
+                .ok()
+                .flatten()
+        });
+        if !printing.is_some_and(unpublished_entry_return_v1)
+            || possible.contains(&receipt.controller)
+        {
+            continue;
+        }
+        let Some(entered) = (cast_at + 1..entry).find(|&i| {
+            matches!(history.get(i), Some(CommittedEvent::ZoneChange { object: moved, .. })
+                if *moved == receipt.spell)
+        }) else {
+            continue;
+        };
+        let Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) = history.get(entered)
+        else {
+            continue;
+        };
+        let Some((Zone::Battlefield, since)) = zone_and_zcc_at(state, receipt.spell, entered)
+        else {
+            continue;
+        };
+        if *controller_before == receipt.controller
+            && zone_and_zcc_before(state, receipt.spell, entry) == Some((Zone::Battlefield, since))
+            && zone_and_zcc_at(state, object, entered) == Some((Zone::Graveyard, generation))
+            && unspent_entry_trigger_v1(state, entered, object, entry)
+        {
+            possible.push(receipt.controller);
+        }
+    }
+    (!possible.is_empty()).then_some(possible)
+}
+
+/// Whether the entry trigger of a Necromancy that entered at the row
+/// `entered` still waited, unspent, to resolve at `object`'s entry row
+/// `entry` (rulings 1369-1381, the rows between read as
+/// `completed_responses_v1` reads a waiting Animate Dead trigger's):
+/// - No creature card in a graveyard at `entered` left it at that
+///   generation, for the battlefield (possibly this trigger's one return)
+///   or elsewhere (possibly its lost target).
+/// - No spell countering a target triggered ability (`ability_counter_v1`)
+///   cast after the entry resolved, leaving the stack with no spell cast
+///   after it still there; one removed under a later spell counters nothing.
+/// - No spell from below the trigger left the stack with none cast after
+///   the entry still there: had it resolved, the trigger had left first.
+/// - No copy-producer publication whose registered route returns a card
+///   from a graveyard names `object`: that ability could be the return.
+/// - Every spell cast after the entry left the stack before `entry`: the
+///   trigger resolves only after them.
+fn unspent_entry_trigger_v1(
+    state: &GameState,
+    entered: usize,
+    object: ObjectId,
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    // Spells cast after the entry still on the stack, each with its cast and
+    // whether it counters a target triggered ability.
+    let mut open: Vec<(ObjectId, usize, bool)> = Vec::new();
+    for i in entered + 1..entry {
+        let Some(event) = history.get(i) else {
+            return false;
+        };
+        match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                if !open.iter().any(|&(spell, ..)| spell == receipt.spell) {
+                    let counters = state
+                        .objects
+                        .try_get(receipt.spell)
+                        .and_then(|live| {
+                            crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(ability_counter_v1);
+                    open.push((receipt.spell, i, counters));
+                }
+            }
+            CommittedEvent::SpellCast { spell, .. } => {
+                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+                    open.push((*spell, i, false));
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Stack,
+                ..
+            } => {
+                if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
+                    let (_, cast_at, counters) = open.remove(at);
+                    if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
+                        return false;
+                    }
+                } else if open.is_empty() {
+                    return false;
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Graveyard,
+                ..
+            } => {
+                if creature_card_v1(state, *moved)
+                    && zone_and_zcc_before(state, *moved, i).is_some_and(|before| {
+                        zone_and_zcc_at(state, *moved, entered) == Some(before)
+                    })
+                {
+                    return false;
+                }
+            }
+            CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
+                if matches!(
+                    registered_route(publication.source.card_def),
+                    Some(Route::ResolvingAbility {
+                        from: Zone::Graveyard,
+                        ..
+                    })
+                ) && publication.targets.contains(&Target::Object(object))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_empty()
 }
 
 /// The live controller of `object` when it can stand for the controller its
@@ -6977,8 +7159,11 @@ fn authenticated_mods_for_link(
                 // (`resolving_return_controllers_v1`: Reanimate's caster,
                 // whatever the card's graveyard, or Animate Dead's with every
                 // controller its responses leave possible, rulings
-                // 1353-1367), and otherwise the entry kept the
-                // controller before it; or, where every control change is
+                // 1353-1367); otherwise a Necromancy trigger that must have
+                // made the return names its controller in place of the
+                // graveyard's (`entry_trigger_return_controllers_v1`, rulings
+                // 1369-1381), or else the entry kept the controller before
+                // it; or, where every control change is
                 // recorded, its observed control in that interval
                 // (`ControlFactsV1`, the live controller among the
                 // observations); elsewhere the live controller of that same
@@ -6991,7 +7176,10 @@ fn authenticated_mods_for_link(
                         match resolving_return_controllers_v1(state, land, lf_idx) {
                             Some(possible) => possible.contains(&producer.controller),
                             None => {
-                                controller_before == producer.controller
+                                entry_trigger_return_controllers_v1(state, land, lf_idx)
+                                    .map_or(controller_before == producer.controller, |returned| {
+                                        returned.contains(&producer.controller)
+                                    })
                                     || match recorded_control.as_ref() {
                                         Some(facts) => zone_and_zcc_at(state, land, lf_idx)
                                             .is_some_and(|(_, generation)| {
