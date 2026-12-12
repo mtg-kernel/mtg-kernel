@@ -6618,17 +6618,16 @@ struct ReceiptFreeCopyV1 {
 /// or `eternal_cube_c8b_v1::create_token_copy` without a receipt, so no
 /// record links a creation to them (#1166); each is a bounded possibility.
 ///
-/// Spells (Three Steps Ahead, Blue Sun's Twilight): a cast `controller`
-/// published whose checked printing is one of them. `engine::finalize_cast`
-/// logs the original target rows before the publication; exactly one of them
-/// names a permanent on the battlefield at its generation (the copy target;
-/// Three Steps Ahead's counter target is a spell, logged before it), by
-/// `controller`. The final copy target is the last row of the identity that
-/// names a battlefield permanent while the spell is on the stack (a later
-/// redirect may be anyone's). A virtual copy has a separate identity, a
-/// creation before its targets, and a cease record instead of an ordinary
-/// departure. Each can account for creations after its own final targeting
-/// and before its own departure, only once it has left the waiting stack.
+/// For Three Steps Ahead and Blue Sun's Twilight, check the printing of a
+/// cast against its publication, or the origin of a spell copy against
+/// its creation record. Each has a separate stack identity. A cast logs
+/// the original targets before publication. A spell copy logs them after
+/// creation, even when it keeps the same targets. The copy mode targets
+/// a battlefield permanent at its recorded generation. Three Steps Ahead
+/// can also have an earlier stack target for its counter mode. A redirect
+/// can change the final permanent target. Credit a creation only after
+/// the last target row and before the spell departs or its copy ceases.
+/// A spell waiting on the stack has not made its token yet.
 /// Blue Sun's Twilight copies only at X five or more. A known lower X
 /// rules it out, while an unrecorded X leaves it possible.
 ///
@@ -8320,15 +8319,13 @@ fn plain_receipt_free_v1(
     .then_some(creation)
 }
 
-/// The modifications that a Three Steps Ahead copy can have given the
-/// receipt-free creation `creation` (its position, definition and
-/// controller) by independent earlier evidence (round 10h of PR #1173,
-/// rulings 1445-1454). Each Three Steps Ahead cast (its publication's
-/// checked printing) that a recorded opportunity can have made into that
-/// creation, with its definition and for its controller
-/// (`receipt_free_copy_opportunities_v1`, `receipt_free_copy_definition_v1`),
-/// copied its exact final target's complete values just before the
-/// creation. A target that is a plain receipt-free token there
+/// Recover the modifications a Three Steps Ahead spell could have given
+/// the token at `creation` (rounds 10h and 11c of PR #1173). Both a cast
+/// and a virtual copy can supply a matching opportunity. Each must explain
+/// the token's definition, controller and creation position through
+/// `receipt_free_copy_opportunities_v1` and `receipt_free_copy_definition_v1`.
+/// Use the final target's complete copiable values just before creation.
+/// A target that is a plain receipt-free token there
 /// (`plain_receipt_free_v1`) had the values of its own creation, which the
 /// search reads in turn, observed or not; any other target gives its
 /// modifications authenticated there (`authenticated_mods_for_link`, within
