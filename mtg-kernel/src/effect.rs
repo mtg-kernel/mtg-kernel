@@ -9847,6 +9847,11 @@ fn stage_undercity_venture(
     }
     use crate::eternal_cards_v1::e3::dungeons;
     dungeons::occurrences::complete_bottommost(state, binding.player);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Undercity next rooms");
     if cfg!(feature = "eternal-fixtures") && dungeons::in_forgotten_realms(state, binding.player) {
         dungeons::venture(state, continuation, path)?;
         return Ok(false);

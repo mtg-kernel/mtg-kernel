@@ -140,6 +140,49 @@ mod limited {
     }
 
     #[test]
+    fn equipment_departure_crossing_stops_before_the_lethal_damage_batch() {
+        let mut state = world();
+        let equipped = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let rod = put(&mut state, P0, "Black Mage's Rod", Zone::Battlefield);
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        let response = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+        activate(&mut state, rod, 0);
+        before_resolution(
+            &mut state,
+            rod,
+            StackItemKind::ActivatedAbility,
+            &[Target::Object(equipped)],
+        );
+        step(&mut state, Action::Pass).unwrap();
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[P1.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        cast(&mut state, bolt);
+        assert!(state.objects.get(equipped).attachments.contains(&rod));
+        before_resolution(
+            &mut state,
+            equipped,
+            StackItemKind::TriggeredAbility,
+            &[Target::Player(P1)],
+        );
+        // Kill the creature while its granted trigger is waiting.
+        cast(&mut state, response);
+        before_resolution(
+            &mut state,
+            response,
+            StackItemKind::Spell,
+            &[Target::Object(equipped)],
+        );
+        let (fit, crossed) = resolve_at_bound(&state, response, |event| {
+            matches!(event, CommittedEvent::EquipmentDamageDepartureV4 { .. })
+        });
+        assert_eq!(fit.objects.get(equipped).zone, Zone::Graveyard);
+        assert_eq!(fit.stack.last().unwrap().source, equipped);
+        assert_eq!(crossed.objects.get(equipped).zone, Zone::Battlefield);
+        assert_eq!(crossed.objects.get(equipped).damage, 3);
+    }
+
+    #[test]
     fn conqueror_borrow_crossing_stops_before_the_actual_gain() {
         let mut state = world();
         let conqueror = put(&mut state, P0, "Bloodthirsty Conqueror", Zone::Hand);

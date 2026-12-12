@@ -492,6 +492,48 @@ fn dungeon_removal_receipt_crossing_stops_before_the_second_player() {
 }
 
 #[test]
+fn undercity_venture_stops_when_the_previous_dungeon_is_removed() {
+    let mut state = world();
+    put(&mut state, P0, "Aluren", Zone::Battlefield);
+    let plume = put(&mut state, P0, "White Plume Adventurer", Zone::Hand);
+    // Take the initiative with the Mine's last room ability still on the stack.
+    let acererak = dungeon_room_at_priority(&mut state, dungeons::LOST_MINE_OF_PHANDELVER, 5, None);
+    step(&mut state, Action::CastSpell(plume)).unwrap();
+    final_pass(&mut state, plume, |state| {
+        matches!(
+            state.stack.last().and_then(|item| item.inline_effect.as_ref()),
+            Some(EffectOp::ResolveInitiativeTrigger { binding })
+                if binding.kind == InitiativeTriggerKindV1::VentureAfterTaking
+        )
+    });
+    assert_eq!(state.stack.first().unwrap().source, acererak);
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        plume,
+        |state| answer_and_advance(state, Action::Pass),
+        room_removed,
+    );
+    for branch in [&fit, &crossed] {
+        assert_eq!(
+            branch.players[P0.index()].dungeon.completed_dungeons,
+            [dungeons::LOST_MINE_OF_PHANDELVER]
+        );
+    }
+    let entered = &fit.players[P0.index()].dungeon;
+    assert_eq!(
+        entered.dungeon_id,
+        Some(crate::state::UNDERCITY_DUNGEON_ID_V1)
+    );
+    assert_eq!(
+        entered.room_id,
+        Some(crate::state::UndercityRoomV1::SecretEntrance.stable_id())
+    );
+    assert_eq!(stopped, bound_halt(plume));
+    assert_eq!(crossed.players[P0.index()].dungeon.dungeon_id, None);
+    assert_eq!(crossed.players[P0.index()].dungeon.room_id, None);
+}
+
+#[test]
 fn new_venture_removal_crossing_stops_before_scanning_next_rooms() {
     let mut state = world();
     put(&mut state, P0, "Aluren", Zone::Battlefield);
