@@ -1714,32 +1714,34 @@ pub(crate) fn zone_and_zcc_from(
         zone = live.v4.spell_cast_origin.as_ref()?.origin_zone;
         generation = generation.checked_sub(1)?;
     }
-    // Walk backwards so each rollback has to name the exact incarnation
-    // restored at that point, even after another cast or a later draw.
+    // Each movement must end where the next one began, including the
+    // transition into a cast that was later reversed. At the most recent
+    // move the destination is the live zone, adjusted for a pending cast
+    // and phasing above.
     for (offset, event) in history.get_range_v2(start..)?.iter().enumerate().rev() {
-        let (from, moves) = match event {
+        let (from, destination, moves) = match event {
             CommittedEvent::CreateToken {
                 object: created, ..
             } if *created == object => return None,
             CommittedEvent::ZoneChange {
                 object: moved,
                 from,
+                to,
                 ..
-            } if *moved == object => (*from, 1),
+            } if *moved == object => (*from, *to, 1),
             CommittedEvent::Draw {
                 object: Some(drawn),
                 ..
-            } if *drawn == object => (Zone::Library, 1),
+            } if *drawn == object => (Zone::Library, Zone::Hand, 1),
             CommittedEvent::SpellCast { spell, .. } if *spell == object => {
                 let cast = finalized_cast(state, start.checked_add(offset)?, live.owner)?;
-                (cast.origin_zone, 1)
+                (cast.origin_zone, Zone::Stack, 1)
             }
             CommittedEvent::PaidCostCardCastAbortedV1 { restored }
             | CommittedEvent::HarvesterCastReversedV1 { restored, .. }
                 if restored.object == object =>
             {
                 if restored.expected_zone_change_count != generation
-                    || restored.expected_zone != zone
                     || !matches!(
                         zone,
                         Zone::Hand | Zone::Library | Zone::Graveyard | Zone::Exile
@@ -1789,10 +1791,13 @@ pub(crate) fn zone_and_zcc_from(
                     }
                     origin
                 };
-                (origin, 2)
+                (origin, restored.expected_zone, 2)
             }
             _ => continue,
         };
+        if destination != zone {
+            return None;
+        }
         generation = generation.checked_sub(moves)?;
         zone = from;
     }
@@ -1843,8 +1848,9 @@ fn abort_origin_v1(
 /// Whether retained copy evidence that rewinds `object`'s movement history
 /// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
 /// copied source (every producer), an entry, Absorbing Man or token copy's
-/// donor, or a Saheeli application's model. Indexed reads; a copy of
-/// something else, a card name or a Madness ability is no reference.
+/// donor, or either permanent in a Saheeli application. Both links
+/// need their recorded generations. The host can itself be the donor
+/// of a later spell or ability that writes only a target row.
 pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     state
@@ -1859,7 +1865,9 @@ pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) 
                 ProvenanceV1::EntryCopyApplied { donor, .. }
                 | ProvenanceV1::AbsorbingCopyApplied { donor, .. }
                 | ProvenanceV1::TokenCopyCreated { donor, .. } => donor.object == object,
-                ProvenanceV1::SaheeliApplied { model, .. } => model.object == object,
+                ProvenanceV1::SaheeliApplied { host, model, .. } => {
+                    host.object == object || model.object == object
+                }
                 _ => false,
             },
             CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
@@ -2989,11 +2997,7 @@ fn link_had_name(state: &GameState, link: ObjectLinkV4, name: &str) -> bool {
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    crate::standard_cards_v1::had_card_def(state, link.object, link.zone_change_count, target_id)
-        || state
-            .objects
-            .try_get(link.object)
-            .is_some_and(|live| live.card_def == target_id)
+    link_could_have_card_def(state, link, target_id)
 }
 
 fn noncast_entry_link(
@@ -3245,6 +3249,8 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
 /// outside the batch no history row uses its identity and no receipt of the
 /// same producer and donor overlaps it (`token_copy_overlaps_v1`); and its
 /// copied definition, face and modifications are structurally possible.
+/// Even an unselected singleton must agree with its token's native records
+/// of end-step sacrifices and Nightmare status. Those survive departure.
 /// Returns the batch.
 fn token_copy_receipt_admissible_v1(
     state: &GameState,
@@ -3271,6 +3277,11 @@ fn token_copy_receipt_admissible_v1(
             && !token_copy_window_broken_v1(state, *create_at, at)
             && stack_item_in_bounds(state, *stack_item, Some(producer.source))
             && token_copy_values_structurally_valid_v1(values)
+            && native_token_abilities_v1(state, *token)
+                == Some((
+                    values.copied_end_step_sacrifices_v1,
+                    values.copied_nightmare_v1,
+                ))
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
@@ -3454,6 +3465,105 @@ fn springheart_fallback_runs_v1(
         ))
 }
 
+/// Match each run to at most one stack identity, with one additional
+/// constraint for Chariot triggers: each needs its own attack. A response
+/// can produce the first run while an attack is waiting and be gone before
+/// the second. Assigning the attack irrevocably to the first run then loses
+/// a genuine copy. Use unit capacities and search for an augmenting path
+/// for each run in history order. Earlier credits stay covered but can move
+/// to other witnesses. The chosen runs are independent of identity order.
+fn matched_insect_runs_v1(
+    state: &GameState,
+    end: usize,
+    controller: PlayerId,
+    insect: u16,
+    firsts: &[usize],
+) -> std::collections::BTreeSet<usize> {
+    use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Node {
+        Run(usize),
+        Identity(StackItemId),
+        Trigger(StackItemId),
+        Attack(usize),
+        Finish,
+    }
+
+    type Edges = BTreeMap<Node, BTreeSet<Node>>;
+    fn match_run(edges: &mut Edges, start: Node) -> bool {
+        let mut parent = BTreeMap::from([(start, start)]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            if node == Node::Finish {
+                let mut to = node;
+                while to != start {
+                    let from = parent[&to];
+                    edges.entry(from).or_default().remove(&to);
+                    edges.entry(to).or_default().insert(from);
+                    to = from;
+                }
+                return true;
+            }
+            for &next in edges.get(&node).into_iter().flatten() {
+                if let Entry::Vacant(entry) = parent.entry(next) {
+                    entry.insert(node);
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
+    }
+
+    if firsts.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut edges = Edges::new();
+    for copy in receipt_free_copy_opportunities_v1(state, end, controller) {
+        let identity = Node::Identity(copy.identity);
+        for &first in firsts {
+            if receipt_free_copy_definition_v1(state, &copy, first, controller) == Some(insect) {
+                edges.entry(Node::Run(first)).or_default().insert(identity);
+                edges.entry(identity).or_default().insert(Node::Finish);
+            }
+        }
+    }
+    for copy in chariot_opportunities_v1(state, end, controller) {
+        let identity = Node::Identity(copy.identity);
+        // A published spell cannot be an attack trigger. A possible
+        // Reflection tap can share the same final target marker. In that
+        // case use the tap's own checked runs and spend the identity once.
+        if edges
+            .get(&identity)
+            .is_some_and(|out| out.contains(&Node::Finish))
+        {
+            continue;
+        }
+        for &first in firsts {
+            if chariot_target_definition_v1(state, &copy, first, controller) != Some(insect) {
+                continue;
+            }
+            // All eligible attacks for one identity precede its first mark
+            // and share the final marker, target, generation and closing
+            // boundary. Any of them can supply this identity's attack.
+            let trigger = Node::Trigger(copy.identity);
+            let attack = Node::Attack(copy.attack);
+            edges.entry(Node::Run(first)).or_default().insert(identity);
+            edges.entry(identity).or_default().insert(trigger);
+            edges.entry(trigger).or_default().insert(attack);
+            edges.entry(attack).or_default().insert(Node::Finish);
+        }
+    }
+    firsts
+        .iter()
+        .copied()
+        .filter(|&first| {
+            let start = Node::Run(first);
+            edges.contains_key(&start) && match_run(&mut edges, start)
+        })
+        .collect()
+}
+
 /// How many of the fallback `runs` (Green Insect creation runs before `end`)
 /// a recorded receipt-free copy explains, each run matched at most once to
 /// one opportunity recorded before it (the lead's rulings on finding 1 of
@@ -3558,49 +3668,8 @@ fn springheart_external_insect_credits_v1(
         .filter(|run| creditable(run.as_slice()))
         .filter_map(|run| run.first().copied())
         .collect();
-    let chariot = chariot_opportunities_v1(state, end, controller);
-    let mut used_attacks = std::collections::BTreeSet::new();
-    let mut used_identities = std::collections::BTreeSet::new();
-    let mut chariot_credited = std::collections::BTreeSet::new();
-    for &first in &firsts {
-        // The Chariot rechecks the target's control and copies its
-        // definition as it resolves (`chariot_target_definition_v1`).
-        let pick = chariot
-            .iter()
-            .filter(|opportunity| {
-                !used_attacks.contains(&opportunity.attack)
-                    && !used_identities.contains(&opportunity.identity)
-                    && chariot_target_definition_v1(state, opportunity, first, controller)
-                        == Some(insect)
-            })
-            .min_by_key(|opportunity| opportunity.window);
-        if let Some(pick) = pick {
-            used_attacks.insert(pick.attack);
-            used_identities.insert(pick.identity);
-            chariot_credited.insert(first);
-        }
-    }
-    // Reflection of Kiki-Jiki's ability and Three Steps Ahead's copy mode,
-    // receipt-free writers too (round 9 of PR #1173, finding 2): a run their
-    // resolution can explain (`receipt_free_copy_definition_v1`) is credited,
-    // never one a Chariot already explains, and one set of spent identities
-    // serves both, so no identity is credited twice (round 9b, item 1).
-    let receipt_free = receipt_free_copy_opportunities_v1(state, end, controller);
-    for &first in &firsts {
-        if chariot_credited.contains(&first) {
-            continue;
-        }
-        let pick = receipt_free.iter().find(|opportunity| {
-            !used_identities.contains(&opportunity.identity)
-                && receipt_free_copy_definition_v1(state, opportunity, first, controller)
-                    == Some(insect)
-        });
-        if let Some(pick) = pick {
-            used_identities.insert(pick.identity);
-            chariot_credited.insert(first);
-        }
-    }
-    let mut credits = chariot_credited.len();
+    let credited = matched_insect_runs_v1(state, end, controller, insect, &firsts);
+    let mut credits = credited.len();
 
     // Ocelot Pride resolutions, per end step of `controller`.
     if !city_blessed_v1(state, controller) {
@@ -3633,9 +3702,7 @@ fn springheart_external_insect_credits_v1(
         let window_runs: Vec<usize> = firsts
             .iter()
             .copied()
-            .filter(|first| {
-                end_step < *first && *first < next_turn && !chariot_credited.contains(first)
-            })
+            .filter(|first| end_step < *first && *first < next_turn && !credited.contains(first))
             .collect();
         let Some(&last_run) = window_runs.last() else {
             continue;
@@ -6498,11 +6565,15 @@ fn receipt_free_copy_opportunities_v1(
         }
         _ => None,
     };
-    let is_reflection = |object: ObjectId| {
-        state
-            .objects
-            .try_get(object)
-            .is_some_and(|live| reflection_definition_v1(live.card_def))
+    let fable =
+        card_id_by_name("Fable of the Mirror-Breaker").filter(|&id| reflection_definition_v1(id));
+    // Each tap belongs to its own incarnation, including a second tap
+    // before the marker. A later equip can cover the source definition.
+    let reflection_at = |object: ObjectId, at: usize| {
+        let (Zone::Battlefield, generation) = zone_and_zcc_at(state, object, at)? else {
+            return None;
+        };
+        incarnation_had_card_def_v1(state, object, generation, fable?).then_some(generation)
     };
     let copying = [
         card_id_by_name("Three Steps Ahead"),
@@ -6590,13 +6661,10 @@ fn receipt_free_copy_opportunities_v1(
         let Some(event::CommittedEvent::Tap { object: reflection }) = row(tap) else {
             continue;
         };
-        let Some((zone, generation)) = zone_and_zcc_at(state, *reflection, tap) else {
+        let Some(generation) = reflection_at(*reflection, tap) else {
             continue;
         };
-        if zone != battlefield
-            || !is_reflection(*reflection)
-            || !may_control_at_v1(state, (*reflection, generation), tap, controller, None)
-        {
+        if !may_control_at_v1(state, (*reflection, generation), tap, controller, None) {
             continue;
         }
         let stop = step_end(tap);
@@ -6606,7 +6674,8 @@ fn receipt_free_copy_opportunities_v1(
             continue;
         };
         if (tap + 1..marker).any(|i| {
-            matches!(row(i), Some(event::CommittedEvent::Tap { object }) if is_reflection(*object))
+            matches!(row(i), Some(event::CommittedEvent::Tap { object })
+                if reflection_at(*object, i).is_some())
         }) {
             continue;
         }
@@ -7389,18 +7458,6 @@ fn authenticated_mods_for_link(
             // consistently but may reverse their order (#1151); the window and
             // the collision check place the producer by history position.
             token_copy_receipt_admissible_v1(state, at)?;
-            // The copied abilities the receipt records are the ones the
-            // token's native histories give it at its creation, which
-            // remain after it departs (round 9, finding 7): a singleton
-            // batch has no sibling to compare.
-            if native_token_abilities_v1(state, *token)
-                != Some((
-                    values.copied_end_step_sacrifices_v1,
-                    values.copied_nightmare_v1,
-                ))
-            {
-                return None;
-            }
             if card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
                 == Some(producer.card_def)
             {

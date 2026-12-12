@@ -5039,13 +5039,9 @@ fn spider_man_strix_returned_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
     (state, [spider, strix, elves])
 }
 
-/// Test B's genuine Chariot game (`springheart_insect_with_chariot_copy_v1`)
-/// with Giver of Runes on `actor`'s battlefield: after the Chariot's attack
-/// trigger targets the fallback Insect, Giver of Runes gives the crewed
-/// Chariot protection from colorless in response, and both resolve, the
-/// trigger copying the Insect. Returns the game, the paid copy, the
-/// Chariot, the fallback Insect and Giver of Runes.
-fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 4]) {
+/// The Chariot has attacked and targeted the original Insect. The actor
+/// has priority to respond before the trigger makes its copy.
+fn chariot_waiting_to_copy_v1(actor: PlayerId) -> (GameState, [ObjectId; 4], u16, usize) {
     let (mut state, nantuko, insect, insect_def) = springheart_insect_v1(actor);
     let bomb = put(&mut state, actor, "Aether Spellbomb", Zone::Battlefield);
     add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
@@ -5128,6 +5124,23 @@ fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 
         targeted.get(),
         "the Chariot's trigger targeted the fallback Insect"
     );
+    (
+        state,
+        [paid, chariot, insect, giver],
+        insect_def,
+        insects_before,
+    )
+}
+
+/// Test B's genuine Chariot game (`springheart_insect_with_chariot_copy_v1`)
+/// with Giver of Runes on `actor`'s battlefield: after the Chariot's attack
+/// trigger targets the fallback Insect, Giver of Runes gives the crewed
+/// Chariot protection from colorless in response, and both resolve, the
+/// trigger copying the Insect. Returns the game, the paid copy, the
+/// Chariot, the fallback Insect and Giver of Runes.
+fn springheart_chariot_with_giver_v1(actor: PlayerId) -> (GameState, [ObjectId; 4]) {
+    let (mut state, [paid, chariot, insect, giver], insect_def, insects_before) =
+        chariot_waiting_to_copy_v1(actor);
     giver_protection_v1(&mut state, giver, chariot, GIVER_COLORLESS_V1);
     run_until_v1(
         &mut state,
@@ -8839,6 +8852,153 @@ fn flat_v9_round9_eternal_reflection_insect() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Give a permanent a new definition after its relevant action. The host
+/// stays on the battlefield at the same generation throughout the equip.
+fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let link = live_link_v1(game, host);
+    let original = game.objects.get(host).card_def;
+    let elves = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
+    let borrowed = game.objects.get(elves).card_def;
+    assert_ne!(original, borrowed);
+    assert_eq!(
+        madness_aegis_layer_v1(game, actor, host, elves),
+        "played to idle"
+    );
+    assert_eq!(live_link_v1(game, host), link);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(host).card_def, borrowed);
+    assert!(crate::standard_cards_v1::had_card_def(
+        game,
+        host,
+        link.zone_change_count,
+        original
+    ));
+}
+
+#[test]
+fn flat_v9_round10_eternal_reflection_before_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, insects, definition) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut game, actor);
+    let receipts = token_receipts_v1(&game);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("expected one paid copy, got {receipts:?}");
+    };
+    let (reflection, copy, _, tap) = r9_reflection_copying_v1(&mut game, actor, insects[0]);
+    assert_eq!(game.objects.get(copy).card_def, definition);
+    r10_aegis_after_action_v1(&mut game, actor, reflection);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        "Reflection copied the fallback Insect before the Aegis equip",
+        &reanimated_v1(&game, actor, *paid),
+        &[("the tap removed", &|g| r9_unrelated_row_v1(g, tap))],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_vaultborn_before_aegis() {
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let definition = game.objects.get(token).card_def;
+    let tyrant = game.players[actor.index()]
+        .graveyard
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).card_def == definition)
+        .expect("the original Tyrant after Wrath");
+    let old = live_link_v1(&game, tyrant);
+    let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut game, spell, &[Target::Object(tyrant)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(tyrant).zone_change_count,
+        old.zone_change_count + 1
+    );
+    r10_aegis_after_action_v1(&mut game, actor, tyrant);
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        "Vaultborn died before its later incarnation wore Aegis",
+        &reanimated_v1(&game, actor, token),
+        &[("the producer in hand", &|g| {
+            with_receipt_part_field_v1(g, token, ("producer", "zone"), serde_json::json!("Hand"))
+        })],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_unselected_paid_abilities() {
+    let actor = PlayerId::P0;
+    let (mut game, _, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut game, actor);
+    next_turn_landfall_v1(&mut game, actor);
+    let receipts = token_receipts_v1(&game);
+    let [(_, first, _), (_, second, _)] = receipts.as_slice() else {
+        panic!("expected two paid copies, got {receipts:?}");
+    };
+    reanimate_metamorph_copying_v1(&mut game, actor, *first);
+    next_turn_landfall_pending_v1(&mut game, actor);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "unselected paid copy unchanged", &game, false);
+    for (field, edit) in [
+        ("copied_end_step_sacrifices_v1", serde_json::json!(1)),
+        ("copied_nightmare_v1", serde_json::json!(true)),
+    ] {
+        let altered = with_receipt_part_field_v1(&game, *second, ("values", field), edit);
+        verdict_v1(
+            &mut wrong,
+            &format!("unselected paid copy with altered {field}"),
+            &altered,
+            true,
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round10_eternal_madness_disconnected_bounce() {
+    let actor = PlayerId::P0;
+    let mut base = ready_v1(actor);
+    let imp = put(&mut base, actor, "Kitchen Imp", Zone::Battlefield);
+    let copied = reanimated_v1(&base, actor, imp).expect("the retained Imp copy");
+    let (_, entry, generation, _) = madness_copy_record_v1(&copied, imp).unwrap();
+    let (outcome, aborted) =
+        unfunded_madness_attempt_v1(&copied, actor, imp, Some(entry), "bounce");
+    assert_eq!(outcome, "held");
+    let (game, offer, _) = aborted.unwrap();
+    let bounce = (entry + 1..offer).find(|&i| matches!(
+        game.engine.event_history.get(i),
+        Some(CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Hand, .. }) if *object == imp
+    )).expect("the Imp returned to hand before its discard");
+    let rewind = |g: &GameState| crate::copy_entry_v1::zone_and_zcc_from(g, imp, entry + 1);
+    assert_eq!(rewind(&game), Some((Zone::Battlefield, generation)));
+    let altered = with_history_row_v1(&game, bounce, |row| {
+        row["ZoneChange"]["to"] = serde_json::json!("Library");
+    });
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "genuine bounce then discard", &game, false);
+    verdict_v1(
+        &mut wrong,
+        "bounce to library then discard from hand",
+        &altered,
+        true,
+    );
+    madness_reading_verdict_v1(
+        &mut wrong,
+        "rewind across contradictory destinations",
+        "no continuous history",
+        match rewind(&altered) {
+            None => Ok("None".into()),
+            Some(pair) => Err(format!("unexpected rewind to {pair:?}")),
+        },
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 9, finding 6: the four-landfall game of round 8's finding 4 (the
 /// Metamorph copying the first paid copy, the fourth trigger pending). It
 /// holds; the second paid receipt's producer definition alone set to
@@ -9042,16 +9202,9 @@ fn r9_mockingbird_copying_v1(state: &mut GameState, actor: PlayerId, model: Obje
     bird
 }
 
-/// `actor` casts Three Steps Ahead in copy mode alone ({U} and {3}) at
-/// `target`, and it resolves. Returns the one new receipt-free token copy.
+/// Cast Three Steps Ahead in copy mode. Leave the stack to the caller.
 #[cfg(feature = "popular-202612-fixtures")]
-fn r9_three_steps_copying_v1(
-    state: &mut GameState,
-    actor: PlayerId,
-    target: ObjectId,
-) -> (ObjectId, ObjectId) {
-    let definition = state.objects.get(target).card_def;
-    let before = token_copies_v1(state, actor, definition);
+fn cast_three_steps_copy_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> ObjectId {
     let steps = put(state, actor, "Three Steps Ahead", Zone::Hand);
     add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
     cast_v1(state, steps, &[]);
@@ -9068,6 +9221,20 @@ fn r9_three_steps_copying_v1(
         }
         other => panic!("expected Three Steps Ahead's copy target, got {other:?}"),
     }
+    steps
+}
+
+/// `actor` casts Three Steps Ahead in copy mode alone ({U} and {3}) at
+/// `target`, and it resolves. Returns the one new receipt-free token copy.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r9_three_steps_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> (ObjectId, ObjectId) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let steps = cast_three_steps_copy_v1(state, actor, target);
     settle_choosing_v1(state, None);
     let token = r9_new_copy_v1(&before, state, actor, definition);
     assert!(
@@ -9142,6 +9309,201 @@ fn flat_v9_round9_popular_three_steps_ahead_grant() {
                 "Three Steps Ahead's publication naming Llanowar Elves as its printing",
                 other_printing,
             ),
+        ],
+    );
+    finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The spell copying the Insect has a target row but no token receipt.
+/// That target is a Kitchen Imp under Saheeli in the witness, a Mind
+/// Stone in the control. In both games Coating targets the same Imp,
+/// which is then bounced, discarded to Looting and offered for Madness.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10_popular_madness_after_copying_saheelis_host() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for is_host in [false, true] {
+        let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+        next_turn_landfall_v1(&mut state, actor);
+        let receipts = token_receipts_v1(&state);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            panic!("one paid Insect: {receipts:?}");
+        };
+        let imp = put(&mut state, actor, "Kitchen Imp", Zone::Battlefield);
+        let generation = state.objects.get(imp).zone_change_count;
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let saheeli = put(
+            &mut state,
+            actor,
+            "Saheeli, Sublime Artificer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, saheeli, 5);
+        activate_v1(&mut state, coating, 0, &[Target::Object(imp)]);
+        settle_choosing_v1(&mut state, None);
+        assert!(engine::object_has_type(
+            &state,
+            imp,
+            crate::card_def::CardType::Artifact
+        ));
+        let host = if is_host { imp } else { stone };
+        saheeli_copy_v1(&mut state, saheeli, host, insects[0]);
+        let (steps, copied) = r9_three_steps_copying_v1(&mut state, actor, host);
+        let (_, marks) = r9_cast_marks_v1(&state, steps);
+        let &[(marker, target)] = marks.as_slice() else {
+            panic!("one target: {marks:?}");
+        };
+        assert_eq!(target, host);
+        assert_eq!(state.objects.get(copied).card_def, insect_def);
+        assert_eq!(token_receipts_v1(&state).len(), 1);
+        let label = if is_host {
+            "copied Imp"
+        } else {
+            "unrelated Imp"
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{label} before the bounce"),
+            &reanimated_v1(&state, actor, paid),
+            &[],
+        );
+
+        let (exiled, offer) = kitchen_imp_madness_offer_v1(&mut state, actor, imp, false);
+        assert_eq!(exiled, generation + 2);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        act_v1(&mut state, Action::ChooseMadnessCast(true));
+        let live = state.objects.get(imp);
+        assert_eq!(
+            (live.zone, live.zone_change_count),
+            (Zone::Stack, exiled + 1)
+        );
+        assert!(state
+            .engine
+            .pending_cast
+            .as_ref()
+            .is_some_and(|cast| cast.spell == imp));
+        settle_choosing_v1(&mut state, None);
+        let live = state.objects.get(imp);
+        assert_eq!(
+            (live.zone, live.zone_change_count),
+            (Zone::Graveyard, generation + 4)
+        );
+        assert!(zone_changes_of_v1(&state, imp, offer).is_empty());
+        assert_eq!(casts_of_v1(&state, imp, offer), 0);
+        let (rows, harvester) = madness_rollbacks_v1(&state, imp);
+        assert_eq!(harvester, 0);
+        if is_host {
+            let evidence = match rows.as_slice() {
+                [(at, Zone::Graveyard, restored)]
+                    if *at >= offer && *restored == generation + 4 =>
+                {
+                    madness_rewinds_v1(
+                        &state,
+                        imp,
+                        &[
+                            ("offer", offer, (Zone::Exile, exiled)),
+                            ("target", marker + 1, (Zone::Battlefield, generation)),
+                        ],
+                    )
+                    .map(|()| format!("one reversal at {at}, both rewinds hold"))
+                }
+                _ => Err(format!("unexpected reversals {rows:?}")),
+            };
+            madness_reading_verdict_v1(
+                &mut wrong,
+                label,
+                "one reversal for the copied host",
+                evidence,
+            );
+        } else {
+            assert!(
+                rows.is_empty(),
+                "targeting the Imp alone records no reversal"
+            );
+        }
+
+        let finished = reanimated_v1(&state, actor, paid);
+        let missing: &dyn Fn(&GameState) -> GameState =
+            &|game| match madness_rollbacks_v1(game, imp).0.as_slice() {
+                [(at, _, _)] => r9_unrelated_row_v1(game, *at),
+                _ => game.clone(),
+            };
+        let edits = [("without the reversal", missing)];
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &finished,
+            if is_host { &edits } else { &[] },
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Both copies have the same target. The spell produces its token and
+/// leaves the stack before the attack trigger produces the other one.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round10_popular_three_steps_in_response_to_chariot() {
+    let actor = PlayerId::P0;
+    let (mut state, [paid, chariot, insect, _], insect_def, before) =
+        chariot_waiting_to_copy_v1(actor);
+    let attack = row_where(&state, &|row| {
+        row["DeclaredAttacker"]["source"].as_u64() == Some(u64::from(chariot.0))
+    });
+    let trigger = targeted_after_v1(&state, attack, insect);
+    let steps = cast_three_steps_copy_v1(&mut state, actor, insect);
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    let (identity, marks) = r9_cast_marks_v1(&state, steps);
+    let &[(spell, target)] = marks.as_slice() else {
+        panic!("one Three Steps Ahead target row: {marks:?}");
+    };
+    assert!(matches!(
+        state.engine.event_history.get(trigger),
+        Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+            if *targeting_stack_item != identity
+    ));
+    assert_eq!(target, insect);
+    let history = &state.engine.event_history;
+    let copies: Vec<usize> = (trigger + 1..history.len())
+        .filter(|&at| {
+            matches!(history.get(at),
+                Some(CommittedEvent::CreateToken { token_def, controller, .. })
+                    if *token_def == insect_def && *controller == actor)
+        })
+        .collect();
+    let &[early, late] = copies.as_slice() else {
+        panic!("two new Insects: {copies:?}");
+    };
+    assert!(attack < trigger && trigger < spell && spell < early);
+    assert!((early + 1..late).any(|at| {
+        matches!(history.get(at), Some(CommittedEvent::ZoneChange {
+            object, from: Zone::Stack, to: Zone::Graveyard, ..
+        }) if *object == steps)
+    }));
+    assert_eq!(token_copies_v1(&state, actor, insect_def).len(), before + 2);
+    assert_eq!(token_receipts_v1(&state).len(), 1);
+
+    let mut wrong = Vec::new();
+    let label = "Three Steps Ahead copied the Insect before the Chariot";
+    let finished = reanimated_v1(&state, actor, paid);
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("without the spell target", &|game| {
+                r9_unrelated_row_v1(game, spell)
+            }),
+            ("without the trigger target", &|game| {
+                r9_unrelated_row_v1(game, trigger)
+            }),
         ],
     );
     finished_relabeled_verdict_v1(&mut wrong, label, actor, &finished);
