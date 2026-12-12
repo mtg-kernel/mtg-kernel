@@ -6825,6 +6825,283 @@ fn flat_v9_round9_madness_origin_pair() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Rulings 1053-1062: on `game` (idle, `actor` to act, the Imp in its
+/// owner's graveyard), `actor` reanimates the Imp. Returns the new
+/// generation, or why the play stopped.
+fn madness_reanimate_imp_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+) -> Result<u32, String> {
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reanimate = put(game, actor, "Reanimate", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::B, 1)]);
+        cast_v1(game, reanimate, &[Target::Object(imp)]);
+        settle_choosing_v1(game, None);
+    }));
+    if let Err(payload) = played {
+        let text = panic_text_v1(payload.as_ref());
+        return Err(format!(
+            "the Imp's reanimation stopped: {}",
+            text.lines().next().unwrap_or_default()
+        ));
+    }
+    let live = game.objects.get(imp);
+    if live.zone != Zone::Battlefield {
+        return Err(format!(
+            "setup: the Imp was not reanimated: {:?}",
+            live.zone
+        ));
+    }
+    Ok(live.zone_change_count)
+}
+
+/// Rulings 1053-1062: `actor` casts Assimilation Aegis, which exiles the
+/// opponent's `elves`, and equips it to `imp`, which becomes a copy of the
+/// Elves (the supported route of `standard_magezero_family_ef_v1.rs`,
+/// writer `standard_cards_v1::apply_aegis_copy`). The play runs to idle
+/// under `catch_unwind`, so a driver halt after the layer leaves the state
+/// as it stood. Returns how the play ended.
+fn madness_aegis_layer_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    elves: ObjectId,
+) -> String {
+    let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let aegis = put(game, actor, "Assimilation Aegis", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+        cast_v1(game, aegis, &[]);
+        run_until_v1(game, idle_v1, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(elves)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(elves)))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(elves)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(elves)))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            game.objects.get(elves).zone,
+            Zone::Exile,
+            "Assimilation Aegis exiled the opponent's Elves"
+        );
+        add_mana_v1(game, actor, &[(ManaColor::W, 2)]);
+        activate_v1(game, aegis, 0, &[Target::Object(imp)]);
+        settle_choosing_v1(game, None);
+    }));
+    match played {
+        Ok(()) => "played to idle".to_string(),
+        Err(payload) => {
+            let text = panic_text_v1(payload.as_ref());
+            format!(
+                "stopped (engine halt {:?}): {}",
+                game.engine.halted,
+                text.lines().next().unwrap_or_default()
+            )
+        }
+    }
+}
+
+/// Rulings 1053-1062: the readings of the retained Metamorph copy of the
+/// Imp at `moment`: the direct rewind of the Imp from the copy's entry
+/// (expected on the battlefield at `g`) and the retained verdict (held).
+fn madness_donor_readings_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &GameState,
+    imp: ObjectId,
+    entry: usize,
+    g: u32,
+) {
+    madness_reading_verdict_v1(
+        wrong,
+        &format!("{label}: the direct rewind"),
+        "the battlefield at g from the copy",
+        madness_rewinds_v1(
+            game,
+            imp,
+            &[("from the copy", entry + 1, (Zone::Battlefield, g))],
+        )
+        .map(|()| "as expected".to_string()),
+    );
+    verdict_v1(wrong, &format!("{label}: the retained copy"), game, false);
+}
+
+/// Rulings 1053-1062 (the physical donor of the Madness check): the
+/// Kitchen Imp game with the opponent's Llanowar Elves also on the
+/// battlefield; the reanimated Metamorph copied the Imp at g.
+/// - Aegis A (after the genuine recorded abort): `actor` reanimates the Imp
+///   (a new generation, g+5). Before the layer the Imp rewinds from the copy
+///   to the battlefield at g and the retained copy holds (A1). Assimilation
+///   Aegis then exiles the opponent's Elves and is equipped to the Imp, which
+///   becomes Llanowar Elves; asserted: that new incarnation, its saved
+///   physical printing (Kitchen Imp), the effective Elves, and the Metamorph
+///   still a Kitchen Imp. The rewind and the retained copy are read again,
+///   whatever the driver returned (A2): today's borrowed face shows nothing
+///   of whether the exiled Imp could use Madness, nor of the copied
+///   generation's definition.
+/// - Aegis B (the no-abort control after a declined offer, which isolates
+///   the definition check): the same reanimation and layer; the retained copy
+///   holds before (B1) and after (B2) the layer, and with the Metamorph's
+///   prepared and final rows naming Llanowar Elves (today's borrowed face)
+///   as the copied definition it is refused (B3, its message printed).
+#[test]
+fn flat_v9_round9_madness_aegis_donor() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let (imp_def, elves_def) = (card("Kitchen Imp"), card("Llanowar Elves"));
+    let mut base = ready_v1(actor);
+    let imp = put(&mut base, actor, "Kitchen Imp", Zone::Battlefield);
+    let elves = put(&mut base, opponent, "Llanowar Elves", Zone::Battlefield);
+    let g = base.objects.get(imp).zone_change_count;
+    let copied = reanimated_v1(&base, actor, imp);
+    let record = copied
+        .as_ref()
+        .ok()
+        .and_then(|game| madness_copy_record_v1(game, imp));
+    let (Ok(copied), Some((copy_row, entry, _, metamorph))) = (copied, record) else {
+        panic!("setup: no retained Metamorph copy of the Imp");
+    };
+    let layered = |game: &GameState, route: &str| {
+        let live = game.objects.get(imp);
+        let link = live_link_v1(game, imp);
+        let printing = crate::standard_cards_v1::archived_copy_printing(game, link, live.card_def);
+        println!(
+            "{route}: the Imp {:?} at {} as {:?} (saved printing {printing:?}); the Metamorph {:?} \
+             as {:?}",
+            live.zone,
+            live.zone_change_count,
+            live.name,
+            game.objects.get(metamorph).zone,
+            game.objects.get(metamorph).card_def
+        );
+        live.zone == Zone::Battlefield
+            && live.card_def == elves_def
+            && printing == Some(imp_def)
+            && engine::object_has_type(game, imp, crate::card_def::CardType::Creature)
+            && game.objects.get(metamorph).zone == Zone::Battlefield
+            && game.objects.get(metamorph).card_def == imp_def
+    };
+
+    // Aegis A: after the genuine recorded abort.
+    let (outcome, aborted) =
+        unfunded_madness_attempt_v1(&copied, actor, imp, Some(entry), "aegis A");
+    match aborted {
+        Some((mut game, _, exiled)) if madness_rollbacks_v1(&game, imp).0.len() == 1 => {
+            match madness_reanimate_imp_v1(&mut game, actor, imp) {
+                Ok(generation) if generation == exiled + 3 => {
+                    madness_donor_readings_v1(
+                        &mut wrong,
+                        "aegis A1: the reanimated Imp before the layer",
+                        &game,
+                        imp,
+                        entry,
+                        g,
+                    );
+                    let ended = madness_aegis_layer_v1(&mut game, actor, imp, elves);
+                    println!("aegis A2: the Aegis play {ended}");
+                    if layered(&game, "aegis A2") {
+                        madness_donor_readings_v1(
+                            &mut wrong,
+                            "aegis A2: the reanimated Imp a copy of the Elves",
+                            &game,
+                            imp,
+                            entry,
+                            g,
+                        );
+                    } else {
+                        let line =
+                            format!("WRONG aegis A2: setup: the layer did not apply ({ended})");
+                        println!("{line}");
+                        wrong.push(line);
+                    }
+                }
+                other => {
+                    let line = format!("WRONG aegis A: setup: reanimation {other:?}");
+                    println!("{line}");
+                    wrong.push(line);
+                }
+            }
+        }
+        _ => {
+            let line = format!("WRONG aegis A: not reached: no recorded abort ({outcome})");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+
+    // Aegis B: the no-abort control after a declined offer.
+    let mut declined = copied.clone();
+    let setup = madness_continued_v1(&declined, |game| {
+        kitchen_imp_madness_offer_v1(game, actor, imp, false);
+        act_v1(game, Action::ChooseMadnessCast(false));
+        settle_choosing_v1(game, None);
+        Ok(())
+    });
+    match setup {
+        Ok(game) => declined = game,
+        Err(reason) => panic!("setup: the declined offer: {reason}"),
+    }
+    match madness_reanimate_imp_v1(&mut declined, actor, imp) {
+        Ok(_) => {
+            verdict_v1(
+                &mut wrong,
+                "aegis B1: the reanimated Imp before the layer, no abort",
+                &declined,
+                false,
+            );
+            let ended = madness_aegis_layer_v1(&mut declined, actor, imp, elves);
+            println!("aegis B2: the Aegis play {ended}");
+            if layered(&declined, "aegis B2") {
+                verdict_v1(
+                    &mut wrong,
+                    "aegis B2: the reanimated Imp a copy of the Elves, no abort",
+                    &declined,
+                    false,
+                );
+                let prepared =
+                    serde_json::to_value(declined.engine.event_history.get(copy_row).unwrap())
+                        .unwrap()["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]
+                        ["prepared_at"]
+                        .as_u64();
+                let mut borrowed = with_history_row_v1(&declined, copy_row, |row| {
+                    row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["copied"]
+                        ["card_def"] = elves_def.into();
+                });
+                if let Some(prepared) = prepared {
+                    borrowed = with_history_row_v1(&borrowed, prepared as usize, |row| {
+                        row["MeddlingMageEntryV1"]["journal"]["NoncastCopyPrepared"]["copy"]
+                            ["copied"]["card_def"] = elves_def.into();
+                    });
+                }
+                verdict_v1(
+                    &mut wrong,
+                    "aegis B3: the retained copy naming Llanowar Elves, today's borrowed face",
+                    &borrowed,
+                    true,
+                );
+            } else {
+                let line = format!("WRONG aegis B2: setup: the layer did not apply ({ended})");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+        Err(reason) => {
+            let line = format!("WRONG aegis B: setup: {reason}");
+            println!("{line}");
+            wrong.push(line);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Review of PR #1173 at c1bcc9281, finding 3 (rulings 887-903), under
 /// `popular-202612-fixtures` only. The opponent casts Mockingbird, which
 /// enters as a copy of its Llanowar Elves (a Bird with flying: the creature
