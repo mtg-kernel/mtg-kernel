@@ -808,7 +808,10 @@ jobs:
             engine::t17_event_adapter_tests::resolution::sagittars_volley_ \
             engine::t17_event_adapter_tests::resolution::haunting_echoes_ \
             engine::t17_event_adapter_tests::resolution::processor_stops_ \
-            engine::t17_event_adapter_tests::resolution::nomads_split_
+            engine::t17_event_adapter_tests::resolution::nomads_split_ \
+            engine::t17_event_adapter_tests::resolution::room_entry_stops_ \
+            engine::t17_r15_c1_tests::token_standstill_crossings_ \
+            engine::t17_event_adapter_tests::selections::beseech_stops_
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore

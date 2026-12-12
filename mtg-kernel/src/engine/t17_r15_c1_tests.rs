@@ -1067,3 +1067,88 @@ fn portent_upkeep_receipt_crossing_stops_the_delayed_dispatch() {
         );
     }
 }
+
+fn token_standstill_at_final_pass(dredge: bool) -> (GameState, ObjectId, Option<ObjectId>) {
+    let mut state = world();
+    let imp = dredge.then(|| put(&mut state, P1, "Stinkweed Imp", Zone::Graveyard));
+    // Native token entry selects the ordinary Standstill recipe, separate
+    // from the physical source's bound sacrifice and draw receipts.
+    let def = card_def::card_id_by_name("Standstill").unwrap();
+    event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P1));
+    let token = *state.players[P1.index()].battlefield.last().unwrap();
+    assert!(state.objects.get(token).v4.is_token);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::R, 0);
+    cast_targeted(&mut state, P0, bolt, Target::Player(P1));
+    final_pass(&mut state, token, |_| true);
+    (state, token, imp)
+}
+
+#[test]
+fn token_standstill_crossings_stop_before_the_move_or_generated_draw() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let (state, token, _) = token_standstill_at_final_pass(false);
+    for (move_is_crossing, expected_zone) in [(false, Zone::Battlefield), (true, Zone::Graveyard)] {
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            token,
+            |state| {
+                late_reads_v1::take();
+                let decision = answer_and_advance(state, Action::Pass);
+                let reads = late_reads_v1::take();
+                assert!(reads.is_empty(), "{reads:?}");
+                decision
+            },
+            |event| {
+                if move_is_crossing {
+                    move_receipt(event, token, Zone::Battlefield, Zone::Graveyard)
+                } else {
+                    matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == token)
+                }
+            },
+        );
+        assert!(matches!(completed, Decision::CastSpellOrPass { .. }));
+        assert!(!fit
+            .engine
+            .event_history
+            .iter()
+            .any(|event| matches!(journal(event), Some(JournalV1::StandstillV1(_)))));
+        assert_eq!(
+            fit.players[P1.index()].hand,
+            state.players[P1.index()].library[..3]
+        );
+        assert_eq!(stopped, bound_halt(token));
+        assert_eq!(crossed.objects.get(token).zone, expected_zone);
+        assert!(crossed.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            crossed.players[P1.index()].library,
+            state.players[P1.index()].library
+        );
+    }
+}
+
+#[test]
+fn token_standstill_crossings_preserve_the_dredge_offer_only_on_fit() {
+    let (state, token, imp) = token_standstill_at_final_pass(true);
+    let ((fit, decision), (crossed, stopped)) = at_bound(
+        &state,
+        token,
+        |state| answer_and_advance(state, Action::Pass),
+        |event| matches!(journal(event), Some(JournalV1::GeneratedDrawV1 { .. })),
+    );
+    assert!(matches!(
+        decision,
+        Decision::ChooseEffectTargets { player: P1, source, legal_targets, .. }
+            if source == token && legal_targets == [Target::Object(imp.unwrap())]
+    ));
+    assert_eq!(stopped, bound_halt(token));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.objects.get(token).zone, Zone::Graveyard);
+        assert!(branch.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            branch.players[P1.index()].library,
+            state.players[P1.index()].library
+        );
+    }
+}

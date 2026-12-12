@@ -440,7 +440,7 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
 
 /// Keep the held continuation observable. E3 settles the halt even if a leaf
 /// has already staged a choice after the crossing.
-fn vapor_at_receipt(
+fn choice_at_receipt(
     origin: &GameState,
     held: &EffectContinuation,
     run: impl Fn(&mut GameState, &mut EffectContinuation) -> Result<bool, String>,
@@ -502,7 +502,7 @@ fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
     let pending = held(&state, item);
     let op = EternalOpV1::E7bV1(E7bOpV1::ChainOfVaporV1);
 
-    let ((returned, mut pending), stopped) = vapor_at_receipt(
+    let ((returned, mut pending), stopped) = choice_at_receipt(
         &state,
         &pending,
         |s, p| e3::drive(s, p, &op, vec![]),
@@ -522,7 +522,7 @@ fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
     let sacrifice = |s: &mut GameState, p: &mut EffectContinuation| {
         e3::finish_selection(s, p, &choice, &[Target::Object(land)])
     };
-    let ((marker_fit, _), marker_crossed) = vapor_at_receipt(
+    let ((marker_fit, _), marker_crossed) = choice_at_receipt(
         &returned,
         &pending,
         sacrifice,
@@ -530,7 +530,7 @@ fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
     );
     assert_eq!(marker_crossed.objects.get(land).zone, Zone::Battlefield);
 
-    let ((paid, mut next), move_crossed) = vapor_at_receipt(
+    let ((paid, mut next), move_crossed) = choice_at_receipt(
         &returned,
         &pending,
         sacrifice,
@@ -549,4 +549,63 @@ fn chain_of_vapor_stops_at_return_sacrifice_marker_and_land_move() {
     );
     assert_eq!(copy.player, P1);
     assert_eq!(copy.candidates, [Target::Object(other)]);
+}
+
+#[test]
+fn beseech_stops_on_the_hand_move_before_shuffling_or_offering_the_cast() {
+    use crate::environment_randomization_v2::PhysicalOwnerV2;
+    use crate::eternal_e5a_v1::{E5aChoiceV1, E5aOpV1};
+
+    let mut state =
+        GameState::new_from_libraries_environment_v2(&[], &[], crate::rl::card_name, 17);
+    state.step = Step::Main1;
+    let payment = put(&mut state, P0, "Chrome Mox", Zone::Battlefield);
+    let source = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+    let first = put(&mut state, P0, "Island", Zone::Library);
+    let card = put(&mut state, P0, "Wild Mongrel", Zone::Library);
+    let last = put(&mut state, P0, "Swamp", Zone::Library);
+
+    // Paying bargain makes the next offer observable on the exact fit.
+    add_mana(&mut state, &[(ManaColor::B, 4)]);
+    begin_cast(&mut state, P0, source);
+    apply_choose_optional_additional_cost(&mut state, 1).unwrap();
+    assert!(drain_pending_cast_or_decide(&mut state).is_none());
+    assert_eq!(state.objects.get(payment).zone, Zone::Graveyard);
+    let item = resolving(&mut state, source, StackItemKind::Spell);
+    let (pending, search) = offer(&mut state, item, EternalOpV1::E5aV1(E5aOpV1::BeseechV1));
+    assert_eq!(
+        search.kind,
+        e3::E3ChoiceKindV1::E5aV1(E5aChoiceV1::BeseechSearchV1 { bargained: true })
+    );
+
+    let ordinal = |s: &GameState| {
+        s.environment_randomization_v2()
+            .unwrap()
+            .next_live_shuffle_ordinal(PhysicalOwnerV2::P0)
+    };
+    assert_eq!(ordinal(&state), 0);
+    let ((fit, mut next), crossed) = choice_at_receipt(
+        &state,
+        &pending,
+        |s, p| e3::finish_selection(s, p, &search, &[Target::Object(card)]),
+        moved(card, Zone::Library, Zone::Hand),
+    );
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.players[0].hand, [card]);
+    assert_eq!(ordinal(&fit), 1);
+    let cast = take_choice(&mut next);
+    assert_eq!(
+        cast.kind,
+        e3::E3ChoiceKindV1::E5aV1(E5aChoiceV1::BeseechCastV1)
+    );
+    assert_eq!(cast.candidates, [Target::Object(card)]);
+    assert_eq!(cast.bindings, [crate::eternal_e5a_v1::bind(&fit, card)]);
+
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, source))
+    );
+    assert_eq!(crossed.players[0].hand, [card]);
+    assert_eq!(crossed.players[0].library, [first, last]);
+    assert_eq!(ordinal(&crossed), 0);
 }

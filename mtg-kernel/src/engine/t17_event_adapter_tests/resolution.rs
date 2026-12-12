@@ -777,3 +777,47 @@ fn sagittars_volley_stops_before_scanning_the_remaining_fliers() {
     assert_eq!(fits.objects.get(other).damage, 1);
     assert_eq!(crossed.objects.get(other).damage, 0);
 }
+
+#[test]
+fn room_entry_stops_before_unlocking_either_cast_half() {
+    for (mode, door) in [(CastMode::Normal, 0), (CastMode::Alternative, 1)] {
+        let mut state = world();
+        let room = put(&mut state, P0, "Unholy Annex // Ritual Chamber", Zone::Hand);
+        // Keep both halves affordable so the cast mode is a real choice.
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+        issue_and_step_for_test(&mut state, Action::CastSpell(room)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCastMode(mode)).unwrap();
+        drive_to_item(&mut state, room, StackItemKind::Spell, None, &[]);
+
+        let (fits, crossed) = boundary(
+            &state,
+            room,
+            resolve_without_late_reads,
+            moved(room, Zone::Stack, Zone::Battlefield),
+        );
+        for (branch, expected) in [(&fits, Some(door)), (&crossed, None)] {
+            let live = branch.objects.get(room);
+            assert_eq!(live.zone, Zone::Battlefield);
+            for half in 0..=1 {
+                assert_eq!(
+                    standard_cards_v1::door_unlocked(branch, room, half),
+                    expected == Some(half)
+                );
+            }
+            let unlocks = branch
+                .engine
+                .event_log
+                .iter()
+                .filter_map(|event| match event {
+                    CommittedEvent::RoomDoorUnlockedV1 {
+                        object,
+                        zone_change_count,
+                        door,
+                    } => Some((*object, *zone_change_count, *door)),
+                    _ => None,
+                });
+            assert!(unlocks.eq(expected.map(|half| (room, live.zone_change_count, half))));
+        }
+    }
+}
