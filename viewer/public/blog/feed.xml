@@ -5,9 +5,17 @@
   <link rel="self" href="https://mtg-kernel.github.io/mtg-kernel/blog/feed.xml"/>
   <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/"/>
   <id>https://mtg-kernel.github.io/mtg-kernel/blog/</id>
-  <updated>2026-12-04T13:00:00Z</updated>
+  <updated>2026-12-11T13:00:00Z</updated>
   <author><name>MTG Kernel</name></author>
   <!-- Newest first. The weekly task adds one <entry> per post and updates <updated> above. -->
+  <entry>
+    <title>#4: One-step delay goes live, browser games, and Cube's launcher</title>
+    <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-11-delay-goes-live/"/>
+    <id>https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-11-delay-goes-live/</id>
+    <published>2026-12-11T08:00:00-05:00</published>
+    <updated>2026-12-11T13:00:00Z</updated>
+    <summary>One-step delayed training went live in Pauper (+10.79% cold, +15.43% steady in shared layout), Basilisk 3 now plays live in the browser alongside 100 new cards doubling Challenge deck coverage, and Vintage Cube cleared all three pending PRs.</summary>
+  </entry>
   <entry>
     <title>#3: One-step delay passes, an exact GPU learner, and Cube readiness</title>
     <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-04-one-step-delay/"/>
