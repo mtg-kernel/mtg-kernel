@@ -6434,11 +6434,15 @@ fn sprite_trigger_identity_v1(state: &GameState, ability: StackItemId, entered: 
 /// the row `after`, where its own independent evidence names one (round
 /// 14j of PR #1173, rulings 1659-1668). The entry row's `controller_before`
 /// is the graveyard's controller, which need not be the entering player:
-/// - Necromancy: the latest row from `after` to the entry that could stand
-///   for another return, cast or resolution (`return_interval_crossed_v1`)
-///   is the Aura's own entry from the stack, after its checked published
-///   cast after `after` (`necromancy_response_v1`), with no step boundary
-///   from it to the entry, and that Aura can explain this return
+/// - Necromancy: the latest entry onto the battlefield from `after` to the
+///   entry is the Aura's own entry from the stack, and every row between
+///   them that could stand for another return, cast or resolution
+///   (`return_interval_crossed_v1`) belongs to a spell cast after that entry
+///   that completed before the return (`completed_spells_between_v1`, round
+///   15a of PR #1173, rulings 1689-1696: a response to the Aura's trigger).
+///   The Aura's checked published cast is after `after`
+///   (`necromancy_response_v1`), with no step boundary from it to the entry,
+///   and that Aura can explain this return
 ///   (`necromancy_can_explain_v1`: on the battlefield at the return, the
 ///   card in that graveyard incarnation at its entry, and its retained pair
 ///   naming exactly the Sprite's entering incarnation, or, its pair gone
@@ -6463,9 +6467,19 @@ fn sprite_returned_under_v1(
         return None;
     };
     let card = (sprite, generation);
+    // Round 15a: the latest entry onto the battlefield before the return,
+    // with only completed spells between them.
     let aura = (after + 1..entered)
         .rev()
-        .find(|&i| return_interval_crossed_v1(history.get(i)))
+        .find(|&i| {
+            matches!(
+                history.get(i),
+                Some(CommittedEvent::ZoneChange {
+                    to: Zone::Battlefield,
+                    ..
+                })
+            )
+        })
         .and_then(|i| match history.get(i) {
             Some(CommittedEvent::ZoneChange {
                 object,
@@ -6474,7 +6488,8 @@ fn sprite_returned_under_v1(
                 ..
             }) => Some((*object, i)),
             _ => None,
-        });
+        })
+        .filter(|&(_, aura_entry)| completed_spells_between_v1(state, aura_entry, entered));
     if let Some((aura, aura_entry)) = aura {
         let explained = |&(cast_at, _): &(usize, PlayerId)| {
             cast_at > after
@@ -6503,6 +6518,85 @@ fn sprite_returned_under_v1(
         return None;
     }
     reanimate_controller_v1(state, card, entered, copies)
+}
+
+/// Whether every row after the entry `from` onto the battlefield and before
+/// the return at `to` that could stand for another return, cast or
+/// resolution (`return_interval_crossed_v1`) belongs to a spell cast after
+/// `from` that completed before `to` (round 15a of PR #1173, rulings
+/// 1689-1696): a response to the entering Aura's trigger, which resolves
+/// first. Each is read by its own cast identity and stack generation, never
+/// by proximity, identity number or a live name:
+/// - Its published cast (`PublishedCastIdentityV1`) after `from`. The same
+///   identity published again while it is on the stack (a retarget) adds
+///   nothing; another identity for it refuses. Its bare `SpellCast` follows
+///   the publication; a bare cast with none refuses.
+/// - Its departure before `to`: its move off the stack, not onto the
+///   battlefield, at its cast's stack generation, or a Prepare copy's
+///   cessation naming its cast identity (`PrepareCopyCeasedV1`).
+///
+/// Anything else refuses: a permanent entering between (Karmic Guide) could
+/// have made the return, a copy-producer publication could stand for
+/// another, a spell still on the stack at the return was not out of the
+/// way, and a spell cast before `from` leaving the stack is not read as a
+/// response.
+fn completed_spells_between_v1(state: &GameState, from: usize, to: usize) -> bool {
+    let history = &state.engine.event_history;
+    // Spells cast after `from` still on the stack: the spell, its cast
+    // identity and its stack generation.
+    let mut open: Vec<(ObjectId, StackItemId, u32)> = Vec::new();
+    for i in from + 1..to {
+        let Some(event) = history.get(i) else {
+            return false;
+        };
+        match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                let cast = (
+                    receipt.spell,
+                    receipt.stack_item_id,
+                    receipt.stack_zone_change_count,
+                );
+                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
+                    Some(&open_cast) if open_cast != cast => return false,
+                    Some(_) => {}
+                    None => open.push(cast),
+                }
+            }
+            CommittedEvent::SpellCast { spell, .. } => {
+                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+                    return false;
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: left_for,
+                ..
+            } => {
+                let Some(at) = open.iter().position(|&(spell, ..)| spell == *object) else {
+                    return false;
+                };
+                if *left_for == Zone::Battlefield
+                    || zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, open[at].2))
+                {
+                    return false;
+                }
+                open.remove(at);
+            }
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let Some(at) = open
+                    .iter()
+                    .position(|&(_, identity, _)| identity == *stack_item_id)
+                else {
+                    return false;
+                };
+                open.remove(at);
+            }
+            event if return_interval_crossed_v1(Some(event)) => return false,
+            _ => {}
+        }
+    }
+    open.is_empty()
 }
 
 /// Possible competing controllers, kept separate because only
