@@ -15448,6 +15448,8 @@ enum R9lRouteV1 {
     /// Flash puts in Karmic Guide, whose trigger returns the caster's
     /// own Angler while Necromancy waits for the opponent's Image.
     Guided,
+    /// The opponent's Necromancy returns the Angler and stays attached.
+    SecondNecromancy,
     /// An instant returns the caster's own top creature while the trigger waits.
     SpellReturn(&'static str, Zone),
     /// Round 13b of PR #1173 (rulings 1539-1546): as `Direct`, with Emeritus
@@ -15558,6 +15560,7 @@ fn r9l_game_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SecondNecromancy
             | R9lRouteV1::SpellReturn(..)
             | R9lRouteV1::Prepared
             | R9lRouteV1::SpriteBelow(..)
@@ -15575,8 +15578,11 @@ fn r9l_game_v1(
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
-    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(..))
-        .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
+    let angler = matches!(
+        route,
+        R9lRouteV1::Guided | R9lRouteV1::SecondNecromancy | R9lRouteV1::SpellReturn(..)
+    )
+    .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
     let welder = (route == R9lRouteV1::Welded).then(|| {
         let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
         let stone = put(&mut state, owner, "Mind Stone", Zone::Battlefield);
@@ -15813,7 +15819,9 @@ fn r9l_game_v1(
             }
         }
         if let Some(angler) = angler {
-            if let R9lRouteV1::SpellReturn(name, origin) = route {
+            if route == R9lRouteV1::SecondNecromancy {
+                second_necromancy_response_v1(state, actor, necromancy, angler);
+            } else if let R9lRouteV1::SpellReturn(name, origin) = route {
                 return_angler_above_necromancy_v1(state, actor, necromancy, angler, name, origin);
             } else {
                 r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
@@ -18495,6 +18503,134 @@ fn opposing_necromancy_response_v1(cases: &[(bool, bool)], guided: bool) {
             );
         }
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// The opponent responds while the first Necromancy's Image trigger waits.
+fn second_necromancy_response_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    first: ObjectId,
+    angler: ObjectId,
+) {
+    let waiting = |game: &GameState| {
+        game.stack.last().is_some_and(|item| {
+            item.source == first && item.kind == crate::state::StackItemKind::TriggeredAbility
+        })
+    };
+    let opponent = actor.opponent();
+    run_until_v1(
+        game,
+        |state, decision| {
+            waiting(state)
+                && matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == opponent)
+        },
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
+    let second = put(game, opponent, "Necromancy", Zone::Hand);
+    add_mana_v1(game, opponent, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+    cast_v1(game, second, &[]);
+    run_until_v1(
+        game,
+        |state, decision| {
+            state.objects.get(angler).zone == Zone::Battlefield
+                && waiting(state)
+                && matches!(decision, Decision::CastSpellOrPass { .. })
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == second && legal_targets.contains(&Target::Object(angler)) => {
+                Some(Action::ChooseTarget(Target::Object(angler)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(angler).controller, opponent);
+    assert_eq!(
+        game.objects.get(second).v4.attached_to,
+        Some(live_link_v1(game, angler))
+    );
+}
+
+#[test]
+fn flat_v9_round14g_eternal_necromancy_above_departed_necromancy() {
+    let actor = PlayerId::P0;
+    let (game, [image, first]) = r9l_game_v1(actor, true, R9lRouteV1::SecondNecromancy);
+    let game = game.expect("the first Necromancy returned Image after the second returned Angler");
+    let records = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+    let &[(second, Some(angler))] = records.as_slice() else {
+        panic!("expected just the second Necromancy pair: {records:?}");
+    };
+    assert_ne!(second.object, first);
+    assert_eq!(game.objects.get(second.object).v4.attached_to, Some(angler));
+    assert_eq!(game.objects.get(angler.object).controller, actor.opponent());
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entered, departed] = moves(first)[..] else {
+        panic!("first Aura")
+    };
+    let [response] = moves(second.object)[..] else {
+        panic!("second Aura")
+    };
+    let [returned] = moves(angler.object)[..] else {
+        panic!("Angler")
+    };
+    let [entry, left] = moves(image)[..] else {
+        panic!("Image")
+    };
+    assert!(entered < response && response < returned && returned < entry);
+    assert!(entry < departed && departed < left);
+    let cast = (entered + 1..response)
+        .find(|&at| {
+            matches!(
+                history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.spell == second.object && receipt.controller == actor.opponent()
+            )
+        })
+        .expect("the second Necromancy was cast in response");
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    assert!(entry < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    let label = "Angler bound to the responding Necromancy";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("second cast missing", &|state| {
+                r9_unrelated_row_v1(state, cast)
+            }),
+            ("second pair missing", &|state| {
+                let mut changed = state.clone();
+                changed
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .c5c
+                    .necromancies
+                    .clear();
+                changed
+            }),
+            ("second pair names another incarnation", &|state| {
+                let mut changed = state.clone();
+                changed.eternal_v1.as_mut().unwrap().c5c.necromancies[0]
+                    .1
+                    .as_mut()
+                    .unwrap()
+                    .zone_change_count += 1;
+                changed
+            }),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
