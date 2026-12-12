@@ -778,3 +778,211 @@ fn finish_cast_discard_projection_carries_and_stops_at_the_spell() {
         assert!(crossing.world.engine.pending_discard.is_some());
     }
 }
+
+// A crossing can end the scratch payment before the caller tries a second
+// target or method. Check attempts as well as actual charges, since the
+// quote routine itself refuses an already crossed meter.
+fn check_target_walk(state: &GameState, walk: impl Fn(&GameState, &PreviewMeterV1) -> bool) {
+    let cost = preview_steps(state, |s, meter| assert!(walk(s, meter)));
+    assert!(
+        (1..=4096).contains(&cost),
+        "expected a compound payment, got {cost} steps"
+    );
+    for remaining in 0..=cost {
+        let mut live = state.clone();
+        start_at(&mut live, STEP_BOUND_V1 - remaining);
+        let meter = PreviewMeterV1::carried(&live);
+        let fits = remaining == cost;
+        late_charges_v1::take();
+        late_writes_v1::take();
+        assert_eq!(walk(&live, &meter), fits);
+        assert_eq!(meter.crossed(), !fits);
+        let charges = late_charges_v1::take();
+        let attempts = late_writes_v1::take();
+        assert!(charges.is_empty(), "{remaining} steps left: {charges:?}");
+        assert!(attempts.is_empty(), "{remaining} steps left: {attempts:?}");
+        assert_eq!(meter.carry_to(&mut live), !fits);
+        assert_eq!(
+            steps_since_decision_v1(&live),
+            STEP_BOUND_V1 + u64::from(!fits)
+        );
+        assert_eq!(
+            live.engine.event_history.len(),
+            state.engine.event_history.len()
+        );
+    }
+}
+
+#[test]
+fn quoted_target_walk_stops_before_another_torch_or_payment_method() {
+    use crate::mana::ManaColor;
+    let mut state = world();
+    state.active_player = P1;
+    state.priority_player = P1;
+    let torch = put(&mut state, P1, "Kaervek's Torch", Zone::Hand);
+    state.players[P1.index()].mana_pool[ManaColor::R.pool_index()] = 2;
+    let deprive = put(&mut state, P0, "Deprive", Zone::Graveyard);
+    put(&mut state, P0, "Island", Zone::Battlefield);
+    put(&mut state, P0, "Forest", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 4;
+    issue_and_step_for_test(&mut state, Action::CastSpell(torch)).unwrap();
+    for _ in 0..2 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(P0)),
+            other => panic!("unexpected Torch announcement: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let (copy, _) = copy_spell_for(&mut state, torch, P1).unwrap();
+    let def = &card_def::CARD_DEFS[state.objects.get(deprive).card_def as usize];
+    let targets = completable_next_targets_for_controller_and_source(
+        def.target_spec,
+        &[],
+        P0,
+        targeting_source_for_object(&state, deprive),
+        &state,
+    );
+    assert_eq!(targets.len(), 2);
+    for spell in [torch, copy] {
+        assert!(targets.contains(&Target::Object(spell)));
+    }
+    // Retrace requires a land discard as well as Deprive's printed bounce.
+    check_target_walk(&state, |s, meter| {
+        torch_mode_payable_v1(
+            def,
+            deprive,
+            Zone::Graveyard,
+            CastMethodV4::Normal,
+            0,
+            P0,
+            s,
+            None,
+            meter,
+        )
+    });
+}
+
+#[test]
+fn quoted_target_walk_stops_before_extending_a_sibling_prefix() {
+    let mut state = world();
+    let spell = put(&mut state, P0, "Ride's End", Zone::Graveyard);
+    put(&mut state, P0, "Forest", Zone::Hand);
+    put(&mut state, P0, "Brainstorm", Zone::Hand);
+    state.players[P0.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 2;
+    for _ in 0..2 {
+        let creature = put(&mut state, P1, "Thraben Inspector", Zone::Battlefield);
+        state.objects.get_mut(creature).tapped = true;
+    }
+    // No printed reducer carries a second object cost. Compose one just
+    // for this walk. The empty prefix is too expensive, but either tapped
+    // target makes a discard plus retrace payment affordable.
+    let def = card_def::CardDef {
+        additional_cost: Some(&[card_def::CostComponent::DiscardCards(1)]),
+        flashback: None,
+        escape: None,
+        mode2: None,
+        mode3: None,
+        omen: None,
+        bestow: None,
+        adventure: None,
+        transform_face: None,
+        saga: None,
+        ..card_def::CARD_DEFS[state.objects.get(spell).card_def as usize]
+    };
+    assert_eq!(
+        completable_next_targets_for_controller_and_source(
+            def.target_spec,
+            &[],
+            P0,
+            targeting_source_for_object(&state, spell),
+            &state,
+        )
+        .len(),
+        2
+    );
+    check_target_walk(&state, |s, meter| {
+        cast_target_prefix_is_payable(
+            &def,
+            spell,
+            def.target_spec,
+            P0,
+            &[],
+            s,
+            (CastMethodV4::Normal, None),
+            meter,
+        )
+    });
+}
+
+#[test]
+fn deprive_detached_payment_stops_before_the_land_scan_and_retry() {
+    use crate::mana::ManaColor;
+    use crate::step_bound_v1::{late_reads_v1, with_bound_v1};
+
+    let mut state = world();
+    state.active_player = P1;
+    state.priority_player = P1;
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    let spell = put(&mut state, P0, "Deprive", Zone::Hand);
+    let lands = [0, 1].map(|_| put(&mut state, P0, "Island", Zone::Battlefield));
+    state.players[P1.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(P0))).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    assert_eq!(state.stack.last().unwrap().source, bolt);
+
+    let def = &card_def::CARD_DEFS[state.objects.get(spell).card_def as usize];
+    let selected = spell_costs_v1::selected_spell_mana_costs_for_source_v1(
+        spell,
+        def,
+        (CastMethodV4::Normal, false, 0),
+        &[Target::Object(bolt)],
+        P0,
+        &state,
+    )
+    .unwrap();
+    let choices = selected
+        .component_choices_v1(def, CastMethodV4::Normal, P0, &state, &[lands[0]])
+        .unwrap();
+    let groups = choices
+        .chosen_by_group
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let quote = |s: &GameState| {
+        selected.payment_plan_with_component_choices_v1(0, P0, spell, s, (0, 0), &groups, &[])
+    };
+
+    // The detached check starts at zero even with no live steps left.
+    start_at(&mut state, STEP_BOUND_V1);
+    let original = state.diagnostic_state_hash();
+    let plan = quote(&state).expect("a tapped Island can still be returned");
+    assert_eq!(plan.mana.taps.len(), 2);
+    assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1);
+    assert_eq!(state.diagnostic_state_hash(), original);
+    let mut scratch = state.clone();
+    let spent = PreviewMeterV1::detached().run(&mut scratch, |s| plan.commit(s, P0, spell));
+    assert_eq!(spent, 2);
+    let cost = steps_since_decision_v1(&scratch);
+    assert!((1..=64).contains(&cost));
+    assert!(lands.iter().all(|&id| scratch.objects.get(id).tapped));
+
+    start_at(&mut state, 0);
+    let unspent = state.diagnostic_state_hash();
+    assert!(with_bound_v1(cost, || quote(&state)).is_some());
+    for limit in 0..cost {
+        late_reads_v1::take();
+        late_charges_v1::take();
+        assert!(
+            with_bound_v1(limit, || quote(&state)).is_none(),
+            "limit {limit}"
+        );
+        assert!(late_reads_v1::take().is_empty());
+        assert!(late_charges_v1::take().is_empty());
+        assert_eq!(steps_since_decision_v1(&state), 0);
+    }
+    assert_eq!(state.diagnostic_state_hash(), unspent);
+    assert!(lands.iter().all(|&id| !state.objects.get(id).tapped));
+}

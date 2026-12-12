@@ -1289,3 +1289,115 @@ fn closed_hunter_custody_proof_rejects_live_state_tamper_after_cached_cursor() {
         assert!(validate(&log_tamper).is_err());
     }
 }
+
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn step_bound_hunter_death_draw_stops_before_borrowed_removal_and_history_scan() {
+    use crate::step_bound_v1::{
+        enter_driver_world_v1, late_charges_v1, late_reads_v1, late_writes_v1,
+        steps_since_decision_v1, STEP_BOUND_V1,
+    };
+
+    let actor = PlayerId::P1;
+    let (mut state, hunter, other) = attack_state(actor);
+    menu(&mut state);
+    engine::step(
+        &mut state,
+        Action::ChooseEffectTarget(crate::state::Target::Object(other)),
+    )
+    .unwrap();
+    // Pass both seats on the death trigger produced by the actual sacrifice.
+    for _ in 0..2 {
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        engine::step(&mut state, Action::Pass).unwrap();
+    }
+    assert_eq!(state.engine.priority_passes, [true, true]);
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, hunter);
+    assert!(matches!(
+        item.inline_effect.as_ref().and_then(binding),
+        Some((_, false))
+    ));
+    let loan = acquire(&state, item, true, false)
+        .unwrap()
+        .unwrap()
+        .expected;
+    let start = state.engine.event_history.len();
+
+    // Keep the driver's meter visible until we have checked its count and source.
+    let run = |remaining| {
+        let mut branch = state.clone();
+        let mut budget = branch.engine.event_history.step_budget_v1();
+        budget.steps = STEP_BOUND_V1 - remaining;
+        branch.engine.event_history.set_step_budget_v1(budget);
+        late_reads_v1::take();
+        late_writes_v1::take();
+        late_charges_v1::take();
+        late_charges_v1::take_crossings();
+        let decision =
+            engine::advance_until_decision_in_driver_v1(&mut enter_driver_world_v1(&mut branch));
+        (branch, decision)
+    };
+    let (control, next) = run(STEP_BOUND_V1);
+    assert!(matches!(next, Decision::CastSpellOrPass { .. }));
+    assert!(control.stack.is_empty());
+    validate(&control).unwrap();
+    let history = &control.engine.event_history;
+    let draw = history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find_map(|(at, event)| {
+            matches!(event, CommittedEvent::Draw { player, object: Some(_) } if *player == actor)
+                .then_some(at)
+        })
+        .expect("the captured death ability drew a card");
+    let cost = steps_since_decision_v1(&control);
+    let (exact, offered) = run(cost);
+    assert_eq!(steps_since_decision_v1(&exact), STEP_BOUND_V1);
+    assert_eq!(offered, next);
+    assert_eq!(exact, control);
+    assert_eq!(late_charges_v1::take_crossings(), 0);
+
+    // The first interval that reaches the draw commits it as charge 65,537.
+    let (crossed, stopped) = (0..cost)
+        .map(run)
+        .find(|(branch, _)| branch.engine.event_history.get(draw) == history.get(draw))
+        .expect("the draw precedes completion of the trigger");
+    let writes = late_writes_v1::take();
+    let reads = late_reads_v1::take();
+    assert!(
+        writes.is_empty() && reads.is_empty(),
+        "late Hunter work: {writes:?} {reads:?}"
+    );
+    assert!(late_charges_v1::take().is_empty());
+    assert_eq!(late_charges_v1::take_crossings(), 1);
+    let mechanic = engine::UnsupportedMechanic::StepBoundExceeded;
+    assert_eq!(
+        stopped,
+        Decision::Halted {
+            mechanic,
+            source: hunter
+        }
+    );
+    assert_eq!(crossed.engine.halted, Some((mechanic, hunter)));
+    let budget = crossed.engine.event_history.step_budget_v1();
+    assert_eq!(budget.steps, STEP_BOUND_V1 + 1);
+    assert_eq!(budget.halt_source, Some(hunter));
+    assert_eq!(crossed.engine.event_history.len(), draw + 1);
+    assert_eq!(
+        crossed.engine.event_history.common_prefix_len_v2(history),
+        draw + 1
+    );
+    assert_eq!(
+        crossed.players[actor.index()].hand,
+        control.players[actor.index()].hand
+    );
+    assert_eq!(crossed.stack.last(), Some(&loan));
+}

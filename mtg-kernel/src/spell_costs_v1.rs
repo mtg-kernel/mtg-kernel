@@ -496,7 +496,9 @@ impl SelectedSpellManaCostsV1 {
                 .flat_map(|(_, chosen)| chosen.iter().copied())
                 .collect::<Vec<_>>();
             if !returned_lands.is_empty() {
-                let survives = |payment: &SpellManaPaymentV1| {
+                // A completed payment can lose a land and allow a retry. An
+                // interrupted projection has no survival result to retry.
+                let survives = |payment: &SpellManaPaymentV1| -> Option<bool> {
                     let mut projected = state.clone();
                     projected.engine.pending_cast = None;
                     projected.engine.pending_discard = None;
@@ -506,30 +508,41 @@ impl SelectedSpellManaCostsV1 {
                     // A read-only payment quote on a detached meter: its work
                     // is uncharged and never depends on the live interval's
                     // position (round 21, A1).
-                    crate::step_bound_v1::PreviewMeterV1::detached()
-                        .run(&mut projected, |projected| {
-                            payment.commit(projected, player, source)
-                        });
+                    let meter = crate::step_bound_v1::PreviewMeterV1::detached();
+                    meter.run(&mut projected, |projected| {
+                        payment.commit(projected, player, source)
+                    });
+                    if meter.crossed() {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                        &projected,
+                        "Deprive return candidates",
+                    );
                     let candidates = super::return_permanent_cost_candidates(
                         player,
                         &projected,
                         card_def::PermanentFilterDef::LandV1,
                         &[],
                     );
-                    projected.engine.halted.is_none()
-                        && returned_lands.iter().all(|object| {
-                            candidates.iter().any(|binding| {
-                                binding.object == *object
-                                    && binding.expected_zone_change_count
-                                        == state.objects.get(*object).zone_change_count
-                            })
-                        })
+                    Some(
+                        projected.engine.halted.is_none()
+                            && returned_lands.iter().all(|object| {
+                                candidates.iter().any(|binding| {
+                                    binding.object == *object
+                                        && binding.expected_zone_change_count
+                                            == state.objects.get(*object).zone_change_count
+                                })
+                            }),
+                    )
                 };
-                if !survives(&payment) {
+                if !survives(&payment)? {
                     // Keep the selected land out of mana production and
                     // retry the same planner. Another source may save it.
                     reserved.extend(returned_lands.iter().copied());
-                    return plan(&reserved).filter(survives);
+                    let retry = plan(&reserved)?;
+                    return survives(&retry)?.then_some(retry);
                 }
             }
         }

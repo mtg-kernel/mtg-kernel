@@ -7,7 +7,7 @@ use crate::event_history_v1::{EventKindV1, ProvedV1};
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{DeferCrossingV1 as _, StopV1};
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -767,7 +767,7 @@ fn record_removal(
     state: &mut GameState,
     owner: &RemovalOwnerV1,
     kind: RemovalKindV1,
-) -> Result<usize, String> {
+) -> Result<usize, StopV1> {
     if state.stack.iter().any(|item|item.v4.stack_item_id==owner.item.v4.stack_item_id)
         || state.engine.event_history.scan_for_v1(&[EventKindV1::GarrukDrawRemovedV1]).iter().any(|event|matches!(event,
             CommittedEvent::GarrukDrawRemovedV1 {capture_history_index,..} if *capture_history_index==owner.index)) {
@@ -781,11 +781,10 @@ fn record_removal(
             capture_history_index: owner.index,
             item: Box::new(owner.item.clone()),
             kind,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(at)
 }
-pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), String> {
+pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), StopV1> {
     let removal = record_removal(state, &owner, RemovalKindV1::Countered)?;
     state
         .engine
@@ -794,15 +793,14 @@ pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> R
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: None,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 pub(crate) fn resolve_removed(
     state: &mut GameState,
     owner: RemovalOwnerV1,
     ctx: &ExecCtx,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     if Some(owner.item.v4.stack_item_id) != ctx.stack_item_id
         || owner.item.source != ctx.source
         || owner.item.controller != ctx.controller
@@ -824,7 +822,7 @@ pub(crate) fn resolve_removed(
     )?;
     let draw = if should_draw {
         let start = state.engine.event_history.len();
-        crate::event::propose_and_commit(state, ProposedEvent::draw(ctx.controller));
+        crate::event::try_propose_and_commit(state, ProposedEvent::draw(ctx.controller))?;
         Some(
             state
                 .engine
@@ -849,8 +847,7 @@ pub(crate) fn resolve_removed(
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: draw,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 

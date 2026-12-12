@@ -776,18 +776,93 @@ fn a_covered_collection_edit_restarts_collection_at_zero() {
     assert_eq!(found, Ok(vec![capture_index]));
 }
 
-/// Item 3 and the recovery rule: a restored world whose recovery crosses
-/// where a warm copy's validation completes settles with the latched first
-/// source, publishes nothing, and runs no restore or comparison after the
-/// crossing; the same bound and bytes give the same result again. The
-/// recovery stops inside the replay whose charge first passes the bound, and
-/// the source it latches is the one that replay records at its crossing
-/// charge: the item the replayed operation was processing (its suspended
-/// effect's source, else the top of its stack, else its first waiting
-/// trigger), not the validated world's own item. A warm copy whose prefix
-/// proves every earlier row, entered at the same charge, crosses at the same
-/// step of the same replay and latches the same source, and the settlement
-/// the driver makes returns the bound halt with it.
+/// The same Drake trigger waits on the stack through both operations.
+/// The first charge of the mana activation belongs to the Island. The
+/// next advance's first pass has yet to select an object.
+#[test]
+fn recovery_distinguishes_a_mana_source_from_an_unowned_advance() {
+    use super::tests::{cast, damage_three};
+    use crate::engine::Action;
+    use crate::ids::ObjectId;
+    use crate::linked_aura_operation_v1::OperationV1;
+    use crate::policy_observation_v6::tests::put;
+    use crate::state::Zone;
+
+    let actor = PlayerId::P0;
+    let (mut state, drake) = cast(actor);
+    let island = put(&mut state, actor, "Island", Zone::Battlefield);
+    assert_ne!(island, ObjectId(0));
+    assert_ne!(drake, ObjectId(0));
+    assert_ne!(island, drake);
+    damage_three(&mut state, drake, actor);
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == actor
+    ));
+    let tap = Action::ActivateManaAbility(island);
+    engine::step(&mut state, tap.clone()).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.objects.get(island).tapped);
+
+    // Measure only where to cross. Each expected source comes from the
+    // fixture, independently of the replay's meter and halt selection.
+    let bytes = serde_json::to_vec(&state).unwrap();
+    let restore = || serde_json::from_slice::<GameState>(&bytes).unwrap();
+    let (verdict, _, probes) = metered(&mut restore());
+    assert_eq!(verdict, VerdictV1::Accepted);
+    let charges = single_attempts(&probes);
+    let [.., (activation, _), (advance, _)] = charges.as_slice() else {
+        panic!("missing mana activation and advance");
+    };
+    for (index, expected_operation, source) in [
+        (*activation, OperationV1::Step(tap), island),
+        (*advance, OperationV1::Advance, ObjectId(0)),
+    ] {
+        let row = custody::journal(&state.engine.event_history[index as usize]).unwrap();
+        let JournalV1::Enclosing {
+            original,
+            operation,
+            ..
+        } = &row.value
+        else {
+            panic!("expected an enclosing row");
+        };
+        assert_eq!(operation, &expected_operation);
+        assert_eq!(original.stack.last().unwrap().source, drake);
+        let bound: u64 = charges
+            .iter()
+            .take_while(|&&(at, _)| at < index)
+            .map(|&(_, cost)| cost)
+            .sum();
+        let mut restored = restore();
+        with_bound_v1(bound, || {
+            let (verdict, charge, probes) = metered(&mut restored);
+            assert_eq!(verdict, VerdictV1::Crossed);
+            assert_eq!(charge, bound + 1);
+            assert_eq!(probes.replay_charges.last(), Some(&(index, 1)));
+            assert_eq!(probes.late_replay_work, 0);
+            assert_eq!(prefix(&restored), MeteredPrefixV1::default());
+            assert_eq!(
+                restored.engine.event_history.step_budget_v1().halt_source,
+                Some(source)
+            );
+            assert_eq!(
+                crate::step_bound_v1::crossed_terminal_v1(&mut restored),
+                Some(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                })
+            );
+        });
+    }
+}
+
+/// A recovery that crosses the limit publishes nothing and skips all
+/// remaining replays and comparisons. Starting the same replay with a
+/// proven prefix must stop at the same charge with the same source.
 #[test]
 fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     let sample = &samples()[1];
@@ -849,69 +924,8 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
         attempts.iter().map(|&(index, _)| index).collect::<Vec<_>>()
     );
     let source = budget.halt_source.expect("the first source is latched");
-    // Independently of the source-selection code: the latched source is an
-    // item of the crossing row's own operation (its suspended effect, a
-    // stack item or a waiting trigger, in the operation's recorded input or
-    // output world), a permanent the operation tapped (a mana ability's land:
-    // a crossing in its activation names it), or no object (`ObjectId(0)`,
-    // which a crossing outside any object's work names, as a replay does
-    // before its operation's item exists), never a nonzero object foreign to
-    // the operation. Which case held is printed.
-    let CommittedEvent::DrakeJournalV1 { record } = &warm.engine.event_history[crossing as usize]
-    else {
-        panic!("the crossing row is a Drake journal row");
-    };
-    let JournalV1::Enclosing {
-        original, output, ..
-    } = &record.value
-    else {
-        panic!("the crossing row is an enclosing operation");
-    };
-    let items = |world: &GameState| -> Vec<crate::ids::ObjectId> {
-        world
-            .engine
-            .pending_effect
-            .iter()
-            .map(|pending| pending.ctx.source)
-            .chain(world.stack.iter().map(|item| item.source))
-            .chain(
-                world
-                    .engine
-                    .pending_triggers
-                    .iter()
-                    .map(|trigger| trigger.source),
-            )
-            .collect()
-    };
-    let operation = [items(original), items(output)].concat();
-    let seen = |world: &GameState| {
-        world
-            .objects
-            .try_get(source)
-            .map(|object| (object.zone, object.tapped))
-    };
-    use crate::state::Zone;
-    let tapped_by_it = matches!(
-        (seen(original), seen(output)),
-        (
-            Some((Zone::Battlefield, false)),
-            Some((Zone::Battlefield, true))
-        )
-    );
-    let no_object = source == crate::ids::ObjectId(0);
-    eprintln!(
-        "recovery_crossing_source_v1 source={source:?} item={} tapped={tapped_by_it} \
-         no_object={no_object} operation={operation:?}",
-        operation.contains(&source)
-    );
-    assert!(
-        operation.contains(&source) || tapped_by_it || no_object,
-        "{source:?} is no item of the crossing row's operation ({operation:?}), no \
-         permanent it tapped and not the no-object source: (zone, tapped) before {:?}, \
-         after {:?}",
-        seen(original),
-        seen(output)
-    );
+    // Pair 29 crosses before the operation has selected a processing object.
+    assert_eq!(source, crate::ids::ObjectId(0));
     assert_eq!(
         settled,
         Some(Decision::Halted {

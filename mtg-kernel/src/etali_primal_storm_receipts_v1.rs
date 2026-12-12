@@ -225,6 +225,8 @@ pub(crate) fn record_cast(
     source: StackSourceContractV4,
     cast_at: usize,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Etali cast dispatch");
     if !state.etali_commit_receipts_v1 {
         return Ok(());
     }

@@ -16660,7 +16660,14 @@ fn cast_target_prefix_is_payable(
     }
     completable_next_targets_for_controller_and_source(spec, targets, controller, source, state)
         .into_iter()
+        // A deeper quote can cross on the preceding sibling.
+        .take_while(|_| !meter.crossed())
         .any(|target| {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(
+                meter,
+                "target prefix extension",
+            );
             let mut extended = targets.to_vec();
             extended.push(target);
             cast_target_prefix_is_payable(
@@ -17089,6 +17096,8 @@ fn torch_mode_payable_v1(
         std::slice::from_ref(&cast_method)
     };
     let quote = |quote_state: &GameState, method: CastMethodV4, target: Target| {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(meter, "Torch target quote");
         spell_costs_v1::selected_spell_quote_with_grant_v1(
             def,
             id,
@@ -17107,10 +17116,20 @@ fn torch_mode_payable_v1(
         )
         .is_some()
     };
-    if first
-        .iter()
-        .any(|&target| methods.iter().any(|&method| quote(state, method, target)))
-    {
+    let payable = |world: &GameState, methods: &[CastMethodV4]| {
+        for &target in &first {
+            for &method in methods {
+                if quote(world, method, target) {
+                    return true;
+                }
+                if meter.crossed() {
+                    return false;
+                }
+            }
+        }
+        false
+    };
+    if payable(state, methods) {
         return true;
     }
     if meter.crossed() {
@@ -17126,9 +17145,7 @@ fn torch_mode_payable_v1(
     }
     let mut projected = state.clone();
     crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
-    first
-        .iter()
-        .any(|&target| quote(&projected, CastMethodV4::Normal, target))
+    payable(&projected, &[CastMethodV4::Normal])
 }
 
 /// Returns the supported Omen definition for the current cast pipeline.
@@ -21928,11 +21945,26 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
     })
 }
 
+/// Reconstruction charges belong to the open validation frame until
+/// `validate_metered_v1` returns. Check that frame before preflight turns
+/// a native refusal into a halt and discards its reason.
+fn preflight_replay_v1(
+    state: &GameState,
+    validate: impl FnOnce(&GameState) -> Result<(), String>,
+) -> Result<(), String> {
+    validate(state).inspect_err(|refusal| {
+        step_bound_v1::debug_assert_crossing_latched_in_budget_v1(
+            step_bound_v1::frame_meter_v1(state),
+            refusal,
+        );
+    })
+}
+
 /// The halt the driver's preflight records for a world whose saved state
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
 fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
-    if let Err(_error) = guarded_time_stop_validate_v1(state)
+    if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
         .and_then(|()| {
@@ -21969,7 +22001,11 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     if let Err(source) = validate_battlefield_pt(state) {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
-    if native_validation_stage("drake", crate::drake_hatcher_v1::custody::validate(state)).is_err()
+    if native_validation_stage(
+        "drake",
+        preflight_replay_v1(state, crate::drake_hatcher_v1::custody::validate),
+    )
+    .is_err()
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
@@ -21981,7 +22017,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     {
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
-    if let Err(_error) = crate::fiendish_panda_v1::validate_state(state) {
+    if let Err(_error) = preflight_replay_v1(state, crate::fiendish_panda_v1::validate_state) {
         #[cfg(test)]
         eprintln!("Panda prework validation rejected: {_error}");
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
@@ -24164,7 +24200,9 @@ fn resume_owned_pending_effect_in_scope(
             if stop_crossed_at_v1(state, item.source) {
                 return crate::step_bound_v1::crossed_terminal_v1(state);
             }
-            crate::source_power_activation_v1::finish(state, &item);
+            if let Err(crossed) = crate::source_power_activation_v1::finish(state, &item) {
+                return Some(crossed.settle_decision_at(state, Some(item.source)));
+            }
             crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             let finished = if let Some(owner) = inspiration_owner.as_ref() {
                 effect::finish_owned_inspiration_resolution(
@@ -30899,7 +30937,9 @@ fn counter_stack_item_in_zone(
     crate::ravenous_amulet_v1::countered(state, ravenous_counter_owner)?;
     if let Some(owner) = arahbo_counter_owner {
         crate::arahbo_v1::record_counter_input(state, &owner)?;
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::arahbo_v1::counter_removed(state, owner)?;
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     if let Some(owner) = garruk_counter_owner {
         crate::garruks_uprising_v1::counter_removed(state, owner)?;
@@ -30941,7 +30981,9 @@ fn counter_stack_item_in_zone(
         &item,
     )?;
 
-    crate::fiendish_panda_v1::custody::counter_removed(state, panda_counter_owner.as_ref(), &item)?;
+    crate::fiendish_panda_v1::custody::counter_removed(state, panda_counter_owner.as_ref(), &item)
+        .map_err(|error| step_bound_v1::classify_refusal_v1(state, error))?;
+    step_bound_v1::crossed_v1(state)?;
     crate::bloodthirsty_conqueror_v49::custody::counter_removed(
         state,
         conqueror_counter_owner.as_ref(),
@@ -30984,10 +31026,8 @@ fn counter_stack_item_in_zone(
         &item,
         effect::FrenziedGoblinOutcomeV1::Countered,
     )?;
-    effect::kaito_cunning_v75::record_not_resolved(state, &item, true)?;
-    effect::chandra_flameshaper_v1::record_not_resolved(state, &item, true)?;
-    crate::source_power_activation_v1::finish(state, &item);
-    crate::step_bound_v1::crossed_v1(state)?;
+    record_unresolved_loyalty_v1(state, &item, true)?;
+    crate::source_power_activation_v1::finish(state, &item)?;
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     crate::authority_of_the_consuls_v1::record_countered(state, &item);
     crate::step_bound_v1::crossed_v1(state)?;
@@ -30996,6 +31036,7 @@ fn counter_stack_item_in_zone(
     crate::librarian_activation_v1::record_countered(state, &item, librarian_counter_owner)?;
     if let Some(owner) = ajani_counter_owner {
         crate::ajani_full_v42::lifecycle::complete(state, owner, None)?;
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     crate::krenko_v1::countered(state, krenko_counter_owner)?;
     crate::fishing_pole_v39::lifecycle::removed_input(state, fishing_counter_owner.as_ref(), true)?;
@@ -31024,6 +31065,9 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
     #[cfg(feature = "eternal-fixtures")]
     retire_storm_targets_v1(state, item);
     crate::librarian_activation_v1::finish(state, item);
+    if stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
         return Ok(());
@@ -31102,13 +31146,26 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
     effect::genesis_wave_v1::finish_terminal(state, genesis_terminal, destination)
 }
 
+// Both countering and losing the last legal target end an activation.
+// Stop before checking another owner's history when either receipt crosses.
+fn record_unresolved_loyalty_v1(
+    state: &mut GameState,
+    item: &StackItem,
+    countered: bool,
+) -> Result<(), StopV1> {
+    effect::kaito_cunning_v75::record_not_resolved(state, item, countered)?;
+    step_bound_v1::crossed_v1(state)?;
+    effect::chandra_flameshaper_v1::record_not_resolved(state, item, countered)?;
+    step_bound_v1::crossed_v1(state)?;
+    Ok(())
+}
+
 /// A spell countered by the rules for having no legal targets performs none
 /// of its resolution effects. In particular, an Omen or Adventure card goes
 /// to the graveyard here rather than applying its successful post-resolution
 /// departure (library shuffle, or exile-with-permission).
 fn finish_failed_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
-    effect::kaito_cunning_v75::record_not_resolved(state, item, false)?;
-    effect::chandra_flameshaper_v1::record_not_resolved(state, item, false)?;
+    record_unresolved_loyalty_v1(state, item, false).map_err(StopV1::into_native_v1)?;
     if item.kind == StackItemKind::Spell && item.v4.cast_method == Some(CastMethodV4::Omen) {
         let departure = plan_spell_departure(state, item, Zone::Graveyard)?;
         return apply_spell_departure(state, departure);
@@ -31472,6 +31529,46 @@ fn keep_spell_on_stack_until_resolved(state: &mut GameState, item: StackItem) {
     // without one it could never be removed, so leave such an item off.
     if item.v4.source_contract.is_some() {
         state.stack.push(item);
+    }
+}
+
+// A completion receipt can itself be the last step. Do not consult another
+// ability, release a color capture or resume a discard after that charge.
+fn finish_resolved_ability_hooks_v1(
+    state: &mut GameState,
+    item: &StackItem,
+) -> step_bound_v1::ChargeV1 {
+    crate::banishing_light_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::source_power_activation_v1::finish(state, item)?;
+    crate::librarian_activation_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::authority_of_the_consuls_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::cerberus_capture_v1::finish(state, item);
+    step_bound_v1::crossed_v1(state)?;
+    crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
+    crate::wildwood_capture_v1::close(state, item, false);
+    step_bound_v1::crossed_v1(state)
+}
+
+// An atomic ability has already left the stack. A step overrun ends its
+// execution at the charged event. Only a genuine refusal invalidates it.
+fn finish_atomic_resolution_v1(
+    state: &mut GameState,
+    source: ObjectId,
+    result: Result<(), StopV1>,
+) -> ResolutionProgress {
+    match result {
+        Ok(()) => ResolutionProgress::Complete,
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, source);
+            ResolutionProgress::Complete
+        }
+        Err(StopV1::Refused(_)) => {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            ResolutionProgress::Suspended
+        }
     }
 }
 
@@ -32174,22 +32271,14 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = ravenous_owner {
-        if crate::ravenous_amulet_v1::resolve(state, owner, &ctx).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::ravenous_amulet_v1::resolve(state, owner, &ctx);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = fake_death_owner {
-        if crate::fake_your_own_death_v50::death_custody::resolve_owned(state, owner, &item, &ctx)
-            .is_err()
-        {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result =
+            crate::fake_your_own_death_v50::death_custody::resolve_owned(state, owner, &item, &ctx)
+                .map_err(|error| step_bound_v1::classify_refusal_v1(state, error));
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = conqueror_owner.as_ref() {
         if crate::bloodthirsty_conqueror_v49::custody::resolve_owned(
@@ -32224,20 +32313,15 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = panda_owner.as_ref() {
-        if crate::fiendish_panda_v1::custody::resolve_owned(
+        let result = crate::fiendish_panda_v1::custody::resolve_owned(
             state,
             owner,
             &item,
             &ctx,
             targets_legal,
         )
-        .is_err()
-        {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        .map_err(|error| step_bound_v1::classify_refusal_v1(state, error));
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = faebloom_owner {
         if crate::faebloom_trick_v43::resolve(
@@ -32321,12 +32405,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = garruk_owner {
-        if crate::garruks_uprising_v1::resolve_removed(state, owner, &ctx).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::garruks_uprising_v1::resolve_removed(state, owner, &ctx);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = zul_owner {
         let outcome = if targets_legal {
@@ -32346,12 +32426,8 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = stromkirk_owner.as_ref() {
-        if crate::stromkirk_dispatch_v1::resolve_owned(state, owner).is_err() {
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        let result = crate::stromkirk_dispatch_v1::resolve_owned(state, owner);
+        return finish_atomic_resolution_v1(state, item.source, result);
     }
     if let Some(owner) = ashroot_owner {
         if crate::ashroot_dispatch_v2::resolve(state, &owner, targets_legal).is_err() {
@@ -32413,13 +32489,15 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             return ResolutionProgress::Complete;
         }
-        if effect::frenzied_goblin_resolution_v1::complete_unstarted(
+        if let Err(stop) = effect::frenzied_goblin_resolution_v1::complete_unstarted(
             state,
             &item,
             effect::FrenziedGoblinOutcomeV1::NoLegalTarget,
-        )
-        .is_err()
-        {
+        ) {
+            if let StopV1::Crossed(crossed) = stop {
+                crossed.settle_at(state, item.source);
+                return ResolutionProgress::Suspended;
+            }
             state.stack.push(item.clone());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
@@ -32448,6 +32526,9 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             return ResolutionProgress::Suspended;
         }
         crate::banishing_light_v1::finish(state, &item);
+        if stop_crossed_resolution_v1(state, &item) {
+            return ResolutionProgress::Suspended;
+        }
         if crate::fixed_source_damage_v3::record_removed(
             state,
             fixed_removal_owner,
@@ -32462,7 +32543,10 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         if stop_crossed_resolution_v1(state, &item) {
             return ResolutionProgress::Suspended;
         }
-        crate::source_power_activation_v1::finish(state, &item);
+        if let Err(crossed) = crate::source_power_activation_v1::finish(state, &item) {
+            crossed.settle_at(state, item.source);
+            return ResolutionProgress::Suspended;
+        }
         crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
         return ResolutionProgress::Complete;
     }
@@ -32637,13 +32721,10 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             #[cfg(feature = "eternal-fixtures")]
             retire_storm_targets_v1(state, &item);
-            crate::banishing_light_v1::finish(state, &item);
-            crate::source_power_activation_v1::finish(state, &item);
-            crate::librarian_activation_v1::finish(state, &item);
-            crate::authority_of_the_consuls_v1::finish(state, &item);
-            crate::cerberus_capture_v1::finish(state, &item);
-            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
-            crate::wildwood_capture_v1::close(state, &item, false);
+            if let Err(crossed) = finish_resolved_ability_hooks_v1(state, &item) {
+                crossed.settle_at(state, item.source);
+                return ResolutionProgress::Suspended;
+            }
             keep_ability_on_stack_until_discarded(state, &item);
         }
         return progress;
@@ -33391,8 +33472,18 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     ));
                     return;
                 }
+                if stop_crossed_at_v1(state, source.source) {
+                    return;
+                }
+                step_bound_v1::with_processing_object_v1(
+                    state,
+                    source.source,
+                    collect_and_queue_triggers,
+                );
+                stop_crossed_at_v1(state, source.source);
+            } else {
+                collect_and_queue_triggers(state);
             }
-            collect_and_queue_triggers(state);
         }
         Step::Draw => {
             let p = state.active_player;
@@ -33650,6 +33741,22 @@ fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
 /// crossing ends the expiration at once (no later stage, scan or removal),
 /// and the caller, which checks the same latch, stops too.
 fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
+    // Some cleanup hooks propagate an overrun as a native error, others
+    // leave it in the meter. Both stop this sequence. The caller settles
+    // the crossing on the world that performed the expiration.
+    fn stopped(result: Result<(), String>, state: &mut GameState) -> Result<bool, ()> {
+        let invalid = crate::step_bound_v1::is_err_latched_v1(result, state);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(true);
+        }
+        if invalid {
+            state.engine.halted =
+                Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            return Err(());
+        }
+        Ok(false)
+    }
+
     #[cfg(feature = "popular-202612-fixtures")]
     {
         crate::popular_w05_v1::cleanup(state);
@@ -33685,27 +33792,11 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    if effect::frenzied_goblin_resolution_v1::expire(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
-    if effect::expire_vampire_gourmand_restrictions(state).is_err()
-        || crate::ashroot_dispatch_v2::expire(state).is_err()
+    if stopped(effect::frenzied_goblin_resolution_v1::expire(state), state)?
+        || stopped(effect::expire_vampire_gourmand_restrictions(state), state)?
+        || stopped(crate::ashroot_dispatch_v2::expire(state), state)?
+        || stopped(crate::ajani_full_v42::lifecycle::cleanup(state), state)?
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
-    if crate::ajani_full_v42::lifecycle::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
     let fake_cleanup = match crate::fake_your_own_death_v50::spell_custody::before_cleanup(state) {
@@ -33744,16 +33835,13 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     }
     clear_cleanup_prevention_and_land_count_v1(state);
     let p = state.active_player;
-    if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
-    }
-    if crate::step_bound_v1::work_exceeded_v1(state) {
+    if stopped(effect::chandra_flameshaper_v1::cleanup(state), state)?
+        || stopped(
+            crate::effect::strongbox_permission_v1::cleanup(state),
+            state,
+        )?
+    {
         return Ok(());
-    }
-    if crate::effect::strongbox_permission_v1::cleanup(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
     }
     // `EndOfTurn` permissions expire at the very next Cleanup,
     // whoever's; `UntilHoldersNextTurn` only once it's the
@@ -33767,12 +33855,11 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    if crate::effect::sphinx_lore_v1::cleanup(state).is_err()
-        || crate::zul_ashur_v1::note_cleanup(state).is_err()
-        || crate::zul_ashur_v1::expire(state).is_err()
+    if stopped(crate::effect::sphinx_lore_v1::cleanup(state), state)?
+        || stopped(crate::zul_ashur_v1::note_cleanup(state), state)?
+        || stopped(crate::zul_ashur_v1::expire(state), state)?
     {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Err(());
+        return Ok(());
     }
     Ok(())
 }
@@ -37992,7 +38079,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 state.players[p.index()].lands_played_this_turn += 1;
                 crate::eternal_cards_v1::e3::note_land_played(state, p, id);
                 crate::eternal_e5a_v1::note_land_played(state, p);
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_object_v1(state, id, collect_and_queue_triggers);
                 if let Err(crossed) = step_bound_v1::crossed_v1(state) {
                     crossed.settle_at(state, id);
                     return Ok(());
@@ -38109,7 +38196,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -39534,7 +39621,7 @@ fn expected_spell_copy(
 /// Copies the live, cast spell `spell` for `controller` (707.10): the copy
 /// keeps its targets, mode, X and kicker, is put on top of the stack, and
 /// is not cast. Returns the copy's source and stack incarnation, or `None`
-/// once the spell has left the stack.
+/// if the spell has left the stack or the copy crossed the step bound.
 pub(crate) fn copy_spell_for(
     state: &mut GameState,
     spell: ObjectId,
@@ -39603,19 +39690,26 @@ pub(crate) fn copy_spell_for(
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w04_v1::inherit_casualty_copy(state, spell, copy_source);
     state.stack.push(copy);
-    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
-        return None;
-    }
-    if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
-        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
-            state,
-            copy_stack_item,
-        )
-        .is_err()
-    {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, copy_source));
-    }
+    record_copy_publication_v1(state, copy_source, copy_stack_item).ok()?;
     Some((copy_source, copy_stack_item))
+}
+
+// Both copy producers publish the stack row before its card-specific history.
+// A receipt can exhaust the budget even when the hook itself reports success.
+fn record_copy_publication_v1(
+    state: &mut GameState,
+    source: ObjectId,
+    id: StackItemId,
+) -> step_bound_v1::ChargeV1 {
+    crate::extra_turn_v1::record_publication(state, id)?;
+    let faebloom = crate::faebloom_trick_v43::publish_spell(state, id);
+    step_bound_v1::crossed_v1(state)?;
+    if faebloom.is_err()
+        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(state, id).is_err()
+    {
+        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+    }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// Whether `slot` of `spell` (with target `spec`) is an X-bounded creature
@@ -39760,11 +39854,15 @@ pub(crate) fn gain_control_of_spell_v1(
             contract.controller = player;
         }
         state.objects.get_mut(spell).controller = player;
-        if crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before).is_err()
-            || crate::eternal_cards_v1::owned_draws_v1::knowledge::record_rebind(state, &before)
-                .is_err()
+        use crate::eternal_cards_v1::owned_draws_v1::{denial, knowledge};
+        if let Err(stop) = denial::record_rebind(state, &before)
+            .and_then(|()| knowledge::record_rebind(state, &before))
         {
-            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+            // The resolving Commandeer owns a crossing. Only a malformed
+            // rebind is a refusal of the spell whose controller changed.
+            if matches!(stop, StopV1::Refused(_)) {
+                state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+            }
             return None;
         }
     }
@@ -39855,8 +39953,14 @@ pub(crate) fn retarget_spell_targets_v1(
     {
         retire_unused_storm_cast_v1(state, cast);
     }
-    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)?;
+    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)
+        .map_err(StopV1::into_native_v1)?;
     log_final_targeting_events(state, stack_item)?;
+    // Even a player target can cross on a crime marker. The paid binding
+    // must not be looked up and hashed again after that charge.
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::eternal_cards_v1::owned_draws_v1::portent::record_retarget(
         state,
         stack_item,
@@ -40010,15 +40114,20 @@ pub(crate) fn finish_spell_copy_targets(
     copy_stack_item: StackItemId,
     target: Option<Target>,
 ) -> Result<(), String> {
-    if let Some(target) = target {
-        if !spell_copy_retarget_candidates(state, copy_stack_item).contains(&target) {
-            return Err(format!("{target:?} is not a legal spell-copy target"));
+    if let Some(requested) = target {
+        if !spell_copy_retarget_candidates(state, copy_stack_item).contains(&requested) {
+            return Err(format!("{requested:?} is not a legal spell-copy target"));
         }
-        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-            state,
-            copy_stack_item,
-            Some(target),
-        )?;
+    }
+    crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
+        state,
+        copy_stack_item,
+        target,
+    )?;
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
+    if let Some(target) = target {
         let contract = StackTargetContractV4::try_capture(state, target)
             .ok_or("the chosen stack target records no source")?;
         let copy = state
@@ -40028,14 +40137,11 @@ pub(crate) fn finish_spell_copy_targets(
             .ok_or("the spell copy is no longer on the stack")?;
         copy.targets = vec![target];
         copy.v4.target_contracts = vec![contract];
-    } else {
-        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-            state,
-            copy_stack_item,
-            None,
-        )?;
     }
     log_final_targeting_events(state, copy_stack_item)?;
+    if step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)
 }
 
@@ -40069,18 +40175,9 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         return (copy_source, copy_stack_item);
     }
     state.stack.push(copy);
-    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
-        return (copy_source, copy_stack_item);
-    }
-    if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
-        || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
-            state,
-            copy_stack_item,
-        )
-        .is_err()
-    {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, copy_source));
-    }
+    // The caller needs the created identity even on a crossing and checks
+    // the meter before it can continue with target selection.
+    record_copy_publication_v1(state, copy_source, copy_stack_item).defer_crossing_v1();
     (copy_source, copy_stack_item)
 }
 
@@ -40900,6 +40997,9 @@ fn apply_choose_spell_copy_retarget(
             copy_stack_item,
             None,
         )?;
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
         log_final_targeting_events(state, copy_stack_item)?;
         // A crossing targeting marker ends the answer: the copy keeps its stage,
         // and the crossing settles with the resolving spell, as the payment
@@ -40948,6 +41048,9 @@ fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Resu
             copy_stack_item,
             Some(target),
         )?;
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
         let copy = state
             .stack
             .iter_mut()
@@ -41773,7 +41876,7 @@ fn try_play_land(
         .lands_played_this_turn
         .checked_add(1)
         .ok_or("native land-play count exceeds u8")?;
-    let tinybones_land = tinybones_v72::begin_play(state, id, player, true);
+    let tinybones_land = tinybones_v72::begin_play(state, id, player, true)?;
     let ctx = ExecCtx::no_targets(id, player);
     #[cfg(feature = "popular-202612-fixtures")]
     let modal = crate::popular_w05_v1::pathway_entry(state, id, player, chosen_color);
@@ -41815,12 +41918,10 @@ fn try_play_land(
         );
         step_bound_v1::crossed_v1(state)?;
     }
-    muldrotha_v1::record_land(state, muldrotha_land);
-    step_bound_v1::crossed_v1(state)?;
+    muldrotha_v1::record_land(state, muldrotha_land)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
-    tinybones_v72::record_land(state, tinybones_land, id);
-    step_bound_v1::crossed_v1(state)?;
+    tinybones_v72::record_land(state, tinybones_land, id)?;
     state.objects.get_mut(id).v4.chosen_color = chosen_color;
     state.players[player.index()].lands_played_this_turn = next_land_count;
     #[cfg(feature = "eternal-fixtures")]
@@ -41995,7 +42096,13 @@ fn materialize_begin_cast_with_quote_v1(
         && !is_adventure_exile
         && !is_plotted
     {
-        tinybones_v72::begin_play(state, spell_id, player, false)
+        match tinybones_v72::begin_play(state, spell_id, player, false) {
+            Ok(play) => play,
+            Err(crossed) => {
+                crossed.settle_at(state, spell_id);
+                return;
+            }
+        }
     } else {
         None
     };
@@ -42008,11 +42115,18 @@ fn materialize_begin_cast_with_quote_v1(
     });
     let target_spec = def.target_spec;
     let omniscience_choice = if let Some(quote) = quote {
-        Some(omniscience_cast_v1::seed_quote(state, quote))
+        omniscience_cast_v1::seed_quote(state, quote).map(Some)
     } else if forced_cast_method.is_none() {
         omniscience_cast_v1::seed(state, spell_id, player)
     } else {
-        None
+        Ok(None)
+    };
+    let omniscience_choice = match omniscience_choice {
+        Ok(choice) => choice,
+        Err(crossed) => {
+            crossed.settle_at(state, spell_id);
+            return;
+        }
     };
     let sphinx_lore_choice = if forced_cast_method.is_none() && muldrotha_announcement.is_none() {
         match sphinx_lore_cast_v1::seed(state, spell_id, player) {
@@ -42347,8 +42461,12 @@ fn materialize_begin_cast_with_quote_v1(
         },
     });
 
-    crate::effect::harvester_v1::record_cast(state, source_contract);
-    tinybones_v72::announced(state, source_contract, stack_item_id);
+    if let Err(crossed) = crate::effect::harvester_v1::record_cast(state, source_contract)
+        .and_then(|()| tinybones_v72::announced(state, source_contract, stack_item_id))
+    {
+        crossed.settle_at(state, spell_id);
+        return;
+    }
     state.engine.pending_cast = Some(PendingCast {
         omniscience_v1: omniscience_choice,
         sphinx_lore_v1: sphinx_lore_choice.map(|(c, _)| c),
@@ -42672,8 +42790,17 @@ fn finalize_owned_cast(
     let source = pending.spell;
     step_bound_v1::with_processing_object_v1(state, source, |state| {
         let result = finalize_owned_cast_in_scope(state, pending, cast_method, discarded, payment);
-        stop_crossed_at_v1(state, source);
-        result
+        match result {
+            Err(StopV1::Crossed(crossed)) => {
+                crossed.settle_at(state, source);
+                Ok(())
+            }
+            other => {
+                // Legacy payment and publication hooks can still defer a crossing.
+                stop_crossed_at_v1(state, source);
+                other.map_err(StopV1::into_native_v1)
+            }
+        }
     })
 }
 
@@ -42683,7 +42810,7 @@ fn finalize_owned_cast_in_scope(
     cast_method: CastMethodV4,
     discarded: Vec<ObjectId>,
     mut payment: spell_costs_v1::PreparedSpellPaymentV1,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let edict_input = if crate::edict_receipts_v1::is_printing(pending.source_contract.card_def) {
         Some((
@@ -42717,8 +42844,8 @@ fn finalize_owned_cast_in_scope(
         None
     };
     crate::standard_cards_v1::clear_payment_sources(state);
-    let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending);
-    let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending);
+    let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending)?;
+    let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
     let delve_exiled = payment.delve_exiled().to_vec();
     #[cfg(feature = "eternal-fixtures")]
@@ -42765,6 +42892,7 @@ fn finalize_owned_cast_in_scope(
             quoted,
             mana_spent,
         )?;
+        step_bound_v1::crossed_v1(state)?;
     }
     // Lavinia, Azorius Renegade: a spell cast with no mana spent.
     #[cfg(feature = "eternal-fixtures")]
@@ -42775,14 +42903,7 @@ fn finalize_owned_cast_in_scope(
         mana_spent,
     );
     let greatwurm_payment_v1 = greatwurm_cast_v1::record_paid(state, greatwurm_payment_input)?;
-    let sphinx_lore_cast_v1 = match sphinx_lore_cast_v1::record_finalized(state, &pending) {
-        Ok(receipt) => receipt,
-        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
-            crossed.settle_at(state, pending.spell);
-            return Ok(());
-        }
-        Err(crate::step_bound_v1::StopV1::Refused(error)) => return Err(error),
-    };
+    let sphinx_lore_cast_v1 = sphinx_lore_cast_v1::record_finalized(state, &pending)?;
     let omniscience_cast_v1 = omniscience_cast_v1::record_finalized(state, &pending)?;
     muldrotha_v1::record_cast(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
@@ -43055,8 +43176,8 @@ fn finalize_owned_cast_in_scope(
     item.v4.cast_method = Some(cast_method);
     item.v4.source_contract = Some(finalized_source_contract);
     debug_assert_eq!(item.v4.stack_item_id, stack_item_id);
-    mandatory_cast_cost_v1::record_paid(state, finalized_source_contract);
-    tinybones_v72::paid(state, finalized_source_contract, stack_item_id);
+    mandatory_cast_cost_v1::record_paid(state, finalized_source_contract)?;
+    tinybones_v72::paid(state, finalized_source_contract, stack_item_id)?;
     // Targeting validation re-authenticates a targeted spell's Storm
     // trigger against the cast history, which gains this cast only with its
     // SpellCast event; count the cast together with that event.
@@ -43127,6 +43248,9 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, stack_item_id)?;
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
@@ -66432,7 +66556,7 @@ mod t17_r15_c1_tests;
     any(feature = "eternal-fixtures", feature = "limited-fdn-fixtures")
 ))]
 #[path = "engine/t17_r15_b_tests.rs"]
-mod t17_r15_b_tests;
+pub(crate) mod t17_r15_b_tests;
 
 #[cfg(all(
     test,

@@ -1064,6 +1064,58 @@ fn validate_damage_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn gorehorn_crystal_receipts_stop_at_the_bound() {
+        use crate::{
+            effect::crystal_prevention_v1::assert_owner_receipt_stops,
+            engine::{advance_until_decision, issue_and_step_for_test, Action, Decision},
+            event::{propose_and_commit, ProposedEvent},
+            policy_observation_v6::tests::{put, ready_state_for},
+            state::{Step, Target},
+        };
+        let p = PlayerId::P0;
+        let mut s = ready_state_for(p);
+        for seat in [p, p.opponent()] {
+            put(&mut s, seat, "Mountain", Zone::Battlefield);
+            put(&mut s, seat, "Lightning Bolt", Zone::Hand);
+        }
+        let attacker = put(&mut s, p, "Llanowar Elves", Zone::Battlefield);
+        let source = put(&mut s, p, "Gorehorn Raider", Zone::Hand);
+        put(&mut s, p, "Twinflame Tyrant", Zone::Battlefield);
+        s.step = Step::DeclareAttackers;
+        issue_and_step_for_test(&mut s, Action::DeclareAttackers(vec![attacker])).unwrap();
+
+        // Enter after declaring a real attacker so the raid trigger has a target.
+        propose_and_commit(
+            &mut s,
+            ProposedEvent::zone_change(source, Zone::Battlefield),
+        );
+        let target = Target::Player(p.opponent());
+        assert!(
+            matches!(advance_until_decision(&mut s),Decision::ChooseTargets{legal_targets,..} if legal_targets.contains(&target))
+        );
+        issue_and_step_for_test(&mut s, Action::ChooseTarget(target)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut s),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(selected(s.stack.last().unwrap()));
+        assert_owner_receipt_stops(&s, |event| {
+            matches!(event, CommittedEvent::GorehornCrystalBeginV1 { .. })
+        });
+        assert_owner_receipt_stops(&s, |event| {
+            matches!(event, CommittedEvent::GorehornPreparedV1 { .. })
+        });
+        assert_owner_receipt_stops(&s, |event| {
+            matches!(event, CommittedEvent::GorehornCrystalCompletionV1 { .. })
+        });
+    }
+
     #[test]
     fn registered_nonraid_absence_does_not_mutate_bytes_or_hash_both_seats() {
         for actor in [PlayerId::P0, PlayerId::P1] {

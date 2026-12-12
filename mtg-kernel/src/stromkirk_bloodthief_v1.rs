@@ -74,6 +74,8 @@ pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
         {
             return;
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Stromkirk capture dispatch");
         crate::stromkirk_dispatch_v1::emit_captures(state, observers_index);
     }
 }

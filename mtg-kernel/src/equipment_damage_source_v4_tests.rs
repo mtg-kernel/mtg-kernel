@@ -142,6 +142,22 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
             .v4
             .stack_item_id;
         assert!(has_publication(&state, grant));
+        if actor == crate::ids::PlayerId::P0 && host_name == "Llanowar Elves" {
+            let mut doubled = state.clone();
+            crate::policy_observation_v6::tests::put(
+                &mut doubled,
+                actor,
+                "Twinflame Tyrant",
+                Zone::Battlefield,
+            );
+            use crate::effect::crystal_prevention_v1::assert_owner_receipt_stops;
+            assert_owner_receipt_stops(&doubled, |event| {
+                matches!(event, CommittedEvent::EquipmentDamagePreparedV4 { .. })
+            });
+            assert_owner_receipt_stops(&doubled, |event| {
+                matches!(event, CommittedEvent::EquipmentDamageClosedV4 { .. })
+            });
+        }
         let mut fake = state.clone();
         let published = publication(&fake, grant).unwrap().clone();
         fake.stack.retain(|item| item.v4.stack_item_id != grant);

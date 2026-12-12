@@ -84,7 +84,7 @@ fn driver_context(state: &GameState) -> ExecCtx {
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
-fn at_live_receipt(
+pub(crate) fn at_live_receipt(
     origin: &GameState,
     source: ObjectId,
     run: impl Fn(&mut GameState),
@@ -919,6 +919,63 @@ mod limited {
     }
 
     #[test]
+    fn linked_return_retains_the_exile_link_at_a_crossed_entry() {
+        let mut state = world();
+        let target = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+        let source = put(&mut state, P0, "Banishing Light", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::W.pool_index()] = 1;
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+        cast_untargeted_spell(&mut state, source);
+        for _ in 0..2 {
+            act(&mut state, Action::Pass);
+        }
+        select_targets_until_priority(&mut state, source, Target::Object(target));
+        for _ in 0..2 {
+            act(&mut state, Action::Pass);
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(state.stack.is_empty());
+        assert_eq!(state.objects.get(target).zone, Zone::Exile);
+        assert_eq!(state.engine.linked_exile_records.len(), 1);
+        let retained = state.engine.linked_exile_records.clone();
+        let departure = [(source, state.objects.get(source).zone_change_count)];
+
+        let removal = put(&mut state, P0, "Broken Wings", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+        act(&mut state, Action::CastSpell(removal));
+        select_targets_until_priority(&mut state, removal, Target::Object(source));
+        let ctx = driver_context(&state);
+        let (fit, _) = at_live_receipt(
+            &state,
+            ctx.source,
+            |branch| {
+                let _ = resolve_top_of_stack(branch);
+                if crossed_v1(branch).is_err() {
+                    assert_eq!(branch.objects.get(target).zone, Zone::Exile);
+                    assert_eq!(branch.engine.linked_exile_records, retained);
+                    let before = branch.clone();
+                    assert!(
+                        crate::linked_aura_operation_v1::return_departures(branch, &departure)
+                            .is_err()
+                    );
+                    assert_eq!(*branch, before);
+                }
+            },
+            |event| {
+                matches!(event, CommittedEvent::ZoneChange {
+                    object, from: Zone::Battlefield, to: Zone::Graveyard, ..
+                } if *object == source)
+            },
+        );
+        assert_eq!(fit.objects.get(target).zone, Zone::Battlefield);
+        assert!(fit.engine.linked_exile_records.is_empty());
+    }
+
+    #[test]
     fn lathril_binder_stops_before_validating_a_crossing_receipt() {
         let mut state = world();
         let source = put(
@@ -961,6 +1018,45 @@ mod limited {
         );
         assert!(fit.stack.iter().any(|row| row.source == source));
         assert!(crossed.stack.is_empty());
+    }
+
+    #[test]
+    fn tutelage_stops_at_both_mill_receipts_before_queuing_frames() {
+        use crate::effect::sphinxs_tutelage_v1_tests as fixture;
+
+        let mut state = fixture::ready(P0, &["Elvish Mystic", "Llanowar Elves"]);
+        let source = fixture::paid_tutelage(&mut state, P0);
+        fixture::activate_to_discard(&mut state, P0, source);
+        let discard = advance_until_decision(&mut state);
+        fixture::respond(&mut state, discard, false);
+        select_targets_until_priority(&mut state, source, Target::Player(P1));
+        at_live_receipt(
+            &state,
+            source,
+            |branch| {
+                let _ = resolve_top_of_stack(branch);
+            },
+            |entry| matches!(entry, CommittedEvent::SphinxsTutelageMillStartedV1 { .. }),
+        );
+        // Begin the second sweep from normal priority. The first pick
+        // determines both positions of the pair.
+        let mut ordered = state;
+        fixture::to_mill_order(&mut ordered);
+        let pick = advance_until_decision(&mut ordered);
+        assert!(matches!(pick, Decision::ChooseEffectTargets { .. }));
+        fixture::respond(&mut ordered, pick, false);
+        let pending = ordered.engine.pending_effect.as_ref().unwrap();
+        assert!(pending.choice.is_none() && pending.answered_choice_guard.is_some());
+        let (fit, _) = at_live_receipt(
+            &ordered,
+            source,
+            |branch| {
+                let _ = resume_owned_pending_effect(branch);
+            },
+            |entry| matches!(entry, CommittedEvent::SphinxsTutelageMillBatchV1 { .. }),
+        );
+        assert!(fit.players[P1.index()].library.is_empty());
+        assert!(fit.engine.pending_effect.is_none());
     }
 
     #[test]
@@ -1032,6 +1128,96 @@ mod limited {
         assert!(crossed.objects.get(host).tapped);
         assert_eq!(fit.players[P0.index()].life, 19);
         assert_eq!(crossed.players[P0.index()].life, 20);
+    }
+
+    #[test]
+    fn paid_amulet_stops_at_the_first_effect_or_completion_crossing() {
+        use crate::event::ravenous_amulet_paid_future_tests::{cast_amulet, finish, paid_priority};
+        use crate::policy_observation_v6::tests::advance_to_next_main_for;
+
+        let (mut state, source) = cast_amulet(P0);
+        let victim = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let spare = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+        act(&mut state, Action::ActivateAbility(source, 0));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseCostTargets { ref candidates, remaining: 1, .. }
+                if candidates.contains(&victim) && candidates.contains(&spare)
+        ));
+        step(&mut state, Action::ChooseCostTarget(victim)).unwrap();
+        assert_eq!(state.objects.get(spare).zone, Zone::Battlefield);
+        paid_priority(&mut state, P0);
+        assert_eq!(state.objects.get(victim).zone, Zone::Graveyard);
+        assert!(state.objects.get(source).tapped);
+        assert_eq!(
+            state.players[P0.index()].mana_pool[ManaColor::C.pool_index()],
+            0
+        );
+        let hand = state.players[P0.index()].hand.len();
+
+        let resolve = |branch: &mut GameState| {
+            late_charges_v1::take_crossings();
+            assert_eq!(branch.stack.last().unwrap().source, source);
+            // The resolution scope can restore the halt after a spurious refusal.
+            // Check progress as well as the halt before the next driver pass.
+            assert_eq!(resolve_top_of_stack(branch), ResolutionProgress::Complete);
+            if crossed_v1(branch).is_err() {
+                assert_eq!(late_charges_v1::take_crossings(), 1);
+                assert_eq!(
+                    branch.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, source))
+                );
+            }
+        };
+        let (_, removed) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(event, CommittedEvent::RavenousRemovedV1 { .. })
+        });
+        assert!(removed.stack.is_empty());
+        assert_eq!(removed.players[P0.index()].hand.len(), hand);
+        assert_eq!(removed.objects.get(source).counters.soul, 0);
+
+        let (fit, draw) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(
+                event,
+                CommittedEvent::Draw {
+                    player: P0,
+                    object: Some(_)
+                }
+            )
+        });
+        assert_eq!(fit.players[P0.index()].hand.len(), hand + 1);
+        assert_eq!(fit.objects.get(source).counters.soul, 1);
+        assert_eq!(draw.players[P0.index()].hand.len(), hand + 1);
+        assert_eq!(draw.objects.get(source).counters.soul, 0);
+        assert!(draw.stack.is_empty());
+
+        // The completion itself stays committed. expect_halt also checks the
+        // late-work probe immediately before completion validation.
+        let (_, completed) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(event, CommittedEvent::RavenousCompletedV1 { .. })
+        });
+        assert_eq!(completed.objects.get(source).counters.soul, 1);
+
+        finish(&mut state);
+        advance_to_next_main_for(&mut state, P0);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 4;
+        act(&mut state, Action::ActivateAbility(source, 1));
+        paid_priority(&mut state, P0);
+        assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+        let life = state.players[P1.index()].life;
+        let (fit, loss) = at_live_receipt(&state, source, resolve, |event| {
+            matches!(
+                event,
+                CommittedEvent::LifeLoss {
+                    player: P1,
+                    amount: 1
+                }
+            )
+        });
+        assert_eq!(fit.players[P1.index()].life, life - 1);
+        assert_eq!(loss.players[P1.index()].life, life - 1);
+        assert!(loss.stack.is_empty());
     }
 
     #[test]
@@ -1123,16 +1309,19 @@ mod limited {
         );
         let cost = steps_since_decision_v1(&pilot);
         assert!((1..=64).contains(&cost));
-        let first_receipt = pilot
+        let receipts: Vec<_> = pilot
             .engine
             .event_history
             .range_v2(start..)
             .iter()
-            .position(|event| {
+            .enumerate()
+            .filter_map(|(at, event)| {
                 matches!(event, CommittedEvent::BlasphemousEdictReceiptV1 { journal }
                     if matches!(journal.as_ref(), crate::edict_receipts_v1::JournalV1::Sacrifice { .. }))
+                    .then_some(at)
             })
-            .expect("the paid Edict emits its first owner receipt");
+            .collect();
+        assert_eq!(receipts.len(), 2, "one sacrifice receipt per victim");
         assert_eq!(pilot.objects.get(first).zone, Zone::Graveyard);
         assert_eq!(pilot.objects.get(second).zone, Zone::Graveyard);
 
@@ -1142,20 +1331,153 @@ mod limited {
         assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
         assert_eq!(fit, pilot);
 
-        // A single resumable frame precedes the transaction. Cut at the
-        // first complete sacrifice receipt, after its ordinary marker.
-        let receipt_step = 2 + first_receipt as u64;
-        let before = state.clone();
-        arm(&mut state, STEP_BOUND_V1 + 1 - receipt_step);
-        let _ = resolve_top_of_stack(&mut state);
-        assert_eq!(state.engine.event_history, before.engine.event_history);
-        assert_eq!(
-            state.observation_journal.notes(),
-            before.observation_journal.notes()
+        // A single resumable frame precedes the transaction. Even reads
+        // of the second victim or of the destinations on the discarded
+        // world must stop when the preceding receipt crosses.
+        for receipt in receipts {
+            let mut crossed = state.clone();
+            let receipt_step = 2 + receipt as u64;
+            arm(&mut crossed, STEP_BOUND_V1 + 1 - receipt_step);
+            crate::step_bound_v1::late_reads_v1::take();
+            let _ = resolve_top_of_stack(&mut crossed);
+            let reads = crate::step_bound_v1::late_reads_v1::take();
+            assert!(reads.is_empty(), "receipt {receipt}: {reads:?}");
+            assert_eq!(crossed.engine.event_history, state.engine.event_history);
+            assert_eq!(
+                crossed.observation_journal.notes(),
+                state.observation_journal.notes()
+            );
+            assert_eq!(crossed.objects.get(first).zone, Zone::Battlefield);
+            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
+            expect_halt(&mut crossed, edict);
+        }
+    }
+
+    #[test]
+    fn liliana_stops_at_the_cut_receipt_before_the_next_sacrifice_operation() {
+        use crate::effect::liliana_dreadhorde_v1::JournalV1;
+
+        let mut state = world();
+        let first = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let second = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+        let liliana = publish(
+            &mut state,
+            "Liliana, Dreadhorde General",
+            &[(ManaColor::B, 2), (ManaColor::C, 4)],
         );
-        assert_eq!(state.objects.get(first).zone, Zone::Battlefield);
-        assert_eq!(state.objects.get(second).zone, Zone::Battlefield);
-        expect_halt(&mut state, edict);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(state.stack.last().unwrap().source, liliana);
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        act(&mut state, Action::ActivateAbility(liliana, 1));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        for point in 0..4 {
+            let (fit, crossed) = at_live_receipt(
+                &state,
+                liliana,
+                |branch| {
+                    let _ = resolve_top_of_stack(branch);
+                },
+                |event| match point {
+                    0 => matches!(event, CommittedEvent::LilianaDreadhordeV1 { journal }
+                        if matches!(journal.as_ref(), JournalV1::Started { .. })),
+                    1 => matches!(event, CommittedEvent::LilianaDreadhordeV1 { journal }
+                        if matches!(journal.as_ref(), JournalV1::CommitInput { .. })),
+                    2 => {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == first)
+                    }
+                    _ => matches!(event, CommittedEvent::ZoneChange {
+                        object, from: Zone::Battlefield, to: Zone::Graveyard, ..
+                    } if *object == first),
+                },
+            );
+            assert_eq!(fit.objects.get(first).zone, Zone::Graveyard);
+            assert_eq!(fit.objects.get(second).zone, Zone::Graveyard);
+            if point < 3 {
+                assert_eq!(crossed.objects.get(first).zone, Zone::Battlefield);
+            }
+            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
+        }
+    }
+
+    #[test]
+    fn chandra_grant_crossing_has_no_completion_receipt() {
+        use crate::effect::chandra_flameshaper_v1::JournalV74;
+
+        let mut state = world();
+        let chosen = put(&mut state, P0, "Forest", Zone::Library);
+        put(&mut state, P0, "Island", Zone::Library);
+        put(&mut state, P0, "Swamp", Zone::Library);
+        let source = publish(
+            &mut state,
+            "Chandra, Flameshaper",
+            &[(ManaColor::R, 2), (ManaColor::C, 5)],
+        );
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(state.stack.last().unwrap().source, source);
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        act(&mut state, Action::ActivateAbility(source, 0));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.last().unwrap().source, source);
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Suspended
+        );
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets { source: offered, legal_targets, .. }
+                if offered == source && legal_targets.contains(&Target::Object(chosen))
+        ));
+        step(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(chosen)),
+        )
+        .unwrap();
+        let (fit, crossed) = at_live_receipt(
+            &state,
+            source,
+            |branch| {
+                let _ = resume_owned_pending_effect(branch);
+            },
+            |entry| {
+                matches!(entry, CommittedEvent::ChandraFlameshaperV74 { journal }
+                if matches!(journal.as_ref(), JournalV74::Granted { .. }))
+            },
+        );
+        let completed = |scene: &GameState| {
+            scene.engine.event_history.iter().any(|entry| {
+                matches!(entry, CommittedEvent::ChandraFlameshaperV74 { journal }
+                if matches!(journal.as_ref(), JournalV74::Completed { .. }))
+            })
+        };
+        assert!(completed(&fit));
+        assert!(!completed(&crossed));
+        assert!(crossed
+            .engine
+            .exile_play_permissions
+            .iter()
+            .any(|grant| grant.object == chosen
+                && grant.holder == P0
+                && grant.zone_change_generation == crossed.objects.get(chosen).zone_change_count));
     }
 
     #[test]
@@ -1385,5 +1707,156 @@ mod eternal {
         assert_eq!(refused.engine.event_history, history);
         assert_eq!(refused.observation_journal.notes(), journal.notes());
         assert_eq!(refused.players[P0.index()].library, cards);
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn progenitus_input_crossing_stops_before_moving_the_discard() {
+    let mut state = world();
+    put(&mut state, P0, "Forest", Zone::Library);
+    put(&mut state, P0, "Island", Zone::Library);
+    let card = put(&mut state, P0, "Progenitus", Zone::Hand);
+    // A single cleanup discard has no resolving spell or ability.
+    let (fit, crossed) = at_live_receipt(
+        &state,
+        ObjectId(0),
+        |branch| commit_discarded_card(branch, card),
+        |row| matches!(row, CommittedEvent::ProgenitusInputV1 { input } if input.source.source == card),
+    );
+    assert_eq!(fit.objects.get(card).zone, Zone::Library);
+    assert!(fit.engine.event_history.iter().any(|row| matches!(
+        row, CommittedEvent::ProgenitusShuffledV1 { source, .. } if source.source == card
+    )));
+    assert_eq!(crossed.objects.get(card), state.objects.get(card));
+    assert_eq!(
+        crossed.players[P0.index()].hand,
+        state.players[P0.index()].hand
+    );
+    assert_eq!(
+        crossed.players[P0.index()].library,
+        state.players[P0.index()].library
+    );
+    assert_eq!(crossed.engine.event_log, state.engine.event_log);
+    assert_ne!(fit.legacy_rng(), state.legacy_rng());
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn bolt_replacement_order_stops_at_each_input_shield_and_completion() {
+    use crate::effect::crystal_prevention_v1::PreventionV1;
+    use crate::effect::{EffectOptionChoicePurpose, PendingEffectChoice};
+    use crate::event::{ActiveReplacement, ReplacementEffectKind};
+    for (card, controller, shield) in [("Crystal Barricade", P1, 2), ("Twinflame Tyrant", P0, 3)] {
+        let mut origin = world();
+        put(&mut origin, controller, card, Zone::Battlefield);
+        let target = put(&mut origin, P1, "Shivan Dragon", Zone::Battlefield);
+        origin.engine.next_replacement_id = 78;
+        origin.engine.active_replacements.push(ActiveReplacement {
+            id: 77,
+            source: target,
+            kind: ReplacementEffectKind::PreventNextDamage {
+                target: Target::Object(target),
+                remaining: shield,
+            },
+        });
+        let bolt = put(&mut origin, P0, "Lightning Bolt", Zone::Hand);
+        origin.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        for shield_first in [true, false] {
+            let mut pilot = origin.clone();
+            let mut script = vec![
+                Action::CastSpell(bolt),
+                Action::ChooseTarget(Target::Object(target)),
+            ];
+            for action in &script {
+                act(&mut pilot, action.clone());
+            }
+            let mut answers = 0usize;
+            for _ in 0..8 {
+                let decision = advance_until_decision(&mut pilot);
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } if !pilot.stack.is_empty() && answers == 0 => {
+                        Action::Pass
+                    }
+                    Decision::CastSpellOrPass { .. } if pilot.stack.is_empty() => break,
+                    Decision::ChooseEffectOption { player: P1, .. } => {
+                        let Some(PendingEffectChoice::ChooseOption {
+                            purpose: EffectOptionChoicePurpose::CrystalPreventionV1 { choice },
+                            ..
+                        }) = pilot
+                            .engine
+                            .pending_effect
+                            .as_ref()
+                            .unwrap()
+                            .choice
+                            .as_ref()
+                        else {
+                            panic!("expected the affected player's replacement order")
+                        };
+                        assert_eq!(choice.options.len(), 2 - answers);
+                        let want_shield = if answers == 0 {
+                            shield_first
+                        } else {
+                            !shield_first
+                        };
+                        let index = choice
+                            .options
+                            .iter()
+                            .position(|opt| {
+                                matches!(opt, PreventionV1::Replacement(_)) == want_shield
+                            })
+                            .unwrap();
+                        answers += 1;
+                        Action::ChooseEffectOption(index as u16)
+                    }
+                    other => panic!("{card} {shield_first} {other:?}"),
+                };
+                step(&mut pilot, action.clone()).unwrap();
+                script.push(action);
+            }
+            let doubled_first = controller == P0 && !shield_first;
+            let used_shield = shield_first || doubled_first;
+            let remaining_order = doubled_first || (controller == P1 && shield_first);
+            assert_eq!(answers, if remaining_order { 2 } else { 1 });
+            assert_eq!(
+                pilot.objects.get(target).damage,
+                if doubled_first { 3 } else { 0 }
+            );
+            assert_eq!(pilot.objects.get(bolt).zone, Zone::Graveyard);
+            let log = &pilot.engine.event_history;
+            assert!(log
+                .iter()
+                .any(|e| matches!(e, CommittedEvent::CrystalExecutionV1 { .. })));
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::CrystalShieldOperationV1 { .. })),
+                used_shield
+            );
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::TwinflameReplacementInputV38 { .. })),
+                controller == P0
+            );
+            assert_eq!(
+                log.iter()
+                    .any(|e| matches!(e, CommittedEvent::TwinflameReplacementOperationV38 { .. })),
+                controller == P0
+            );
+            let (_, late, crossings) = crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(
+                origin.clone(),
+                &script,
+                script.len(),
+                0,
+            );
+            assert!(crossings.iter().any(|c| c.interval == script.len() - 1));
+            assert!(late.is_empty(), "{card} {shield_first} {late:?}");
+        }
     }
 }

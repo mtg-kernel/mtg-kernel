@@ -605,15 +605,17 @@ pub(crate) fn execute(op: &S1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .objects
                 .try_get(ctx.source)
                 .is_some_and(|live| live.zone == Zone::Stack)
-            {
-                crate::effect::execute(
+                && crate::effect::try_execute_v1(
                     &EffectOp::MoveObject {
                         object: ObjectRef::ThisSource,
                         to_zone: Zone::Battlefield,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+            {
+                return;
             }
             let Some(live) = state.objects.try_get(ctx.source) else {
                 return;

@@ -905,6 +905,8 @@ pub fn capture_for_stack_item(state: &mut GameState, item: StackItemId, source: 
 /// Removes stack item `item`'s color-word capture once it has finished
 /// resolving, fizzled, or been countered/removed.
 pub fn remove_capture(state: &mut GameState, item: StackItemId) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "text color capture cleanup");
     let Some(record) = state.text_color_changes_v1.as_mut() else {
         return;
     };

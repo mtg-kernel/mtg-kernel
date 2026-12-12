@@ -509,8 +509,20 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
     if live.zone != Zone::Battlefield || live.controller != player {
         return false;
     }
-    event::log_sacrifice(state, object);
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    // The resolving adapter settles a crossing at the original source.
+    // Neither a marker nor a move that crossed can start a follow-up draw.
+    if event::log_sacrifice_owned(state, object, None).is_err() {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "P1b sacrifice move");
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard))
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "P1b sacrifice destination");
     state.objects.get(object).zone != Zone::Battlefield
 }
 
@@ -1300,6 +1312,12 @@ pub(crate) fn drive(
                 &path,
                 caster.opponent(),
             );
+            // Dredge or Miracle can require a generated-draw receipt here.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill draw frame");
             push_frame(
                 continuation,
                 EffectOp::DrawCards { player, count: 3 },

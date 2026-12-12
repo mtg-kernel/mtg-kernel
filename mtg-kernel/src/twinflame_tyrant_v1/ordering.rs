@@ -2,8 +2,6 @@
 use crate::effect::crystal_prevention_v1::{ChoiceV1, PreventionV1};
 use crate::event_history_v1::EventKindV1;
 use crate::state::AbilitySourceContractV4;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -157,7 +155,7 @@ pub(crate) fn record_input(
                 lifelink_player,
             }),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(index)
 }
 pub(crate) fn validate(state: &crate::state::GameState) -> Result<(), String> {

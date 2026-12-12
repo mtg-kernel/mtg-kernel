@@ -2509,7 +2509,7 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 }
             }
         }
-        StandardOpV1::RoomEnters => room_enters(ctx, state),
+        StandardOpV1::RoomEnters => room_enters(ctx, state)?,
         StandardOpV1::AuraEnters => return aura_enters_battlefield(ctx, state),
         StandardOpV1::OpponentLosesLifeIfYouGainedLife { amount } => {
             if life_changed_this_turn(state, ctx.controller, false) {
@@ -4197,7 +4197,7 @@ fn unlock_door(state: &mut GameState, object: ObjectId, door: u8) {
 /// A resolving Room spell enters the battlefield. The half that was cast is
 /// the one whose door unlocks: the left half is the card's normal cost and
 /// the right half its alternative cost.
-fn room_enters(ctx: &ExecCtx, state: &mut GameState) {
+fn room_enters(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let door = match state
         .objects
         .get(ctx.source)
@@ -4209,19 +4209,22 @@ fn room_enters(ctx: &ExecCtx, state: &mut GameState) {
         Some(crate::state::CastMethodV4::Alternative) => Some(1),
         _ => None,
     };
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::MoveObject {
             object: crate::effect::ObjectRef::ThisSource,
             to_zone: Zone::Battlefield,
         },
         ctx,
         state,
-    );
+    )?;
     if let Some(door) = door {
+        #[cfg(test)]
+        step_bound_v1::late_reads_v1::note_if_crossed(state, "Room entry destination");
         if state.objects.get(ctx.source).zone == Zone::Battlefield {
             unlock_door(state, ctx.source, door);
         }
     }
+    Ok(())
 }
 
 pub fn room_enters_program() -> EffectOp {

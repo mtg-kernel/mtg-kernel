@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::t17_r12_open_sites_tests::at_bound;
 use crate::eternal_cards_v1::e3::dungeons::{self, occurrences::RoomJournalV1};
-use crate::eternal_cards_v1::owned_draws_v1::{denial, portent, standstill, JournalV1};
+use crate::eternal_cards_v1::owned_draws_v1::{denial, knowledge, portent, standstill, JournalV1};
 use crate::policy_observation_v6::tests::put;
 
 const P0: PlayerId = PlayerId::P0;
@@ -362,6 +362,110 @@ fn dungeon_room(state: &mut GameState, dungeon: u16, previous: u16, next: Option
 }
 
 #[test]
+fn disruptor_flute_entry_crossing_stops_before_recording_the_name() {
+    let mut state = world();
+    let flute = put(&mut state, P0, "Disruptor Flute", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(&mut state, Action::CastSpell(flute)).unwrap();
+
+    let named = card_def::card_id_by_name("Strip Mine").unwrap();
+    let groups = crate::eternal_vintage_v1::nameable_definitions();
+    let group = groups.iter().position(|ids| ids.contains(&named)).unwrap();
+    let index = groups[group].iter().position(|&id| id == named).unwrap();
+    let expect_choice = |state: &mut GameState, count: usize| {
+        let prompt = pass_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert!(matches!(prompt,
+            Decision::ChooseEffectOption { player: P0, source, option_count }
+            if source == flute && usize::from(option_count) == count));
+    };
+    expect_choice(&mut state, groups.len());
+    step(&mut state, Action::ChooseEffectOption(group as u16)).unwrap();
+    expect_choice(&mut state, groups[group].len());
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        flute,
+        |state| answer_and_advance(state, Action::ChooseEffectOption(index as u16)),
+        |event| move_receipt(event, flute, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(stopped, bound_halt(flute));
+    let live = fit.objects.get(flute);
+    let link = crate::state::ObjectLinkV4 {
+        object: flute,
+        zone_change_count: live.zone_change_count,
+    };
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert_eq!(
+        fit.eternal_v1.as_ref().unwrap().s1a.flute_names,
+        [(link, named)]
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.s1a.flute_names.is_empty()));
+}
+
+#[test]
+fn venture_return_crossing_stops_before_offering_the_dungeon() {
+    let mut state = world();
+    let acererak = cast_acererak(&mut state);
+    final_pass(&mut state, acererak, |s| {
+        s.objects.get(acererak).zone == Zone::Battlefield
+    });
+    let ((fit, offered), (crossed, stopped)) = at_bound(
+        &state,
+        acererak,
+        |s| answer_and_advance(s, Action::Pass),
+        |event| move_receipt(event, acererak, Zone::Battlefield, Zone::Hand),
+    );
+    assert!(
+        matches!(offered, Decision::ChooseEffectOption { source, option_count: 3, .. } if source == acererak)
+    );
+    assert_eq!(fit.objects.get(acererak).zone, Zone::Hand);
+    assert_eq!(stopped, bound_halt(acererak));
+    assert_eq!(crossed.objects.get(acererak).zone, Zone::Hand);
+    assert!(crossed.players[P0.index()].dungeon.dungeon_id.is_none());
+}
+
+#[test]
+fn attacking_creature_entry_crossing_stops_before_tapping_and_randomizing() {
+    let mut state = world();
+    let source = put(
+        &mut state,
+        P0,
+        "Raph & Mikey, Troublemakers",
+        Zone::Battlefield,
+    );
+    let creature = put(&mut state, P0, "Street Wraith", Zone::Library);
+    let library = &mut state.players[P0.index()].library;
+    let last = library.len() - 1;
+    library.swap(2, last);
+    let original = library.clone();
+    attack(&mut state, &[source]);
+    final_pass(&mut state, source, |_| true);
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        source,
+        |s| answer_and_advance(s, Action::Pass),
+        |event| move_receipt(event, creature, Zone::Library, Zone::Battlefield),
+    );
+    assert!(fit.objects.get(creature).tapped);
+    assert!(fit.engine.combat.attackers.contains(&creature));
+    assert_eq!(
+        &fit.players[P0.index()].library[..original.len() - 3],
+        &original[3..]
+    );
+    assert_ne!(fit.legacy_rng(), state.legacy_rng());
+    assert_eq!(stopped, bound_halt(source));
+    assert_eq!(crossed.objects.get(creature).zone, Zone::Battlefield);
+    assert!(!crossed.objects.get(creature).tapped);
+    assert_eq!(crossed.engine.combat.attackers, [source]);
+    assert_eq!(&crossed.players[P0.index()].library[..2], &original[..2]);
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+}
+
+#[test]
 fn dungeon_entry_receipt_crossing_keeps_the_prior_room_marker() {
     let mut state = world();
     let acererak = cast_acererak(&mut state);
@@ -444,6 +548,48 @@ fn dungeon_removal_receipt_crossing_stops_before_the_second_player() {
         crossed.players[P0.index()].dungeon.completed_dungeons,
         [dungeons::LOST_MINE_OF_PHANDELVER]
     );
+}
+
+#[test]
+fn undercity_venture_stops_when_the_previous_dungeon_is_removed() {
+    let mut state = world();
+    put(&mut state, P0, "Aluren", Zone::Battlefield);
+    let plume = put(&mut state, P0, "White Plume Adventurer", Zone::Hand);
+    // Take the initiative with the Mine's last room ability still on the stack.
+    let acererak = dungeon_room_at_priority(&mut state, dungeons::LOST_MINE_OF_PHANDELVER, 5, None);
+    step(&mut state, Action::CastSpell(plume)).unwrap();
+    final_pass(&mut state, plume, |state| {
+        matches!(
+            state.stack.last().and_then(|item| item.inline_effect.as_ref()),
+            Some(EffectOp::ResolveInitiativeTrigger { binding })
+                if binding.kind == InitiativeTriggerKindV1::VentureAfterTaking
+        )
+    });
+    assert_eq!(state.stack.first().unwrap().source, acererak);
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        plume,
+        |state| answer_and_advance(state, Action::Pass),
+        room_removed,
+    );
+    for branch in [&fit, &crossed] {
+        assert_eq!(
+            branch.players[P0.index()].dungeon.completed_dungeons,
+            [dungeons::LOST_MINE_OF_PHANDELVER]
+        );
+    }
+    let entered = &fit.players[P0.index()].dungeon;
+    assert_eq!(
+        entered.dungeon_id,
+        Some(crate::state::UNDERCITY_DUNGEON_ID_V1)
+    );
+    assert_eq!(
+        entered.room_id,
+        Some(crate::state::UndercityRoomV1::SecretEntrance.stable_id())
+    );
+    assert_eq!(stopped, bound_halt(plume));
+    assert_eq!(crossed.players[P0.index()].dungeon.dungeon_id, None);
+    assert_eq!(crossed.players[P0.index()].dungeon.room_id, None);
 }
 
 #[test]
@@ -750,6 +896,69 @@ fn portent_paid_receipt_crossing_stops_the_cast_dispatch() {
 }
 
 #[test]
+fn portent_retarget_crime_stops_before_refreshing_the_paid_digest() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let mut state = world();
+    let spell = put(&mut state, P0, "Portent", Zone::Hand);
+    let redirect = put(&mut state, P0, "Misdirection", Zone::Hand);
+    let pitch = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::U, 0);
+    cast_targeted(&mut state, P0, spell, Target::Player(P0));
+    assert!(matches!(advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, castable_spells, .. }
+            if castable_spells.contains(&redirect)));
+    let row = state.stack.last().unwrap().v4.stack_item_id;
+    let paid = portent::retarget_binding(&state, row).unwrap();
+    step(&mut state, Action::CastSpell(redirect)).unwrap();
+    for _ in 0..8 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(spell)));
+                Action::ChooseTarget(Target::Object(spell))
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&pitch));
+                Action::ChooseCostTarget(pitch)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("Misdirection cast: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(pitch).zone, Zone::Exile);
+    assert!(matches!(
+        pass_until(&mut state, |_, d| matches!(d, Decision::ChooseEffectTargets { .. })),
+        Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets == [Target::Player(P1)]
+    ));
+    let ((fit, _), (crossed, halted)) = at_bound(
+        &state,
+        redirect,
+        |branch| {
+            late_reads_v1::take();
+            answer_and_advance(branch, Action::ChooseEffectTarget(Target::Player(P1)))
+        },
+        |event| {
+            matches!(event, CommittedEvent::CrimeCommitted {
+            player: P0, targeting_stack_item
+        } if *targeting_stack_item == row)
+        },
+    );
+    assert!(late_reads_v1::take().is_empty());
+    assert_eq!(halted, bound_halt(redirect));
+    assert_eq!(portent::retarget_binding(&fit, row), Some(paid));
+    let recorded = |world: &GameState| {
+        world.engine.event_history.iter().any(|event| {
+            matches!(journal(event), Some(JournalV1::PortentV1(
+            portent::JournalV1::Retargeted { paid_at, .. }
+        )) if *paid_at == paid)
+        })
+    };
+    assert!(recorded(&fit));
+    assert!(!recorded(&crossed));
+}
+
+#[test]
 fn portent_look_receipt_crossing_stops_before_revealing_the_top_card() {
     let island = card_def::card_id_by_name("Island").unwrap();
     let mut state =
@@ -818,6 +1027,148 @@ fn arcane_denial_paid_receipt_crossing_stops_the_cast_dispatch() {
     assert_eq!(fit.objects.get(denial).zone, Zone::Stack);
     assert_eq!(stopped, bound_halt(denial));
     assert_eq!(crossed.objects.get(denial).zone, Zone::Stack);
+}
+
+#[test]
+fn knowledge_paid_crossing_stops_before_the_next_cast_observer() {
+    let mut state = world();
+    let spell = put(&mut state, P0, "Accumulated Knowledge", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::U, 1);
+    assert!(matches!(advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, castable_spells, .. }
+            if castable_spells.contains(&spell)));
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        spell,
+        |state| answer_and_advance(state, Action::CastSpell(spell)),
+        |event| {
+            matches!(
+                journal(event),
+                Some(JournalV1::KnowledgeV1(knowledge::JournalV1::Paid { .. }))
+            )
+        },
+    );
+    assert_eq!(stopped, bound_halt(spell));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.objects.get(spell).zone, Zone::Stack);
+        assert_eq!(branch.stack.last().unwrap().source, spell);
+    }
+}
+
+#[test]
+fn commandeer_rebind_crossing_stops_before_retarget_or_departure() {
+    for is_denial in [true, false] {
+        let mut state = world();
+        let thief = if is_denial { P0 } else { P1 };
+        let commandeer = put(&mut state, thief, "Commandeer", Zone::Hand);
+        let spell = if is_denial {
+            let (spell, target) = arcane_denial_offer(&mut state);
+            step(&mut state, Action::ChooseTarget(target)).unwrap();
+            spell
+        } else {
+            let spell = put(&mut state, P0, "Accumulated Knowledge", Zone::Hand);
+            pay_from_pool(&mut state, P0, ManaColor::U, 1);
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            spell
+        };
+        pay_from_pool(&mut state, thief, ManaColor::U, 5);
+        state.players[thief.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        pass_until(&mut state, |_, d| {
+            matches!(d,
+            Decision::CastSpellOrPass { player, .. } if *player == thief)
+        });
+        let original = state.stack.last().unwrap().clone();
+        assert_eq!(original.source, spell);
+        assert_eq!(original.controller, thief.opponent());
+        cast_targeted(&mut state, thief, commandeer, Target::Object(spell));
+        final_pass(&mut state, commandeer, |_| true);
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            commandeer,
+            |state| answer_and_advance(state, Action::Pass),
+            |event| match journal(event) {
+                Some(JournalV1::DenialV1(denial::JournalV1::Rebound { item, .. })) => {
+                    is_denial && *item == original.v4.stack_item_id
+                }
+                Some(JournalV1::KnowledgeV1(knowledge::JournalV1::Rebound { item, .. })) => {
+                    !is_denial && *item == original.v4.stack_item_id
+                }
+                _ => false,
+            },
+        );
+        assert_eq!(stopped, bound_halt(commandeer));
+        assert_eq!(crossed.objects.get(commandeer).zone, Zone::Stack);
+        for branch in [&fit, &crossed] {
+            let row = branch
+                .stack
+                .iter()
+                .find(|row| row.v4.stack_item_id == original.v4.stack_item_id)
+                .unwrap();
+            assert_eq!(row.controller, thief);
+            assert_eq!(row.v4.source_contract.unwrap().controller, thief);
+            assert_eq!(row.targets, original.targets);
+            assert_eq!(row.v4.target_contracts, original.v4.target_contracts);
+        }
+        if is_denial {
+            assert!(matches!(completed,
+                Decision::ChooseEffectTargets { player, legal_targets, .. }
+                    if player == thief && legal_targets.contains(&original.targets[0])));
+        } else {
+            assert_eq!(fit.objects.get(commandeer).zone, Zone::Graveyard);
+        }
+    }
+}
+
+fn arcane_denial_copy_before_resolution() -> (GameState, ObjectId, ObjectId) {
+    let mut state = world();
+    let chandra = put(&mut state, P1, "Chandra, Hope's Beacon", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(chandra, Zone::Battlefield),
+    );
+    let (_, target) = arcane_denial_offer(&mut state);
+    let Target::Object(bolt) = target else {
+        unreachable!()
+    };
+    step(&mut state, Action::ChooseTarget(target)).unwrap();
+    expect_effect_target(&mut state, chandra, bolt, 0);
+    step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
+    pass_until(&mut state, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.engine.priority_passes.contains(&true)
+            && state
+                .stack
+                .last()
+                .is_some_and(|row| row.is_copy && row.targets == [target])
+    });
+    let copy = state.stack.last().unwrap().source;
+    (state, copy, bolt)
+}
+
+#[test]
+fn arcane_denial_copy_crossing_stops_before_delayed_draws() {
+    let (state, copy, bolt) = arcane_denial_copy_before_resolution();
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        copy,
+        |state| answer_and_advance(state, Action::Pass),
+        |event| move_receipt(event, bolt, Zone::Stack, Zone::Graveyard),
+    );
+    let draws = &fit.eternal_v1.as_ref().unwrap().e9b.denial_draws;
+    assert_eq!(draws.len(), 1);
+    assert_eq!(
+        (draws[0].card, draws[0].controller, draws[0].player),
+        (copy, P1, P0)
+    );
+    assert_eq!(stopped, bound_halt(copy));
+    assert_eq!(crossed.objects.get(bolt).zone, Zone::Graveyard);
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .e9b
+        .denial_draws
+        .is_empty());
 }
 
 #[test]
@@ -969,6 +1320,84 @@ fn arcane_denial_publication_crossing_stops_later_observers() {
     );
 }
 
+fn check_denial_draw_frame(
+    mut state: GameState,
+    denial: ObjectId,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) {
+    pass_before_next_upkeep(&mut state);
+    step(&mut state, Action::Pass).unwrap();
+    let Decision::OrderTriggers { pending, .. } = advance_until_decision(&mut state) else {
+        panic!("Denial must queue both draws");
+    };
+    assert_eq!(pending.len(), 2);
+    let optional = pending
+        .iter()
+        .position(|row| {
+            matches!(
+                row.effect,
+                EffectOp::Choice { .. }
+                    | EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
+                        crate::eternal_cards_v1::EternalOpV1::E9bV1(
+                            crate::eternal_e9b_v1::E9bOpV1::DenialMayDrawV1 { .. }
+                        )
+                    ))
+            )
+        })
+        .unwrap();
+    step(
+        &mut state,
+        Action::OrderTriggers(vec![1 - optional, optional]),
+    )
+    .unwrap();
+    pass_until(&mut state, |_, decision| {
+        matches!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: P0,
+                option_count: 3,
+                source
+            } if *source == denial
+        )
+    });
+    let ((fit, ()), (crossed, ())) = at_bound(
+        &state,
+        denial,
+        |state| step(state, Action::ChooseEffectOption(2)).unwrap(),
+        receipt,
+    );
+    assert_eq!(fit.engine.pending_effect.as_ref().unwrap().frames.len(), 1);
+    let interrupted = crossed.engine.pending_effect.as_ref().unwrap();
+    assert!(interrupted.choice.is_none());
+    assert!(interrupted.frames.is_empty());
+}
+
+#[test]
+fn arcane_denial_answer_crossing_stops_before_the_draw_frame() {
+    let mut state = world();
+    let (denial, target) = arcane_denial_offer(&mut state);
+    step(&mut state, Action::ChooseTarget(target)).unwrap();
+    check_denial_draw_frame(state, denial, |event| {
+        matches!(
+            journal(event),
+            Some(JournalV1::DenialV1(denial::JournalV1::Answered {
+                count: 2,
+                ..
+            }))
+        )
+    });
+}
+
+#[test]
+fn arcane_denial_copy_crossing_stops_at_the_generated_draw_receipt() {
+    let (mut state, copy, _) = arcane_denial_copy_before_resolution();
+    step(&mut state, Action::Pass).unwrap();
+    put(&mut state, P0, "Golgari Thug", Zone::Graveyard);
+    check_denial_draw_frame(state, copy, |event| {
+        matches!(journal(event), Some(JournalV1::GeneratedDrawV1 { .. }))
+    });
+}
+
 #[test]
 fn portent_upkeep_receipt_crossing_stops_the_delayed_dispatch() {
     let mut state = world();
@@ -1019,6 +1448,91 @@ fn portent_upkeep_receipt_crossing_stops_the_delayed_dispatch() {
         assert_eq!(
             crossed.stack.iter().any(|item| item.source == portent),
             published
+        );
+    }
+}
+
+fn token_standstill_at_final_pass(dredge: bool) -> (GameState, ObjectId, Option<ObjectId>) {
+    let mut state = world();
+    let imp = dredge.then(|| put(&mut state, P1, "Stinkweed Imp", Zone::Graveyard));
+    // Native token entry selects the ordinary Standstill recipe, separate
+    // from the physical source's bound sacrifice and draw receipts.
+    let def = card_def::card_id_by_name("Standstill").unwrap();
+    event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P1));
+    let token = *state.players[P1.index()].battlefield.last().unwrap();
+    assert!(state.objects.get(token).v4.is_token);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pay_from_pool(&mut state, P0, ManaColor::R, 0);
+    cast_targeted(&mut state, P0, bolt, Target::Player(P1));
+    final_pass(&mut state, token, |_| true);
+    (state, token, imp)
+}
+
+#[test]
+fn token_standstill_crossings_stop_before_the_move_or_generated_draw() {
+    use crate::step_bound_v1::late_reads_v1;
+
+    let (state, token, _) = token_standstill_at_final_pass(false);
+    for (move_is_crossing, expected_zone) in [(false, Zone::Battlefield), (true, Zone::Graveyard)] {
+        let ((fit, completed), (crossed, stopped)) = at_bound(
+            &state,
+            token,
+            |state| {
+                late_reads_v1::take();
+                let decision = answer_and_advance(state, Action::Pass);
+                let reads = late_reads_v1::take();
+                assert!(reads.is_empty(), "{reads:?}");
+                decision
+            },
+            |event| {
+                if move_is_crossing {
+                    move_receipt(event, token, Zone::Battlefield, Zone::Graveyard)
+                } else {
+                    matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == token)
+                }
+            },
+        );
+        assert!(matches!(completed, Decision::CastSpellOrPass { .. }));
+        assert!(!fit
+            .engine
+            .event_history
+            .iter()
+            .any(|event| matches!(journal(event), Some(JournalV1::StandstillV1(_)))));
+        assert_eq!(
+            fit.players[P1.index()].hand,
+            state.players[P1.index()].library[..3]
+        );
+        assert_eq!(stopped, bound_halt(token));
+        assert_eq!(crossed.objects.get(token).zone, expected_zone);
+        assert!(crossed.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            crossed.players[P1.index()].library,
+            state.players[P1.index()].library
+        );
+    }
+}
+
+#[test]
+fn token_standstill_crossings_preserve_the_dredge_offer_only_on_fit() {
+    let (state, token, imp) = token_standstill_at_final_pass(true);
+    let ((fit, decision), (crossed, stopped)) = at_bound(
+        &state,
+        token,
+        |state| answer_and_advance(state, Action::Pass),
+        |event| matches!(journal(event), Some(JournalV1::GeneratedDrawV1 { .. })),
+    );
+    assert!(matches!(
+        decision,
+        Decision::ChooseEffectTargets { player: P1, source, legal_targets, .. }
+            if source == token && legal_targets == [Target::Object(imp.unwrap())]
+    ));
+    assert_eq!(stopped, bound_halt(token));
+    for branch in [&fit, &crossed] {
+        assert_eq!(branch.objects.get(token).zone, Zone::Graveyard);
+        assert!(branch.players[P1.index()].hand.is_empty());
+        assert_eq!(
+            branch.players[P1.index()].library,
+            state.players[P1.index()].library
         );
     }
 }

@@ -73,7 +73,6 @@ fn finish(state: &mut GameState, target: Option<Target>) {
     );
 }
 
-#[cfg(feature = "eternal-fixtures")]
 fn at_stack(state: &mut GameState, source: ObjectId, kind: StackItemKind) {
     drive_to(
         state,
@@ -135,7 +134,6 @@ fn before_damage(state: &mut GameState, player: PlayerId, attackers: &[ObjectId]
     pass_to_end_of_step(state, Step::DeclareBlockers, player);
 }
 
-#[cfg(feature = "eternal-fixtures")]
 fn moved(event: &CommittedEvent, id: ObjectId, from: Zone, to: Zone) -> bool {
     matches!(
         event,
@@ -234,6 +232,123 @@ fn resolve(state: &mut GameState) {
 #[cfg(feature = "eternal-fixtures")]
 mod eternal {
     use super::*;
+
+    #[test]
+    fn upkeep_initiative_crossing_names_the_granter_before_collecting() {
+        let mut state = world(P0);
+        let source = put(&mut state, P0, "Seasoned Dungeoneer", Zone::Hand);
+        cast(&mut state, source, &[(ManaColor::C, 3), (ManaColor::W, 1)]);
+        finish(&mut state, None);
+        assert_eq!(state.initiative, Some(P0));
+        pass_to_end_of_step(&mut state, Step::End, P1);
+        let (fit, crossed) = at_bound(&state, source, pass_and_advance, |event| {
+            matches!(event, CommittedEvent::InitiativeTrigger { binding }
+                if binding.kind == InitiativeTriggerKindV1::VentureAtUpkeep
+                && binding.source.source == source && binding.player == P0)
+        });
+        assert_eq!(fit.step, Step::Upkeep);
+        assert!(fit.stack.iter().any(|item| item.source == source
+            && matches!(
+                item.inline_effect,
+                Some(EffectOp::ResolveInitiativeTrigger { .. })
+            )));
+        assert_eq!(crossed.step, Step::Upkeep);
+        assert!(crossed.stack.is_empty());
+        assert!(crossed.engine.pending_triggers.is_empty());
+    }
+
+    #[test]
+    fn galvanic_relay_exile_crossing_does_not_link_or_authorize_the_card() {
+        let mut state = world(P0);
+        let spell = put(&mut state, P0, "Galvanic Relay", Zone::Hand);
+        cast(&mut state, spell, &[(ManaColor::C, 2), (ManaColor::R, 1)]);
+        at_stack(&mut state, spell, StackItemKind::Spell);
+        let top = state.players[P0.index()].library[0];
+        let (fit, crossed) = at_bound(&state, spell, resolve, |event| {
+            moved(event, top, Zone::Library, Zone::Exile)
+        });
+        let permission = fit
+            .engine
+            .exile_play_permissions
+            .iter()
+            .find(|p| p.object == top)
+            .unwrap();
+        assert!(crate::eternal_legacy_e7a_v1::permission_dormant(
+            &fit, permission
+        ));
+        assert_eq!(fit.objects.get(top).zone, Zone::Exile);
+        assert_eq!(crossed.objects.get(top).zone, Zone::Exile);
+        assert!(crossed
+            .engine
+            .exile_play_permissions
+            .iter()
+            .all(|p| p.object != top));
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|e| e.e7a.relayed.is_empty()));
+    }
+
+    #[test]
+    fn highway_robbery_discard_keeps_the_spell_as_source_through_draws_and_departure() {
+        let mut state = world(P0);
+        let spell = put(&mut state, P0, "Highway Robbery", Zone::Hand);
+        let card = put(&mut state, P0, "Forest", Zone::Hand);
+        put(&mut state, P0, "Mountain", Zone::Hand);
+        cast(&mut state, spell, &[(ManaColor::C, 1), (ManaColor::R, 1)]);
+        drive_to(
+            &mut state,
+            |_, d| {
+                matches!(
+                    d,
+                    Decision::ChooseOptionalCost {
+                        discard_payable: true,
+                        ..
+                    }
+                )
+            },
+            None,
+        );
+        step(
+            &mut state,
+            Action::ChooseOptionalCost(OptionalCostChoice::Discard),
+        )
+        .unwrap();
+        assert!(matches!(advance_until_decision(&mut state),
+            Decision::Discard { player: P0, count: 1, choices } if choices.contains(&card)));
+        let top = &state.players[P0.index()].library[..2];
+        for point in 0..3 {
+            let (fit, crossed) = at_bound(
+                &state,
+                spell,
+                |branch| answer_and_advance(branch, Action::Discard(vec![card])),
+                |event| {
+                    if point == 2 {
+                        moved(event, spell, Zone::Stack, Zone::Graveyard)
+                    } else {
+                        matches!(event, CommittedEvent::Draw { player: P0, object: Some(id) } if *id == top[point])
+                    }
+                },
+            );
+            assert_eq!(fit.players[P0.index()].graveyard, [card, spell]);
+            assert!(top
+                .iter()
+                .all(|id| fit.players[P0.index()].hand.contains(id)));
+            assert_eq!(crossed.objects.get(card).zone, Zone::Graveyard);
+            assert_eq!(
+                crossed.objects.get(spell).zone,
+                if point == 2 {
+                    Zone::Graveyard
+                } else {
+                    Zone::Stack
+                }
+            );
+            assert_eq!(
+                crossed.players[P0.index()].draws_this_turn,
+                state.players[P0.index()].draws_this_turn + if point == 0 { 1 } else { 2 }
+            );
+        }
+    }
 
     #[test]
     fn wheel_stops_before_observing_the_second_players_discards() {
@@ -450,6 +565,8 @@ mod eternal {
 ))]
 mod limited {
     use super::*;
+    use crate::effect::kaito_cunning_v75::JournalV75;
+    use crate::engine::tinybones_v72::JournalV72;
 
     #[test]
     fn lathril_receipt_stops_before_the_next_combat_hit_marker() {
@@ -510,6 +627,56 @@ mod limited {
     }
 
     #[test]
+    fn fiend_sacrifice_receipts_stop_the_payment_loop() {
+        use crate::fiend_artisan_receipts_v1::JournalV1;
+        use crate::step_bound_v1::deferred_sites_v1;
+
+        let mut state = fiend_artisan_v1_tests::ready(P0, "Forest");
+        state.fiend_artisan_receipts_v1 = true;
+        let fiend = fiend_artisan_v1_tests::paid(&mut state, P0);
+        let elf = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        // A sole eligible permanent is sacrificed automatically. Keep a
+        // second choice to expose the actual payment decision.
+        let other = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        fiend_artisan_v1_tests::mature(&mut state, P0, fiend);
+        step(&mut state, Action::ActivateAbility(fiend, 0)).unwrap();
+        let offer = advance_until_decision(&mut state);
+        assert!(matches!(offer, Decision::ChooseEffectOption { source, .. } if source == fiend));
+        step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        let offer = advance_until_decision(&mut state);
+        assert!(
+            matches!(offer, Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&elf) && candidates.contains(&other))
+        );
+        for face in [true, false] {
+            let (fit, crossed) = at_bound(
+                &state,
+                fiend,
+                |state| answer_and_advance(state, Action::ChooseCostTarget(elf)),
+                |event| {
+                    matches!(event, CommittedEvent::FiendArtisanConsumerReceiptV1 { journal }
+                    if matches!(journal.as_ref(), JournalV1::SacrificeFace { .. }) && face
+                        || matches!(journal.as_ref(), JournalV1::Sacrificed { source, .. }
+                            if source.source == elf) && !face)
+                },
+            );
+            assert!(fit.stack.iter().any(|row| row.source == fiend));
+            assert_eq!(fit.objects.get(elf).zone, Zone::Graveyard);
+            assert_eq!(fit.objects.get(other).zone, Zone::Battlefield);
+            assert_eq!(crossed.objects.get(elf).zone, Zone::Battlefield);
+            assert!(crossed.stack.is_empty());
+            let deferred = deferred_sites_v1::take();
+            assert!(
+                deferred.iter().all(|site| {
+                    !site
+                        .rsplit_once(':')
+                        .is_some_and(|(file, _)| file.ends_with("engine.rs"))
+                }),
+                "the sacrifice attempted its zone change after crossing: {deferred:?}"
+            );
+        }
+    }
+
+    #[test]
     fn niv_mizzet_draw_crossing_stops_before_completion_receipt() {
         let mut state = world(P0);
         let niv = put(&mut state, P0, "Niv-Mizzet, Visionary", Zone::Hand);
@@ -545,5 +712,284 @@ mod limited {
             crossed.players[P0.index()].hand
         );
         assert!(crossed.stack.is_empty());
+    }
+
+    fn tinybones_discard(name: &str) -> (GameState, ObjectId, ObjectId) {
+        let mut state = world(P0);
+        let tinybones = put(&mut state, P0, "Tinybones, Bauble Burglar", Zone::Hand);
+        cast(
+            &mut state,
+            tinybones,
+            &[(ManaColor::C, 1), (ManaColor::B, 1)],
+        );
+        finish(&mut state, None);
+        // The activation costs a tap. Give the paid creature a full turn.
+        let cast_turn = state.turn_key_v1();
+        drive_to(
+            &mut state,
+            |state, decision| {
+                state.turn_key_v1() != cast_turn
+                    && state.active_player == P0
+                    && state.step == Step::Main1
+                    && state.stack.is_empty()
+                    && matches!(decision, Decision::CastSpellOrPass { player: P0, .. })
+            },
+            None,
+        );
+        let victim = put(&mut state, P1, name, Zone::Hand);
+        put(&mut state, P1, "Mountain", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+        state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+        assert!(available_activatable_abilities(P0, &state).contains(&(tinybones, 0)));
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(tinybones, 0)).unwrap();
+        let offered = drive_to(
+            &mut state,
+            |_, decision| matches!(decision, Decision::Discard { .. }),
+            None,
+        );
+        assert!(
+            matches!(offered, Decision::Discard { player: P1, choices, .. } if choices.contains(&victim))
+        );
+        (state, tinybones, victim)
+    }
+
+    fn stashed_for_play(name: &str) -> (GameState, ObjectId) {
+        let (mut state, _, victim) = tinybones_discard(name);
+        step(&mut state, Action::Discard(vec![victim])).unwrap();
+        state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+        finish(&mut state, None);
+        assert_eq!(state.objects.get(victim).zone, Zone::Exile);
+        assert_eq!(state.objects.get(victim).counters.stash, 1);
+        assert!(tinybones_v72::play_allowed(&state, victim, P0));
+        (state, victim)
+    }
+
+    #[test]
+    fn tinybones_land_receipts_stop_before_entry_or_using_the_land_drop() {
+        let (state, card) = stashed_for_play("Forest");
+        for entered in [false, true] {
+            let (fit, crossed) = at_bound(
+                &state,
+                card,
+                |state| answer_and_advance(state, Action::PlayLand(card)),
+                |event| {
+                    matches!(event, CommittedEvent::TinybonesV72 { journal }
+                    if matches!((entered, journal.as_ref()), (false, JournalV72::Play(_))
+                        | (true, JournalV72::Land { .. })))
+                },
+            );
+            assert_eq!(fit.objects.get(card).zone, Zone::Battlefield);
+            assert_eq!(fit.objects.get(card).controller, P0);
+            assert_eq!(fit.objects.get(card).owner, P1);
+            assert_eq!(fit.players[P0.index()].lands_played_this_turn, 1);
+            assert_eq!(crossed.players[P0.index()].lands_played_this_turn, 0);
+            assert_eq!(
+                crossed.objects.get(card).zone,
+                if entered {
+                    Zone::Battlefield
+                } else {
+                    Zone::Exile
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn stashed_creature_stops_at_each_cast_receipt_including_harvester() {
+        let (state, card) = stashed_for_play("Llanowar Elves");
+        for stage in 0..4 {
+            let (fit, crossed) = at_bound(
+                &state,
+                card,
+                |state| answer_and_advance(state, Action::CastSpell(card)),
+                |event| match event {
+                    CommittedEvent::HarvesterCastAnnouncedV1 { cast } => {
+                        stage == 1 && cast.source == card
+                    }
+                    CommittedEvent::TinybonesV72 { journal } => matches!(
+                        (stage, journal.as_ref()),
+                        (0, JournalV72::Play(_))
+                            | (2, JournalV72::Announced { .. })
+                            | (3, JournalV72::Paid { .. })
+                    ),
+                    _ => false,
+                },
+            );
+            let published = |branch: &GameState| {
+                branch.engine.event_history.iter()
+                .any(|event| matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == card))
+            };
+            assert!(published(&fit));
+            assert_eq!(fit.objects.get(card).controller, P0);
+            assert_eq!(fit.objects.get(card).owner, P1);
+            assert_eq!(
+                fit.players[P0.index()].mana_pool[ManaColor::G.pool_index()],
+                0
+            );
+            assert!(!published(&crossed));
+            assert!(crossed.engine.pending_cast.is_none());
+            assert_eq!(
+                crossed.objects.get(card).zone,
+                if stage == 0 { Zone::Exile } else { Zone::Stack }
+            );
+            assert_eq!(
+                crossed.players[P0.index()].mana_pool[ManaColor::G.pool_index()],
+                u8::from(stage != 3)
+            );
+        }
+    }
+
+    #[test]
+    fn tinybones_discard_receipt_stops_before_waiting_triggers() {
+        let (state, tinybones, victim) = tinybones_discard("Forest");
+        let (fit, crossed) = at_bound(
+            &state,
+            tinybones,
+            |state| answer_and_advance(state, Action::Discard(vec![victim])),
+            |event| {
+                matches!(event, CommittedEvent::TinybonesV72 { journal }
+                if matches!(journal.as_ref(), JournalV72::Discarded(row) if row.card.source == victim))
+            },
+        );
+        assert!(matches!(
+            fit.stack.last().and_then(|row| row.inline_effect.as_ref()),
+            Some(EffectOp::TinybonesStashV72 { .. })
+        ));
+        assert_eq!(crossed.objects.get(victim).zone, Zone::Graveyard);
+        assert!(crossed.engine.pending_triggers.is_empty());
+    }
+
+    #[test]
+    fn tinybones_exile_and_stash_receipt_stop_the_resolution_tail() {
+        let (mut state, tinybones, victim) = tinybones_discard("Forest");
+        step(&mut state, Action::Discard(vec![victim])).unwrap();
+        at_stack(&mut state, tinybones, StackItemKind::TriggeredAbility);
+        assert!(matches!(
+            state
+                .stack
+                .last()
+                .and_then(|row| row.inline_effect.as_ref()),
+            Some(EffectOp::TinybonesStashV72 { .. })
+        ));
+        for after_exile in [false, true] {
+            let (fit, crossed) = at_bound(&state, tinybones, resolve, |event| {
+                if after_exile {
+                    matches!(event, CommittedEvent::TinybonesV72 { journal }
+                        if matches!(journal.as_ref(), JournalV72::Stashed { exiled, .. } if exiled.object == victim))
+                } else {
+                    moved(event, victim, Zone::Graveyard, Zone::Exile)
+                }
+            });
+            assert!(matches!(
+                fit.engine.event_history.last(),
+                Some(CommittedEvent::TinybonesV72 { journal })
+                    if matches!(journal.as_ref(), JournalV72::Finished { countered: false, .. })
+            ));
+            assert_eq!(fit.objects.get(victim).counters.stash, 1);
+            assert_eq!(crossed.objects.get(victim).zone, Zone::Exile);
+            assert_eq!(
+                crossed.objects.get(victim).counters.stash,
+                i32::from(after_exile)
+            );
+            assert!(crossed.stack.is_empty());
+        }
+    }
+
+    fn kaito_discard(state: &mut GameState) -> (ObjectId, ObjectId, ObjectId) {
+        let kaito = put(state, P0, "Kaito, Cunning Infiltrator", Zone::Hand);
+        let discard = put(state, P0, "Forest", Zone::Hand);
+        let elf = put(state, P0, "Llanowar Elves", Zone::Battlefield);
+        cast(state, kaito, &[(ManaColor::C, 1), (ManaColor::U, 2)]);
+        finish(state, None);
+        step(state, Action::ActivateAbility(kaito, 0)).unwrap();
+        let selection = drive_to(
+            state,
+            |_, decision| matches!(decision, Decision::ChooseEffectTargets { .. }),
+            None,
+        );
+        assert!(
+            matches!(selection, Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(elf)))
+        );
+        step(state, Action::ChooseEffectTarget(Target::Object(elf))).unwrap();
+        let offered = drive_to(
+            state,
+            |_, decision| matches!(decision, Decision::Discard { .. }),
+            None,
+        );
+        assert!(matches!(offered, Decision::Discard { choices, .. } if choices.contains(&discard)));
+        (kaito, discard, elf)
+    }
+
+    fn kaito_finished(state: &GameState, kaito: ObjectId) -> bool {
+        state.engine.event_history.iter().any(|event| {
+            matches!(event,
+            CommittedEvent::KaitoCunningV75 { journal }
+            if matches!(journal.as_ref(), JournalV75::Finished { item } if item.source == kaito))
+        })
+    }
+
+    #[test]
+    fn kaito_discard_receipts_stop_before_changing_the_continuation() {
+        let mut state = world(P0);
+        let (kaito, discard, elf) = kaito_discard(&mut state);
+        let pending = state.engine.pending_effect.as_ref().unwrap();
+
+        for finished in [false, true] {
+            let (fit, crossed) = at_bound(
+                &state,
+                kaito,
+                |state| answer_and_advance(state, Action::Discard(vec![discard])),
+                |event| {
+                    matches!(event, CommittedEvent::KaitoCunningV75 { journal }
+                    if matches!(journal.as_ref(), JournalV75::DiscardFinished { .. }) && finished
+                        || matches!(journal.as_ref(), JournalV75::DiscardInput { .. }) && !finished)
+                },
+            );
+            assert!(fit.engine.pending_effect.is_none());
+            assert_eq!(fit.objects.get(discard).zone, Zone::Graveyard);
+            assert!(crate::vampire_gourmand_v1::cant_be_blocked(&fit, elf));
+            assert!(kaito_finished(&fit, kaito));
+            assert_eq!(crossed.engine.pending_effect.as_ref(), Some(pending));
+            assert!(crate::vampire_gourmand_v1::cant_be_blocked(&crossed, elf));
+            assert!(!kaito_finished(&crossed, kaito));
+            assert_eq!(crossed.engine.pending_discard.is_none(), finished);
+            assert_eq!(
+                crossed.objects.get(discard).zone,
+                if finished {
+                    Zone::Graveyard
+                } else {
+                    Zone::Hand
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn kaito_partial_trigger_collection_stops_at_the_tutelage_receipt() {
+        let mut state = world(P0);
+        let tutelage = put(&mut state, P0, "Sphinx's Tutelage", Zone::Hand);
+        cast(
+            &mut state,
+            tutelage,
+            &[(ManaColor::C, 2), (ManaColor::U, 1)],
+        );
+        finish(&mut state, None);
+        let (kaito, discard, elf) = kaito_discard(&mut state);
+        assert!(state.engine.pending_triggers.is_empty());
+        let (fit, crossed) = at_bound(
+            &state,
+            kaito,
+            |state| answer_and_advance(state, Action::Discard(vec![discard])),
+            |event| matches!(event, CommittedEvent::SphinxsTutelageCollectedV1 { .. }),
+        );
+        assert!(fit.engine.pending_effect.is_none());
+        assert!(crate::vampire_gourmand_v1::cant_be_blocked(&fit, elf));
+        assert!(kaito_finished(&fit, kaito));
+        assert_eq!(crossed.objects.get(discard).zone, Zone::Hand);
+        assert!(crate::vampire_gourmand_v1::cant_be_blocked(&crossed, elf));
+        assert!(!kaito_finished(&crossed, kaito));
+        assert!(crossed.engine.pending_discard.is_some());
+        assert!(crossed.engine.pending_triggers.is_empty());
     }
 }

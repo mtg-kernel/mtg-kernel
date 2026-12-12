@@ -1243,3 +1243,16 @@ fn paid_attack_native_counter_and_all_illegal_target_close_original_publication_
         }
     }
 }
+
+#[test]
+fn drakuseth_crystal_completion_stops_at_the_bound() {
+    let p = PlayerId::P0;
+    let (mut s, source) = paid(p);
+    put(&mut s, p, "Twinflame Tyrant", Zone::Battlefield);
+    attack(&mut s, source, p);
+    choose(&mut s, source, &[Target::Player(p.opponent())]);
+    crate::effect::crystal_prevention_v1::assert_owner_receipt_stops(
+        &s,
+        |event| matches!(event,CommittedEvent::DrakusethDamageSourceV76{journal} if matches!(journal.as_ref(),crate::drakuseth_damage_source_v76::JournalV76::CrystalResolved{..})),
+    );
+}

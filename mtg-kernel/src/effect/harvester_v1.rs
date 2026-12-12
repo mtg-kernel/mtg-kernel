@@ -286,16 +286,19 @@ pub struct CastV1 {
     pub madness: bool,
 }
 
-pub(crate) fn record_cast(state: &mut GameState, source: crate::state::StackSourceContractV4) {
+pub(crate) fn record_cast(
+    state: &mut GameState,
+    source: crate::state::StackSourceContractV4,
+) -> crate::step_bound_v1::ChargeV1 {
     if !catalog_enabled()
         || source.spell_copy_origin.is_some()
         || state.objects.get(source.source).v4.is_token
         || !card_def::CARD_DEFS[source.card_def as usize].has_type(CardType::Creature)
     {
-        return;
+        return Ok(());
     }
     let Some(origin) = source.spell_cast_origin else {
-        return;
+        return Ok(());
     };
     let cast = CastV1 {
         source: source.source,
@@ -310,7 +313,6 @@ pub(crate) fn record_cast(state: &mut GameState, source: crate::state::StackSour
         .engine
         .event_history
         .push(event::CommittedEvent::HarvesterCastAnnouncedV1 { cast })
-        .defer_crossing_v1();
 }
 
 /// The positions of the rows that `generation_after` counts, by the card each

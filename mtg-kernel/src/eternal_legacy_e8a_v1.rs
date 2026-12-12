@@ -1827,11 +1827,11 @@ pub(crate) fn drive(
                 return Ok(false);
             }
             let ctx = continuation.ctx.clone();
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::RevealTopCardToHandLoseLifeEqualToManaValue,
                 &ctx,
                 state,
-            );
+            )?;
             // "You may repeat this process any number of times."
             if !state.players[controller.index()].library.is_empty() {
                 push_may(continuation, e8a(E8aOpV1::AdNauseamV1), &path);

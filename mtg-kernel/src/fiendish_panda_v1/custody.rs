@@ -304,6 +304,10 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             world,
         },
     )?;
+    // Both trigger placement callers settle a dropped trigger's crossing.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(
         state,
         JournalV1::Unavailable {
@@ -420,7 +424,8 @@ fn record_removal(
             world: owner.world.clone(),
         },
     )?;
-    append(
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    let removed = append(
         state,
         JournalV1::Removed {
             publication: owner.publication,
@@ -428,7 +433,9 @@ fn record_removal(
             kind,
             input,
         },
-    )
+    )?;
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    Ok(removed)
 }
 pub(crate) fn counter_removed(
     state: &mut GameState,
@@ -493,6 +500,8 @@ pub(crate) fn resolve_owned(
         },
         _ => return Err("Panda private loan contains a foreign program".into()),
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Panda before operation");
     let before = state.objects.try_get(object).cloned().map(Box::new);
     let eligible = match effect {
         EffectOp::FiendishPandaCounterFromCaptureV1 { .. } => {
@@ -508,8 +517,6 @@ pub(crate) fn resolve_owned(
         }
         _ => true, // The real engine's complete target recheck precedes this private loan.
     };
-    // The removal rows may be the crossing: no input capture follows.
-    crate::step_bound_v1::crossed_native_v1(state)?;
     let world = WorldV1::capture(state)?;
     let input = append(
         state,
@@ -530,8 +537,11 @@ pub(crate) fn resolve_owned(
     if state.engine.halted.is_some() {
         return Err("Panda actual operation halted".into());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Panda after operation");
     let after = state.objects.try_get(object).cloned().map(Box::new);
     let operation = append(state, JournalV1::Operation { input, after })?;
+    crate::step_bound_v1::crossed_native_v1(state)?;
     append(
         state,
         JournalV1::Closed {
@@ -539,8 +549,8 @@ pub(crate) fn resolve_owned(
             operation: Some(operation),
         },
     )?;
-    // The self-check replays the operation: work of this interval, which a
-    // crossing (here or in an earlier row) ends before any replay.
+    // A crossing on Closed ends this interval before the self-check.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     crate::step_bound_v1::validate_metered_v1(state, |state| validate_operation(state, operation))
         .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     Ok(())

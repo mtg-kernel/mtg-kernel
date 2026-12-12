@@ -18,6 +18,7 @@ use crate::state::{
     AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackSourceContractV4,
     StackStateV4, StackTargetContractV4, Zone,
 };
+use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -258,7 +259,7 @@ fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, Stack
 }
 /// Only the native control and retarget mutation endpoints call this, with
 /// their pre-mutation row. A caller-authored continuation cannot renew payment.
-pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), String> {
+pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), StopV1> {
     if before.is_copy || cast_source(before).is_none() {
         return Ok(());
     }
@@ -286,17 +287,17 @@ pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result
     let item = row.v4.stack_item_id;
     let target = row.v4.target_contracts[0];
     let stack_sha256 = digest(row).ok_or("Denial mutation could not bind its row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Rebound {
+        DrawJournal::DenialV1(JournalV1::Rebound {
             paid_at,
             previous_at,
             item,
             source,
             target,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 fn target_matches(
@@ -343,7 +344,7 @@ pub(crate) fn resolve(
     state: &mut GameState,
     pending: &EffectContinuation,
     path: &[u16],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     if !path.is_empty()
         || !pending.frames.is_empty()
         || state
@@ -363,7 +364,7 @@ pub(crate) fn resolve(
         {
             return Err("Denial copy lacks its native source".into());
         }
-        e9b::resolve_denial_legacy(&pending.ctx, state);
+        e9b::resolve_denial_legacy(&pending.ctx, state)?;
         return Ok(());
     }
     let (paid_at, source) = paid(state, pending).ok_or("Denial lacks its actual paid spell")?;
@@ -406,8 +407,7 @@ pub(crate) fn resolve(
             turn,
         },
     );
-    crate::engine::counter_stack_item_by_id(state, target_item)
-        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+    crate::engine::counter_stack_item_by_id(state, target_item)?
         .ok_or("Denial target disappeared before counter")?;
     note(
         state,

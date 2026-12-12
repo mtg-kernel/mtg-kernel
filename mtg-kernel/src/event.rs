@@ -3338,9 +3338,16 @@ fn apply_replacements_inner(
         crate::standard_cards_v1::replace_damage(state, damage);
         // Nomads en-Kor's redirection (eternal wave E9a).
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage);
+        if crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage).is_err() {
+            return None;
+        }
     }
     if let ProposedEvent::Damage(damage) = &proposed {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(
+            state,
+            "damage prevention after redirection",
+        );
         if crate::effect::crystal_prevention_v1::needs_choice(state, damage) {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -5161,11 +5168,9 @@ fn commit_with_entry_batch_and_source_color(
         .is_some_and(|plan| plan.same_library())
     {
         let plan = progenitus_plan.expect("private same-library plan");
-        let input = plan.record_input(state);
-        // The input receipt may be the crossing: the plan is not finished.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        let Ok(input) = plan.record_input(state) else {
             return;
-        }
+        };
         if let Some(queue) = progenitus_completions.as_mut() {
             queue.push(crate::progenitus_v1::CompletionV1::new(plan, input, None));
         } else if let Err(error) = plan.finish(state, input, None) {
@@ -5392,9 +5397,13 @@ fn commit_with_entry_batch_and_source_color(
         }
         _ => None,
     };
-    let progenitus_input = progenitus_plan
+    let Ok(progenitus_input) = progenitus_plan
         .as_ref()
-        .map(|plan| plan.record_input(state));
+        .map(|plan| plan.record_input(state))
+        .transpose()
+    else {
+        return;
+    };
     let linked_exile_departure = crate::linked_exile_v4::capture_departure(state, &event);
     // Exile does not have the battlefield/stack reveal-on-exit rule. A
     // concealed exiled card can enter a hidden zone without naming itself.
@@ -6003,35 +6012,18 @@ fn commit_with_entry_batch_and_source_color(
         return;
     }
     if let Some(object) = entry_counter_object {
-        if crate::linked_aura_operation_v1::commit_entry_color(
-            state,
-            &entry_color_proposal,
-            object,
-            entry_history_index,
-        )
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_kinship_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_mage_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .is_err()
-        {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                object,
-            ));
-            return;
+        match commit_linked_entry_v1(state, &entry_color_proposal, object, entry_history_index) {
+            Ok(()) => {}
+            Err(StopV1::Crossed(_)) => return,
+            Err(StopV1::Refused(_)) => {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "linked entry halt");
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    object,
+                ));
+                return;
+            }
         }
     }
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -6286,6 +6278,22 @@ fn commit_with_entry_batch_and_source_color(
             halt_zone_pt_v1(state, source);
         }
     }
+}
+
+/// Classify an entry hook's refusal against the world that appended its
+/// receipt. The caller owns settlement, including carrying a preview's meter.
+fn commit_linked_entry_v1(
+    state: &mut GameState,
+    proposal: &ProposedEvent,
+    object: ObjectId,
+    entry: usize,
+) -> Result<(), StopV1> {
+    use crate::linked_aura_operation_v1 as linked;
+
+    linked::commit_entry_color(state, proposal, object, entry)
+        .and_then(|()| linked::commit_kinship_entry(state, proposal, object, entry))
+        .and_then(|()| linked::commit_mage_entry(state, proposal, object, entry))
+        .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal))
 }
 
 fn initialize_materialized_entry_v1(
@@ -6665,29 +6673,18 @@ impl FinalZonePtPlanV1 {
                     )
                     .map_err(|_| object)?;
                 }
-                crate::linked_aura_operation_v1::commit_entry_color(
-                    scene,
-                    event,
-                    object,
-                    entry_index,
-                )
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_kinship_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_mage_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .map_err(|_| object)?;
+                match commit_linked_entry_v1(scene, event, object, entry_index) {
+                    Ok(()) => {}
+                    Err(StopV1::Crossed(_)) => return Err(ObjectId(0)),
+                    Err(StopV1::Refused(_)) => {
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                            scene,
+                            "linked entry refusal",
+                        );
+                        return Err(object);
+                    }
+                }
                 if crossed(scene) {
                     return Err(ObjectId(0));
                 }
@@ -7383,6 +7380,8 @@ fn materialize_event_v1(
                     z.battlefield_revival_v1,
                 ),
             );
+            // A nested Aura attachment may have charged the last receipt.
+            crossed_v1(state).ok()?;
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c6b_v1::record_graveyard_entry(state, z.object, from);
             #[cfg(feature = "limited-fdn-fixtures")]
@@ -7653,6 +7652,7 @@ fn materialize_event_v1(
                         ));
                         return None;
                     }
+                    crossed_v1(state).ok()?;
                 }
                 if init.haste_until_end_of_turn {
                     let timestamp = crate::engine::next_timestamp(state);
@@ -10309,6 +10309,9 @@ fn materialize_zone_change_v1(
                     ));
                     return;
                 }
+                if crossed_v1(state).is_err() {
+                    return;
+                }
             }
         }
         // 614.12: the entry rules below check the permanent as it exists on
@@ -10883,6 +10886,84 @@ mod tests {
 
     fn fresh_state() -> GameState {
         GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6], |c| format!("card-{c}"), 1)
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn step_bound_season_preview_stops_on_nested_attachment_before_entry_receipt() {
+        use crate::doubling_season_v48::{entry_input, EffectXEntryV48, TokenEntryV48};
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::step_bound_v1::{late_charges_v1, STEP_BOUND_V1};
+        for token in [false, true] {
+            let actor = PlayerId::P0;
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Doubling Season", Zone::Battlefield);
+            let creature = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            let host = crate::state::ObjectLinkV4 {
+                object: creature,
+                zone_change_count: state.objects.get(creature).zone_change_count,
+            };
+            // Exercise the shared entry primitives, using a real Aura for both forms.
+            let proposal = if token {
+                let mut proposal = ProposedEvent::create_token(
+                    crate::card_def::card_id_by_name("Witness Protection").unwrap(),
+                    actor,
+                );
+                let ProposedEvent::CreateToken(t) = &mut proposal else {
+                    unreachable!()
+                };
+                t.initialization_v48 = Some(TokenEntryV48 {
+                    copied: true,
+                    attached_to: Some(host),
+                    ..Default::default()
+                });
+                proposal
+            } else {
+                let aura = put(&mut state, actor, "Witness Protection", Zone::Hand);
+                let mut proposal = ProposedEvent::zone_change(aura, Zone::Battlefield);
+                let ProposedEvent::ZoneChange(z) = &mut proposal else {
+                    unreachable!()
+                };
+                z.battlefield_x_v48 = Some(EffectXEntryV48 {
+                    original: 2,
+                    host: Some(host),
+                });
+                proposal
+            };
+            let inputs = [entry_input(&state, &proposal)];
+            let preview = |steps| {
+                let mut branch = state.clone();
+                let mut budget = branch.engine.event_history.step_budget_v1();
+                budget.steps = steps;
+                branch.engine.event_history.set_step_budget_v1(budget);
+                late_charges_v1::take();
+                let result = FinalZonePtPlanV1::capture(
+                    &branch,
+                    std::slice::from_ref(&proposal),
+                    None,
+                    None,
+                    &inputs,
+                    &[],
+                    &[],
+                );
+                assert!(late_charges_v1::take().is_empty());
+                assert_eq!(branch, state);
+                result
+            };
+            // The attachment and the entry are two separate preview charges.
+            let pilot = preview(0);
+            assert!(pilot.plan.is_ok());
+            assert_eq!(pilot.meter.steps, 2);
+            let fit = preview(STEP_BOUND_V1 - pilot.meter.steps);
+            assert!(fit.plan.is_ok());
+            assert_eq!(fit.meter.steps, STEP_BOUND_V1);
+            let crossed = preview(STEP_BOUND_V1);
+            assert!(crossed.plan.is_err());
+            assert_eq!(crossed.meter.steps, STEP_BOUND_V1 + 1);
+        }
     }
 
     #[cfg(all(

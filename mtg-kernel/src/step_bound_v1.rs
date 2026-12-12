@@ -401,7 +401,13 @@ pub(crate) mod late_reads_v1 {
     }
 
     /// Returns and clears the recorded sites.
-    #[cfg(feature = "eternal-fixtures")]
+    #[cfg(any(
+        feature = "eternal-fixtures",
+        all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )
+    ))]
     pub(crate) fn take() -> Vec<&'static str> {
         SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
     }

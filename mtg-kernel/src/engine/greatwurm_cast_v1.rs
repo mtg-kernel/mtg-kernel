@@ -1,8 +1,6 @@
 //! The printed graveyard permission is separate from every granted permission.
 use super::*;
 use crate::effect::greatwurm_v1::{self as native, UnitV1};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,8 +229,13 @@ pub(super) fn prepare(state: &GameState, p: &PendingCast) -> Option<PaymentV1> {
         units: c.units.clone().try_into().ok()?,
     })
 }
-pub(super) fn record_input(state: &mut GameState, p: &PendingCast) -> Option<u64> {
-    let plan = prepare(state, p)?;
+pub(super) fn record_input(
+    state: &mut GameState,
+    p: &PendingCast,
+) -> Result<Option<u64>, BoundCrossedV1> {
+    let Some(plan) = prepare(state, p) else {
+        return Ok(None);
+    };
     let original_counts = plan
         .units
         .map(|u| native::count(state, u.permanent.object, u.kind).expect("prepared count"));
@@ -253,14 +256,13 @@ pub(super) fn record_input(state: &mut GameState, p: &PendingCast) -> Option<u64
         .event_history
         .push(CommittedEvent::GreatwurmCounterInputV1 {
             input: Box::new(paid),
-        })
-        .defer_crossing_v1();
-    Some(index)
+        })?;
+    Ok(Some(index))
 }
 pub(super) fn record_paid(
     state: &mut GameState,
     input_index: Option<u64>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<u64>, StopV1> {
     let Some(input_history_index) = input_index else {
         return Ok(None);
     };
@@ -296,8 +298,7 @@ pub(super) fn record_paid(
         .push(CommittedEvent::GreatwurmCounterPaymentV1 {
             paid,
             input_history_index,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(Some(index))
 }
 fn validated_paid(

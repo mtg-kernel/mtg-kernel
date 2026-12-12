@@ -102,6 +102,7 @@ pub(super) fn pay_and_draw(
     let payment = plan(state, pending.ctx.controller, u32::from(amount))
         .ok_or("optional payment became unpayable")?;
     crate::engine::pay_plan(state, pending.ctx.controller, &payment);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     // The completed payment fixes the count of a draw staged for replacements.
     if super::standard_staged_draws_v1::stage_paid_draw(state, pending, amount, path)? {
         return Ok(());

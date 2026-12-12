@@ -523,24 +523,27 @@ pub(crate) fn prevents_damage(state: &GameState, damage: &DamageProposed) -> boo
 /// this turn is dealt to target creature you control instead." Applies the
 /// oldest shield of the damaged creature whose target is still on the
 /// battlefield: one point goes to that creature, the rest stays.
-pub(crate) fn redirect_damage(state: &mut GameState, damage: &mut DamageProposed) {
+pub(crate) fn redirect_damage(
+    state: &mut GameState,
+    damage: &mut DamageProposed,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some((position, record)) = applicable_redirects(state, damage).next() else {
-        return;
+        return Ok(());
     };
     e9a_state(state).redirects.remove(position);
     let damaged = record.from.object;
     if record.to.object == damaged {
-        return;
+        return Ok(());
     }
     if damage.amount == 1 {
         damage.target = Target::Object(record.to.object);
-        return;
+        return Ok(());
     }
     damage.amount -= 1;
     let mut redirected = damage.clone();
     redirected.target = Target::Object(record.to.object);
     redirected.amount = 1;
-    event::propose_and_commit(state, ProposedEvent::Damage(redirected));
+    event::try_propose_and_commit(state, ProposedEvent::Damage(redirected))
 }
 
 /// Each established redirect can be ordered against prevention on this recipient.

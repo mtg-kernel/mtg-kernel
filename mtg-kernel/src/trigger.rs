@@ -5182,6 +5182,11 @@ fn sba_fixed_point_with_protected_triggers(
             state,
             protected_triggers,
         );
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return true;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "post-dungeon death scan");
 
         // 704.5g: a creature with toughness 0 or less is put into its
         // owner's graveyard. 704.5h: a creature with lethal damage marked
@@ -5254,6 +5259,11 @@ fn sba_fixed_point_with_protected_triggers(
                 &dying,
                 protected_triggers,
             );
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "equipment death batch");
             crate::event::commit_sba_death_batch_v1(state, dying, protected_triggers);
             // A departure may be the crossing: the sweep stops there (no
             // counter, attachment, Role, Saga, loss or token step follows);

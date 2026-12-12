@@ -5174,6 +5174,9 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                         }
                         return Err(err);
                     }
+                    // The Denial answer itself is a charged history event.
+                    // Keep a crossing answer without scheduling its draw.
+                    crate::step_bound_v1::crossed_native_v1(state)?;
                     path.push(option_index);
                     if matches!(
                         pending.resolving_item.inline_effect,
@@ -5189,6 +5192,9 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                         crate::eternal_cards_v1::owned_draws_v1::staged::enter_generated(
                             state, &pending, &path, player,
                         );
+                        // A copied Denial can instead charge the generated
+                        // draw receipt when a replacement is available.
+                        crate::step_bound_v1::crossed_native_v1(state)?;
                     }
                     if let Some(continuation) = state.engine.pending_effect.as_mut() {
                         continuation
@@ -9841,6 +9847,11 @@ fn stage_undercity_venture(
     }
     use crate::eternal_cards_v1::e3::dungeons;
     dungeons::occurrences::complete_bottommost(state, binding.player);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Undercity next rooms");
     if cfg!(feature = "eternal-fixtures") && dungeons::in_forgotten_realms(state, binding.player) {
         dungeons::venture(state, continuation, path)?;
         return Ok(false);
@@ -31744,12 +31755,22 @@ pub(crate) mod blasphemous_edict_v1 {
                 }
                 for b in &sacrificed {
                     if let Some(owner) = edict_owner {
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                            committed,
+                            "Edict victim lookup",
+                        );
                         crate::edict_receipts_v1::record_sacrifice(committed, owner, *b)?;
                         crossed_v1(committed)?;
                     } else {
                         event::log_sacrifice_owned(committed, b.object, None)?;
                     }
                 }
+                #[cfg(test)]
+                crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                    committed,
+                    "sacrifice destination batch",
+                );
                 event::try_propose_and_commit_batch(
                     committed,
                     destinations
