@@ -5561,6 +5561,25 @@ fn spell_resolved_return_v1(
     .map(|_| ())
 }
 
+/// Countered landfalls spend a trigger too. Use the same evidence when
+/// finding an entry's controller and counting that controller's outcomes.
+fn countered_landfall_v1(row: &CommittedEvent, controller: PlayerId) -> Option<StackItemId> {
+    let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+        return None;
+    };
+    let ProvenanceV1::AbilityCountered {
+        stack_item,
+        kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    (producer.controller == controller
+        && Some(producer.card_def)
+            == card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO))
+    .then_some(*stack_item)
+}
+
 /// Animate Dead's return of `card` (its graveyard incarnation) at the entry
 /// row `entry` (round 9b of PR #1173, item 4, as corrected by rulings
 /// 1229-1241): its trigger puts the card onto the battlefield under the
@@ -5686,21 +5705,20 @@ fn animate_dead_return_controller_v1(
                     return Some(Vec::new());
                 }
             }
-            // If a response made this return, a landfall paying for
-            // a token has to resolve in the same step. The waiting Aura
-            // can fall off before the trigger resolves, so its departure
-            // alone is not the end of this window. The Aura's own later
-            // moves must still allow a response's return (round 11e).
+            // A response can spend a landfall by making a token or by
+            // having the trigger countered in the same step. The Aura
+            // can fall off before either outcome.
             let mut unattached = None;
             for rival in responses.necromancies.into_iter().chain(responses.guide) {
-                if !possible.contains(&rival) && history[entry + 1..history.len()].iter()
-                    .take_while(|row| !is_step_boundary(row))
-                    .any(|row| {
-                        matches!(
-                            row,
-                            CommittedEvent::CreateToken { controller, .. } if *controller == rival
-                        )
-                    })
+                if !possible.contains(&rival)
+                    && history[entry + 1..history.len()].iter()
+                        .take_while(|row| !is_step_boundary(row))
+                        .any(|row| {
+                            matches!(
+                                row,
+                                CommittedEvent::CreateToken { controller, .. } if *controller == rival
+                            ) || countered_landfall_v1(row, rival).is_some()
+                        })
                     && *unattached.get_or_insert_with(|| {
                         response_return_left_aura_v1(state, at, receipt.spell, card.0, entry)
                     })
@@ -7811,8 +7829,6 @@ fn authenticated_mods_for_link(
                 // `*create_at`, and that total Springheart landfall triggers
                 // for `producer.controller` are >= token copies + declined
                 // Green Insect tokens (both prefix up to `at` and globally).
-                let springheart_id =
-                    card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO);
                 // An entry is a landfall when that incarnation entered as a
                 // land, by its own records (`EntryCopiesV1::entered_as`, read
                 // once): a land copied on entry stays a landfall after the
@@ -8009,23 +8025,11 @@ fn authenticated_mods_for_link(
                         }
                         let paid_insects =
                             springheart_paid_insects_v1(state, copy_end, producer.controller);
-                        let mut countered_items = std::collections::BTreeSet::new();
-                        for ev in &state.engine.event_history[..countered_end] {
-                            if let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev {
-                                if let ProvenanceV1::AbilityCountered {
-                                    stack_item: item,
-                                    kind:
-                                        CounteredAbilityKindV1::SpringheartLandfall { producer: p },
-                                } = journal.as_ref()
-                                {
-                                    if Some(p.card_def) == springheart_id
-                                        && p.controller == producer.controller
-                                    {
-                                        countered_items.insert(*item);
-                                    }
-                                }
-                            }
-                        }
+                        let countered_items: std::collections::BTreeSet<_> =
+                            state.engine.event_history[..countered_end]
+                                .iter()
+                                .filter_map(|ev| countered_landfall_v1(ev, producer.controller))
+                                .collect();
                         let insect_triggers = springheart_fallback_runs_v1(
                             state,
                             insect_end,
