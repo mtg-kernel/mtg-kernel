@@ -1714,32 +1714,34 @@ pub(crate) fn zone_and_zcc_from(
         zone = live.v4.spell_cast_origin.as_ref()?.origin_zone;
         generation = generation.checked_sub(1)?;
     }
-    // Walk backwards so each rollback has to name the exact incarnation
-    // restored at that point, even after another cast or a later draw.
+    // Each movement must end where the next one began, including the
+    // transition into a cast that was later reversed. At the most recent
+    // move the destination is the live zone, adjusted for a pending cast
+    // and phasing above.
     for (offset, event) in history.get_range_v2(start..)?.iter().enumerate().rev() {
-        let (from, moves) = match event {
+        let (from, destination, moves) = match event {
             CommittedEvent::CreateToken {
                 object: created, ..
             } if *created == object => return None,
             CommittedEvent::ZoneChange {
                 object: moved,
                 from,
+                to,
                 ..
-            } if *moved == object => (*from, 1),
+            } if *moved == object => (*from, *to, 1),
             CommittedEvent::Draw {
                 object: Some(drawn),
                 ..
-            } if *drawn == object => (Zone::Library, 1),
+            } if *drawn == object => (Zone::Library, Zone::Hand, 1),
             CommittedEvent::SpellCast { spell, .. } if *spell == object => {
                 let cast = finalized_cast(state, start.checked_add(offset)?, live.owner)?;
-                (cast.origin_zone, 1)
+                (cast.origin_zone, Zone::Stack, 1)
             }
             CommittedEvent::PaidCostCardCastAbortedV1 { restored }
             | CommittedEvent::HarvesterCastReversedV1 { restored, .. }
                 if restored.object == object =>
             {
                 if restored.expected_zone_change_count != generation
-                    || restored.expected_zone != zone
                     || !matches!(
                         zone,
                         Zone::Hand | Zone::Library | Zone::Graveyard | Zone::Exile
@@ -1789,10 +1791,13 @@ pub(crate) fn zone_and_zcc_from(
                     }
                     origin
                 };
-                (origin, 2)
+                (origin, restored.expected_zone, 2)
             }
             _ => continue,
         };
+        if destination != zone {
+            return None;
+        }
         generation = generation.checked_sub(moves)?;
         zone = from;
     }
@@ -2989,11 +2994,7 @@ fn link_had_name(state: &GameState, link: ObjectLinkV4, name: &str) -> bool {
     let Some(target_id) = card_id_by_name(name) else {
         return false;
     };
-    crate::standard_cards_v1::had_card_def(state, link.object, link.zone_change_count, target_id)
-        || state
-            .objects
-            .try_get(link.object)
-            .is_some_and(|live| live.card_def == target_id)
+    link_could_have_card_def(state, link, target_id)
 }
 
 fn noncast_entry_link(
@@ -3245,6 +3246,8 @@ fn token_copy_batch_v1(state: &GameState, at: usize) -> Option<std::ops::Range<u
 /// outside the batch no history row uses its identity and no receipt of the
 /// same producer and donor overlaps it (`token_copy_overlaps_v1`); and its
 /// copied definition, face and modifications are structurally possible.
+/// Even an unselected singleton must agree with its token's native records
+/// of end-step sacrifices and Nightmare status. Those survive departure.
 /// Returns the batch.
 fn token_copy_receipt_admissible_v1(
     state: &GameState,
@@ -3271,6 +3274,11 @@ fn token_copy_receipt_admissible_v1(
             && !token_copy_window_broken_v1(state, *create_at, at)
             && stack_item_in_bounds(state, *stack_item, Some(producer.source))
             && token_copy_values_structurally_valid_v1(values)
+            && native_token_abilities_v1(state, *token)
+                == Some((
+                    values.copied_end_step_sacrifices_v1,
+                    values.copied_nightmare_v1,
+                ))
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
@@ -6307,11 +6315,15 @@ fn receipt_free_copy_opportunities_v1(
         }
         _ => None,
     };
-    let is_reflection = |object: ObjectId| {
-        state
-            .objects
-            .try_get(object)
-            .is_some_and(|live| reflection_definition_v1(live.card_def))
+    let fable =
+        card_id_by_name("Fable of the Mirror-Breaker").filter(|&id| reflection_definition_v1(id));
+    // Each tap belongs to its own incarnation, including a second tap
+    // before the marker. A later equip can cover the source definition.
+    let reflection_at = |object: ObjectId, at: usize| {
+        let (Zone::Battlefield, generation) = zone_and_zcc_at(state, object, at)? else {
+            return None;
+        };
+        incarnation_had_card_def_v1(state, object, generation, fable?).then_some(generation)
     };
     let copying = [
         card_id_by_name("Three Steps Ahead"),
@@ -6399,13 +6411,10 @@ fn receipt_free_copy_opportunities_v1(
         let Some(event::CommittedEvent::Tap { object: reflection }) = row(tap) else {
             continue;
         };
-        let Some((zone, generation)) = zone_and_zcc_at(state, *reflection, tap) else {
+        let Some(generation) = reflection_at(*reflection, tap) else {
             continue;
         };
-        if zone != battlefield
-            || !is_reflection(*reflection)
-            || !may_control_at_v1(state, (*reflection, generation), tap, controller, None)
-        {
+        if !may_control_at_v1(state, (*reflection, generation), tap, controller, None) {
             continue;
         }
         let stop = step_end(tap);
@@ -6415,7 +6424,8 @@ fn receipt_free_copy_opportunities_v1(
             continue;
         };
         if (tap + 1..marker).any(|i| {
-            matches!(row(i), Some(event::CommittedEvent::Tap { object }) if is_reflection(*object))
+            matches!(row(i), Some(event::CommittedEvent::Tap { object })
+                if reflection_at(*object, i).is_some())
         }) {
             continue;
         }
@@ -7198,18 +7208,6 @@ fn authenticated_mods_for_link(
             // consistently but may reverse their order (#1151); the window and
             // the collision check place the producer by history position.
             token_copy_receipt_admissible_v1(state, at)?;
-            // The copied abilities the receipt records are the ones the
-            // token's native histories give it at its creation, which
-            // remain after it departs (round 9, finding 7): a singleton
-            // batch has no sibling to compare.
-            if native_token_abilities_v1(state, *token)
-                != Some((
-                    values.copied_end_step_sacrifices_v1,
-                    values.copied_nightmare_v1,
-                ))
-            {
-                return None;
-            }
             if card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT)
                 == Some(producer.card_def)
             {
