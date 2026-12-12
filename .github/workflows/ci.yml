@@ -796,6 +796,8 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+          # Check an effect payment above the ordinary pool limit.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
@@ -838,6 +840,10 @@ jobs:
             test_features_v12.RustParityTests test_features_v12_action_coverage test_features_v12_validator_copy \
             test_features_v13.SuccessorTests.test_staged_hidden_sources_above_a_stack_target_match_native_and_v12 \
             test_features_v13.SuccessorTests.test_staged_granted_face_down_source_matches_native_and_v12
+
+      - name: Check Animate Dead entry, flicker and publication at the step limit
+        if: matrix.group == 'eternal'
+        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures animate_dead_entry_crossing_leaves_no_animating_record animate_dead_confluence_crossings_stop_at_exile_return_and_first_scion animate_dead_publication_stops_before_placing_waiting_triggers animate_dead_abort_receipt_stops_before_priority_reset
 
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs

@@ -2277,13 +2277,14 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
     }
     let mut choices = available_mana_ability_choices(player, source, state);
     #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w07_v1::tablet_choice(state, source, &choices)
-        && matches!(
-            action,
-            Action::ActivateManaAbility(_) | Action::ActivateManaAbilityChoice(_, ManaColor::R)
-        )
-    {
-        return true;
+    if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
+        match action {
+            Action::ActivateManaAbility(_) => {
+                return crate::popular_w07_v1::tablet_single_fits(state, player);
+            }
+            Action::ActivateManaAbilityChoice(_, ManaColor::R) => return true,
+            _ => {}
+        }
     }
     let single_choice = choices.len() == 1;
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
@@ -12581,6 +12582,8 @@ fn effect_mana_plan(
             id,
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         });
     }
     let plan = mana::can_pay_owned_from_sources(
@@ -21030,12 +21033,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         return Ok(());
     }
     #[cfg(feature = "popular-202612-fixtures")]
-    let ability_index = if tablet_double {
-        crate::popular_w07_v1::restrict_red(state, player, source, 2);
-        1
-    } else {
-        ability_index
-    };
+    let ability_index = if tablet_double { 1 } else { ability_index };
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
@@ -38040,6 +38038,9 @@ pub(crate) fn step_without_linked_aura_v1(
             let choices = available_mana_ability_choices(p, id, state);
             #[cfg(feature = "popular-202612-fixtures")]
             if crate::popular_w07_v1::tablet_choice(state, id, &choices) {
+                if !crate::popular_w07_v1::tablet_single_fits(state, p) {
+                    return Err("mana ability result exceeds the pool capacity".into());
+                }
                 return activate_mana_ability_for(state, p, id, ManaColor::R, None);
             }
             let [choice] = choices.as_slice() else {
@@ -43389,13 +43390,9 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
 
 /// Issue #1030 (CR 400.7): an aborted cast moves its card to the stack and
 /// back, two zone changes that commit no `ZoneChange` or `SpellCast` event.
-/// A copy parent's payment check reconstructs a paid card's generation from
-/// later history (`object_zone_changes_after`), so an abort of a card that a
-/// stack item's `paid_cost_refs` names writes `PaidCostCardCastAbortedV1`
-/// for the incarnation it restored. Harvester's rollback marker, written
-/// since `rollback_from`, already counts the same two changes. An abort of
-/// any other card writes nothing, so a game whose aborted casts never name
-/// a live payment keeps its history bytes.
+/// Record the restored incarnation when a stack payment or a retained
+/// copy-producer publication (#1107) needs to reconstruct these moves.
+/// Harvester's reversal since `rollback_from` already covers both moves.
 fn record_paid_cost_card_cast_abort_v1(
     state: &mut GameState,
     spell: ObjectId,
@@ -43416,7 +43413,19 @@ fn record_paid_cost_card_cast_abort_v1(
             matches!(event, CommittedEvent::HarvesterCastReversedV1 { restored, .. }
                 if restored.object == spell)
         });
-    if !paid || reversed {
+    if reversed {
+        return;
+    }
+    if !paid
+        && !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+            if publication.source.source == spell)
+            })
+    {
         return;
     }
     let live = state.objects.get(spell);
@@ -44562,7 +44571,7 @@ fn checked_spell_mana_plan_v59(
     player: PlayerId,
     plan: &mana::PaymentPlan,
 ) -> Option<u32> {
-    let primary = u32::try_from(plan.taps.len()).ok()?;
+    let primary = u32::try_from(plan.spent_from_taps()).ok()?;
     let restricted = u32::try_from(plan.restricted_pool_used.len()).ok()?;
     let spent = primary
         .checked_add(restricted)?
@@ -44580,6 +44589,10 @@ fn spell_mana_needs_wide_commit_v59(
     player: PlayerId,
     plan: &mana::PaymentPlan,
 ) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    if plan.tap_bonus_needs_wide_commit {
+        return true;
+    }
     let Some(spent) = checked_spell_mana_plan_v59(state, player, plan) else {
         return true;
     };
@@ -44589,20 +44602,33 @@ fn spell_mana_needs_wide_commit_v59(
                 .taps
                 .iter()
                 .filter(|(_, color)| color.pool_index() == index)
-                .count();
+                .map(|&(id, _)| usize::from(plan.tap_amount(id)))
+                .sum::<usize>();
             usize::from(state.players[player.index()].mana_pool[index])
                 + taps
                 + usize::from(plan.surplus[index])
                 > usize::from(u8::MAX)
         })
 }
-/// Private synchronous accounting for the same already-checked payment. This
-/// cursor does not change CR601.2g/h: mana abilities precede payment of costs.
-/// The admitted Tap/ManaAdded path has no pool observer, replacement, priority,
-/// SBA or trigger callback. Existing linked ownership retains only the complete
-/// outer operation; loss-empty Conqueror temporary captures are discarded.
-/// Preserve every original Tap/ManaAdded and surplus vector, then the exact
-/// final pool. Already representable plans use the unchanged pay_plan below.
+
+/// Stop at the first observer to cross the step bound, before another
+/// observer, tap or surplus credit can run.
+#[cfg(feature = "eternal-fixtures")]
+fn observe_payment_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
+    crate::step_bound_v1::crossed_v1(state)?;
+    crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
+    crate::step_bound_v1::crossed_v1(state)
+}
+
+/// Private synchronous accounting for the same already-checked payment.
+/// Make room for each yield without changing the tap or mana receipts.
+/// A multi-mana tap can move a mixed plan onto this path, so the other sources
+/// still have to run their mana abilities and queue their triggers.
 fn pay_spell_plan_wide_v59(
     state: &mut GameState,
     player: PlayerId,
@@ -44628,19 +44654,24 @@ fn pay_spell_plan_wide_v59(
             return 0;
         }
         let index = color.pool_index();
-        // At a full lane, consume an indistinguishable existing unit first;
-        // the incoming primary unit replaces it rather than requiring 256 slots.
-        let spent_before_add = state.players[player.index()].mana_pool[index] == u8::MAX;
-        if spent_before_add {
-            state.players[player.index()].mana_pool[index] -= 1;
-        }
-        if event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
-            .is_err()
+        // Make just enough room for the directly spent yield. The receipt
+        // still contains every unit, even if the pool started at 255.
+        let amount = plan.tap_amount(id);
+        let space = u8::MAX - state.players[player.index()].mana_pool[index];
+        let spent_before_add = amount.saturating_sub(space);
+        state.players[player.index()].mana_pool[index] -= spent_before_add;
+        if event::try_propose_and_commit(
+            state,
+            ProposedEvent::mana_add(player, vec![color; usize::from(amount)]),
+        )
+        .is_err()
         {
             return 0;
         }
-        if !spent_before_add {
-            state.players[player.index()].mana_pool[index] -= 1;
+        state.players[player.index()].mana_pool[index] -= amount - spent_before_add;
+        #[cfg(feature = "eternal-fixtures")]
+        if observe_payment_tap(state, player, id).is_err() {
+            return 0;
         }
     }
     for (index, &amount) in plan.surplus.iter().enumerate() {
@@ -44675,6 +44706,10 @@ fn pay_spell_plan_wide_v59(
             .0
             .remove(index);
     }
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));
@@ -44696,34 +44731,37 @@ fn pay_spell_plan_wide_v59(
 /// tap, mana, pool spend or life payment follows, nothing is spent, and the
 /// caller stops at the same latch (`step_bound_v1`).
 pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
+    u16::try_from(commit_mana_plan(state, player, plan)).unwrap_or(u16::MAX)
+}
+
+// Effect, activation and spell payments all need the same headroom check.
+fn commit_mana_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u32 {
+    if spell_mana_needs_wide_commit_v59(state, player, plan) {
+        pay_spell_plan_wide_v59(state, player, plan)
+    } else {
+        u32::from(pay_plan_ordinary(state, player, plan))
+    }
+}
+
+fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
         if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err()
-            || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
-                .is_err()
+            || event::try_propose_and_commit(
+                state,
+                ProposedEvent::mana_add(player, vec![color; usize::from(plan.tap_amount(id))]),
+            )
+            .is_err()
         {
             return 0;
         }
-        // Each tap observer may itself be the crossing: the payment stops
-        // right after it, before the next tap or any surplus mana.
         #[cfg(feature = "eternal-fixtures")]
-        {
-            crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return 0;
-            }
-            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return 0;
-            }
+        if observe_payment_tap(state, player, id).is_err() {
+            return 0;
         }
     }
-    // A multi-yield source (an assembled Urza land) added more than the one
-    // mana its own tap paid for. `PaymentPlan::surplus` is exactly the part
-    // of that extra yield the cost did not consume, so adding it here
-    // completes the pool arithmetic: the taps above contributed
-    // `taps(color)`, this contributes `surplus[color]`, and together they
-    // are the full yield that survives the payment. Every addition runs
+    // The taps above added their directly spent units. Credit any extra
+    // yield that entered the running pool as well. Every addition runs
     // before any subtraction, so the pool never dips below zero even when
     // the cost spends surplus credited by an earlier tap in the same plan.
     // `surplus` is `[0; 6]` for every single-yield plan, so this loop is a
@@ -44746,14 +44784,13 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return 0;
     }
-    // Spend: every newly-tapped mana's own unit is consumed by this cost by
-    // construction (the solver only taps what it needs), plus whatever
+    // Spend every tap's direct contribution to this cost, plus whatever
     // running pool the plan says to use. `pool_used` can exceed the mana
     // that was floating before this payment, because the solver may have
     // spent surplus credited above; it can never exceed
     // `floating + surplus`, which is why this stays non-negative.
-    for &(_, color) in &plan.taps {
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
+    for &(id, color) in &plan.taps {
+        state.players[player.index()].mana_pool[color.pool_index()] -= plan.tap_amount(id);
     }
     for (i, &amt) in plan.pool_used.iter().enumerate() {
         state.players[player.index()].mana_pool[i] -= amt;
@@ -44764,14 +44801,15 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
             .0
             .remove(index);
     }
-    #[cfg(feature = "popular-202612-fixtures")]
-    crate::popular_w03_v1::after_payment(state, player);
     // Eldrazi Temple's mana a colorless Eldrazi spell left over stays
     // restricted.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_legacy_e5b_v1::restrict_temple_surplus(state, player, plan);
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w07_v1::restrict_tablet_surplus(state, player, plan);
+    // Only ordinary red can remain as firebending mana.
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     #[cfg(feature = "standard-magezero-fixtures")]
     if plan.life_paid > 0 {
         event::propose_and_commit(state, ProposedEvent::life_payment(player, plan.life_paid));
@@ -44782,7 +44820,7 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
         state.players[player.index()].life -= plan.life_paid;
     }
     let pool_spent: u16 = plan.pool_used.iter().map(|&amount| u16::from(amount)).sum();
-    u16::try_from(plan.taps.len() + plan.restricted_pool_used.len())
+    u16::try_from(plan.spent_from_taps() + plan.restricted_pool_used.len())
         .unwrap_or(u16::MAX)
         .saturating_add(pool_spent)
 }
@@ -55865,6 +55903,52 @@ mod tests {
         assert_eq!(state.engine.priority_passes, [false, false]);
         assert_eq!(state.engine.mana_ability_activations, 1);
         assert_eq!(state.engine.last_mana_ability_activator, Some(PlayerId::P0));
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_double_red_stops_on_tap_or_mana_with_a_full_pool() {
+        use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+
+        let mut state = ready_game_in_main1(1);
+        let tablet = put_on_battlefield(&mut state, PlayerId::P0, "Tablet of Discovery");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = u8::MAX;
+        state.engine.priority_passes = [false, true];
+        for on_mana in [false, true] {
+            let (_, (stopped, result)) = around_receipt(
+                &state,
+                |s| {
+                    step_without_linked_aura_v1(
+                        s,
+                        Action::ActivateManaAbilityChoice(tablet, ManaColor::R),
+                    )
+                },
+                |event| match event {
+                    CommittedEvent::Tap { object } => !on_mana && *object == tablet,
+                    CommittedEvent::ManaAdded { player, colors } => {
+                        on_mana && *player == PlayerId::P0 && colors.as_slice() == [ManaColor::R; 2]
+                    }
+                    _ => false,
+                },
+            );
+            result.unwrap();
+            assert_eq!(
+                stopped.engine.halted,
+                Some((UnsupportedMechanic::StepBoundExceeded, tablet))
+            );
+            assert!(stopped.objects.get(tablet).tapped);
+            assert_eq!(stopped.players[0].mana_pool, state.players[0].mana_pool);
+            let units = &stopped.players[0].restricted_mana_pool.0;
+            assert_eq!(units.len(), if on_mana { 2 } else { 0 });
+            assert!(stopped
+                .objects
+                .get(tablet)
+                .v4
+                .ability_uses_this_turn
+                .is_empty());
+            assert_eq!(stopped.engine.mana_ability_activations, 0);
+            assert_eq!(stopped.engine.priority_passes, state.engine.priority_passes);
+        }
     }
 
     // ================== Rally at the Hornburg increment ==================

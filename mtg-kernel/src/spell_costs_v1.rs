@@ -2129,11 +2129,7 @@ impl SpellManaPaymentV1 {
             state.objects.get_mut(source).v4.convoked_creatures_v1 =
                 u8::try_from(self.convoke_tapped.len()).unwrap_or(u8::MAX);
         }
-        let spent = if super::spell_mana_needs_wide_commit_v59(state, player, &self.mana) {
-            super::pay_spell_plan_wide_v59(state, player, &self.mana)
-        } else {
-            u32::from(super::pay_plan(state, player, &self.mana))
-        };
+        let spent = super::commit_mana_plan(state, player, &self.mana);
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return spent;
         }
@@ -2226,9 +2222,9 @@ impl PreparedSpellPaymentV1 {
     pub(super) fn mana_by_color(&self, state: &GameState, player: PlayerId) -> [u8; 6] {
         let plan = &self.mana.mana;
         let mut counts = plan.pool_used;
-        for &(_, color) in &plan.taps {
+        for &(id, color) in &plan.taps {
             let slot = &mut counts[color.pool_index()];
-            *slot = slot.saturating_add(1);
+            *slot = slot.saturating_add(plan.tap_amount(id));
         }
         for &index in &plan.restricted_pool_used {
             if let Some(unit) = state.players[player.index()]

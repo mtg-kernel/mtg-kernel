@@ -1770,6 +1770,15 @@ pub(crate) fn mana_ability_blocked(state: &GameState, source: ObjectId) -> bool 
         && depletion_counters(state, source) == 0
 }
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn depleted_by_tap(state: &GameState, land: ObjectId) -> bool {
+    matches!(
+        definition_name(state, land),
+        Some(HICKORY_WOODLOT | SANDSTONE_NEEDLE)
+    ) && crate::continuous_characteristics_v1::printed_abilities_active(state, land)
+        && depletion_counters(state, land) == 1
+}
+
 /// After a depletion land was tapped for mana: remove a depletion counter,
 /// then "If there are no depletion counters on this land, sacrifice it."
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
