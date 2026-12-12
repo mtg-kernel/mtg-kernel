@@ -16961,10 +16961,21 @@ fn r10_stifled_before_arbor_v1(response: &str, cases: &[(&str, bool, bool)]) {
 /// opponent returns the Arbor and Reanimate has no target left.
 #[test]
 fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
+    r10_opposing_necromancy_v1(&[(false, false), (true, false)]);
+}
+
+/// The surviving Necromancy pair also decides against an earlier
+/// Animate Dead trigger whose Aura fell off after the return.
+#[test]
+fn flat_v9_round10_eternal_necromancy_above_animate_dead() {
+    r10_opposing_necromancy_v1(&[(true, true)]);
+}
+
+fn r10_opposing_necromancy_v1(cases: &[(bool, bool)]) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
     let mut wrong = Vec::new();
-    for intercept in [false, true] {
+    for &(intercept, aura) in cases {
         let mut game = ready_v1(actor);
         let owner = if intercept { actor } else { opponent };
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
@@ -16986,18 +16997,22 @@ fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
             // The actor's only landfall will be this Forest.
             springheart_landfall_v1(&mut game, actor, false);
         }
-        let reanimate = put(&mut game, actor, "Reanimate", Zone::Hand);
+        let spell = if aura { "Animate Dead" } else { "Reanimate" };
+        let waiting = put(&mut game, actor, spell, Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::B, 1)]);
-        cast_v1(&mut game, reanimate, &[Target::Object(arbor)]);
+        if aura {
+            add_mana_v1(&mut game, actor, &[(ManaColor::C, 1)]);
+        }
+        cast_v1(&mut game, waiting, &[Target::Object(arbor)]);
         add_mana_v1(&mut game, opponent, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
         run_until_v1(
             &mut game,
             |state, decision| {
                 matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == opponent)
-                    && state
-                        .stack
-                        .last()
-                        .is_some_and(|item| item.source == reanimate)
+                    && state.stack.last().is_some_and(|item| {
+                        item.source == waiting
+                            && (!aura || item.kind == crate::state::StackItemKind::TriggeredAbility)
+                    })
             },
             |_, _| None,
         );
@@ -17007,7 +17022,7 @@ fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
             &mut game,
             |state, decision| {
                 matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
-                    && state.stack.iter().any(|item| item.source == reanimate)
+                    && state.stack.iter().any(|item| item.source == waiting)
                     && state.stack.last().is_some_and(|item| {
                         item.source == necro
                             && item.kind == crate::state::StackItemKind::TriggeredAbility
@@ -17034,7 +17049,7 @@ fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
         assert_eq!(live.zone, Zone::Battlefield);
         assert_eq!(live.controller, owner.opponent());
         assert_eq!(game.objects.get(necro).zone, Zone::Battlefield);
-        assert_eq!(game.objects.get(reanimate).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
         assert_eq!(game.objects.get(angler).zone, Zone::Exile);
         let link = |object| crate::state::ObjectLinkV4 {
             object,
@@ -17055,7 +17070,15 @@ fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
             |object| r9e_moves_v1(&game, object, 0..game.engine.event_history.len())[0];
         let entry = first_move(arbor);
         assert!(first_move(necro) < first_move(angler));
-        assert!(first_move(angler) < entry && entry < first_move(reanimate));
+        if aura {
+            let moves = r9e_moves_v1(&game, waiting, 0..game.engine.event_history.len());
+            let [entered, left] = moves[..] else {
+                panic!("the Aura entered and left");
+            };
+            assert!(entered < first_move(necro) && first_move(angler) < entry && entry < left);
+        } else {
+            assert!(first_move(angler) < entry && entry < first_move(waiting));
+        }
         let receipts = token_receipts_v1(&game);
         let &[(_, paid, created)] = receipts.as_slice() else {
             panic!("one paid copy: {receipts:?}");
@@ -17069,7 +17092,9 @@ fn flat_v9_round10_eternal_necromancy_above_zero_value_return() {
             settle_choosing_v1(&mut game, None);
             assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
         }
-        let label = if intercept {
+        let label = if aura {
+            "Necromancy returned the Arbor above Animate Dead"
+        } else if intercept {
             "Necromancy returned the Arbor"
         } else {
             "Necromancy lost the Angler"
