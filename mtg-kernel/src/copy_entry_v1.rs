@@ -6117,7 +6117,11 @@ fn prepare_copy_cast_v1(
 ///   `after`, at the stack generation it entered from, by the target row's
 ///   controller. With no cast (round 14a, rulings 1630-1639: Aether Vial,
 ///   Flash), it is of an incarnation with that printing, its controller
-///   before the move the target row's. The trigger is captured as the
+///   before the move the target row's. A return from a graveyard (round
+///   14j, rulings 1659-1668) is under the player its own independent
+///   evidence names instead, where it names one
+///   (`sprite_returned_under_v1`): the graveyard's controller, before the
+///   move, need not be the trigger's. The trigger is captured as the
 ///   Sprite enters and survives its leaving before the trigger targets
 ///   (Engineered Plague, Flash's sacrifice), so only the entry binds it.
 ///   The target row's identity can be that trigger's
@@ -6138,8 +6142,14 @@ fn prepare_copy_cast_v1(
 ///
 /// Anything else, a spell from below that resolved, a departure with no
 /// such target row, or another ability or card, shows nothing.
-fn countered_below_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> bool {
-    countered_below_evidence_v1(state, after, at, spell).is_some()
+fn countered_below_v1(
+    state: &GameState,
+    after: usize,
+    at: usize,
+    spell: ObjectId,
+    copies: &EntryCopiesV1,
+) -> bool {
+    countered_below_evidence_v1(state, after, at, spell, copies).is_some()
 }
 
 fn countered_below_evidence_v1(
@@ -6147,6 +6157,7 @@ fn countered_below_evidence_v1(
     after: usize,
     at: usize,
     spell: ObjectId,
+    copies: &EntryCopiesV1,
 ) -> Option<()> {
     let history = &state.engine.event_history;
     let casts = move || {
@@ -6280,9 +6291,12 @@ fn countered_below_evidence_v1(
         return None;
     }
     // An entry no cast made (Aether Vial, Flash): its incarnation's
-    // printing, under the target row's controller.
+    // printing, under the target row's controller. A return from a
+    // graveyard is under the player its own evidence names (round 14j).
     if *from != Zone::Stack {
-        return (*controller_before == targeting_controller
+        let entering = sprite_returned_under_v1(state, after, entered, *sprite, copies)
+            .unwrap_or(*controller_before);
+        return (entering == targeting_controller
             && object_was_named_on_battlefield_at(state, *sprite, "Spellstutter Sprite", entered))
         .then_some(());
     }
@@ -6383,6 +6397,82 @@ fn sprite_trigger_identity_v1(state: &GameState, ability: StackItemId, entered: 
             .iter()
             .enumerate()
             .all(|(i, event)| !event_uses_stack_item(event, ability, i >= entered))
+}
+
+/// The player that a return from a graveyard put the Spellstutter Sprite
+/// `sprite` onto the battlefield under at its entry row `entered`, after
+/// the row `after`, where its own independent evidence names one (round
+/// 14j of PR #1173, rulings 1659-1668). The entry row's `controller_before`
+/// is the graveyard's controller, which need not be the entering player:
+/// - Necromancy: the latest row from `after` to the entry that could stand
+///   for another return, cast or resolution (`return_interval_crossed_v1`)
+///   is the Aura's own entry from the stack, after its checked published
+///   cast after `after` (`necromancy_response_v1`), with no step boundary
+///   from it to the entry, and that Aura can explain this return
+///   (`necromancy_can_explain_v1`: on the battlefield at the return, the
+///   card in that graveyard incarnation at its entry, and its retained pair
+///   naming exactly the Sprite's entering incarnation, or, its pair gone
+///   with it, a later departure). Its caster, the trigger's controller.
+/// - Reanimate: the printing's mana value is positive, so the resolution
+///   shows its identifying life loss (`reanimate_controller_v1`,
+///   `spell_resolved_return_v1`) and never reads the responses
+///   (`completed_responses_v1`, which a zero value would recurse into).
+///   Its caster.
+///
+/// None otherwise, and the entry row's controller stands. No controller is
+/// inferred from other returns (`entry_trigger_return_controllers_v1`).
+fn sprite_returned_under_v1(
+    state: &GameState,
+    after: usize,
+    entered: usize,
+    sprite: ObjectId,
+    copies: &EntryCopiesV1,
+) -> Option<PlayerId> {
+    let history = &state.engine.event_history;
+    let (Zone::Graveyard, generation) = zone_and_zcc_before(state, sprite, entered)? else {
+        return None;
+    };
+    let card = (sprite, generation);
+    let aura = (after + 1..entered)
+        .rev()
+        .find(|&i| return_interval_crossed_v1(history.get(i)))
+        .and_then(|i| match history.get(i) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            }) => Some((*object, i)),
+            _ => None,
+        });
+    if let Some((aura, aura_entry)) = aura {
+        let explained = |&(cast_at, _): &(usize, PlayerId)| {
+            cast_at > after
+                && !history[aura_entry..entered].iter().any(is_step_boundary)
+                && necromancy_response_v1(state, cast_at, aura_entry).is_some_and(|link| {
+                    necromancy_can_explain_v1(state, link, aura_entry, card, entered)
+                })
+        };
+        let cast = history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < aura_entry)
+            .filter_map(|(position, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == aura => {
+                    Some((position, receipt.controller))
+                }
+                _ => None,
+            })
+            .last()
+            .filter(explained);
+        if let Some((_, caster)) = cast {
+            return Some(caster);
+        }
+    }
+    let printing = CARD_DEFS.get(usize::from(physical_printing_v1(state, sprite)?))?;
+    if printing.mana_value == 0 {
+        return None;
+    }
+    reanimate_controller_v1(state, card, entered, copies)
 }
 
 /// Possible competing controllers, kept separate because only
@@ -6595,7 +6685,9 @@ fn completed_responses_v1(
                         };
                         entered.push((*object, generation, i, caster));
                     }
-                } else if open.is_empty() && !countered_below_v1(state, published, i, *object) {
+                } else if open.is_empty()
+                    && !countered_below_v1(state, published, i, *object, copies)
+                {
                     return None;
                 }
             }
@@ -6612,7 +6704,8 @@ fn completed_responses_v1(
                         countered.push(cast_at);
                     }
                 } else if open.is_empty()
-                    && !copy.is_some_and(|copy| countered_below_v1(state, published, i, copy))
+                    && !copy
+                        .is_some_and(|copy| countered_below_v1(state, published, i, copy, copies))
                 {
                     return None;
                 }
@@ -7251,7 +7344,8 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if open.is_empty() && !countered_below_v1(state, entered, i, *moved) {
+                } else if open.is_empty() && !countered_below_v1(state, entered, i, *moved, copies)
+                {
                     return None;
                 }
             }
@@ -7267,7 +7361,7 @@ fn unspent_entry_trigger_v1(
                         possibly_spent = true;
                     }
                 } else if open.is_empty()
-                    && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy))
+                    && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
                 {
                     return None;
                 }
