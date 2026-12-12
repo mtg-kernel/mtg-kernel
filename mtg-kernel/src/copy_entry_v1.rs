@@ -5096,7 +5096,10 @@ fn fractured_identity_grant_v1(
 
 /// The target and its generation named by the last `Targeted` row of
 /// `identity` before `before`: the final target a spell or ability with one
-/// target resolves with, after any retarget.
+/// target resolves with, after any retarget. Only battlefield targets (and
+/// Zul Ashur's graveyard ones) write that row (`engine.rs`), so the
+/// graveyard returns below never use it (rulings 1229-1241).
+#[cfg(feature = "popular-202612-fixtures")]
 fn last_target_before_v1(
     state: &GameState,
     identity: StackItemId,
@@ -5118,14 +5121,13 @@ fn last_target_before_v1(
 
 /// The controller a supported noncast return put `object` onto the
 /// battlefield under at its entry row `entry` (round 9 of PR #1173, finding
-/// 1): the entry lies within the resolution of a published spell whose
-/// registered route returns its targeted card from a graveyard under its
-/// caster's control (Reanimate), still on the stack at its cast generation
-/// there, whose final target names the card's graveyard incarnation just
-/// before the entry. That spell's controller. Otherwise Animate Dead's
-/// return (`animate_dead_return_controller_v1`, round 9b, item 4). None when
-/// no such return is shown, and the entry row's own `controller_before`
-/// stands.
+/// 1, as corrected by rulings 1229-1241): the entry lies within the
+/// resolution of a published spell whose registered route returns its
+/// targeted card from a graveyard under its caster's control (Reanimate),
+/// as `spell_resolved_return_v1` shows it. That spell's controller.
+/// Otherwise Animate Dead's return (`animate_dead_return_controller_v1`,
+/// round 9b, item 4). None when no such return is shown, and the entry
+/// row's own `controller_before` stands.
 fn resolving_return_controller_v1(
     state: &GameState,
     object: ObjectId,
@@ -5154,26 +5156,110 @@ fn resolving_return_controller_v1(
                     under_owner: false,
                 })
             );
-            (returns
-                && zone_and_zcc_before(state, receipt.spell, entry)
-                    == Some((Zone::Stack, receipt.stack_zone_change_count))
-                && last_target_before_v1(state, receipt.stack_item_id, entry)
-                    == Some((object, generation)))
-            .then_some(receipt.controller)
+            (returns && spell_resolved_return_v1(state, at, receipt, (object, generation), entry))
+                .then_some(receipt.controller)
         });
     reanimated.or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry))
 }
 
+/// Whether a row between a return's evidence and the entry it explains
+/// could stand for another return, cast or resolution (rulings 1229-1241):
+/// a move onto the battlefield or off the stack, a published or bare cast,
+/// or a copy-producer publication.
+fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
+    matches!(
+        event,
+        Some(
+            CommittedEvent::ZoneChange {
+                to: Zone::Battlefield,
+                ..
+            } | CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                ..
+            } | CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCast { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+        )
+    )
+}
+
+/// Whether the published cast `receipt` (at `cast_at`) of a graveyard
+/// return spell (Reanimate) resolved the return of `card` (its graveyard
+/// incarnation) at the entry row `entry` (rulings 1229-1241). An ordinary
+/// graveyard target writes no `Targeted` row, so the target is unrecorded;
+/// the resolution is shown instead. The card is in that graveyard
+/// incarnation from the cast to the entry (no move between) and the spell
+/// on the stack at its cast generation at the entry. The spell's own next
+/// move, from the stack to the graveyard, ends that resolution. Between
+/// the entry and that move, nothing else enters the battlefield, leaves the
+/// stack, is cast or is published (`return_interval_crossed_v1`), and there
+/// is exactly one life loss of the caster, of the card's printed mana value
+/// (Reanimate's own, `ReanimateV1`), which is positive. A spell merely
+/// waiting on the stack (another resolution first), a fizzle (no loss) or an
+/// unrelated loss shows nothing, and the entry row's own controller stands.
+fn spell_resolved_return_v1(
+    state: &GameState,
+    cast_at: usize,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    card: (ObjectId, u32),
+    entry: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    if zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
+        || zone_and_zcc_before(state, receipt.spell, entry)
+            != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return false;
+    }
+    let Some(resolved) = (entry + 1..history.len()).find(|&i| {
+        matches!(history.get(i), Some(CommittedEvent::ZoneChange { object, .. })
+            if *object == receipt.spell)
+    }) else {
+        return false;
+    };
+    let Some(value) = physical_printing_v1(state, card.0)
+        .and_then(|printing| CARD_DEFS.get(usize::from(printing)))
+        .map(|definition| i32::from(definition.mana_value))
+    else {
+        return false;
+    };
+    let losses: Vec<i32> = (entry + 1..resolved)
+        .filter_map(|i| match history.get(i) {
+            Some(CommittedEvent::LifeLoss { player, amount }) if *player == receipt.controller => {
+                Some(*amount)
+            }
+            _ => None,
+        })
+        .collect();
+    value > 0
+        && losses == [value]
+        && !(entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
+        && matches!(
+            history.get(resolved),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        )
+}
+
 /// Animate Dead's return of `card` (its graveyard incarnation) at the entry
-/// row `entry` (round 9b of PR #1173, item 4): its trigger puts the card
-/// onto the battlefield under the trigger's controller
-/// (`eternal_legacy_e7a_v1`, `AnimateDeadReturnV1`). Shown by a published
-/// cast whose checked printing is Animate Dead and whose final target before
-/// the Aura's entry names that incarnation; the Aura's first move after the
-/// publication, from the stack to the battlefield; and its trigger's
-/// copy-producer publication after that entry, with that entry as its
-/// evidence and that Aura incarnation as its source, before the card's
-/// entry. That trigger's controller; None otherwise.
+/// row `entry` (round 9b of PR #1173, item 4, as corrected by rulings
+/// 1229-1241): its trigger puts the card onto the battlefield under the
+/// trigger's controller (`eternal_legacy_e7a_v1`, `AnimateDeadReturnV1`).
+/// The Aura's graveyard target writes no `Targeted` row, so the return is
+/// bound instead: a published cast whose checked printing is Animate Dead,
+/// the card in that graveyard incarnation from that cast to the entry; the
+/// Aura's first move after the cast, from the stack to the battlefield; its
+/// trigger's copy-producer publication after that entry, with that entry as
+/// its evidence, that Aura incarnation as its source and the caster as its
+/// controller, before the card's entry; that Aura incarnation still on the
+/// battlefield at the entry (the trigger resolves only while it is); and
+/// nothing between the publication and the entry that could stand for
+/// another return, cast or resolution (`return_interval_crossed_v1`). That
+/// trigger's controller; None otherwise (a stale trigger, the Aura gone or
+/// another controller shows nothing).
 fn animate_dead_return_controller_v1(
     state: &GameState,
     card: (ObjectId, u32),
@@ -5191,6 +5277,7 @@ fn animate_dead_return_controller_v1(
             let owner = state.objects.try_get(receipt.spell)?.owner;
             if crate::cast_identity_v1::checked_printing(state, at, receipt, owner)
                 != Ok(Some(animate))
+                || zone_and_zcc_at(state, card.0, at) != Some((Zone::Graveyard, card.1))
             {
                 return None;
             }
@@ -5205,12 +5292,16 @@ fn animate_dead_return_controller_v1(
                     to: Zone::Battlefield,
                     ..
                 })
-            ) || last_target_before_v1(state, receipt.stack_item_id, aura_entry) != Some(card)
-            {
+            ) {
                 return None;
             }
             let (_, aura_generation) = zone_and_zcc_at(state, receipt.spell, aura_entry)?;
-            history
+            if zone_and_zcc_before(state, receipt.spell, entry)
+                != Some((Zone::Battlefield, aura_generation))
+            {
+                return None;
+            }
+            let (published, controller) = history
                 .of_kinds_v2(&[EventKindV1::CopyProducerAbilityPublishedV1])
                 .take_while(|(position, _)| *position < entry)
                 .find_map(|(position, published)| match published {
@@ -5221,10 +5312,13 @@ fn animate_dead_return_controller_v1(
                             && publication.source.source == receipt.spell
                             && publication.source.zone_change_count == aura_generation =>
                     {
-                        Some(publication.source.controller)
+                        Some((position, publication.source.controller))
                     }
                     _ => None,
-                })
+                })?;
+            (controller == receipt.controller
+                && !(published + 1..entry).any(|i| return_interval_crossed_v1(history.get(i))))
+            .then_some(controller)
         })
 }
 
