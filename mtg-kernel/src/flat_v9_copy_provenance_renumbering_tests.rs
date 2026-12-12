@@ -15565,6 +15565,9 @@ enum R14aSpriteV1 {
     /// game (`reanimate_above_sprite_v1`), where the deliverer controls that
     /// Teferi.
     Reanimate,
+    /// The active player's Sprite, followed by the other player's
+    /// Kitchen Imp in the same Show and Tell resolution.
+    ShowAndTell,
 }
 
 /// Round 14a: the setup for `delivery`: `sprite_controller`'s Aether Vial
@@ -15577,7 +15580,7 @@ fn r14a_setup_v1(
     delivery: R14aSpriteV1,
 ) {
     match delivery {
-        R14aSpriteV1::Cast => {}
+        R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell => {}
         R14aSpriteV1::Vial => {
             let vial = put(state, sprite_controller, "Aether Vial", Zone::Battlefield);
             state.objects.get_mut(vial).counters.charge = 2;
@@ -19398,6 +19401,8 @@ fn sprite_delivered_v1(
         .expect("the other player's Sprite in its graveyard"),
         _ => put(game, player, "Spellstutter Sprite", Zone::Hand),
     };
+    let imp = (delivery == R14aSpriteV1::ShowAndTell)
+        .then(|| put(game, player.opponent(), "Kitchen Imp", Zone::Hand));
     let deliverer = match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => {
             add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
@@ -19419,6 +19424,12 @@ fn sprite_delivered_v1(
             add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
             cast_v1(game, flash, &[]);
             Some(flash)
+        }
+        R14aSpriteV1::ShowAndTell => {
+            let show = put(game, player, "Show and Tell", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+            cast_v1(game, show, &[]);
+            Some(show)
         }
         R14aSpriteV1::Necromancy(_) => {
             let necromancy = put(game, player, "Necromancy", Zone::Hand);
@@ -19444,6 +19455,11 @@ fn sprite_delivered_v1(
                 && deliverer.is_none_or(|deliverer| !on_stack(state, deliverer))
         },
         |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if imp.is_some_and(|object| legal_targets.contains(&Target::Object(object))) =>
+            {
+                imp.map(|object| Action::ChooseEffectTarget(Target::Object(object)))
+            }
             Decision::ChooseEffectTargets { legal_targets, .. }
                 if deliverer.is_some() && legal_targets.contains(&Target::Object(sprite)) =>
             {
@@ -21075,7 +21091,9 @@ fn r14a_rows_v1(
     };
     let (from, before) = match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::Plague => (Zone::Stack, controller),
-        R14aSpriteV1::Vial | R14aSpriteV1::Flash => (Zone::Hand, controller),
+        R14aSpriteV1::Vial | R14aSpriteV1::Flash | R14aSpriteV1::ShowAndTell => {
+            (Zone::Hand, controller)
+        }
         R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => {
             (Zone::Graveyard, controller.opponent())
         }
@@ -21093,7 +21111,9 @@ fn r14a_rows_v1(
             assert_eq!(cast_spell, sprite);
             assert!(cast < sprite_entry);
         }
-        R14aSpriteV1::Vial | R14aSpriteV1::Flash => assert!(uncast, "no cast of the Sprite"),
+        R14aSpriteV1::Vial | R14aSpriteV1::Flash | R14aSpriteV1::ShowAndTell => {
+            assert!(uncast, "no cast of the Sprite")
+        }
         R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate => {
             assert!(uncast, "no cast of the Sprite");
             r14j_returner_rows_v1(game, controller, delivery, sprite_entry);
@@ -21102,6 +21122,7 @@ fn r14a_rows_v1(
     match delivery {
         R14aSpriteV1::Cast
         | R14aSpriteV1::Vial
+        | R14aSpriteV1::ShowAndTell
         | R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::Reanimate => assert_eq!(died, None, "the Sprite stayed"),
         R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
@@ -21309,7 +21330,11 @@ fn r14a_verdicts_v1(
     let uncast = |state: &GameState| r9_unrelated_row_v1(state, cast);
     let finished =
         reanimated_v1(game, actor, paid).map(|state| r14j_cleaned_up_v1(state, delivery));
-    let returned = r14j_edits_v1(game, delivery, [sprite_entry, targeted]);
+    let returned = if delivery == R14aSpriteV1::ShowAndTell {
+        r14k_show_edits_v1(game, actor, [sprite_entry, targeted])
+    } else {
+        r14j_edits_v1(game, delivery, [sprite_entry, targeted])
+    };
     let edits: [GameEditV1<'_>; 5] = [
         (
             "the Sprite trigger's target row with the identity zero",
@@ -21772,6 +21797,66 @@ fn flat_v9_round14a_eternal_flash_sacrifices_sprite_before_targeting_below_reani
     r14a_reanimate_v1(
         R14aSpriteV1::Flash,
         "R14a Sprite sacrificed to Flash countered Dark Ritual below Reanimate",
+    );
+}
+
+/// Show and Tell moves the active player's Sprite and the other player's
+/// Imp in one batch. Its departure follows both moves, before the Sprite
+/// targets the lower Ritual. Each card must have come from its own hand.
+fn r14k_show_edits_v1(
+    game: &GameState,
+    controller: PlayerId,
+    [sprite_entry, targeted]: [usize; 2],
+) -> Vec<R14jEditV1> {
+    let history = &game.engine.event_history;
+    let (cast, show, ..) = r13d_cast_v1(game, controller, "Show and Tell");
+    let [left] = r9e_moves_v1(game, show, 0..history.len())[..] else {
+        panic!("Show and Tell left the stack once")
+    };
+    assert!(
+        matches!(history.get(left), Some(CommittedEvent::ZoneChange {
+        from: Zone::Stack, to: Zone::Graveyard, controller_before, ..
+    }) if *controller_before == controller)
+    );
+    let imp = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| {
+            (live.name == "Kitchen Imp" && live.owner == controller.opponent()).then_some(id)
+        })
+        .expect("the opposing Kitchen Imp");
+    let [second] = r9e_moves_v1(game, imp, 0..history.len())[..] else {
+        panic!("the Imp entered once")
+    };
+    assert!(
+        matches!(history.get(second), Some(CommittedEvent::ZoneChange {
+        from: Zone::Hand, to: Zone::Battlefield, controller_before, ..
+    }) if *controller_before == controller.opponent())
+    );
+    assert!(cast < sprite_entry && sprite_entry < second && second < left && left < targeted);
+    vec![
+        r14j_edit_v1("Show and Tell's cast record replaced", move |state| {
+            r9_unrelated_row_v1(state, cast)
+        }),
+        r14j_edit_v1(
+            "Show and Tell leaving before the second entry",
+            move |state| with_history_row_moved_v1(state, second, left),
+        ),
+        r14j_edit_v1("both entries from the same player's hand", move |state| {
+            with_history_row_v1(state, second, |row| {
+                row["ZoneChange"]["controller_before"] = serde_json::json!(controller);
+            })
+        }),
+    ]
+}
+
+/// Round 14k of PR #1173. Teferi lets the actor put Show and Tell above
+/// Reanimate. The opponent takes part by choosing a card from hand.
+#[test]
+fn flat_v9_round14k_eternal_show_and_tell_sprite_first_below_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::ShowAndTell,
+        "R14k Show and Tell put in the Sprite before the Imp above Reanimate",
     );
 }
 
