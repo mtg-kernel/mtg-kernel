@@ -11927,3 +11927,729 @@ fn flat_v9_round9i_eternal_necromancy_lost_source() {
         "Necromancy's destruction",
     );
 }
+
+/// Rulings 1340-1351: the actor's answer to the opponent's Necromancy
+/// trigger, aimed at the actor's Gurmag Angler, at the actor's priority
+/// with that trigger and Animate Dead's both waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R9jAnswerV1 {
+    /// Stifle counters Necromancy's trigger, targeted by its stack identity.
+    Stifle,
+    /// Tormod's Crypt exiles the actor's graveyard, the Angler with it.
+    Crypt,
+    /// Disenchant destroys Necromancy.
+    Disenchant,
+}
+
+/// Rulings 1340-1351: the Animate Dead game of `r9b_animated_image_v1`
+/// (the actor's Gurmag Angler in its graveyard and Tormod's Crypt on its
+/// battlefield from the start), played the same way to Animate Dead's cast.
+/// At the first priority the opponent gets with Animate Dead's trigger
+/// waiting and the Image still in its graveyard, the opponent casts
+/// Necromancy (as though it had flash, so it is sacrificed at the next
+/// cleanup); it enters and its entry trigger is aimed at the actor's Angler.
+/// At the actor's priority with both triggers waiting, `answer` takes place
+/// by actual actions. Animate Dead's trigger then returns the Image as a
+/// copy of Creeping Tar Pit, Animate Dead's leave trigger sacrifices it and
+/// the actor pays for the copy of the Elves, and play settles. Returns that
+/// game, or why there is none, and the Image, the Angler and Necromancy.
+fn r9j_opposing_necromancy_v1(
+    actor: PlayerId,
+    answer: R9jAnswerV1,
+) -> (Result<GameState, String>, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let angler = put(&mut state, actor, "Gurmag Angler", Zone::Graveyard);
+    let crypt = put(&mut state, actor, "Tormod's Crypt", Zone::Battlefield);
+    let necromancy = put(&mut state, opponent, "Necromancy", Zone::Hand);
+    let settled = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        add_mana_v1(
+            state,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(state, tar_pit, 0, &[]);
+        settle_choosing_v1(state, None);
+        let animate = put(state, actor, "Animate Dead", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+        cast_v1(state, animate, &[Target::Object(image)]);
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        let waiting = |state: &GameState, source: ObjectId| {
+            state.stack.iter().any(|item| {
+                item.source == source && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+        };
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == opponent)
+                    && waiting(state, animate)
+                    && state.objects.get(image).zone == Zone::Graveyard
+            },
+            |_, _| None,
+        );
+        add_mana_v1(state, opponent, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
+        cast_v1(state, necromancy, &[]);
+        let aimed = std::cell::Cell::new(false);
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && waiting(state, necromancy)
+                    && waiting(state, animate)
+            },
+            |_, decision| match decision {
+                Decision::ChooseTargets {
+                    spell,
+                    legal_targets,
+                    ..
+                } if *spell == necromancy && legal_targets.contains(&Target::Object(angler)) => {
+                    aimed.set(true);
+                    Some(Action::ChooseTarget(Target::Object(angler)))
+                }
+                _ => None,
+            },
+        );
+        if !aimed.get() || state.objects.get(image).zone != Zone::Graveyard {
+            return Err(format!(
+                "setup: the opponent's Necromancy trigger aimed at the Angler {}, the Image {:?}",
+                aimed.get(),
+                state.objects.get(image).zone
+            ));
+        }
+        match answer {
+            R9jAnswerV1::Stifle => {
+                let Some(trigger) = state
+                    .stack
+                    .iter()
+                    .find(|item| {
+                        item.source == necromancy
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    })
+                    .map(|item| item.v4.stack_item_id)
+                else {
+                    return Err("setup: no waiting Necromancy trigger".into());
+                };
+                let stifle = put(state, actor, "Stifle", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+                cast_v1(state, stifle, &[Target::StackItem(trigger)]);
+                if !state.stack.iter().any(|item| {
+                    item.source == stifle && item.targets == [Target::StackItem(trigger)]
+                }) {
+                    return Err("setup: Stifle does not target Necromancy's trigger".into());
+                }
+            }
+            R9jAnswerV1::Crypt => activate_v1(state, crypt, 0, &[Target::Player(actor)]),
+            R9jAnswerV1::Disenchant => {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(necromancy)]);
+            }
+        }
+        entry_choosing_v1(state, image, tar_pit, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.iter().any(|item| item.source == nantuko)
+        });
+        settle_choosing_v1(state, None);
+        Ok(())
+    });
+    (settled, [image, angler, necromancy])
+}
+
+/// Rulings 1340-1351: the facts of an opposing-Necromancy game
+/// (`r9j_opposing_necromancy_v1`, played on as for animate dead 2, through
+/// the actor's cleanup), read from the actual history: the positions of
+/// Animate Dead's trigger publication, of Necromancy's entry and of the
+/// answer's own first and last rows (Stifle's published cast and its move
+/// off the stack, the Angler's exile, or Necromancy's destruction), and a
+/// summary, or the first fact that differs.
+/// - The Image's one entry, from the opponent's graveyard with its
+///   `controller_before` the opponent, unmoved since Animate Dead's cast;
+///   one Aura incarnation through it and the trigger's one publication,
+///   bound to the Aura's entry by `actor`.
+/// - Necromancy's one cast by the opponent after that publication, its
+///   first move from the stack to the battlefield before the Image's entry,
+///   and its next move under the opponent; the Angler never on the
+///   battlefield.
+/// - Stifle: its one cast by `actor` after Necromancy's entry and its move
+///   from the stack to the graveyard before the Image's entry; Necromancy's
+///   next move after the Image's entry; the Angler unmoved since
+///   Necromancy's cast. Crypt: the Angler's one move, from the graveyard to
+///   exile, between Necromancy's entry and the Image's; Necromancy's next
+///   move after the Image's entry. Disenchant: its one cast by `actor` after
+///   Necromancy's entry and its move off the stack, and Necromancy's next
+///   move, from the battlefield to the graveyard, before the Image's entry;
+///   the Angler unmoved.
+/// - From the trigger's publication to the Image's entry: no cast but
+///   those, no copy-producer publication, no graveyard return and no step
+///   boundary.
+/// - The Image's sacrifice by `actor` and its one move after the entry,
+///   under `actor`; one paid copy of the Elves created after the entry;
+///   today the Image is in the graveyard, its owner's, under its owner.
+fn r9j_opposing_facts_v1(
+    game: &GameState,
+    actor: PlayerId,
+    [image, angler, necromancy]: [ObjectId; 3],
+    answer: R9jAnswerV1,
+) -> Result<([usize; 4], String), String> {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let casts_of = |printing: u16| -> Vec<(usize, crate::cast_identity_v1::ReceiptV1)> {
+        (0..history.len())
+            .filter_map(|at| match history.get(at) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if game.objects.get(receipt.spell).card_def == printing =>
+                {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let moved = |object: ObjectId, at: usize, from: Zone, to: Zone| {
+        matches!(
+            history.get(at),
+            Some(CommittedEvent::ZoneChange { object: changed, from: was, to: is, .. })
+                if *changed == object && *was == from && *is == to
+        )
+    };
+    let entries = battlefield_entries_v1(game, image);
+    let &[entry] = entries.as_slice() else {
+        return Err(format!("the Image's battlefield entries {entries:?}"));
+    };
+    if !matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange { from: Zone::Graveyard, controller_before, .. })
+            if *controller_before == opponent
+    ) {
+        return Err(format!(
+            "the Image's entry at {entry}: {:?}",
+            history.get(entry)
+        ));
+    }
+    let animate_casts = casts_of(card("Animate Dead"));
+    let necromancy_casts = casts_of(card("Necromancy"));
+    let (&[(animate_at, animate)], &[(necromancy_at, cast)]) =
+        (animate_casts.as_slice(), necromancy_casts.as_slice())
+    else {
+        return Err(format!(
+            "the published casts of Animate Dead {animate_casts:?} and Necromancy \
+             {necromancy_casts:?}"
+        ));
+    };
+    let aura_moves = r9e_moves_v1(game, animate.spell, animate_at..history.len());
+    let (Some(&aura_entry), Some(&aura_left)) = (aura_moves.first(), aura_moves.get(1)) else {
+        return Err(format!("the Aura's moves {aura_moves:?}"));
+    };
+    let published_list: Vec<usize> = (aura_entry + 1..entry)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::CopyProducerAbilityPublishedV1 { publication })
+                    if publication.source.source == animate.spell
+                        && publication.evidence_at == aura_entry
+                        && publication.source.controller == actor
+            )
+        })
+        .collect();
+    let &[published] = published_list.as_slice() else {
+        return Err(format!(
+            "the Aura's trigger publications {published_list:?}"
+        ));
+    };
+    let necromancy_moves = r9e_moves_v1(game, necromancy, necromancy_at..history.len());
+    let angler_moves = r9e_moves_v1(game, angler, necromancy_at..history.len());
+    let (Some(&necromancy_entry), Some(&necromancy_left)) =
+        (necromancy_moves.first(), necromancy_moves.get(1))
+    else {
+        return Err(format!("Necromancy's moves {necromancy_moves:?}"));
+    };
+    let left_under_opponent = matches!(
+        history.get(necromancy_left),
+        Some(CommittedEvent::ZoneChange { controller_before, .. }) if *controller_before == opponent
+    );
+    let mut casts_expected = vec![necromancy_at, necromancy_at + 1];
+    let (first, last, route) = match answer {
+        R9jAnswerV1::Stifle => {
+            let stifle_casts = casts_of(card("Stifle"));
+            let &[(stifle_at, stifle)] = stifle_casts.as_slice() else {
+                return Err(format!("Stifle's casts {stifle_casts:?}"));
+            };
+            let stifle_moves = r9e_moves_v1(game, stifle.spell, stifle_at..history.len());
+            let Some(&stifle_left) = stifle_moves.first() else {
+                return Err("Stifle never left the stack".into());
+            };
+            if stifle.controller != actor
+                || stifle_at <= necromancy_entry
+                || stifle_left >= entry
+                || !moved(stifle.spell, stifle_left, Zone::Stack, Zone::Graveyard)
+                || necromancy_left <= entry
+                || !angler_moves.is_empty()
+            {
+                return Err(format!(
+                    "Stifle cast at {stifle_at} by {:?}, its moves {stifle_moves:?}; \
+                     Necromancy's moves {necromancy_moves:?}; the Angler's moves \
+                     {angler_moves:?}; the Image's entry at {entry}",
+                    stifle.controller
+                ));
+            }
+            casts_expected.extend([stifle_at, stifle_at + 1]);
+            (
+                stifle_at,
+                stifle_left,
+                format!(
+                    "Stifle cast at {stifle_at} by the actor, off the stack at {stifle_left}; \
+                     Necromancy still on the battlefield, its next move at {necromancy_left}; \
+                     the Angler unmoved"
+                ),
+            )
+        }
+        R9jAnswerV1::Crypt => {
+            let &[lost] = angler_moves.as_slice() else {
+                return Err(format!("the Angler's moves {angler_moves:?}"));
+            };
+            if lost <= necromancy_entry
+                || lost >= entry
+                || necromancy_left <= entry
+                || !moved(angler, lost, Zone::Graveyard, Zone::Exile)
+            {
+                return Err(format!(
+                    "the Angler exiled at {lost}, Necromancy's moves {necromancy_moves:?}, the \
+                     Image's entry at {entry}"
+                ));
+            }
+            (
+                lost,
+                lost,
+                format!(
+                    "the Angler exiled from the graveyard at {lost}; Necromancy still on the \
+                     battlefield, its next move at {necromancy_left}"
+                ),
+            )
+        }
+        R9jAnswerV1::Disenchant => {
+            let disenchant_casts = casts_of(card("Disenchant"));
+            let &[(disenchant_at, disenchant)] = disenchant_casts.as_slice() else {
+                return Err(format!("Disenchant's casts {disenchant_casts:?}"));
+            };
+            let disenchant_moves =
+                r9e_moves_v1(game, disenchant.spell, disenchant_at..history.len());
+            if !angler_moves.is_empty()
+                || disenchant.controller != actor
+                || disenchant_at <= necromancy_entry
+                || necromancy_left >= entry
+                || !moved(
+                    necromancy,
+                    necromancy_left,
+                    Zone::Battlefield,
+                    Zone::Graveyard,
+                )
+                || !matches!(disenchant_moves.first(), Some(&at) if at < entry
+                    && moved(disenchant.spell, at, Zone::Stack, Zone::Graveyard))
+            {
+                return Err(format!(
+                    "Disenchant cast at {disenchant_at}, its moves {disenchant_moves:?}; \
+                     Necromancy's moves {necromancy_moves:?}; the Angler's moves \
+                     {angler_moves:?}; the Image's entry at {entry}"
+                ));
+            }
+            casts_expected.extend([disenchant_at, disenchant_at + 1]);
+            (
+                necromancy_left,
+                necromancy_left,
+                format!(
+                    "Disenchant cast at {disenchant_at} by the actor; Necromancy destroyed at \
+                     {necromancy_left}; the Angler unmoved"
+                ),
+            )
+        }
+    };
+    let find = |test: &dyn Fn(&CommittedEvent) -> bool| -> Vec<usize> {
+        (published + 1..entry)
+            .filter(|&at| history.get(at).is_some_and(test))
+            .collect()
+    };
+    let casts = find(&|event| {
+        matches!(
+            event,
+            CommittedEvent::PublishedCastIdentityV1 { .. } | CommittedEvent::SpellCast { .. }
+        )
+    });
+    let publications =
+        find(&|event| matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { .. }));
+    let returns = find(&|event| {
+        matches!(
+            event,
+            CommittedEvent::ZoneChange {
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            }
+        )
+    });
+    let boundaries = find(&crate::copy_entry_v1::is_step_boundary);
+    if animate.controller != actor
+        || cast.controller != opponent
+        || !left_under_opponent
+        || !r9e_moves_v1(game, image, animate_at..entry).is_empty()
+        || aura_entry >= entry
+        || aura_left <= entry
+        || necromancy_at <= published
+        || necromancy_entry >= entry
+        || !moved(necromancy, necromancy_entry, Zone::Stack, Zone::Battlefield)
+        || !battlefield_entries_v1(game, angler).is_empty()
+        || casts != casts_expected
+        || !publications.is_empty()
+        || !returns.is_empty()
+        || !boundaries.is_empty()
+    {
+        return Err(format!(
+            "Animate Dead cast at {animate_at} by {:?}, the Aura's moves {aura_moves:?}, the \
+             trigger published at {published}; Necromancy cast at {necromancy_at} by {:?}, its \
+             moves {necromancy_moves:?} (left under the opponent {left_under_opponent}); casts \
+             {casts:?} (expected {casts_expected:?}), publications {publications:?}, returns \
+             {returns:?}, step boundaries {boundaries:?} before the Image's entry at {entry}",
+            animate.controller, cast.controller
+        ));
+    }
+    let after = r9e_moves_v1(game, image, entry + 1..history.len());
+    let &[left] = after.as_slice() else {
+        return Err(format!("the Image's moves after its entry {after:?}"));
+    };
+    let sacrificed: Vec<usize> = (entry + 1..left)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::Sacrificed { object, controller_before, .. })
+                    if *object == image && *controller_before == actor
+            )
+        })
+        .collect();
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        return Err(format!("the paid copies {receipts:?}"));
+    };
+    let live = game.objects.get(image);
+    if sacrificed.len() != 1
+        || !moved(image, left, Zone::Battlefield, Zone::Graveyard)
+        || !matches!(
+            history.get(left),
+            Some(CommittedEvent::ZoneChange { controller_before, .. }) if *controller_before == actor
+        )
+        || created <= entry
+        || game.objects.get(paid).card_def != card("Llanowar Elves")
+        || live.zone != Zone::Graveyard
+        || live.controller != opponent
+        || live.owner != opponent
+    {
+        return Err(format!(
+            "the Image's sacrifices {sacrificed:?} and departure at {left}: {:?}; the paid copy \
+             {paid:?} created at {created}; today {:?} under {:?}, owner {:?}",
+            history.get(left),
+            live.zone,
+            live.controller,
+            live.owner
+        ));
+    }
+    let names: Vec<String> = (published + 1..entry)
+        .map(|at| r9e_row_name_v1(game, at))
+        .collect();
+    Ok((
+        [published, necromancy_entry, first, last],
+        format!(
+            "Animate Dead cast at {animate_at} by the actor, the Aura's entry at {aura_entry}, \
+             its trigger published at {published}; Necromancy cast at {necromancy_at} by the \
+             opponent, onto the battlefield at {necromancy_entry}, its next move at \
+             {necromancy_left} under the opponent; {route}; rows from the trigger's publication \
+             to the Image's entry at {entry} {names:?}; the Aura's next move at {aura_left}; \
+             the Image sacrificed at {sacrificed:?} and to the graveyard at {left} under the \
+             actor; the paid Elves copy {paid:?} created at {created}; today the Image in the \
+             graveyard at generation {} under {:?}, owner {:?}",
+            live.zone_change_count, live.controller, live.owner
+        ),
+    ))
+}
+
+/// Rulings 1340-1351: `game` with the opponent's Necromancy game played
+/// through (`r9j_opposing_necromancy_v1`, then `r9e_animated_next_turn_v1`),
+/// its facts recorded as one non-stopping verdict labelled `name`, and the
+/// Metamorph copying the paid copy on the actor's next turn: the positions
+/// the facts give and the finished game, or why there is none.
+fn r9j_opposing_play_v1(
+    wrong: &mut Vec<String>,
+    actor: PlayerId,
+    answer: R9jAnswerV1,
+    name: &str,
+) -> (Option<[usize; 4]>, Result<GameState, String>) {
+    let (settled, objects) = r9j_opposing_necromancy_v1(actor, answer);
+    let next_turn = settled.and_then(|game| r9e_animated_next_turn_v1(&game, actor));
+    let (positions, line) = match &next_turn {
+        Ok(game) => match r9j_opposing_facts_v1(game, actor, objects, answer) {
+            Ok((positions, summary)) => (Some(positions), format!("ok {name} facts: {summary}")),
+            Err(differs) => (None, format!("WRONG {name} facts: facts differ: {differs}")),
+        },
+        Err(reason) => (None, format!("WRONG {name} facts: not reached: {reason}")),
+    };
+    println!("{line}");
+    if line.starts_with("WRONG") {
+        wrong.push(line);
+    }
+    let finished = next_turn.and_then(|game| {
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, _)] = receipts.as_slice() else {
+            return Err(format!("setup: one paid copy: {receipts:?}"));
+        };
+        reanimated_v1(&game, actor, paid)
+    });
+    (positions, finished)
+}
+
+/// Rulings 1340-1351, item 1: the opponent's Necromancy, its trigger aimed
+/// at the actor's Gurmag Angler, countered by the actor's Stifle targeting
+/// that trigger by its stack identity, while Animate Dead's trigger waits
+/// (`r9j_opposing_necromancy_v1`). Necromancy stays on the battlefield
+/// until cleanup and the Angler stays in the graveyard; the trigger returns
+/// the Image under the actor's control.
+/// - Opposing stifle facts: `r9j_opposing_facts_v1`, one diagnostic verdict
+///   that never stops the test.
+/// - 1: the Metamorph copying the paid copy holds.
+/// - 2 to 6 (refused): Stifle's published cast replaced by an unrelated row
+///   (missing); its printing rewritten as Dark Ritual (unrelated);
+///   Necromancy's entry moved after Stifle's move off the stack, Stifle then
+///   cast before Necromancy's trigger existed (out of window); Stifle's
+///   move off the stack replaced by an unrelated row (unfinished); Animate
+///   Dead's trigger publication under the opponent (conflicting
+///   attribution).
+/// - 7 (refused): an unexplained Green Insect token for the actor.
+/// - 8 (held): Stifle's published cast rewritten unchanged.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9j_eternal_opposing_necromancy_stifled() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
+    let insect_def = card(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN);
+    let ritual_def = card("Dark Ritual");
+    let name = "opposing stifle";
+    let (positions, finished) = r9j_opposing_play_v1(&mut wrong, actor, R9jAnswerV1::Stifle, name);
+    finished_verdicts_v1(
+        &mut wrong,
+        "opposing stifle 1: the actor's Stifle countered the opponent's Necromancy trigger \
+         while Animate Dead's waited, the Image sacrificed naturally and the opponent played a \
+         Forest, the Metamorph copying the paid copy on the actor's next turn",
+        &finished,
+        &[],
+    );
+    let stifle_left = positions.map_or(0, |positions| positions[3]);
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let as_ritual: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["PublishedCastIdentityV1"]["receipt"]["public_identity"]["Known"]["card_def"] =
+                ritual_def.into();
+        })
+    };
+    let early: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_moved_v1(game, at, stifle_left);
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let at = |index: usize| positions.map(|positions| positions[index]);
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        at(2),
+        &[
+            (
+                "opposing stifle 2: Stifle's published cast replaced by an unrelated row",
+                unrelated,
+                true,
+            ),
+            (
+                "opposing stifle 3: Stifle's published printing rewritten as Dark Ritual",
+                as_ritual,
+                true,
+            ),
+        ],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        at(1),
+        &[(
+            "opposing stifle 4: Necromancy's entry moved after Stifle left the stack",
+            early,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        at(3),
+        &[(
+            "opposing stifle 5: Stifle's move off the stack replaced by an unrelated row",
+            unrelated,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        at(0),
+        &[(
+            "opposing stifle 6: Animate Dead's trigger publication under the opponent's control",
+            opposing,
+            true,
+        )],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        at(2),
+        &[
+            (
+                "opposing stifle 7: an unexplained Green Insect token for the actor",
+                unexplained,
+                true,
+            ),
+            (
+                "opposing stifle 8: Stifle's published cast rewritten unchanged",
+                unchanged,
+                false,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Rulings 1340-1351, item 2: one of the existing explanations of an
+/// unmatched Necromancy trigger, isolated with the opponent as
+/// Necromancy's caster (so its controller never matches Animate Dead's),
+/// labelled `name`: the actor's Tormod's Crypt exiling the Angler (a lost
+/// target) or the actor's Disenchant destroying Necromancy (a departed
+/// source).
+/// - Facts: `r9j_opposing_facts_v1`, one diagnostic verdict that never stops
+///   the test.
+/// - 1: the Metamorph copying the paid copy holds.
+/// - 2 (refused): Animate Dead's trigger publication under the opponent.
+/// - 3 (refused): the deciding row replaced by an unrelated row: the lost
+///   target is then unrecorded and nothing explains the opponent's trigger,
+///   or Necromancy's recorded moves contradict the live card.
+/// - 4 (refused): an unexplained Green Insect token for the actor.
+/// - 5 (held): the deciding row rewritten unchanged.
+fn r9j_opposing_loss_verdicts_v1(answer: R9jAnswerV1, name: &str, what: &str, deciding: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (positions, finished) = r9j_opposing_play_v1(&mut wrong, actor, answer, name);
+    finished_verdicts_v1(
+        &mut wrong,
+        &format!(
+            "{name} 1: {what}, the Image sacrificed naturally and the opponent played a Forest, \
+             the Metamorph copying the paid copy on the actor's next turn"
+        ),
+        &finished,
+        &[],
+    );
+    let opposing: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, at: usize| {
+        with_history_row_v1(game, at, |row| {
+            row["CopyProducerAbilityPublishedV1"]["publication"]["source"]["controller"] =
+                serde_json::to_value(opponent).unwrap();
+        })
+    };
+    let unrelated: &dyn Fn(&GameState, usize) -> GameState = &r9_unrelated_row_v1;
+    let unexplained: &dyn Fn(&GameState, usize) -> GameState = &|game: &GameState, _: usize| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let unchanged: &dyn Fn(&GameState, usize) -> GameState =
+        &|game: &GameState, at: usize| with_history_row_v1(game, at, |_| {});
+    let labels = [
+        format!("{name} 2: Animate Dead's trigger publication under the opponent's control"),
+        format!("{name} 3: {deciding} replaced by an unrelated row"),
+        format!("{name} 4: an unexplained Green Insect token for the actor"),
+        format!("{name} 5: {deciding} rewritten unchanged"),
+    ];
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        positions.map(|positions| positions[0]),
+        &[(labels[0].as_str(), opposing, true)],
+    );
+    r9e_edit_verdicts_v1(
+        &mut wrong,
+        &finished,
+        positions.map(|positions| positions[2]),
+        &[
+            (labels[1].as_str(), unrelated, true),
+            (labels[2].as_str(), unexplained, true),
+            (labels[3].as_str(), unchanged, false),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Rulings 1340-1351, item 2, lost target isolated: the opponent's
+/// Necromancy, the actor's Tormod's Crypt exiling the Angler
+/// (`r9j_opposing_loss_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9j_eternal_opposing_necromancy_lost_target() {
+    r9j_opposing_loss_verdicts_v1(
+        R9jAnswerV1::Crypt,
+        "opposing lost target",
+        "the actor's Tormod's Crypt exiled the Angler before the opponent's Necromancy trigger \
+         resolved",
+        "the Angler's exile",
+    );
+}
+
+/// Rulings 1340-1351, item 2, lost source isolated: the opponent's
+/// Necromancy, destroyed by the actor's Disenchant
+/// (`r9j_opposing_loss_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round9j_eternal_opposing_necromancy_lost_source() {
+    r9j_opposing_loss_verdicts_v1(
+        R9jAnswerV1::Disenchant,
+        "opposing lost source",
+        "the actor's Disenchant destroyed the opponent's Necromancy before its trigger resolved",
+        "Necromancy's destruction",
+    );
+}
