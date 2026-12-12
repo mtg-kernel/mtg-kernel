@@ -48,13 +48,41 @@ fn waterbend_spec(
     Some((live, def, generic))
 }
 
-/// Whether `components` is the cost slice of one of `def`'s own printed
-/// waterbend abilities (pointer-identical to the definition's slice, so a
-/// granted ability or copied cost slice is priced as usual).
+/// Require the actual printed cost slice. A value-equal cost can belong
+/// to an unrelated ability.
 fn is_printed_waterbend_cost(def: &CardDef, components: &[CostComponent]) -> bool {
     def.activated_abilities
         .iter()
         .any(|ability| std::ptr::eq(ability.cost, components))
+}
+
+/// A Cauldron host pays the donor's printed cost. The host still supplies
+/// the controller, taxes, reductions and mana sources. Pricing also runs
+/// before announcement and after the pending activation is taken.
+fn spec_for_cost<'a>(
+    state: &'a GameState,
+    source: ObjectId,
+    components: &[CostComponent],
+) -> Option<(&'a GameObject, &'static CardDef, u8)> {
+    if let Some(spec) = waterbend_spec(state, source) {
+        if is_printed_waterbend_cost(spec.1, components) {
+            return Some(spec);
+        }
+    }
+    // The all-mana grant already carries the unreduced printed cost.
+    if !cfg!(feature = "eternal-fixtures") || tap_count(components) == 0 {
+        return None;
+    }
+    let live = state.objects.try_get(source)?;
+    crate::standard_cards_v1::cauldron_granted_abilities(state, source)
+        .into_iter()
+        .find_map(|(_, donor, _, ability)| {
+            if !std::ptr::eq(ability.cost, components) {
+                return None;
+            }
+            let def = &CARD_DEFS[usize::from(state.objects.get(donor).card_def)];
+            Some((live, def, printed_generic_for_card(def.name)?))
+        })
 }
 
 /// Number of waterbend taps one payment carries: its `TapControlled` count,
@@ -87,7 +115,7 @@ fn tap_cap(
 }
 
 /// The printed cost every waterbend payment starts from (`{N}`), or `None`
-/// for any non-waterbend or granted ability. The engine's activation total
+/// for any unrelated ability. The engine's activation total
 /// (601.2f) adds taxes to it and applies reductions (including floors) before
 /// `taps_paid` subtracts the chosen taps.
 pub(crate) fn printed_cost(
@@ -95,8 +123,8 @@ pub(crate) fn printed_cost(
     source: ObjectId,
     components: &[CostComponent],
 ) -> Option<Cost> {
-    let (_, def, generic) = waterbend_spec(state, source)?;
-    is_printed_waterbend_cost(def, components).then_some(Cost {
+    let (_, _, generic) = spec_for_cost(state, source, components)?;
+    Some(Cost {
         pips: &[],
         generic,
         x_count: 0,
@@ -104,17 +132,8 @@ pub(crate) fn printed_cost(
 }
 
 /// The mana a waterbend payment still needs once its taps paid their part of
-/// `total` (601.2h: each tap pays `{1}` of the generic total). Other
-/// abilities keep `total`.
-pub(crate) fn taps_paid(
-    state: &GameState,
-    source: ObjectId,
-    components: &[CostComponent],
-    total: Cost,
-) -> Cost {
-    if printed_cost(state, source, components).is_none() {
-        return total;
-    }
+/// `total` (601.2h: each tap pays `{1}` of the generic total).
+pub(crate) fn taps_paid(components: &[CostComponent], total: Cost) -> Cost {
     Cost {
         generic: total.generic.saturating_sub(tap_count(components)),
         ..total
@@ -123,17 +142,16 @@ pub(crate) fn taps_paid(
 
 /// Whether a waterbend payment's tap count is within the current tap cap.
 /// Shared by the activation menu and restored pending-activation validation.
-/// Returns `true` for non-waterbend sources and granted abilities.
+/// Returns `true` for non-waterbend abilities.
 pub(crate) fn taps_within_cap(
     state: &GameState,
     source: ObjectId,
     components: &[CostComponent],
 ) -> bool {
-    let Some((live, def, generic)) = waterbend_spec(state, source) else {
+    let Some((live, def, generic)) = spec_for_cost(state, source, components) else {
         return true;
     };
-    !is_printed_waterbend_cost(def, components)
-        || tap_count(components) <= tap_cap(state, source, live, def, generic)
+    tap_count(components) <= tap_cap(state, source, live, def, generic)
 }
 
 /// Untapped artifacts and creatures `player` controls outside `chosen`:
@@ -217,15 +235,28 @@ fn completion_among(
 
 /// Whether waterbend payment `ability_index` on `source` may be offered in
 /// the activation menu: within the tap cap, and some choice of its taps
-/// leaves its remaining mana payable. Returns `true` for non-waterbend
-/// sources or non-printed abilities.
+/// leaves its remaining mana payable. The dispatcher supplies the name and
+/// local ability index of the printed definition, including for a grant.
 pub(crate) fn activation_allowed(
     state: &GameState,
     source: ObjectId,
+    name: &str,
     ability_index: usize,
 ) -> bool {
-    let Some((live, def, generic)) = waterbend_spec(state, source) else {
+    let Some(live) = state.objects.try_get(source) else {
         return true;
+    };
+    let Some(generic) = printed_generic_for_card(name) else {
+        return true;
+    };
+    let def = &CARD_DEFS[usize::from(live.card_def)];
+    let def = if def.name == name {
+        def
+    } else {
+        let Some(id) = crate::card_def::card_id_by_name(name) else {
+            return false;
+        };
+        &CARD_DEFS[usize::from(id)]
     };
     let Some(ability) = def.activated_abilities.get(ability_index) else {
         return true;
@@ -247,32 +278,40 @@ pub(crate) fn activation_allowed(
 }
 
 /// Keeps only the waterbend taps after which the rest of the pending
-/// waterbend payment can still be completed. Leaves non-waterbend and granted
-/// pending activations untouched.
+/// waterbend payment can still be completed.
 pub(crate) fn retain_payable_taps(
     state: &GameState,
     source: ObjectId,
     already_chosen: &[EffectObjectBinding],
     candidates: &mut Vec<EffectObjectBinding>,
 ) {
-    let Some((live, def, _)) = waterbend_spec(state, source) else {
-        return;
-    };
-    let Some(pending) = state.engine.pending_activation.as_ref().filter(|pending| {
-        pending.source == source
-            && pending.cauldron_grant.0.is_none()
-            && pending.full_text_activation_v1.is_empty()
-    }) else {
-        return;
-    };
-    let Some(ability) = def
-        .activated_abilities
-        .get(usize::from(pending.ability_index))
+    let Some(pending) =
+        state.engine.pending_activation.as_ref().filter(|pending| {
+            pending.source == source && pending.full_text_activation_v1.is_empty()
+        })
     else {
         return;
     };
-    let cost = crate::engine::activation_mana_payment(ability.cost, live.controller, source, state)
-        .unwrap_or_else(Cost::zero);
+    let (def, index) = if let Some(grant) = pending.cauldron_grant.0 {
+        let Some(def) = CARD_DEFS.get(usize::from(grant.donor.card_def)) else {
+            return;
+        };
+        if printed_generic_for_card(def.name).is_none() {
+            return;
+        }
+        (def, usize::from(grant.local_index))
+    } else {
+        let Some((_, def, _)) = waterbend_spec(state, source) else {
+            return;
+        };
+        (def, usize::from(pending.ability_index))
+    };
+    let Some(ability) = def.activated_abilities.get(index) else {
+        return;
+    };
+    let cost =
+        crate::engine::activation_mana_payment(ability.cost, pending.controller, source, state)
+            .unwrap_or_else(Cost::zero);
     let taps = usize::from(tap_count(ability.cost));
     let chosen: Vec<ObjectId> = already_chosen
         .iter()

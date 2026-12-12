@@ -2168,6 +2168,19 @@ fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before:
         })
 }
 
+/// Payment may be inspected after the host has left. Require a copy that
+/// was still active at payment and validate its original target and form.
+pub(crate) fn absorbing_form_at_payment(
+    state: &GameState,
+    host: ObjectLinkV4,
+    before: usize,
+    card_def: u16,
+) -> bool {
+    before <= state.engine.event_history.len()
+        && has_unexpired_absorbing_before(state, host, before)
+        && donor_def_and_face_match(state, host, before, card_def, 0, 0)
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,

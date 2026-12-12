@@ -362,7 +362,7 @@ pub(crate) fn activation_allowed(
     ability_index: usize,
 ) -> bool {
     if name == AANGS_ICEBERG {
-        return crate::waterbend_v1::activation_allowed(state, source, ability_index);
+        return crate::waterbend_v1::activation_allowed(state, source, name, ability_index);
     }
     if name != SHIFTING_WOODLAND || ability_index != 0 {
         return true;
