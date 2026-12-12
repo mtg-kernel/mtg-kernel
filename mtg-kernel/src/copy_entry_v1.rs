@@ -1761,23 +1761,38 @@ pub(crate) fn zone_and_zcc_from(
                 // The matching Harvester announcement has no separate move.
                 // The restored zone, validated above, may differ from the
                 // origin: a failed Madness cast restores to the graveyard.
-                let origin =
-                    if let CommittedEvent::HarvesterCastReversedV1 { announcement, .. } = event {
-                        let at = usize::try_from(*announcement).ok()?;
-                        let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)?
-                        else {
-                            return None;
-                        };
-                        if at >= start.checked_add(offset)?
-                            || cast.source != object
-                            || cast.stack_generation.checked_add(1) != Some(generation)
-                        {
-                            return None;
-                        }
-                        cast.origin.origin_zone
-                    } else {
-                        abort_origin_v1(state, object, start.checked_add(offset)?, zone)?
+                let origin = if let CommittedEvent::HarvesterCastReversedV1 {
+                    announcement, ..
+                } = event
+                {
+                    let at = usize::try_from(*announcement).ok()?;
+                    let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)? else {
+                        return None;
                     };
+                    if at >= start.checked_add(offset)?
+                        || cast.source != object
+                        || cast.stack_generation.checked_add(1) != Some(generation)
+                    {
+                        return None;
+                    }
+                    cast.origin.origin_zone
+                } else {
+                    let origin = abort_origin_v1(state, object, start.checked_add(offset)?, zone)?;
+                    // `engine::abort_cast` restores a cast to its origin,
+                    // or a failed Madness cast from exile to the graveyard
+                    // (the prestate of a Madness cast requires a madness
+                    // cost); any other pair contradicts the nearest
+                    // evidence (rulings 1039-1048 on PR #1173).
+                    let madness = origin == Zone::Exile
+                        && zone == Zone::Graveyard
+                        && crate::card_def::CARD_DEFS
+                            .get(usize::from(live.card_def))
+                            .is_some_and(|def| def.madness_cost.is_some());
+                    if origin != zone && !madness {
+                        return None;
+                    }
+                    origin
+                };
                 (origin, 2)
             }
             _ => continue,
@@ -1797,7 +1812,9 @@ pub(crate) fn zone_and_zcc_from(
 /// is no origin (None). With no earlier movement in the history the cast
 /// left the zone it returned to. A failed Madness cast so reads the exile
 /// its discard made, and an ordinary graveyard cast its graveyard; the
-/// read is bounded by the distance back to that movement.
+/// read is bounded by the distance back to that movement. The caller then
+/// requires a pair the engine restores: the origin itself, or exile to the
+/// graveyard for a card with a madness cost.
 fn abort_origin_v1(
     state: &GameState,
     object: ObjectId,
