@@ -8249,3 +8249,428 @@ fn flat_v9_round9_popular_fractured_identity_marker() {
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// Round 9b of PR #1173 (rulings 1029-1038), item 1: the Reflection Insect
+/// game of `flat_v9_round9_eternal_reflection_insect`, with Giver of Runes
+/// first activated in the same main phase at an unrelated Llanowar Elves and
+/// resolved; then Reflection of Kiki-Jiki copies the original Insect. The
+/// order is asserted: Giver's target row, then the Reflection's tap, then its
+/// target row. The Metamorph copying the paid copy holds, also under B21;
+/// with the Reflection's target row under Giver's identity (a reused
+/// identity), or with the Reflection's tap moved after its target row (a
+/// later tap for an earlier marker), it is refused.
+#[test]
+fn flat_v9_round9b_eternal_reflection_after_giver() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, insects, _) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let from = state.engine.event_history.len();
+    giver_protection_v1(&mut state, giver, elves, GIVER_COLORLESS_V1);
+    settle_choosing_v1(&mut state, None);
+    let giver_marker = r9_row_v1(&state, from, |row| {
+        row["Targeted"]["target"].as_u64() == Some(u64::from(elves.0))
+    });
+    let giver_identity = match state.engine.event_history.get(giver_marker) {
+        Some(CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        }) => *targeting_stack_item,
+        other => panic!("Giver's target row: {other:?}"),
+    };
+    let (_, _, marker, tap) = r9_reflection_copying_v1(&mut state, actor, insects[0]);
+    assert!(
+        giver_marker < tap && tap < marker,
+        "Giver's target row {giver_marker}, the Reflection's tap {tap}, its target row {marker}"
+    );
+    let reused: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["targeting_stack_item"] = giver_identity.0.into();
+        })
+    };
+    let later_tap: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| with_history_row_moved_v1(game, tap, marker);
+    let finished = reanimated_v1(&state, actor, paid);
+    let label = "reflection after giver: Giver of Runes resolved, then Reflection copied the \
+                 original Insect";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("the Reflection's target row under Giver's identity", reused),
+            ("the Reflection's tap moved after its target row", later_tap),
+        ],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Lightning Bolt from `actor` at `target`, resolved; `target` must have
+/// left the battlefield.
+fn r9b_bolted_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> Result<(), String> {
+    let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(state, bolt, &[Target::Object(target)]);
+    settle_choosing_v1(state, None);
+    if state.objects.get(target).zone == Zone::Battlefield {
+        return Err("setup: the Bolt's target survived".into());
+    }
+    Ok(())
+}
+
+/// Round 9b, item 2 (Three Steps Ahead): the game of
+/// `flat_v9_round9_popular_three_steps_ahead_grant`, then Lightning Bolt
+/// kills the Mockingbird (whose printing is Mockingbird; its entry
+/// application says Llanowar Elves at the copy) before the Metamorph takes
+/// the token. It holds; with Three Steps Ahead's target row replaced by an
+/// unrelated row (a broken earlier link), or its original target row's
+/// targeting controller the opponent, it is refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9b_popular_three_steps_departed_model() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, elves);
+    let (steps, token) = r9_three_steps_copying_v1(&mut state, actor, bird);
+    let (_, marks) = r9_cast_marks_v1(&state, steps);
+    let [(marker, _)] = marks.as_slice() else {
+        panic!("one target row: {marks:?}");
+    };
+    let marker = *marker;
+    let departed = continued_v1(&state, |game| r9b_bolted_v1(game, actor, bird));
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    let other_controller: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(actor.opponent().index());
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "three steps departed: Three Steps Ahead copied the Mockingbird, which then died",
+        &departed.and_then(|game| reanimated_v1(&game, actor, token)),
+        &[
+            (
+                "Three Steps Ahead's target row replaced by an unrelated row",
+                no_target,
+            ),
+            (
+                "Three Steps Ahead's original target row by the opponent",
+                other_controller,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9b, item 2 (Reflection): the game of
+/// `flat_v9_round9_popular_reflection_grant`, then Lightning Bolt kills the
+/// Mockingbird before the Metamorph takes the Reflection's token. It holds;
+/// with the Reflection's target row replaced by an unrelated row, it is
+/// refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9b_popular_reflection_departed_model() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, elves);
+    let (_, token, marker, _) = r9_reflection_copying_v1(&mut state, actor, bird);
+    let departed = continued_v1(&state, |game| r9b_bolted_v1(game, actor, bird));
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    finished_verdicts_v1(
+        &mut wrong,
+        "reflection departed: Reflection copied the Mockingbird, which then died",
+        &departed.and_then(|game| reanimated_v1(&game, actor, token)),
+        &[(
+            "the Reflection's target row replaced by an unrelated row",
+            no_target,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// `actor` casts Blue Sun's Twilight with exactly {R}{R} and five more mana
+/// at `target`, choosing the largest X offered (five), and it resolves: at
+/// X five or more it makes a receipt-free token copy. Returns the spell,
+/// the copy and the target row's position.
+fn r9b_blue_sun_copying_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+) -> (ObjectId, ObjectId, usize) {
+    let definition = state.objects.get(target).card_def;
+    let before = token_copies_v1(state, actor, definition);
+    let spell = put(state, actor, "Blue Sun's Twilight", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::R, 2), (ManaColor::C, 5)]);
+    let from = state.engine.event_history.len();
+    assert!(
+        matches!(next_v1(state), Decision::CastSpellOrPass { castable_spells, .. }
+            if castable_spells.contains(&spell)),
+        "Blue Sun's Twilight is castable"
+    );
+    act_v1(state, Action::CastSpell(spell));
+    let targeted = std::cell::Cell::new(false);
+    run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(target)) =>
+        {
+            targeted.set(true);
+            Some(Action::ChooseTarget(Target::Object(target)))
+        }
+        Decision::ChooseEffectOption { option_count, .. }
+            if state
+                .engine
+                .pending_cast
+                .as_ref()
+                .is_some_and(|pending| pending.spell == spell) =>
+        {
+            Some(Action::ChooseEffectOption(*option_count - 1))
+        }
+        _ => None,
+    });
+    assert!(targeted.get(), "Blue Sun's Twilight targeted {target:?}");
+    let token = r9_new_copy_v1(&before, state, actor, definition);
+    let marker = r9_row_v1(state, from, |row| {
+        row["Targeted"]["target"].as_u64() == Some(u64::from(target.0))
+    });
+    assert!(
+        token_receipts_v1(state)
+            .iter()
+            .all(|&(_, named, _)| named != token),
+        "no receipt names Blue Sun's Twilight's copy"
+    );
+    (spell, token, marker)
+}
+
+/// Round 9b, item 3 (Popular): `actor`'s Mockingbird enters as its Llanowar
+/// Elves and Blue Sun's Twilight at X five copies it: a receipt-free Elves
+/// token with the grant. The Metamorph taking it holds; with Blue Sun's
+/// Twilight's target row replaced by an unrelated row, or naming the plain
+/// Elves, it is refused.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round9b_popular_blue_suns_twilight_grant() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let bird = r9_mockingbird_copying_v1(&mut state, actor, elves);
+    let (_, token, marker) = r9b_blue_sun_copying_v1(&mut state, actor, bird);
+    assert!(
+        bird_granted_v1(&state, token),
+        "Blue Sun's Twilight's copy of the Mockingbird is a Bird with flying"
+    );
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    let plain_target: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let link = live_link_v1(game, elves);
+        with_history_row_v1(game, marker, |row| {
+            row["Targeted"]["target"] = link.object.0.into();
+            row["Targeted"]["target_zone_change_count"] = link.zone_change_count.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        "blue sun grant: Blue Sun's Twilight at X five copied the actor's Mockingbird",
+        &reanimated_v1(&state, actor, token),
+        &[
+            (
+                "Blue Sun's Twilight's target row replaced by an unrelated row",
+                no_target,
+            ),
+            (
+                "Blue Sun's Twilight's target row naming the plain Elves",
+                plain_target,
+            ),
+        ],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9b, item 3 (Eternal): the Insect game, then Blue Sun's Twilight at
+/// X five copies the original fallback Insect (a separate creation run).
+/// The Metamorph copying the paid copy holds; with Blue Sun's Twilight's
+/// target row replaced by an unrelated row, it is refused.
+#[test]
+fn flat_v9_round9b_eternal_blue_suns_twilight_insect() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut state, insects, insect_def) = springheart_on_its_insect_v1(actor, false);
+    next_turn_landfall_v1(&mut state, actor);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    let paid = *paid;
+    let (_, copy, marker) = r9b_blue_sun_copying_v1(&mut state, actor, insects[0]);
+    assert_eq!(state.objects.get(copy).card_def, insect_def);
+    let no_target: &dyn Fn(&GameState) -> GameState =
+        &|game: &GameState| r9_unrelated_row_v1(game, marker);
+    finished_verdicts_v1(
+        &mut wrong,
+        "blue sun insect: Blue Sun's Twilight at X five copied the original Insect",
+        &reanimated_v1(&state, actor, paid),
+        &[(
+            "Blue Sun's Twilight's target row replaced by an unrelated row",
+            no_target,
+        )],
+    );
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 9b, item 4: `r9_borrowed_image_v1` with Animate Dead instead of
+/// Reanimate. `actor` casts Animate Dead at the opponent's Phantasmal Image
+/// in its graveyard; the Aura enters, its trigger (published as a copy
+/// producer) returns the Image under `actor`'s control, which enters as a
+/// copy of the animated Tar Pit, and `actor` pays for the Elves copy.
+/// Returns the game, the Image, the paid copy and the opponent's Wasteland.
+fn r9b_animated_image_v1(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+    let wasteland = put(&mut state, opponent, "Wasteland", Zone::Battlefield);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Graveyard);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let elves_def = state.objects.get(elves).card_def;
+    let tar_pit_def = state.objects.get(tar_pit).card_def;
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    act_v1(&mut state, Action::CastSpell(nantuko));
+    assert!(matches!(
+        next_v1(&mut state),
+        Decision::ChooseSpellMode { .. }
+    ));
+    act_v1(&mut state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(&mut state, Some(elves));
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+    );
+    activate_v1(&mut state, tar_pit, 0, &[]);
+    settle_choosing_v1(&mut state, None);
+    let animate = put(&mut state, actor, "Animate Dead", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut state, animate, &[Target::Object(image)]);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    entry_choosing_v1(&mut state, image, tar_pit, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.stack.iter().any(|item| item.source == nantuko)
+    });
+    let live = state.objects.get(image);
+    assert!(
+        live.zone == Zone::Battlefield
+            && live.card_def == tar_pit_def
+            && live.controller == actor
+            && live.owner == opponent,
+        "Animate Dead returned the opponent's Image under the actor's control as a Tar Pit"
+    );
+    assert!(
+        state.engine.event_history.iter().any(|event| matches!(
+            event,
+            CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+                if publication.source.source == animate
+        )),
+        "Animate Dead's trigger was published"
+    );
+    settle_choosing_v1(&mut state, None);
+    let receipts = token_receipts_v1(&state);
+    let [(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    assert_eq!(state.objects.get(*paid).card_def, elves_def);
+    (state, [image, *paid, wasteland])
+}
+
+/// Round 9b, item 4: the borrowed Image returned by Animate Dead. While it
+/// is still a Tar Pit the Metamorph copying the paid copy holds; after the
+/// opponent plays a land and its Wasteland makes the Image leave, on
+/// `actor`'s next turn it holds too (the trigger's controller, evidenced by
+/// the Aura's targeted cast, its entry and its trigger's publication), also
+/// under B21; an unexplained Green Insect token for `actor` after it is
+/// refused (the opponent's own land entry funds nothing).
+#[test]
+fn flat_v9_round9b_eternal_animate_dead_landfall() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut wrong = Vec::new();
+    let insect_def =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    let (standing, [image, paid, wasteland]) = r9b_animated_image_v1(actor);
+    finished_verdicts_v1(
+        &mut wrong,
+        "animate dead 1: the Image still a Tar Pit under the actor's control",
+        &reanimated_v1(&standing, actor, paid),
+        &[],
+    );
+    let departed = continued_v1(&standing, |game| {
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == opponent
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let forest = put(game, opponent, "Forest", Zone::Hand);
+        act_v1(game, Action::PlayLand(forest));
+        activate_v1(game, wasteland, 0, &[Target::Object(image)]);
+        settle_choosing_v1(game, None);
+        if game.objects.get(image).zone == Zone::Battlefield {
+            return Err("setup: the Image did not leave".into());
+        }
+        let turn = game.turn;
+        run_until_v1(
+            game,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        Ok(())
+    });
+    let finished = departed.and_then(|game| reanimated_v1(&game, actor, paid));
+    let unexplained: &dyn Fn(&GameState) -> GameState = &|game: &GameState| {
+        let mut altered = game.clone();
+        crate::event::propose_and_commit(
+            &mut altered,
+            crate::event::ProposedEvent::create_token(insect_def, actor),
+        );
+        altered
+    };
+    let label = "animate dead 2: the opponent played a land and its Wasteland made the Image leave";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(
+            "an unexplained Green Insect token for the actor after the opponent's own land entry",
+            unexplained,
+        )],
+    );
+    finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
