@@ -16589,6 +16589,149 @@ fn r10a_arbor_facts_v1(
     ))
 }
 
+/// Flash puts Karmic Guide above a zero-value Reanimate and sacrifices
+/// it. The Guide can still return the Arbor itself, in which case the
+/// paid copy is already made when Reanimate leaves the stack. If the
+/// Guide returns another card, Reanimate supplies the landfall instead.
+#[test]
+fn flat_v9_round10_eternal_guide_above_zero_value_return() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for intercept in [true, false] {
+        let mut game = ready_v1(actor);
+        let owner = if intercept { actor } else { actor.opponent() };
+        let caster = owner.opponent();
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let nantuko = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(nantuko));
+        act_v1(&mut game, Action::ChooseSpellMode(1));
+        settle_choosing_v1(&mut game, Some(elves));
+        let main = |game: &GameState, decision: &Decision, player: PlayerId| {
+            game.active_player == player
+                && game.step == Step::Main1
+                && idle_v1(game, decision)
+                && matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+        };
+        if intercept {
+            run_until_v1(&mut game, |g, d| main(g, d, caster), |_, _| None);
+        }
+        let arbor = put(&mut game, owner, "Dryad Arbor", Zone::Graveyard);
+        let target = if intercept {
+            arbor
+        } else {
+            put(&mut game, owner, "Gurmag Angler", Zone::Graveyard)
+        };
+        let guide = put(&mut game, owner, "Karmic Guide", Zone::Hand);
+        let flash = put(&mut game, owner, "Flash", Zone::Hand);
+        let reanimate = put(&mut game, caster, "Reanimate", Zone::Hand);
+        add_mana_v1(&mut game, caster, &[(ManaColor::B, 1)]);
+        cast_v1(&mut game, reanimate, &[Target::Object(arbor)]);
+        add_mana_v1(&mut game, owner, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        run_until_v1(
+            &mut game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == owner)
+                    && state
+                        .stack
+                        .last()
+                        .is_some_and(|item| item.source == reanimate)
+            },
+            |_, _| None,
+        );
+        cast_v1(&mut game, flash, &[]);
+        run_until_v1(
+            &mut game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && state.stack.iter().any(|item| item.source == reanimate)
+                    && state.stack.last().is_some_and(|item| {
+                        item.source == guide
+                            && item.controller == owner
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                            && item.targets == [Target::Object(target)]
+                    })
+            },
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets {
+                    source,
+                    legal_targets,
+                    ..
+                } if *source == flash && legal_targets.contains(&Target::Object(guide)) => {
+                    Some(Action::ChooseEffectTarget(Target::Object(guide)))
+                }
+                Decision::ChooseEffectOption { source, .. } if *source == flash => {
+                    Some(Action::ChooseEffectOption(1))
+                }
+                Decision::ChooseTargets {
+                    spell,
+                    legal_targets,
+                    ..
+                } if *spell == guide && legal_targets.contains(&Target::Object(target)) => {
+                    Some(Action::ChooseTarget(Target::Object(target)))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(game.objects.get(guide).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(flash).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(arbor).controller, actor);
+        assert_eq!(game.objects.get(target).controller, owner);
+        assert_eq!(game.objects.get(target).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(reanimate).zone, Zone::Graveyard);
+        let moves = |card| r9e_moves_v1(&game, card, 0..game.engine.event_history.len());
+        let [entered, left] = moves(guide)[..] else {
+            panic!("expected the Guide's entry and sacrifice");
+        };
+        let entry = moves(arbor)[0];
+        let end = moves(reanimate)[0];
+        assert!(entered < left && left < moves(flash)[0] && moves(flash)[0] < moves(target)[0]);
+        assert_eq!(moves(target)[0] == entry, intercept);
+        assert!(moves(target)[0] <= entry && entry < end);
+        let receipts = token_receipts_v1(&game);
+        let &[(_, paid, created)] = receipts.as_slice() else {
+            panic!("one paid Elves copy: {receipts:?}");
+        };
+        assert!(entry < created);
+        assert_eq!(created < end, intercept);
+        if intercept {
+            run_until_v1(&mut game, |g, d| main(g, d, actor), |_, _| None);
+        }
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        let label = if intercept {
+            "Guide returned Arbor"
+        } else {
+            "Guide returned Angler"
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            &reanimated_v1(&game, actor, paid),
+            &[("unexplained Insect", &|state: &GameState| {
+                let mut altered = state.clone();
+                let insect = crate::card_def::card_id_by_name(
+                    crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN,
+                )
+                .unwrap();
+                crate::event::propose_and_commit(
+                    &mut altered,
+                    crate::event::ProposedEvent::create_token(insect, actor),
+                );
+                altered
+            })],
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Both spells can return the Arbor. The Crypt takes the Angler from
 /// the other graveyard while Necromancy's trigger is above Reanimate.
 /// Either the trigger loses its target and Reanimate succeeds, or the
