@@ -628,14 +628,7 @@ fn rivalry(ctx: &ExecCtx, state: &mut GameState) {
                 )
         })
         .collect::<Vec<_>>();
-    let destroyed = crate::effect::without_regenerated_v1(state, victims);
-    event::propose_and_commit_batch(
-        state,
-        destroyed
-            .into_iter()
-            .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-            .collect(),
-    );
+    crate::effect::destroy_batch_with_regeneration_v1(state, victims);
 }
 
 /// Target `index` of the resolving spell, if it is still the incarnation

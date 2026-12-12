@@ -2467,6 +2467,179 @@ mod eternal {
     }
 
     #[test]
+    fn spirit_guide_exile_stops_before_the_mana_event() {
+        for (name, color) in [
+            ("Elvish Spirit Guide", ManaColor::G),
+            ("Simian Spirit Guide", ManaColor::R),
+        ] {
+            let mut state = world();
+            let guide = put(&mut state, P0, name, Zone::Hand);
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { activatable_abilities, .. }
+                    if activatable_abilities.contains(&(guide, 0))
+            ));
+            let ((fit, _), (crossed, (stopped, deferred))) = at_bound(
+                &state,
+                guide,
+                |s| trace_deferrals(s, Action::ActivateAbility(guide, 0)),
+                zone_receipt(guide, Zone::Hand, Zone::Exile),
+            );
+            assert_eq!(stopped, bound_halt(guide));
+            for s in [&fit, &crossed] {
+                assert_eq!(s.objects.get(guide).zone, Zone::Exile);
+                assert!(s.stack.is_empty());
+            }
+            assert_eq!(fit.players[0].mana_pool[color.pool_index()], 1);
+            assert_eq!(crossed.players[0].mana_pool, state.players[0].mana_pool);
+            // The lower event guard already suppresses mana on a crossed
+            // world. The ability must also stop before proposing that event.
+            assert!(
+                !deferred.iter().any(|site| {
+                    site.contains("eternal_e9b_v1.rs")
+                        || site
+                            .replace('\\', "/")
+                            .contains("eternal_legacy_e9a_v1/statics.rs")
+                }),
+                "{deferred:?}"
+            );
+        }
+    }
+
+    fn regeneration_pair(state: &mut GameState) -> [ObjectId; 2] {
+        let pair = [
+            put(state, P0, "Masticore", Zone::Battlefield),
+            put(state, P0, "Masticore", Zone::Battlefield),
+        ];
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
+        for id in pair {
+            state.objects.get_mut(id).damage = 2;
+        }
+        for id in pair {
+            activate(state, id, 1);
+            before_resolution(state, id, StackItemKind::ActivatedAbility, &[]);
+            step(state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.eternal_v1.as_ref().unwrap().e7b.shields.len(), 2);
+        pair
+    }
+
+    #[test]
+    fn regeneration_tap_stops_both_a_destroy_batch_and_a_lethal_damage_sweep() {
+        for lethal_damage in [false, true] {
+            let mut state = world();
+            // Victims on either side of the shielded pair must move together.
+            let earlier = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+            let [first, second] = regeneration_pair(&mut state);
+            let later = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+            let source = if lethal_damage {
+                let spell = put(&mut state, P0, "Pyroclasm", Zone::Hand);
+                state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+                cast(&mut state, spell);
+                before_resolution(&mut state, spell, StackItemKind::Spell, &[]);
+                spell
+            } else {
+                let disk = put(&mut state, P0, "Nevinyrral's Disk", Zone::Battlefield);
+                state.objects.get_mut(disk).tapped = false;
+                activate(&mut state, disk, 0);
+                before_resolution(&mut state, disk, StackItemKind::ActivatedAbility, &[]);
+                disk
+            };
+            for tapped in [first, second] {
+                let (fit, crossed) = resolve_at_bound(
+                    &state,
+                    source,
+                    |event| matches!(event, CommittedEvent::Tap { object } if *object == tapped),
+                );
+                for id in [first, second] {
+                    let live = fit.objects.get(id);
+                    assert_eq!(live.zone, Zone::Battlefield);
+                    assert!(live.tapped);
+                    assert_eq!(live.damage, 0);
+                }
+                assert!(fit.eternal_v1.as_ref().unwrap().e7b.shields.is_empty());
+                for id in [earlier, later] {
+                    assert_eq!(fit.objects.get(id).zone, Zone::Graveyard);
+                    assert_eq!(crossed.objects.get(id).zone, Zone::Battlefield);
+                }
+
+                let damage = if lethal_damage { 4 } else { 2 };
+                assert!(crossed.objects.get(first).tapped);
+                assert_eq!(
+                    crossed.objects.get(first).damage,
+                    if tapped == first { damage } else { 0 }
+                );
+                assert_eq!(crossed.objects.get(second).tapped, tapped == second);
+                assert_eq!(crossed.objects.get(second).damage, damage);
+                let shields = &crossed.eternal_v1.as_ref().unwrap().e7b.shields;
+                assert_eq!(shields.len(), usize::from(tapped == first));
+                if tapped == first {
+                    assert_eq!(shields[0].0.object, second);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regeneration_tap_precedes_clearing_deathtouch_and_leaving_combat() {
+        use crate::eternal_vintage_e7b_v1::statics::{
+            add_regeneration_shield, regenerate_from_damage,
+        };
+        use crate::step_bound_v1::{
+            receipt_tests_v1::{around_receipt, start_at},
+            steps_since_decision_v1, STEP_BOUND_V1,
+        };
+
+        // A shielded attacker has taken deathtouch damage from its blocker.
+        let mut state = world();
+        let attacker = put(&mut state, P0, "Masticore", Zone::Battlefield);
+        let blocker = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+        state.engine.combat.attackers.push(attacker);
+        state
+            .engine
+            .combat
+            .blocked_by
+            .push((attacker, vec![blocker]));
+        let live = state.objects.get_mut(attacker);
+        live.damage = 1;
+        live.v4.deathtouch_damage = true;
+        add_regeneration_shield(&mut state, attacker);
+        let ((fit, replaced), (crossed, stopped)) = around_receipt(
+            &state,
+            |s| regenerate_from_damage(s, attacker),
+            |event| matches!(event, CommittedEvent::Tap { object } if *object == attacker),
+        );
+        assert!(replaced.unwrap());
+        assert!(stopped.is_err());
+        assert!(crossed.objects.get(attacker).tapped);
+        assert_eq!(crossed.objects.get(attacker).damage, 1);
+        assert!(crossed.objects.get(attacker).v4.deathtouch_damage);
+        assert_eq!(crossed.engine.combat, state.engine.combat);
+        assert!(crossed.eternal_v1.as_ref().unwrap().e7b.shields.is_empty());
+
+        // Already tapped means no tap event, even with zero steps left.
+        state.objects.get_mut(attacker).tapped = true;
+        let before = state.engine.event_history.len();
+        start_at(&mut state, STEP_BOUND_V1);
+        assert!(regenerate_from_damage(&mut state, attacker).unwrap());
+        assert_eq!(state.engine.event_history.len(), before);
+        for s in [&state, &fit] {
+            assert_eq!(steps_since_decision_v1(s), STEP_BOUND_V1);
+            assert!(s.objects.get(attacker).tapped);
+            assert_eq!(s.objects.get(attacker).damage, 0);
+            assert!(!s.objects.get(attacker).v4.deathtouch_damage);
+            assert!(s.engine.combat.attackers.is_empty());
+            assert!(s.engine.combat.blocked_by.is_empty());
+            assert!(s.eternal_v1.as_ref().unwrap().e7b.shields.is_empty());
+        }
+    }
+
+    #[test]
     fn suspend_exile_crossing_stops_before_time_counters_and_tracking() {
         for (name, amount) in [("Gaea's Will", 4), ("Rift Sower", 2)] {
             let mut state = world();
