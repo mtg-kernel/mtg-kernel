@@ -15233,6 +15233,8 @@ enum R9lRouteV1 {
     /// Flash puts in Karmic Guide, whose trigger returns the caster's
     /// own Angler while Necromancy waits for the opponent's Image.
     Guided,
+    /// An instant returns the caster's own top creature while the trigger waits.
+    SpellReturn(&'static str),
 }
 
 /// Rulings 1369-1381: an R9L game played by actual actions in `actor`'s
@@ -15271,6 +15273,7 @@ fn r9l_game_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SpellReturn(_)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -15284,7 +15287,7 @@ fn r9l_game_v1(
         put(&mut state, caster, "Gurmag Angler", Zone::Graveyard);
         put(&mut state, caster, "Tormod's Crypt", Zone::Battlefield)
     });
-    let guided = (route == R9lRouteV1::Guided)
+    let angler = matches!(route, R9lRouteV1::Guided | R9lRouteV1::SpellReturn(_))
         .then(|| put(&mut state, actor, "Gurmag Angler", Zone::Graveyard));
     let welder = (route == R9lRouteV1::Welded).then(|| {
         let welder = put(&mut state, actor, "Goblin Welder", Zone::Battlefield);
@@ -15451,8 +15454,12 @@ fn r9l_game_v1(
                 }
             }
         }
-        if let Some(angler) = guided {
-            r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
+        if let Some(angler) = angler {
+            if let R9lRouteV1::SpellReturn(name) = route {
+                return_angler_above_necromancy_v1(state, actor, necromancy, angler, name);
+            } else {
+                r11_flash_above_necromancy_v1(state, actor, necromancy, angler);
+            }
         }
         if let Some([welder, stone, hollow]) = welder {
             run_until_v1(
@@ -15576,6 +15583,7 @@ fn r9l_facts_v1(
             | R9lRouteV1::CryptStifled
             | R9lRouteV1::Welded
             | R9lRouteV1::Guided
+            | R9lRouteV1::SpellReturn(_)
     );
     let history = &game.engine.event_history;
     let card = |name: &str| crate::card_def::card_id_by_name(name).unwrap();
@@ -17943,13 +17951,80 @@ fn r11_flash_above_necromancy_v1(
     assert!(moves(flash)[0] < moves(angler)[0]);
 }
 
+fn return_angler_above_necromancy_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    necro: ObjectId,
+    angler: ObjectId,
+    name: &str,
+) {
+    let priority = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.source == necro && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+    };
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(angler).zone, Zone::Graveyard);
+    let spell = put(game, actor, name, Zone::Hand);
+    let generic = if name == "Shallow Grave" { 1 } else { 2 };
+    add_mana_v1(game, actor, &[(ManaColor::B, 1), (ManaColor::C, generic)]);
+    cast_v1(game, spell, &[]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(angler).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(angler).controller, actor);
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(game, id, 0..history.len());
+    let cast = (0..history.len())
+        .find(|&i| {
+            matches!(history.get(i), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+            if receipt.spell == spell && receipt.controller == actor)
+        })
+        .unwrap();
+    assert!(
+        moves(necro)[0] < cast && cast < moves(angler)[0] && moves(angler)[0] < moves(spell)[0]
+    );
+    let creature = crate::state::ObjectLinkV4 {
+        object: angler,
+        zone_change_count: game.objects.get(angler).zone_change_count,
+    };
+    let eternal = game.eternal_v1.as_ref().unwrap();
+    if name == "Shallow Grave" {
+        assert!(eternal.e7a.shallow_graves.iter().any(|record| {
+            record.source.source == spell
+                && record.controller == actor
+                && record.creature == creature
+        }));
+    } else {
+        assert!(eternal.c5c.dance_exiles.contains(&(creature, actor)));
+    }
+}
+
+#[test]
+fn flat_v9_round12_eternal_shallow_grave_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Shallow Grave"), "Shallow Grave");
+}
+
+#[test]
+fn flat_v9_round12_eternal_corpse_dance_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(R9lRouteV1::SpellReturn("Corpse Dance"), "Corpse Dance");
+}
+
 /// Once both the Aura and the Image have left, the earlier Guide
 /// accounts for the other return, even without a target publication.
 #[test]
 fn flat_v9_round11_eternal_guide_before_departed_necromancy() {
+    departed_necromancy_after_return_v1(
+        R9lRouteV1::Guided,
+        "independent Guide before the departed pair",
+    );
+}
+
+fn departed_necromancy_after_return_v1(route: R9lRouteV1, label: &str) {
     let actor = PlayerId::P0;
-    let (settled, [image, necro]) = r9l_game_v1(actor, true, R9lRouteV1::Guided);
-    let game = settled.expect("the Guide returned the Angler and Necromancy returned the Image");
+    let (settled, [image, necro]) = r9l_game_v1(actor, true, route);
+    let game = settled.expect("the response returned the Angler and Necromancy returned the Image");
     let history = &game.engine.event_history;
     let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
     let [entry, left] = moves(image)[..] else {
@@ -17987,12 +18062,46 @@ fn flat_v9_round11_eternal_guide_before_departed_necromancy() {
     let mut wrong = Vec::new();
     finished_verdicts_v1(
         &mut wrong,
-        "independent Guide before the departed pair",
+        label,
         &reanimated_v1(&game, actor, paid),
         &[("missing Necromancy cast", &|state| {
             r9_unrelated_row_v1(state, cast)
         })],
     );
+    if let R9lRouteV1::SpellReturn(spell) = route {
+        let response = (entered + 1..entry)
+            .find(|&at| {
+                matches!(history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if game.objects.get(receipt.spell).name == spell)
+            })
+            .unwrap();
+        let turn = game.turn;
+        let mut later = game.clone();
+        run_until_v1(
+            &mut later,
+            |state, decision| {
+                state.active_player == actor
+                    && state.turn > turn
+                    && state.step == Step::Main1
+                    && idle_v1(state, decision)
+            },
+            |_, _| None,
+        );
+        let eternal = later.eternal_v1.as_ref().unwrap();
+        assert!(eternal.e7a.shallow_graves.is_empty() && eternal.c5c.dance_exiles.is_empty());
+        assert!(later
+            .exile
+            .iter()
+            .any(|id| later.objects.get(*id).name == "Gurmag Angler"));
+        finished_verdicts_v1(
+            &mut wrong,
+            &format!("{label} after the delayed exile"),
+            &reanimated_v1(&later, actor, paid),
+            &[("missing response publication", &|state| {
+                r9_unrelated_row_v1(state, response)
+            })],
+        );
+    }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
@@ -19946,15 +20055,20 @@ fn flat_v9_round11e_eternal_delta_insect_after_departed_arbor() {
 
 #[test]
 fn flat_v9_round12_eternal_reanimated_angler_after_animated_arbor() {
-    for (response, name) in [
-        ("Flash", "Guide stifled, later Reanimate and Delta"),
-        (
-            "Necromancy",
-            "Necromancy stifled, later Reanimate and Delta",
-        ),
-    ] {
-        delta_arbor_return_v1(response, &[(name, true, false)], true);
-    }
+    delta_arbor_return_v1(
+        "Flash",
+        &[("Guide stifled, later Reanimate and Delta", true, false)],
+        true,
+    );
+}
+
+#[test]
+fn flat_v9_round12_eternal_reanimated_angler_after_stifled_necromancy() {
+    delta_arbor_return_v1(
+        "Necromancy",
+        &[("Necromancy stifled, later Reanimate and Delta", true, false)],
+        true,
+    );
 }
 
 /// The R11 departed-Arbor game for each case (its label, whether Stifle
