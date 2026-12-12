@@ -5417,7 +5417,19 @@ fn resolving_return_controllers_v1(
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
         return None;
     };
-    let reanimated = state
+    let card = (object, generation);
+    reanimate_controller_v1(state, card, entry, copies)
+        .map(|controller| vec![controller])
+        .or_else(|| animate_dead_return_controller_v1(state, card, entry, copies))
+}
+
+fn reanimate_controller_v1(
+    state: &GameState,
+    card: (ObjectId, u32),
+    entry: usize,
+    copies: &EntryCopiesV1,
+) -> Option<PlayerId> {
+    state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
@@ -5440,14 +5452,9 @@ fn resolving_return_controllers_v1(
             if !returns {
                 return None;
             }
-            // The resolution check excludes a token made above the
-            // waiting spell. A surviving Necromancy pair was already
-            // checked before considering the spell.
-            spell_resolved_return_v1(state, at, receipt, (object, generation), entry, copies)?;
-            Some(vec![receipt.controller])
-        });
-    reanimated
-        .or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry, copies))
+            spell_resolved_return_v1(state, at, receipt, card, entry, copies)?;
+            Some(receipt.controller)
+        })
 }
 
 /// Whether a row between a return's evidence and the entry it explains
@@ -5491,9 +5498,8 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// so a card of mana value zero leaves no loss to show the resolution. Its
 /// return counts only when its printing is a creature card (Reanimate's
 /// legal target), the caster loses no life between the entry and that move,
-/// and the responses above it have finished by the entry. Return the
-/// other controllers those responses leave possible for the same entry.
-/// A positive-value return has its own identifying loss and no rivals.
+/// and the responses above it have finished by the entry. A positive
+/// mana value requires the identifying loss in that resolution.
 /// A landfall that already made a token while Reanimate waited is a
 /// separate resolution. Reanimate itself never creates tokens, and its
 /// own landfall can resolve only after the spell leaves the stack.
@@ -5717,7 +5723,7 @@ fn animate_dead_return_controller_v1(
                             ) || countered_landfall_v1(row, rival).is_some()
                         })
                     && *unattached.get_or_insert_with(|| {
-                        response_return_left_aura_v1(state, at, receipt.spell, card.0, entry)
+                        response_return_left_aura_v1(state, at, receipt.spell, card.0, entry, copies)
                     })
                 {
                     possible.push(rival);
@@ -5739,6 +5745,8 @@ fn animate_dead_return_controller_v1(
 ///   from the cast to the entry. The Aura's trigger cannot wait across a
 ///   step boundary, so the Aura stays past the next one only on such a
 ///   card that left that graveyard incarnation for the battlefield first.
+///   A separate Reanimate resolution with its recorded life loss or
+///   an exact Necromancy pair accounts for its own return only.
 ///
 /// An Aura still on the battlefield at the next step boundary with no
 /// such return was attached by its own trigger's return of `card`.
@@ -5748,6 +5756,7 @@ fn response_return_left_aura_v1(
     aura: ObjectId,
     card: ObjectId,
     entry: usize,
+    copies: &EntryCopiesV1,
 ) -> bool {
     let history = &state.engine.event_history;
     let after = entry + 1..history.len();
@@ -5771,6 +5780,24 @@ fn response_return_left_aura_v1(
             )
             && zone_and_zcc_before(state, object, at) == zone_and_zcc_at(state, object, cast_at)
     };
+    // A later return can explain why the Aura stayed only if another
+    // writer did not already account for it. A zero-value Reanimate
+    // lacks the identifying loss and is not conclusive here.
+    let independent = |object: ObjectId, at: usize| {
+        if matches!(
+            entry_trigger_return_controllers_v1(state, object, at, copies),
+            Some((_, true))
+        ) {
+            return true;
+        }
+        let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, object, at) else {
+            return false;
+        };
+        physical_printing_v1(state, object)
+            .and_then(|id| CARD_DEFS.get(usize::from(id)))
+            .is_some_and(|def| def.mana_value > 0)
+            && reanimate_controller_v1(state, (object, generation), at, copies).is_some()
+    };
     let boundary = after
         .clone()
         .find(|&i| history.get(i).is_some_and(is_step_boundary));
@@ -5784,7 +5811,7 @@ fn response_return_left_aura_v1(
                         from: Zone::Graveyard,
                         to: Zone::Battlefield,
                         ..
-                    }) if held(*object, i)
+                    }) if held(*object, i) && !independent(*object, i)
                 )
             })
         }
