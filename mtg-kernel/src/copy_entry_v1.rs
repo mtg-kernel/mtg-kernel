@@ -6980,6 +6980,61 @@ fn graveyard_spell_response_v1(
     }) if *spell == receipt.spell)
 }
 
+/// A second Necromancy can resolve above a waiting return. Its spell
+/// leaves the stack before its trigger returns a card. The retained pair
+/// identifies exactly one response and the graveyard incarnation it used.
+fn paired_necromancy_response_v1(
+    state: &GameState,
+    cast_at: usize,
+    entered: usize,
+) -> Option<(ObjectId, u32)> {
+    let records = &state.eternal_v1.as_ref()?.c5c.necromancies;
+    if records.is_empty() {
+        return None;
+    }
+    let history = &state.engine.event_history;
+    let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast_at)? else {
+        return None;
+    };
+    let CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        controller_before,
+        ..
+    } = history.get(entered)?
+    else {
+        return None;
+    };
+    if *object != receipt.spell
+        || *controller_before != receipt.controller
+        || zone_and_zcc_before(state, *object, entered)
+            != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return None;
+    }
+    let owner = state.objects.try_get(*object)?.owner;
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, cast_at, receipt, owner).ok()??;
+    if !unpublished_entry_return_v1(printing) {
+        return None;
+    }
+    let (Zone::Battlefield, since) = zone_and_zcc_at(state, *object, entered)? else {
+        return None;
+    };
+    let aura = ObjectLinkV4 {
+        object: *object,
+        zone_change_count: since,
+    };
+    let (_, Some(host)) = records.iter().find(|(link, _)| *link == aura)? else {
+        return None;
+    };
+    let (Zone::Graveyard, generation) = zone_and_zcc_at(state, host.object, entered)? else {
+        return None;
+    };
+    (generation.checked_add(1)? == host.zone_change_count).then_some((host.object, generation))
+}
+
 /// Whether the entry trigger of a Necromancy that entered at the row
 /// `entered` still waited to resolve at `object`'s entry row `entry`
 /// (rulings 1369-1381, the rows between read as `completed_responses_v1`
@@ -7002,7 +7057,8 @@ fn graveyard_spell_response_v1(
 ///   1426-1436); the card could still have been its unrecorded target, so it
 ///   too is a possible lost target. An intervening Guide can likewise
 ///   explain one creature return from its controller's graveyard.
-///   So can a resolving Shallow Grave or Corpse Dance. In either case
+///   So can a second Necromancy's exact pair or a resolving Shallow
+///   Grave or Corpse Dance. In each case
 ///   the trigger still needs the independent departure evidence.
 /// - A spell countering a target triggered ability (`ability_counter_v1`)
 ///   cast after the entry completes when it leaves the stack with no spell
@@ -7037,8 +7093,8 @@ fn unspent_entry_trigger_v1(
     // Whether a possible target left its graveyard for another zone, or a
     // completed ability counter possibly countered the trigger.
     let mut possibly_spent = false;
-    // Return-slot targets of graveyard-return publications in between, at
-    // their graveyard generation then; each accounts for one return.
+    // Graveyard incarnations named by response publications or by a
+    // responding Necromancy's exact pair. Each accounts for one return.
     let mut targeted: Vec<(ObjectId, u32)> = Vec::new();
     let mut guides = Vec::new();
     for i in entered + 1..entry {
@@ -7070,6 +7126,9 @@ fn unspent_entry_trigger_v1(
             } => {
                 if let Some(at) = open.iter().position(|&(spell, ..)| spell == *moved) {
                     let (_, cast_at, counters) = open.remove(at);
+                    if let Some(card) = paired_necromancy_response_v1(state, cast_at, i) {
+                        targeted.push(card);
+                    }
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
