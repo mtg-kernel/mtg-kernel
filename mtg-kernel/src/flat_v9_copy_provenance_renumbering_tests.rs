@@ -18119,12 +18119,46 @@ fn flat_v9_round15f_eternal_countered_landfall_needs_its_own_source() {
     }
 }
 
+/// A fallback Insect uses the only land entry the first Nantuko saw.
+/// The other case keeps one Nantuko for all three land entries.
+#[test]
+fn flat_v9_round15i_eternal_insect_spends_the_earlier_landfall() {
+    for (name, landfall) in [
+        (
+            "R15i fallback, paid, countered on one source",
+            ArborLandfallV1::SameInsect,
+        ),
+        (
+            "R15i fallback on the departed source",
+            ArborLandfallV1::EarlierInsect,
+        ),
+    ] {
+        competing_arbor_return_with_counter_v1("Flash", &[(name, true, false)], true, landfall);
+    }
+}
+
+fn r15i_fallback_v1(game: &mut GameState, actor: PlayerId) {
+    let forest = put(game, actor, "Forest", Zone::Hand);
+    assert!(matches!(next_v1(game), Decision::CastSpellOrPass { .. }));
+    act_v1(game, Action::PlayLand(forest));
+    run_until_v1(game, idle_v1, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(1)),
+        _ => None,
+    });
+    let insect =
+        crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN).unwrap();
+    assert_eq!(token_copies_v1(game, actor, insect).len(), 1);
+    assert!(token_receipts_v1(game).is_empty());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
+    EarlierInsect,
+    SameInsect,
 }
 
 fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
@@ -18168,7 +18202,11 @@ fn competing_arbor_return_with_counter_v1(
             targeting_stack_item.0
         });
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
-        let earlier = if let ArborLandfallV1::CounterAfterDeparted { paid } = landfall {
+        let earlier = if matches!(
+            landfall,
+            ArborLandfallV1::CounterAfterDeparted { .. } | ArborLandfallV1::EarlierInsect
+        ) {
+            let paid = landfall == ArborLandfallV1::CounterAfterDeparted { paid: true };
             let first = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
             add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
             act_v1(&mut game, Action::CastSpell(first));
@@ -18179,6 +18217,8 @@ fn competing_arbor_return_with_counter_v1(
             assert_eq!(game.objects.get(first).v4.attached_to, Some(host));
             if paid {
                 springheart_landfall_v1(&mut game, actor, false);
+            } else if landfall == ArborLandfallV1::EarlierInsect {
+                r15i_fallback_v1(&mut game, actor);
             }
             assert_eq!(token_receipts_v1(&game).len(), usize::from(paid));
             let disenchant = put(&mut game, actor, "Disenchant", Zone::Hand);
@@ -18202,7 +18242,16 @@ fn competing_arbor_return_with_counter_v1(
                 game.objects.get(nantuko).zone_change_count
             );
         }
-        if (stifled || counter_landfall)
+        if matches!(
+            landfall,
+            ArborLandfallV1::SameInsect | ArborLandfallV1::EarlierInsect
+        ) {
+            if landfall == ArborLandfallV1::SameInsect {
+                r15i_fallback_v1(&mut game, actor);
+            }
+            let paid = next_turn_landfall_v1(&mut game, actor);
+            assert_eq!(paid.len(), 1);
+        } else if (stifled || counter_landfall)
             && !matches!(
                 landfall,
                 ArborLandfallV1::CounterAfterDeparted { paid: true }
