@@ -2509,6 +2509,107 @@ fn guide_of_souls_gains_life_and_energy_and_makes_an_angel() {
 }
 
 #[test]
+fn guide_of_souls_targets_before_priority_after_paying_energy() {
+    let mut state = islands();
+    let guide = put(&mut state, P0, "Guide of Souls", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let stifle = put(&mut state, P1, "Stifle", Zone::Hand);
+    put(&mut state, P1, "Island", Zone::Battlefield);
+    state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    act(&mut state, Action::DeclareAttackers(vec![angler]));
+    assert_eq!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption {
+            player: P0,
+            source: guide,
+            option_count: 2,
+        })
+    );
+
+    let mut declined = restored(&state);
+    act(&mut declined, Action::ChooseEffectOption(1));
+    assert!(matches!(
+        next(&mut declined),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(energy(&declined, P0), 3);
+    assert!(declined.stack.is_empty());
+    assert!(declined.engine.pending_triggers.is_empty());
+
+    act(&mut state, Action::ChooseEffectOption(0));
+    // Do not pass priority or declare blockers to make the target prompt appear.
+    let target = Target::Object(angler);
+    let prompt = Decision::ChooseTargets {
+        player: P0,
+        spell: guide,
+        remaining: 1,
+        legal_targets: vec![target],
+        can_finish: false,
+    };
+    assert_eq!(next(&mut state), prompt);
+    assert_eq!(energy(&state, P0), 0);
+    let mut replay = restored(&state);
+    assert_eq!(next(&mut replay), prompt);
+
+    // The opponent can counter the new ability after its target is chosen.
+    // Countering it does not refund the energy or grant any upgrades.
+    let mut countered = restored(&state);
+    act(&mut countered, Action::ChooseTarget(target));
+    assert!(matches!(
+        next(&mut countered),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let ability = top_trigger(&countered).unwrap();
+    act(&mut countered, Action::Pass);
+    assert!(matches!(
+        next(&mut countered),
+        Decision::CastSpellOrPass { player: P1, .. }
+    ));
+    cast(&mut countered, stifle, &[ability]);
+    settled(&mut countered);
+    assert_eq!(countered.step, Step::DeclareAttackers);
+    assert_eq!(zone(&countered, stifle), Zone::Graveyard);
+    assert_eq!(energy(&countered, P0), 0);
+    assert_eq!(countered.objects.get(angler).counters.plus1_plus1, 0);
+    assert!(!engine::has_effective_keyword(
+        &countered,
+        angler,
+        Keywords::FLYING
+    ));
+    assert!(!engine::has_effective_subtype(
+        &countered,
+        angler,
+        Subtype::Angel
+    ));
+
+    for game in [&mut state, &mut replay] {
+        act(game, Action::ChooseTarget(target));
+        assert!(matches!(
+            next(game),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        assert_eq!(game.step, Step::DeclareAttackers);
+        assert_eq!(game.stack.len(), 1);
+        let trigger = game.stack.last().unwrap();
+        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+        assert_eq!(trigger.source, guide);
+        assert_eq!(trigger.targets, vec![target]);
+        assert_eq!(game.objects.get(angler).counters.plus1_plus1, 0);
+        settled(game);
+        assert_eq!(game.step, Step::DeclareAttackers);
+        assert_eq!(game.objects.get(angler).counters.plus1_plus1, 2);
+        assert!(engine::has_effective_keyword(
+            game,
+            angler,
+            Keywords::FLYING
+        ));
+        assert!(engine::has_effective_subtype(game, angler, Subtype::Angel));
+    }
+    assert_eq!(state.state_hash(), replay.state_hash());
+}
+
+#[test]
 fn ocelot_pride_makes_a_cat_after_life_gain_and_copies_tokens_with_the_citys_blessing() {
     let mut state = islands();
     put(&mut state, P0, "Ocelot Pride", Zone::Battlefield);
