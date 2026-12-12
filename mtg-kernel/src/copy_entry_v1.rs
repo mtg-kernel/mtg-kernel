@@ -5241,7 +5241,10 @@ fn last_target_before_v1(
 /// 1, as corrected by rulings 1229-1241): the entry lies within the
 /// resolution of a published spell whose registered route returns its
 /// targeted card from a graveyard under its caster's control (Reanimate),
-/// as `spell_resolved_return_v1` shows it: that spell's controller alone.
+/// as `spell_resolved_return_v1` shows it. A zero-value return can also
+/// fit the response of an opposing Necromancy. Its exact pair decides
+/// the return while retained. A lost target alone cannot displace the
+/// caster, since the trigger could have targeted that other card.
 /// Otherwise Animate Dead's return (`animate_dead_return_controller_v1`,
 /// round 9b, item 4): its trigger's controller, with every controller the
 /// evidence leaves possible (rulings 1353-1367). None when no such return is
@@ -5250,6 +5253,7 @@ fn resolving_return_controllers_v1(
     state: &GameState,
     object: ObjectId,
     entry: usize,
+    entered_creature: &dyn Fn() -> bool,
 ) -> Option<Vec<PlayerId>> {
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, object, entry)? else {
         return None;
@@ -5274,8 +5278,27 @@ fn resolving_return_controllers_v1(
                     under_owner: false,
                 })
             );
-            (returns && spell_resolved_return_v1(state, at, receipt, (object, generation), entry))
-                .then(|| vec![receipt.controller])
+            if !returns {
+                return None;
+            }
+            let others = spell_resolved_return_v1(state, at, receipt, (object, generation), entry)?;
+            let mut possible = vec![receipt.controller];
+            if !others.is_empty() {
+                match entry_trigger_return_controllers_v1(state, object, entry, entered_creature) {
+                    Some((bound, true)) => return Some(bound),
+                    Some((candidates, false)) => {
+                        possible.extend(
+                            others
+                                .into_iter()
+                                .filter(|other| candidates.contains(other)),
+                        );
+                    }
+                    // A live responding Necromancy without its pair did
+                    // not make this return.
+                    None => {}
+                }
+            }
+            Some(possible)
         });
     reanimated.or_else(|| animate_dead_return_controller_v1(state, (object, generation), entry))
 }
@@ -5321,34 +5344,39 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// so a card of mana value zero leaves no loss to show the resolution. Its
 /// return counts only when its printing is a creature card (Reanimate's
 /// legal target), the caster loses no life between the entry and that move,
-/// and the responses above it have finished by the entry without leaving
-/// another controller for that return. A spell still waiting above it or
-/// an independent return of the same card could instead mean a fizzle.
+/// and the responses above it have finished by the entry. Return the
+/// other controllers those responses leave possible for the same entry.
+/// A positive-value return has its own identifying loss and no rivals.
 fn spell_resolved_return_v1(
     state: &GameState,
     cast_at: usize,
     receipt: &crate::cast_identity_v1::ReceiptV1,
     card: (ObjectId, u32),
     entry: usize,
-) -> bool {
+) -> Option<Vec<PlayerId>> {
     let history = &state.engine.event_history;
     if zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
         || zone_and_zcc_before(state, receipt.spell, entry)
             != Some((Zone::Stack, receipt.stack_zone_change_count))
     {
-        return false;
+        return None;
     }
-    let Some(resolved) = (entry + 1..history.len()).find(|&i| {
+    let resolved = (entry + 1..history.len()).find(|&i| {
         matches!(history.get(i), Some(CommittedEvent::ZoneChange { object, .. })
             if *object == receipt.spell)
-    }) else {
-        return false;
-    };
-    let Some(definition) = physical_printing_v1(state, card.0)
-        .and_then(|printing| CARD_DEFS.get(usize::from(printing)))
-    else {
-        return false;
-    };
+    })?;
+    if !matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ) || (entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
+    {
+        return None;
+    }
+    let definition = CARD_DEFS.get(usize::from(physical_printing_v1(state, card.0)?))?;
     let value = i32::from(definition.mana_value);
     let losses: Vec<i32> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
@@ -5358,25 +5386,17 @@ fn spell_resolved_return_v1(
             _ => None,
         })
         .collect();
-    let paid = if value > 0 {
-        losses == [value]
-    } else {
-        losses.is_empty()
-            && definition.has_type(crate::card_def::CardType::Creature)
-            // checked_printing already bound the next row to this cast.
-            && cast_at + 1 < entry
-            && completed_responses_v1(state, cast_at + 1, card.0, receipt.controller, entry)
-                .is_some_and(|others| others.is_empty())
-    };
-    paid && !(entry + 1..resolved).any(|i| return_interval_crossed_v1(history.get(i)))
-        && matches!(
-            history.get(resolved),
-            Some(CommittedEvent::ZoneChange {
-                from: Zone::Stack,
-                to: Zone::Graveyard,
-                ..
-            })
-        )
+    if value > 0 {
+        return (losses == [value]).then(Vec::new);
+    }
+    // checked_printing already bound the next row to this cast.
+    if !losses.is_empty()
+        || !definition.has_type(crate::card_def::CardType::Creature)
+        || cast_at + 1 >= entry
+    {
+        return None;
+    }
+    completed_responses_v1(state, cast_at + 1, card.0, receipt.controller, entry)
 }
 
 /// Animate Dead's return of `card` (its graveyard incarnation) at the entry
@@ -7393,16 +7413,16 @@ fn authenticated_mods_for_link(
                 // entering player.
                 let entry_controlled =
                     |land: ObjectId, lf_idx: usize, controller_before: PlayerId| {
-                        match resolving_return_controllers_v1(state, land, lf_idx) {
+                        let creature = || {
+                            entry_copies
+                                .entered_as(state, land, lf_idx, None)
+                                .is_some_and(|(card_def, face)| {
+                                    definition_is_creature_v1(card_def, face)
+                                })
+                        };
+                        match resolving_return_controllers_v1(state, land, lf_idx, &creature) {
                             Some(possible) => possible.contains(&producer.controller),
                             None => {
-                                let creature = || {
-                                    entry_copies
-                                        .entered_as(state, land, lf_idx, None)
-                                        .is_some_and(|(card_def, face)| {
-                                            definition_is_creature_v1(card_def, face)
-                                        })
-                                };
                                 match entry_trigger_return_controllers_v1(
                                     state, land, lf_idx, &creature,
                                 ) {
