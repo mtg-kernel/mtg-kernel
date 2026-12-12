@@ -17153,6 +17153,29 @@ fn flat_v9_round10_eternal_stifled_necromancy_before_arbor() {
 }
 
 fn r10_stifled_before_arbor_v1(response: &str, cases: &[(&str, bool, bool)]) {
+    competing_arbor_return_v1(response, cases, false);
+}
+
+/// Animate Dead's evidence must still distinguish a genuine Guide
+/// interception from a countered trigger once the Arbor leaves.
+#[test]
+fn flat_v9_round11_eternal_departed_animated_arbor() {
+    competing_arbor_return_v1(
+        "Flash",
+        &[
+            ("Guide stifled before departed Arbor", true, true),
+            ("Guide returned departed Arbor", true, false),
+        ],
+        true,
+    );
+    competing_arbor_return_v1(
+        "Necromancy",
+        &[("Necromancy stifled before departed Arbor", true, true)],
+        true,
+    );
+}
+
+fn competing_arbor_return_v1(response: &str, cases: &[(&str, bool, bool)], bolt: bool) {
     let actor = PlayerId::P0;
     let caster = actor.opponent();
     let main = |game: &GameState, decision: &Decision, player: PlayerId| {
@@ -17312,22 +17335,58 @@ fn r10_stifled_before_arbor_v1(response: &str, cases: &[(&str, bool, bool)]) {
             assert_eq!(game.objects.get(answer).zone, Zone::Graveyard);
             assert!(entry < r9e_moves_v1(&game, answer, 0..game.engine.event_history.len())[1]);
         }
+        let extra = |state: &GameState| {
+            let mut altered = state.clone();
+            let insect =
+                crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                    .unwrap();
+            crate::event::propose_and_commit(
+                &mut altered,
+                crate::event::ProposedEvent::create_token(insect, actor),
+            );
+            altered
+        };
+        if bolt {
+            assert!(aura);
+            if stifled {
+                let finished = reanimated_v1(&game, actor, paid);
+                finished_verdicts_v1(
+                    &mut wrong,
+                    &format!("{name}, still attached"),
+                    &finished,
+                    &[("pair deleted and extra Insect", &|state| {
+                        let mut altered = extra(state);
+                        let pairs = &mut altered.eternal_v1.as_mut().unwrap().e7a.animated;
+                        assert_eq!(pairs.len(), 1);
+                        pairs.clear();
+                        altered
+                    })],
+                );
+            }
+            let spell = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+            cast_v1(&mut game, spell, &[Target::Object(arbor)]);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+            assert_eq!(game.objects.get(waiting).zone, Zone::Graveyard);
+            assert!(game.eternal_v1.as_ref().unwrap().e7a.animated.is_empty());
+            let history = &game.engine.event_history;
+            let left = |id| r9e_moves_v1(&game, id, entry + 1..history.len())[0];
+            assert_eq!(left(arbor) < left(waiting), stifled);
+            let step_tokens = history[entry + 1..left(arbor)]
+                .iter()
+                .take_while(|row| !crate::copy_entry_v1::is_step_boundary(row))
+                .filter(|row| {
+                    matches!(row, CommittedEvent::CreateToken { controller, .. } if *controller == actor)
+                })
+                .count();
+            assert_eq!(step_tokens, usize::from(!stifled));
+        }
         finished_verdicts_v1(
             &mut wrong,
             name,
             &reanimated_v1(&game, actor, paid),
-            &[("unexplained Insect", &|state: &GameState| {
-                let mut altered = state.clone();
-                let insect = crate::card_def::card_id_by_name(
-                    crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN,
-                )
-                .unwrap();
-                crate::event::propose_and_commit(
-                    &mut altered,
-                    crate::event::ProposedEvent::create_token(insect, actor),
-                );
-                altered
-            })],
+            &[("unexplained Insect", &extra)],
         );
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
