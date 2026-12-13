@@ -2239,8 +2239,22 @@ fn with_recorded_host_v1(
 fn springheart_retargeted_bestow_v1(
     actor: PlayerId,
 ) -> (GameState, [ObjectId; 2], ObjectId, ObjectId, ObjectId) {
+    let (mut state, [first, second], giver, nantuko) =
+        retargeted_nantuko_v1(actor, "Llanowar Elves");
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [first, second], giver, nantuko, *copy)
+}
+
+fn retargeted_nantuko_v1(
+    actor: PlayerId,
+    first_name: &str,
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId) {
     let mut state = ready_v1(actor);
-    let first = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let first = put(&mut state, actor, first_name, Zone::Battlefield);
     let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
@@ -2282,7 +2296,7 @@ fn springheart_retargeted_bestow_v1(
             .stack
             .iter()
             .any(|item| item.source == nantuko && item.targets == [Target::Object(first)]),
-        "the Bestow spell is on the stack targeting the first Elves: {:#?}",
+        "the Bestow spell is on the stack targeting the original host: {:#?}",
         state.stack
     );
     let offered = next_v1(&mut state);
@@ -2329,12 +2343,7 @@ fn springheart_retargeted_bestow_v1(
         Some(second),
         "Misdirection moved the Bestow spell to the second Elves"
     );
-    springheart_landfall_v1(&mut state, actor, false);
-    let receipts = token_receipts_v1(&state);
-    let [(_, copy, _)] = receipts.as_slice() else {
-        panic!("one paid copy: {receipts:?}");
-    };
-    (state, [first, second], giver, nantuko, *copy)
+    (state, [first, second], giver, nantuko)
 }
 
 /// Lead's source ruling on 0d61d37a4 (PR #1173). The historical Bestow
@@ -5934,6 +5943,34 @@ fn kitchen_imp_madness_offer_v1(
     imp: ObjectId,
     black: bool,
 ) -> (u32, usize) {
+    kitchen_imp_offer_over_v1(game, actor, imp, black, None)
+}
+
+fn priority_over_landfall_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    trigger: crate::ids::StackItemId,
+) {
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.v4.stack_item_id == trigger)
+        },
+        |_, _| None,
+    );
+}
+
+fn kitchen_imp_offer_over_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    black: bool,
+    waiting: Option<crate::ids::StackItemId>,
+) -> (u32, usize) {
     let start = game.objects.get(imp).zone_change_count;
     assert_eq!(
         game.objects.get(imp).zone,
@@ -5944,7 +5981,11 @@ fn kitchen_imp_madness_offer_v1(
     add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
     let bounced_from = game.engine.event_history.len();
     activate_v1(game, bomb, 0, &[Target::Object(imp)]);
-    settle_choosing_v1(game, None);
+    if let Some(trigger) = waiting {
+        priority_over_landfall_v1(game, actor, trigger);
+    } else {
+        settle_choosing_v1(game, None);
+    }
     let live = game.objects.get(imp);
     let bounced = zone_changes_of_v1(game, imp, bounced_from);
     assert!(
@@ -5957,10 +5998,16 @@ fn kitchen_imp_madness_offer_v1(
     if black {
         add_mana_v1(game, actor, &[(ManaColor::B, 1)]);
     }
-    let looting = put(game, actor, "Faithless Looting", Zone::Hand);
-    add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+    // A discard on resolution leaves no stack payment naming the Imp.
+    let discard = if waiting.is_some() {
+        add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        put(game, actor, "Frantic Search", Zone::Hand)
+    } else {
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        put(game, actor, "Faithless Looting", Zone::Hand)
+    };
     let discarded_from = game.engine.event_history.len();
-    cast_v1(game, looting, &[]);
+    cast_v1(game, discard, &[]);
     let discarded = std::cell::Cell::new(false);
     run_until_v1(
         game,
@@ -5992,7 +6039,7 @@ fn kitchen_imp_madness_offer_v1(
             && game.stack.last().is_some_and(|item| {
                 item.kind == crate::state::StackItemKind::MadnessOffer && item.source == imp
             }),
-        "Looting's resolution discarded the Imp, Madness exiled it and its offer was issued: \
+        "the spell discarded the Imp, Madness exiled it and its offer was issued: \
          {offer:?}, the Imp {:?} at {exiled}, rows {moved:?}",
         live.zone
     );
@@ -6066,6 +6113,17 @@ fn unfunded_madness_attempt_v1(
     entry: Option<usize>,
     what: &str,
 ) -> (String, Option<(GameState, usize, u32)>) {
+    unfunded_madness_over_v1(state, actor, imp, entry, what, None)
+}
+
+fn unfunded_madness_over_v1(
+    state: &GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    entry: Option<usize>,
+    what: &str,
+    waiting: Option<crate::ids::StackItemId>,
+) -> (String, Option<(GameState, usize, u32)>) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
     let mut game = state.clone();
@@ -6073,7 +6131,8 @@ fn unfunded_madness_attempt_v1(
     let reached = std::cell::Cell::new(None::<(usize, u32)>);
     let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<String, String> {
-            let (exiled, offer_at) = kitchen_imp_madness_offer_v1(&mut game, actor, imp, false);
+            let (exiled, offer_at) =
+                kitchen_imp_offer_over_v1(&mut game, actor, imp, false, waiting);
             let player = &game.players[actor.index()];
             let land = player.battlefield.iter().any(|&id| {
                 crate::card_def::CARD_DEFS[usize::from(game.objects.get(id).card_def)]
@@ -19091,17 +19150,7 @@ fn stifle_arbor_landfall_v1(
     );
     let trigger = game.stack.last().unwrap().v4.stack_item_id;
     response(game);
-    run_until_v1(
-        game,
-        |state, decision| {
-            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
-                && state
-                    .stack
-                    .last()
-                    .is_some_and(|item| item.v4.stack_item_id == trigger)
-        },
-        |_, _| None,
-    );
+    priority_over_landfall_v1(game, actor, trigger);
     cast_stifle_v1(game, stifle, trigger);
     settle_choosing_v1(game, None);
     assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
@@ -19197,6 +19246,203 @@ fn flat_v9_round18d_eternal_countered_host_survives_madness_abort() {
             );
         }
         madness_b21_verdict_v1(&mut wrong, "R18d B21", actor, &Ok(post));
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn r19e_rollback_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    imp: ObjectId,
+    named: Option<(usize, u32)>,
+    (post, offer, exiled): (GameState, usize, u32),
+    finish: impl FnOnce(&mut GameState),
+) {
+    let (records, harvester) = madness_rollbacks_v1(&post, imp);
+    assert_eq!(harvester, 0);
+    let Some((before, generation)) = named else {
+        assert!(records.is_empty(), "an unrelated Imp has no reversal");
+        let mut game = post;
+        finish(&mut game);
+        verdict_v1(wrong, &format!("{label} unrelated"), &game, false);
+        return;
+    };
+    let proof = match records.as_slice() {
+        [(at, Zone::Graveyard, restored)] if *at >= offer && *restored == exiled + 2 => {
+            madness_rewinds_v1(
+                &post,
+                imp,
+                &[
+                    ("offer", offer, (Zone::Exile, exiled)),
+                    ("target", before, (Zone::Battlefield, generation)),
+                ],
+            )
+            .map(|()| format!("one reversal at {at}, both rewinds hold"))
+        }
+        _ => Err(format!("reversal rows {records:?}")),
+    };
+    madness_reading_verdict_v1(wrong, label, "one reversal and both rewinds", proof);
+
+    // Complete the pending counter, if any. Record its genuine verdict before
+    // checking single-row edits at the original position.
+    let finished = madness_continued_v1(&post, |game| {
+        finish(game);
+        Ok(())
+    });
+    madness_b21_verdict_v1(wrong, &format!("{label} B21"), PlayerId::P0, &finished);
+    let Ok(game) = finished else {
+        return;
+    };
+    verdict_v1(wrong, &format!("{label} finished"), &game, false);
+    let [(at, _, _)] = records.as_slice() else {
+        return;
+    };
+    let mut missing = game.clone();
+    let original = missing.engine.event_history.remove(*at);
+    verdict_v1(wrong, &format!("{label} missing"), &missing, true);
+    for (zone, extra) in [(Zone::Exile, 0), (Zone::Graveyard, 1)] {
+        let edited = with_history_row_v1(&game, *at, |row| {
+            let restored = &mut row["PaidCostCardCastAbortedV1"]["restored"];
+            restored["expected_zone"] = serde_json::to_value(zone).unwrap();
+            restored["expected_zone_change_count"] = (exiled + 2 + extra).into();
+        });
+        verdict_v1(wrong, &format!("{label} {zone:?} +{extra}"), &edited, true);
+    }
+    missing.engine.event_history.insert(*at, original).unwrap();
+    verdict_v1(wrong, &format!("{label} restored"), &missing, false);
+}
+
+#[test]
+fn flat_v9_round19e_eternal_madness_original_bestow_target() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let name = if named {
+            "Kitchen Imp"
+        } else {
+            "Llanowar Elves"
+        };
+        let (mut game, [first, second], giver, nantuko) = retargeted_nantuko_v1(actor, name);
+        let imp = if named {
+            first
+        } else {
+            put(&mut game, actor, "Kitchen Imp", Zone::Battlefield)
+        };
+        let at = game
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event, CommittedEvent::Targeted { target, .. } if *target == first
+                )
+            })
+            .expect("the original Bestow target");
+        let generation = game.objects.get(imp).zone_change_count;
+        let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        act_v1(&mut game, Action::PlayLand(arbor));
+        settle_choosing_v1(&mut game, None);
+        let receipts = token_receipts_v1(&game);
+        let [(_, copy, _)] = receipts.as_slice() else {
+            panic!("one paid copy: {receipts:?}");
+        };
+        giver_protection_v1(&mut game, giver, second, GIVER_GREEN_V1);
+        assert!(game.objects.get(nantuko).v4.attached_to.is_none());
+        reanimate_metamorph_copying_v1(&mut game, actor, *copy);
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        let label = format!("R19e original target names Imp={named}");
+        let (outcome, aborted) = unfunded_madness_attempt_v1(&game, actor, imp, None, &label);
+        madness_verdict_v1(&mut wrong, &label, &outcome);
+        r19e_rollback_v1(
+            &mut wrong,
+            &label,
+            imp,
+            named.then_some((at, generation)),
+            aborted.expect("the original host attempt reached its abort"),
+            |_| {},
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19e_eternal_madness_while_landfall_waits() {
+    use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let mut game = ready_v1(actor);
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        reanimate_metamorph_copying_v1(&mut game, actor, angler);
+        let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+        let host = if named { imp } else { angler };
+        let link = live_link_v1(&game, host);
+        bestow_nantuko_v1(&mut game, actor, host);
+        let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Hand);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        act_v1(&mut game, Action::PlayLand(arbor));
+        run_until_v1(
+            &mut game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && state.stack.last().is_some_and(|item| {
+                        item.kind == crate::state::StackItemKind::TriggeredAbility
+                            && item
+                                .v4
+                                .ability_source_contract
+                                .is_some_and(|c| c.attached_to == Some(link))
+                    })
+            },
+            |_, _| None,
+        );
+        let trigger = game.stack.last().unwrap().v4.stack_item_id;
+        let before = game.engine.event_history.len();
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        priority_over_landfall_v1(&mut game, actor, trigger);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+
+        let label = format!("R19e pending trigger names Imp={named}");
+        let (outcome, aborted) =
+            unfunded_madness_over_v1(&game, actor, imp, None, &label, Some(trigger));
+        madness_verdict_v1(&mut wrong, &label, &outcome);
+        r19e_rollback_v1(
+            &mut wrong,
+            &label,
+            imp,
+            named.then_some((before, link.zone_change_count)),
+            aborted.expect("the response reached its abort"),
+            |game| {
+                priority_over_landfall_v1(game, actor, trigger);
+                let after_abort = game.engine.event_history.len();
+                let stifle = put(game, actor, "Stifle", Zone::Hand);
+                add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+                cast_stifle_v1(game, stifle, trigger);
+                settle_choosing_v1(game, None);
+                assert!(game.engine.event_history[after_abort..].iter().any(|event| {
+                    matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::AbilityCountered {
+                            stack_item,
+                            kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                        } if *stack_item == trigger && producer.attached_to == Some(link)
+                    ))
+                }));
+            },
+        );
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
