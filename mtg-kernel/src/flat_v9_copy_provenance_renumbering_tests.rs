@@ -34164,6 +34164,130 @@ fn flat_v9_round19o_eternal_absorbing_man_takes_the_lattice_artifact() {
     r19o_absorbing_token_v1(true);
 }
 
+/// Three Steps Ahead leaves no token receipt. The first receiver sees
+/// the actual grant and the second sees plain Elves under a later Aegis.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r19p_borrowed_three_steps_v1(bird: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let (mut game, model) = if bird {
+        let mut game = ready_v1(actor);
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let model = r9_mockingbird_copying_v1(&mut game, actor, elves);
+        (game, model)
+    } else {
+        let (game, [model, _]) = r10d_saheeli_stone_v1(actor);
+        (game, model)
+    };
+    let (steps, token) = r9_three_steps_copying_v1(&mut game, actor, model);
+    let (_, targets) = r9_cast_marks_v1(&game, steps);
+    assert_eq!(targets.len(), 1);
+    let (target, named) = targets[0];
+    assert_eq!(named, model);
+    let own = capture(&game, token).unwrap();
+    assert_eq!(own.mods.added_artifact, !bird);
+    assert_eq!(own.mods.creature_grant_v1.is_empty(), !bird);
+    assert_eq!(bird_granted_v1(&game, token), bird);
+    let first = reanimate_metamorph_copying_v1(&mut game, actor, token);
+    let start = game.engine.event_history.len();
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Llanowar Elves");
+    let exile = start
+        + game.engine.event_history[start..]
+            .iter()
+            .position(|row| {
+                matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+            })
+            .expect("the other Elves were exiled");
+    let exposed = capture(&game, token).unwrap();
+    assert_eq!(exposed.card_def, own.card_def);
+    assert!(exposed.mods.is_empty());
+    let captured = reanimated_v1(&game, actor, token);
+    let removed = captured.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |s| {
+            disenchant_aegis_v1(s, actor, aegis);
+            assert_eq!(capture(s, token).unwrap(), own);
+            Ok(())
+        })
+    });
+    let departed = captured
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| r12a_cast_down_v1(s, actor, token));
+    let mut wrong = Vec::new();
+    for (stage, result) in [
+        ("equipped", &captured),
+        ("removed", &removed),
+        ("departed", &departed),
+    ] {
+        let label = format!("R19p {stage} bird={bird}");
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[
+                ("missing exile", &|s| r9_unrelated_row_v1(s, exile)),
+                ("missing original target", &|s| {
+                    r9_unrelated_row_v1(s, target)
+                }),
+            ],
+        );
+        let Ok(s) = result else { continue };
+        let rows: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .filter_map(|(at, row)| {
+                let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    JournalV1::MetamorphCopied { entrant, copy, .. }
+                        if copy.copied.source == token =>
+                    {
+                        Some((at, entrant.source, copy.values.as_ref()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let [(prior, original, Some(copied)), (later, _, None)] = rows.as_slice() else {
+            panic!("expected the grant and then plain Elves")
+        };
+        assert_eq!(*original, first);
+        assert_eq!(*copied, &own);
+        assert!(*prior < exile && exile < *later);
+        let altered = with_history_row_v1(s, *prior, |row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                serde_json::Value::Null;
+        });
+        verdict_v1(&mut wrong, &format!("{label} before exile"), &altered, true);
+        let restored = with_history_row_v1(&altered, *prior, |row| {
+            *row = serde_json::to_value(&s.engine.event_history[*prior]).unwrap();
+        });
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, s)
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19p_popular_three_steps_artifact_before_and_under_an_equal_borrow() {
+    r19p_borrowed_three_steps_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19p_popular_three_steps_bird_before_and_under_an_equal_borrow() {
+    r19p_borrowed_three_steps_v1(true);
+}
+
 #[test]
 fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
     physical_donor_prototype_v1(false);
