@@ -9101,9 +9101,20 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
 }
 
 /// The receiver observed the artifact token before either overlay. Validate
-/// that observation independently of which layer an expiring effect restores.
+/// its original definition after the last of those effects expires.
 #[test]
 fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
+    captured_before_aegis_and_saheeli_v1(false);
+}
+
+/// A distinct creature stays visible until cleanup. Restoring the earlier
+/// Tyrant prematurely would go unnoticed if Saheeli also copied a Tyrant.
+#[test]
+fn flat_v9_round19b_eternal_vaultborn_keeps_later_model_until_cleanup() {
+    captured_before_aegis_and_saheeli_v1(true);
+}
+
+fn captured_before_aegis_and_saheeli_v1(distinct_model: bool) {
     let actor = PlayerId::P0;
     let (mut game, token) = vaultborn_token_v1(actor, actor);
     let host = live_link_v1(&game, token);
@@ -9142,6 +9153,14 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
     cast_v1(&mut game, spell, &[Target::Object(tyrant)]);
     settle_choosing_v1(&mut game, None);
     assert_eq!(game.objects.get(tyrant).zone, Zone::Battlefield);
+    let model = if distinct_model {
+        put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+    } else {
+        tyrant
+    };
+    let applied = game.objects.get(model).card_def;
+    assert_eq!(applied != original, distinct_model);
+    assert_ne!(borrowed, applied);
     let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
     add_mana_v1(
         &mut game,
@@ -9150,7 +9169,9 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
     );
     cast_v1(&mut game, saheeli, &[]);
     settle_choosing_v1(&mut game, None);
-    saheeli_copy_v1(&mut game, saheeli, token, tyrant);
+    saheeli_copy_v1(&mut game, saheeli, token, model);
+    assert!(crate::standard_cards_v1::active_aegis_copy(&game, token));
+    assert_eq!(game.objects.get(token).card_def, applied);
     let saved = |s: &GameState| {
         s.eternal_v1
             .as_ref()
@@ -9169,28 +9190,34 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
         settle_choosing_v1(state, None);
         assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
         assert!(!crate::standard_cards_v1::active_aegis_copy(state, token));
-        assert!(saved(state).is_some());
+        assert_eq!(saved(state), Some(original));
+        assert_eq!(state.objects.get(token).card_def, applied);
         Ok(())
     });
     let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|s| {
         continued_v1(s, |state| {
-            let turn = state.turn;
+            assert_eq!(state.active_player, actor);
             run_until_v1(
                 state,
-                |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                |s, d| {
+                    s.active_player == actor.opponent() && s.step == Step::Main1 && idle_v1(s, d)
+                },
                 |_, _| None,
             );
             assert_eq!(saved(state), None);
+            assert_eq!(state.objects.get(token).card_def, original);
             Ok(())
         })
     });
     let mut wrong = Vec::new();
     let covered = Ok(game);
-    for (label, result) in [
-        ("R18h covered", &covered),
-        ("R18h Aegis removed", &removed),
-        ("R18h cleaned", &cleaned),
+    let round = if distinct_model { "R19b" } else { "R18h" };
+    for (stage, result) in [
+        ("covered", &covered),
+        ("Aegis removed", &removed),
+        ("cleaned", &cleaned),
     ] {
+        let label = &format!("{round} {stage}");
         finished_verdicts_v1(
             &mut wrong,
             label,
@@ -9213,9 +9240,8 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
         let Ok(state) = result else { continue };
         assert_eq!(live_link_v1(state, token), host);
         assert_eq!(state.objects.get(receiver).card_def, original);
-        // If the writer retains or restores the borrowed layer, it owes
-        // the actual exile. A writer that unwinds it need not retain it.
-        if saved(state).unwrap_or(state.objects.get(token).card_def) == borrowed {
+        if crate::standard_cards_v1::active_aegis_copy(state, token) {
+            assert_eq!(saved(state), Some(borrowed));
             let missing = r9_unrelated_row_v1(state, exile);
             verdict_v1(
                 &mut wrong,
@@ -9226,7 +9252,41 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
             let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
             let restored = with_history_row_v1(&missing, exile, |x| *x = row);
             verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            continue;
         }
+        // Once that Aegis is gone, its borrow is neither a saved lower
+        // layer nor the result of cleanup. Only change the definition.
+        let set_underlying = |s: &mut GameState, def| {
+            if let Some(saved) = s
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .c8b
+                .saheeli_copies
+                .iter_mut()
+                .find(|row| row.host == host)
+            {
+                saved.card_def = def;
+            } else {
+                s.objects.get_mut(token).card_def = def;
+            }
+        };
+        let mut changed = state.clone();
+        set_underlying(&mut changed, borrowed);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} expired borrow"),
+            &changed,
+            true,
+        );
+        set_underlying(&mut changed, original);
+        assert_eq!(changed, *state);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} underlying restored"),
+            &changed,
+            false,
+        );
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
