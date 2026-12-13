@@ -48844,6 +48844,125 @@ fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_the_same_land() {
     capture_after_stage_v1(true);
 }
 
+/// The graveyard model is never a target in the public journal. Its owner
+/// and the two live copy records are still known.
+fn capture_after_woodland_v1(same: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+    let link = live_link_v1(&game, host);
+    let stone = game.objects.get(host).card_def;
+    let land = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
+    let name = if same {
+        "Shifting Woodland"
+    } else {
+        "Myr Enforcer"
+    };
+    let model = put(&mut game, actor, name, Zone::Graveyard);
+    for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
+        put(&mut game, actor, filler, Zone::Graveyard);
+    }
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    cover_with_model_v1(&mut game, actor, host, land);
+    assert!(capture(&game, host).unwrap().mods.added_artifact);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(model)]);
+    settle_choosing_v1(&mut game, None);
+    let shown = capture(&game, host).unwrap();
+    assert_eq!(shown.card_def, game.objects.get(model).card_def);
+    assert_eq!(game.objects.get(model).zone, Zone::Graveyard);
+    assert!(shown.mods.is_empty());
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .woodland_copies
+        .contains(&link));
+
+    let copied = reanimated_v1(&game, actor, host);
+    let cleaned = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| continued_v1(s, r20d_next_upkeep_v1));
+    let departed = copied.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |g| {
+            disenchant_aegis_v1(g, actor, host);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (when, result) in [
+        ("copied", &copied),
+        ("cleaned", &cleaned),
+        ("departed", &departed),
+    ] {
+        let label = format!("R19bm {when} same={same}");
+        let opposing = |s: &GameState| r12a_owned_by_v1(s, model, actor.opponent());
+        let no_expiry = |s: &GameState| {
+            let mut edit = s.clone();
+            edit.eternal_v1
+                .as_mut()
+                .unwrap()
+                .c5c
+                .woodland_copies
+                .retain(|l| *l != link);
+            assert_ne!(&edit, s);
+            edit
+        };
+        let no_record = |s: &GameState| {
+            let mut edit = s.clone();
+            edit.eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .copies
+                .retain(|record| record.host != link);
+            assert_ne!(&edit, s);
+            edit
+        };
+        let mut edits: Vec<GameEditV1<'_>> = vec![("opposing model", &opposing)];
+        if when == "copied" {
+            edits.push(("missing expiry", &no_expiry));
+            edits.push(("missing copy", &no_record));
+        }
+        finished_verdicts_v1(&mut wrong, &label, result, &edits);
+        if let Ok(done) = result {
+            let receiver = golem_recipient_v1(done, host, false);
+            assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
+            if when == "cleaned" {
+                assert_eq!(done.objects.get(host).card_def, stone);
+                assert!(!done
+                    .eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .c5c
+                    .woodland_copies
+                    .contains(&link));
+            }
+            let restored = r12a_owned_by_v1(&opposing(done), model, actor);
+            assert_eq!(&restored, done);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bm_eternal_woodland_over_saheeli_copies_a_creature() {
+    capture_after_woodland_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bm_eternal_woodland_over_saheeli_copies_the_same_land() {
+    capture_after_woodland_v1(true);
+}
+
 /// The permanent copy hides the temporary Artifact grant or the raw prototype.
 /// The payment can have the same printing as the prototyped host.
 fn capture_after_curie_v1(same: bool) {
