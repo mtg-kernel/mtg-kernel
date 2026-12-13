@@ -6487,7 +6487,9 @@ fn prepare_copy_cast_v1(
 /// - `spell`'s latest published cast before `at` lies before `after`, and
 ///   `at` is that incarnation's departure: its move off the stack at that
 ///   cast's stack generation, or a Prepare copy's cessation naming that
-///   cast's identity (`PrepareCopyCeasedV1`).
+///   cast's identity (`PrepareCopyCeasedV1`). Round 17a (rulings
+///   1829-1838): every target row between naming `spell` names that
+///   generation (`lower_departure_v1`).
 /// - The latest `Targeted` row after `after` and before `at` naming exactly
 ///   that incarnation for an item that is no published cast's (an
 ///   ability's) can follow the cycling discard of a Decree of Silence
@@ -6514,8 +6516,9 @@ fn prepare_copy_cast_v1(
 ///   except a spell from below the trigger, removed, never onto the
 ///   battlefield, by its exact cast before the target row and departure:
 ///   with a response still open, or with none, under its own cycled Decree
-///   of Silence's counter after the target row
-///   (`completed_counter_responses_v1`).
+///   of Silence's counter after the target row, or, round 17a (rulings
+///   1829-1838), a Spellstutter Sprite's, cast or put from a hand
+///   (`completed_counter_responses_v1`, `removed_from_below_v1`).
 /// - A later departure shows nothing by itself (round 13g, rulings
 ///   1620-1629). The trigger stays on the stack and can still counter after
 ///   a permanent leaves, the Sprite included: on resolution the engine
@@ -6545,8 +6548,8 @@ fn countered_below_evidence_v1(
     copies: &EntryCopiesV1,
 ) -> Option<()> {
     // Round 15l (rulings 1750-1761): the departure and the counter's target
-    // row, shared with the proof that `completed_spells_between_v1` reads
-    // (`cast_countered_below_v1`).
+    // row, shared with the removal step both response windows read
+    // (`removed_from_below_v1`).
     let (targeted, targeting_controller) = lower_counter_target_v1(state, after, at, spell)?;
     if cycled_decree_before_v1(state, after, targeted, targeting_controller) {
         return completed_counter_responses_v1(state, targeted, at, None);
@@ -6573,9 +6576,10 @@ fn countered_below_evidence_v1(
 /// (`sprite_entry_row_v1`), on the battlefield there, no step boundary from
 /// it to the target row, and every response to the trigger complete before
 /// `at` (`completed_counter_responses_v1`). Returns the entry, the Sprite,
-/// the zone it entered from and its controller before the move. Shared
-/// with `cast_countered_below_v1` (round 16j of PR #1173, rulings
-/// 1780-1787).
+/// the zone it entered from and its controller before the move. The outer
+/// proof only: inside a response window a Sprite removing a spell from
+/// below is bound without re-entering a scan (`removing_sprite_entry_v1`,
+/// round 17a of PR #1173, rulings 1829-1838).
 fn sprite_counter_entry_v1(
     state: &GameState,
     after: usize,
@@ -6610,8 +6614,8 @@ fn sprite_counter_entry_v1(
 /// published cast before that entry (and before the departure at `at`)
 /// after the row `after`, by `targeting_controller`, to the stack
 /// generation it entered from, of the checked printing Spellstutter Sprite.
-/// Shared with `cast_countered_below_v1` (round 16j of PR #1173, rulings
-/// 1780-1787).
+/// Shared with `removing_sprite_entry_v1` (rounds 16j and 17a of PR #1173,
+/// rulings 1780-1787 and 1829-1838).
 fn sprite_cast_entry_v1(
     state: &GameState,
     (after, at): (usize, usize),
@@ -6647,8 +6651,14 @@ fn sprite_cast_entry_v1(
 /// at that cast's stack generation, or a Prepare copy's cessation naming
 /// that cast's identity (`PrepareCopyCeasedV1`). Read by history position
 /// and exact incarnation, never by identity number. The first check of
-/// `countered_below_v1`, shared with `lower_removed_v1` (round 15l of PR
-/// #1173, rulings 1750-1761).
+/// `countered_below_v1`, shared with `removed_from_below_v1` (round 15l of
+/// PR #1173, rulings 1750-1761).
+///
+/// Round 17a (rulings 1829-1838): from `after` to `at` that incarnation is
+/// on the stack at that generation, so every `Targeted` row there naming
+/// `spell` names that generation, an open response's included (Force of
+/// Will's). Any other contradicts the history. Only rows naming `spell`
+/// are read.
 fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> Option<u32> {
     let history = &state.engine.event_history;
     let (cast_at, receipt) = history
@@ -6676,7 +6686,16 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
         }
         _ => false,
     };
-    (cast_at < after && departs).then_some(receipt.stack_zone_change_count)
+    let generation = receipt.stack_zone_change_count;
+    let bound = (after + 1..at).all(|i| match history.get(i) {
+        Some(CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            ..
+        }) if *target == spell => *target_zone_change_count == generation,
+        _ => true,
+    });
+    (cast_at < after && departs && bound).then_some(generation)
 }
 
 /// The counter trigger's target row for the departure of `spell` at the
@@ -6686,7 +6705,7 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
 /// response's own target row names something else), with the counter
 /// trigger's identity (`counter_trigger_identity_v1`) and no step boundary
 /// from it to `at`. The non-recursive part of `countered_below_v1`, shared
-/// with `cast_countered_below_v1` (round 15l of PR #1173, rulings
+/// with `removed_from_below_v1` (round 15l of PR #1173, rulings
 /// 1750-1761).
 fn lower_counter_target_v1(
     state: &GameState,
@@ -6725,67 +6744,120 @@ fn lower_counter_target_v1(
     .then_some((targeted, targeting_controller))
 }
 
-/// Whether a counter cast or cycled after the row `after` explains the
-/// departure of `spell` at the row `at`, read as `countered_below_v1` reads
-/// it but never through a return. From the counter trigger's target row
-/// (`lower_counter_target_v1`):
-/// - Round 15l of PR #1173 (rulings 1750-1761): the cycling discard of a
-///   Decree of Silence before it (`cycled_decree_before_v1`), every
-///   response to that trigger complete before `at`
-///   (`completed_counter_responses_v1`). Exactly the cycling route.
-/// - Round 16j (rulings 1780-1787), with no such discard: a Spellstutter
-///   Sprite's entry, with every response complete
-///   (`sprite_counter_entry_v1`), from the stack by its own checked cast
-///   after `after` under the target row's controller at the generation it
-///   entered from (`sprite_cast_entry_v1`). A Sprite no cast put there
-///   (Aether Vial, Flash) or returned from a graveyard shows nothing here:
-///   its controller needs the return inference
-///   (`sprite_returned_under_v1`), which reads this proof, so it is never
-///   invoked.
-///
-/// The response scan re-enters neither proof, so nothing recurses.
-fn cast_countered_below_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> bool {
-    let Some((targeted, controller)) = lower_counter_target_v1(state, after, at, spell) else {
-        return false;
-    };
-    if cycled_decree_before_v1(state, after, targeted, controller) {
-        return completed_counter_responses_v1(state, targeted, at, None).is_some();
-    }
-    sprite_counter_entry_v1(state, after, (targeted, controller), at, spell).is_some_and(
-        |(entered, sprite, from, _)| {
-            from == Zone::Stack
-                && sprite_cast_entry_v1(state, (after, at), entered, sprite, controller).is_some()
-        },
-    )
-}
-
 /// Whether the row `at`, the departure from the stack of `spell`, cast
-/// before the entry `from` onto the battlefield, is explained while that
-/// entering Aura's trigger waits to return the Sprite (round 15l of PR
-/// #1173, rulings 1750-1761). From below the trigger, `spell` cannot have
-/// resolved, so something removed it:
-/// - With a spell cast after `from` still on the stack (`responding`): its
-///   latest published cast before `at` lies before `from` and `at` is that
-///   incarnation's departure (`lower_departure_v1`). The open responses
-///   are still read exactly and must complete before the return
-///   (`completed_spells_between_v1`).
-/// - With none: a cycled Decree of Silence's counter, or round 16j
-///   (rulings 1780-1787) a cast Spellstutter Sprite's
-///   (`cast_countered_below_v1`). A returned or uncast Sprite's route of
-///   `countered_below_v1` reads this controller proof, so it is never
-///   invoked from here.
-fn lower_removed_v1(
+/// before the row `start` that opened a response window, is explained as a
+/// removal from below (rounds 15l, 16a, 16j and 17a of PR #1173, rulings
+/// 1750-1761, 1770-1779, 1780-1787 and 1829-1838). From below, `spell`
+/// cannot have resolved, so something removed it. One step shared by both
+/// waiting intervals, each a single history-ordered scan that calls it at
+/// each such departure: the counter trigger's window
+/// (`completed_counter_responses_v1`) and the responding Aura's
+/// (`completed_spells_between_v1`).
+/// - Always its exact cast before `start` and its departure at that
+///   generation, every target row between naming that incarnation
+///   (`lower_departure_v1`).
+/// - With a spell cast after `start` still on the stack (`responding`),
+///   that is enough: the caller's scan still requires that spell to finish.
+/// - With none, its own counter trigger's target row after `start`
+///   (`lower_counter_target_v1`: exact incarnation, the trigger's identity,
+///   no step boundary), after either the cycling discard of a Decree of
+///   Silence (`cycled_decree_before_v1`, read exclusively as
+///   `countered_below_v1` reads it) or a Spellstutter Sprite's entry
+///   (`removing_sprite_entry_v1`).
+///
+/// Every response to that counter is a spell cast after `start`, and none
+/// is open at `at`, so the caller's scan has already seen each finish. No
+/// scan is re-entered and no return is inferred, so nothing recurses and
+/// the work per departure is bounded by the window.
+fn removed_from_below_v1(
     state: &GameState,
-    from: usize,
+    start: usize,
     at: usize,
     spell: ObjectId,
     responding: bool,
 ) -> bool {
     if responding {
-        lower_departure_v1(state, from, at, spell).is_some()
-    } else {
-        cast_countered_below_v1(state, from, at, spell)
+        return lower_departure_v1(state, start, at, spell).is_some();
     }
+    let Some((targeted, controller)) = lower_counter_target_v1(state, start, at, spell) else {
+        return false;
+    };
+    cycled_decree_before_v1(state, start, targeted, controller)
+        || removing_sprite_entry_v1(state, start, (targeted, controller), at, spell)
+}
+
+/// Whether a Spellstutter Sprite's entry after the row `start` supplies the
+/// counter trigger whose target row `targeted`, under `controller`, names
+/// `spell`, from below, departing at the row `at` (`removed_from_below_v1`;
+/// rounds 16j and 17a of PR #1173, rulings 1780-1787 and 1829-1838):
+/// - Its entry (`sprite_entry_row_v1`), on the battlefield there, with no
+///   step boundary from it to the target row, and under the target row's
+///   controller before the move.
+/// - Delivered from the stack by its own checked cast after `start`, by
+///   that controller, at the generation it entered from
+///   (`sprite_cast_entry_v1`); or from that controller's own hand with no
+///   cast (Aether Vial, Flash, Show and Tell), not a token, an incarnation
+///   named Spellstutter Sprite there. Both settle its controller: a spell
+///   resolves under its caster, and a card put from a hand enters under
+///   that hand's player. A return from a graveyard or any other origin
+///   refuses: its controller needs the return inference
+///   (`sprite_returned_under_v1`), which is never invoked here.
+/// - Every target row naming that Sprite from its target row to `at`
+///   names the incarnation it then had, as `completed_counter_responses_v1`
+///   reads the outer Sprite.
+fn removing_sprite_entry_v1(
+    state: &GameState,
+    start: usize,
+    (targeted, controller): (usize, PlayerId),
+    at: usize,
+    spell: ObjectId,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some(entered) = sprite_entry_row_v1(state, start, targeted, spell, controller) else {
+        return false;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object,
+        from,
+        to: Zone::Battlefield,
+        controller_before,
+    }) = history.get(entered)
+    else {
+        return false;
+    };
+    let sprite = *object;
+    if *controller_before != controller
+        || !matches!(
+            zone_and_zcc_at(state, sprite, entered),
+            Some((Zone::Battlefield, _))
+        )
+        || history[entered..targeted].iter().any(is_step_boundary)
+    {
+        return false;
+    }
+    let delivered = match from {
+        Zone::Stack => {
+            sprite_cast_entry_v1(state, (start, at), entered, sprite, controller).is_some()
+        }
+        Zone::Hand => {
+            state
+                .objects
+                .try_get(sprite)
+                .is_some_and(|card| !card.v4.is_token && card.owner == controller)
+                && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered)
+        }
+        _ => false,
+    };
+    delivered
+        && (targeted + 1..at).all(|i| match history.get(i) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                ..
+            }) if *target == sprite => zone_and_zcc_before(state, sprite, i)
+                .is_some_and(|(_, generation)| generation == *target_zone_change_count),
+            _ => true,
+        })
 }
 
 /// Cycling Decree of Silence discards the card as a cost and queues
@@ -6839,22 +6911,17 @@ fn completed_counter_responses_v1(
     let history = &state.engine.event_history;
     // Round 16a (rulings 1770-1779): a spell from below the trigger leaving
     // the stack at `i` before it resolves. It cannot have resolved, so it was
-    // removed: its latest published cast lies before the target row and `i`
-    // is that incarnation's departure (`lower_departure_v1`). With a
+    // removed (`removed_from_below_v1`): its latest published cast lies
+    // before the target row and `i` is that incarnation's departure. With a
     // response still open that is enough; the response must still finish.
-    // With none open it needs its own counter, a cycled Decree of Silence's
-    // trigger aimed at exactly that incarnation after the target row
-    // (`lower_counter_target_v1`, `cycled_decree_before_v1`). Every response
-    // to that trigger is cast after the target row too, so this scan has
-    // already seen them finish; no proof is re-entered.
+    // With none open it needs its own counter aimed at exactly that
+    // incarnation after the target row: a cycled Decree of Silence's
+    // trigger or, round 17a (rulings 1829-1838), a Spellstutter Sprite's,
+    // cast or put from a hand. Every response to that counter is cast after
+    // the target row too, so this scan has already seen them finish; no
+    // proof or scan is re-entered.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
-        if responding {
-            lower_departure_v1(state, targeted, i, spell).is_some()
-        } else {
-            lower_counter_target_v1(state, targeted, i, spell).is_some_and(
-                |(decree, controller)| cycled_decree_before_v1(state, targeted, decree, controller),
-            )
-        }
+        removed_from_below_v1(state, targeted, i, spell, responding)
     };
     // Responses to the trigger: spells cast after its target row, each
     // with its cast identity and stack generation once published, still on
@@ -7088,9 +7155,9 @@ fn counter_trigger_identity_v1(
 ///   that completed before the return (`completed_spells_between_v1`, round
 ///   15a of PR #1173, rulings 1689-1696: a response to the Aura's trigger;
 ///   round 15j: such a creature's entry completes it; round 15l, rulings
-///   1750-1761: or is a spell from below removed there, `lower_removed_v1`,
-///   which never reads this proof). A later Aura's entry
-///   is never passed, so an earlier Aura is never read past it.
+///   1750-1761: or is a spell from below removed there,
+///   `removed_from_below_v1`, which never reads this proof). A later Aura's
+///   entry is never passed, so an earlier Aura is never read past it.
 ///   The Aura's checked published cast is after `after`
 ///   (`necromancy_response_v1`), with no step boundary from it to the entry,
 ///   and that Aura can explain this return
@@ -7191,15 +7258,17 @@ fn sprite_returned_under_v1(
 ///
 /// A spell cast before `from` leaving the stack is not read as a response.
 /// Round 15l (rulings 1750-1761): from below the waiting trigger it cannot
-/// have resolved, so it departs only as removed (`lower_removed_v1`), never
-/// onto the battlefield: by its exact cast and departure while a response
-/// is open, or with none open by a cycled Decree of Silence's counter or,
-/// round 16j (rulings 1780-1787), a cast Spellstutter Sprite's
-/// (`cast_countered_below_v1`).
+/// have resolved, so it departs only as removed, never onto the
+/// battlefield (`removed_from_below_v1`): by its exact cast and departure
+/// while a response is open, or with none open by a cycled Decree of
+/// Silence's counter or, round 16j (rulings 1780-1787), a cast Spellstutter
+/// Sprite's, or, round 17a (rulings 1829-1838), one put from a hand.
 ///
 /// An unrelated creature from hand (for example, Aether Vial) contributes
-/// no cast or return. Other crossings, including a possible return by
-/// Karmic Guide or another Aura, and unfinished responses still refuse.
+/// no cast or return. Round 17a: Goblin Welder too, whose only return is
+/// its own activated ability (`unrelated_creature_entry_v1`). Other
+/// crossings, including a possible return by Karmic Guide or another Aura,
+/// a published activation, and unfinished responses still refuse.
 fn completed_spells_between_v1(
     state: &GameState,
     copies: &EntryCopiesV1,
@@ -7242,7 +7311,7 @@ fn completed_spells_between_v1(
                     // Round 15l: a spell from below, removed while the
                     // trigger waits.
                     if *left_for == Zone::Battlefield
-                        || !lower_removed_v1(state, from, i, *object, !open.is_empty())
+                        || !removed_from_below_v1(state, from, i, *object, !open.is_empty())
                     {
                         return false;
                     }
@@ -7265,7 +7334,7 @@ fn completed_spells_between_v1(
                     // identity.
                     let responding = !open.is_empty();
                     if !prepare_copy_cast_v1(state, i, *stack_item_id)
-                        .is_some_and(|copy| lower_removed_v1(state, from, i, copy, responding))
+                        .is_some_and(|copy| removed_from_below_v1(state, from, i, copy, responding))
                     {
                         return false;
                     }
@@ -7292,6 +7361,12 @@ fn completed_spells_between_v1(
 /// has no cast to consume. Check its owner and incarnation without guessing
 /// which ability put it there. Check both routes for competing returners,
 /// including the actual definition of a creature that copied on entry.
+///
+/// Round 17a of PR #1173 (rulings 1829-1838): a creature whose only
+/// registered return is its own activated ability (Goblin Welder) returns
+/// nothing by entering. Activating it publishes the ability
+/// (`record_activated_ability`), a row every caller's scan reads as a
+/// crossing. Any other registered route is a possible competing return.
 fn unrelated_creature_entry_v1(state: &GameState, copies: &EntryCopiesV1, at: usize) -> bool {
     let history = &state.engine.event_history;
     let Some(event) = history.get(at) else {
@@ -7362,7 +7437,15 @@ fn unrelated_creature_entry_v1(state: &GameState, copies: &EntryCopiesV1, at: us
         .get(usize::from(printing))
         .is_some_and(|definition| definition.has_type(crate::card_def::CardType::Creature))
         && !unpublished_entry_return_v1(printing)
-        && registered_route(printing).is_none()
+        && registered_route(printing).is_none_or(|route| {
+            matches!(
+                route,
+                Route::ResolvingAbility {
+                    kind: StackItemKind::ActivatedAbility,
+                    ..
+                }
+            )
+        })
         && copies.entered_as(state, *object, at, None).is_some()
         && response_entry_v1(state, copies, event, at).is_none()
 }
