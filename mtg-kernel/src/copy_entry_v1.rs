@@ -3961,12 +3961,73 @@ fn second_etali_cast_possible_v1(
     first: &crate::cast_identity_v1::ReceiptV1,
     next: &crate::cast_identity_v1::ReceiptV1,
 ) -> bool {
-    first.origin_zone == Zone::Exile
-        && next.origin_zone == Zone::Exile
-        && next.controller == first.controller
-        && next.owner != first.owner
-        && zone_and_zcc_before(state, next.spell, at)
-            == Some((Zone::Exile, next.origin_zone_change_count))
+    if first.origin_zone != Zone::Exile
+        || next.origin_zone != Zone::Exile
+        || next.controller != first.controller
+        || next.owner == first.owner
+        || zone_and_zcc_before(state, next.spell, at)
+            != Some((Zone::Exile, next.origin_zone_change_count))
+    {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let hit = |cast: &crate::cast_identity_v1::ReceiptV1| {
+        let i = history[..at].iter().rposition(|row| {
+            matches!(row,
+                CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Exile, .. }
+                if *object == cast.spell
+            )
+        })?;
+        (zone_and_zcc_at(state, cast.spell, i)
+            == Some((Zone::Exile, cast.origin_zone_change_count)))
+        .then_some(i)
+    };
+    let (Some(a), Some(b)) = (hit(first), hit(next)) else {
+        return false;
+    };
+    // Either spell can be chosen first. Both library scans finish before
+    // the first cast starts. Only the second library can supply extra lands
+    // between the two hits. A cast can itself cause zone changes as it pays.
+    let (start, end, owner) = if a < b {
+        (a, b, next.owner)
+    } else {
+        (b, a, first.owner)
+    };
+    for (i, row) in history[..at].iter().enumerate().skip(start + 1) {
+        if aegis_step_crossed_v1(row) {
+            return false;
+        }
+        match row {
+            CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCopyCreatedV1 { .. }
+            | CommittedEvent::PrepareCopyCeasedV1 { .. }
+            | CommittedEvent::SpellCopyCeasedV1 { .. }
+            | CommittedEvent::ZoneChange {
+                from: Zone::Stack, ..
+            } => return false,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Library,
+                to: Zone::Exile,
+                ..
+            } if i < end => {
+                let land = physical_printing_v1(state, *object)
+                    .and_then(|id| CARD_DEFS.get(usize::from(id)))
+                    .is_none_or(|def| def.types.contains(&crate::card_def::CardType::Land));
+                if !land
+                    || state
+                        .objects
+                        .try_get(*object)
+                        .is_none_or(|o| o.owner != owner)
+                {
+                    return false;
+                }
+            }
+            CommittedEvent::ZoneChange { .. } if i < end => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A later incarnation of the printed Aegis can be under several copies.
