@@ -3103,6 +3103,43 @@ fn aegis_step_crossed_v1(row: &CommittedEvent) -> bool {
         )
 }
 
+/// The permanent whose departure returned the Aegis must be a possible
+/// payment by this caster. A sacrifice is logged before that exact move.
+/// Keep other destinations open to replacements and other kinds of cost.
+fn aegis_return_cost_v1(state: &GameState, departure: usize, publication: usize) -> bool {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(publication) else {
+        return true;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Battlefield,
+        to: destination @ (Zone::Hand | Zone::Graveyard),
+        controller_before,
+    }) = history.get(departure)
+    else {
+        return true;
+    };
+    if receipt.controller != *controller_before {
+        return false;
+    }
+    if *destination == Zone::Hand {
+        return true;
+    }
+    for row in history[..departure].iter().rev() {
+        match row {
+            CommittedEvent::ZoneChange { object: moved, .. } if moved == object => break,
+            CommittedEvent::Sacrificed {
+                object: paid,
+                controller_before: payer,
+                ..
+            } if paid == object => return payer == controller_before,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Bargaining away a source can return the Equipment during payment.
 /// Otherwise a child can be announced while a parent is still resolving.
 /// In either case a spell may be below the trigger despite being published
@@ -3128,7 +3165,12 @@ fn aegis_deferral_possible_v1(
                 CommittedEvent::ZoneChange {
                     from: Zone::Battlefield,
                     ..
-                } => return true,
+                } => {
+                    if aegis_return_cost_v1(state, at, publication) {
+                        return true;
+                    }
+                    payment = false;
+                }
                 CommittedEvent::ZoneChange {
                     from: Zone::Exile,
                     to: Zone::Battlefield | Zone::Exile,
