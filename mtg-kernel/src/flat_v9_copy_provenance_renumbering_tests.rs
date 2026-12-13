@@ -9266,6 +9266,132 @@ fn flat_v9_round16g_eternal_nantuko_copies_aegis_definition() {
 }
 
 #[test]
+fn flat_v9_round16h_eternal_aegis_over_saheelis_stone() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let stone = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+        let original = game.objects.get(stone).card_def;
+        let link = live_link_v1(&game, stone);
+        let model = if prototype {
+            r12a_golem_v1(&mut game, actor, true)
+        } else {
+            put(&mut game, actor, "Llanowar Elves", Zone::Battlefield)
+        };
+        let underlying = game.objects.get(model).card_def;
+        let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        add_mana_v1(
+            &mut game,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+        );
+        cast_v1(&mut game, saheeli, &[]);
+        settle_choosing_v1(&mut game, None);
+        saheeli_copy_v1(&mut game, saheeli, stone, model);
+        assert_eq!(is_prototyped_permanent(&game, stone), prototype);
+
+        let imp = put(
+            &mut game,
+            actor.opponent(),
+            "Kitchen Imp",
+            Zone::Battlefield,
+        );
+        let borrowed = game.objects.get(imp).card_def;
+        assert_eq!(
+            madness_aegis_layer_v1(&mut game, actor, stone, imp),
+            "played to idle"
+        );
+        assert_eq!(game.objects.get(stone).card_def, borrowed);
+        assert_eq!(live_link_v1(&game, stone), link);
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
+            .unwrap();
+        let exile = game.engine.event_history.iter().position(|row| matches!(row,
+            CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..} if *object == imp
+        )).expect("Aegis exiled Kitchen Imp");
+        let equipped = reanimated_v1(&game, actor, stone);
+        let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(stone).card_def, underlying);
+                assert_eq!(is_prototyped_permanent(state, stone), prototype);
+                Ok(())
+            })
+        });
+        let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let turn = state.turn;
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        state.turn > turn && state.step == Step::Main1 && idle_v1(state, decision)
+                    },
+                    |_, _| None,
+                );
+                assert_eq!(state.objects.get(stone).card_def, original);
+                assert_eq!(live_link_v1(state, stone), link);
+                assert!(!is_prototyped_permanent(state, stone));
+                Ok(())
+            })
+        });
+        for (name, result) in [
+            ("equipped", &equipped),
+            ("disenchanted", &removed),
+            ("cleanup", &cleaned),
+        ] {
+            let label = format!("R16h {name} prototype={prototype}");
+            finished_verdicts_v1(
+                &mut wrong,
+                &label,
+                result,
+                &[("missing exile", &|state| r9_unrelated_row_v1(state, exile))],
+            );
+            if let Ok(state) = result {
+                let recipient = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .find_map(|row| {
+                        let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                            return None;
+                        };
+                        match journal.as_ref() {
+                            JournalV1::MetamorphCopied { entrant, copy, .. }
+                                if copy.copied.source == stone =>
+                            {
+                                assert_eq!(copy.copied.card_def, borrowed);
+                                let values = copy.values.as_ref().expect("Saheeli added artifact");
+                                assert!(values.mods.added_artifact && !values.prototyped);
+                                Some(entrant.source)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .expect("Metamorph copied the equipped Stone");
+                assert_eq!(state.objects.get(recipient).card_def, borrowed);
+                assert!(!is_prototyped_permanent(state, recipient));
+                let row =
+                    serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
+                let restored =
+                    with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| *x = row);
+                verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            }
+            finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
     let (mut game, _, _) = springheart_on_its_insect_v1(actor, false);
