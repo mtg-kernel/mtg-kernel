@@ -716,6 +716,68 @@ fn passage_entry_life_fee(
     .then_some(fee)
 }
 
+/// #1224: the basic land types that Urborg, Tomb of Yawgmoth ("Each land is
+/// a Swamp in addition to its other land types.") and Yavimaya, Cradle of
+/// Growth ("Each land is a Forest ...") give every land of either seat, each
+/// with the color its intrinsic "{T}: Add [mana]." adds (305.6).
+const GRANTED_LAND_TYPE_MANA: [(card_def::Subtype, ManaColor); 2] = [
+    (card_def::Subtype::Swamp, ManaColor::B),
+    (card_def::Subtype::Forest, ManaColor::G),
+];
+
+/// #1224: the mana an engine-issued mana row of the human's untapped visible
+/// land adds through such a type it visibly has, when its printed definition
+/// has no ability of that color: the engine then grants the type's tap for
+/// one mana. A printed ability of the color keeps its own row, cost and
+/// restriction. `None` for any other color, a row with a cost target, or an
+/// incarnation that is not the human's visible untapped land of that type.
+fn land_type_granted_mana(
+    source: &CardStableRefV1,
+    mana_choice: Option<ManaColor>,
+    cost_target: Option<&CardStableRefV1>,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<ManaColor> {
+    let choice = mana_choice?;
+    let (subtype, _) = GRANTED_LAND_TYPE_MANA
+        .iter()
+        .find(|(_, adds)| *adds == choice)?;
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || cost_target.is_some()
+        || source.zone != Zone::Battlefield
+        || source.controller != human
+    {
+        return None;
+    }
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    let card = observation.projection.surface.battlefield[seat]
+        .iter()
+        .find(|card| card.stable == *source)?;
+    let printed = def
+        .primary_mana_ability_choices(card.chosen_color)
+        .contains(&choice)
+        || def
+            .additional_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&choice))
+        || def
+            .restricted_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&choice));
+    (!printed
+        && !card.tapped
+        && card.characteristics.type_flags.land
+        && card
+            .characteristics
+            .effective_subtype_ids
+            .contains(&subtype.stable_id()))
+    .then_some(choice)
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -3201,6 +3263,19 @@ fn label_common(
                 ));
             }
             if let Some(choice) = passage_land_type_mana(
+                source,
+                *mana_choice,
+                cost_target.as_ref(),
+                observation,
+                human,
+            ) {
+                return Ok(format!(
+                    "Tap {}: add 1 {{{}}}",
+                    handles.name(source)?,
+                    color(choice)
+                ));
+            }
+            if let Some(choice) = land_type_granted_mana(
                 source,
                 *mana_choice,
                 cost_target.as_ref(),
