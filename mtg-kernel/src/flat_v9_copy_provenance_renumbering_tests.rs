@@ -42515,7 +42515,6 @@ fn flat_v9_round10a_eternal_reanimate_zero_value_arbor() {
 /// cast, then her -2 makes `actor`'s Mind Stone a copy of its Llanowar
 /// Elves, an artifact in addition. Returns the game, Mind Stone and the
 /// plain Elves.
-#[cfg(feature = "popular-202612-fixtures")]
 fn r10d_saheeli_stone_v1(actor: PlayerId) -> (GameState, [ObjectId; 2]) {
     let mut state = ready_v1(actor);
     let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
