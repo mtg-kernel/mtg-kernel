@@ -48025,11 +48025,12 @@ fn exile_above_empty_aegis_v1(
     ballista: ObjectId,
     below: Option<ObjectId>,
     actor: PlayerId,
+    exiled: Option<ObjectId>,
 ) {
     if game.priority_player != actor {
         act_v1(game, Action::Pass);
     }
-    let swords = put(game, actor, "Swords to Plowshares", Zone::Hand);
+    let swords = exiled.unwrap_or_else(|| put(game, actor, "Swords to Plowshares", Zone::Hand));
     let start = game.engine.event_history.len();
     add_mana_v1(game, actor, &[(ManaColor::W, 1)]);
     cast_v1(game, swords, &[Target::Object(card)]);
@@ -48050,7 +48051,9 @@ fn exile_above_empty_aegis_v1(
     let mut rows = game.engine.event_history[start..].iter();
     assert!(rows.any(
         |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
-        if receipt.spell == swords && receipt.controller == actor)
+            if receipt.spell == swords && receipt.controller == actor
+            && (exiled.is_none()
+                || (receipt.origin_zone == Zone::Exile && receipt.owner == actor.opponent())))
     ));
     assert!(rows.any(|row| matches!(row, CommittedEvent::Targeted {
         target, ..
@@ -48211,7 +48214,7 @@ fn shock_below_stoneforge_v1(real: bool, countered: bool) {
             assert_eq!(game.objects.get(card).zone, Zone::Exile);
             assert!(game.objects.get(card).v4.exiled_by.is_none());
         } else {
-            exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock), actor);
+            exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock), actor, None);
         }
         empty_aegis_capture_v1(&mut game, host, model, aegis, card);
     }
@@ -48289,7 +48292,7 @@ fn channel_before_swords_v1(destroy: bool, caster: PlayerId) {
         object, from: Zone::Exile, to: Zone::Battlefield, ..
     } if *object == aegis)));
     assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
-    exile_above_empty_aegis_v1(&mut game, card, ballista, None, caster);
+    exile_above_empty_aegis_v1(&mut game, card, ballista, None, caster, None);
     empty_aegis_capture_v1(&mut game, host, model, aegis, card);
 }
 
@@ -48310,10 +48313,44 @@ fn flat_v9_round19bi_eternal_returning_the_casters_binding_cannot_pay_for_swords
 }
 
 /// The same Iceberg can leave to pay its own ability or to bargain.
-fn iceberg_before_swords_v1(bargain: bool) {
+fn library_hit_v1(game: &mut GameState, owner: PlayerId, name: &str) -> ObjectId {
+    let card = put(game, owner, name, Zone::Library);
+    let library = &mut game.players[owner.index()].library;
+    library.retain(|&id| id != card);
+    library.insert(0, card);
+    card
+}
+
+fn separate_permissions_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let spell = library_hit_v1(game, actor, "Beseech the Mirror");
+    let desk = put(game, actor, "Mishra's Research Desk", Zone::Battlefield);
+    add_mana_v1(game, actor, &[(ManaColor::C, 1)]);
+    activate_v1(game, desk, 0, &[]);
+    settle_choosing_v1(game, Some(spell));
+    assert_eq!(game.objects.get(spell).zone, Zone::Exile);
+    let swords = library_hit_v1(game, actor.opponent(), "Swords to Plowshares");
+    let ragavan = put(game, actor, "Ragavan, Nimble Pilferer", Zone::Battlefield);
+    run_until_v1(
+        game,
+        |_, d| matches!(d, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(game, Action::DeclareAttackers(vec![ragavan]));
+    run_until_v1(
+        game,
+        |s, d| s.step == Step::Main2 && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(swords).zone, Zone::Exile);
+    (spell, swords)
+}
+
+fn iceberg_before_swords_v1(bargain: bool, separate: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
+    let exiled = separate.then(|| separate_permissions_v1(&mut game));
     let ballista = ballista_for_response_v1(&mut game);
     let card = put(
         &mut game,
@@ -48329,7 +48366,9 @@ fn iceberg_before_swords_v1(bargain: bool) {
     assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
     let start = game.engine.event_history.len();
     let lower = if bargain {
-        let spell = put(&mut game, actor, "Beseech the Mirror", Zone::Hand);
+        let spell = exiled
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| put(&mut game, actor, "Beseech the Mirror", Zone::Hand));
         add_mana_v1(&mut game, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
         cast_v1(&mut game, spell, &[]);
         Some(spell)
@@ -48383,25 +48422,43 @@ fn iceberg_before_swords_v1(bargain: bool) {
     assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
         object, from: Zone::Exile, to: Zone::Battlefield, .. } if *object == aegis)));
     if let Some(spell) = lower {
+        let origin = if separate { Zone::Exile } else { Zone::Hand };
         assert!(rows.any(
             |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
-            if receipt.spell == spell && receipt.origin_zone == Zone::Hand)
+                if receipt.spell == spell && receipt.origin_zone == origin)
         ));
     } else {
         assert!(!rows.any(|row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. })));
     }
-    exile_above_empty_aegis_v1(&mut game, card, ballista, lower, actor);
+    exile_above_empty_aegis_v1(
+        &mut game,
+        card,
+        ballista,
+        lower,
+        actor,
+        exiled.map(|(_, id)| id),
+    );
     empty_aegis_capture_v1(&mut game, host, model, aegis, card);
 }
 
 #[test]
 fn flat_v9_round19bf_eternal_iceberg_sacrifice_cannot_pay_for_swords() {
-    iceberg_before_swords_v1(false);
+    iceberg_before_swords_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19bg_eternal_beseech_payment_cannot_defer_swords_from_hand() {
-    iceberg_before_swords_v1(true);
+    iceberg_before_swords_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round19ch_eternal_desk_and_ragavan_do_not_defer_the_second_cast() {
+    iceberg_before_swords_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round19ch_eternal_two_etali_children_below_the_aegis_aim() {
+    bargained_borrow_v1(false, true);
 }
 
 #[derive(Clone, Copy)]
@@ -48814,15 +48871,15 @@ fn unrelated_swords_v1(aim: SwordsAimV1) {
 /// The new trigger chooses its target with the spell already below it.
 #[test]
 fn flat_v9_round19an_eternal_aegis_returns_while_paying_for_beseech() {
-    bargained_borrow_v1(false);
+    bargained_borrow_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19ap_eternal_counter_the_bargained_spell_under_the_aegis_trigger() {
-    bargained_borrow_v1(true);
+    bargained_borrow_v1(true, false);
 }
 
-fn bargained_borrow_v1(countered: bool) {
+fn bargained_borrow_v1(countered: bool, batch: bool) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -48835,10 +48892,22 @@ fn bargained_borrow_v1(countered: bool) {
     settle_choosing_v1(&mut game, Some(aegis));
     assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
     let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
-    let spell = put(&mut game, other, "Beseech the Mirror", Zone::Hand);
-    add_mana_v1(&mut game, other, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
     let start = game.engine.event_history.len();
-    cast_v1(&mut game, spell, &[]);
+    let (spell, second) = if batch {
+        let first = library_hit_v1(&mut game, other, "Beseech the Mirror");
+        let next = library_hit_v1(&mut game, actor, "Llanowar Elves");
+        // Etali must scan past this land between the two nonland hits.
+        library_hit_v1(&mut game, actor, "Forest");
+        let etali = put(&mut game, other, "Etali, Primal Conqueror", Zone::Hand);
+        add_mana_v1(&mut game, other, &[(ManaColor::R, 2), (ManaColor::C, 5)]);
+        cast_v1(&mut game, etali, &[]);
+        (first, Some(next))
+    } else {
+        let spell = put(&mut game, other, "Beseech the Mirror", Zone::Hand);
+        add_mana_v1(&mut game, other, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        cast_v1(&mut game, spell, &[]);
+        (spell, None)
+    };
     run_until_v1(
         &mut game,
         |state, decision| {
@@ -48849,6 +48918,14 @@ fn bargained_borrow_v1(countered: bool) {
                 && state.stack.last().is_some_and(|item| item.source == aegis)
         },
         |state, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. } if batch => {
+                [Some(spell), second].into_iter().flatten().find_map(|id| {
+                    let target = Target::Object(id);
+                    legal_targets
+                        .contains(&target)
+                        .then_some(Action::ChooseEffectTarget(target))
+                })
+            }
             Decision::ChooseEffectOption { source, .. }
                 if *source == spell && state.objects.get(binding).zone == Zone::Battlefield =>
             {
@@ -48886,6 +48963,13 @@ fn bargained_borrow_v1(countered: bool) {
     assert!(rows.any(|ev| matches!(ev,
         CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell
     )));
+    if let Some(next) = second {
+        assert!(rows.any(|ev| matches!(ev,
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+            if receipt.spell == next && receipt.origin_zone == Zone::Exile
+                && receipt.owner == actor && receipt.controller == other
+        )));
+    }
     assert!(rows.any(|ev| matches!(ev,
         CommittedEvent::Targeted { target, .. } if *target == card
     )));
