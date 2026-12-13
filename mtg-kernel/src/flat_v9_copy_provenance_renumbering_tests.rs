@@ -35673,6 +35673,33 @@ fn r20k_controllers_v1(give_away: bool, ordered: bool) {
                 expected,
                 definite,
             );
+            if let (true, Ok(done)) = (ordered, game) {
+                // The same Reanimate and the same amount, charged to the
+                // other player. Its departure still names the controller.
+                assert!(matches!(
+                    done.engine.event_history.get(loss),
+                    Some(CommittedEvent::LifeLoss { player, amount })
+                        if *player == opponent && *amount == expected
+                ));
+                let charge = |state: &GameState, player: PlayerId| {
+                    with_history_row_v1(state, loss, |row| {
+                        row["LifeLoss"]["player"] = serde_json::json!(player);
+                    })
+                };
+                let changed = charge(done, actor);
+                verdict_v1(
+                    wrong,
+                    &format!("{stage}: loss by the other player"),
+                    &changed,
+                    true,
+                );
+                verdict_v1(
+                    wrong,
+                    &format!("{stage}: loss by the controller restored"),
+                    &charge(&changed, opponent),
+                    false,
+                );
+            }
         };
     let copied = reanimated_v1(&game, actor, paid);
     check(&mut wrong, "captured", &copied, true);
