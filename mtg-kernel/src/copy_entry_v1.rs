@@ -2727,6 +2727,59 @@ fn previous_exile_ability_v1(state: &GameState, source: ObjectLinkV4, from: Zone
     )
 }
 
+/// Aegis reads the physical card after the move. An older choice could
+/// also expose a card exiled by another ability of this very permanent.
+/// Check the printed source of the surviving record, not its form now.
+fn matching_exile_record_v1(
+    state: &GameState,
+    record: &crate::state::LinkedExileRecordV4,
+    from: Zone,
+    borrowed: u16,
+) -> bool {
+    let source = record.source;
+    let Some(def) = CARD_DEFS.get(usize::from(source.card_def)) else {
+        return false;
+    };
+    if source.zone != Zone::Battlefield
+        || state
+            .objects
+            .try_get(source.source)
+            .is_none_or(|o| o.owner != source.owner)
+        || state
+            .objects
+            .try_get(record.exiled)
+            .is_none_or(|o| o.owner != record.exiled_owner)
+        || !incarnation_had_card_def_v1(
+            state,
+            source.source,
+            source.zone_change_count,
+            source.card_def,
+        )
+    {
+        return false;
+    }
+    // Lagrella records the form before the move. Its victim may itself
+    // have been a copy that reverted on the way to exile.
+    if from == Zone::Battlefield && def.name == "Lagrella, the Magpie" {
+        return record.exiled_card_def == borrowed
+            || record
+                .exiled_zone_change_count
+                .checked_sub(1)
+                .is_some_and(|prior| {
+                    incarnation_had_card_def_v1(state, record.exiled, prior, record.exiled_card_def)
+                });
+    }
+    record.exiled_card_def == borrowed
+        && match from {
+            Zone::Battlefield => {
+                def.name == "Journey to Nowhere"
+                    || crate::effect::battlefield_exile_until_source_leaves(source.card_def)
+            }
+            Zone::Hand => crate::effect::linked_hand_exile_kind(source.card_def).is_some(),
+            _ => false,
+        }
+}
+
 /// A surviving attachment elsewhere can rule out a borrow only if its
 /// last change of host predates the capture. Reconfiguring the receiver
 /// can raise its timestamp even after it has become unattached again.
@@ -2838,9 +2891,12 @@ fn aegis_borrow_at_v1(
         let Some(prior) = generation.checked_sub(1) else {
             return false;
         };
-        // A Banishing Light receipt survives the return of its card.
-        // Older saves could use the link only if this very incarnation
-        // subsequently became the Equipment.
+        // Either the original record or its Banishing Light receipt
+        // can bind the exile to one source after the card has left.
+        let mut links = state.engine.linked_exile_records.iter().filter(|record| {
+            record.exiled == *object && record.exiled_zone_change_count == generation
+        });
+        let retained = links.next();
         let banishing = state
             .engine
             .event_history
@@ -2850,16 +2906,36 @@ fn aegis_borrow_at_v1(
                     record,
                     exile_history_index,
                     ..
-                } if *exile_history_index == i as u64
-                    && record.exiled == *object
-                    && record.exiled_zone_change_count == generation =>
-                {
-                    Some(ObjectLinkV4 {
-                        object: record.source.source,
-                        zone_change_count: record.source.zone_change_count,
-                    })
-                }
+                } if *exile_history_index == i as u64 => Some(record),
                 _ => None,
+            });
+        if links.next().is_some()
+            || banishing.is_some_and(|r| {
+                r.exiled != *object
+                    || r.exiled_zone_change_count != generation
+                    || retained.is_some_and(|live| live != r)
+                    || Some(r.source.card_def) != card_id_by_name("Banishing Light")
+            })
+        {
+            return false;
+        }
+        let record = retained.or(banishing);
+        if record.is_some_and(|r| !matching_exile_record_v1(state, r, *from, borrowed)) {
+            return false;
+        }
+        let retained = record.map(|r| ObjectLinkV4 {
+            object: r.source.source,
+            zone_change_count: r.source.zone_change_count,
+        });
+        // An independent departure receipt outlives the return record.
+        // Only Journey, Fiend and Sculler write one for the linked card.
+        let departure = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::LinkedExileDepartureV1])
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::LinkedExileDepartureV1 { exiled, .. }
+                    if exiled.object == *object && exiled.zone_change_count == generation)
             });
         let chosen = aegis_target_in_v1(
             state,
@@ -2890,11 +2966,31 @@ fn aegis_borrow_at_v1(
                 if !present(i) || aegis_elsewhere_at_entry_v1(state, link, donor, at) {
                     return false;
                 }
-                if let Some(exiler) = banishing {
-                    if exiler != link {
+                if departure {
+                    let possible = |id: u16| {
+                        CARD_DEFS.get(usize::from(id)).is_some_and(|def| {
+                            matches!(
+                                (*from, def.name),
+                                (Zone::Battlefield, "Journey to Nowhere")
+                                    | (Zone::Hand, "Mesmeric Fiend" | "Tidehollow Sculler")
+                            )
+                        })
+                    };
+                    if !record.map_or_else(
+                        || {
+                            crate::standard_cards_v1::had_card_def_matching(
+                                state,
+                                aegis,
+                                link.zone_change_count,
+                                possible,
+                            )
+                        },
+                        |r| possible(r.source.card_def),
+                    ) {
                         return false;
                     }
-                } else {
+                }
+                if banishing.is_none() {
                     let targeted = *from == Zone::Battlefield && chosen.is_some_and(present);
                     if !targeted && !previous_exile_ability_v1(state, link, *from) {
                         return false;
@@ -2911,17 +3007,6 @@ fn aegis_borrow_at_v1(
         };
         // The return link can outlast the card's stay in exile. While
         // both links survive they must name the same Equipment.
-        let retained = state
-            .engine
-            .linked_exile_records
-            .iter()
-            .find(|record| {
-                record.exiled == *object && record.exiled_zone_change_count == generation
-            })
-            .map(|record| ObjectLinkV4 {
-                object: record.source.source,
-                zone_change_count: record.source.zone_change_count,
-            });
         if card.zone == Zone::Exile && card.zone_change_count == generation {
             return card.v4.exiled_by.is_some_and(|link| {
                 retained.is_none_or(|other| other == link) && eligible(link.object) == Some(link)
@@ -6575,8 +6660,10 @@ fn return_entry_time_v1(
         CARD_DEFS.get(usize::from(id)).is_none_or(|def| {
             def.equipment.is_some()
                 || def.attachment.is_some()
-                || def.subtypes.contains(&Subtype::Equipment)
-                || def.subtypes.contains(&Subtype::Aura)
+                || [0, 1].into_iter().any(|face| {
+                    let subtypes = def.subtypes_for_face(face);
+                    subtypes.contains(&Subtype::Equipment) || subtypes.contains(&Subtype::Aura)
+                })
         })
     };
     Some(ReturnEntryTimeV1 {
