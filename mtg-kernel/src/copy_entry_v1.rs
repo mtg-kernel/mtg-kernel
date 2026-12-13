@@ -2499,6 +2499,32 @@ fn aegis_source_at_entry(
         || had_card_def(state, source.object, source.zone_change_count, aegis)
 }
 
+/// A Prepare copy keeps its last stack zone when it ceases. Its cast
+/// ends at the matching departure, even without a ZoneChange.
+fn cast_still_on_stack_before(
+    state: &GameState,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    published: usize,
+    before: usize,
+) -> bool {
+    if zone_and_zcc_before(state, receipt.spell, before)
+        != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return false;
+    }
+    receipt.origin_zone != Zone::Exile
+        || !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PrepareCopyCeasedV1])
+            .take_while(|(at, _)| *at < before)
+            .any(|(at, event)| {
+                at > published
+                    && matches!(event, CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+                        if *stack_item_id == receipt.stack_item_id)
+            })
+}
+
 fn aegis_exile_at_choice(
     state: &GameState,
     host: ObjectLinkV4,
@@ -2561,9 +2587,7 @@ fn aegis_exile_at_choice(
             let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
                 return false;
             };
-            at > chosen
-                && zone_and_zcc_before(state, receipt.spell, exile)
-                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+            at > chosen && cast_still_on_stack_before(state, receipt, at, exile)
         })
     {
         return false;
