@@ -10949,29 +10949,30 @@ pub(crate) fn installed_values_match(
     if !crate::state::battlefield_incarnation_holds(state, host) {
         return true;
     }
-    if live.zone == crate::state::Zone::Command {
-        // Phasing preserves this incarnation. Saheeli saves the underlying
-        // marker on the first overlay and restores it even during phasing.
-        // Read those links directly here so gameplay still sees no ability.
-        let covered = read_state(state)
-            .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host));
-        let prototype = state.eternal_v1.as_ref().is_some_and(|eternal| {
-            if covered {
-                eternal.pf2c.saheeli_prev_prototyped.contains(&host)
-            } else {
-                eternal.pf2c.prototyped_permanents.contains(&host)
-            }
-        });
-        return prototype == copy.values.as_ref().is_some_and(|values| values.prototyped);
+    // The entry marker survives phasing and every later copy layer.
+    // Saheeli alone replaces it, saving the original on the first overlay
+    // for cleanup. Compare the exact link before skipping covered values.
+    let covered = read_state(state)
+        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host));
+    let prototype = state.eternal_v1.as_ref().is_some_and(|eternal| {
+        if covered {
+            eternal.pf2c.saheeli_prev_prototyped.contains(&host)
+        } else {
+            eternal.pf2c.prototyped_permanents.contains(&host)
+        }
+    });
+    let values = copy.values.as_ref();
+    if prototype != values.is_some_and(|values| values.prototyped) {
+        return false;
     }
-    if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, entrant.source)
+    if live.zone == crate::state::Zone::Command
+        || covered
         || crate::standard_cards_v1::active_aegis_copy(state, entrant.source)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, entrant.source)
         || crate::eternal_legacy_e7a_v1::active_copy(state, entrant.source)
     {
         return true;
     }
-    let values = copy.values.as_ref();
     let mods = current_copy_mods(state, host);
     let expected_mods = values
         .map(|values| &values.mods)
@@ -11015,8 +11016,6 @@ pub(crate) fn installed_values_match(
         && live.v4.copied_nightmare_v1 == values.is_some_and(|values| values.copied_nightmare_v1)
         && live.v4.copied_end_step_sacrifices_v1
             == values.map_or(0, |values| values.copied_end_step_sacrifices_v1)
-        && crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, entrant.source)
-            == values.is_some_and(|values| values.prototyped)
 }
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
