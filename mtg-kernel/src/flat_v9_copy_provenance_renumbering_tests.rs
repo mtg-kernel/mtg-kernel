@@ -49576,21 +49576,25 @@ fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_the_same_land() {
     capture_after_stage_v1(true);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WoodlandFollowV1 {
+    Capture,
+    EndStep,
+    Renew,
+}
+
 /// The graveyard model is never a target in the public journal. Its owner
 /// and the two live copy records are still known.
-fn capture_after_woodland_v1(same: bool) {
+fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+    let host = put(&mut game, actor, original, Zone::Battlefield);
     let link = live_link_v1(&game, host);
-    let stone = game.objects.get(host).card_def;
+    let underlying = game.objects.get(host).card_def;
     let land = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
-    let name = if same {
-        "Shifting Woodland"
-    } else {
-        "Myr Enforcer"
-    };
+    let later = (follow == WoodlandFollowV1::Renew)
+        .then(|| put(&mut game, actor, "Ancient Den", Zone::Battlefield));
     let model = put(&mut game, actor, name, Zone::Graveyard);
     for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
         put(&mut game, actor, filler, Zone::Graveyard);
@@ -49616,7 +49620,38 @@ fn capture_after_woodland_v1(same: bool) {
         .woodland_copies
         .contains(&link));
 
-    let copied = reanimated_v1(&game, actor, host);
+    let copied = reanimated_v1(&game, actor, host).and_then(|mut s| {
+        match follow {
+            WoodlandFollowV1::Capture => {}
+            WoodlandFollowV1::EndStep => {
+                run_until_v1(
+                    &mut s,
+                    |g, d| g.step == Step::End && idle_v1(g, d),
+                    |_, _| None,
+                );
+                assert_eq!(s.active_player, actor);
+                assert!(s
+                    .eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .c5c
+                    .woodland_copies
+                    .contains(&link));
+            }
+            WoodlandFollowV1::Renew => {
+                let den = later.unwrap();
+                add_mana_v1(&mut s, actor, &[(ManaColor::C, 2)]);
+                activate_v1(&mut s, host, 0, &[Target::Object(den)]);
+                settle_choosing_v1(&mut s, None);
+                assert_eq!(s.objects.get(host).card_def, s.objects.get(den).card_def);
+                let et = s.eternal_v1.as_ref().unwrap();
+                assert!(!et.c5c.woodland_copies.contains(&link));
+                assert!(et.e7a.stage_hosts.contains(&link));
+                assert!(crate::eternal_legacy_e7a_v1::retained_stage_ability(&s, host).is_some());
+            }
+        }
+        Ok(s)
+    });
     let cleaned = copied
         .as_ref()
         .map_err(Clone::clone)
@@ -49633,7 +49668,7 @@ fn capture_after_woodland_v1(same: bool) {
         ("cleaned", &cleaned),
         ("departed", &departed),
     ] {
-        let label = format!("R19bm {when} same={same}");
+        let label = format!("Woodland {original} as {name} {follow:?} {when}");
         let opposing = |s: &GameState| r12a_owned_by_v1(s, model, actor.opponent());
         let no_expiry = |s: &GameState| {
             let mut edit = s.clone();
@@ -49657,9 +49692,28 @@ fn capture_after_woodland_v1(same: bool) {
             assert_ne!(&edit, s);
             edit
         };
+        let lost_ability = |s: &GameState| {
+            let mut edit = s.clone();
+            let record = edit
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .copies
+                .iter_mut()
+                .find(|record| record.host == link)
+                .unwrap();
+            record.retained_v1 = Some(crate::eternal_legacy_e7a_v1::RetainedAbilityV1::NoAbility);
+            assert_ne!(&edit, s);
+            edit
+        };
         let mut edits: Vec<GameEditV1<'_>> = vec![("opposing model", &opposing)];
         if when == "copied" {
-            edits.push(("missing expiry", &no_expiry));
+            if later.is_some() {
+                edits.push(("lost lasting ability", &lost_ability));
+            } else {
+                edits.push(("missing expiry", &no_expiry));
+            }
             edits.push(("missing copy", &no_record));
         }
         finished_verdicts_v1(&mut wrong, &label, result, &edits);
@@ -49667,7 +49721,8 @@ fn capture_after_woodland_v1(same: bool) {
             let receiver = golem_recipient_v1(done, host, false);
             assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
             if when == "cleaned" {
-                assert_eq!(done.objects.get(host).card_def, stone);
+                let expected = later.map_or(underlying, |den| done.objects.get(den).card_def);
+                assert_eq!(done.objects.get(host).card_def, expected);
                 assert!(!done
                     .eternal_v1
                     .as_ref()
@@ -49687,12 +49742,31 @@ fn capture_after_woodland_v1(same: bool) {
 
 #[test]
 fn flat_v9_round19bm_eternal_woodland_over_saheeli_copies_a_creature() {
-    capture_after_woodland_v1(false);
+    woodland_capture_v1("Mind Stone", "Myr Enforcer", WoodlandFollowV1::Capture);
 }
 
 #[test]
 fn flat_v9_round19bm_eternal_woodland_over_saheeli_copies_the_same_land() {
-    capture_after_woodland_v1(true);
+    woodland_capture_v1("Mind Stone", "Shifting Woodland", WoodlandFollowV1::Capture);
+}
+
+#[test]
+fn flat_v9_round19bp_eternal_an_earlier_curie_does_not_retire_woodland() {
+    woodland_capture_v1(
+        "Curie, Emergent Intelligence",
+        "Myr Enforcer",
+        WoodlandFollowV1::Capture,
+    );
+}
+
+#[test]
+fn flat_v9_round19bp_eternal_woodland_is_still_due_to_expire_at_the_end_step() {
+    woodland_capture_v1("Mind Stone", "Myr Enforcer", WoodlandFollowV1::EndStep);
+}
+
+#[test]
+fn flat_v9_round19bp_eternal_stage_renews_woodland_after_the_capture() {
+    woodland_capture_v1("Mind Stone", "Thespian's Stage", WoodlandFollowV1::Renew);
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
