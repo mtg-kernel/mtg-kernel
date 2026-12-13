@@ -27084,29 +27084,7 @@ fn r12a_golem_copies_v1(
 ) -> (Result<GameState, String>, ObjectId, ObjectId, ObjectId) {
     let mut state = ready_v1(actor);
     let golem = r12a_golem_v1(&mut state, actor, prototyped);
-    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
-    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::CastSpellOrPass { .. }
-    ));
-    act_v1(&mut state, Action::CastSpell(nantuko));
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::ChooseSpellMode { .. }
-    ));
-    act_v1(&mut state, Action::ChooseSpellMode(1));
-    settle_choosing_v1(&mut state, Some(golem));
-    assert_eq!(
-        state
-            .objects
-            .get(nantuko)
-            .v4
-            .attached_to
-            .map(|link| link.object),
-        Some(golem),
-        "Nantuko bestowed on the Golem"
-    );
+    bestow_nantuko_v1(&mut state, actor, golem);
     springheart_landfall_v1(&mut state, actor, false);
     next_turn_landfall_v1(&mut state, actor);
     let receipts = token_receipts_v1(&state);
@@ -27115,6 +27093,58 @@ fn r12a_golem_copies_v1(
     };
     let (first, second) = (*first, *second);
     (reanimated_v1(&state, actor, first), golem, first, second)
+}
+
+fn bestow_nantuko_v1(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let nantuko = put(state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::CastSpell(nantuko));
+    assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+    act_v1(state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(state, Some(host));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(host),
+        "Nantuko bestowed on the chosen host"
+    );
+}
+
+#[test]
+fn flat_v9_round16f_eternal_departed_paid_token_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        bestow_nantuko_v1(&mut game, actor, golem);
+        springheart_landfall_v1(&mut game, actor, false);
+        let receipts = token_receipts_v1(&game);
+        let &[(_, token, _)] = receipts.as_slice() else {
+            panic!("one paid Golem: {receipts:?}");
+        };
+        let result = reanimated_v1(&game, actor, token)
+            .and_then(|g| r12a_cast_down_v1(&g, actor, token))
+            .and_then(|g| r12a_cast_down_v1(&g, actor, golem));
+        let label = format!("departed token and original, prototype={prototype}");
+        finished_verdicts_v1(&mut wrong, &label, &result, &[]);
+        if let Ok(good) = &result {
+            assert_eq!(game.objects.get(token).zone, Zone::Battlefield);
+            assert_ne!(good.objects.get(token).zone, Zone::Battlefield);
+            assert_eq!(good.objects.get(golem).zone, Zone::Graveyard);
+            let altered = r12a_prototyped_v1(good, token, !prototype);
+            verdict_v1(&mut wrong, &format!("{label} reversed"), &altered, true);
+            let restored = r12a_prototyped_v1(&altered, token, prototype);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_b21_verdict_v1(&mut wrong, &label, actor, &result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// Round 12a: the facts of a paid Golem game: the receipt of `token` names
