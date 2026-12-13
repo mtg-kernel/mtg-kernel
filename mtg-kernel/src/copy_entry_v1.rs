@@ -6139,7 +6139,12 @@ fn bloodletter_elk_window_v1(state: &GameState, host: ObjectLinkV4, at: usize) -
                     matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.stack_item_id == *targeting_stack_item)
                 })
-            || !any_permanent_named_on_battlefield_at(state, "Oko, Thief of Crowns", host.object, i)
+            || !any_permanent_named_on_battlefield_at(
+                state,
+                "Oko, Thief of Crowns",
+                Some(host.object),
+                i,
+            )
         {
             continue;
         }
