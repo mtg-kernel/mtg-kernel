@@ -3611,7 +3611,7 @@ fn assert_kept_trigger_draws(state: &mut GameState, creature: ObjectId, power: i
 
 /// The copy the borrowed ability made keeps "Whenever this creature deals
 /// combat damage to a player, draw cards equal to its base power" as its own
-/// exception (707.9b), so the trigger does not end with the Aegis's copy of
+/// exception (707.9a), so the trigger does not end with the Aegis's copy of
 /// Curie beneath it. With the Aegis destroyed and Saheeli's copy ended, the
 /// Elves attacks as a Myr Enforcer and P0 draws four.
 #[test]
@@ -3625,6 +3625,46 @@ fn curie_copy_keeps_curies_trigger_after_the_aegis_copy_beneath_it_ends() {
         ..
     } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
     disenchant(&mut state, aegis);
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let when = "on P0's next turn";
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, elves), as_enforcer, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    assert_kept_trigger_draws(&mut state, elves, 4, when);
+    assert_form(&state, elves, "Myr Enforcer", true, "after combat");
+}
+
+/// The trigger the Myr Enforcer copy kept is one of that copy's copiable
+/// values (707.9a), so Saheeli's newer copy overwrites it with the rest of
+/// them (613.7) for as long as it lasts. With the Aegis destroyed, the Elves
+/// attacks before cleanup as Saheeli's artifact Gurmag Angler: it deals 5
+/// and P0 draws nothing. Cleanup ends Saheeli's copy, and on P0's next turn
+/// the Elves attacks as the Myr Enforcer copy, which has the kept trigger:
+/// it deals 4 and P0 draws four.
+#[test]
+fn curie_copy_beneath_saheelis_copy_has_no_trigger_until_that_copy_ends() {
+    let ThreeCopies {
+        mut state,
+        elves,
+        aegis,
+        who,
+        as_enforcer,
+        as_angler,
+        ..
+    } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
+    disenchant(&mut state, aegis);
+    let when = "as Saheeli's copy, after the Aegis left";
+    assert_form(&state, elves, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, elves), as_angler, "{when}");
+    let life_before = life(&state, P1);
+    let hand_before = state.players[P0.index()].hand.len();
+    attack_with(&mut state, vec![elves], |_, _| None);
+    let when = "after combat as Saheeli's copy";
+    assert!(state.active_player == P0, "{when}");
+    assert_eq!(life(&state, P1), life_before - 5, "{when}");
+    assert_eq!(state.players[P0.index()].hand.len(), hand_before, "{when}");
+    assert_form(&state, elves, "Gurmag Angler", true, when);
     through_cleanup(&mut state);
     to_next_main(&mut state, P0);
     let when = "on P0's next turn";
@@ -3795,6 +3835,96 @@ fn curie_copy_renewed_over_a_newer_aegis_copy_outlasts_that_aegis_copy() {
     assert_eq!(stored_form(&state, host), own, "{when}");
     assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
     assert_eq!(zone(&state, strix), Zone::Exile, "{when}");
+}
+
+/// Whether P0 could activate `source`'s ability `index` now with {2} more in
+/// the mana pool, tried on a copy of `state`.
+fn activatable_with_two_more(state: &GameState, source: ObjectId, index: u8) -> bool {
+    let mut probe = state.clone();
+    pool(&mut probe, P0, &[], 2);
+    activatable(&mut probe, source, index)
+}
+
+/// Where a Thespian's Stage that shows `card` would have the ability it
+/// kept, "{2}, {T}: This land becomes a copy of target land, except it has
+/// this ability": one index past the abilities printed on `card`.
+fn kept_stage_ability(card: &str) -> u8 {
+    u8::try_from(def(card).activated_abilities.len()).unwrap()
+}
+
+/// The Curie ability renewed over a newer Aegis copy on a permanent whose
+/// earlier copy kept another ability. P0's Thespian's Stage is a copy of
+/// P1's Dryad Arbor and has the ability it kept. An Aegis that exiled P1's
+/// Curie then makes it a copy of Curie. The kept ability is a copiable value
+/// of the older copy (707.9a), so the Aegis's newer copy overwrites it with
+/// the rest (613.7): the Stage has only Curie's abilities. It activates the
+/// one it borrowed, exiling P0's Myr Enforcer, and is a copy of that card:
+/// the newest copy on it. That copy keeps Curie's trigger, the exception of
+/// the ability that made it, and not the Stage's ability. It attacks and P0
+/// draws four. Destroying the Aegis leaves it a Myr Enforcer. Destroyed, the
+/// card in the graveyard is Thespian's Stage.
+#[test]
+fn stage_copy_renewed_by_a_borrowed_curie_ability_keeps_curies_trigger_only() {
+    let mut state = plains();
+    let stage = put(&mut state, P0, "Thespian's Stage", Zone::Battlefield);
+    let who = identity(&state, stage);
+    let own = stored_form(&state, stage);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let arbor = put(&mut state, P1, "Dryad Arbor", Zone::Battlefield);
+    let other = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, other);
+    pool(&mut state, P0, &[], 2);
+    activate(&mut state, stage, 0, &[Target::Object(arbor)]);
+    settled(&mut state);
+    let when = "as the copy of Dryad Arbor";
+    assert_eq!(named(&state, P0, "Dryad Arbor"), vec![stage], "{when}");
+    assert!(has_type(&state, stage, CardType::Creature), "{when}");
+    assert_eq!(identity(&state, stage), who, "{when}");
+    // The Stage tapped for that copy. It untaps on P0's next turn, where
+    // the ability it kept shows: no newer copy is on it.
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let when = "on P0's next turn";
+    assert_eq!(named(&state, P0, "Dryad Arbor"), vec![stage], "{when}");
+    assert!(
+        activatable_with_two_more(&state, stage, kept_stage_ability("Dryad Arbor")),
+        "{when}"
+    );
+    equip(&mut state, aegis, stage);
+    let when = "as the Aegis's copy";
+    assert_eq!(zone(&state, other), Zone::Exile, "{when}");
+    assert_form(&state, stage, CURIE, true, when);
+    assert!(
+        !activatable_with_two_more(&state, stage, kept_stage_ability(CURIE)),
+        "{when}"
+    );
+    // The Myr Enforcer is the only other nontoken artifact creature P0
+    // controls, so it is the one exiled.
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    activate(&mut state, stage, 0, &[]);
+    settle_choosing(&mut state, enforcer);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, stage, "Myr Enforcer", true, when);
+    assert_eq!(equipped_creature(&state, aegis), Some(stage), "{when}");
+    assert_eq!(identity(&state, stage), who, "{when}");
+    let as_enforcer = stored_form(&state, stage);
+    assert!(
+        !activatable_with_two_more(&state, stage, kept_stage_ability("Myr Enforcer")),
+        "{when}"
+    );
+    assert_kept_trigger_draws(&mut state, stage, 4, when);
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+    assert_form(&state, stage, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, stage), as_enforcer, "{when}");
+    assert_eq!(identity(&state, stage), who, "{when}");
+    disenchant(&mut state, stage);
+    let when = "after it left";
+    assert_eq!(zone(&state, stage), Zone::Graveyard, "{when}");
+    assert_eq!(stored_form(&state, stage), own, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
 }
 
 /// What P0 could target with Disenchant now, tried on a copy of `state`.
