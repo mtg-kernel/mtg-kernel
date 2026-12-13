@@ -6006,7 +6006,9 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// completed Commandeer). Round 20c of PR #1173 (rulings 2005-2017, review
 /// of 504207bea, finding 3): that player as the spell's move off the stack
 /// records it, bound to its caster or a completed Commandeer
-/// (`resolved_under_v1`), and returned. A spell merely waiting on the stack
+/// (`resolved_under_v1`; round 21b, rulings 2054-2063: one that could have
+/// resolved, under its controller as its own departure records it), and
+/// returned. A spell merely waiting on the stack
 /// (another resolution first), a fizzle (no loss) or an unrelated loss
 /// shows nothing, and the entry row's own controller stands.
 ///
@@ -8078,7 +8080,9 @@ fn inner_sprite_returns_v1(
 ///   before the return is after `start`, resolving under `controller`: its
 ///   caster or, round 19d of PR #1173 (rulings 1938-1947), the caster of a
 ///   completed Commandeer aimed at it; round 20c (rulings 2005-2017), as
-///   that move records it (`resolved_under_v1`).
+///   that move records it (`resolved_under_v1`); round 21b (rulings
+///   2054-2063), a taken Commandeer under its taker's controller, and one
+///   removed with a later spell above it for nothing.
 /// - Shallow Grave or Corpse Dance (`graveyard_spell_response_v1`): the
 ///   checked printing, on the stack at its cast generation at the return,
 ///   the Sprite a card its caster owns and not a token, and that departure
@@ -9404,7 +9408,9 @@ fn departed_with_entry_return_v1(
 /// Round 19d of PR #1173 (rulings 1938-1947): "its caster" is the player it
 /// resolves under, its caster or the caster of a completed Commandeer aimed
 /// at it. Round 20c (rulings 2005-2017, review of 504207bea, finding 3): as
-/// that departure records it (`resolved_under_v1`).
+/// that departure records it (`resolved_under_v1`). Round 21b (rulings
+/// 2054-2063): a Commandeer that could have resolved, under its controller
+/// as its own departure records it.
 fn graveyard_spell_response_v1(
     state: &GameState,
     cast_at: usize,
@@ -9467,17 +9473,19 @@ fn graveyard_spell_response_v1(
 /// `engine::gain_control_of_spell_v1` sets both the stack item's and the
 /// object's controller, so that move's `controller_before` names the
 /// player who controlled the spell as it left. That player is bound to
-/// positive evidence: the caster, or the caster of a Commandeer aimed at
-/// the spell that completed before `entry`, by its final aim
-/// (`completed_spells_aimed_at_v1`). A completed Commandeer may have been
-/// countered (a target alone does not establish its resolution), so its
-/// caster is allowed there, never required. Any other player, a row at
-/// `left` that is not that spell's move off the stack, or a Commandeer
-/// whose rows contradict the history refuses (None). Round 19d's reading
-/// (rulings 1938-1947), the latest such Commandeer's caster without the
-/// departure, is replaced. The caller requires the spell on the stack at
-/// its cast's generation at the return and no move between the return and
-/// `left`.
+/// positive evidence (`spell_takers_v1`): the caster, or the controller, as
+/// its own departure records it, of a Commandeer aimed at the spell that
+/// could have resolved before `entry`. Round 21b of PR #1173 (rulings
+/// 2054-2063, review of 11fce7756, finding 2): a Commandeer itself taken
+/// counts under its taker's controller. Round 21c (finding 3): one that left
+/// with a later spell still above it was removed, not resolved, and counts
+/// for nothing. One that could have resolved may still have been countered
+/// (its departure does not tell), so the caster stays possible; that
+/// allowance never establishes a changed controller (ruling 2057). Any
+/// other player, a row at `left` that is not that spell's move off the
+/// stack, or takers' rows that contradict the history refuse (None). The
+/// caller requires the spell on the stack at its cast's generation at the
+/// return and no move between the return and `left`.
 fn resolved_under_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
@@ -9496,105 +9504,134 @@ fn resolved_under_v1(
     if *object != receipt.spell {
         return None;
     }
-    let commandeers = completed_spells_aimed_at_v1(state, (cast_at, receipt), "Commandeer", entry)?;
-    (*controller_before == receipt.controller
-        || commandeers
-            .iter()
-            .any(|&(_, commander)| commander == *controller_before))
-    .then_some(*controller_before)
+    let takers = spell_takers_v1(state, (cast_at, receipt), entry)?;
+    takers
+        .controllers
+        .contains(controller_before)
+        .then_some(*controller_before)
 }
 
-/// Whether the latest Misdirection aimed at the spell of the published cast
-/// `receipt` (at `cast_at`) that completed before its return at the row
-/// `entry` changed its target while `card`, that graveyard incarnation, was
-/// in its graveyard (round 19d of PR #1173, rulings 1938-1947, review of
-/// 80d283b77, finding 3; `eternal_cards_v1::e3`,
-/// `engine::retarget_spell_targets_v1`): read from positive evidence only
-/// (`completed_spells_aimed_at_v1`), with the card in that incarnation just
-/// before Misdirection's move off the stack, when it chose the new target.
+/// Whether the latest Misdirection or Commandeer aimed at the spell of the
+/// published cast `receipt` (at `cast_at`) that could have resolved before
+/// its return at the row `entry` changed its target while `card`, that
+/// graveyard incarnation, was in its graveyard (round 19d of PR #1173,
+/// rulings 1938-1947, review of 80d283b77, finding 3;
+/// `eternal_cards_v1::e3`, `engine::retarget_spell_targets_v1`; round 21a,
+/// rulings 2054-2063, review of 11fce7756, finding 1: a Commandeer offers
+/// the taken spell's targets again as it resolves, its control changed or
+/// not, `eternal_vintage_e7b_v1::stage_retarget_slot`): read from positive
+/// evidence only (`spell_takers_v1`), with the card in that incarnation just
+/// before that spell's move off the stack, when it chose the new target.
 /// That new graveyard target writes no `Targeted` row, so it is not read;
 /// the caller's resolution (the return, its identifying loss and the
-/// spell's departure) shows it. A Misdirection aimed elsewhere, unfinished,
-/// or completed before the card reached its graveyard shows nothing. Round
-/// 20b (rulings 2005-2017): by each Misdirection's final aim; None when a
-/// Misdirection's rows contradict the history. Round 21a (rulings
-/// 2054-2063, review of 11fce7756, finding 1): or a Commandeer's, which
-/// offers the taken spell's targets again as it resolves, its control
-/// changed or not (`eternal_vintage_e7b_v1::stage_retarget_slot`); the
-/// latest of either.
+/// spell's departure) shows it. One aimed elsewhere as it left, unfinished,
+/// removed with a later spell still above it (round 21c, finding 3), or
+/// completed before the card reached its graveyard shows nothing. None when
+/// the takers' rows contradict the history (round 20b, rulings 2005-2017).
 fn retargeted_to_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
     card: (ObjectId, u32),
     entry: usize,
 ) -> Option<bool> {
-    let mut retargeters =
-        completed_spells_aimed_at_v1(state, (cast_at, receipt), "Misdirection", entry)?;
-    retargeters.extend(completed_spells_aimed_at_v1(
-        state,
-        (cast_at, receipt),
-        "Commandeer",
-        entry,
-    )?);
-    Some(
-        retargeters
-            .iter()
-            .max_by_key(|&&(left, _)| left)
-            .is_some_and(|&(left, _)| {
-                zone_and_zcc_before(state, card.0, left) == Some((Zone::Graveyard, card.1))
-            }),
-    )
+    let takers = spell_takers_v1(state, (cast_at, receipt), entry)?;
+    Some(takers.retargeters.iter().max().is_some_and(|&left| {
+        zone_and_zcc_before(state, card.0, left) == Some((Zone::Graveyard, card.1))
+    }))
 }
 
-/// The spells named `name` whose final aim was the spell of the published
-/// cast `receipt` (at `cast_at`), each completed before the row `before`
-/// (round 19d of PR #1173, rulings 1938-1947), read from positive evidence
-/// only. Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea,
-/// finding 2): by the final aim before the departure, never by an earlier
-/// or later row.
-/// - Each such spell: its published cast after `cast_at`, of that checked
-///   printing (`checked_printing`).
-/// - Its rows: its `Targeted` rows and crimes by its own cast identity,
-///   from the aimed spell's `SpellCast` to `before`. One none of whose
-///   target rows names the aimed spell changes nothing and is not read
-///   further.
-/// - Its announcement (round 20a, rulings 2005-2017, finding 1): the run of
-///   those rows just before its publication, which the writer logs there
-///   (`engine::log_final_targeting_events`), with at least one target row.
-///   Its retargets: its rows after the publication and before its
-///   departure, logged when another spell changes its target
-///   (`engine::retarget_spell_targets_v1`).
-/// - Every one of its rows under its caster, each crime right after one of
-///   its target rows, every target row naming the aimed spell naming that
-///   cast's stack generation (the spell is on the stack throughout), and no
-///   row before the announcement or after the departure.
-/// - Its departure, its next move after the publication when before
-///   `before`: off the stack and not onto the battlefield, at its cast's
-///   stack generation, under its caster.
-/// - Its final aim, its last target row before that departure, naming
-///   exactly that stack incarnation of the aimed spell.
+/// What the Commandeers and Misdirections read by `spell_takers_v1` show
+/// about the aimed spell.
+struct SpellTakersV1 {
+    /// The players who may control it at the window's end, its caster first.
+    controllers: Vec<PlayerId>,
+    /// The departures of its possible retargeters, in history order.
+    retargeters: Vec<usize>,
+}
+
+/// One spell `spell_takers_v1` reads: the aimed spell, or a Commandeer or a
+/// Misdirection cast after it.
+struct TakenSpellV1 {
+    spell: ObjectId,
+    identity: StackItemId,
+    generation: u32,
+    /// Its published cast.
+    cast: usize,
+    /// `Some(true)` for a Commandeer, `Some(false)` for a Misdirection,
+    /// None for the aimed spell.
+    commandeer: Option<bool>,
+    relevant: bool,
+    /// The players who may control it now, its caster at first.
+    controllers: Vec<PlayerId>,
+    /// A taker's current aim, its last target row's target and generation.
+    aim: Option<(ObjectId, u32)>,
+    announced: bool,
+    left: bool,
+}
+
+/// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, findings
+/// 2 and 3): what the Commandeers and Misdirections cast after the spell of
+/// the published cast `receipt` (at `cast_at`) and before the row `before`
+/// show about it, read in one bounded forward pass, with no recursion
+/// through responses or returns. It replaces the reading of each name alone
+/// (round 19d, rulings 1938-1947; round 20b, rulings 2005-2017), which
+/// required every such spell to leave under its caster and took every
+/// departure for a resolution.
+/// - The spells read: the aimed spell, and each Commandeer or Misdirection
+///   with a checked published cast (`checked_printing`) in the window. A
+///   taker is relevant when one of its `Targeted` rows names the aimed spell
+///   or a relevant taker, repeated until nothing changes (at most once per
+///   taker); the others are not read.
+/// - Each relevant spell keeps the players who may control it, at first its
+///   caster, and each taker its current aim.
+/// - A taker's rows come in runs by its own cast identity: one `Targeted`
+///   row, then at most its crime, under one player. Its announcement is the
+///   run just before its publication (`engine::log_final_targeting_events`),
+///   under its caster, which every relevant taker has. A later run before
+///   its departure is a retarget (`engine::retarget_spell_targets_v1`),
+///   written inside the resolution of another relevant taker aimed at it,
+///   which leaves next, with no cast and no other move between, and which
+///   could have resolved (below). A Commandeer writes it under its own
+///   controller, as its departure records it; a Misdirection under one of
+///   the retargeted spell's possible controllers. Either way that
+///   controller is then the retargeted spell's, and its aim changes. A row
+///   naming the aimed spell names its cast's stack generation (round 20b).
+/// - A taker's departure, its first move after its publication: off the
+///   stack, not onto the battlefield, at its cast's stack generation, under
+///   one of its possible controllers. It could have resolved only when no
+///   spell cast after it is still on the stack there (the engine resolves
+///   the top item). A departure with a later spell still above it is a
+///   removal (round 21c, finding 3): no contradiction, since a spell may
+///   leave without resolving, but it authorizes nothing. A Commandeer that
+///   could have resolved adds its departure's controller to its relevant
+///   aim's possible controllers and removes none, since it may still have
+///   been countered (ruling 2057). A taker aimed at the aimed spell that
+///   could have resolved is a possible retargeter of it.
 ///
-/// A superseded aim, a row after the departure, a crime under another
-/// player or a target row naming another incarnation establishes nothing.
-/// A spell read this far that breaks any of these rules contradicts the
-/// history, and None: a change of its own control (a Commandeer of it) is
-/// not read and refuses too. One still on the stack at `before` completed
-/// nothing. Otherwise the departure and caster of each whose final aim is
-/// the aimed spell, in publication order. Shared by
-/// `resolved_under_v1` (Commandeer) and `retargeted_to_v1`
-/// (Misdirection and, round 21a, Commandeer), whose targets are spells and
-/// always logged.
-fn completed_spells_aimed_at_v1(
+/// Any other row of a relevant taker, or a broken rule above, contradicts
+/// the history: None. Otherwise the aimed spell's possible controllers at
+/// `before` and its possible retargeters' departures. The aimed spell's own
+/// rows are not read. Shared by `resolved_under_v1` and `retargeted_to_v1`.
+fn spell_takers_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
-    name: &str,
     before: usize,
-) -> Option<Vec<(usize, PlayerId)>> {
+) -> Option<SpellTakersV1> {
     let history = &state.engine.event_history;
-    let Some(printing) = card_id_by_name(name) else {
-        return Some(Vec::new());
-    };
-    let mut completed = Vec::new();
+    let commandeer = card_id_by_name("Commandeer");
+    let misdirection = card_id_by_name("Misdirection");
+    let mut spells = vec![TakenSpellV1 {
+        spell: receipt.spell,
+        identity: receipt.stack_item_id,
+        generation: receipt.stack_zone_change_count,
+        cast: cast_at,
+        commandeer: None,
+        relevant: true,
+        controllers: vec![receipt.controller],
+        aim: None,
+        announced: true,
+        left: false,
+    }];
     for (position, event) in history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
         .skip_while(|(position, _)| *position <= cast_at)
@@ -9606,105 +9643,235 @@ fn completed_spells_aimed_at_v1(
         let Some(owner) = state.objects.try_get(taker.spell).map(|card| card.owner) else {
             continue;
         };
-        if crate::cast_identity_v1::checked_printing(state, position, taker, owner)
-            != Ok(Some(printing))
-        {
-            continue;
-        }
-        let identity = taker.stack_item_id;
-        // Its target rows, with their target and its generation, and its
-        // crimes, with none.
-        let rows: Vec<(usize, Option<(ObjectId, u32)>, PlayerId)> = (cast_at + 2..before)
-            .filter_map(|i| match history.get(i)? {
-                CommittedEvent::Targeted {
-                    target,
-                    target_zone_change_count,
-                    targeting_stack_item,
-                    targeting_controller,
-                } if *targeting_stack_item == identity => Some((
-                    i,
-                    Some((*target, *target_zone_change_count)),
-                    *targeting_controller,
-                )),
-                CommittedEvent::CrimeCommitted {
-                    player,
-                    targeting_stack_item,
-                } if *targeting_stack_item == identity => Some((i, None, *player)),
-                _ => None,
-            })
-            .collect();
-        if !rows
-            .iter()
-            .any(|&(_, target, _)| target.is_some_and(|(object, _)| object == receipt.spell))
-        {
-            continue;
-        }
-        // Round 20a (rulings 2005-2017): its announcement, the run of its
-        // rows just before its publication.
-        let mut first = position;
-        while first > cast_at + 2
-            && matches!(
-                history.get(first - 1),
-                Some(
-                    CommittedEvent::Targeted { targeting_stack_item, .. }
-                        | CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
-                ) if *targeting_stack_item == identity
-            )
-        {
-            first -= 1;
-        }
-        let left = (position + 1..before).find(|&i| {
-            matches!(
-                history.get(i),
-                Some(CommittedEvent::ZoneChange { object, .. }) if *object == taker.spell
-            )
-        });
-        let end = left.unwrap_or(before);
-        let mut announced = false;
-        let mut aim = None;
-        for &(i, target, player) in &rows {
-            let placed = (first..position).contains(&i) || (position < i && i < end);
-            let exact = target.is_none_or(|(object, generation)| {
-                object != receipt.spell || generation == receipt.stack_zone_change_count
-            });
-            let follows = target.is_some()
-                || matches!(
-                    history.get(i - 1),
-                    Some(CommittedEvent::Targeted { targeting_stack_item, .. })
-                        if *targeting_stack_item == identity
-                );
-            if player != taker.controller || !placed || !exact || !follows {
-                return None;
-            }
-            if target.is_some() {
-                announced |= i < position;
-                aim = target;
-            }
-        }
-        if !announced {
-            return None;
-        }
-        let Some(left) = left else {
-            continue;
+        let printing = crate::cast_identity_v1::checked_printing(state, position, taker, owner);
+        let is_commandeer = match printing {
+            Ok(Some(printing)) if Some(printing) == commandeer => true,
+            Ok(Some(printing)) if Some(printing) == misdirection => false,
+            _ => continue,
         };
-        let departed = matches!(
-            history.get(left),
-            Some(CommittedEvent::ZoneChange {
-                from: Zone::Stack,
-                to,
-                controller_before,
-                ..
-            }) if *to != Zone::Battlefield && *controller_before == taker.controller
-        ) && zone_and_zcc_before(state, taker.spell, left)
-            == Some((Zone::Stack, taker.stack_zone_change_count));
-        if !departed {
-            return None;
-        }
-        if aim == Some((receipt.spell, receipt.stack_zone_change_count)) {
-            completed.push((left, taker.controller));
+        spells.push(TakenSpellV1 {
+            spell: taker.spell,
+            identity: taker.stack_item_id,
+            generation: taker.stack_zone_change_count,
+            cast: position,
+            commandeer: Some(is_commandeer),
+            relevant: false,
+            controllers: vec![taker.controller],
+            aim: None,
+            announced: false,
+            left: false,
+        });
+    }
+    // The objects each taker's target rows name, read once.
+    let mut named: Vec<Vec<ObjectId>> = vec![Vec::new(); spells.len()];
+    for i in cast_at + 2..before {
+        if let Some(CommittedEvent::Targeted {
+            target,
+            targeting_stack_item,
+            ..
+        }) = history.get(i)
+        {
+            if let Some(k) =
+                (1..spells.len()).find(|&k| spells[k].identity == *targeting_stack_item)
+            {
+                named[k].push(*target);
+            }
         }
     }
-    Some(completed)
+    // Relevance, to a fixpoint: each round marks at least one more taker.
+    loop {
+        let relevant: Vec<ObjectId> = spells
+            .iter()
+            .filter(|spell| spell.relevant)
+            .map(|spell| spell.spell)
+            .collect();
+        let mut changed = false;
+        for (spell, named) in spells.iter_mut().zip(&named) {
+            if !spell.relevant && named.iter().any(|object| relevant.contains(object)) {
+                spell.relevant = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Whether a spell cast after the one published at `cast` is still on
+    // the stack at the row `at`.
+    let covered = |cast: usize, at: usize| {
+        (cast + 2..at).any(|q| match history.get(q) {
+            Some(CommittedEvent::SpellCast { spell, .. }) => !(q + 1..at).any(|m| {
+                matches!(
+                    history.get(m),
+                    Some(CommittedEvent::ZoneChange { object, .. }) if object == spell
+                )
+            }),
+            _ => false,
+        })
+    };
+    // The relevant taker `found` picks.
+    fn taker_of(spells: &[TakenSpellV1], found: impl Fn(&TakenSpellV1) -> bool) -> Option<usize> {
+        (1..spells.len()).find(|&k| spells[k].relevant && found(&spells[k]))
+    }
+    let mut retargeters = Vec::new();
+    let mut i = cast_at + 2;
+    while i < before {
+        let row = history.get(i)?;
+        let identity = match row {
+            CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            }
+            | CommittedEvent::CrimeCommitted {
+                targeting_stack_item,
+                ..
+            } => Some(*targeting_stack_item),
+            _ => None,
+        };
+        if let Some(k) =
+            identity.and_then(|id| taker_of(&spells, |spell: &TakenSpellV1| spell.identity == id))
+        {
+            // One run: its target row, then at most its crime, by one player.
+            let CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_controller: controller,
+                ..
+            } = row
+            else {
+                return None;
+            };
+            let aim = (*target, *target_zone_change_count);
+            let ours = |at: usize| {
+                matches!(
+                    history.get(at),
+                    Some(
+                        CommittedEvent::Targeted { targeting_stack_item, .. }
+                            | CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                    ) if *targeting_stack_item == spells[k].identity
+                )
+            };
+            let mut end = i + 1;
+            if let Some(CommittedEvent::CrimeCommitted { player, .. }) = history.get(end) {
+                if ours(end) {
+                    if player != controller {
+                        return None;
+                    }
+                    end += 1;
+                }
+            }
+            if ours(end) || (aim.0 == receipt.spell && aim.1 != receipt.stack_zone_change_count) {
+                return None;
+            }
+            let taker = &spells[k];
+            if end == taker.cast && !taker.announced {
+                // Its announcement, under its caster.
+                if taker.controllers != [*controller] {
+                    return None;
+                }
+                spells[k].announced = true;
+            } else if taker.announced && taker.cast < i && !taker.left {
+                // A retarget, inside the resolution of the next spell to
+                // leave, a relevant taker aimed at it that could resolve.
+                let next = (end..before).find(|&at| {
+                    matches!(
+                        history.get(at),
+                        Some(
+                            CommittedEvent::ZoneChange { .. }
+                                | CommittedEvent::PublishedCastIdentityV1 { .. }
+                                | CommittedEvent::SpellCast { .. }
+                        )
+                    )
+                })?;
+                let Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    controller_before,
+                    ..
+                }) = history.get(next)
+                else {
+                    return None;
+                };
+                let r = taker_of(&spells, |spell: &TakenSpellV1| {
+                    spell.spell == *object && spell.cast < i && !spell.left
+                })?;
+                let redirector = &spells[r];
+                // A Commandeer writes it under its own controller, a
+                // Misdirection under the retargeted spell's.
+                let written = if redirector.commandeer == Some(true) {
+                    controller == controller_before
+                } else {
+                    taker.controllers.contains(controller)
+                };
+                if r == k
+                    || redirector.aim.map(|(aimed, _)| aimed) != Some(taker.spell)
+                    || covered(redirector.cast, next)
+                    || !written
+                {
+                    return None;
+                }
+                spells[k].controllers = vec![*controller];
+            } else {
+                return None;
+            }
+            spells[k].aim = Some(aim);
+            i = end;
+            continue;
+        }
+        if let CommittedEvent::ZoneChange {
+            object,
+            from,
+            to,
+            controller_before,
+            ..
+        } = row
+        {
+            if let Some(k) = taker_of(&spells, |spell: &TakenSpellV1| {
+                spell.spell == *object && spell.cast < i && !spell.left
+            }) {
+                let taker = &spells[k];
+                if *from != Zone::Stack
+                    || *to == Zone::Battlefield
+                    || !taker.announced
+                    || !taker.controllers.contains(controller_before)
+                    || zone_and_zcc_before(state, *object, i)
+                        != Some((Zone::Stack, taker.generation))
+                {
+                    return None;
+                }
+                let (cast, aim, takes) = (taker.cast, taker.aim, taker.commandeer == Some(true));
+                spells[k].left = true;
+                // Round 21c: one that left with a later spell still above it
+                // was removed, not resolved, and authorizes nothing.
+                if !covered(cast, i) {
+                    let aimed = aim.and_then(|(aimed, _)| {
+                        (0..spells.len()).find(|&y| {
+                            spells[y].relevant && !spells[y].left && spells[y].spell == aimed
+                        })
+                    });
+                    if let Some(y) = aimed {
+                        if takes && !spells[y].controllers.contains(controller_before) {
+                            spells[y].controllers.push(*controller_before);
+                        }
+                        if y == 0 {
+                            retargeters.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if spells
+        .iter()
+        .any(|spell| spell.relevant && !spell.announced)
+    {
+        return None;
+    }
+    Some(SpellTakersV1 {
+        controllers: spells.swap_remove(0).controllers,
+        retargeters,
+    })
 }
 
 /// A targeted graveyard return spell cast above the waiting trigger
