@@ -6415,6 +6415,79 @@ fn bloodletter_sting_at_v1(
     (!uncertain).then_some(false)
 }
 
+/// Beastbinder's effect outlasts the attacker, but not the start of its
+/// controller's next turn. An active record timestamps the resolution.
+/// After expiry the attack and the ability's targeting survive, but the
+/// targeting row does not identify its source or guarantee resolution.
+fn bloodletter_binding_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    use crate::eternal_sideboard_s1e_v1::{read_state, AZURE_BEASTBINDER};
+    let Some(binder) = card_id_by_name(AZURE_BEASTBINDER) else {
+        return Some(false);
+    };
+    if entered.is_some_and(|entry| {
+        read_state(state).is_some_and(|data| {
+            data.bound
+                .iter()
+                .any(|effect| effect.host == host && effect.timestamp < entry)
+        })
+    }) {
+        return Some(true);
+    }
+    let history = &state.engine.event_history;
+    if entered.is_some()
+        && state.step != crate::state::Step::Untap
+        && !history[at + 1..]
+            .iter()
+            .any(|row| matches!(row, CommittedEvent::UpkeepBegan { .. }))
+    {
+        return Some(false);
+    }
+    for (attack, row) in history
+        .of_kinds_v2(&[EventKindV1::DeclaredAttacker])
+        .take_while(|(i, _)| *i < at)
+    {
+        let CommittedEvent::DeclaredAttacker {
+            source,
+            source_zone_change_count,
+            controller,
+        } = row
+        else {
+            continue;
+        };
+        if !incarnation_had_card_def_v1(state, *source, *source_zone_change_count, binder) {
+            continue;
+        }
+        let window = &history[attack + 1..at];
+        if window.iter().any(|row| {
+            matches!(row, CommittedEvent::UpkeepBegan { player }
+            if player == controller)
+        }) {
+            continue;
+        }
+        if window
+            .iter()
+            .take_while(|row| !is_step_boundary(row))
+            .any(|row| {
+                matches!(row, CommittedEvent::Targeted {
+                target, target_zone_change_count, targeting_stack_item, targeting_controller
+            } if *target == host.object && *target_zone_change_count == host.zone_change_count
+                && targeting_controller == controller
+                && !history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1]).any(|(_, ev)|
+                    matches!(ev, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == *targeting_stack_item)))
+            })
+        {
+            return None;
+        }
+    }
+    Some(false)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6465,12 +6538,15 @@ fn replaced_loss_matches_v1(
         }
         let elk = bloodletter_elk_window_v1(state, host, at, entered);
         let sting = bloodletter_sting_at_v1(state, host, at, entered);
-        match (elk, sting) {
-            (Some(true), _) | (_, Some(true)) => {}
-            (Some(false), Some(false)) if controller == Some(active) => {
-                required = required.saturating_mul(2)
-            }
-            _ => ambiguous += 1,
+        let binding = bloodletter_binding_at_v1(state, host, at, entered);
+        let suppressed = [elk, sting, binding];
+        if suppressed.contains(&Some(true)) {
+            continue;
+        }
+        if controller == Some(active) && !suppressed.contains(&None) {
+            required = required.saturating_mul(2);
+        } else {
+            ambiguous += 1;
         }
     }
     (0..=ambiguous).any(|_| {
