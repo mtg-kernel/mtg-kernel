@@ -8074,6 +8074,77 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
         })
 }
 
+/// Round 23f of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
+/// 6): whether `object` is on the stack at the incarnation `generation`
+/// just before the row `at`, alive there: its zone as the history rebuilds
+/// it, and within its lifetime when it is a virtual spell, which keeps its
+/// stack marker once gone. A Prepare copy, a virtual spell cast from exile
+/// (`prepare_copy_cast_v1`), lives from its published cast at that
+/// incarnation to its cessation naming that cast's identity
+/// (`PrepareCopyCeasedV1`); a copy from its creation (`SpellCopyCreatedV1`)
+/// to its cessation naming it and its identity (`SpellCopyCeasedV1`). Read
+/// for any spell, whoever cast it.
+fn stack_incarnation_live_v1(
+    state: &GameState,
+    (object, generation): (ObjectId, u32),
+    at: usize,
+) -> bool {
+    if zone_and_zcc_before(state, object, at) != Some((Zone::Stack, generation)) {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let cast = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < at)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == object && receipt.stack_zone_change_count == generation =>
+            {
+                Some((position, receipt.stack_item_id))
+            }
+            _ => None,
+        })
+        .last();
+    let prepared_gone = cast.is_some_and(|(cast_at, identity)| {
+        history
+            .of_kinds_v2(&[EventKindV1::PrepareCopyCeasedV1])
+            .skip_while(|(position, _)| *position <= cast_at)
+            .take_while(|(position, _)| *position < at)
+            .any(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+                        if *stack_item_id == identity
+                )
+            })
+    });
+    let created = history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .find_map(|(position, event)| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } if *copy == object => Some((position, *stack_item_id)),
+            _ => None,
+        });
+    let copy_gone = created.is_some_and(|(created_at, identity)| {
+        created_at >= at
+            || history
+                .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1])
+                .skip_while(|(position, _)| *position <= created_at)
+                .take_while(|(position, _)| *position < at)
+                .any(|(_, event)| {
+                    matches!(
+                        event,
+                        CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id }
+                            if *copy == object && *stack_item_id == identity
+                    )
+                })
+    });
+    !prepared_gone && !copy_gone
+}
+
 /// The counter trigger's target row for the departure of `spell` at the
 /// row `at` (`lower_departure_v1`), and that row's controller: the latest
 /// `Targeted` row after `after` and before `at` naming exactly that
@@ -10167,6 +10238,11 @@ struct TakenSpellV1 {
 ///   its cessation adds to its aim's possible controllers. Round 23e
 ///   (finding 5): at `before` no copy made after the aimed spell's cast is
 ///   still on the stack, above it.
+/// - Round 23f (finding 6): every target row but a kept contract names its
+///   target within its lifetime on the stack, a Prepare copy's and a copy's
+///   included, read or not (`stack_incarnation_live_v1`). Round 23g
+///   (finding 7): an ability's target row leaves an unread target's proved
+///   caster standing; only a spell's can take it.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10482,24 +10558,18 @@ fn spell_takers_v1(
             // (`engine::targets_commit_crime`) for a read spell whose
             // possible controllers settle it: logged when none of them is
             // this player, never when this player is the only one.
-            if ours(end)
-                || !kept && zone_and_zcc_before(state, aim.0, i) != Some((Zone::Stack, aim.1))
-            {
+            // Round 23f (finding 6): on the stack within its lifetime, a
+            // virtual spell's included, taker or not
+            // (`stack_incarnation_live_v1`).
+            if ours(end) || !kept && !stack_incarnation_live_v1(state, aim, i) {
                 return None;
             }
-            // Round 22b: a copy keeps its last zone after ceasing, so a row
-            // naming a read copy is bound to its time on the stack, after
-            // its creation and before its cessation. Round 22d (rulings
-            // 2190-2199, review of 51c712437, finding 4): and no row names
-            // its own spell (`engine::retarget_spell_targets_v1` excludes
-            // it, as every announcement does).
-            if aim.0 == spells[k].spell
-                || spells.iter().any(|spell| {
-                    spell.copy
-                        && (spell.spell, spell.generation) == aim
-                        && (spell.cast >= i || spell.left)
-                })
-            {
+            // Round 22d (rulings 2190-2199, review of 51c712437, finding 4):
+            // no row names its own spell (`engine::retarget_spell_targets_v1`
+            // excludes it, as every announcement does). Round 22b bound a
+            // row naming a read copy to the copy's time on the stack; round
+            // 23f binds every virtual spell so, above.
+            if aim.0 == spells[k].spell {
                 return None;
             }
             let crime = end == i + 2;
@@ -10512,8 +10582,12 @@ fn spell_takers_v1(
                 // The target's possible controllers: a read spell's, or,
                 // round 22e (finding 5), an unread spell's caster, proved by
                 // its own checked published cast at that stack generation
-                // with no other target row naming that incarnation since, so
-                // that nothing could have taken it. Otherwise unread.
+                // with no other spell's target row naming that incarnation
+                // since, so that nothing could have taken it. Otherwise
+                // unread. Round 23g (finding 7): an ability's row, such as
+                // the counter's trigger's, takes no spell
+                // (`engine::gain_control_of_spell_v1` has a spell's
+                // resolution alone), so it leaves the proof standing.
                 let tracked = (0..spells.len()).find(|&y| {
                     spells[y].relevant
                         && !spells[y].left
@@ -10549,6 +10623,11 @@ fn spell_takers_v1(
                                         ..
                                     }) if (*target, *target_zone_change_count) == aim
                                         && *targeting_stack_item != spells[k].identity
+                                        && spell_identity_before_v1(
+                                            state,
+                                            *targeting_stack_item,
+                                            i,
+                                        )
                                 )
                             })
                         })
