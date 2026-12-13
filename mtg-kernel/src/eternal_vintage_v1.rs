@@ -1446,6 +1446,17 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
     active_copy_index(state, object).is_some()
 }
 
+/// Metamorph's own Artifact exception is part of its entry copy.
+/// A later Aegis or permanent copy hides it without retiring the
+/// record needed to restore the physical card on departure.
+pub(crate) fn shows_metamorph_artifact(state: &GameState, link: ObjectLinkV4) -> bool {
+    state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|eternal| eternal.vintage.copies.iter().any(|copy| copy.host == link))
+        && !crate::standard_cards_v1::overwriting_copy_on_top(state, link)
+}
+
 /// A copy leaving the battlefield stops being a copy first, so it arrives
 /// in its new zone as its own card.
 pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId) {
@@ -1537,9 +1548,7 @@ pub(crate) fn has_type_override(
         || vintage.robots.contains(&link);
     match card_type {
         CardType::Creature if animated => Some(true),
-        CardType::Artifact if animated || vintage.copies.iter().any(|copy| copy.host == link) => {
-            Some(true)
-        }
+        CardType::Artifact if animated || shows_metamorph_artifact(state, link) => Some(true),
         _ => None,
     }
 }

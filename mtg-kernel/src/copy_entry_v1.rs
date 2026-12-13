@@ -1303,7 +1303,7 @@ pub(crate) fn capture_battlefield_copiable_values(
     };
     let has_saheeli = read_state(state)
         .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link));
-    let mut mods = if !has_saheeli && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
+    let mods = if !has_saheeli && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
         let mut absorbing = C8bCopyModsV1 {
             added_artifact: crate::eternal_cube_c8c_v1::absorbing_copy_adds_artifact(state, object),
             override_name: Some(crate::eternal_cube_c8c_v1::ABSORBING_MAN.to_string()),
@@ -1318,14 +1318,11 @@ pub(crate) fn capture_battlefield_copiable_values(
     } else {
         let mut current =
             crate::eternal_cube_c8b_v1::active_copy_mods(state, object).unwrap_or_default();
-        if crate::eternal_vintage_v1::active_copy(state, object) {
+        if crate::eternal_vintage_v1::shows_metamorph_artifact(state, link) {
             current.added_artifact = true;
         }
         current
     };
-    if has_saheeli && crate::eternal_vintage_v1::active_copy(state, object) {
-        mods.added_artifact = true;
-    }
     let copied_end_step_sacrifices_v1 =
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
@@ -3063,22 +3060,10 @@ fn captured_mods_match_v1(
     {
         return false;
     }
-    // Vintage also supplies its own Artifact exception. It belongs to
-    // the copying Metamorph, independently of any C8b modifiers.
-    let vintage = if crate::state::battlefield_incarnation_holds(state, donor) {
-        crate::eternal_vintage_v1::active_copy(state, donor.object)
-    } else {
-        noncast_entry_link(state, donor, at).is_some()
-            || state.objects.try_get(donor.object).is_some_and(|live| {
-                !live.v4.is_token
-                    && physical_printing_v1(state, donor.object)
-                        .is_some_and(|id| Some(id) == card_id_by_name("Phyrexian Metamorph"))
-            })
-    };
-    accepts(&C8bCopyModsV1 {
-        added_artifact: vintage,
-        ..Default::default()
-    })
+    // A borrowed printing hides the donor's Vintage exception too.
+    // Any exception of the new receiver is applied to the visible form
+    // by that receiver, independently of the donor's entry record.
+    accepts(&C8bCopyModsV1::default())
 }
 
 /// Saheeli and Vaultborn each add Artifact after taking the donor's form.
