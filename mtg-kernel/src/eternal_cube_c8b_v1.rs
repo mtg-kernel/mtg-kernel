@@ -1053,7 +1053,7 @@ pub(crate) fn has_saheeli_copy(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// The copy modifications `object` shows. `current_copy_mods` reads the
-/// stored ones, which stay those of Saheeli's copy for as long as it lasts.
+/// stored ones, which stay beneath a newer Assimilation Aegis copy.
 pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(object)?;
     if live.zone != Zone::Battlefield {
@@ -1063,23 +1063,19 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
         object,
         zone_change_count: live.zone_change_count,
     };
-    let saheeli =
-        read_state(state).and_then(|c8b| c8b.saheeli_copies.iter().find(|copy| copy.host == link));
-    if saheeli.is_none() && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
+    if !has_saheeli_copy_link(state, link)
+        && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
+    {
         return None;
     }
-    // An Assimilation Aegis copy applied after Saheeli's copy is the one
-    // that shows (613.7), and "an artifact in addition" with the rest of
-    // Saheeli's modifications belongs to the copy beneath it (707.9b). The
-    // creature shows what it had before Saheeli's copy, as it will again
-    // when that copy ends beneath the Aegis.
-    if let Some(saved) = saheeli {
-        if crate::standard_cards_v1::aegis_copy_on_top(state, link) {
-            if crate::eternal_cube_c8c_v1::active_copy(state, object) {
-                return None;
-            }
-            return saved.prev_mods.clone().filter(|mods| !mods.is_empty());
-        }
+    // An Assimilation Aegis copy that is the newest copy effect on the
+    // creature gives it the exiled card's own values (707.2, 613.7). The
+    // exceptions of every copy beneath it, such as "an artifact in addition"
+    // on a Vaultborn Tyrant token or under Saheeli's copy, are part of the
+    // values it overwrites (707.9b). They show again when the Aegis copy
+    // ends.
+    if crate::standard_cards_v1::aegis_copy_on_top(state, link) {
+        return None;
     }
     current_copy_mods(state, link)
 }

@@ -3234,31 +3234,48 @@ fn prototyped_golem_under_an_aegis_copy_of_an_unprototyped_golem_shows_that_card
     assert_prototyped_golem(&state, golem, when);
 }
 
-/// P0's Baleful Strix is Saheeli's artifact copy of Gurmag Angler and then
-/// the copy of an Aegis that exiled P1's Llanowar Elves, a card that is no
-/// artifact. "An artifact in addition" is an exception of Saheeli's copy
-/// (707.9b), so the Aegis's newer copy overwrites it with the rest of that
-/// copy's values (613.7): the Strix is a plain Llanowar Elves, which
-/// Disenchant cannot target. Returns the state, the Strix, the Aegis, the
-/// exiled Elves, the Strix's own form and the form Saheeli's copy gave it.
-fn strix_as_elves_above_saheelis_copy() -> (GameState, ObjectId, ObjectId, ObjectId, Form, Form) {
-    let (mut state, strix) = with_creature("Baleful Strix");
-    let own = stored_form(&state, strix);
-    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
-    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
-    let aegis = aegis_exiling(&mut state, elves);
-    let saheeli = cast_saheeli(&mut state);
-    let as_angler = copy_angler(&mut state, saheeli, strix, angler);
-    equip(&mut state, aegis, strix);
-    assert_eq!(zone(&state, elves), Zone::Exile);
-    let when = "as the Aegis's copy";
-    assert_form(&state, strix, "Llanowar Elves", false, when);
+/// What P0 could target with Disenchant now, tried on a copy of `state`.
+fn disenchant_targets(state: &GameState) -> Vec<Target> {
     let mut probe = state.clone();
     let spell = put(&mut probe, P0, "Disenchant", Zone::Hand);
     pool(&mut probe, P0, &[ManaColor::W], 1);
-    let targets = cast_targets(&probe, spell);
+    cast_targets(&probe, spell)
+}
+
+/// P0's artifact creature `host` becomes Saheeli's artifact copy of Gurmag
+/// Angler and then the copy of an Aegis that exiled P1's Llanowar Elves, a
+/// card that is no artifact. Every "an artifact in addition" on `host` is an
+/// exception of a copy effect beneath the Aegis's (707.9b): Saheeli's, and
+/// the one that made `host` when it is a token. The Aegis's newer copy
+/// overwrites it with the rest of those values (613.7), so `host` is a plain
+/// Llanowar Elves, which Disenchant cannot target. Returns the Aegis, the
+/// exiled Elves and the form Saheeli's copy gave `host`.
+fn elves_copy_above_saheelis_copy(
+    state: &mut GameState,
+    host: ObjectId,
+) -> (ObjectId, ObjectId, Form) {
+    let angler = put(state, P0, "Gurmag Angler", Zone::Battlefield);
+    let elves = put(state, P1, "Llanowar Elves", Zone::Battlefield);
+    let aegis = aegis_exiling(state, elves);
+    let saheeli = cast_saheeli(state);
+    let as_angler = copy_angler(state, saheeli, host, angler);
+    equip(state, aegis, host);
+    assert_eq!(zone(state, elves), Zone::Exile);
+    let when = "as the Aegis's copy";
+    assert_form(state, host, "Llanowar Elves", false, when);
+    let targets = disenchant_targets(state);
     assert!(targets.contains(&Target::Object(aegis)), "{targets:?}");
-    assert!(!targets.contains(&Target::Object(strix)), "{targets:?}");
+    assert!(!targets.contains(&Target::Object(host)), "{targets:?}");
+    (aegis, elves, as_angler)
+}
+
+/// That position with P0's Baleful Strix, an artifact by its own card, as the
+/// host. Returns the state, the Strix, the Aegis, the exiled Elves, the
+/// Strix's own form and the form Saheeli's copy gave it.
+fn strix_as_elves_above_saheelis_copy() -> (GameState, ObjectId, ObjectId, ObjectId, Form, Form) {
+    let (mut state, strix) = with_creature("Baleful Strix");
+    let own = stored_form(&state, strix);
+    let (aegis, elves, as_angler) = elves_copy_above_saheelis_copy(&mut state, strix);
     (state, strix, aegis, elves, own, as_angler)
 }
 
@@ -3295,4 +3312,33 @@ fn aegis_copy_of_a_nonartifact_stays_no_artifact_when_saheelis_copy_ends_beneath
     assert_eq!(named(&state, P1, "Llanowar Elves"), vec![elves], "{when}");
     assert_form(&state, strix, "Baleful Strix", true, when);
     assert_eq!(stored_form(&state, strix), own, "{when}");
+}
+
+/// A genuine Vaultborn Tyrant token is an artifact only through the copy
+/// effect that made it. As Saheeli's copy of Gurmag Angler and then the
+/// Aegis's copy of Llanowar Elves it is a plain Llanowar Elves, no artifact,
+/// for as long as the Aegis stays attached: while Saheeli's copy lasts
+/// beneath the Aegis's, and after cleanup has ended that copy. It has its own
+/// token form again, an artifact, once the Aegis leaves. It is the same token
+/// of P0's throughout.
+#[test]
+fn vaultborn_token_under_a_newer_aegis_copy_of_a_nonartifact_is_no_artifact_while_it_lasts() {
+    let (mut state, token) = vaultborn_artifact_token();
+    let who = identity(&state, token);
+    let own = stored_form(&state, token);
+    let (aegis, elves, _) = elves_copy_above_saheelis_copy(&mut state, token);
+    assert_eq!(identity(&state, token), who, "under both copies");
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_eq!(equipped_creature(&state, aegis), Some(token), "{when}");
+    assert_eq!(zone(&state, elves), Zone::Exile, "{when}");
+    assert_form(&state, token, "Llanowar Elves", false, when);
+    assert_eq!(identity(&state, token), who, "{when}");
+    to_next_main(&mut state, P0);
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, "Llanowar Elves"), vec![elves], "{when}");
+    assert_eq!(stored_form(&state, token), own, "{when}");
+    assert_eq!(identity(&state, token), who, "{when}");
+    assert_vaultborn_token(&state, token, when);
 }
