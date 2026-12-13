@@ -9082,7 +9082,13 @@ fn retargeted_to_v1(
 /// - Its published cast after `cast_at`, of that checked printing
 ///   (`checked_printing`).
 /// - Its `Targeted` row naming exactly that spell's stack incarnation, by
-///   its own cast identity and under its caster.
+///   its own cast identity and under its caster. Round 20a of PR #1173
+///   (rulings 2005-2017, review of 504207bea, finding 1): in its
+///   announcement, which the writer logs just before the publication, its
+///   target rows and then its crime (`engine::log_final_targeting_events`).
+///   That is the run of rows naming its identity immediately before the
+///   publication, after the aimed spell's own `SpellCast`; every one under
+///   its caster. No row elsewhere is read as its announcement.
 /// - Its next move, off the stack and not onto the battlefield, at its
 ///   cast's stack generation, before `before`.
 ///
@@ -9111,20 +9117,44 @@ fn completed_spell_aimed_at_v1(
             {
                 return None;
             }
-            let aimed = (position + 1..before).any(|i| {
-                matches!(
-                    history.get(i),
-                    Some(CommittedEvent::Targeted {
-                        target,
-                        target_zone_change_count,
-                        targeting_stack_item,
-                        targeting_controller,
-                    }) if *target == receipt.spell
-                        && *target_zone_change_count == receipt.stack_zone_change_count
-                        && *targeting_stack_item == taker.stack_item_id
-                        && *targeting_controller == taker.controller
+            // Round 20a (rulings 2005-2017): its announcement, the run of
+            // its target rows and crime just before its publication, all
+            // under its caster.
+            let identity = taker.stack_item_id;
+            let mut first = position;
+            while first > cast_at + 2
+                && matches!(
+                    history.get(first - 1),
+                    Some(
+                        CommittedEvent::Targeted { targeting_stack_item, .. }
+                            | CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                    ) if *targeting_stack_item == identity
                 )
+            {
+                first -= 1;
+            }
+            let announced = (first..position).all(|i| match history.get(i) {
+                Some(
+                    CommittedEvent::Targeted {
+                        targeting_controller: player,
+                        ..
+                    }
+                    | CommittedEvent::CrimeCommitted { player, .. },
+                ) => *player == taker.controller,
+                _ => false,
             });
+            let aimed = announced
+                && (first..position).any(|i| {
+                    matches!(
+                        history.get(i),
+                        Some(CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            ..
+                        }) if *target == receipt.spell
+                            && *target_zone_change_count == receipt.stack_zone_change_count
+                    )
+                });
             let left = (position + 1..before).find(|&i| {
                 matches!(
                     history.get(i),
