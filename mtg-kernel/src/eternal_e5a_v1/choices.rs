@@ -295,20 +295,20 @@ pub(crate) fn drive(
             // stage no decision) so the creature's entry triggers, which
             // triggered as it entered (CR 603.2), are matched before Flash
             // sacrifices it, instead of being lost at the checkpoint after.
-            let ctx = continuation.ctx.clone();
-            if atomic_route_owns(state, &ctx) {
+            let held: &EffectContinuation = continuation;
+            if atomic_route_owns(state, &held.ctx) {
                 // Exactly the route these leaves took before: no-op when
-                // halted, or the event owner and payment checks.
-                crate::effect::try_execute_v1(&e5a(op.clone()), &ctx, state).map_err(
+                // halted, or the surrounding owner and payment checks.
+                let source = held.ctx.source;
+                crate::effect::try_execute_v1(&e5a(op.clone()), &held.ctx, state).map_err(
                     |crossed| {
-                        crossed.settle_at(state, ctx.source);
+                        crossed.settle_at(state, source);
                         crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
                     },
                 )?;
                 return Ok(false);
             }
-            let held: &EffectContinuation = continuation;
-            super::execute::flash_payment(op, &ctx, state, |state| {
+            super::execute::flash_payment(op, &held.ctx, state, |state| {
                 capture_before_departure(state, held)
             });
             Ok(false)
@@ -384,12 +384,18 @@ fn kozilek(
 }
 
 /// Whether the atomic interpreter's own checks own a Flash payment leaf: a
-/// halted game (the leaf does nothing), a linked operation that must run
-/// the effect as its event, or a resolution with a donated payment (which
-/// halts). These keep the generic route unchanged.
+/// halted game (the leaf does nothing), a pending or potential linked
+/// operation that must own the whole effect, or a resolution with a donated
+/// payment (which halts). These keep the generic route unchanged.
+///
+/// `needs_surrounding_operation_owner`, not the catalog-wide
+/// `needs_event_owner`: an executable Meddling Mage or banner definition in
+/// the catalog makes the latter true in every Eternal game, while `event`
+/// still declines an `OperationV1::Effect` that has no color entry. The
+/// payment's and sacrifice's own commits keep their event guards.
 fn atomic_route_owns(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
     state.engine.halted.is_some()
-        || crate::linked_aura_operation_v1::needs_event_owner(state)
+        || crate::linked_aura_operation_v1::needs_surrounding_operation_owner(state)
         || ctx
             .stack_item_id
             .is_some_and(|id| crate::fixed_source_damage_v3::has_donated_payment(state, id))
@@ -641,6 +647,56 @@ mod tests {
             let leaf = EternalOpV1::E5aV1(op.clone());
             assert!(leaf.drives_in_resumable(), "{op:?}");
             assert!(!leaf.contains_player_choice(), "{op:?}");
+        }
+    }
+
+    /// #1207: in an ordinary Eternal game, an executable Meddling Mage in
+    /// the catalog makes `needs_event_owner` true with no linked operation
+    /// pending or possible. Flash's payment leaf must still take the driver
+    /// route, so its sacrifice runs the capture callback first.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn flash_payment_runs_the_capture_with_meddling_mage_only_in_the_catalog() {
+        use crate::engine::{self, Action, Decision};
+        use crate::ids::PlayerId;
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state};
+
+        let mut state = ready_state();
+        let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
+        let pool = &mut state.players[0].mana_pool;
+        pool[ManaColor::U.pool_index()] += 1;
+        pool[ManaColor::C.pool_index()] += 1;
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let item = state.stack.last().unwrap().clone();
+        assert_eq!(item.source, flash);
+        let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        let guide = put(&mut state, PlayerId::P0, "Karmic Guide", Zone::Battlefield);
+
+        let mage = crate::card_def::card_id_by_name("Meddling Mage").unwrap();
+        assert!(crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(mage));
+        assert!(crate::linked_aura_operation_v1::needs_event_owner(&state));
+        assert!(!crate::linked_aura_operation_v1::needs_surrounding_operation_owner(&state));
+        assert!(!super::atomic_route_owns(&state, &ctx));
+
+        // With an empty pool the payment can't be paid either.
+        let creature = super::bind(&state, guide);
+        for op in [
+            E5aOpV1::FlashPayV1 { creature },
+            E5aOpV1::FlashSacrificeV1 { creature },
+        ] {
+            let mut captured = false;
+            super::super::execute::flash_payment(&op, &ctx, &mut state, |_| {
+                captured = true;
+                false
+            });
+            assert!(captured, "{op:?}");
+            // The declined capture stops the sacrifice.
+            assert_eq!(state.objects.get(guide).zone, Zone::Battlefield, "{op:?}");
         }
     }
 }
