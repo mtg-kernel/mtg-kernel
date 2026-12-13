@@ -30931,7 +30931,9 @@ fn check_golem_mark_v1(
 }
 
 fn golem_beneath_layers_v1(paid: bool) {
-    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let visible = |game: &GameState, object| {
+        crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value(game, object).is_some()
+    };
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
     for prototype in [false, true] {
@@ -30954,7 +30956,7 @@ fn golem_beneath_layers_v1(paid: bool) {
             // The full-price model and the host have the same printing but
             // can have different prototype status.
             let model = put(&mut both, actor, "Boulderbranch Golem", Zone::Battlefield);
-            assert!(!is_prototyped_permanent(&both, model));
+            assert!(!visible(&both, model));
             if !aegis_first {
                 cover_with_model_v1(&mut both, actor, donor, model);
             }
@@ -30969,7 +30971,7 @@ fn golem_beneath_layers_v1(paid: bool) {
                 both.objects.get(donor).card_def,
                 if aegis_first { original } else { borrowed }
             );
-            assert!(!is_prototyped_permanent(&both, donor));
+            assert!(!visible(&both, donor));
             check_golem_mark_v1(&mut wrong, &label, &both, host, prototype, true);
 
             for early in [false, true] {
@@ -30977,7 +30979,7 @@ fn golem_beneath_layers_v1(paid: bool) {
                 if early {
                     disenchant_aegis_v1(&mut game, actor, aegis);
                     assert_eq!(game.objects.get(donor).card_def, original);
-                    assert!(!is_prototyped_permanent(&game, donor));
+                    assert!(!visible(&game, donor));
                     check_golem_mark_v1(
                         &mut wrong,
                         &format!("{label} removed"),
@@ -31002,7 +31004,7 @@ fn golem_beneath_layers_v1(paid: bool) {
                     game.objects.get(donor).card_def,
                     if early { original } else { borrowed }
                 );
-                assert_eq!(is_prototyped_permanent(&game, donor), early && prototype);
+                assert_eq!(visible(&game, donor), early && prototype);
                 check_golem_mark_v1(
                     &mut wrong,
                     &format!("{label} cleanup early={early}"),
@@ -31014,7 +31016,7 @@ fn golem_beneath_layers_v1(paid: bool) {
                 if !early {
                     disenchant_aegis_v1(&mut game, actor, aegis);
                     assert_eq!(game.objects.get(donor).card_def, original);
-                    assert_eq!(is_prototyped_permanent(&game, donor), prototype);
+                    assert_eq!(visible(&game, donor), prototype);
                     check_golem_mark_v1(
                         &mut wrong,
                         &format!("{label} late"),
@@ -31028,6 +31030,156 @@ fn golem_beneath_layers_v1(paid: bool) {
         }
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GolemCaptureV1 {
+    Physical,
+    PaidDonor,
+    PaidCapture,
+    Saheeli,
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_physical_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::Physical);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_paid_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::PaidDonor);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_paid_capture_of_same_borrowed_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::PaidCapture);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_saheeli_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::Saheeli);
+}
+
+fn paid_golem_v1(state: &mut GameState, actor: PlayerId, donor: ObjectId) -> ObjectId {
+    bestow_nantuko_v1(state, actor, donor);
+    springheart_landfall_v1(state, actor, false);
+    let receipts = token_receipts_v1(state);
+    let [(_, token, _)] = receipts.as_slice() else {
+        panic!("one paid copy expected: {receipts:?}")
+    };
+    assert_eq!(
+        state.objects.get(*token).card_def,
+        state.objects.get(donor).card_def
+    );
+    *token
+}
+
+/// The donor and the card in exile have the same printing. Only the donor
+/// is prototyped. Its own marker must survive the borrowed normal printing.
+fn masked_golem_capture_v1(route: GolemCaptureV1) {
+    use crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let golem = r12a_golem_v1(&mut game, actor, true);
+    let host = match route {
+        GolemCaptureV1::PaidDonor => paid_golem_v1(&mut game, actor, golem),
+        GolemCaptureV1::Saheeli => {
+            let stone = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+            cover_with_model_v1(&mut game, actor, stone, golem);
+            stone
+        }
+        GolemCaptureV1::Physical | GolemCaptureV1::PaidCapture => golem,
+    };
+    let link = live_link_v1(&game, host);
+    assert_eq!(prototype_battlefield_mana_value(&game, host), Some(4));
+    let before = game.engine.event_history.len();
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    let borrowed = game.objects.get(host).card_def;
+    assert_eq!(game.objects.get(golem).card_def, borrowed);
+    let exile = game.engine.event_history[before..]
+        .iter()
+        .position(|row| {
+            matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).card_def == borrowed
+            && game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+        })
+        .expect("Aegis exiled the other Golem")
+        + before;
+    assert_eq!(prototype_battlefield_mana_value(&game, host), None);
+    assert_eq!(engine::object_mana_value(&game, host), 7);
+    let donor = if route == GolemCaptureV1::PaidCapture {
+        let token = paid_golem_v1(&mut game, actor, host);
+        assert_eq!(engine::object_mana_value(&game, token), 7);
+        token
+    } else {
+        host
+    };
+    let equipped = reanimated_v1(&game, actor, donor);
+    let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+        continued_v1(g, |s| {
+            disenchant_aegis_v1(s, actor, aegis);
+            assert_eq!(prototype_battlefield_mana_value(s, host), Some(4));
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (stage, result) in [("equipped", &equipped), ("removed", &removed)] {
+        let label = format!("R19l {route:?} {stage}");
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[("missing normal Golem exile", &|s| {
+                r9_unrelated_row_v1(s, exile)
+            })],
+        );
+        if let Ok(s) = result {
+            let recipient = golem_recipient_v1(s, donor, false);
+            assert_eq!(s.objects.get(recipient).card_def, borrowed);
+            assert_eq!(engine::object_mana_value(s, recipient), 7);
+            assert!(s
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .pf2c
+                .prototyped_permanents
+                .contains(&link));
+            let row = serde_json::to_value(s.engine.event_history.get(exile).unwrap()).unwrap();
+            let restored = with_history_row_v1(&r9_unrelated_row_v1(s, exile), exile, |x| *x = row);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19l_eternal_cast_metamorph_copies_the_borrowed_normal_golem() {
+    let actor = PlayerId::P0;
+    for borrow in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, true);
+        let aegis =
+            borrow.then(|| equip_borrowed_v1(&mut game, actor, golem, "Boulderbranch Golem"));
+        let morph = put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+        cast_v1(&mut game, morph, &[]);
+        settle_choosing_v1(&mut game, Some(golem));
+        assert_eq!(game.objects.get(morph).zone, Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(morph).card_def,
+            game.objects.get(golem).card_def
+        );
+        let expected = if borrow { 7 } else { 4 };
+        assert_eq!(engine::object_mana_value(&game, morph), expected);
+        if let Some(aegis) = aegis {
+            disenchant_aegis_v1(&mut game, actor, aegis);
+            assert_eq!(engine::object_mana_value(&game, golem), 4);
+            assert_eq!(engine::object_mana_value(&game, morph), expected);
+        }
+        assert_relabeled_game_holds_v1("R19l cast Metamorph", actor, &game);
+    }
 }
 
 #[test]
