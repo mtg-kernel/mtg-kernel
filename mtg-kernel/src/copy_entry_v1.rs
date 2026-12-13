@@ -7568,6 +7568,17 @@ fn sprite_entry_row_v1(
     targeting_controller: PlayerId,
 ) -> Option<usize> {
     let history = &state.engine.event_history;
+    // The engine assigns a graveyard card to its owner before the move.
+    // The return effect determines who controls it after the move.
+    let checked_entry = |i: usize| match history.get(i)? {
+        CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Graveyard,
+            controller_before,
+            ..
+        } => (state.objects.try_get(*object)?.owner == *controller_before).then_some(i),
+        _ => Some(i),
+    };
     let mut crossed = (after + 1..targeted)
         .rev()
         .filter(|&i| return_interval_crossed_v1(history.get(i)));
@@ -7576,7 +7587,7 @@ fn sprite_entry_row_v1(
         CommittedEvent::ZoneChange {
             to: Zone::Battlefield,
             ..
-        } => return Some(latest),
+        } => return checked_entry(latest),
         CommittedEvent::ZoneChange {
             object,
             from: Zone::Stack,
@@ -7616,7 +7627,7 @@ fn sprite_entry_row_v1(
         ..
     }) = history.get(entered)
     else {
-        return Some(entered);
+        return checked_entry(entered);
     };
     if *controller_before == targeting_controller {
         return Some(entered);
