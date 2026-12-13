@@ -1342,6 +1342,44 @@ fn flash_paid_karmic_guide_targets_once_flash_finishes() {
     }
 }
 
+/// P1 casts Show and Tell; P0 answers with Flash for Karmic Guide and
+/// sacrifices it, by choice or for want of mana. With Show and Tell on top
+/// once Flash leaves the stack, a linked operation is possible, and the
+/// Guide's entry must still trigger: P0 chooses between the Arbor and the
+/// newly dead Guide before any priority, the trigger sits above Show and
+/// Tell and returns the Arbor, and Show and Tell is still waiting.
+#[test]
+fn flash_sacrifice_over_show_and_tell_keeps_karmic_guides_entry_trigger() {
+    for answer in [FlashAnswer::Sacrifice, FlashAnswer::PayUnaffordable] {
+        for reload in [false, true] {
+            let label = format!("{answer:?}, reload {reload}");
+            let mut state = islands();
+            opponents_main_phase(&mut state);
+            let arbor = put(&mut state, P0, "Dryad Arbor", Zone::Graveyard);
+            let guide = put(&mut state, P0, "Karmic Guide", Zone::Hand);
+            let show = put(&mut state, P1, "Show and Tell", Zone::Hand);
+            pool(&mut state, P1, &[ManaColor::U], 2);
+            cast(&mut state, show, &[]);
+            let (flash, generation) =
+                flash_in_response(&mut state, guide, (&[], 0), answer, reload);
+            let legal = entry_trigger_above(&mut state, guide, generation, show, arbor);
+            assert_eq!(legal.len(), 2, "{label}: {legal:?}");
+            assert!(legal.contains(&Target::Object(guide)), "{label}");
+            assert_eq!(zone(&state, guide), Zone::Graveyard, "{label}");
+            assert_eq!(zone(&state, flash), Zone::Graveyard, "{label}");
+            pass_until(&mut state, |s| s.stack.len() == 1);
+            assert_eq!(zone(&state, arbor), Zone::Battlefield, "{label}");
+            assert_eq!(state.objects.get(arbor).controller, P0, "{label}");
+            assert_eq!(
+                stack_rows(&state),
+                vec![(show, P1, StackItemKind::Spell)],
+                "{label}"
+            );
+            assert_eq!(zone(&state, show), Zone::Stack, "{label}");
+        }
+    }
+}
+
 #[test]
 fn torpor_orb_still_stops_the_entry_trigger_of_a_creature_flash_sacrifices() {
     for answer in [FlashAnswer::Sacrifice, FlashAnswer::PayUnaffordable] {

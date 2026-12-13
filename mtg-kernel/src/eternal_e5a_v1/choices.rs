@@ -290,27 +290,27 @@ pub(crate) fn drive(
             })?;
             Ok(false)
         }
-        E5aOpV1::FlashPayV1 { .. } | E5aOpV1::FlashSacrificeV1 { .. } => {
+        E5aOpV1::FlashPayV1 { creature } | E5aOpV1::FlashSacrificeV1 { creature } => {
             // The resumable interpreter dispatches these leaves here (they
-            // stage no decision) so the creature's entry triggers, which
-            // triggered as it entered (CR 603.2), are matched before Flash
-            // sacrifices it, instead of being lost at the checkpoint after.
+            // stage no decision). The creature's entry triggered as it
+            // entered (CR 603.2): match the resolution's events while it is
+            // still there, before a sacrifice can remove it, and hold them
+            // for the resolution's checkpoint. Then run the leaf by its
+            // ordinary route, which keeps its payment and every event and
+            // linked-operation guard.
             let held: &EffectContinuation = continuation;
-            if atomic_route_owns(state, &held.ctx) {
-                // Exactly the route these leaves took before: no-op when
-                // halted, or the surrounding owner and payment checks.
-                let source = held.ctx.source;
-                crate::effect::try_execute_v1(&e5a(op.clone()), &held.ctx, state).map_err(
-                    |crossed| {
-                        crossed.settle_at(state, source);
-                        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
-                    },
-                )?;
+            if captures_flash_entry(state, &held.ctx, *creature)
+                && !capture_before_departure(state, held)
+            {
                 return Ok(false);
             }
-            super::execute::flash_payment(op, &held.ctx, state, |state| {
-                capture_before_departure(state, held)
-            });
+            let source = held.ctx.source;
+            crate::effect::try_execute_v1(&e5a(op.clone()), &held.ctx, state).map_err(
+                |crossed| {
+                    crossed.settle_at(state, source);
+                    crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+                },
+            )?;
             Ok(false)
         }
         other => {
@@ -383,22 +383,29 @@ fn kozilek(
     }
 }
 
-/// Whether the atomic interpreter's own checks own a Flash payment leaf: a
-/// halted game (the leaf does nothing), a pending or potential linked
-/// operation that must own the whole effect, or a resolution with a donated
-/// payment (which halts). These keep the generic route unchanged.
+/// Whether Flash's payment or sacrifice leaf matches the resolution's
+/// earlier events before it runs: not in a halted game or a resolution with
+/// a donated payment (the ordinary route does nothing there), not while a
+/// linked operation is actually suspended (it owns every event until it is
+/// answered), and only while the creature is the incarnation Flash put
+/// onto the battlefield.
 ///
-/// `needs_surrounding_operation_owner`, not the catalog-wide
-/// `needs_event_owner`: an executable Meddling Mage or banner definition in
-/// the catalog makes the latter true in every Eternal game, while `event`
-/// still declines an `OperationV1::Effect` that has no color entry. The
-/// payment's and sacrifice's own commits keep their event guards.
-fn atomic_route_owns(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
-    state.engine.halted.is_some()
-        || crate::linked_aura_operation_v1::needs_surrounding_operation_owner(state)
-        || ctx
+/// A merely potential linked operation does not stop the match. Its
+/// predicate reads the current stack, so it holds, for example, when Flash
+/// answers Show and Tell, and an executable Meddling Mage in the catalog
+/// makes `needs_event_owner` true in every Eternal game. The leaf's own
+/// route still decides whether that owner runs the effect.
+fn captures_flash_entry(
+    state: &GameState,
+    ctx: &crate::effect::ExecCtx,
+    creature: EffectObjectBinding,
+) -> bool {
+    state.engine.halted.is_none()
+        && !crate::linked_aura_operation_v1::has_pending(state)
+        && !ctx
             .stack_item_id
             .is_some_and(|id| crate::fixed_source_damage_v3::has_donated_payment(state, id))
+        && binding_live(state, creature)
 }
 
 /// Match the triggers of the resolution's events so far (Kozilek's
@@ -652,51 +659,80 @@ mod tests {
 
     /// #1207: in an ordinary Eternal game, an executable Meddling Mage in
     /// the catalog makes `needs_event_owner` true with no linked operation
-    /// pending or possible. Flash's payment leaf must still take the driver
-    /// route, so its sacrifice runs the capture callback first.
+    /// pending. The driver arm still matches the entry of Flash's creature
+    /// before the sacrifice: Karmic Guide's trigger waits for the
+    /// resolution's checkpoint with its battlefield source, and the Guide is
+    /// in the graveyard.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn flash_payment_runs_the_capture_with_meddling_mage_only_in_the_catalog() {
+    fn flash_payment_captures_the_entry_with_meddling_mage_only_in_the_catalog() {
+        use crate::effect::EffectContinuation;
         use crate::engine::{self, Action, Decision};
+        use crate::event::{self, ProposedEvent};
         use crate::ids::PlayerId;
         use crate::mana::ManaColor;
         use crate::policy_observation_v6::tests::{put, ready_state};
 
-        let mut state = ready_state();
-        let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
-        let pool = &mut state.players[0].mana_pool;
-        pool[ManaColor::U.pool_index()] += 1;
-        pool[ManaColor::C.pool_index()] += 1;
-        engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
-        assert!(matches!(
-            engine::advance_until_decision(&mut state),
-            Decision::CastSpellOrPass { .. }
-        ));
-        let item = state.stack.last().unwrap().clone();
-        assert_eq!(item.source, flash);
-        let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
-        let guide = put(&mut state, PlayerId::P0, "Karmic Guide", Zone::Battlefield);
+        for sacrifice in [false, true] {
+            let mut state = ready_state();
+            let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
+            let guide = put(&mut state, PlayerId::P0, "Karmic Guide", Zone::Hand);
+            let pool = &mut state.players[0].mana_pool;
+            pool[ManaColor::U.pool_index()] += 1;
+            pool[ManaColor::C.pool_index()] += 1;
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            // The resolving Flash is held off the stack, as on resumption.
+            let item = state.stack.pop().unwrap();
+            assert_eq!(item.source, flash);
+            let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_under_controller(guide, PlayerId::P0),
+            );
+            assert_eq!(state.objects.get(guide).zone, Zone::Battlefield);
+            let generation = state.objects.get(guide).zone_change_count;
 
-        let mage = crate::card_def::card_id_by_name("Meddling Mage").unwrap();
-        assert!(crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(mage));
-        assert!(crate::linked_aura_operation_v1::needs_event_owner(&state));
-        assert!(!crate::linked_aura_operation_v1::needs_surrounding_operation_owner(&state));
-        assert!(!super::atomic_route_owns(&state, &ctx));
+            let mage = crate::card_def::card_id_by_name("Meddling Mage").unwrap();
+            assert!(crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(mage));
+            assert!(crate::linked_aura_operation_v1::needs_event_owner(&state));
+            assert!(!crate::linked_aura_operation_v1::has_pending(&state));
 
-        // With an empty pool the payment can't be paid either.
-        let creature = super::bind(&state, guide);
-        for op in [
-            E5aOpV1::FlashPayV1 { creature },
-            E5aOpV1::FlashSacrificeV1 { creature },
-        ] {
-            let mut captured = false;
-            super::super::execute::flash_payment(&op, &ctx, &mut state, |_| {
-                captured = true;
-                false
-            });
-            assert!(captured, "{op:?}");
-            // The declined capture stops the sacrifice.
-            assert_eq!(state.objects.get(guide).zone, Zone::Battlefield, "{op:?}");
+            // With an empty pool the payment can't be paid either.
+            let creature = super::bind(&state, guide);
+            let op = if sacrifice {
+                E5aOpV1::FlashSacrificeV1 { creature }
+            } else {
+                E5aOpV1::FlashPayV1 { creature }
+            };
+            let mut continuation = EffectContinuation {
+                resolving_item: item,
+                ctx,
+                frames: Vec::new(),
+                choice: None,
+                answered_choice_guard: None,
+            };
+            assert_eq!(
+                super::drive(&mut state, &mut continuation, &op, Vec::new()),
+                Ok(false),
+                "{op:?}"
+            );
+            assert_eq!(state.objects.get(guide).zone, Zone::Graveyard, "{op:?}");
+            assert!(state.stack.is_empty(), "{op:?}: no trigger is placed yet");
+            let waiting = crate::eternal_vintage_e7b_v1::dredge::waiting_triggers(&state);
+            let [trigger] = waiting else {
+                panic!("{op:?}: expected the Guide's waiting trigger, got {waiting:?}");
+            };
+            assert_eq!((trigger.source, trigger.controller), (guide, PlayerId::P0));
+            let origin = trigger.source_contract.unwrap();
+            assert_eq!(
+                (origin.zone, origin.zone_change_count),
+                (Zone::Battlefield, generation),
+                "{op:?}"
+            );
         }
     }
 }
