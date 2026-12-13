@@ -6348,12 +6348,13 @@ fn bloodletter_aura_at_v1(
         let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
             continue;
         };
-        if object == host.object
-            || !def.is_executable()
-            || !(def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
-                || matches!(def.attachment, Some(AttachmentDef::AuraCreatureOverride(effect))
-                    if effect.loses_abilities))
-        {
+        let scream = def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM;
+        let moon = def.attachment == Some(AttachmentDef::AuraLandOverride);
+        let removes = matches!(
+            def.attachment,
+            Some(AttachmentDef::AuraCreatureOverride(effect)) if effect.loses_abilities
+        );
+        if object == host.object || !def.is_executable() || !(scream || moon || removes) {
             continue;
         }
         let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
@@ -6367,15 +6368,22 @@ fn bloodletter_aura_at_v1(
         if enchanted == Some(false) {
             continue;
         }
-        if def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM {
-            match suppression_without_auras_v1(state, source, at, entered) {
-                Some(true) => continue,
-                None => {
-                    uncertain = true;
-                    continue;
-                }
-                Some(false) => {}
+        // Moon checks the source for Tidebinder suppression. Scream
+        // checks the broader set of effects on its own printed ability.
+        let disabled = if scream {
+            suppression_without_auras_v1(state, source, at, entered)
+        } else if moon {
+            tidebinder_at_loss_v1(state, source, at, entered)
+        } else {
+            Some(false)
+        };
+        match disabled {
+            Some(true) => continue,
+            None => {
+                uncertain = true;
+                continue;
             }
+            Some(false) => {}
         }
         if enchanted == Some(true) {
             return Some(true);
