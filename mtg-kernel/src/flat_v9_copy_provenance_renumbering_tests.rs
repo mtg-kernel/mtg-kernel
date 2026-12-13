@@ -30850,6 +30850,187 @@ fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> Obj
 }
 
 #[test]
+fn flat_v9_round19k_eternal_physical_golem_under_aegis_and_saheeli() {
+    golem_beneath_layers_v1(false);
+}
+
+#[test]
+fn flat_v9_round19k_eternal_paid_golem_under_aegis_and_saheeli() {
+    golem_beneath_layers_v1(true);
+}
+
+fn cover_with_model_v1(game: &mut GameState, actor: PlayerId, host: ObjectId, model: ObjectId) {
+    let saheeli = put(game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    add_mana_v1(
+        game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(game, saheeli, &[]);
+    settle_choosing_v1(game, None);
+    saheeli_copy_v1(game, saheeli, host, model);
+}
+
+fn disenchant_aegis_v1(game: &mut GameState, actor: PlayerId, aegis: ObjectId) {
+    let spell = put(game, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(game, spell, &[Target::Object(aegis)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(game.objects.get(aegis).zone, Zone::Graveyard);
+}
+
+fn check_golem_mark_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &GameState,
+    host: crate::state::ObjectLinkV4,
+    prototype: bool,
+    covered: bool,
+) {
+    let actor = PlayerId::P0;
+    assert_eq!(live_link_v1(game, host.object), host);
+    let et = game.eternal_v1.as_ref().unwrap();
+    assert_eq!(
+        et.c8b.saheeli_copies.iter().any(|s| s.host == host),
+        covered
+    );
+    assert_eq!(
+        et.pf2c.saheeli_prev_prototyped.contains(&host),
+        covered && prototype
+    );
+    assert_eq!(
+        et.pf2c.prototyped_permanents.contains(&host),
+        !covered && prototype
+    );
+    verdict_v1(wrong, label, game, false);
+    let mut altered = game.clone();
+    let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+    let markers = if covered {
+        &mut pf.saheeli_prev_prototyped
+    } else {
+        &mut pf.prototyped_permanents
+    };
+    let original = markers.clone();
+    if prototype {
+        markers.retain(|&link| link != host);
+    } else {
+        markers.push(host);
+    }
+    verdict_v1(wrong, &format!("{label} reversed"), &altered, true);
+    let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+    if covered {
+        pf.saheeli_prev_prototyped = original;
+    } else {
+        pf.prototyped_permanents = original;
+    }
+    assert_eq!(altered, *game);
+    verdict_v1(wrong, &format!("{label} restored"), &altered, false);
+    b21_verdict_v1(wrong, label, || {
+        assert_relabeled_game_holds_v1(label, actor, game)
+    });
+}
+
+fn golem_beneath_layers_v1(paid: bool) {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (initial, donor) = if paid {
+            let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
+            (copy.expect("copy the paid Golem token"), first)
+        } else {
+            let mut base = ready_v1(actor);
+            let donor = r12a_golem_v1(&mut base, actor, prototype);
+            (
+                reanimated_v1(&base, actor, donor).expect("copy the physical Golem"),
+                donor,
+            )
+        };
+        golem_recipient_v1(&initial, donor, prototype);
+        let host = live_link_v1(&initial, donor);
+        let original = initial.objects.get(donor).card_def;
+        for aegis_first in [true, false] {
+            let mut both = initial.clone();
+            // The full-price model and the host have the same printing but
+            // can have different prototype status.
+            let model = put(&mut both, actor, "Boulderbranch Golem", Zone::Battlefield);
+            assert!(!is_prototyped_permanent(&both, model));
+            if !aegis_first {
+                cover_with_model_v1(&mut both, actor, donor, model);
+            }
+            let aegis = equip_borrowed_v1(&mut both, actor, donor, "Myr Enforcer");
+            let borrowed = both.objects.get(donor).card_def;
+            assert_ne!(original, borrowed);
+            if aegis_first {
+                cover_with_model_v1(&mut both, actor, donor, model);
+            }
+            let label = format!("R19k paid={paid} prototype={prototype} Aegis first={aegis_first}");
+            assert_eq!(
+                both.objects.get(donor).card_def,
+                if aegis_first { original } else { borrowed }
+            );
+            assert!(!is_prototyped_permanent(&both, donor));
+            check_golem_mark_v1(&mut wrong, &label, &both, host, prototype, true);
+
+            for early in [false, true] {
+                let mut game = both.clone();
+                if early {
+                    disenchant_aegis_v1(&mut game, actor, aegis);
+                    assert_eq!(game.objects.get(donor).card_def, original);
+                    assert!(!is_prototyped_permanent(&game, donor));
+                    check_golem_mark_v1(
+                        &mut wrong,
+                        &format!("{label} removed"),
+                        &game,
+                        host,
+                        prototype,
+                        true,
+                    );
+                }
+                let turn = game.turn;
+                run_until_v1(
+                    &mut game,
+                    |s, d| {
+                        s.turn > turn
+                            && s.active_player == actor
+                            && s.step == Step::Main1
+                            && idle_v1(s, d)
+                    },
+                    |_, _| None,
+                );
+                assert_eq!(
+                    game.objects.get(donor).card_def,
+                    if early { original } else { borrowed }
+                );
+                assert_eq!(is_prototyped_permanent(&game, donor), early && prototype);
+                check_golem_mark_v1(
+                    &mut wrong,
+                    &format!("{label} cleanup early={early}"),
+                    &game,
+                    host,
+                    prototype,
+                    false,
+                );
+                if !early {
+                    disenchant_aegis_v1(&mut game, actor, aegis);
+                    assert_eq!(game.objects.get(donor).card_def, original);
+                    assert_eq!(is_prototyped_permanent(&game, donor), prototype);
+                    check_golem_mark_v1(
+                        &mut wrong,
+                        &format!("{label} late"),
+                        &game,
+                        host,
+                        prototype,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
     physical_donor_prototype_v1(false);
 }
