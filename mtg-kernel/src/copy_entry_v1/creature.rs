@@ -124,11 +124,11 @@ impl CreatureCopyRuleV1 {
 pub(crate) fn creature_grant(state: &GameState, object: ObjectId) -> CreatureGrantV1 {
     if read_state(state).is_none_or(|copies| copies.copy_mods.is_empty())
         || state.objects.get(object).v4.face_down_v1.is_some()
-        || crate::standard_cards_v1::active_aegis_copy(state, object)
-        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
     {
         return CreatureGrantV1::default();
     }
+    // Read the visible copy layer. An earlier Aegis or Curie can still be
+    // present underneath a Saheeli copy that grants Bird and flying.
     copies::active_copy_mods(state, object)
         .map(|mods| mods.creature_grant_v1)
         .unwrap_or_default()
