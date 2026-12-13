@@ -3132,23 +3132,62 @@ fn aegis_entry_aim_v1(
     aegis_target_in_v1(state, &prior[start..end], creature).is_some()
 }
 
-/// Aegis returns its card during the commit that removes this incarnation
-/// from the battlefield. Other cards can move in that commit, but another
-/// spell cannot resolve or be cast before the return. The slice starts
-/// just after the exile and ends immediately before the direct return.
-fn aegis_return_in_departure_v1(rows: &[CommittedEvent], equipment: ObjectId) -> bool {
+/// Follow only the first move out of this exile. A retrieval before
+/// departure (for instance by Karn) ends the link's claim on the card.
+/// Otherwise the same departure returns it, possibly into a new exile.
+fn aegis_return_possible_v1(
+    state: &GameState,
+    equipment: ObjectLinkV4,
+    card: ObjectLinkV4,
+    start: usize,
+    movement: Option<(usize, Zone, Zone)>,
+) -> bool {
+    let history = &state.engine.event_history;
+    let end = movement.map_or(history.len(), |(at, ..)| at);
+    let rows = &history[start..end];
     let Some(left) = rows.iter().position(|row| {
         matches!(row, CommittedEvent::ZoneChange {
             object, from: Zone::Battlefield, ..
-        } if *object == equipment)
+        } if *object == equipment.object)
     }) else {
+        // No independent direct return of a nonland from this exile.
+        return movement.is_none_or(|(_, _, to)| to != Zone::Battlefield);
+    };
+    if zone_and_zcc_before(state, equipment.object, start + left)
+        != Some((Zone::Battlefield, equipment.zone_change_count))
+    {
+        return false;
+    }
+    // An older Journey ability on this incarnation returns through a
+    // separate trigger. Its card can still be waiting when the source leaves.
+    if link_had_name(state, equipment, "Journey to Nowhere") {
+        return true;
+    }
+    let Some((when, Zone::Exile, to)) = movement else {
         return false;
     };
+    if zone_and_zcc_before(state, card.object, when) != Some((Zone::Exile, card.zone_change_count))
+    {
+        return false;
+    }
+    match to {
+        Zone::Battlefield => {}
+        Zone::Exile
+            if any_permanent_named_on_battlefield_at(
+                state,
+                crate::eternal_sideboard_s1a_v1::CONTAINMENT_PRIEST,
+                Some(card.object),
+                when,
+            ) => {}
+        _ => return false,
+    }
+    // Other cards can return in the same commit. No player can respond
+    // between the Equipment's departure and the return.
     !rows[left + 1..].iter().any(|row| {
-        is_step_boundary(row)
+        aegis_step_crossed_v1(row)
             || matches!(
                 row,
-                CommittedEvent::DeclaredAttacker { .. }
+                CommittedEvent::Targeted { .. }
                     | CommittedEvent::PublishedCastIdentityV1 { .. }
                     | CommittedEvent::SpellCast { .. }
                     | CommittedEvent::SpellCopyCreatedV1 { .. }
@@ -3313,20 +3352,8 @@ fn aegis_borrow_at_v1(
                 _ => None,
             });
         let end = movement.map_or(at, |(when, ..)| at.min(when));
-        // Aegis returns a nonland only after its own departure. The
-        // order still distinguishes a simultaneous Journey once both
-        // links are gone. An earlier trip to hand ends this inquiry.
-        let returned = match movement {
-            Some((when, Zone::Exile, Zone::Battlefield))
-                if *from == Zone::Battlefield
-                    && !def.has_type(crate::card_def::CardType::Land)
-                    && zone_and_zcc_before(state, *object, when)
-                        == Some((Zone::Exile, generation)) =>
-            {
-                Some(when)
-            }
-            _ => None,
-        };
+        let direct_return =
+            *from == Zone::Battlefield && !def.has_type(crate::card_def::CardType::Land);
         let window = &history[start..end];
         let equipped = aegis_target_in_v1(state, window, donor);
         let skydiver =
@@ -3341,14 +3368,17 @@ fn aegis_borrow_at_v1(
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
                 if !present(i)
-                    // An older choice could borrow from Journey on this same
-                    // incarnation. Journey returns through a later trigger.
-                    || returned.is_some_and(|when| {
-                        let rows = &state.engine.event_history[start..when];
-                        present(when)
-                            || (!aegis_return_in_departure_v1(rows, aegis)
-                                && !link_had_name(state, link, "Journey to Nowhere"))
-                    })
+                    || (direct_return
+                        && !aegis_return_possible_v1(
+                            state,
+                            link,
+                            ObjectLinkV4 {
+                                object: *object,
+                                zone_change_count: generation,
+                            },
+                            start,
+                            movement,
+                        ))
                     || aegis_elsewhere_at_entry_v1(state, link, donor, at)
                 {
                     return false;
