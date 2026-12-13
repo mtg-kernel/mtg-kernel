@@ -2889,6 +2889,52 @@ fn matching_exile_record_v1(
         }
 }
 
+/// Woodland can copy a permanent card from the graveyard. Its activation
+/// need not log that target. Bound the first possible new equip by the
+/// presence of a different physical Aegis, even if it has since moved.
+fn woodland_aegis_start_v1(
+    state: &GameState,
+    source: ObjectId,
+    applied: usize,
+    end: usize,
+) -> Option<usize> {
+    let aegis = card_id_by_name("Assimilation Aegis")?;
+    let start = applied + 1;
+    let window = state.engine.event_history.get_range_v2(start..end)?;
+    state
+        .objects
+        .iter()
+        .filter_map(|(object, live)| {
+            if object == source
+                || live.v4.is_token
+                || !incarnation_had_card_def_v1(state, object, live.zone_change_count, aegis)
+                || physical_printing_v1(state, object).is_some_and(|printed| printed != aegis)
+            {
+                return None;
+            }
+            if matches!(
+                zone_and_zcc_at(state, object, applied),
+                Some((Zone::Graveyard, _))
+            ) {
+                return Some(start);
+            }
+            window
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::ZoneChange {
+                            object: moved,
+                            to: Zone::Graveyard,
+                            ..
+                        } if *moved == object
+                    )
+                })
+                .map(|offset| start + offset + 1)
+        })
+        .min()
+}
+
 /// Search disjoint intervals for a possible attachment. Greaves can keep
 /// an earlier borrow, but equipping while showing Greaves cannot start
 /// one. A nonattachment form ends all earlier borrows. Read only direct
@@ -2939,6 +2985,13 @@ fn aegis_attachment_possible_v1(
         let Some(def) = CARD_DEFS.get(usize::from(values.card_def)) else {
             return false;
         };
+        if def.name == "Shifting Woodland" && values.face_index == 0 {
+            // The land detaches. A fresh aim after Woodland can start a
+            // different borrow if its ability could have restored the Aegis.
+            return found
+                || woodland_aegis_start_v1(state, link.object, at, upper)
+                    .is_some_and(|lo| aimed(lo, upper));
+        }
         let can_stay = |face| {
             let subtypes = def.subtypes_for_face(face);
             def.equipment.is_some()
