@@ -4638,4 +4638,337 @@ mod eternal {
             assert_eq!(created(&crossed), 1, "{name}");
         }
     }
+
+    /// The owner's view of the library before a stopped move survives it:
+    /// each known card keeps its incarnation at its (possibly shifted) place.
+    fn library_view_kept(before: &GameState, after: &GameState, owner: PlayerId) {
+        let known = before.known_library_cards(owner, owner);
+        assert!(!known.is_empty());
+        for entry in known {
+            let kept = after
+                .known_library_cards(owner, owner)
+                .iter()
+                .find(|kept| kept.object == entry.object)
+                .expect("library knowledge survives the stopped move");
+            assert_eq!(kept.zone_change_count, entry.zone_change_count);
+            assert_eq!(
+                after.players[owner.index()].library[kept.position as usize],
+                entry.object
+            );
+        }
+    }
+
+    /// The exact fit shuffled: it drew randomness past `before` and left the
+    /// owner no position knowledge.
+    fn shuffled(before: &GameState, fit: &GameState, owner: PlayerId) {
+        assert!(before.legacy_rng().is_some());
+        assert_ne!(fit.legacy_rng(), before.legacy_rng());
+        assert!(fit.known_library_cards(owner, owner).is_empty());
+    }
+
+    fn moved_from(
+        cards: &[ObjectId],
+        from: Zone,
+        to: Zone,
+    ) -> impl Fn(&CommittedEvent) -> bool + '_ {
+        move |event| {
+            matches!(event, CommittedEvent::ZoneChange { object, from: start, to: end, .. }
+                if *start == from && *end == to && cards.contains(object))
+        }
+    }
+
+    #[test]
+    fn shuffle_gamble_stops_at_the_tutored_move_or_the_random_discard() {
+        let mut state = world();
+        let found = put(&mut state, P0, "Lightning Bolt", Zone::Library);
+        let spare = put(&mut state, P0, "Forest", Zone::Hand);
+        let gamble = put(&mut state, P0, "Gamble", Zone::Hand);
+        state.reveal_library_top(P0, P0, 2);
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        cast(&mut state, gamble);
+        before_resolution(&mut state, gamble, StackItemKind::Spell, &[]);
+        let pick = Target::Object(found);
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::ChooseEffectTargets { player: P0, legal_targets, min_targets: 1, max_targets: 1, .. }
+                if legal_targets.contains(&pick)
+        ));
+        let answer =
+            move |s: &mut GameState| answer_and_advance(s, Action::ChooseEffectTarget(pick));
+        let ((fit, completed), (tutored, halt)) = at_bound(
+            &state,
+            gamble,
+            answer,
+            zone_receipt(found, Zone::Library, Zone::Hand),
+        );
+        assert_eq!(halt, bound_halt(gamble));
+        // Stopped at the tutor: both cards in hand, the found one still
+        // hidden from the opponent, and nothing chosen at random.
+        for card in [found, spare] {
+            assert_eq!(tutored.objects.get(card).zone, Zone::Hand);
+        }
+        assert!(tutored.players[P0.index()].graveyard.is_empty());
+        assert_eq!(
+            tutored.known_hand_cards(P1, P0),
+            state.known_hand_cards(P1, P0)
+        );
+        assert_eq!(tutored.legacy_rng(), state.legacy_rng());
+        library_view_kept(&state, &tutored, P0);
+
+        // The random discard selects once from the tutored hand.
+        let mut selected = tutored.clone();
+        let chosen = selected.random_hand_card_v1(P0).unwrap().unwrap();
+        assert_ne!(selected.legacy_rng(), state.legacy_rng());
+        let ((_, _), (discarded, halt)) = at_bound(
+            &state,
+            gamble,
+            answer,
+            moved_from(&[found, spare], Zone::Hand, Zone::Graveyard),
+        );
+        assert_eq!(halt, bound_halt(gamble));
+        assert_eq!(discarded.players[P0.index()].graveyard, vec![chosen]);
+        assert_eq!(discarded.legacy_rng(), selected.legacy_rng());
+        library_view_kept(&state, &discarded, P0);
+
+        assert!(
+            matches!(completed, Decision::CastSpellOrPass { .. }),
+            "{completed:?}"
+        );
+        assert_eq!(fit.objects.get(chosen).zone, Zone::Graveyard);
+        assert_eq!(fit.players[P0.index()].hand.len(), 1);
+        assert_eq!(fit.objects.get(gamble).zone, Zone::Graveyard);
+        shuffled(&selected, &fit, P0);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn shuffle_blocked_gamble_stops_at_the_random_discard() {
+        let mut state = world();
+        let ashiok = put(&mut state, P1, "Ashiok, Dream Render", Zone::Battlefield);
+        crate::planeswalker_v1::after_zone_change(&mut state, ashiok, None);
+        assert_eq!(crate::planeswalker_v1::loyalty(&state, ashiok), Some(5));
+        let spares = [
+            put(&mut state, P0, "Forest", Zone::Hand),
+            put(&mut state, P0, "Mountain", Zone::Hand),
+        ];
+        let gamble = put(&mut state, P0, "Gamble", Zone::Hand);
+        state.reveal_library_top(P0, P0, 2);
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        cast(&mut state, gamble);
+        before_resolution(&mut state, gamble, StackItemKind::Spell, &[]);
+        let mut selected = state.clone();
+        let chosen = selected.random_hand_card_v1(P0).unwrap().unwrap();
+        assert_ne!(selected.legacy_rng(), state.legacy_rng());
+        let (fit, discarded) = resolve_at_bound(
+            &state,
+            gamble,
+            moved_from(&spares, Zone::Hand, Zone::Graveyard),
+        );
+        assert_eq!(discarded.players[P0.index()].graveyard, vec![chosen]);
+        assert_eq!(discarded.legacy_rng(), selected.legacy_rng());
+        library_view_kept(&state, &discarded, P0);
+        assert_eq!(fit.objects.get(chosen).zone, Zone::Graveyard);
+        assert_eq!(fit.players[P0.index()].library.len(), 8, "nothing found");
+        shuffled(&selected, &fit, P0);
+    }
+
+    #[test]
+    fn shuffle_deglamer_stops_at_the_public_insert_before_shuffling() {
+        let mut state = world();
+        let ring = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Deglamer", Zone::Hand);
+        state.reveal_library_top(P1, P1, 2);
+        state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 2;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(ring)],
+        );
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            spell,
+            zone_receipt(ring, Zone::Battlefield, Zone::Library),
+        );
+        assert_eq!(crossed.players[P1.index()].library.first(), Some(&ring));
+        for observer in [P0, P1] {
+            assert!(crossed
+                .known_library_cards(observer, P1)
+                .iter()
+                .any(|entry| entry.object == ring && entry.position == 0));
+        }
+        assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+        library_view_kept(&state, &crossed, P1);
+        assert_eq!(fit.players[P1.index()].library.len(), 9);
+        assert!(fit.known_library_cards(P0, P1).is_empty());
+        shuffled(&state, &fit, P1);
+    }
+
+    #[test]
+    fn shuffle_gaeas_blessing_trigger_stops_at_the_graveyard_batch() {
+        let mut state = world();
+        let mut batch = vec![
+            put(&mut state, P0, "Forest", Zone::Graveyard),
+            put(&mut state, P0, "Llanowar Elves", Zone::Graveyard),
+        ];
+        let blessing = put(&mut state, P0, "Gaea's Blessing", Zone::Library);
+        batch.push(blessing);
+        state.reveal_library_top(P0, P0, 2);
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::zone_change(blessing, Zone::Graveyard),
+        );
+        before_resolution(&mut state, blessing, StackItemKind::TriggeredAbility, &[]);
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            blessing,
+            moved_from(&batch, Zone::Graveyard, Zone::Library),
+        );
+        assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+        library_view_kept(&state, &crossed, P0);
+        assert!(fit.players[P0.index()].graveyard.is_empty());
+        assert_eq!(fit.players[P0.index()].library.len(), 11);
+        shuffled(&state, &fit, P0);
+    }
+
+    #[test]
+    fn shuffle_target_cards_stop_at_the_batch_for_blessing_and_reclamation() {
+        for (name, chosen, draws) in [("Gaea's Blessing", 3, 1), ("Krosan Reclamation", 2, 0)] {
+            let mut state = world();
+            let cards = [
+                put(&mut state, P0, "Forest", Zone::Graveyard),
+                put(&mut state, P0, "Mountain", Zone::Graveyard),
+                put(&mut state, P0, "Llanowar Elves", Zone::Graveyard),
+                put(&mut state, P0, "Lightning Bolt", Zone::Graveyard),
+            ];
+            let spell = put(&mut state, P0, name, Zone::Hand);
+            state.reveal_library_top(P0, P0, 2);
+            state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 2;
+            cast(&mut state, spell);
+            let targets = std::iter::once(Target::Player(P0))
+                .chain(cards[..chosen].iter().map(|&card| Target::Object(card)))
+                .collect::<Vec<_>>();
+            before_resolution(&mut state, spell, StackItemKind::Spell, &targets);
+            let (fit, crossed) = resolve_at_bound(
+                &state,
+                spell,
+                moved_from(&cards[..chosen], Zone::Graveyard, Zone::Library),
+            );
+            assert!(crossed.players[P0.index()].hand.is_empty(), "{name}");
+            assert_eq!(crossed.legacy_rng(), state.legacy_rng(), "{name}");
+            library_view_kept(&state, &crossed, P0);
+            for &card in &cards[chosen..] {
+                assert_eq!(fit.objects.get(card).zone, Zone::Graveyard, "{name}");
+            }
+            assert_eq!(
+                fit.players[P0.index()].library.len(),
+                8 + chosen - draws,
+                "{name}"
+            );
+            assert_eq!(fit.players[P0.index()].hand.len(), draws, "{name}");
+            shuffled(&state, &fit, P0);
+        }
+    }
+
+    /// An extraction of an opposing Llanowar Elves, with copies in its
+    /// owner's graveyard (the target first), hand and library bottom, at the
+    /// spell's resolution.
+    fn extraction_ready(name: &str) -> (GameState, ObjectId, [ObjectId; 4]) {
+        let mut state = world();
+        let copies = [
+            put(&mut state, P1, "Llanowar Elves", Zone::Graveyard),
+            put(&mut state, P1, "Llanowar Elves", Zone::Graveyard),
+            put(&mut state, P1, "Llanowar Elves", Zone::Hand),
+            put(&mut state, P1, "Llanowar Elves", Zone::Library),
+        ];
+        state.reveal_library_top(P1, P1, 2);
+        let spell = put(&mut state, P0, name, Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(copies[0])],
+        );
+        (state, spell, copies)
+    }
+
+    /// Answers `action` and expects the caster's optional search over
+    /// `offered`, in roster order, of at most `max` cards.
+    fn extraction_search(state: &mut GameState, action: Action, offered: &[ObjectId], max: u16) {
+        let offered = offered
+            .iter()
+            .map(|&card| Target::Object(card))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            answer_and_advance(state, action),
+            Decision::ChooseEffectTargets { player: P0, legal_targets, min_targets: 0, max_targets, .. }
+                if legal_targets == offered && max_targets == max
+        ));
+    }
+
+    #[test]
+    fn shuffle_surgical_extraction_stops_at_the_exile_batch() {
+        let (mut state, spell, copies) = extraction_ready("Surgical Extraction");
+        // Every copy is optional; the second graveyard copy stays.
+        extraction_search(&mut state, Action::Pass, &copies, 4);
+        let pick = |card| Action::ChooseEffectTarget(Target::Object(card));
+        extraction_search(&mut state, pick(copies[0]), &copies[1..], 4);
+        extraction_search(&mut state, pick(copies[2]), &[copies[1], copies[3]], 4);
+        step(&mut state, pick(copies[3])).unwrap();
+        let exiled = [copies[0], copies[2], copies[3]];
+        let ((fit, completed), (crossed, halt)) = at_bound(
+            &state,
+            spell,
+            |s| answer_and_advance(s, Action::FinishEffectSelection),
+            moved_from(&exiled, Zone::Graveyard, Zone::Exile),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        assert_eq!(crossed.objects.get(copies[1]).zone, Zone::Graveyard);
+        assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+        library_view_kept(&state, &crossed, P1);
+        assert!(
+            matches!(completed, Decision::CastSpellOrPass { .. }),
+            "{completed:?}"
+        );
+        for card in exiled {
+            assert_eq!(fit.objects.get(card).zone, Zone::Exile);
+        }
+        assert_eq!(fit.objects.get(copies[1]).zone, Zone::Graveyard);
+        shuffled(&state, &fit, P1);
+    }
+
+    #[test]
+    fn shuffle_extirpate_stops_at_the_exile_batch() {
+        let (mut state, spell, copies) = extraction_ready("Extirpate");
+        // Graveyard copies are mandatory; the last optional pick completes
+        // the search at its maximum.
+        extraction_search(&mut state, Action::Pass, &copies[2..], 2);
+        extraction_search(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(copies[2])),
+            &copies[3..],
+            2,
+        );
+        let last = Target::Object(copies[3]);
+        let ((fit, completed), (crossed, halt)) = at_bound(
+            &state,
+            spell,
+            |s| answer_and_advance(s, Action::ChooseEffectTarget(last)),
+            moved_from(&copies[..2], Zone::Graveyard, Zone::Exile),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+        library_view_kept(&state, &crossed, P1);
+        assert!(
+            matches!(completed, Decision::CastSpellOrPass { .. }),
+            "{completed:?}"
+        );
+        for card in copies {
+            assert_eq!(fit.objects.get(card).zone, Zone::Exile);
+        }
+        shuffled(&state, &fit, P1);
+    }
 }

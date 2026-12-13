@@ -354,7 +354,9 @@ pub(crate) fn finish(
     let shuffle = state
         .preflight_library_shuffle(owner)
         .map_err(|e| e.to_string())?;
-    event::propose_and_commit_batch(
+    // A crossing in the exile batch ends the search before its shuffle and
+    // before any self-search record.
+    event::try_propose_and_commit_batch(
         state,
         original
             .bindings
@@ -362,7 +364,8 @@ pub(crate) fn finish(
             .filter(|card| extraction.mandatory(card) || picked.contains(card))
             .map(|card| ProposedEvent::zone_change(card.object, Zone::Exile))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     state
         .commit_library_shuffle(owner, shuffle)
         .map_err(|e| e.to_string())?;
