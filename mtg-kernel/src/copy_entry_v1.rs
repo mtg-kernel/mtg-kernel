@@ -6270,6 +6270,60 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
+/// The zone rewind preserves incarnations through phasing. Presence
+/// during the loss is a separate question. A target can identify a
+/// possible phase-out, but the history has no row for its resolution.
+fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    for (i, row) in history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(i, _)| *i < at)
+    {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = row
+        else {
+            continue;
+        };
+        if *target != link.object || *target_zone_change_count != link.zone_change_count {
+            continue;
+        }
+        // Either player could have controlled the permanent. Each
+        // untap phases in that player's group before their upkeep.
+        if [PlayerId::P0, PlayerId::P1]
+            .into_iter()
+            .all(|p| has_player_upkeep_between(state, p, i + 1, at))
+        {
+            continue;
+        }
+        if history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .any(|(_, row)| {
+                matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == *targeting_stack_item)
+            })
+        {
+            continue;
+        }
+        // Talon Gates targets when its entry trigger joins the stack.
+        let start = history[..i]
+            .iter()
+            .rposition(is_step_boundary)
+            .map_or(0, |j| j + 1);
+        if (start..i).any(|j| {
+            crate::trigger::battlefield_entry_object(&history[j]).is_some_and(|land| {
+                object_was_named_on_battlefield_at(state, land, "Talon Gates of Madara", j)
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Tidebinder writes the suppression on the source of the countered
 /// ability, including an ability granted by equipment. That list lasts
 /// for the host incarnation, even when the Tidebinder has since left.
@@ -6306,7 +6360,8 @@ fn tidebinder_at_loss_v1(
         {
             continue;
         }
-        if entered.is_some_and(|entry| entry.exact) {
+        if entered.is_some_and(|entry| entry.exact) && !phase_possible_at_loss_v1(state, source, at)
+        {
             return Some(true);
         }
         uncertain = true;
@@ -6901,7 +6956,10 @@ fn replaced_loss_matches_v1(
         if suppressed.contains(&Some(true)) {
             continue;
         }
-        if controller == Some(active) && !suppressed.contains(&None) {
+        if controller == Some(active)
+            && !suppressed.contains(&None)
+            && !phase_possible_at_loss_v1(state, host, at)
+        {
             required = required.saturating_mul(2);
         } else {
             ambiguous += 1;
