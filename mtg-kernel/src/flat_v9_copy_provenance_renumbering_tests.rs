@@ -15988,6 +15988,8 @@ enum R14aSpriteV1 {
     /// resolves onto the battlefield under the active player before the
     /// trigger returns the Sprite, and stays.
     FlashedNecromancy(bool),
+    /// As FlashedNecromancy, but Aether Vial delivers the Mastermind.
+    VialNecromancy(bool),
     /// Round 15g runs the same games with a cycling trigger instead.
     CycleDecree,
     /// Round 15l of PR #1173 (rulings 1750-1761): R9L only. As
@@ -16025,6 +16027,11 @@ fn r14a_setup_v1(
     (sprite_controller, opponent): (PlayerId, PlayerId),
     delivery: R14aSpriteV1,
 ) {
+    if matches!(delivery, R14aSpriteV1::VialNecromancy(_)) {
+        let actor = state.active_player;
+        let vial = put(state, actor, "Aether Vial", Zone::Battlefield);
+        state.objects.get_mut(vial).counters.charge = 2;
+    }
     match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell | R14aSpriteV1::CycleDecree => {}
         R14aSpriteV1::Vial => {
@@ -16055,6 +16062,7 @@ fn r14a_setup_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => {
             put(state, opponent, "Spellstutter Sprite", Zone::Graveyard);
@@ -20453,6 +20461,7 @@ fn sprite_delivered_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => game.players[player.opponent().index()]
             .graveyard
@@ -20496,6 +20505,7 @@ fn sprite_delivered_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..) => {
             let necromancy = put(game, player, "Necromancy", Zone::Hand);
             add_mana_v1(game, player, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
@@ -20511,7 +20521,7 @@ fn sprite_delivered_v1(
     };
     // Round 15a: at the active player's first priority with the Aura's
     // trigger on top, aimed at the Sprite, that player casts Dark Ritual.
-    // Round 15j: or Faerie Mastermind.
+    // Round 15j: or Faerie Mastermind. Round 16i: or activate Vial for it.
     if let (Some(answer), Some(aura)) = (r15j_answer_name_v1(delivery), deliverer) {
         let responder = game.active_player;
         run_until_v1(
@@ -20541,12 +20551,42 @@ fn sprite_delivered_v1(
             },
         );
         let card = put(game, responder, answer, Zone::Hand);
-        if answer == "Faerie Mastermind" {
-            add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        if matches!(delivery, R14aSpriteV1::VialNecromancy(_)) {
+            let vial = game.players[responder.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&id| game.objects.get(id).name == "Aether Vial")
+                .unwrap();
+            assert_eq!(game.objects.get(vial).counters.charge, 2);
+            activate_v1(game, vial, 0, &[]);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && state.objects.get(card).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| {
+                            item.source == aura && item.targets == [Target::Object(sprite)]
+                        })
+                },
+                |_, decision| match decision {
+                    Decision::ChooseEffectTargets { legal_targets, .. }
+                        if legal_targets.contains(&Target::Object(card)) =>
+                    {
+                        Some(Action::ChooseEffectTarget(Target::Object(card)))
+                    }
+                    _ => None,
+                },
+            );
+            assert_eq!(game.objects.get(card).controller, responder);
         } else {
-            add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+            if answer == "Faerie Mastermind" {
+                add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            } else {
+                add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+            }
+            cast_v1(game, card, &[]);
         }
-        cast_v1(game, card, &[]);
     }
     // Round 15l: the deliverer removes the second earlier spell while the
     // Aura's trigger waits.
@@ -22544,6 +22584,7 @@ fn r14a_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => (Zone::Graveyard, controller.opponent()),
     };
@@ -22567,6 +22608,7 @@ fn r14a_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => {
             assert!(uncast, "no cast of the Sprite");
@@ -22581,6 +22623,7 @@ fn r14a_rows_v1(
         | R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => assert_eq!(died, None, "the Sprite stayed"),
         R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
@@ -22667,6 +22710,7 @@ fn r14j_returner_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..) => true,
         R14aSpriteV1::Reanimate => false,
         other => panic!("{other:?} returns no Sprite"),
@@ -22716,6 +22760,10 @@ fn r14j_returner_rows_v1(
         // Round 15a: answered, only the Dark Ritual's rows lie between.
         // Round 15j: or the Faerie Mastermind's.
         let quiet = match delivery {
+            R14aSpriteV1::VialNecromancy(_) => {
+                let hand = r16i_mastermind_row_v1(game, entered, sprite_entry);
+                !crossed(entered + 1..hand) && !crossed(hand + 1..sprite_entry)
+            }
             R14aSpriteV1::AnsweredNecromancy(_) | R14aSpriteV1::FlashedNecromancy(_) => {
                 let [answer, answered] =
                     r15a_answer_rows_v1(game, delivery, [entered, sprite_entry]);
@@ -22879,6 +22927,7 @@ fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState
         R14aSpriteV1::Necromancy(true)
             | R14aSpriteV1::AnsweredNecromancy(true)
             | R14aSpriteV1::FlashedNecromancy(true)
+            | R14aSpriteV1::VialNecromancy(true)
             | R14aSpriteV1::RemovedNecromancy(_, true)
     ) {
         return state;
@@ -22970,6 +23019,7 @@ fn r14j_edits_v1(
         R14aSpriteV1::Necromancy(_)
             | R14aSpriteV1::AnsweredNecromancy(_)
             | R14aSpriteV1::FlashedNecromancy(_)
+            | R14aSpriteV1::VialNecromancy(_)
             | R14aSpriteV1::RemovedNecromancy(..)
             | R14aSpriteV1::Reanimate
     ) {
@@ -23027,6 +23077,31 @@ fn r14j_edits_v1(
                     })
                 },
             ),
+        ]);
+    }
+    if let R14aSpriteV1::VialNecromancy(_) = delivery {
+        let hand = r16i_mastermind_row_v1(game, at, sprite_entry);
+        let other = game.active_player.opponent();
+        edits.extend([
+            r14j_edit_v1(
+                "Vial's Mastermind under the other player in hand",
+                move |state| {
+                    with_history_row_v1(state, hand, |row| {
+                        row["ZoneChange"]["controller_before"] = serde_json::json!(other);
+                    })
+                },
+            ),
+            r14j_edit_v1(
+                "Vial's Mastermind from the stack without a cast",
+                move |state| {
+                    with_history_row_v1(state, hand, |row| {
+                        row["ZoneChange"]["from"] = serde_json::json!(Zone::Stack);
+                    })
+                },
+            ),
+            r14j_edit_v1("Vial's Mastermind entered after the Sprite", move |state| {
+                with_history_row_moved_v1(state, hand, sprite_entry)
+            }),
         ]);
     }
     // Round 15j: the answering Faerie Mastermind still on the stack at the
@@ -23123,6 +23198,7 @@ fn r14j_edits_v1(
         R14aSpriteV1::Necromancy(after_cleanup)
         | R14aSpriteV1::AnsweredNecromancy(after_cleanup)
         | R14aSpriteV1::FlashedNecromancy(after_cleanup)
+        | R14aSpriteV1::VialNecromancy(after_cleanup)
         | R14aSpriteV1::RemovedNecromancy(_, after_cleanup) => {
             edits.push(r14j_edit_v1(
                 "the responding Aura's entry moved after the Sprite's return",
@@ -23208,6 +23284,7 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
         R14aSpriteV1::Necromancy(_)
             | R14aSpriteV1::AnsweredNecromancy(_)
             | R14aSpriteV1::FlashedNecromancy(_)
+            | R14aSpriteV1::VialNecromancy(_)
             | R14aSpriteV1::RemovedNecromancy(..)
     ));
     assert_eq!(pairs.len(), responding, "the Necromancy pairs: {pairs:?}");
@@ -23660,6 +23737,7 @@ fn r15a_restored_verdict_v1(
     let moved = match delivery {
         R14aSpriteV1::AnsweredNecromancy(_) => "the answering Ritual's departure",
         R14aSpriteV1::FlashedNecromancy(_) => "the answering Mastermind's entry",
+        R14aSpriteV1::VialNecromancy(_) => "Vial's Mastermind entry",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Force, _) => "Force of Will's departure",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Decree, _) => "the cycling discard",
         _ => return,
@@ -23674,6 +23752,7 @@ fn r15a_restored_verdict_v1(
     let (_, [_, entered]) = r14j_returner_rows_v1(game, *controller, delivery, sprite_entry);
     // Round 15l: Force of Will's departure, or the cycling discard.
     let answered = match delivery {
+        R14aSpriteV1::VialNecromancy(_) => r16i_mastermind_row_v1(game, entered, sprite_entry),
         R14aSpriteV1::RemovedNecromancy(removal, _) => {
             let [_, [first, second]] =
                 r15l_removal_rows_v1(game, (removal, *controller), [entered, sprite_entry]);
@@ -23767,9 +23846,61 @@ fn flat_v9_round15a_eternal_answered_necromancy_below_reanimate_after_cleanup() 
 fn r15j_answer_name_v1(delivery: R14aSpriteV1) -> Option<&'static str> {
     match delivery {
         R14aSpriteV1::AnsweredNecromancy(_) => Some("Dark Ritual"),
-        R14aSpriteV1::FlashedNecromancy(_) => Some("Faerie Mastermind"),
+        R14aSpriteV1::FlashedNecromancy(_) | R14aSpriteV1::VialNecromancy(_) => {
+            Some("Faerie Mastermind")
+        }
         _ => None,
     }
+}
+
+fn r16i_mastermind_row_v1(game: &GameState, from: usize, to: usize) -> usize {
+    let rows: Vec<_> = (from + 1..to)
+        .filter(|&i| {
+            matches!(
+                game.engine.event_history.get(i),
+                Some(CommittedEvent::ZoneChange {
+                    object, from: Zone::Hand, to: Zone::Battlefield, controller_before,
+                }) if game.objects.get(*object).name == "Faerie Mastermind"
+                    && *controller_before == game.active_player
+            )
+        })
+        .collect();
+    let &[row] = rows.as_slice() else {
+        panic!("one Mastermind from hand while Necromancy waited: {rows:?}")
+    };
+    row
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_opposing_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::VialNecromancy(false),
+        "R16i Vial delivered Mastermind before the opposing Necromancy returned Sprite",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_opposing_necromancy_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::VialNecromancy(true),
+        "R16i Vial above the opposing Necromancy after its sacrifice",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::VialNecromancy(false),
+        "R16i Vial delivered Mastermind before the actor's Necromancy returned Sprite",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_reanimate_after_cleanup() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::VialNecromancy(true),
+        "R16i Vial above Reanimate after the responding Necromancy's sacrifice",
+    );
 }
 
 /// Round 15j of PR #1173 (rulings 1725-1732): the R15a opposing Necromancy
