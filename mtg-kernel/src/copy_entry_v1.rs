@@ -2727,6 +2727,43 @@ fn previous_exile_ability_v1(state: &GameState, source: ObjectLinkV4, from: Zone
     )
 }
 
+/// A surviving attachment elsewhere can rule out a borrow only if its
+/// last change of host predates the capture. Reconfiguring the receiver
+/// can raise its timestamp even after it has become unattached again.
+fn aegis_elsewhere_at_entry_v1(
+    state: &GameState,
+    source: ObjectLinkV4,
+    donor: ObjectLinkV4,
+    at: usize,
+) -> bool {
+    let Some(equipment) = state.objects.try_get(source.object) else {
+        return false;
+    };
+    if equipment.zone_change_count != source.zone_change_count
+        || equipment.v4.attached_to.is_none_or(|host| host == donor)
+    {
+        return false;
+    }
+    let Some(moved) = equipment.v4.layer_timestamp else {
+        return false;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object,
+        to: Zone::Battlefield,
+        ..
+    }) = state.engine.event_history.get(at)
+    else {
+        return false;
+    };
+    let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, *object, at) else {
+        return false;
+    };
+    generation
+        .checked_sub(1)
+        .and_then(|prior| return_entry_time_v1(state, (*object, prior)))
+        .is_some_and(|time| time.exact && moved < time.latest)
+}
+
 /// An old capture may have outlived its equipment. A form still saved
 /// beneath Saheeli must come from the exact surviving Aegis at that rank.
 fn aegis_borrow_at_v1(
@@ -2850,7 +2887,7 @@ fn aegis_borrow_at_v1(
                     zone_and_zcc_before(state, aegis, when)
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
-                if !present(i) {
+                if !present(i) || aegis_elsewhere_at_entry_v1(state, link, donor, at) {
                     return false;
                 }
                 if let Some(exiler) = banishing {
