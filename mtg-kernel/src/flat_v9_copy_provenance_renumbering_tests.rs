@@ -50976,6 +50976,7 @@ enum WoodlandFollowV1 {
     Capture,
     EndStep,
     Renew,
+    RenewCurie,
     GiveAway,
 }
 
@@ -51018,8 +51019,13 @@ fn woodland_capture_from_v1(
     let land = metamorph
         .is_none()
         .then(|| put(&mut game, actor, "Shifting Woodland", Zone::Battlefield));
-    let later = (follow == WoodlandFollowV1::Renew)
-        .then(|| put(&mut game, actor, "Ancient Den", Zone::Battlefield));
+    let later = match follow {
+        WoodlandFollowV1::Renew => Some(put(&mut game, actor, "Ancient Den", Zone::Battlefield)),
+        WoodlandFollowV1::RenewCurie => {
+            Some(put(&mut game, actor, "Wurmcoil Engine", Zone::Battlefield))
+        }
+        _ => None,
+    };
     let model = put(&mut game, actor, name, Zone::Graveyard);
     for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
         put(&mut game, actor, filler, Zone::Graveyard);
@@ -51097,6 +51103,15 @@ fn woodland_capture_from_v1(
                 assert!(et.e7a.stage_hosts.contains(&link));
                 assert!(crate::eternal_legacy_e7a_v1::retained_stage_ability(&s, host).is_some());
             }
+            WoodlandFollowV1::RenewCurie => {
+                use crate::eternal_legacy_e7a_v1::{kept_ability, RetainedAbilityV1};
+                equip_borrowed_v1(&mut s, actor, host, "Curie, Emergent Intelligence");
+                curie_payment_v1(&mut s, host, later.unwrap());
+                let et = s.eternal_v1.as_ref().unwrap();
+                assert!(!et.c5c.woodland_copies.contains(&link));
+                let record = et.e7a.copies.iter().find(|r| r.host == link).unwrap();
+                assert_eq!(kept_ability(record), RetainedAbilityV1::Curie);
+            }
         }
         Ok(s)
     });
@@ -51140,8 +51155,7 @@ fn woodland_capture_from_v1(
             assert_ne!(&edit, s);
             edit
         };
-        let lost_ability = |s: &GameState| {
-            let mut edit = s.clone();
+        let set_ability = |mut edit: GameState, ability| {
             let record = edit
                 .eternal_v1
                 .as_mut()
@@ -51151,16 +51165,53 @@ fn woodland_capture_from_v1(
                 .iter_mut()
                 .find(|record| record.host == link)
                 .unwrap();
-            record.retained_v1 = Some(crate::eternal_legacy_e7a_v1::RetainedAbilityV1::NoAbility);
+            record.retained_v1 = Some(ability);
+            edit
+        };
+        use crate::eternal_legacy_e7a_v1::RetainedAbilityV1;
+        let lost_ability = |s: &GameState| {
+            let edit = set_ability(s.clone(), RetainedAbilityV1::NoAbility);
             assert_ne!(&edit, s);
             edit
+        };
+        let unearned = |s: &GameState| set_ability(no_expiry(s), RetainedAbilityV1::Curie);
+        let wrong_payment = |s: &GameState| {
+            let material = later.unwrap();
+            if follow == WoodlandFollowV1::RenewCurie {
+                let [payment] = r9e_moves_v1(s, material, 0..s.engine.event_history.len())[..]
+                else {
+                    panic!("one Curie cost")
+                };
+                flipped_prior_controller_v1(s, payment)
+            } else {
+                let tap = s
+                    .engine
+                    .event_history
+                    .iter()
+                    .rposition(
+                        |row| matches!(row, CommittedEvent::Tap { object } if *object == host),
+                    )
+                    .unwrap();
+                assert!(matches!(s.engine.event_history[tap + 1],
+                    CommittedEvent::Targeted { target, .. } if target == material));
+                with_history_row_v1(s, tap, |row| {
+                    row["Tap"]["object"] = material.0.into();
+                })
+            }
         };
         let mut edits: Vec<GameEditV1<'_>> = vec![("opposing model", &opposing)];
         if when == "copied" {
             if later.is_some() {
                 edits.push(("lost lasting ability", &lost_ability));
+                if follow == WoodlandFollowV1::RenewCurie || original == "Thespian's Stage" {
+                    edits.push(("wrong renewal payment", &wrong_payment));
+                }
             } else {
                 edits.push(("missing expiry", &no_expiry));
+                if original == "Curie, Emergent Intelligence" && follow == WoodlandFollowV1::EndStep
+                {
+                    edits.push(("removed expiry with an unpaid Curie grant", &unearned));
+                }
             }
             edits.push(("missing copy", &no_record));
         }
@@ -51169,7 +51220,7 @@ fn woodland_capture_from_v1(
             let receiver = golem_recipient_v1(done, host, false);
             assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
             if when == "cleaned" {
-                let expected = later.map_or(underlying, |den| done.objects.get(den).card_def);
+                let expected = later.map_or(underlying, |card| done.objects.get(card).card_def);
                 assert_eq!(done.objects.get(host).card_def, expected);
                 assert!(!done
                     .eternal_v1
@@ -51218,6 +51269,29 @@ fn flat_v9_round19bp_eternal_woodland_is_still_due_to_expire_at_the_end_step() {
 #[test]
 fn flat_v9_round19bp_eternal_stage_renews_woodland_after_the_capture() {
     woodland_capture_v1("Mind Stone", "Thespian's Stage", WoodlandFollowV1::Renew);
+}
+
+#[test]
+fn flat_v9_round19bx_eternal_a_retained_curie_needs_an_exile() {
+    woodland_capture_v1(
+        "Curie, Emergent Intelligence",
+        "Myr Enforcer",
+        WoodlandFollowV1::EndStep,
+    );
+}
+
+#[test]
+fn flat_v9_round19bx_eternal_a_renewed_stage_pays_with_its_own_tap() {
+    woodland_capture_v1(
+        "Thespian's Stage",
+        "Thespian's Stage",
+        WoodlandFollowV1::Renew,
+    );
+}
+
+#[test]
+fn flat_v9_round19bx_eternal_a_borrowed_curie_retires_woodland() {
+    woodland_capture_v1("Mind Stone", "Myr Enforcer", WoodlandFollowV1::RenewCurie);
 }
 
 #[test]
