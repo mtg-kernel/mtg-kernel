@@ -10523,6 +10523,47 @@ fn single_target_printing_v1(printing: u16) -> bool {
     targets == 1
 }
 
+/// Round 29d,e of PR #1173 (rulings 2858-2869, review of 44be53ae6,
+/// findings 4 and 5): whether every cast of this printing names exactly one
+/// spell: its base form is its only one (no kicked, modal, adventure, omen
+/// or bestow form), and its kind binds its one target to an object in the
+/// stack zone (`state::stack_target_contract_is_structurally_valid`, one
+/// target at least and at most by `engine::target_min_count` and
+/// `engine::target_count`). A kind that may name an ability
+/// (`StackObject`), a player or a permanent, or that may name nothing, is
+/// not. Under the Standard MageZero fixtures the writer logs that target's
+/// row under the caster, then at most its crime, just before the
+/// publication (`engine::log_final_targeting_events`, then
+/// `cast_identity_v1::publish`).
+fn single_spell_printing_v1(printing: u16) -> bool {
+    use crate::card_def::TargetSpec;
+    let Some(definition) = CARD_DEFS.get(usize::from(printing)) else {
+        return false;
+    };
+    definition.kicked_target_spec.is_none()
+        && definition.mode2.is_none()
+        && definition.mode3.is_none()
+        && definition.adventure.is_none()
+        && definition.omen.is_none()
+        && definition.bestow.is_none()
+        && definition.additional_modes.is_empty()
+        && matches!(
+            definition.target_spec,
+            TargetSpec::AnySpellOnStack
+                | TargetSpec::InstantSpellOnStack
+                | TargetSpec::BlueSpellOnStack
+                | TargetSpec::RedSpellOnStack
+                | TargetSpec::ArtifactOrEnchantmentSpellOnStack
+                | TargetSpec::SorcerySpellOnStack
+                | TargetSpec::NoncreatureSpellOnStack
+                | TargetSpec::CreatureSpellOnStack
+                | TargetSpec::ArtifactSpellOnStack
+                | TargetSpec::SpellManaValueAtMostControlledSubtypes { .. }
+                | TargetSpec::SpellYouDontControl
+                | TargetSpec::SpellWithManaValueV1(_)
+        )
+}
+
 /// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, findings
 /// 2 and 3): what the Commandeers and Misdirections cast after the spell of
 /// the published cast `receipt` (at `cast_at`) and before the row `before`
@@ -10712,7 +10753,12 @@ fn single_target_printing_v1(printing: u16) -> bool {
 ///   writes no crime. Round 29c (finding 3): a retarget's writer, read or
 ///   not, was aimed at the retargeted spell's incarnation and could have
 ///   resolved where it left, nothing cast or copied after it still above
-///   it (`covered`).
+///   it (`covered`). Round 29d,e (findings 4 and 5): an observer whose every
+///   cast names one spell (`single_spell_printing_v1`) has its
+///   announcement, under the Standard MageZero fixtures: the run just
+///   before its publication, under its caster, its target row naming
+///   another spell alive on the stack at the generation it records, then at
+///   most its crime. Its later runs are read as before.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10745,6 +10791,12 @@ fn spell_takers_v1(
     // checked casts of other printings with one target
     // (`single_target_printing_v1`), never a copy, which logs no crime.
     let mut observers: Vec<StackItemId> = Vec::new();
+    // Round 29d,e (rulings 2858-2869, review of 44be53ae6, findings 4 and
+    // 5): the observers whose every cast names one spell
+    // (`single_spell_printing_v1`), under the Standard MageZero fixtures,
+    // which log that target's row: each publication's position, identity,
+    // spell and caster.
+    let mut spell_observers: Vec<(usize, StackItemId, ObjectId, PlayerId)> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -10822,6 +10874,11 @@ fn spell_takers_v1(
         } else {
             if copied.is_none() && single_target_printing_v1(printing) {
                 observers.push(identity);
+                if cfg!(feature = "standard-magezero-fixtures")
+                    && single_spell_printing_v1(printing)
+                {
+                    spell_observers.push((position, identity, spell, controller));
+                }
             }
             continue;
         };
@@ -11028,6 +11085,7 @@ fn spell_takers_v1(
         .collect();
     // Round 27e: a Prepare copy is cast as a virtual copy.
     observers.retain(|identity| !prepared.contains(identity));
+    spell_observers.retain(|(_, identity, _, _)| !prepared.contains(identity));
     // Round 28c,d (rulings 2765-2776, review of 545140d5c, findings 3 and
     // 4): an observer's crime directly after its target row is under that
     // row's player, the item's controller, as the writer logs both
@@ -11060,6 +11118,49 @@ fn spell_takers_v1(
         let aim = (*target, *target_zone_change_count);
         if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
             observed.push(aim);
+        }
+    }
+    // Round 29d,e (rulings 2858-2869, review of 44be53ae6, findings 4 and
+    // 5): each such observer's announcement is the run just before its
+    // publication, under its caster, as the writer logs it
+    // (`engine::log_final_targeting_events`, then `cast_identity_v1::publish`,
+    // nothing between): its target row naming its cast's identity, then at
+    // most its crime. The row names another spell on the stack at the
+    // generation it records, alive there (`stack_incarnation_live_v1`), the
+    // one target its kind binds to the stack zone. So no crime stands alone
+    // before its publication, and the row that the crime and the observed
+    // spell's pass read above is its own. Its later runs, its retargets,
+    // are read as above.
+    for &(published, identity, spell, caster) in &spell_observers {
+        let crime = matches!(
+            published.checked_sub(1).and_then(|at| history.get(at)),
+            Some(CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            }) if *player == caster && *targeting_stack_item == identity
+        );
+        let announced = published
+            .checked_sub(1 + usize::from(crime))
+            .is_some_and(|row| match history.get(row) {
+                Some(CommittedEvent::Targeted {
+                    target,
+                    target_zone_change_count,
+                    targeting_stack_item,
+                    targeting_controller,
+                }) => {
+                    *targeting_stack_item == identity
+                        && *targeting_controller == caster
+                        && *target != spell
+                        && stack_incarnation_live_v1(
+                            state,
+                            (*target, *target_zone_change_count),
+                            row,
+                        )
+                }
+                _ => false,
+            });
+        if !announced {
+            return None;
         }
     }
     // Whether the copy created at the row `q` is still on the stack at the
