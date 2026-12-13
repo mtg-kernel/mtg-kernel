@@ -4182,6 +4182,43 @@ fn saheeli_can_leave_the_aegis_attached_or_change_it_after_the_borrow() {
     }
 }
 
+/// The Woodland ability targets a card in the graveyard. Its resolution
+/// can restore the Aegis form before equip without another Saheeli -2.
+#[test]
+fn a_woodland_copy_of_the_aegis_can_start_a_real_borrow() {
+    let (mut state, host) = prototyped_golem();
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, golem);
+    let woodland = put(&mut state, P0, "Shifting Woodland", Zone::Battlefield);
+    let grave = put(&mut state, P0, "Assimilation Aegis", Zone::Graveyard);
+    for card in ["Lightning Bolt", "Island", "Llanowar Elves"] {
+        put(&mut state, P0, card, Zone::Graveyard);
+    }
+    let lattice = put(&mut state, P0, "Mycosynth Lattice", Zone::Hand);
+    pool(&mut state, P0, &[], 6);
+    cast(&mut state, lattice, &[]);
+    settled(&mut state);
+    let saheeli = cast_saheeli(&mut state);
+    saheeli_copies(&mut state, saheeli, aegis, woodland);
+    disenchant(&mut state, lattice);
+    pool(&mut state, P0, &[ManaColor::G; 2], 2);
+    activate(&mut state, aegis, 0, &[Target::Object(grave)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(aegis).card_def, id("Assimilation Aegis"));
+    equip(&mut state, aegis, host);
+    assert_form(&state, host, "Boulderbranch Golem", true, "after equip");
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the Aegis left");
+    assert_form(
+        &resume_copy_game(&state),
+        copy,
+        "Boulderbranch Golem",
+        true,
+        "after reload",
+    );
+}
+
 /// A real borrow survives a later aim at the Golem while the Aegis
 /// shows another Equipment. Only the earlier aim can be its equip.
 #[test]
