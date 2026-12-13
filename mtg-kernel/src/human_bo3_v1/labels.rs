@@ -1543,6 +1543,213 @@ fn multiversal_passage_entry_choices_have_a_fixed_seat_human_prompt() {
     }
 }
 
+/// #1223: after its entry choices, the human's untapped Multiversal Passage
+/// offers the mana ability of the basic land type it now visibly has. The
+/// next priority prompt labels that engine row, and submitting it taps the
+/// land for one mana of that type's color; conflicting evidence keeps the
+/// complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn multiversal_passage_typed_mana_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const PASSAGE: &str = "Multiversal Passage";
+    // The engine's type options with the color of each type's mana.
+    const TYPES: [(card_def::Subtype, ManaColor); 5] = [
+        (card_def::Subtype::Plains, ManaColor::W),
+        (card_def::Subtype::Island, ManaColor::U),
+        (card_def::Subtype::Swamp, ManaColor::B),
+        (card_def::Subtype::Mountain, ManaColor::R),
+        (card_def::Subtype::Forest, ManaColor::G),
+    ];
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // Every type with its 2 life paid, then Plains entering tapped.
+        for (option, pay) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (0, false),
+        ] {
+            let (subtype, mana_color) = TYPES[usize::from(option)];
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = 20;
+            let land = put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor.opponent(), PASSAGE, Zone::Battlefield);
+            engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+            for answer in [option, u16::from(pay)] {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::ChooseEffectOption { player, source, .. }
+                        if player == actor && source == land
+                ));
+                engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(answer))
+                    .unwrap();
+            }
+
+            // The next actual priority of the human.
+            let decision = engine::advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+                "{decision:?}"
+            );
+            assert_eq!(state.players[seat].life, if pay { 18 } else { 20 });
+            assert_eq!(state.objects.get(land).tapped, !pay);
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(&state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap();
+            assert_eq!(
+                visible.characteristics.effective_subtype_ids,
+                vec![subtype.stable_id()]
+            );
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.as_str())
+                .collect::<Vec<_>>();
+            if !pay {
+                // A tapped Passage offers no mana row; the prompt still stands.
+                assert_eq!(labels, ["Pass priority"]);
+                assert!(!actions
+                    .iter()
+                    .any(|action| matches!(action, A::ActivateManaAbility { .. })));
+                continue;
+            }
+            let handle = &prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == PASSAGE)
+                .unwrap()
+                .stable
+                .handle;
+            assert_eq!(
+                labels,
+                [
+                    "Pass priority".to_string(),
+                    format!("Tap {PASSAGE} [{handle}]: add 1 {{{}}}", color(mana_color)),
+                ]
+            );
+            // The label binds to the engine's own mana row for this land.
+            let index = indices[1] as usize;
+            assert_eq!(
+                rows[index].surface_action,
+                SurfaceAction::Action(Action::ActivateManaAbility(land))
+            );
+            assert_eq!(
+                actions[index],
+                A::ActivateManaAbility {
+                    actor: human,
+                    source: visible.stable.clone(),
+                    mana_choice: Some(mana_color),
+                    cost_target: None,
+                }
+            );
+
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+            let unsupported = |actions: &[A], observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let edited = |edit: &dyn Fn(
+                &mut CardStableRefV1,
+                &mut Option<ManaColor>,
+                &mut Option<CardStableRefV1>,
+            )| {
+                let mut edited = actions.clone();
+                let A::ActivateManaAbility {
+                    source,
+                    mana_choice,
+                    cost_target,
+                    ..
+                } = &mut edited[index]
+                else {
+                    unreachable!();
+                };
+                edit(source, mana_choice, cost_target);
+                edited
+            };
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap()
+                .stable
+                .clone();
+            let other_color = TYPES[usize::from(option + 1) % TYPES.len()].1;
+            // Another color, no color, a cost target, the opponent's Passage
+            // or a stale incarnation is no mana of this land's type.
+            for actions in [
+                edited(&|_, choice, _| *choice = Some(other_color)),
+                edited(&|_, choice, _| *choice = None),
+                edited(&|_, _, target| *target = Some(theirs.clone())),
+                edited(&|source, _, _| *source = theirs.clone()),
+                edited(&|source, _, _| source.zone_change_count += 1),
+            ] {
+                assert!(unsupported(&actions, &observation));
+            }
+            // A visibly tapped Passage, or one of another type, conflicts.
+            let conflicting = |edit: &dyn Fn(&mut crate::rl::CardPublicV2)| {
+                let mut conflicting = observation.clone();
+                edit(
+                    conflicting.projection.surface.battlefield[seat]
+                        .iter_mut()
+                        .find(|card| card.card_name == PASSAGE)
+                        .unwrap(),
+                );
+                conflicting
+            };
+            let other_type = TYPES[usize::from(option + 1) % TYPES.len()].0;
+            for observation in [
+                conflicting(&|card| card.tapped = true),
+                conflicting(&|card| {
+                    card.characteristics.effective_subtype_ids = vec![other_type.stable_id()];
+                }),
+                conflicting(&|card| card.characteristics.effective_subtype_ids.clear()),
+            ] {
+                assert!(unsupported(&actions, &observation));
+            }
+
+            // Submitting the human's row taps the land for that one mana.
+            let SurfaceAction::Action(action) = rows[index].surface_action.clone() else {
+                unreachable!();
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+            assert!(state.objects.get(land).tapped);
+            let pool = state.players[seat].mana_pool;
+            assert_eq!(pool[mana_color.pool_index()], 1);
+            assert_eq!(pool.iter().map(|&amount| u32::from(amount)).sum::<u32>(), 1);
+        }
+    }
+}
+
 pub(super) fn label_v8(
     action: &A,
     observation: &crate::policy_observation_v8::ObservationV8,
