@@ -2617,6 +2617,7 @@ fn curie_definition_at_v1(
                 object,
                 from: Zone::Battlefield,
                 to: Zone::Exile,
+                controller_before,
                 ..
             } = row
             else {
@@ -2639,6 +2640,12 @@ fn curie_definition_at_v1(
             }
             zone_and_zcc_before(state, host.object, i)
                 == Some((Zone::Battlefield, host.zone_change_count))
+                // Curie's controller exiles a permanent they control. An
+                // unrecorded transfer can make that seat unknowable. Jewel
+                // and Talisman can also hand themselves to another player.
+                && (controller_at_history_v1(state, host, i).is_none_or(|seat| seat == *controller_before)
+                    || (!crate::graveyard_order_v1::enabled(state)
+                        && ["Coveted Jewel", "Wishclaw Talisman"].iter().any(|name|link_had_name(state,host,name))))
                 && generation
                     .checked_sub(1)
                     .is_some_and(|prior| incarnation_had_card_def_v1(state, *object, prior, copied))
@@ -3086,16 +3093,15 @@ fn donor_def_and_face_match(
     // An Aegis above Saheeli changes the visible form, never her save.
     if (saved.is_some()
         || (live.zone == crate::state::Zone::Battlefield
-            && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)))
-        && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
+            && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
+            && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)))
         && !crate::eternal_cube_c8c_v1::active_copy(state, donor.object)
     {
-        if let (Some(row), Some(aegis)) = (
-            saved,
-            crate::standard_cards_v1::nearest_aegis_beneath_saheeli(state, donor),
-        ) {
+        if let Some(row) = saved {
             let start = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
-            return saved_aegis_form_v1(state, row, card_def, start, aegis);
+            if let Some(matches) = saved_lower_copy_v1(state, row, card_def, start) {
+                return matches;
+            }
         }
         // The host may have been covered by Saheeli only after this
         // capture. Her saved definition and face then play exactly the
@@ -3829,15 +3835,46 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
-/// A renewal moves any newer Aegis below the new application. Check the
-/// nearest surviving borrow at the last application, even when an earlier
-/// receiver has no token or entry receipt for its physical donor.
-fn saved_aegis_form_v1(
+/// The rank counts the temporary effects below the Legacy copy, including
+/// Saheeli if she was applied earlier. Equality with the number of Aegises
+/// beneath her puts that copy immediately below her. Otherwise the last
+/// marked Aegis is adjacent, or the caller must check the original form.
+fn saved_lower_copy_v1(
     state: &GameState,
     saved: &crate::eternal_cube_c8b_v1::C8bTempCopyV1,
     original: u16,
     start: usize,
-    aegis: ObjectLinkV4,
+) -> Option<bool> {
+    let host = saved.host;
+    let eternal = state.eternal_v1.as_ref()?;
+    let mut permanent = eternal.e7a.copies.iter().filter(|copy| copy.host == host);
+    let rank = permanent.next().map(|copy| copy.temporaries_beneath_v1);
+    if permanent.next().is_some()
+        || rank.is_some_and(|r| r > crate::standard_cards_v1::temporary_copy_count(state, host))
+    {
+        return Some(false);
+    }
+    let lower = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host);
+    let aegis = if rank == Some(lower) {
+        None
+    } else {
+        Some(crate::standard_cards_v1::nearest_aegis_beneath_saheeli(
+            state, host,
+        )?)
+    };
+    Some(saved_borrow_matches_v1(
+        state, saved, original, start, aegis,
+    ))
+}
+
+/// A renewal moves newer copies below Saheeli. Use her last application
+/// and the source that can still supply the form she will uncover.
+fn saved_borrow_matches_v1(
+    state: &GameState,
+    saved: &crate::eternal_cube_c8b_v1::C8bTempCopyV1,
+    original: u16,
+    start: usize,
+    aegis: Option<ObjectLinkV4>,
 ) -> bool {
     for (offset, event) in state.engine.event_history[start..].iter().enumerate().rev() {
         if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
@@ -3860,25 +3897,44 @@ fn saved_aegis_form_v1(
             continue;
         }
         let at = start + offset;
-        return saheeli_application_direct_v1(
+        if !saheeli_application_direct_v1(state, at, *source, *stack_item, *host, *model, values) {
+            return false;
+        }
+        if aegis.is_some() {
+            return aegis_borrow_at_v1(
+                state,
+                *host,
+                (original, saved.card_def, saved.face_index),
+                start,
+                at,
+                aegis,
+            );
+        }
+        // Stage, Woodland and Deeps share the permanent record. A history
+        // that also allows one of them does not imply a Curie payment.
+        let other = state.eternal_v1.as_ref().is_some_and(|et| {
+            et.e7a.stage_hosts.contains(host) || et.c5c.woodland_copies.contains(host)
+        }) || link_had_name(state, *host, "Echoing Deeps");
+        if other {
+            return crate::standard_cards_v1::had_card_def(
+                state,
+                host.object,
+                host.zone_change_count,
+                saved.card_def,
+            );
+        }
+        return curie_definition_at_v1(
             state,
-            at,
-            *source,
-            *stack_item,
             *host,
-            *model,
-            values,
-        ) && aegis_borrow_at_v1(
-            state,
-            *host,
-            (original, saved.card_def, saved.face_index),
-            start,
+            original,
+            saved.card_def,
+            saved.face_index,
             at,
-            Some(aegis),
         );
     }
     false
 }
+
 /// Saheeli saves the raw modifiers and prototype on first use. Renewing
 /// over an intervening Aegis can replace the definition she will uncover.
 /// An entry copy can supersede a token's creation before either effect.
@@ -3948,15 +4004,12 @@ fn saved_saheeli_values_match_v1(
     {
         return false;
     }
-    // The Legacy and Absorbing Man effects can replace the definition
-    // independently while leaving both checks above intact.
-    if crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
-        || has_unexpired_absorbing_before(state, host, overlay)
-    {
+    // Absorbing Man can still supply the form independently.
+    if has_unexpired_absorbing_before(state, host, overlay) {
         return true;
     }
-    if let Some(aegis) = crate::standard_cards_v1::nearest_aegis_beneath_saheeli(state, host) {
-        return saved_aegis_form_v1(state, saved, definition, start, aegis);
+    if let Some(matches) = saved_lower_copy_v1(state, saved, definition, start) {
+        return matches;
     }
     saved.card_def == definition
         && face_after_transforms_between(
@@ -6764,7 +6817,7 @@ fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: u
 /// In a two-player game the next gain therefore also binds the earlier seat.
 /// Otherwise use a later observation only across an interval without a
 /// possible transfer. Temporary control has its own exact installation.
-fn bloodletter_controller_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<PlayerId> {
+fn controller_at_history_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<PlayerId> {
     let history = &state.engine.event_history;
     if crate::graveyard_order_v1::enabled(state) {
         let mut previous = None;
@@ -7205,7 +7258,7 @@ fn replaced_loss_matches_v1(
         let Ok(face_down) = bloodletter_face_down_at_v1(state, host, at) else {
             return false;
         };
-        let controller = bloodletter_controller_v1(state, host, at);
+        let controller = controller_at_history_v1(state, host, at);
         if controller == Some(player) {
             continue;
         }
@@ -13505,10 +13558,10 @@ pub(crate) fn validate_completed_copy(
             return false;
         }
 
-        if (donor_saheeli_live
+        if donor_saheeli_live
             || (donor_same_incarnation
-                && !crate::standard_cards_v1::active_aegis_copy(state, copy.copied.source)))
-            && !crate::eternal_legacy_e7a_v1::active_copy(state, copy.copied.source)
+                && !crate::standard_cards_v1::active_aegis_copy(state, copy.copied.source)
+                && !crate::eternal_legacy_e7a_v1::active_copy(state, copy.copied.source))
         {
             if donor_live.v4.face_down_v1.is_some() {
                 return false;
