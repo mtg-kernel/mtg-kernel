@@ -40853,6 +40853,64 @@ fn flat_v9_round19aa_eternal_genuine_equip_before_a_later_spell_target() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Both Golems could have worn the same Aegis. The attachment to the
+/// other Golem still exists, so its timestamp can date the move.
+#[test]
+fn flat_v9_round19ab_eternal_aegis_moved_before_and_after_the_copy() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let other = r12a_golem_v1(&mut game, actor, false);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    let mut before = game.clone();
+    move_aegis_v1(&mut before, aegis, other);
+    let before = reanimated_v1(&before, actor, other).unwrap();
+    let timestamp = |s: &GameState, id| s.objects.get(id).v4.layer_timestamp.unwrap();
+    let entrant = golem_recipient_v1(&before, other, false);
+    assert!(timestamp(&before, aegis) < timestamp(&before, entrant));
+
+    let mut after = reanimated_v1(&game, actor, host).unwrap();
+    let entrant = golem_recipient_v1(&after, host, false);
+    move_aegis_v1(&mut after, aegis, other);
+    assert!(timestamp(&after, aegis) > timestamp(&after, entrant));
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "moved after", &after, false);
+    finished_relabeled_verdict_v1(&mut wrong, "moved after", actor, &Ok(after));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+    check_other_donor_v1(&before, other, host);
+}
+
+#[test]
+fn flat_v9_round19ab_eternal_reconfiguring_the_receiver_keeps_the_earlier_borrow() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let other = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Lion Sash");
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    let receiver = golem_recipient_v1(&copied, host, false);
+    let stamp = |s: &GameState, id| s.objects.get(id).v4.layer_timestamp.unwrap();
+    move_aegis_v1(&mut copied, aegis, other);
+    let moved = stamp(&copied, aegis);
+    assert!(stamp(&copied, receiver) < moved);
+    add_mana_v1(&mut copied, actor, &[(ManaColor::C, 2)]);
+    activate_v1(&mut copied, receiver, 1, &[Target::Object(host)]);
+    settle_choosing_v1(&mut copied, None);
+    assert_eq!(
+        copied.objects.get(receiver).v4.attached_to,
+        Some(live_link_v1(&copied, host))
+    );
+    add_mana_v1(&mut copied, actor, &[(ManaColor::C, 2)]);
+    activate_v1(&mut copied, receiver, 2, &[]);
+    settle_choosing_v1(&mut copied, None);
+    assert!(copied.objects.get(receiver).v4.attached_to.is_none());
+    assert!(stamp(&copied, receiver) > moved);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "unattached again", &copied, false);
+    finished_relabeled_verdict_v1(&mut wrong, "unattached again", actor, &Ok(copied));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round19z_eternal_aegis_hides_a_prototype_of_the_same_printing() {
     checked_aegis_targets_v1("Boulderbranch Golem", false, false);
