@@ -2740,6 +2740,38 @@ fn curie_definition_at_v1(
         })
 }
 
+// A renewal over Saheeli places Stage above her temporary copy. Once
+// Saheeli has been used again, the current order says nothing about the
+// earlier capture.
+fn stage_position_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    if !crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, host) {
+        return true;
+    }
+    for (i, row) in state.engine.event_history.iter().enumerate().rev() {
+        if matches!(row, CommittedEvent::UpkeepBegan { .. }) {
+            break;
+        }
+        if matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host: applied, .. }
+                if *applied == host))
+        {
+            if i >= at {
+                return true;
+            }
+            let lower = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host);
+            let total = crate::standard_cards_v1::temporary_copy_count(state, host);
+            return state.eternal_v1.as_ref().is_some_and(|et| {
+                et.e7a.copies.iter().any(|record| {
+                    record.host == host
+                        && record.temporaries_beneath_v1 > lower
+                        && record.temporaries_beneath_v1 <= total
+                })
+            });
+        }
+    }
+    true
+}
+
 /// Stage records each host incarnation, including after it leaves. The
 /// activation has no dedicated receipt. Look for a possible land target
 /// after the installed form and before the receiver took its snapshot.
@@ -2804,7 +2836,11 @@ fn stage_definition_at_v1(
         else {
             continue;
         };
-        if !incarnation_had_card_def_v1(state, *target, *target_zone_change_count, copied)
+        // The last cost after mana is tapping this Stage. The activation
+        // publishes the land target immediately after the tap.
+        if !matches!(i.checked_sub(1).and_then(|tap| history.get(tap)),
+            Some(CommittedEvent::Tap { object }) if *object == host.object)
+            || !incarnation_had_card_def_v1(state, *target, *target_zone_change_count, copied)
             || zone_and_zcc_before(state, *target, i)
                 != Some((Zone::Battlefield, *target_zone_change_count))
             || zone_and_zcc_before(state, host.object, i)
@@ -2820,7 +2856,7 @@ fn stage_definition_at_v1(
             definition_is_land_v1(copied, Some(first))
                 && face_after_transforms_between(state, host.object, first, i + 1, at) == Some(face)
         }) {
-            return true;
+            return stage_position_possible_v1(state, host, at);
         }
     }
     false
