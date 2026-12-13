@@ -778,6 +778,120 @@ fn land_type_granted_mana(
     .then_some(choice)
 }
 
+/// The amount a printed simple tap adds when its definition carries a
+/// conditional yield that the human label states: the fixed {C} of the fast
+/// mana rocks and Monoliths, and Tolarian Academy's count of artifacts.
+/// Every other tap keeps its one-mana label.
+fn stated_tap_yield(def: &card_def::CardDef) -> Option<ManaAbilityAmountDef> {
+    use card_def::{CardType, DynamicValueDef as V};
+    let value = def.conditional_tap_yield?;
+    let stated = matches!(
+        (def.name, value),
+        ("Sol Ring" | "Mana Crypt", V::Fixed(2))
+            | (
+                "Mana Vault" | "Grim Monolith" | "Basalt Monolith",
+                V::Fixed(3)
+            )
+            | (
+                "Tolarian Academy",
+                V::ControlledPermanentsWithType(CardType::Artifact)
+            )
+    );
+    (cfg!(feature = "eternal-fixtures") && stated).then_some(ManaAbilityAmountDef::Dynamic(value))
+}
+
+/// Whether a printed rich mana amount other than a fixed one has a human
+/// label: Gaea's Cradle's count of creatures and Everflowing Chalice's count
+/// of its charge counters. Other board-dependent amounts stay unsupported.
+fn stated_rich_amount(def: &card_def::CardDef, amount: ManaAbilityAmountDef) -> bool {
+    use card_def::{CardType, DynamicValueDef as V};
+    cfg!(feature = "eternal-fixtures")
+        && matches!(
+            (def.name, amount),
+            (
+                "Gaea's Cradle",
+                ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature))
+            ) | (
+                "Everflowing Chalice",
+                ManaAbilityAmountDef::ChargeCountersOnSourceV1
+            )
+        )
+}
+
+/// The mana one activation adds, as its printed amount or the public rule
+/// that counts it when the ability resolves.
+fn printed_mana_added(
+    amount: ManaAbilityAmountDef,
+    choice: ManaColor,
+    source_name: &str,
+) -> Result<String, Error> {
+    use card_def::{CardType, DynamicValueDef as V};
+    let mana = color(choice);
+    Ok(match amount {
+        ManaAbilityAmountDef::Fixed(amount) => format!("{amount} {{{mana}}}"),
+        ManaAbilityAmountDef::Dynamic(V::Fixed(amount)) if amount > 0 => {
+            format!("{amount} {{{mana}}}")
+        }
+        ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Artifact)) => {
+            format!("{{{mana}}} for each artifact you control")
+        }
+        ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature)) => {
+            format!("{{{mana}}} for each creature you control")
+        }
+        ManaAbilityAmountDef::ChargeCountersOnSourceV1 => {
+            format!("{{{mana}}} for each charge counter on {source_name}")
+        }
+        _ => return Err(Error::UnsupportedPrompt),
+    })
+}
+
+/// The spending rule a runtime hook gives the mana of these printed
+/// abilities (`eternal_vintage_v1::restrict_produced_mana` and
+/// `eternal_cube_c3c_v1::restrict_produced_mana`). Their definitions list no
+/// restricted mana ability, so the definition alone reads as unrestricted.
+/// Mana a land type grants never reaches these hooks.
+fn produced_mana_restriction(def: &card_def::CardDef) -> &'static str {
+    if !cfg!(feature = "eternal-fixtures") {
+        ""
+    } else if def.name == "Mishra's Workshop" {
+        ", spend only to cast artifact spells"
+    } else if def.name == crate::eternal_cube_c3c_v1::MIGHTSTONE {
+        ", can't be spent to cast nonartifact spells but can pay for abilities"
+    } else {
+        ""
+    }
+}
+
+/// Basalt Monolith's "{3}: Untap this artifact." and Grim Monolith's "{4}:
+/// Untap this artifact.": a mana cost alone, untapping its own source. The
+/// same program on any other card has no label here.
+fn monolith_untap_cost(
+    def: &card_def::CardDef,
+    ability: &card_def::ActivatedAbilityDef,
+) -> Option<Cost> {
+    let generic = match def.name {
+        crate::eternal_cube_c2c_v1::BASALT_MONOLITH => 3,
+        crate::eternal_e5a_v1::GRIM_MONOLITH => 4,
+        _ => return None,
+    };
+    let cost = Cost {
+        generic,
+        pips: &[],
+        x_count: 0,
+    };
+    (cfg!(feature = "eternal-fixtures")
+        && def.capability == card_def::CardCapability::Full
+        && ability.activation_zone == Zone::Battlefield
+        && ability.cost == [CostComponent::Mana(cost)]
+        && ability.target_spec == card_def::TargetSpec::None
+        && ability.activation_target_filter == card_def::ActivationTargetFilter::TargetSpecOnly
+        && !ability.sorcery_speed_only
+        && ability.face.is_none()
+        && ability.max_activations_per_turn.is_none()
+        && (ability.effect)() == crate::eternal_e5a_v1::untap_source())
+    .then_some(cost)
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -3688,6 +3802,11 @@ fn label_common(
                 return Err(Error::UnsupportedPrompt);
             }
             let name = handles.name(source)?;
+            if granted_ability.is_none() {
+                if let Some(cost) = monolith_untap_cost(def, &ability) {
+                    return Ok(format!("Activate {name}: pay {}: untap {name}", mana(cost)));
+                }
+            }
             format!(
                 "Activate {name}: {}: {}{}",
                 activation_cost(ability.cost, &name)?,
@@ -3825,12 +3944,20 @@ fn label_common(
                     if cost_target.is_some() {
                         return Err(Error::UnsupportedPrompt);
                     }
-                    (format!("Tap {source_name}"), 1, 0)
+                    let amount = stated_tap_yield(def).unwrap_or(ManaAbilityAmountDef::Fixed(1));
+                    (
+                        format!("Tap {source_name}"),
+                        printed_mana_added(amount, choice, &source_name)?,
+                        0,
+                    )
                 }
                 Some(ability) => {
-                    let ManaAbilityAmountDef::Fixed(amount) = ability.amount else {
+                    if !matches!(ability.amount, ManaAbilityAmountDef::Fixed(_))
+                        && !stated_rich_amount(def, ability.amount)
+                    {
                         return Err(Error::UnsupportedPrompt);
-                    };
+                    }
+                    let amount = printed_mana_added(ability.amount, choice, &source_name)?;
                     let cost = match ability.cost {
                         ManaAbilityCostDef::TapSelf => format!("Tap {source_name}"),
                         ManaAbilityCostDef::SacrificeSelf => format!("Sacrifice {source_name}"),
@@ -3917,7 +4044,12 @@ fn label_common(
             } else {
                 format!("; it deals {damage} damage to you")
             };
-            format!("{costs}: add {amount} {{{}}}{suffix}", color(choice))
+            let restriction = if additional.is_none() {
+                produced_mana_restriction(def)
+            } else {
+                ""
+            };
+            format!("{costs}: add {amount}{restriction}{suffix}")
         }
         A::ChooseTarget {
             source,
