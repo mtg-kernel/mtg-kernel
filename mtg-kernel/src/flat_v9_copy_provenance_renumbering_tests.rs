@@ -42081,7 +42081,7 @@ fn flat_v9_round19ac_eternal_aegis_record_for_a_different_printing() {
 
 /// Move the Equipment after capture. Comparing the donor's own prototype
 /// to its borrowed form now needs the earlier exile, even for equal names.
-fn aegis_exile_evidence_v1(printing: &str) {
+fn moved_aegis_after_copy_v1(printing: &str) -> (GameState, ObjectId, ObjectId, usize) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -42105,6 +42105,67 @@ fn aegis_exile_evidence_v1(printing: &str) {
     assert_eq!(saved.source.owner, actor);
     assert_eq!(saved.exiled_owner, actor.opponent());
     assert_eq!(saved.exiled_card_def, definition);
+    (copied, aegis, card, index)
+}
+
+#[test]
+fn flat_v9_round19ag_eternal_link_to_the_golem_after_karn() {
+    retained_aegis_return_v1("Boulderbranch Golem");
+}
+
+#[test]
+fn flat_v9_round19ag_eternal_link_to_the_enforcer_after_karn() {
+    retained_aegis_return_v1("Myr Enforcer");
+}
+
+/// The same link must outlive both phasing and the card's move to hand.
+/// Removing the Equipment retires the link without returning that card.
+fn retained_aegis_return_v1(printing: &str) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let (mut game, aegis, card, index) = moved_aegis_after_copy_v1(printing);
+    let saved = game.engine.linked_exile_records[index];
+    let mut wrong = Vec::new();
+    let mut check = |stage: &str, state: &GameState| {
+        verdict_v1(&mut wrong, stage, state, false);
+        let mut edited = state.clone();
+        assert_eq!(edited.engine.linked_exile_records.remove(index), saved);
+        verdict_v1(&mut wrong, &format!("{stage} missing link"), &edited, true);
+        edited.engine.linked_exile_records.insert(index, saved);
+        verdict_v1(&mut wrong, &format!("{stage} restored"), &edited, false);
+        finished_relabeled_verdict_v1(&mut wrong, stage, actor, &Ok(edited));
+    };
+    check("exiled", &game);
+    let mut phased = game.clone();
+    phase_token_with_charm_v1(&mut phased, actor, aegis);
+    check("phased equipment", &phased);
+
+    r21k_first_main_v1(&mut game, other);
+    let karn = put(&mut game, other, "Karn, the Great Creator", Zone::Hand);
+    add_mana_v1(&mut game, other, &[(ManaColor::C, 4)]);
+    cast_v1(&mut game, karn, &[]);
+    settle_choosing_v1(&mut game, None);
+    activate_v1(&mut game, karn, 1, &[]);
+    settle_choosing_v1(&mut game, Some(card));
+    assert_eq!(game.objects.get(card).zone, Zone::Hand);
+    assert!(game.players[other.index()].hand.contains(&card));
+    r21k_first_main_v1(&mut game, actor);
+    check("retrieved", &game);
+
+    disenchant_aegis_v1(&mut game, actor, aegis);
+    assert_eq!(game.objects.get(card).zone, Zone::Hand);
+    assert!(!game.engine.linked_exile_records.contains(&saved));
+    verdict_v1(&mut wrong, "retired", &game, false);
+    finished_relabeled_verdict_v1(&mut wrong, "retired", actor, &Ok(game));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn aegis_exile_evidence_v1(printing: &str) {
+    let actor = PlayerId::P0;
+    let (mut copied, aegis, card, index) = moved_aegis_after_copy_v1(printing);
+    let exiled = live_link_v1(&copied, card);
+    let definition = copied.objects.get(card).card_def;
+    let saved = copied.engine.linked_exile_records[index];
     let elves = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
     let mut wrong = Vec::new();
     verdict_v1(&mut wrong, "equipped elsewhere", &copied, false);
