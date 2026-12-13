@@ -10194,6 +10194,10 @@ struct TakenSpellV1 {
     /// copy's parent's aim as the copy was made (`copy_parent_aim_v1`),
     /// which its announcement may keep.
     parent_aim: Option<(ObjectId, u32)>,
+    /// Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): a
+    /// copy's parent when it is read here too, the spell collected at the
+    /// stack incarnation its creation names.
+    parent: Option<usize>,
     /// `Some(true)` for a Commandeer, `Some(false)` for a Misdirection,
     /// None for the aimed spell.
     commandeer: Option<bool>,
@@ -10213,7 +10217,10 @@ struct TakenSpellV1 {
 /// `Targeted` row before the creation, its announcement however early, or a
 /// later retarget. The parent is the stack incarnation the origin names:
 /// the identity its cast published at that generation, or a parent copy's
-/// as created there (`SpellCopyCreatedV1`). None when there is no such row.
+/// as created there (`SpellCopyCreatedV1`). None when there is no such row,
+/// or, round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3), when
+/// that row names the parent itself or its run's crime is another player's
+/// or a copy's.
 fn copy_parent_aim_v1(
     state: &GameState,
     origin: crate::state::SpellCopyOriginV4,
@@ -10248,19 +10255,37 @@ fn copy_parent_aim_v1(
             _ => None,
         })
         .last()?;
-    history
+    let (row, aim, controller) = history
         .of_kinds_v2(&[EventKindV1::Targeted])
         .take_while(|(position, _)| *position < created)
-        .filter_map(|(_, event)| match event {
+        .filter_map(|(position, event)| match event {
             CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
                 targeting_stack_item,
-                ..
-            } if *targeting_stack_item == parent => Some((*target, *target_zone_change_count)),
+                targeting_controller,
+            } if *targeting_stack_item == parent => Some((
+                position,
+                (*target, *target_zone_change_count),
+                *targeting_controller,
+            )),
             _ => None,
         })
-        .last()
+        .last()?;
+    // Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): that
+    // row as its writer leaves it, whether or not the parent is read: not
+    // naming the parent itself, and any crime of its run directly after it
+    // under its player, never a copy's.
+    let crime = match history.get(row + 1) {
+        Some(CommittedEvent::CrimeCommitted {
+            player,
+            targeting_stack_item,
+        }) if *targeting_stack_item == parent => Some(*player),
+        _ => None,
+    };
+    (aim.0 != origin.parent
+        && crime.is_none_or(|player| !origin.parent_was_copy && player == controller))
+    .then_some(aim)
 }
 
 /// Whether `event` casts, copies or removes a spell: a copy's announcement
@@ -10392,6 +10417,15 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   breaks an unread target's proof, a Commandeer cast or copied
 ///   (`control_taker_identity_before_v1`); a known nontaker's target row,
 ///   such as a Counterspell's, leaves it standing.
+/// - Round 25b (rulings 2365-2376, review of bc55c9bc2, finding 2): the
+///   covering test releases a physical spell only at its move off the
+///   stack incarnation its cast made. Round 25c (finding 3): every collected
+///   spell's runs are checked locally as their writer leaves them, read or
+///   not: no row names its own spell, a crime directly follows its target
+///   row under that row's player and never a copy's, a cast's announcement
+///   is under its caster and a copy's under its copier; and a read copy
+///   whose announcement kept its parent's aim reads that parent too, when
+///   collected, its aim's history then read in full.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10412,6 +10446,7 @@ fn spell_takers_v1(
         cast: cast_at,
         copy: false,
         parent_aim: None,
+        parent: None,
         commandeer: None,
         relevant: true,
         controllers: vec![receipt.controller],
@@ -10488,6 +10523,13 @@ fn spell_takers_v1(
         } else {
             continue;
         };
+        let parent = copied.and_then(|origin| {
+            (0..spells.len()).find(|&y| {
+                spells[y].copy == origin.parent_was_copy
+                    && (spells[y].spell, spells[y].generation)
+                        == (origin.parent, origin.parent_stack_zone_change_count)
+            })
+        });
         spells.push(TakenSpellV1 {
             spell,
             identity,
@@ -10495,6 +10537,7 @@ fn spell_takers_v1(
             cast: position,
             copy: copied.is_some(),
             parent_aim: copied.and_then(|origin| copy_parent_aim_v1(state, origin, position)),
+            parent,
             commandeer: Some(is_commandeer),
             relevant: false,
             controllers: vec![controller],
@@ -10511,32 +10554,94 @@ fn spell_takers_v1(
     // parent's aim as the copy was made (round 24b, finding 2;
     // `standard_spell_copy::copy_snapshot_assignment_is_legal`: an unchanged
     // illegal original may remain).
+    //
+    // Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): each
+    // such run is also checked here as its writer leaves it, read below or
+    // not, so losing the last relevance edge hides no impossible contract.
+    // No row names its own spell (`engine::retarget_spell_targets_v1`
+    // excludes it, as every announcement does). A run is one target row and
+    // at most its crime, directly after it, under that row's player and
+    // never a copy's (`engine::log_final_targeting_events` logs both under
+    // the item's controller, no crime for a copy). A cast's row before its
+    // publication is its announcement, the run just before it, under its
+    // caster; a copy writes nothing before its creation, and its first run
+    // after it, before anything else is cast, copied or leaves the stack, is
+    // under its copier.
     let mut named: Vec<Vec<ObjectId>> = vec![Vec::new(); spells.len()];
+    let mut kept_contract = vec![false; spells.len()];
+    let taker_identity =
+        |identity: &StackItemId| (1..spells.len()).find(|&k| spells[k].identity == *identity);
     for i in cast_at + 2..before {
-        if let Some(CommittedEvent::Targeted {
-            target,
-            target_zone_change_count,
-            targeting_stack_item,
-            ..
-        }) = history.get(i)
-        {
-            if let Some(k) =
-                (1..spells.len()).find(|&k| spells[k].identity == *targeting_stack_item)
-            {
+        match history.get(i) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) => {
+                let Some(k) = taker_identity(targeting_stack_item) else {
+                    continue;
+                };
                 let aim = (*target, *target_zone_change_count);
                 let taker = &spells[k];
-                let kept = taker.copy
-                    && taker.parent_aim == Some(aim)
+                let run_row = |at: usize| {
+                    matches!(
+                        history.get(at),
+                        Some(
+                            CommittedEvent::Targeted { targeting_stack_item: id, .. }
+                                | CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. }
+                        ) if id == targeting_stack_item
+                    )
+                };
+                let crime = run_row(i + 1)
+                    && matches!(
+                        history.get(i + 1),
+                        Some(CommittedEvent::CrimeCommitted { .. })
+                    );
+                let end = i + 1 + usize::from(crime);
+                // A copy's first run after its creation.
+                let first = taker.copy
                     && taker.cast < i
                     && !(taker.cast + 1..i).any(|at| stack_changing_v1(history.get(at)));
+                let announcement = if taker.copy { first } else { i < taker.cast };
+                if aim.0 == taker.spell
+                    || run_row(end)
+                    || (taker.copy && (crime || i < taker.cast))
+                    || (!taker.copy && i < taker.cast && end != taker.cast)
+                    || (announcement && taker.controllers != [*targeting_controller])
+                {
+                    return None;
+                }
+                let kept = first && taker.parent_aim == Some(aim);
                 if !(kept || stack_incarnation_live_v1(state, aim, i)) {
                     return None;
                 }
+                kept_contract[k] |= kept;
                 named[k].push(*target);
             }
+            Some(CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            }) if taker_identity(targeting_stack_item).is_some() => {
+                // Its own spell's target row just before it, by its player.
+                if !matches!(
+                    history.get(i - 1),
+                    Some(CommittedEvent::Targeted {
+                        targeting_stack_item: id,
+                        targeting_controller,
+                        ..
+                    }) if id == targeting_stack_item && targeting_controller == player
+                ) {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
-    // Relevance, to a fixpoint: each round marks at least one more taker.
+    // Relevance, to a fixpoint: each round marks at least one more spell.
+    // Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): a read
+    // copy whose announcement kept its parent's aim reads that parent too,
+    // when it is collected here, so the history that made the aim is read.
     loop {
         let relevant: Vec<ObjectId> = spells
             .iter()
@@ -10549,6 +10654,17 @@ fn spell_takers_v1(
                 spell.relevant = true;
                 changed = true;
             }
+        }
+        let parents: Vec<usize> = (1..spells.len())
+            .filter_map(|k| {
+                spells[k]
+                    .parent
+                    .filter(|&y| spells[k].relevant && kept_contract[k] && !spells[y].relevant)
+            })
+            .collect();
+        for y in parents {
+            spells[y].relevant = true;
+            changed = true;
         }
         if !changed {
             break;
@@ -10606,20 +10722,43 @@ fn spell_takers_v1(
     // cessation naming the identity published just before its cast, and a
     // copy by its cessation naming the copy and its identity or its move off
     // the stack (round 24d). The one covering test, for a taker's removal and
-    // for the return itself (round 24d,e, below).
+    // for the return itself (round 24d,e, below). Round 25b (rulings
+    // 2365-2376, review of bc55c9bc2, finding 2): a physical spell leaves
+    // only by its move off the stack incarnation its cast made, as the
+    // receipt just before its marker records it, or else as the history
+    // rebuilds it just after the marker: from the stack, not back onto it,
+    // at that generation. A move from another zone or generation, or no
+    // incarnation read, leaves it covering.
     let covered = |own: ObjectId, start: usize, at: usize| {
         (start..at).any(|q| match history.get(q) {
             Some(CommittedEvent::SpellCast { spell, .. }) if *spell != own => {
-                let identity = match q.checked_sub(1).and_then(|p| history.get(p)) {
-                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
-                        Some(receipt.stack_item_id)
-                    }
+                let published = match q.checked_sub(1).and_then(|p| history.get(p)) {
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => Some(receipt),
                     _ => None,
                 };
+                let identity = published.map(|receipt| receipt.stack_item_id);
                 let virtual_cast = identity.is_some_and(|id| prepared.contains(&id));
+                let incarnation = published
+                    .filter(|receipt| receipt.spell == *spell)
+                    .map(|receipt| receipt.stack_zone_change_count)
+                    .or_else(|| match zone_and_zcc_before(state, *spell, q + 1) {
+                        Some((Zone::Stack, generation)) => Some(generation),
+                        _ => None,
+                    });
                 !(q + 1..at).any(|m| match history.get(m) {
-                    Some(CommittedEvent::ZoneChange { object, .. }) => {
-                        !virtual_cast && object == spell
+                    Some(CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        to,
+                        ..
+                    }) => {
+                        !virtual_cast
+                            && object == spell
+                            && *to != Zone::Stack
+                            && incarnation.is_some_and(|generation| {
+                                zone_and_zcc_before(state, *spell, m)
+                                    == Some((Zone::Stack, generation))
+                            })
                     }
                     Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }) => {
                         virtual_cast && identity == Some(*stack_item_id)
