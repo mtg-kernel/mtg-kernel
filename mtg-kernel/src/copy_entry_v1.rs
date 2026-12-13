@@ -3107,7 +3107,13 @@ fn aegis_step_crossed_v1(row: &CommittedEvent) -> bool {
 /// Otherwise a child can be announced while a parent is still resolving.
 /// In either case a spell may be below the trigger despite being published
 /// after the entry. More than one linked card can return in the same move.
-fn aegis_deferral_possible_v1(state: &GameState, entered: usize, origin: Option<Zone>) -> bool {
+fn aegis_deferral_possible_v1(
+    state: &GameState,
+    entered: usize,
+    origin: Option<Zone>,
+    publication: usize,
+    exile: usize,
+) -> bool {
     if origin == Some(Zone::Stack) {
         return false;
     }
@@ -3132,7 +3138,12 @@ fn aegis_deferral_possible_v1(state: &GameState, entered: usize, origin: Option<
                 _ => {}
             }
         }
-        if spell_waiting_v1(state, at, entered) == Some(true) {
+        // A resolving parent is still present when the child is cast,
+        // then finishes before the deferred Aegis trigger can resolve.
+        // A spell waiting below both cannot be that parent.
+        if spell_waiting_v1(state, at, publication) == Some(true)
+            && spell_waiting_v1(state, at, exile) == Some(false)
+        {
             return true;
         }
     }
@@ -3218,7 +3229,9 @@ fn aegis_entry_aim_v1(
         };
         let below = at < end
             && aimed.take().is_none_or(|id| id == item)
-            && *deferred.get_or_insert_with(|| aegis_deferral_possible_v1(state, entered, origin));
+            && *deferred.get_or_insert_with(|| {
+                aegis_deferral_possible_v1(state, entered, origin, at, exile)
+            });
         if !below {
             deferred = Some(false);
         }
