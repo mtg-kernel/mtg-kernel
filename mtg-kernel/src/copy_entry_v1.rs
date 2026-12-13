@@ -2514,8 +2514,19 @@ fn validate_absorbing_provenance(
     if !donor_def_and_face_match(state, donor, at, card_def, face_index, None, depth + 1) {
         return false;
     }
-    authenticated_mods_for_link(state, donor, at, depth + 1)
-        .is_some_and(|donor_mods| donor_mods.added_artifact == added_artifact)
+    authenticated_mods_for_link(state, donor, at, depth + 1).is_some_and(|donor_mods| {
+        // The receiver records only the copied Artifact exception. Being
+        // an artifact by printing or through Lattice made the target legal
+        // but does not supply this bit.
+        captured_mods_match_v1(
+            state,
+            donor,
+            at,
+            (card_def, face_index, false),
+            &donor_mods,
+            |visible| visible.added_artifact == added_artifact,
+        )
+    })
 }
 
 fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before: usize) -> bool {
