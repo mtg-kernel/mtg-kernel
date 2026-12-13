@@ -48019,8 +48019,7 @@ fn lattice_man_v1() -> (GameState, ObjectId) {
     (game, man)
 }
 
-#[test]
-fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
+fn same_man_expiry_v1(renew: bool) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let (mut game, man) = lattice_man_v1();
@@ -48037,6 +48036,46 @@ fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
     let receiver = capture(&game, earlier).unwrap();
     assert!(receiver.mods.added_vigilance && receiver.mods.added_artifact);
     assert_relabeled_game_holds_v1("R19au before expiry", actor, &game);
+    if renew {
+        let after = game.engine.event_history.len();
+        absorbing_main_v1(&mut game, man, Some(earlier));
+        absorbing_main_v1(&mut game, earlier, None);
+        let refreshed = capture(&game, man).unwrap();
+        assert_eq!(refreshed.card_def, born.card_def);
+        assert!(refreshed.mods.added_vigilance && refreshed.mods.added_artifact);
+        let mut wrong = Vec::new();
+        check_later_man_expiry_v1(&mut wrong, &game, after, man, earlier);
+        absorbing_main_v1(&mut game, man, None);
+        assert_eq!(capture(&game, man).unwrap(), born);
+        assert_eq!(capture(&game, earlier).unwrap(), receiver);
+        assert!(!crate::eternal_cube_c8c_v1::active_copy(&game, man));
+        let donor = live_link_v1(&game, earlier);
+        let at = later_man_application_v1(&game, after, man, earlier);
+        verdict_v1(&mut wrong, "R19be genuine expiration", &game, false);
+        for (field, change_grant) in [("generation", false), ("grant", true)] {
+            let edited = with_history_row_v1(&game, at, |row| {
+                let applied = &mut row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"];
+                if change_grant {
+                    applied["added_artifact"] = false.into();
+                } else {
+                    applied["donor"]["zone_change_count"] = (donor.zone_change_count + 1).into();
+                }
+            });
+            verdict_v1(&mut wrong, &format!("R19be expired {field}"), &edited, true);
+            let restored = with_history_row_v1(&edited, at, |row| {
+                *row = serde_json::to_value(&game.engine.event_history[at]).unwrap();
+            });
+            verdict_v1(
+                &mut wrong,
+                &format!("R19be restored {field}"),
+                &restored,
+                false,
+            );
+        }
+        assert_relabeled_game_holds_v1("R19be expired", game.active_player, &game);
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        return;
+    }
     let after = continued_v1(&game, |s| {
         absorbing_main_v1(s, man, None);
         assert_eq!(capture(s, man).unwrap(), born);
@@ -48044,6 +48083,96 @@ fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
         Ok(())
     });
     equal_man_receipt_v1("R19au expired copy", &after, man, model);
+}
+
+fn later_man_application_v1(
+    game: &GameState,
+    after: usize,
+    man: ObjectId,
+    earlier: ObjectId,
+) -> usize {
+    use crate::copy_entry_v1::ProvenanceV1;
+    let mut rows = game
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .skip(after)
+        .filter_map(|(at, row)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+                return None;
+            };
+            let ProvenanceV1::AbsorbingCopyApplied {
+                host,
+                donor,
+                until_turn_of,
+                added_artifact,
+                ..
+            } = journal.as_ref()
+            else {
+                return None;
+            };
+            assert_eq!(*host, live_link_v1(game, man));
+            assert_eq!(*donor, live_link_v1(game, earlier));
+            assert_eq!(*until_turn_of, PlayerId::P1);
+            assert!(*added_artifact);
+            Some(at)
+        });
+    let at = rows.next().expect("R19be new application");
+    assert_eq!(rows.next(), None);
+    at
+}
+
+fn check_later_man_expiry_v1(
+    wrong: &mut Vec<String>,
+    game: &GameState,
+    after: usize,
+    man: ObjectId,
+    earlier: ObjectId,
+) {
+    let actor = PlayerId::P0;
+    assert_eq!(game.active_player, actor);
+    let at = later_man_application_v1(game, after, man, earlier);
+    verdict_v1(wrong, "R19be renewed", game, false);
+    assert_relabeled_game_holds_v1("R19be renewed", actor, game);
+    let mut erased = game.clone();
+    let copies = &mut erased.eternal_v1.as_mut().unwrap().c8c.absorbing_copies;
+    assert_eq!(copies.len(), 1);
+    let live = copies.remove(0);
+    assert_eq!(live.host, live_link_v1(game, man));
+    assert_eq!(live.until_turn_of, actor.opponent());
+    verdict_v1(wrong, "R19be missing live record", &erased, true);
+    let set_turn = |s: &GameState, player: PlayerId| {
+        with_history_row_v1(s, at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["until_turn_of"] =
+                serde_json::to_value(player).unwrap();
+        })
+    };
+    let early = set_turn(&erased, actor);
+    verdict_v1(wrong, "R19be premature expiry", &early, true);
+    let mut restored = set_turn(&early, actor.opponent());
+    restored
+        .eternal_v1
+        .as_mut()
+        .unwrap()
+        .c8c
+        .absorbing_copies
+        .push(live);
+    assert_eq!(
+        restored.engine.event_history[at],
+        game.engine.event_history[at]
+    );
+    verdict_v1(wrong, "R19be restored live record", &restored, false);
+}
+
+#[test]
+fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
+    same_man_expiry_v1(false);
+}
+
+#[test]
+fn flat_v9_round19be_eternal_later_absorbing_application_requires_its_own_expiry() {
+    same_man_expiry_v1(true);
 }
 
 /// X can be an artifact through Lattice or its own Metamorph exception.
