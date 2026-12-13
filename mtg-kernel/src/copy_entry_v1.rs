@@ -3325,6 +3325,77 @@ fn second_etali_cast_possible_v1(
             == Some((Zone::Exile, next.origin_zone_change_count))
 }
 
+/// A later change into an Aegis cannot supply an earlier exile trigger.
+/// Preserve older writers that let the same source lend a card from
+/// another linked ability. A retained link is checked independently.
+fn linked_exile_entry_possible_v1(
+    state: &GameState,
+    source: ObjectLinkV4,
+    entered: usize,
+    exile: usize,
+) -> bool {
+    let linked = |id: u16| {
+        CARD_DEFS.get(usize::from(id)).is_some_and(|def| {
+            matches!(def.name, "Journey to Nowhere" | "Lagrella, the Magpie")
+                || crate::effect::battlefield_exile_until_source_leaves(id)
+        })
+    };
+    if let Some(copy) = noncast_entry_link(state, source, exile) {
+        return linked(copy.copied.card_def);
+    }
+    let history = &state.engine.event_history;
+    for (_, row) in history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < exile)
+    {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+            continue;
+        };
+        if let ProvenanceV1::EntryCopyApplied { host, values, .. } = journal.as_ref() {
+            if *host == source {
+                return values.face_index == 0 && linked(values.card_def);
+            }
+        }
+    }
+    if let Some(CommittedEvent::CreateToken { token_def, .. }) = history.get(entered) {
+        return linked(*token_def);
+    }
+    let Some(printing) = physical_printing_v1(state, source.object)
+        .or_else(|| entering_definition_v1(state, source))
+    else {
+        return true;
+    };
+    if linked(printing) {
+        return true;
+    }
+    let Some(def) = CARD_DEFS.get(usize::from(printing)) else {
+        return false;
+    };
+    if def.name != "Phyrexian Metamorph" {
+        // Older entry copies may lack the application row.
+        return matches!(
+            def.name,
+            crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE
+                | crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN
+        ) || has_creature_copy_rule(def.name);
+    }
+    // A cast Metamorph records definitions without naming its model.
+    crate::standard_cards_v1::had_card_def_matching(
+        state,
+        source.object,
+        source.zone_change_count,
+        |id| {
+            linked(id)
+                && any_permanent_named_on_battlefield_at(
+                    state,
+                    CARD_DEFS[usize::from(id)].name,
+                    Some(source.object),
+                    entered,
+                )
+        },
+    )
+}
+
 /// Aegis chooses its target as the entry trigger goes on the stack.
 /// A later ability can target the same creature, so keep every possible
 /// aim between the last spell below the trigger and the first above it.
@@ -3355,6 +3426,9 @@ fn aegis_entry_aim_v1(
     else {
         return false;
     };
+    if !linked_exile_entry_possible_v1(state, source, entered, exile) {
+        return false;
+    }
     let mut start = entered + 1;
     let mut end = exile;
     enum LowerSpell {
