@@ -39320,11 +39320,19 @@ fn r29_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   the retarget, before the Misdirection's (finding 1: a spell that
 ///   writes no retarget leaves next), and with the Commandeer's own
 ///   departure raised to just before its retarget (finding 2: the
-///   retargeted spell gone).
+///   retargeted spell gone). Refused too with the Misdirection's own
+///   departure under the actor, which never controlled it (finding 4).
 /// - `RitualCommandeerRetakenRitualAbove` (finding 3): round 29c's game,
 ///   the actor's Commandeer writing the retarget of the opponent's to the
 ///   actor's Brainstorm. Refused with the opponent's Commandeer announced at
 ///   that Brainstorm, its crime kept, so that the retarget changes nothing.
+/// - `RecommandeeredCounterExchanged` (findings 4 and 5): round 27e's game,
+///   the actor's Counterspell announced with its crime at its Commandeer
+///   the opponent took, and the opponent's Counterspell answering it,
+///   neither retargeted nor read. Refused with the opponent's Counterspell's
+///   departure under the actor (finding 4), and with the actor's
+///   Counterspell's target row and crime replaced by two target rows naming
+///   its live Brainstorm, or by its crime and then such a row (finding 5).
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -39507,6 +39515,24 @@ fn r30_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                     )
                 }),
             ));
+            // Round 30d (finding 4): the Misdirection's own departure.
+            let row = "the opponent's Misdirection's departure under the actor, which never \
+                       controlled it";
+            edits.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    flipped_prior_controller_v1(state, misdirection_left)
+                }),
+            ));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    flipped_prior_controller_v1(
+                        &flipped_prior_controller_v1(state, misdirection_left),
+                        misdirection_left,
+                    )
+                }),
+            ));
         }
         // Round 30c (finding 3): the actor's Commandeer writes the retarget
         // of the opponent's to the actor's Brainstorm as it resolves, and
@@ -39559,6 +39585,97 @@ fn r30_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                     )
                 }),
             ));
+        }
+        // Round 30d,e (findings 4 and 5): round 27e's game, the actor's
+        // Counterspell at its Commandeer the opponent took, with its crime,
+        // answered by the opponent's, which leaves under the opponent.
+        R23PlayV1::RecommandeeredCounterExchanged => {
+            let (_, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+            let (taken_cast, taken, _, taken_generation) = r13d_cast_v1(&game, actor, "Commandeer");
+            let (aimed_cast, aimed, aimed_identity, aimed_generation) =
+                r13d_cast_v1(&game, actor, "Counterspell");
+            let (answer_cast, answer, answer_identity, _) =
+                r13d_cast_v1(&game, opponent, "Counterspell");
+            let (countered, countered_under) = departure(aimed, aimed_cast);
+            let (answered, answered_under) = departure(answer, answer_cast);
+            let (left, under) = departure(taken, taken_cast);
+            assert!(
+                announced_with_crime(
+                    aimed_cast,
+                    (aimed_identity, actor),
+                    (taken, taken_generation)
+                ) && aimed_cast < answer_cast
+                    && announced_with_crime(
+                        answer_cast,
+                        (answer_identity, opponent),
+                        (aimed, aimed_generation)
+                    )
+                    && rows_of(answer_identity, answer_cast).is_empty()
+                    && answer_cast < countered
+                    && countered_under == actor
+                    && countered < answered
+                    && answered_under == opponent
+                    && countered < left
+                    && under == opponent,
+                "the actor's Counterspell at its taken Commandeer and the opponent's at that one, \
+                 each announced with its crime, the opponent's never retargeted, the actor's \
+                 countered under the actor before the opponent's left under the opponent and the \
+                 Commandeer under the opponent"
+            );
+            // Finding 4: the opponent's Counterspell's own departure.
+            let row = "the opponent's Counterspell's departure under the actor, which never \
+                       controlled it";
+            edits.push((
+                row,
+                Box::new(move |state: &GameState| flipped_prior_controller_v1(state, answered)),
+            ));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    flipped_prior_controller_v1(
+                        &flipped_prior_controller_v1(state, answered),
+                        answered,
+                    )
+                }),
+            ));
+            // Finding 5: the actor's Counterspell's announcement, its target
+            // row and crime, replaced by `rows`.
+            let aimed_at = aimed_cast - 2;
+            let announcement = [aimed_at, aimed_at + 1].map(|at| {
+                serde_json::to_value(history.get(at).expect("the announcement's rows")).unwrap()
+            });
+            let replaced = move |state: &GameState, rows: &[serde_json::Value; 2]| {
+                let first = with_history_row_v1(state, aimed_at, |row| *row = rows[0].clone());
+                with_history_row_v1(&first, aimed_at + 1, |row| *row = rows[1].clone())
+            };
+            // Its target row naming the actor's live Brainstorm instead, which
+            // commits no crime.
+            let mut friendly = announcement[0].clone();
+            friendly["Targeted"]["target"] = lower.0.into();
+            friendly["Targeted"]["target_zone_change_count"] = serde_json::json!(lower_generation);
+            for (row, rows) in [
+                (
+                    "the actor's Counterspell's target row and crime replaced by two target rows \
+                     naming its live Brainstorm",
+                    [friendly.clone(), friendly.clone()],
+                ),
+                (
+                    "the actor's Counterspell's target row and crime replaced by its crime, then \
+                     a target row naming its live Brainstorm",
+                    [announcement[1].clone(), friendly.clone()],
+                ),
+            ] {
+                let again = rows.clone();
+                let back = announcement.clone();
+                edits.push((
+                    row,
+                    Box::new(move |state: &GameState| replaced(state, &rows)),
+                ));
+                restorations.push((
+                    row,
+                    Box::new(move |state: &GameState| replaced(&replaced(state, &again), &back)),
+                ));
+            }
         }
         _ => unreachable!(
             "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1, \
@@ -40470,8 +40587,8 @@ fn flat_v9_round29de_eternal_counterspell_announcement_bound_after_decree_target
     );
 }
 
-/// Round 30a,b of PR #1173 (rulings 2973-2986, review of 2c7b76e25,
-/// findings 1 and 2): the opponent's Spellstutter Sprite aimed at the
+/// Round 30a,b,d of PR #1173 (rulings 2973-2986, review of 2c7b76e25,
+/// findings 1, 2 and 4): the opponent's Spellstutter Sprite aimed at the
 /// actor's Dark Ritual, then `R23PlayV1::CommandeerMisdirectedRitualAbove`
 /// (`r30_verdicts_v1`).
 ///
@@ -40487,7 +40604,8 @@ fn flat_v9_round30_eternal_misdirected_commandeer_writer_after_sprite_targets_ri
     );
 }
 
-/// Round 30a,b: as above, the counter a cycled Decree of Silence's trigger.
+/// Round 30a,b,d: as above, the counter a cycled Decree of Silence's
+/// trigger.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -40529,6 +40647,39 @@ fn flat_v9_round30_eternal_retaken_commandeer_changed_aim_after_decree_targets_r
         "R30 the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer at the \
          Ritual, taken by the actor's Commandeer and changed to Brainstorm, a second Ritual above \
          gone first",
+    );
+}
+
+/// Round 30d,e of PR #1173 (rulings 2973-2986, review of 2c7b76e25,
+/// findings 4 and 5): the opponent's Spellstutter Sprite aimed at the
+/// actor's Dark Ritual, then `R23PlayV1::RecommandeeredCounterExchanged`
+/// (`r30_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round30_eternal_counterspell_observers_bound_after_sprite_targets_ritual() {
+    r30_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::RecommandeeredCounterExchanged,
+        "R30 the opponent's Sprite aimed at Dark Ritual, then the actor's Commandeer at its \
+         Shallow Grave, taken by its Commandeer, the actor's Counterspell at it countered by the \
+         opponent's",
+    );
+}
+
+/// Round 30d,e: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round30_eternal_counterspell_observers_bound_after_decree_targets_ritual() {
+    r30_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::RecommandeeredCounterExchanged,
+        "R30 the opponent's cycled Decree aimed at Dark Ritual, then the actor's Commandeer at \
+         its Shallow Grave, taken by its Commandeer, the actor's Counterspell at it countered by \
+         the opponent's",
     );
 }
 
