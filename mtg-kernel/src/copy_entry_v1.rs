@@ -4308,6 +4308,114 @@ fn linked_exile_entry_possible_v1(
     )
 }
 
+/// Find the physical Show that started an old copy chain. A copy can
+/// outlive its parent, but cannot survive a step that emptied the stack.
+fn legacy_show_cast_v1(
+    state: &GameState,
+    mut origin: crate::state::SpellCopyOriginV4,
+    entered: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let printing = origin.parent_card_def;
+    let mut seen = std::collections::BTreeSet::new();
+    let parent = loop {
+        let Some(parent) = state.objects.try_get(origin.parent) else {
+            return false;
+        };
+        if parent.owner != origin.parent_owner || origin.parent_card_def != printing {
+            return false;
+        }
+        if !origin.parent_was_copy {
+            if parent.spell_copy_origin.is_some() {
+                return false;
+            }
+            break parent;
+        }
+        let Some(previous) = parent.spell_copy_origin else {
+            return false;
+        };
+        if !seen.insert(origin.parent)
+            || parent.card_def != printing
+            || parent.zone != Zone::Stack
+            || parent.zone_change_count != origin.parent_stack_zone_change_count
+        {
+            return false;
+        }
+        if history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+            .any(|(at, row)| {
+                at >= entered
+                    && matches!(row, CommittedEvent::SpellCopyCreatedV1 { copy, .. }
+                    if *copy == origin.parent)
+            })
+        {
+            return false;
+        }
+        origin = previous;
+    };
+    history
+        .of_kinds_v2(&[EventKindV1::SpellCast])
+        .take_while(|(at, _)| *at < entered)
+        .any(|(at, row)| {
+            if !matches!(row, CommittedEvent::SpellCast { spell, .. } if *spell == origin.parent)
+                || zone_and_zcc_at(state, origin.parent, at)
+                    != Some((Zone::Stack, origin.parent_stack_zone_change_count))
+                || history[at + 1..entered].iter().any(aegis_step_crossed_v1)
+            {
+                return false;
+            }
+            // Older casts can lack a receipt. Honor an existing one.
+            let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+                at.checked_sub(1).and_then(|i| history.get(i))
+            else {
+                return true;
+            };
+            receipt.spell == origin.parent
+                && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count
+                && crate::cast_identity_v1::checked_printing(state, at - 1, receipt, parent.owner)
+                    .is_ok_and(|known| known.is_none_or(|id| id == printing))
+        })
+}
+
+/// A copy from before the copy records can resume on the stack and
+/// record just its departure, or already have resolved with neither row.
+fn legacy_show_batch_v1(state: &GameState, entered: usize, later: usize, limit: usize) -> bool {
+    state.objects.iter().any(|(copy, card)| {
+        let Some(origin) = card.spell_copy_origin else {
+            return false;
+        };
+        if card.zone != Zone::Stack
+            || card.zone_change_count != 0
+            || card.card_def != origin.parent_card_def
+            || !matches!(registered_route(card.card_def), Some(Route::ShowAndTell))
+            || state
+                .stack
+                .iter()
+                .any(|item| item.kind == StackItemKind::Spell && item.source == copy)
+        {
+            return false;
+        }
+        // A recorded creation has its own window. A surviving departure
+        // must follow both entries and precede the first trigger target.
+        let records = state.engine.event_history.of_kinds_v2(&[
+            EventKindV1::SpellCopyCreatedV1,
+            EventKindV1::SpellCopyCeasedV1,
+        ]);
+        for (at, row) in records {
+            match row {
+                CommittedEvent::SpellCopyCreatedV1 { copy: id, .. } if *id == copy => return false,
+                CommittedEvent::SpellCopyCeasedV1 { copy: id, .. }
+                    if *id == copy && !(later < at && at < limit) =>
+                {
+                    return false
+                }
+                _ => {}
+            }
+        }
+        legacy_show_cast_v1(state, origin, entered)
+    })
+}
+
 /// A later hand entry can supply a target of its own. Keep the two
 /// entries together only if a common spell could have made both before
 /// the triggers aimed. An earlier ability can outlive its source.
@@ -4378,7 +4486,7 @@ fn separate_hand_entry_v1(
     }) {
         return true;
     }
-    !(0..entered).any(|at| {
+    let recorded = (0..entered).any(|at| {
         let printing = match &history[at] {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
                 state.objects.try_get(receipt.spell).and_then(|card| {
@@ -4419,7 +4527,9 @@ fn separate_hand_entry_v1(
         }) && spell_waiting_v1(state, at, entered) == Some(true)
             && spell_waiting_v1(state, at, later) == Some(true)
             && spell_waiting_v1(state, at, limit) == Some(false)
-    })
+    });
+    !recorded
+        && (same_hand || intervening_entry || !legacy_show_batch_v1(state, entered, later, limit))
 }
 
 /// Aegis chooses its target as the entry trigger goes on the stack.
