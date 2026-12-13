@@ -18335,6 +18335,68 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
     );
 }
 
+/// Each of two Nantukos bestowed on the same host saw exactly one land.
+#[test]
+fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let host = live_link_v1(&game, elves);
+    for _ in 0..2 {
+        let aura = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(aura));
+        act_v1(&mut game, Action::ChooseSpellMode(1));
+        settle_choosing_v1(&mut game, Some(elves));
+        assert_eq!(game.objects.get(aura).v4.attached_to, Some(host));
+    }
+    // Supply the second payment in addition to the landfall helper's.
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    springheart_landfall_v1(&mut game, actor, false);
+    let copies = token_receipts_v1(&game);
+    let &[(row_a, a, created_a), (row_b, b, created_b)] = copies.as_slice() else {
+        panic!("expected one paid token from each source: {copies:?}");
+    };
+    assert!(created_a < row_a && row_a < created_b && created_b < row_b);
+    let [first, second] = [a, b].map(|token| token_receipt_json_v1(&game, token));
+    assert_ne!(first["stack_item"], second["stack_item"]);
+    let [x, y] = [&first, &second].map(|receipt| {
+        let p = &receipt["producer"];
+        assert_eq!(p["attached_to"], serde_json::to_value(host).unwrap());
+        assert_eq!(
+            p["zone_change_count"],
+            first["producer"]["zone_change_count"]
+        );
+        p["source"].as_u64().unwrap()
+    });
+    assert_ne!(x, y);
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, a);
+    let good = finished.as_ref().expect("copy the first token");
+    verdict_v1(&mut wrong, "two Nantukos paid once each", good, false);
+    for (row, from, to, label) in [
+        (row_b, y, x, "unselected token reuses selected source"),
+        (row_a, x, y, "selected token reuses unselected source"),
+    ] {
+        let edit = |state: &GameState, source: u64| {
+            with_history_row_v1(state, row, |record| {
+                record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"]["producer"]
+                    ["source"] = source.into();
+            })
+        };
+        let altered = edit(good, to);
+        verdict_v1(&mut wrong, label, &altered, true);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} restored"),
+            &edit(&altered, from),
+            false,
+        );
+    }
+    finished_b21_verdict_v1(&mut wrong, "two paid sources", actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round16d_eternal_countered_landfall_attachment() {
     competing_arbor_return_with_counter_v1(
