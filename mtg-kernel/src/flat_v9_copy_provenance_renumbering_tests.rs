@@ -49633,6 +49633,79 @@ fn flat_v9_round19bm_eternal_woodland_over_saheeli_copies_the_same_land() {
     capture_after_woodland_v1(true);
 }
 
+/// The copy can outlast both the graveyard model's stay and the land's
+/// temporary form. Nothing here uses another copy effect on the land.
+fn expired_woodland_donor_v1(move_model: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
+    let link = live_link_v1(&game, host);
+    let land = game.objects.get(host).card_def;
+    let model = put(&mut game, actor, "Myr Enforcer", Zone::Graveyard);
+    let enforcer = game.objects.get(model).card_def;
+    for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
+        put(&mut game, actor, filler, Zone::Graveyard);
+    }
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(model)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(host).card_def, enforcer);
+    if move_model {
+        let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::B, 1)]);
+        cast_v1(&mut game, spell, &[Target::Object(model)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(model).zone, Zone::Battlefield);
+    } else {
+        assert_eq!(game.objects.get(model).zone, Zone::Graveyard);
+    }
+    let copied = reanimated_v1(&game, actor, host);
+    let mut wrong = Vec::new();
+    let label = format!("R19bn model moved={move_model}");
+    finished_verdicts_v1(&mut wrong, &format!("{label} copied"), &copied, &[]);
+    finished_relabeled_verdict_v1(&mut wrong, &format!("{label} copied"), actor, &copied);
+    let cleaned = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| continued_v1(s, r20d_next_upkeep_v1));
+    let opposing = |s: &GameState| r12a_owned_by_v1(s, model, actor.opponent());
+    finished_verdicts_v1(
+        &mut wrong,
+        &label,
+        &cleaned,
+        &[("opposing model", &opposing)],
+    );
+    if let Ok(done) = &cleaned {
+        let receiver = golem_recipient_v1(done, host, false);
+        assert_eq!(done.objects.get(receiver).card_def, enforcer);
+        assert_eq!(live_link_v1(done, host), link);
+        assert_eq!(done.objects.get(host).card_def, land);
+        assert!(!crate::eternal_legacy_e7a_v1::active_copy(done, host));
+        assert!(!done
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .c5c
+            .woodland_copies
+            .contains(&link));
+        let restored = r12a_owned_by_v1(&opposing(done), model, actor);
+        assert_eq!(&restored, done);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+    }
+    finished_relabeled_verdict_v1(&mut wrong, &label, actor, &cleaned);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bn_eternal_a_metamorph_outlasts_the_woodland_copy() {
+    expired_woodland_donor_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bn_eternal_woodland_copied_a_model_since_reanimated() {
+    expired_woodland_donor_v1(true);
+}
+
 /// The permanent copy hides the temporary Artifact grant or the raw prototype.
 /// The payment can have the same printing as the prototyped host.
 fn capture_after_curie_v1(same: bool) {
