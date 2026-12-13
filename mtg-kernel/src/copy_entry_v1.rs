@@ -6001,7 +6001,7 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// is exactly one life loss of the caster, of the card's printed mana value
 /// (Reanimate's own, `ReanimateV1`), when that value is positive. Round 19d
 /// of PR #1173 (rulings 1938-1947): as the writer replaces that value at
-/// the loss (`replaced_loss_v1`, Bloodletter of Aclazotz), and no other
+/// the loss (`replaced_loss_matches_v1`, Bloodletter of Aclazotz), and no other
 /// amount; the caster there is the player the spell resolved under
 /// (`resolving_controller_v1`, a completed Commandeer). A spell
 /// merely waiting on the stack (another resolution first), a fizzle (no
@@ -6070,11 +6070,11 @@ fn spell_resolved_return_v1(
         .collect();
     if value > 0 {
         // Round 19d: that loss as the writer replaces it
-        // (`replaced_loss_v1`).
+        // (`replaced_loss_matches_v1`).
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return (replaced_loss_v1(state, loser, value, at) == Some(amount)).then_some(());
+        return replaced_loss_matches_v1(state, loser, value, at, amount).then_some(());
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -6100,66 +6100,118 @@ fn spell_resolved_return_v1(
     .map(|_| ())
 }
 
-/// The life `player` loses at the row `at` when it would lose `amount`, as
-/// the writer replaces it (round 19d of PR #1173, rulings 1938-1947, review
-/// of 80d283b77, finding 3): doubled once per Bloodletter of Aclazotz the
-/// active player then controls, unless `player` is the active player
-/// (`standard_statics_v1::modified_life_loss`, applied to `LifeLoss`). Read
-/// from positive evidence only:
-/// - Each Bloodletter: an object that was Bloodletter of Aclazotz on the
-///   battlefield at `at` (`object_was_named_on_battlefield_at`), under the
-///   controller of that incarnation: the controller before its next move
-///   after `at` or, still there as that incarnation, its live controller.
-/// - With one, the active player at `at`: the player of the latest
-///   `UpkeepBegan` row before it or, with none before and none since, the
-///   live active player. Otherwise it is not shown, and None.
-///
-/// With no Bloodletter on the battlefield at `at`, `amount`. A Bloodletter
-/// whose presence or control is not shown this way is not counted, so a
-/// loss it doubled refuses; no other amount is accepted.
-fn replaced_loss_v1(state: &GameState, player: PlayerId, amount: i32, at: usize) -> Option<i32> {
+/// Oko leaves the printing alone. The live Elk mark, or the lost-abilities
+/// marker on departure, belongs to one exact incarnation. A later activation
+/// cannot suppress an earlier loss. Target rows have no ability source, so
+/// when there are candidates on both sides the timing can be ambiguous.
+fn bloodletter_elk_window_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> (bool, bool) {
     let history = &state.engine.event_history;
-    let controllers: Vec<Option<PlayerId>> = state
-        .objects
+    let live = state.objects.get(host.object);
+    let elk = live.zone_change_count == host.zone_change_count
+        && crate::eternal_e5a_v1::statics::elk_timestamp(state, host.object).is_some();
+    let departed = || {
+        history[at + 1..].iter().any(|row| matches!(
+        row,
+        CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, zone_change_count }
+            if *object == host.object && *zone_change_count == host.zone_change_count
+    ))
+    };
+    if !elk && !departed() {
+        return (false, false);
+    }
+    let mut earlier = false;
+    let mut later = false;
+    for (i, row) in history.of_kinds_v2(&[EventKindV1::Targeted]) {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = row
+        else {
+            continue;
+        };
+        if *target != host.object
+            || *target_zone_change_count != host.zone_change_count
+            || history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .any(|(_, row)| {
+                    matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *targeting_stack_item)
+                })
+            || !any_permanent_named_on_battlefield_at(state, "Oko, Thief of Crowns", host.object, i)
+        {
+            continue;
+        }
+        earlier |= i < at;
+        later |= i > at;
+    }
+    (earlier, later)
+}
+
+/// Reanimate records one loss. Each active Bloodletter controlled by the
+/// opponent on their turn doubles it once. Keep only those discrete amounts.
+/// A fixture can start in the first main phase, before any recorded upkeep.
+fn replaced_loss_matches_v1(
+    state: &GameState,
+    player: PlayerId,
+    amount: i32,
+    at: usize,
+    recorded: i32,
+) -> bool {
+    let history = &state.engine.event_history;
+    let active = history[..at]
         .iter()
-        .filter(|&(object, _)| {
-            object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at)
+        .rev()
+        .find_map(|row| match row {
+            CommittedEvent::UpkeepBegan { player } => Some(*player),
+            _ => None,
         })
-        .map(|(object, live)| {
-            let generation = zone_and_zcc_at(state, object, at)?.1;
-            let next = (at + 1..history.len()).find_map(|i| match history.get(i) {
-                Some(CommittedEvent::ZoneChange {
+        .unwrap_or(state.starting_player);
+    if active == player {
+        return amount == recorded;
+    }
+    let mut required = amount;
+    let mut ambiguous = 0;
+    for (object, live) in state.objects.iter() {
+        if !object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at) {
+            continue;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            return false;
+        };
+        let controller = history[at + 1..]
+            .iter()
+            .find_map(|row| match row {
+                CommittedEvent::ZoneChange {
                     object: moved,
                     controller_before,
                     ..
-                }) if *moved == object => Some(*controller_before),
+                } if *moved == object => Some(*controller_before),
                 _ => None,
-            });
-            next.or_else(|| {
+            })
+            .or_else(|| {
                 (live.zone == Zone::Battlefield && live.zone_change_count == generation)
                     .then_some(live.controller)
-            })
-        })
-        .collect();
-    if controllers.is_empty() {
-        return Some(amount);
+            });
+        if controller != Some(active) {
+            continue;
+        }
+        let host = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        match bloodletter_elk_window_v1(state, host, at) {
+            (true, false) => {}
+            (true, true) => ambiguous += 1,
+            (false, _) => required = required.saturating_mul(2),
+        }
     }
-    let begun = |i: usize| match history.get(i) {
-        Some(CommittedEvent::UpkeepBegan { player }) => Some(*player),
-        _ => None,
-    };
-    let active = match (0..at).rev().find_map(begun) {
-        Some(active) => active,
-        None if (at + 1..history.len()).all(|i| begun(i).is_none()) => state.active_player,
-        None => return None,
-    };
-    if player == active {
-        return Some(amount);
-    }
-    controllers
-        .iter()
-        .filter(|controller| **controller == Some(active))
-        .try_fold(amount, |lost, _| lost.checked_mul(2))
+    (0..=ambiguous).any(|_| {
+        let matches = required == recorded;
+        required = required.saturating_mul(2);
+        matches
+    })
 }
 
 /// The same entry and controller evidence supplies the global pool
