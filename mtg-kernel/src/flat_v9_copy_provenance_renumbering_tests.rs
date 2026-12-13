@@ -1894,6 +1894,18 @@ fn token_receipt_json_v1(state: &GameState, token: ObjectId) -> serde_json::Valu
         .expect("the token's receipt")
 }
 
+fn flipped_prior_controller_v1(state: &GameState, at: usize) -> GameState {
+    let Some(CommittedEvent::ZoneChange {
+        controller_before, ..
+    }) = state.engine.event_history.get(at)
+    else {
+        panic!("expected a zone change at {at}");
+    };
+    with_history_row_v1(state, at, |row| {
+        row["ZoneChange"]["controller_before"] = serde_json::json!(controller_before.opponent());
+    })
+}
+
 /// `state` with the history row at `at` rewritten by `edit` (as JSON).
 fn with_history_row_v1(
     state: &GameState,
@@ -24636,6 +24648,16 @@ fn r14a_verdicts_v1(
         (what, &uncast),
     ];
     let mut edits = edits.to_vec();
+    let change_owner = |state: &GameState| flipped_prior_controller_v1(state, sprite_entry);
+    if matches!(
+        delivery,
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate
+    ) {
+        edits.push((
+            "the returned Sprite under the wrong graveyard controller",
+            &change_owner,
+        ));
+    }
     for (edit, apply) in &returned {
         edits.push((*edit, apply.as_ref()));
     }
@@ -26305,11 +26327,7 @@ fn counter_response_verdicts_v1(
     let late_force: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, second, entry);
     let unfinished: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, second);
     let no_discard: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, first);
-    let other_discarder: EditFnV1<'_> = &|state| {
-        with_history_row_v1(state, first, |row| {
-            row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
-        })
-    };
+    let other_discarder: EditFnV1<'_> = &|state| flipped_prior_controller_v1(state, first);
     let late_discard: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, first, countered);
     let misaimed: EditFnV1<'_> = &|state| next_incarnation(state, aimed);
     // Round 17a: the second Sprite's cast, entry and trigger target row.
@@ -26526,18 +26544,10 @@ fn counter_response_verdicts_v1(
                     faerie_from_stack,
                 ));
             }
-            // Round 18a: the remover's Necromancy returns the other
-            // player's Sprite, whose entry already names that player. Round
-            // 18b: so does its Reanimate.
-            if !matches!(
-                removal,
-                R15lRemovalV1::ReturnedSprite(R18aReturnV1::Necromancy | R18aReturnV1::Reanimate)
-            ) {
-                edits.push((
-                    "the second Sprite's entry under the other player",
-                    other_discarder,
-                ));
-            }
+            edits.push((
+                "the second Sprite's entry with the wrong prior controller",
+                other_discarder,
+            ));
             if let R15lRemovalV1::ReturnedSprite(how) = removal {
                 match how {
                     R18aReturnV1::Necromancy => edits.extend([
@@ -26652,6 +26662,15 @@ fn counter_response_verdicts_v1(
                 wrong.push(line);
             }
         }
+    }
+    if let (R15lRemovalV1::ReturnedSprite(_), Ok(done)) = (removal, &finished) {
+        let restored = other_discarder(&other_discarder(done));
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} prior controller restored"),
+            &restored,
+            false,
+        );
     }
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
