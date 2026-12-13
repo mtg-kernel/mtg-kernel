@@ -3178,6 +3178,7 @@ fn aegis_step_crossed_v1(row: &CommittedEvent) -> bool {
 /// payment by this caster. A sacrifice is logged before that exact move.
 /// Keep other destinations open to replacements and other kinds of cost.
 fn aegis_return_cost_v1(state: &GameState, departure: usize, publication: usize) -> bool {
+    use crate::card_def::{CostComponent, OptionalAdditionalCostDef};
     let history = &state.engine.event_history;
     let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(publication) else {
         return true;
@@ -3194,21 +3195,66 @@ fn aegis_return_cost_v1(state: &GameState, departure: usize, publication: usize)
     if receipt.controller != *controller_before {
         return false;
     }
-    if *destination == Zone::Hand {
+    let sacrifice = *destination == Zone::Graveyard;
+    if sacrifice
+        && !history[..departure]
+            .iter()
+            .rev()
+            .find_map(|row| match row {
+                CommittedEvent::ZoneChange { object: moved, .. } if moved == object => Some(false),
+                CommittedEvent::Sacrificed {
+                    object: paid,
+                    controller_before: payer,
+                    ..
+                } if paid == object => Some(payer == controller_before),
+                _ => None,
+            })
+            .unwrap_or(false)
+    {
+        return false;
+    }
+
+    // A sacrifice to activate the permanent itself is not payment for
+    // the next spell. Its printing must offer a compatible cost.
+    let Some(spell) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, publication, receipt, spell.owner);
+    let definition = match printing {
+        Ok(None) => return true,
+        Ok(Some(id)) => CARD_DEFS.get(usize::from(id)),
+        Err(()) => None,
+    };
+    let Some(def) = definition else {
+        return false;
+    };
+    if sacrifice
+        && (matches!(
+            def.optional_additional_cost,
+            Some(OptionalAdditionalCostDef::Bargain | OptionalAdditionalCostDef::Casualty(_))
+        ) || crate::eternal_cost_choice_v1::applies(def))
+    {
         return true;
     }
-    for row in history[..departure].iter().rev() {
-        match row {
-            CommittedEvent::ZoneChange { object: moved, .. } if moved == object => break,
-            CommittedEvent::Sacrificed {
-                object: paid,
-                controller_before: payer,
-                ..
-            } if paid == object => return payer == controller_before,
-            _ => {}
-        }
-    }
-    false
+    [
+        def.additional_cost,
+        def.alt_cost.as_ref().map(|alt| alt.components),
+        def.flashback.as_ref().map(|flashback| flashback.cost),
+        def.escape.as_ref().map(|escape| escape.cost),
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .any(|cost| match cost {
+        CostComponent::SacrificeLands(_)
+        | CostComponent::SacrificeControlled { .. }
+        | CostComponent::SacrificeOtherControlledCreatures(_)
+        | CostComponent::SacrificeCreatureOrPayMana(_) => sacrifice,
+        CostComponent::ReturnControlledPermanentToOwnersHand(_)
+        | CostComponent::ReturnControlledPermanentsToOwnersHandV1 { .. } => !sacrifice,
+        _ => false,
+    })
 }
 
 /// Bargaining away a source can return the Equipment during payment.
@@ -3263,6 +3309,22 @@ fn aegis_deferral_possible_v1(
     false
 }
 
+/// Etali exiles both cards before either cast. A second child below a
+/// deferred trigger must already have been in that exile at the first cast.
+fn second_etali_cast_possible_v1(
+    state: &GameState,
+    at: usize,
+    first: &crate::cast_identity_v1::ReceiptV1,
+    next: &crate::cast_identity_v1::ReceiptV1,
+) -> bool {
+    first.origin_zone == Zone::Exile
+        && next.origin_zone == Zone::Exile
+        && next.controller == first.controller
+        && next.owner != first.owner
+        && zone_and_zcc_before(state, next.spell, at)
+            == Some((Zone::Exile, next.origin_zone_change_count))
+}
+
 /// Aegis chooses its target as the entry trigger goes on the stack.
 /// A later ability can target the same creature, so keep every possible
 /// aim between the last spell below the trigger and the first above it.
@@ -3295,7 +3357,12 @@ fn aegis_entry_aim_v1(
     };
     let mut start = entered + 1;
     let mut end = exile;
-    let mut deferred = None;
+    enum LowerSpell {
+        First,
+        AfterFirst(usize),
+        Closed,
+    }
+    let mut lower = LowerSpell::First;
     let mut aimed = None;
     for (at, row) in prior.iter().enumerate().skip(start) {
         if aegis_step_crossed_v1(row) {
@@ -3312,7 +3379,7 @@ fn aegis_entry_aim_v1(
                     .replace(*targeting_stack_item)
                     .is_some_and(|was| was != *targeting_stack_item)
                 {
-                    deferred = Some(false);
+                    lower = LowerSpell::Closed;
                 }
                 continue;
             }
@@ -3325,7 +3392,7 @@ fn aegis_entry_aim_v1(
                 ..
             } => {
                 end = end.min(at);
-                deferred = Some(false);
+                lower = LowerSpell::Closed;
                 continue;
             }
             CommittedEvent::ZoneChange {
@@ -3333,7 +3400,7 @@ fn aegis_entry_aim_v1(
             }
             | CommittedEvent::SpellCopyCeasedV1 { .. }
             | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
-                deferred = Some(false);
+                lower = LowerSpell::Closed;
                 continue;
             }
             CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt.stack_item_id,
@@ -3342,12 +3409,22 @@ fn aegis_entry_aim_v1(
         };
         let below = at < end
             && aimed.take().is_none_or(|id| id == item)
-            && *deferred.get_or_insert_with(|| {
-                aegis_deferral_possible_v1(state, entered, origin, at, exile)
-            });
-        if !below {
-            deferred = Some(false);
-        }
+            && match lower {
+                LowerSpell::First => aegis_deferral_possible_v1(state, entered, origin, at, exile),
+                // Etali can publish two casts before the deferred triggers.
+                // The later card comes from the other player's library.
+                LowerSpell::AfterFirst(first) => matches!(
+                    (&prior[first], row),
+                    (CommittedEvent::PublishedCastIdentityV1 { receipt: a },
+                     CommittedEvent::PublishedCastIdentityV1 { receipt: b })
+                        if second_etali_cast_possible_v1(state, first, a, b)
+                ),
+                LowerSpell::Closed => false,
+            };
+        lower = match lower {
+            LowerSpell::First if below => LowerSpell::AfterFirst(at),
+            _ => LowerSpell::Closed,
+        };
         match spell_waiting_v1(state, at, exile) {
             Some(true) if !below => return false,
             Some(true) => start = at + 1,
@@ -9807,14 +9884,7 @@ fn sage_trigger_order_v1(
             let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(i) else {
                 return false;
             };
-            if !first
-                || parent.origin_zone != Zone::Exile
-                || receipt.origin_zone != Zone::Exile
-                || receipt.controller != parent.controller
-                || receipt.owner == parent.owner
-                || zone_and_zcc_before(state, receipt.spell, cast)
-                    != Some((Zone::Exile, receipt.origin_zone_change_count))
-            {
+            if !first || !second_etali_cast_possible_v1(state, cast, parent, receipt) {
                 return false;
             }
         }
