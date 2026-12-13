@@ -951,14 +951,17 @@ const FETCHLAND_LAND_TYPES: [(&str, card_def::Subtype, card_def::Subtype); 10] =
 ];
 
 /// The two land type names of the human's own fetchland activation, when
-/// the row is that card's only printed ability on its visible battlefield
-/// incarnation with exactly the printed costs, timing and search. The same
-/// program on any other card, or any other shape, has no label here.
+/// the row is that card's only printed ability with exactly the printed
+/// costs, timing and search, and its source is the exact current untapped
+/// incarnation on a visible battlefield. A frozen stack source or a tapped
+/// land keeps its handle but has no label here. The same program on any
+/// other card, or any other shape, has no label here either.
 fn fetchland_land_types(
     def: &card_def::CardDef,
     source: &CardStableRefV1,
     ability_index: u8,
     ability: &card_def::ActivatedAbilityDef,
+    observation: &LabelInput<'_>,
     human: PlayerSeatV1,
 ) -> Option<(&'static str, &'static str)> {
     let land_type = |subtype| {
@@ -983,6 +986,13 @@ fn fetchland_land_types(
         && ability_index == 0
         && source.zone == Zone::Battlefield
         && source.controller == human
+        && observation
+            .projection
+            .surface
+            .battlefield
+            .iter()
+            .flatten()
+            .any(|card| card.stable == *source && !card.tapped)
         && ability.activation_zone == Zone::Battlefield
         && ability.cost
             == [
@@ -4421,7 +4431,7 @@ fn label_common(
                     return Ok(format!("Activate {name}: pay {}: untap {name}", mana(cost)));
                 }
                 if let Some((first, second)) =
-                    fetchland_land_types(def, source, *ability_index, &ability, human)
+                    fetchland_land_types(def, source, *ability_index, &ability, observation, human)
                 {
                     return Ok(format!(
                         "Activate {name}: tap {name}, pay 1 life, sacrifice {name}: search your library for a card with land type {first} or {second}, put it onto the battlefield, then shuffle"
