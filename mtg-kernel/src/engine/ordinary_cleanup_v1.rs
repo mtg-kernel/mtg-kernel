@@ -348,8 +348,16 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
                 || stage.phase == PhaseV1::GameOver
                 || (stage.phase == PhaseV1::Finished
                     && matches!(state.step, Step::End | Step::Cleanup)
-                    && (stage.turn, stage.active) == (state.turn_key_v1(), state.active_player)
-                    && usize::try_from(stage.end_step).ok() == last_end_step(state))
+                    && stage.active == state.active_player
+                    && last_end_step(state).is_some_and(|end| {
+                        // In Eternal the stage's turn label has no independent
+                        // turn marker. This End still binds it until upkeep.
+                        usize::try_from(stage.end_step).ok() == Some(end)
+                            && (stage.turn == state.turn_key_v1()
+                                || !state.engine.event_history[end + 1..]
+                                    .iter()
+                                    .any(|row| matches!(row, CommittedEvent::UpkeepBegan { .. })))
+                    }))
         }) {
             return Err("ordinary cleanup current native stage was erased".into());
         }
