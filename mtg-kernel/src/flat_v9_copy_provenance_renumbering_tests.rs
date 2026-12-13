@@ -52517,8 +52517,22 @@ fn capture_in_ultima_cleanup_v1(stage: bool) {
         .iter()
         .any(|ev| matches!(ev, CommittedEvent::BeginningEndStep { .. })));
     add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
-    let base = ultima_capture_v1(game.clone(), host, inti, ultima, underlying);
-    let menu = RunV1::new("R19ca Ultima".into(), actor, base.clone()).menu();
+    ultima_prefixes_v1(game, host, inti, ultima, |s, h, i, u| {
+        ultima_capture_v1(s, h, i, u, underlying)
+    });
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn ultima_prefixes_v1(
+    game: GameState,
+    host: ObjectId,
+    inti: ObjectId,
+    ultima: ObjectId,
+    play: impl Fn(GameState, ObjectId, ObjectId, ObjectId) -> GameState,
+) {
+    let actor = PlayerId::P0;
+    let base = play(game.clone(), host, inti, ultima);
+    let menu = RunV1::new("Ultima".into(), actor, base.clone()).menu();
     // The end-turn journal stores serialized worlds. Relabel the input
     // before the spell so every recorded world uses its native identities.
     for (seed, reverse) in [(1, false), (2, false), (3, false), (1, true)] {
@@ -52533,10 +52547,10 @@ fn capture_in_ultima_cleanup_v1(stage: bool) {
         }
         let renamed = relabeled_state_v1(&game, &objects, &items);
         let map = |id: ObjectId| ObjectId(objects[id.0 as usize]);
-        let rebuilt = ultima_capture_v1(renamed, map(host), map(inti), map(ultima), underlying);
+        let rebuilt = play(renamed, map(host), map(inti), map(ultima));
         assert_eq!(rebuilt.objects.len(), base.objects.len());
         objects.extend((objects.len()..base.objects.len()).map(|i| u32::try_from(i).unwrap()));
-        let other = RunV1::new("R19ca rebuilt".into(), actor, rebuilt).menu();
+        let other = RunV1::new("Ultima rebuilt".into(), actor, rebuilt).menu();
         assert_eq!(
             menu_rows_v1(&other, None),
             menu_rows_v1(&menu, Some(&objects))
@@ -52554,6 +52568,139 @@ fn flat_v9_round19ca_popular_stone_after_ultima_expiration() {
 #[test]
 fn flat_v9_round19ca_popular_stage_after_ultima_expiration() {
     capture_in_ultima_cleanup_v1(true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn earlier_ultima_copy_v1(land: bool) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let (mut game, host) = if land {
+        let mut s = ready_v1(actor);
+        let pit = put(&mut s, actor, "Creeping Tar Pit", Zone::Battlefield);
+        add_mana_v1(
+            &mut s,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(&mut s, pit, 0, &[]);
+        settle_choosing_v1(&mut s, None);
+        assert!(s.objects.get(pit).v4.animation_timestamp.is_some());
+        (s, pit)
+    } else {
+        let (s, [stone, _]) = r10d_saheeli_stone_v1(actor);
+        (s, stone)
+    };
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let inti = put(
+        &mut game,
+        actor,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    for target in [host, receiver, inti] {
+        let spell = put(&mut game, actor, "Tamiyo's Safekeeping", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+        cast_v1(&mut game, spell, &[Target::Object(target)]);
+        settle_choosing_v1(&mut game, None);
+    }
+    let ultima = put(&mut game, actor, "Ultima", Zone::Hand);
+    for _ in 0..8 {
+        put(&mut game, actor, "Forest", Zone::Hand);
+    }
+    assert_eq!(game.step, Step::Main1);
+    (game, host, inti, ultima)
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn capture_before_ultima_v1(land: bool) {
+    use crate::engine::time_stop_v1;
+    let actor = PlayerId::P0;
+    let (mut game, host, inti, ultima) = earlier_ultima_copy_v1(land);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    ultima_prefixes_v1(game, host, inti, ultima, |mut s, h, i, u| {
+        let link = live_link_v1(&s, h);
+        let receiver = golem_recipient_v1(&s, h, false);
+        let original = live_link_v1(&s, receiver);
+        let captured = s.objects.get(receiver).card_def;
+        let start = s.engine.event_history.len();
+        cast_v1(&mut s, u, &[]);
+        run_until_v1(
+            &mut s,
+            |g, d| g.step == Step::Cleanup && matches!(d, Decision::Discard { count: 1, .. }),
+            |_, _| None,
+        );
+        assert_eq!(s.objects.get(u).zone, Zone::Exile);
+        assert_eq!(s.objects.get(i).zone, Zone::Battlefield);
+        assert_eq!(s.objects.get(h).card_def, captured);
+        if land {
+            assert!(s.objects.get(h).v4.animation_timestamp.is_some());
+        } else {
+            assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy_link(&s, link));
+        }
+        let resumed = r12a_round_trip_v1(&s);
+        assert_eq!(resumed.state_hash(), s.state_hash());
+        let expire = |g: &mut GameState| {
+            run_until_v1(
+                g,
+                |s, d| time_stop_v1::at_priority(s) && idle_v1(s, d),
+                |_, _| None,
+            );
+            Ok(())
+        };
+        let mut wrong = Vec::new();
+        let expired = continued_v1(&s, expire);
+        finished_verdicts_v1(&mut wrong, "R19cc after Ultima", &expired, &[]);
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        let expired = expired.unwrap();
+        let replay = continued_v1(&resumed, expire).unwrap();
+        assert_eq!(expired.state_hash(), replay.state_hash());
+        assert_eq!(expired.step, Step::Cleanup);
+        assert!(!expired.engine.event_history[start..]
+            .iter()
+            .any(|ev| matches!(
+                ev,
+                CommittedEvent::BeginningEndStep { .. }
+                    | CommittedEvent::UpkeepBegan { .. }
+                    | CommittedEvent::OrdinaryCleanupStageV1 { .. }
+            )));
+        assert_eq!(live_link_v1(&expired, h), link);
+        assert_eq!(live_link_v1(&expired, receiver), original);
+        assert_eq!(expired.objects.get(receiver).card_def, captured);
+        if land {
+            assert!(expired.objects.get(h).v4.animation_timestamp.is_none());
+        } else {
+            assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+                &expired, link
+            ));
+            assert_eq!(expired.objects.get(h).name, "Mind Stone");
+        }
+        let (row, copy) = r10d_claim_v1(&expired, h).unwrap();
+        let prepared = usize::try_from(copy["prepared_at"].as_u64().unwrap()).unwrap();
+        let edited = with_donor_source_v1(&expired, prepared, row, h, i);
+        verdict_v1(&mut wrong, "R19cc other donor", &edited, true);
+        let mut restored = with_donor_source_v1(&edited, prepared, row, i, h);
+        assert_eq!(restored, expired);
+        let mut saved = r12a_round_trip_v1(&expired);
+        for g in [&mut restored, &mut saved] {
+            verdict_v1(&mut wrong, "R19cc restored", g, false);
+            r21k_first_main_v1(g, actor.opponent());
+            assert_eq!(g.objects.get(receiver).card_def, captured);
+        }
+        assert_eq!(saved.state_hash(), restored.state_hash());
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        expired
+    });
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cc_popular_ultima_expires_a_copied_saheeli_form_before_end() {
+    capture_before_ultima_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cc_popular_ultima_expires_a_copied_animation_before_end() {
+    capture_before_ultima_v1(true);
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
