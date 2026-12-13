@@ -16350,9 +16350,11 @@ enum R15lRemovalV1 {
     VialSprite,
     /// Round 18a of PR #1173 (rulings 1894-1901): as `Sprite`, the second
     /// Sprite returned from a graveyard, uncast, under the remover
-    /// (`R18aReturnV1`). In round 16a's counter window only
-    /// (`r16a_counter_and_removal_v1`); the round 15l Aura window is not
-    /// played with it.
+    /// (`R18aReturnV1`), in round 16a's counter window
+    /// (`r16a_counter_and_removal_v1`). Round 19a (rulings 1922-1931): or in
+    /// the round 15l Aura window, the remover's own second Sprite returned
+    /// from its graveyard while the responding Aura's trigger waits
+    /// (`r15l_removal_v1`).
     ReturnedSprite(R18aReturnV1),
 }
 
@@ -16378,6 +16380,13 @@ enum R18aReturnV1 {
     /// Teferi, Time Raveler's +1 from the remover's last turn (Teferi gone
     /// since), targeting that Sprite; the remover loses 2 life.
     Reanimate,
+    /// Round 19a of PR #1173 (rulings 1922-1931, review of 80d283b77,
+    /// finding 1): in the round 15l Aura window only. As `Necromancy`, the
+    /// remover's own second Sprite on the battlefield from setup, killed by
+    /// the remover's Lightning Bolt after the responding Aura's entry and
+    /// before the returning Necromancy's cast, so it was in no graveyard
+    /// when the responding Aura entered.
+    BoltedNecromancy,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -16387,7 +16396,8 @@ const R15L_SECOND_BELOW_V1: &str = "Brainstorm";
 /// Round 14a: the setup for `delivery`: `sprite_controller`'s Aether Vial
 /// with two charge counters, its second Sprite, or `opponent`'s Engineered
 /// Plague with Faerie chosen (`statics::answer_entry_choice`). Round 14j:
-/// `opponent`'s Spellstutter Sprite in its graveyard.
+/// `opponent`'s Spellstutter Sprite in its graveyard. Round 19a:
+/// `sprite_controller`'s own second Sprite for a returned removal.
 fn r14a_setup_v1(
     state: &mut GameState,
     (sprite_controller, opponent): (PlayerId, PlayerId),
@@ -16411,6 +16421,23 @@ fn r14a_setup_v1(
     ) {
         let vial = put(state, sprite_controller, "Aether Vial", Zone::Battlefield);
         state.objects.get_mut(vial).counters.charge = 2;
+    }
+    // Round 19a: the deliverer's own second Sprite, in its graveyard above
+    // the Image (its top creature card), or on its battlefield for the Bolt.
+    // Reanimate as in round 18b: Teferi, Time Raveler's +1 from the
+    // deliverer's last turn, Teferi gone since.
+    if let R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::ReturnedSprite(how), _) = delivery {
+        let zone = if how == R18aReturnV1::BoltedNecromancy {
+            Zone::Battlefield
+        } else {
+            Zone::Graveyard
+        };
+        put(state, sprite_controller, "Spellstutter Sprite", zone);
+        if how == R18aReturnV1::Reanimate {
+            crate::eternal_legacy_e8a_v1::e8a_state(state)
+                .sorcery_flash
+                .push(sprite_controller);
+        }
     }
     match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell | R14aSpriteV1::CycleDecree => {}
@@ -21406,10 +21433,16 @@ fn sprite_delivered_v1(
 /// at it and its counter chosen. Round 16j (rulings 1780-1787): or a second
 /// Spellstutter Sprite cast from the hand, its trigger, offered Dark Ritual
 /// too, aimed at it. Round 17a (rulings 1829-1838): or that Sprite put from
-/// the hand by `player`'s Aether Vial (`r17a_second_sprite_v1`). Plays on
-/// until the trigger is on top again with neither the remover nor that
-/// spell on the stack, that spell in its graveyard and the remover there
-/// too (the second Sprite on the battlefield), Dark Ritual still on the
+/// the hand by `player`'s Aether Vial (`r17a_second_sprite_v1`). Round 19a
+/// (rulings 1922-1931): or `player`'s own second Sprite returned from its
+/// graveyard by `player`'s Necromancy, its trigger aimed at that Sprite, or
+/// by its Shallow Grave, Corpse Dance or Reanimate (`r18a_returner_v1`),
+/// that Sprite's trigger, offered Dark Ritual too, aimed at it; for the
+/// Bolt, that Sprite first killed by `player`'s Lightning Bolt at the same
+/// waiting trigger (`r19a_bolt_v1`). Plays on until the trigger is on top
+/// again with neither the remover nor that spell on the stack, that spell in
+/// its graveyard and the remover there too (the second Sprite, and a
+/// returning Necromancy, on the battlefield), Dark Ritual still on the
 /// stack.
 fn r15l_removal_v1(
     game: &mut GameState,
@@ -21477,10 +21510,22 @@ fn r15l_removal_v1(
         R15lRemovalV1::Sprite | R15lRemovalV1::VialSprite => {
             r17a_second_sprite_v1(game, player, removal)
         }
-        R15lRemovalV1::ReturnedSprite(_) => {
-            unreachable!("round 18a: in round 16a's counter window only")
+        // Round 19a: the second Sprite returned from `player`'s own
+        // graveyard while the Aura's trigger waits, after the Bolt there.
+        R15lRemovalV1::ReturnedSprite(how) => {
+            if how == R18aReturnV1::BoltedNecromancy {
+                r19a_bolt_v1(game, player, &trigger_waits);
+            }
+            r18a_returner_v1(game, player, how, player)
         }
     };
+    // Round 19a: the returned second Sprite, whose trigger is aimed at the
+    // second earlier spell; a returning Necromancy's trigger is aimed at it.
+    let returned = match removal {
+        R15lRemovalV1::ReturnedSprite(_) => Some(r18a_graveyard_sprite_v1(game, player)),
+        _ => None,
+    };
+    let aimer = returned.unwrap_or(remover);
     // Round 16j: the first earlier spell, also a legal target of the second
     // Sprite's trigger.
     let first = game
@@ -21489,7 +21534,10 @@ fn r15l_removal_v1(
         .map(|item| item.source)
         .find(|&source| game.objects.get(source).name == "Dark Ritual")
         .expect("the first earlier spell on the stack");
-    let sprite_removal = matches!(removal, R15lRemovalV1::Sprite | R15lRemovalV1::VialSprite);
+    let sprite_removal = matches!(
+        removal,
+        R15lRemovalV1::Sprite | R15lRemovalV1::VialSprite | R15lRemovalV1::ReturnedSprite(_)
+    );
     run_until_v1(
         game,
         |state, decision| {
@@ -21501,11 +21549,29 @@ fn r15l_removal_v1(
                     .any(|item| item.source == remover || item.source == second)
         },
         |_, decision| match decision {
+            // Round 19a: the returning Necromancy's trigger, aimed at the
+            // returned Sprite.
             Decision::ChooseTargets {
                 spell: source,
                 legal_targets,
                 ..
-            } if *source == remover => {
+            } if *source == remover
+                && returned
+                    .is_some_and(|faerie| legal_targets.contains(&Target::Object(faerie))) =>
+            {
+                returned.map(|faerie| Action::ChooseTarget(Target::Object(faerie)))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if returned
+                    .is_some_and(|faerie| legal_targets.contains(&Target::Object(faerie))) =>
+            {
+                returned.map(|faerie| Action::ChooseEffectTarget(Target::Object(faerie)))
+            }
+            Decision::ChooseTargets {
+                spell: source,
+                legal_targets,
+                ..
+            } if *source == aimer => {
                 assert!(
                     legal_targets.contains(&Target::Object(second)),
                     "the second earlier spell is a legal target: {legal_targets:?}"
@@ -21533,16 +21599,96 @@ fn r15l_removal_v1(
         },
     );
     assert_eq!(game.objects.get(second).zone, Zone::Graveyard);
-    let stays = if sprite_removal {
-        Zone::Battlefield
-    } else {
-        Zone::Graveyard
+    // Round 19a: a returning Necromancy stays; a returning instant or
+    // sorcery resolved into its owner's graveyard.
+    let stays = match removal {
+        R15lRemovalV1::Sprite
+        | R15lRemovalV1::VialSprite
+        | R15lRemovalV1::ReturnedSprite(
+            R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy,
+        ) => Zone::Battlefield,
+        R15lRemovalV1::Force | R15lRemovalV1::Decree | R15lRemovalV1::ReturnedSprite(_) => {
+            Zone::Graveyard
+        }
     };
     assert_eq!(game.objects.get(remover).zone, stays);
+    if let (Some(faerie), R15lRemovalV1::ReturnedSprite(how)) = (returned, removal) {
+        r19a_returned_stays_v1(game, player, (remover, faerie), how);
+    }
     assert!(
         game.stack.iter().any(|item| item.source == first),
         "Dark Ritual still waits"
     );
+}
+
+/// Round 19a of PR #1173 (rulings 1922-1931, review of 80d283b77, finding
+/// 1): at `player`'s own priority with the responding Aura's trigger on top
+/// (`trigger_waits`), `player` casts Lightning Bolt at its own second
+/// Spellstutter Sprite, its one Sprite on the battlefield, there from setup.
+/// Plays on to `player`'s priority with that trigger on top again and the
+/// Bolt in its owner's graveyard: the Sprite died into `player`'s
+/// graveyard, its one Sprite there.
+fn r19a_bolt_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    trigger_waits: impl Fn(&GameState) -> bool,
+) {
+    let faeries: Vec<ObjectId> = game.players[player.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| game.objects.get(object).name == "Spellstutter Sprite")
+        .collect();
+    let &[faerie] = faeries.as_slice() else {
+        panic!("the remover's one Sprite on its battlefield: {faeries:?}")
+    };
+    let bolt = put(game, player, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(game, player, &[(ManaColor::R, 1)]);
+    cast_v1(game, bolt, &[Target::Object(faerie)]);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && trigger_waits(state)
+                && state.objects.get(bolt).zone == Zone::Graveyard
+        },
+        |_, _| None,
+    );
+    assert_eq!(
+        game.objects.get(faerie).zone,
+        Zone::Graveyard,
+        "the Bolt killed the second Sprite"
+    );
+    assert_eq!(r18a_graveyard_sprite_v1(game, player), faerie);
+}
+
+/// Round 19a: the second Sprite `faerie` that `remover` returned by `how`
+/// stays on the battlefield under `player`; Shallow Grave's or Corpse
+/// Dance's delayed exile of it still waits for the next end step, as round
+/// 18b reads it.
+fn r19a_returned_stays_v1(
+    game: &GameState,
+    player: PlayerId,
+    (remover, faerie): (ObjectId, ObjectId),
+    how: R18aReturnV1,
+) {
+    assert_eq!(game.objects.get(faerie).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(faerie).controller, player);
+    let creature = live_link_v1(game, faerie);
+    let eternal = game.eternal_v1.as_ref().expect("the Eternal state");
+    match how {
+        R18aReturnV1::ShallowGrave => {
+            assert!(eternal.e7a.shallow_graves.iter().any(|record| {
+                record.source.source == remover
+                    && record.controller == player
+                    && record.creature == creature
+            }))
+        }
+        R18aReturnV1::CorpseDance => {
+            assert!(eternal.c5c.dance_exiles.contains(&(creature, player)))
+        }
+        R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy | R18aReturnV1::Reanimate => {}
+    }
 }
 
 /// Round 17a of PR #1173 (rulings 1829-1838): `player` brings a second
@@ -21668,18 +21814,21 @@ fn r17a_second_sprite_rows_v1(
 /// the second Sprite returned by `how` starts, where `remover` is the
 /// counter's controller: the other player's, for the remover's Necromancy;
 /// round 18b, the remover's own, for its Shallow Grave or Corpse Dance, or
-/// the other player's, for its Reanimate.
+/// the other player's, for its Reanimate. In round 16a's counter window; in
+/// the round 15l Aura window (round 19a) it is always the remover's own.
 fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
     match how {
         R18aReturnV1::Necromancy | R18aReturnV1::Reanimate => remover.opponent(),
-        R18aReturnV1::ShallowGrave | R18aReturnV1::CorpseDance => remover,
+        R18aReturnV1::ShallowGrave | R18aReturnV1::CorpseDance | R18aReturnV1::BoltedNecromancy => {
+            remover
+        }
     }
 }
 
-/// Round 18a: the second Sprite that `how` returns under `remover`, in the
-/// graveyard `r18a_graveyard_owner_v1` names.
-fn r18a_graveyard_sprite_v1(game: &GameState, remover: PlayerId, how: R18aReturnV1) -> ObjectId {
-    let faeries: Vec<ObjectId> = game.players[r18a_graveyard_owner_v1(how, remover).index()]
+/// Round 18a: the second Sprite, the one in `graveyard`'s graveyard (for
+/// round 16a's counter window, the player `r18a_graveyard_owner_v1` names).
+fn r18a_graveyard_sprite_v1(game: &GameState, graveyard: PlayerId) -> ObjectId {
+    let faeries: Vec<ObjectId> = game.players[graveyard.index()]
         .graveyard
         .iter()
         .copied()
@@ -21695,10 +21844,16 @@ fn r18a_graveyard_sprite_v1(game: &GameState, remover: PlayerId, how: R18aReturn
 /// top, `remover` casts what returns the second Sprite (`how`): its
 /// Necromancy, as though it had flash, whose trigger the caller aims at that
 /// Sprite; round 18b, or its Shallow Grave or Corpse Dance (no target), or
-/// its Reanimate at that Sprite. Returns the spell.
-fn r18a_returner_v1(game: &mut GameState, remover: PlayerId, how: R18aReturnV1) -> ObjectId {
+/// its Reanimate at that Sprite, the one in `graveyard`'s graveyard. Round
+/// 19a: likewise with the responding Aura's trigger on top.
+fn r18a_returner_v1(
+    game: &mut GameState,
+    remover: PlayerId,
+    how: R18aReturnV1,
+    graveyard: PlayerId,
+) -> ObjectId {
     match how {
-        R18aReturnV1::Necromancy => {
+        R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => {
             let necromancy = put(game, remover, "Necromancy", Zone::Hand);
             add_mana_v1(game, remover, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
             cast_v1(game, necromancy, &[]);
@@ -21717,7 +21872,7 @@ fn r18a_returner_v1(game: &mut GameState, remover: PlayerId, how: R18aReturnV1) 
             dance
         }
         R18aReturnV1::Reanimate => {
-            let faerie = r18a_graveyard_sprite_v1(game, remover, how);
+            let faerie = r18a_graveyard_sprite_v1(game, graveyard);
             let reanimate = put(game, remover, "Reanimate", Zone::Hand);
             add_mana_v1(game, remover, &[(ManaColor::B, 1)]);
             cast_v1(game, reanimate, &[Target::Object(faerie)]);
@@ -21733,30 +21888,35 @@ fn r18a_returner_v1(game: &mut GameState, remover: PlayerId, how: R18aReturnV1) 
 /// - Necromancy: its published cast by `remover` after `from` (the latest
 ///   such Necromancy cast before `to`), its `SpellCast` next, and its one
 ///   move, from the stack onto the battlefield under `remover`; then the
-///   one Sprite move in the window, from the other player's graveyard onto
-///   the battlefield; and the engine's pair naming that Aura incarnation
-///   and the Sprite's entering one (`eternal_cube_c5c_v1`, `necromancies`).
+///   one Sprite move in the window, from `graveyard`'s graveyard onto the
+///   battlefield; and the engine's pair naming that Aura incarnation and
+///   the Sprite's entering one (`eternal_cube_c5c_v1`, `necromancies`).
 /// - Round 18b (rulings 1902-1909): Shallow Grave, Corpse Dance or
 ///   Reanimate: its published cast and `SpellCast` likewise; then the one
-///   Sprite move, from the graveyard `r18a_graveyard_owner_v1` names onto
-///   the battlefield; then, with no other crossing row between, the spell's
-///   one move, off the stack into its owner's graveyard. Between those two
-///   rows, the remover's one loss of life, 2, for Reanimate, and none for
-///   the others.
+///   Sprite move, from `graveyard`'s graveyard onto the battlefield; then,
+///   with no other crossing row between, the spell's one move, off the
+///   stack into its owner's graveyard. Between those two rows, the
+///   remover's one loss of life, 2, for Reanimate, and none for the others.
+/// - Round 19a (rulings 1922-1931): Bolted, as Necromancy, with the
+///   Sprite's one earlier move in the window, its death from the
+///   battlefield under `remover` into its graveyard, before that cast.
 /// - Then the next `Targeted` row naming `lower`, the Sprite trigger's,
 ///   under `remover` and naming exactly that incarnation, before `to`.
+///
+/// `graveyard` is the player `r18a_graveyard_owner_v1` names in round 16a's
+/// counter window, and the remover in the round 15l Aura window.
 ///
 /// Returns the returning spell's cast and its entry (Necromancy) or
 /// departure (the others), and the Sprite's entry and that target row.
 fn r18a_returned_sprite_rows_v1(
     game: &GameState,
-    (how, remover): (R18aReturnV1, PlayerId),
+    (how, remover, graveyard): (R18aReturnV1, PlayerId, PlayerId),
     (lower, generation): (ObjectId, u32),
     [from, to]: [usize; 2],
 ) -> ([usize; 2], [usize; 2]) {
     let history = &game.engine.event_history;
     let name = match how {
-        R18aReturnV1::Necromancy => "Necromancy",
+        R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => "Necromancy",
         R18aReturnV1::ShallowGrave => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
         R18aReturnV1::Reanimate => "Reanimate",
@@ -21787,11 +21947,29 @@ fn r18a_returned_sprite_rows_v1(
                 .map(move |at| (object, at))
         })
         .collect();
-    let &[(faerie, faerie_entry)] = entries.as_slice() else {
-        panic!("one Sprite move in the window: {entries:?}")
+    // Round 19a: the Bolted Sprite died in the window first.
+    let (faerie, faerie_entry) = match (how, entries.as_slice()) {
+        (R18aReturnV1::BoltedNecromancy, &[(faerie, died), (again, entry)]) if again == faerie => {
+            assert!(matches!(
+                history.get(died),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    to: Zone::Graveyard,
+                    controller_before,
+                    ..
+                }) if *controller_before == remover
+            ));
+            assert!(died < cast);
+            (faerie, entry)
+        }
+        (R18aReturnV1::BoltedNecromancy, _) => {
+            panic!("the Bolted Sprite's death and return in the window: {entries:?}")
+        }
+        (_, &[(faerie, entry)]) => (faerie, entry),
+        _ => panic!("one Sprite move in the window: {entries:?}"),
     };
     let returner = match how {
-        R18aReturnV1::Necromancy => {
+        R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => {
             let [entered] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning Necromancy entered once")
             };
@@ -21811,7 +21989,7 @@ fn r18a_returned_sprite_rows_v1(
                     to: Zone::Battlefield,
                     controller_before,
                     ..
-                }) if *controller_before == remover.opponent()
+                }) if *controller_before == graveyard
             ));
             let pair = (live_link_v1(game, spell), Some(live_link_v1(game, faerie)));
             let records = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
@@ -21842,7 +22020,7 @@ fn r18a_returned_sprite_rows_v1(
                     to: Zone::Battlefield,
                     controller_before,
                     ..
-                }) if *controller_before == r18a_graveyard_owner_v1(how, remover)
+                }) if *controller_before == graveyard
             ));
             assert!(cast + 1 < faerie_entry && faerie_entry < departed);
             assert!(!(faerie_entry + 1..departed).any(|at| r9e_interferes_v1(history.get(at))));
@@ -21905,11 +22083,21 @@ fn r18a_returned_sprite_rows_v1(
 ///   (rulings 1829-1838): or, put by `remover`'s Aether Vial, its one move
 ///   from the hand under `remover` and no cast of it
 ///   (`r17a_second_sprite_rows_v1`).
+/// - Round 19a (rulings 1922-1931), the remover's own second Sprite returned
+///   from its graveyard (`r18a_returned_sprite_rows_v1`): by a Necromancy,
+///   its cast, `SpellCast` and entry, then the Sprite's entry; by Shallow
+///   Grave, Corpse Dance or Reanimate, the spell's cast and `SpellCast`, the
+///   Sprite's entry and the spell's departure. Then that Sprite trigger's
+///   target row, before the removal. Bolted: first the Bolt's one published
+///   cast by `remover` in that window, at that Sprite, its `SpellCast` next
+///   and its one move, from the stack to the graveyard (`r19a_bolt_rows_v1`).
 /// - No step boundary in the window. The rows that could stand for another
 ///   return, cast or resolution there (`r9e_interferes_v1`) are exactly
 ///   Force of Will's cast, `SpellCast` and move and the removal, the
 ///   removal alone, the second Sprite's cast, `SpellCast` and entry and the
-///   removal, or the Vial's Sprite's entry and the removal.
+///   removal, the Vial's Sprite's entry and the removal, or the Bolt's
+///   three rows, the returning spell's and the returned Sprite's rows above
+///   and the removal.
 ///
 /// Returns the second spell's cast and move, and Force of Will's cast and
 /// move, the cycling discard and the trigger's target row, or the second
@@ -22030,11 +22218,115 @@ fn r15l_removal_rows_v1(
             );
             [faerie_entry, targeted]
         }
-        R15lRemovalV1::ReturnedSprite(_) => {
-            unreachable!("round 18a: in round 16a's counter window only")
+        // Round 19a: the returning spell's and the returned Sprite's rows,
+        // after the Bolt's.
+        R15lRemovalV1::ReturnedSprite(how) => {
+            let ([returner_cast, returner_row], [faerie_entry, targeted]) =
+                r18a_returned_sprite_rows_v1(
+                    game,
+                    (how, remover, remover),
+                    (lower, generation),
+                    [entered, sprite_entry],
+                );
+            assert!(targeted < removed);
+            let returning = match how {
+                R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => vec![
+                    returner_cast,
+                    returner_cast + 1,
+                    returner_row,
+                    faerie_entry,
+                    removed,
+                ],
+                R18aReturnV1::ShallowGrave
+                | R18aReturnV1::CorpseDance
+                | R18aReturnV1::Reanimate => vec![
+                    returner_cast,
+                    returner_cast + 1,
+                    faerie_entry,
+                    returner_row,
+                    removed,
+                ],
+            };
+            let expected: Vec<usize> = if how == R18aReturnV1::BoltedNecromancy {
+                let [bolt_cast, bolt_left, _] =
+                    r19a_bolt_rows_v1(game, remover, [entered, returner_cast]);
+                [bolt_cast, bolt_cast + 1, bolt_left]
+                    .into_iter()
+                    .chain(returning)
+                    .collect()
+            } else {
+                returning
+            };
+            assert_eq!(
+                crossing, expected,
+                "only the Bolt's, the returning spell's and the second Sprite's rows and the \
+                 removal cross"
+            );
+            [faerie_entry, targeted]
         }
     };
     [[lower_cast, removed], rows]
+}
+
+/// Round 19a of PR #1173 (rulings 1922-1931, review of 80d283b77, finding
+/// 1): the rows of `remover`'s Lightning Bolt at its own second Sprite
+/// between the responding Aura's entry at `from` and the returning
+/// Necromancy's published cast at `to`, by position: the Bolt's one
+/// published cast by `remover` there, its `SpellCast` next, its `Targeted`
+/// row before the publication naming that Sprite under `remover`, its one
+/// move, from the stack to the graveyard, and the Sprite's one move there,
+/// its death from the battlefield under `remover` into the graveyard, both
+/// after the cast and before `to`. Returns the cast, the Bolt's move and the
+/// death.
+fn r19a_bolt_rows_v1(game: &GameState, remover: PlayerId, [from, to]: [usize; 2]) -> [usize; 3] {
+    let history = &game.engine.event_history;
+    let (bolt_cast, bolt, identity, _) = r13d_cast_v1(game, remover, "Lightning Bolt");
+    assert!(from < bolt_cast && bolt_cast < to);
+    assert!(matches!(
+        history.get(bolt_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == bolt
+    ));
+    let [bolt_left] = r9e_moves_v1(game, bolt, 0..history.len())[..] else {
+        panic!("the Bolt left the stack once")
+    };
+    assert!(matches!(
+        history.get(bolt_left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let faeries: Vec<ObjectId> = game
+        .objects
+        .iter()
+        .filter(|&(_, live)| live.name == "Spellstutter Sprite" && live.owner == remover)
+        .map(|(object, _)| object)
+        .collect();
+    let &[faerie] = faeries.as_slice() else {
+        panic!("the remover's one Sprite: {faeries:?}")
+    };
+    let aimed = targeted_row_v1(game, faerie, identity);
+    assert!(matches!(
+        history.get(aimed),
+        Some(CommittedEvent::Targeted { targeting_controller, .. })
+            if *targeting_controller == remover
+    ));
+    assert!(from < aimed && aimed < bolt_cast);
+    let [died] = r9e_moves_v1(game, faerie, from + 1..to)[..] else {
+        panic!("the Bolted Sprite died once before the returning cast")
+    };
+    assert!(matches!(
+        history.get(died),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == remover
+    ));
+    assert!(bolt_cast + 1 < bolt_left && bolt_left < to && bolt_cast + 1 < died && died < to);
+    [bolt_cast, bolt_left, died]
 }
 
 /// Round 15l: `state` with the published cast at `at` naming its next
@@ -22177,11 +22469,16 @@ fn r16a_counter_and_removal_v1(
             r17a_second_sprite_v1(game, player, removal)
         }
         // Round 18a (rulings 1894-1901): or returned from a graveyard.
-        R15lRemovalV1::ReturnedSprite(how) => r18a_returner_v1(game, player, how),
+        R15lRemovalV1::ReturnedSprite(how) => {
+            r18a_returner_v1(game, player, how, r18a_graveyard_owner_v1(how, player))
+        }
     };
     // Round 18a: the returned Sprite, whose trigger is aimed at `second`.
     let returned = match removal {
-        R15lRemovalV1::ReturnedSprite(how) => Some(r18a_graveyard_sprite_v1(game, player, how)),
+        R15lRemovalV1::ReturnedSprite(how) => Some(r18a_graveyard_sprite_v1(
+            game,
+            r18a_graveyard_owner_v1(how, player),
+        )),
         _ => None,
     };
     let aimer = returned.unwrap_or(remover);
@@ -22278,6 +22575,9 @@ fn r16a_counter_and_removal_v1(
                 assert!(eternal.c5c.dance_exiles.contains(&(creature, player)))
             }
             R18aReturnV1::Necromancy | R18aReturnV1::Reanimate => {}
+            R18aReturnV1::BoltedNecromancy => {
+                unreachable!("round 19a: in the round 15l Aura window only")
+            }
         }
     }
     assert!(
@@ -24012,6 +24312,13 @@ fn r14a_rows_v1(
                         )
                     })
             }),
+        // Round 19a (rulings 1922-1931): or returned from its own
+        // graveyard, the Sprite it owns.
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::ReturnedSprite(_), _) => game
+            .objects
+            .iter()
+            .find(|&(_, live)| live.name == "Spellstutter Sprite" && live.owner == controller)
+            .map(|(object, _)| object),
         _ => None,
     };
     let moved: Vec<(ObjectId, Vec<usize>)> = game
@@ -24137,6 +24444,21 @@ fn r14a_rows_v1(
     [sprite_entry, targeted, countered]
 }
 
+/// Round 19a of PR #1173 (rulings 1922-1931): whether `delivery` has the
+/// deliverer's second Necromancy, returning its own second Sprite while the
+/// responding Aura's trigger waits, its pair the second one retained.
+fn r19a_two_necromancies_v1(delivery: R14aSpriteV1) -> bool {
+    matches!(
+        delivery,
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(
+                R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy
+            ),
+            _
+        )
+    )
+}
+
 /// Round 14j of PR #1173 (rulings 1659-1668): the rows of the spell by
 /// `delivery` that returned the Sprite entering at `sprite_entry` from the
 /// other player's graveyard under `controller`, by position.
@@ -24149,7 +24471,10 @@ fn r14a_rows_v1(
 ///   1689-1696): answered, the Dark Ritual's rows by `r15a_answer_rows_v1`
 ///   are the only such rows between. Round 15j (rulings 1725-1732): or the
 ///   Faerie Mastermind's. Round 15l (rulings 1750-1761): or the removal of
-///   the second earlier spell's (`r15l_removal_rows_v1`).
+///   the second earlier spell's (`r15l_removal_rows_v1`). Round 19a
+///   (rulings 1922-1931): with the controller's second Necromancy returning
+///   its own second Sprite there, the published cast before that one's
+///   (`r19a_two_necromancies_v1`).
 /// - Reanimate: its latest published cast by `controller` before the
 ///   Sprite's entry, then, after the entry, the one life loss in the game,
 ///   of 2 (the Sprite's mana value) by `controller`, and Reanimate's one
@@ -24179,9 +24504,11 @@ fn r14j_returner_rows_v1(
     } else {
         "Reanimate"
     };
+    // Round 19a: the controller's second Necromancy, cast later, returned
+    // its second Sprite; this one is the earlier.
     let (cast, spell) = (0..sprite_entry)
         .rev()
-        .find_map(|at| match history.get(at) {
+        .filter_map(|at| match history.get(at) {
             Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
                 if receipt.controller == controller
                     && game.objects.get(receipt.spell).name == name =>
@@ -24190,6 +24517,7 @@ fn r14j_returner_rows_v1(
             }
             _ => None,
         })
+        .nth(usize::from(r19a_two_necromancies_v1(delivery)))
         .unwrap_or_else(|| panic!("the returning {name}'s published cast"));
     let crossed = |range: std::ops::Range<usize>| {
         history[range].iter().any(|row| {
@@ -24380,6 +24708,10 @@ fn r14a_verdicts_v1(
 /// had flash is sacrificed at the next cleanup, and its leave trigger has
 /// the returned Sprite's controller sacrifice it: the Aura's one move there,
 /// then the Sprite's, both to their graveyards, and no Necromancy pair left.
+/// Round 19a (rulings 1922-1931): a second responding Necromancy and its
+/// second Sprite likewise; or that second Sprite, returned by Shallow Grave
+/// or Corpse Dance, exiled at the end step by its delayed trigger, or, by
+/// Reanimate, staying.
 fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState {
     if !matches!(
         delivery,
@@ -24392,9 +24724,32 @@ fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState
     ) {
         return state;
     }
+    // Round 19a: the returning Necromancy's pair too.
     let pairs = state.eternal_v1.as_ref().unwrap().c5c.necromancies.clone();
-    let &[(aura, Some(sprite))] = pairs.as_slice() else {
-        panic!("only the responding Necromancy's pair: {pairs:?}")
+    assert!(
+        pairs.len() == 1 + usize::from(r19a_two_necromancies_v1(delivery))
+            && pairs.iter().all(|(_, sprite)| sprite.is_some()),
+        "only the responding Necromancies' pairs: {pairs:?}"
+    );
+    // Round 19a: the second Sprite, returned by a spell from its controller's
+    // own graveyard.
+    let second = match delivery {
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::ReturnedSprite(how), _)
+            if !r19a_two_necromancies_v1(delivery) =>
+        {
+            let remover = state.objects.get(pairs[0].0.object).owner;
+            let faeries: Vec<ObjectId> = state
+                .objects
+                .iter()
+                .filter(|&(_, live)| live.name == "Spellstutter Sprite" && live.owner == remover)
+                .map(|(object, _)| object)
+                .collect();
+            let &[faerie] = faeries.as_slice() else {
+                panic!("the remover's one Sprite: {faeries:?}")
+            };
+            Some((how, faerie))
+        }
+        _ => None,
     };
     let active = state.active_player;
     let before = state.engine.event_history.len();
@@ -24406,15 +24761,38 @@ fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState
         |_, _| None,
     );
     let after = state.engine.event_history.len();
-    let [sacrificed] = r9e_moves_v1(&state, aura.object, before..after)[..] else {
-        panic!("the cleanup should sacrifice the responding Aura")
-    };
-    let [left] = r9e_moves_v1(&state, sprite.object, before..after)[..] else {
-        panic!("the Aura's leave trigger should sacrifice the Sprite")
-    };
-    assert!(sacrificed < left);
-    assert_eq!(state.objects.get(aura.object).zone, Zone::Graveyard);
-    assert_eq!(state.objects.get(sprite.object).zone, Zone::Graveyard);
+    for &(aura, sprite) in &pairs {
+        let sprite = sprite.expect("a returned creature");
+        let [sacrificed] = r9e_moves_v1(&state, aura.object, before..after)[..] else {
+            panic!("the cleanup should sacrifice the responding Aura")
+        };
+        let [left] = r9e_moves_v1(&state, sprite.object, before..after)[..] else {
+            panic!("the Aura's leave trigger should sacrifice the Sprite")
+        };
+        assert!(sacrificed < left);
+        assert_eq!(state.objects.get(aura.object).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(sprite.object).zone, Zone::Graveyard);
+    }
+    // Round 19a: Shallow Grave's or Corpse Dance's delayed exile of the
+    // second Sprite at the end step; Reanimate's stays.
+    if let Some((how, faerie)) = second {
+        let moved = r9e_moves_v1(&state, faerie, before..after);
+        if how == R18aReturnV1::Reanimate {
+            assert!(moved.is_empty(), "the reanimated Sprite stays: {moved:?}");
+        } else {
+            let &[exiled] = moved.as_slice() else {
+                panic!("the second Sprite's one move, its exile: {moved:?}")
+            };
+            assert!(matches!(
+                state.engine.event_history.get(exiled),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    to: Zone::Exile,
+                    ..
+                })
+            ));
+        }
+    }
     assert!(state
         .eternal_v1
         .as_ref()
@@ -24484,6 +24862,9 @@ fn r14j_edit_v1(
 /// - Round 18c (rulings 1902-1909): Force of Will's target row under the
 ///   other player alone, its publication, crime, identity and the removed
 ///   spell's generation kept.
+/// - Round 19a (rulings 1922-1931): the second Sprite returned from the
+///   deliverer's own graveyard while the Aura's trigger waits, the edits of
+///   `r19a_returned_edits_v1`.
 fn r14j_edits_v1(
     game: &GameState,
     delivery: R14aSpriteV1,
@@ -24624,7 +25005,7 @@ fn r14j_edits_v1(
     }
     // Round 15l: the removed spell's cast broken, the response still open,
     // or the Decree's evidence missing or contradictory.
-    if let R14aSpriteV1::RemovedNecromancy(removal, _) = delivery {
+    if let R14aSpriteV1::RemovedNecromancy(removal, cleaned) = delivery {
         let remover = *controller;
         let [[lower_cast, removed], [first, second]] =
             r15l_removal_rows_v1(game, (removal, remover), [at, sprite_entry]);
@@ -24700,9 +25081,13 @@ fn r14j_edits_v1(
                     },
                 ),
             ]),
-            R15lRemovalV1::ReturnedSprite(_) => {
-                unreachable!("round 18a: in round 16a's counter window only")
-            }
+            // Round 19a (rulings 1922-1931): the second Sprite returned from
+            // the remover's own graveyard, and its returning spell.
+            R15lRemovalV1::ReturnedSprite(how) => edits.extend(r19a_returned_edits_v1(
+                game,
+                (how, remover, cleaned),
+                [at, sprite_entry],
+            )),
             // Round 16j (rulings 1780-1787): the second Sprite's cast,
             // entry and trigger target row, each broken. Round 17a (rulings
             // 1829-1838): put by the Vial, its entry from the stack with no
@@ -24850,6 +25235,251 @@ fn r14j_edits_v1(
     edits
 }
 
+/// Round 19a of PR #1173 (rulings 1922-1931): the further edits, each
+/// refused, of the round 15l game whose second earlier spell, Brainstorm,
+/// the deliverer's own second Spellstutter Sprite countered, returned by
+/// `how` under `remover` while the responding Aura's trigger waited
+/// (`r15l_removal_rows_v1`, `r18a_returned_sprite_rows_v1`), between that
+/// Aura's entry at `entered` and the first Sprite's return at
+/// `sprite_entry`, played through the Auras' cleanup when `cleaned`:
+/// - The second Sprite's entry from the stack with no cast, moved after its
+///   trigger's target row, or after the first Sprite's return; for Shallow
+///   Grave and Corpse Dance, which take the top creature card of their
+///   caster's own graveyard, under the other player.
+/// - Its trigger's target row naming Brainstorm's next incarnation, naming
+///   Dark Ritual, under the other player, or with the identity zero.
+/// - Brainstorm's departure moved after the first Sprite's return.
+/// - A returning Necromancy: its published cast replaced by an unrelated row
+///   or naming its next stack generation, and its entry under the other
+///   player or moved after the second Sprite's entry. With the pairs
+///   retained, its pair missing while it is on the battlefield, naming the
+///   second Sprite's next incarnation, or exchanged with the responding
+///   Aura's; after the cleanup, its departure moved to just after its entry.
+///   Bolted: the second Sprite's death moved after that Necromancy's entry,
+///   so neither Aura entered with that Sprite in a graveyard.
+/// - Shallow Grave, Corpse Dance or Reanimate: its published cast replaced by
+///   an unrelated row, naming its next stack generation or under the other
+///   player, and its departure moved before the second Sprite's entry; for
+///   Reanimate, its loss replaced by an unrelated row.
+fn r19a_returned_edits_v1(
+    game: &GameState,
+    (how, remover, cleaned): (R18aReturnV1, PlayerId, bool),
+    [entered, sprite_entry]: [usize; 2],
+) -> Vec<R14jEditV1> {
+    let history = &game.engine.event_history;
+    let other = remover.opponent();
+    let (_, lower, _, generation) = r13d_cast_v1(game, other, R15L_SECOND_BELOW_V1);
+    let (_, ritual, _, ritual_generation) = r13d_cast_v1(game, other, "Dark Ritual");
+    let [[_, removed], [faerie_entry, aimed]] = r15l_removal_rows_v1(
+        game,
+        (R15lRemovalV1::ReturnedSprite(how), remover),
+        [entered, sprite_entry],
+    );
+    let ([returner_cast, returner_row], _) = r18a_returned_sprite_rows_v1(
+        game,
+        (how, remover, remover),
+        (lower, generation),
+        [entered, sprite_entry],
+    );
+    let mut edits = vec![
+        r14j_edit_v1(
+            "the second Sprite's entry from the stack without a cast",
+            move |state| {
+                with_history_row_v1(state, faerie_entry, |row| {
+                    row["ZoneChange"]["from"] = serde_json::json!(Zone::Stack);
+                })
+            },
+        ),
+        r14j_edit_v1(
+            "the second Sprite's entry moved after its trigger's target row",
+            move |state| with_history_row_moved_v1(state, faerie_entry, aimed),
+        ),
+        r14j_edit_v1(
+            "the second Sprite's entry moved after the Sprite's return",
+            move |state| with_history_row_moved_v1(state, faerie_entry, sprite_entry),
+        ),
+        r14j_edit_v1(
+            "the second Sprite trigger's target row naming the removed Brainstorm's next \
+             incarnation",
+            move |state| r17a_next_incarnation_v1(state, aimed),
+        ),
+        r14j_edit_v1(
+            "the second Sprite trigger's target row naming Dark Ritual",
+            move |state| {
+                with_history_row_v1(state, aimed, |row| {
+                    row["Targeted"]["target"] = ritual.0.into();
+                    row["Targeted"]["target_zone_change_count"] =
+                        serde_json::json!(ritual_generation);
+                })
+            },
+        ),
+        r14j_edit_v1(
+            "the second Sprite trigger's target row under the other player",
+            move |state| {
+                with_history_row_v1(state, aimed, |row| {
+                    row["Targeted"]["targeting_controller"] = serde_json::json!(other);
+                })
+            },
+        ),
+        r14j_edit_v1(
+            "the second Sprite trigger's target row with the identity zero",
+            move |state| {
+                with_history_row_v1(state, aimed, |row| {
+                    row["Targeted"]["targeting_stack_item"] = 0.into();
+                })
+            },
+        ),
+        r14j_edit_v1(
+            "the removed Brainstorm's departure moved after the Sprite's return",
+            move |state| with_history_row_moved_v1(state, removed, sprite_entry),
+        ),
+    ];
+    match how {
+        R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => {
+            let aura_at = |at: usize| match history.get(at) {
+                Some(CommittedEvent::ZoneChange { object, .. }) => *object,
+                row => panic!("an Aura's entry: {row:?}"),
+            };
+            let (responding, returning) = (aura_at(entered), aura_at(returner_row));
+            edits.extend([
+                r14j_edit_v1(
+                    "the returning Necromancy's published cast replaced by an unrelated row",
+                    move |state| r9_unrelated_row_v1(state, returner_cast),
+                ),
+                r14j_edit_v1(
+                    "the returning Necromancy's published cast naming its next stack generation",
+                    move |state| r15l_cast_next_generation_v1(state, returner_cast),
+                ),
+                r14j_edit_v1(
+                    "the returning Necromancy's entry under the other player",
+                    move |state| {
+                        with_history_row_v1(state, returner_row, |row| {
+                            row["ZoneChange"]["controller_before"] = serde_json::json!(other);
+                        })
+                    },
+                ),
+                r14j_edit_v1(
+                    "the returning Necromancy's entry moved after the second Sprite's entry",
+                    move |state| with_history_row_moved_v1(state, returner_row, faerie_entry),
+                ),
+            ]);
+            // The Bolt: that Sprite in no graveyard at either Aura's entry.
+            if how == R18aReturnV1::BoltedNecromancy {
+                let [_, _, died] = r19a_bolt_rows_v1(game, remover, [entered, returner_cast]);
+                edits.push(r14j_edit_v1(
+                    "the Bolted Sprite's death moved after the returning Necromancy's entry",
+                    move |state| with_history_row_moved_v1(state, died, returner_row),
+                ));
+            }
+            if cleaned {
+                edits.push(r14j_edit_v1(
+                    "the returning Necromancy gone before the second Sprite's return",
+                    move |state| {
+                        let len = state.engine.event_history.len();
+                        let left = r9e_moves_v1(state, returning, faerie_entry..len)[0];
+                        with_history_row_moved_v1(state, left, returner_row + 1)
+                    },
+                ));
+            } else {
+                edits.extend([
+                    r14j_edit_v1(
+                        "the returning Necromancy's pair missing while it is on the battlefield",
+                        move |state| {
+                            let mut changed = state.clone();
+                            let pairs = &mut changed.eternal_v1.as_mut().unwrap().c5c.necromancies;
+                            pairs.retain(|(aura, _)| aura.object != returning);
+                            changed
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the returning Necromancy's pair naming the second Sprite's next \
+                         incarnation",
+                        move |state| {
+                            let mut changed = state.clone();
+                            let pairs = &mut changed.eternal_v1.as_mut().unwrap().c5c.necromancies;
+                            for host in pairs
+                                .iter_mut()
+                                .filter(|(aura, _)| aura.object == returning)
+                                .filter_map(|(_, host)| host.as_mut())
+                            {
+                                host.zone_change_count += 1;
+                            }
+                            changed
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the two responding Necromancies' pairs exchanged",
+                        move |state| {
+                            let mut changed = state.clone();
+                            let pairs = &mut changed.eternal_v1.as_mut().unwrap().c5c.necromancies;
+                            let first =
+                                pairs.iter().position(|(aura, _)| aura.object == responding);
+                            let second =
+                                pairs.iter().position(|(aura, _)| aura.object == returning);
+                            if let (Some(first), Some(second)) = (first, second) {
+                                let host = pairs[first].1;
+                                pairs[first].1 = pairs[second].1;
+                                pairs[second].1 = host;
+                            }
+                            changed
+                        },
+                    ),
+                ]);
+            }
+        }
+        R18aReturnV1::ShallowGrave | R18aReturnV1::CorpseDance | R18aReturnV1::Reanimate => {
+            if how != R18aReturnV1::Reanimate {
+                edits.push(r14j_edit_v1(
+                    "the second Sprite's entry under the other player",
+                    move |state| {
+                        with_history_row_v1(state, faerie_entry, |row| {
+                            row["ZoneChange"]["controller_before"] = serde_json::json!(other);
+                        })
+                    },
+                ));
+            }
+            edits.extend([
+                r14j_edit_v1(
+                    "the returning spell's published cast replaced by an unrelated row",
+                    move |state| r9_unrelated_row_v1(state, returner_cast),
+                ),
+                r14j_edit_v1(
+                    "the returning spell's published cast naming its next stack generation",
+                    move |state| r15l_cast_next_generation_v1(state, returner_cast),
+                ),
+                r14j_edit_v1(
+                    "the returning spell's published cast under the other player",
+                    move |state| {
+                        with_history_row_v1(state, returner_cast, |row| {
+                            row["PublishedCastIdentityV1"]["receipt"]["controller"] =
+                                serde_json::json!(other);
+                        })
+                    },
+                ),
+                r14j_edit_v1(
+                    "the returning spell's departure moved before the second Sprite's entry",
+                    move |state| with_history_row_moved_v1(state, returner_row, faerie_entry),
+                ),
+            ]);
+            if how == R18aReturnV1::Reanimate {
+                let loss = (faerie_entry + 1..returner_row)
+                    .find(|&at| {
+                        matches!(
+                            history.get(at),
+                            Some(CommittedEvent::LifeLoss { player, .. }) if *player == remover
+                        )
+                    })
+                    .expect("Reanimate's loss");
+                edits.push(r14j_edit_v1(
+                    "Reanimate's loss replaced by an unrelated row",
+                    move |state| r9_unrelated_row_v1(state, loss),
+                ));
+            }
+        }
+    }
+    edits
+}
+
 /// Round 14a of PR #1173 (rulings 1630-1639): the direct returning R9L game
 /// with `r14a_below_name_v1(delivery)` below Necromancy
 /// (`R9lRouteV1::SpriteDelivered`). The opponent's Sprite comes in by
@@ -24878,6 +25508,7 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
     };
     assert!(entered < entry && entry < departed && departed < left);
     // Round 14j: only the responding Necromancy's pair (`r14j_returner_rows_v1`).
+    // Round 19a: and the returning Necromancy's (`r18a_returned_sprite_rows_v1`).
     let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
     let responding = usize::from(matches!(
         delivery,
@@ -24887,7 +25518,7 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
             | R14aSpriteV1::VialNecromancy(_)
             | R14aSpriteV1::WelderNecromancy(_)
             | R14aSpriteV1::RemovedNecromancy(..)
-    ));
+    )) + usize::from(r19a_two_necromancies_v1(delivery));
     assert_eq!(pairs.len(), responding, "the Necromancy pairs: {pairs:?}");
     assert!(matches!(
         history.get(entry),
@@ -25330,6 +25961,7 @@ fn r15a_answer_rows_v1(
 /// 1750-1761): Force of Will's departure, or the cycling discard. Round 16j
 /// (rulings 1780-1787): the second Sprite's entry. Round 17a (rulings
 /// 1829-1838): the Vial's second Sprite's entry, or its Goblin Welder's.
+/// Round 19a (rulings 1922-1931): the returned second Sprite's entry.
 /// Nothing for another delivery.
 fn r15a_restored_verdict_v1(
     wrong: &mut Vec<String>,
@@ -25347,6 +25979,9 @@ fn r15a_restored_verdict_v1(
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, _) => "the second Sprite's entry",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::VialSprite, _) => {
             "the Vial's second Sprite's entry"
+        }
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::ReturnedSprite(_), _) => {
+            "the returned second Sprite's entry"
         }
         _ => return,
     };
@@ -25369,10 +26004,10 @@ fn r15a_restored_verdict_v1(
                 r15l_removal_rows_v1(game, (removal, *controller), [entered, sprite_entry]);
             match removal {
                 R15lRemovalV1::Force => second,
-                R15lRemovalV1::Decree | R15lRemovalV1::Sprite | R15lRemovalV1::VialSprite => first,
-                R15lRemovalV1::ReturnedSprite(_) => {
-                    unreachable!("round 18a: in round 16a's counter window only")
-                }
+                R15lRemovalV1::Decree
+                | R15lRemovalV1::Sprite
+                | R15lRemovalV1::VialSprite
+                | R15lRemovalV1::ReturnedSprite(_) => first,
             }
         }
         _ => r15a_answer_rows_v1(game, delivery, [entered, sprite_entry])[1],
@@ -25925,13 +26560,13 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             let ([returner_cast, returner_row], [faerie_entry, aimed]) =
                 r18a_returned_sprite_rows_v1(
                     &game,
-                    (how, opponent),
+                    (how, opponent, r18a_graveyard_owner_v1(how, opponent)),
                     (lower, lower_generation),
                     [targeted, countered],
                 );
             assert!(aimed < removed);
             let expected = match how {
-                R18aReturnV1::Necromancy => vec![
+                R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => vec![
                     returner_cast,
                     returner_cast + 1,
                     returner_row,
@@ -26197,7 +26832,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             }
             if let R15lRemovalV1::ReturnedSprite(how) = removal {
                 match how {
-                    R18aReturnV1::Necromancy => edits.extend([
+                    R18aReturnV1::Necromancy | R18aReturnV1::BoltedNecromancy => edits.extend([
                         (
                             "the returning Necromancy's published cast replaced by an unrelated row",
                             returner_uncast,
@@ -26641,6 +27276,211 @@ fn flat_v9_round17a_eternal_vial_sprite_removes_brainstorm_below_both_after_clea
         "R17a the opponent's Necromancy returned the actor's Sprite after the opponent's Aether \
          Vial's Sprite countered Brainstorm, countering Dark Ritual below both, after the \
          responding Aura's cleanup",
+    );
+}
+
+/// Round 19a of PR #1173 (rulings 1922-1931, review of 80d283b77, finding
+/// 1): the round 15l game with the opponent's Necromancy N1 answering the
+/// actor's waiting Necromancy N0 and aimed at the actor's Sprite S1. At the
+/// opponent's own priority with N1's trigger on top, the opponent casts a
+/// second Necromancy N2, as though it had flash, at its own second Sprite
+/// S2, the top creature card of its graveyard. N2's trigger returns S2,
+/// whose trigger, offered Dark Ritual too, counters Brainstorm. N1's trigger
+/// then returns S1 under the opponent, countering Dark Ritual below both.
+/// Both pairs retained.
+///
+/// - Facts: as round 15l, with the returning Necromancy's and the second
+///   Sprite's rows by `r15l_removal_rows_v1` and
+///   `r18a_returned_sprite_rows_v1`, N1 the earlier Necromancy
+///   (`r19a_two_necromancies_v1`).
+/// - Verdicts: `r14a_verdicts_v1`, with the edits of `r19a_returned_edits_v1`
+///   refused and the second Sprite's entry moved after the return and back
+///   held (`r15a_restored_verdict_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_necromancy_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Necromancy),
+            false,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Necromancy returned its own Sprite, which countered Brainstorm, countering Dark Ritual \
+         below both",
+    );
+}
+
+/// Round 19a: as above, played on through both responding Auras' cleanup
+/// sacrifices and their leave triggers' sacrifices of the two Sprites. Both
+/// Sprites were in graveyards when N1 entered, so after the cleanup the
+/// records cannot tell which Aura returned which; the order binds S2 to N2,
+/// whose entry is the last crossing before S2's return.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_necromancy_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Necromancy),
+            true,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Necromancy returned its own Sprite, which countered Brainstorm, countering Dark Ritual \
+         below both, after both Auras' cleanup",
+    );
+}
+
+/// Round 19a (finding 1, the distinguishable ordering): as the round 19a
+/// Necromancy game, S2 on the opponent's battlefield from setup. With N1's
+/// trigger on top, the opponent's Lightning Bolt kills S2, and only then
+/// does the opponent cast N2 at it. Both pairs retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_bolted_necromancy_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::BoltedNecromancy),
+            false,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Necromancy returned its own Bolted Sprite, which countered Brainstorm, countering Dark \
+         Ritual below both",
+    );
+}
+
+/// Round 19a: as above, played on through both Auras' cleanup. S2 was on
+/// the battlefield when N1 entered, so N1 cannot have returned it
+/// (`necromancy_can_explain_v1`'s graveyard incarnation at the Aura's
+/// entry): the records distinguish the two returns.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_bolted_necromancy_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::BoltedNecromancy),
+            true,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Necromancy returned its own Bolted Sprite, which countered Brainstorm, countering Dark \
+         Ritual below both, after both Auras' cleanup",
+    );
+}
+
+/// Round 19a: as the round 19a Necromancy game, the opponent casting
+/// Shallow Grave instead, which returns S2, the top creature card of its
+/// graveyard, its delayed exile waiting. The responding Aura's pair
+/// retained.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_shallow_grave_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::ShallowGrave),
+            false,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's Shallow \
+         Grave returned its own Sprite, which countered Brainstorm, countering Dark Ritual below \
+         both",
+    );
+}
+
+/// Round 19a: as above, played on through the responding Aura's cleanup and
+/// the delayed exile of S2 at the end step.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_shallow_grave_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::ShallowGrave),
+            true,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's Shallow \
+         Grave returned its own Sprite, which countered Brainstorm, countering Dark Ritual below \
+         both, after the responding Aura's cleanup",
+    );
+}
+
+/// Round 19a: as the Shallow Grave game, by the opponent's Corpse Dance, its
+/// buyback unpaid.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_corpse_dance_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::CorpseDance),
+            false,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's Corpse \
+         Dance returned its own Sprite, which countered Brainstorm, countering Dark Ritual below \
+         both",
+    );
+}
+
+/// Round 19a: as above, played on through the responding Aura's cleanup and
+/// the delayed exile of S2 at the end step.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_corpse_dance_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::CorpseDance),
+            true,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's Corpse \
+         Dance returned its own Sprite, which countered Brainstorm, countering Dark Ritual below \
+         both, after the responding Aura's cleanup",
+    );
+}
+
+/// Round 19a: as the Shallow Grave game, by the opponent's Reanimate at S2,
+/// cast as though it had flash under Teferi, Time Raveler's +1 from the
+/// opponent's last turn, at a loss of 2 life.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_reanimate_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+            false,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's \
+         Reanimate returned its own Sprite, which countered Brainstorm, countering Dark Ritual \
+         below both",
+    );
+}
+
+/// Round 19a: as above, played on through the responding Aura's cleanup; the
+/// reanimated S2 stays.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19a_eternal_reanimate_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+            true,
+        ),
+        "R19a the opponent's Necromancy returned the actor's Sprite after the opponent's \
+         Reanimate returned its own Sprite, which countered Brainstorm, countering Dark Ritual \
+         below both, after the responding Aura's cleanup",
     );
 }
 
