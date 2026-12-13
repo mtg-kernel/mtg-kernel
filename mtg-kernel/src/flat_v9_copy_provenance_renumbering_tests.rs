@@ -44056,6 +44056,104 @@ fn flat_v9_round19aw_eternal_earlier_borrow_survives_a_later_aim_under_lion_sash
     assert_relabeled_game_holds_v1("R19aw prior equip removed", actor, &copied);
 }
 
+#[derive(Clone, Copy)]
+enum WoodlandModelV1 {
+    InGraveyard,
+    BeforeEquip,
+    AfterAim,
+    Missing,
+}
+
+/// Woodland ends the old attachment. Only a fresh Aegis form could equip
+/// and offer this particular exiled card to the host.
+fn woodland_equipment_v1(when: WoodlandModelV1) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let full = r12a_golem_v1(&mut game, actor, false);
+    let ballista = ballista_for_response_v1(&mut game);
+    let (aegis, exiled) = aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
+    let woodland = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
+    let model = match when {
+        WoodlandModelV1::Missing => None,
+        WoodlandModelV1::InGraveyard => {
+            Some(put(&mut game, actor, "Assimilation Aegis", Zone::Graveyard))
+        }
+        WoodlandModelV1::BeforeEquip | WoodlandModelV1::AfterAim => Some(put(
+            &mut game,
+            actor,
+            "Assimilation Aegis",
+            Zone::Battlefield,
+        )),
+    };
+    for name in ["Island", "Lightning Bolt", "Llanowar Elves"] {
+        put(&mut game, actor, name, Zone::Graveyard);
+    }
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    cover_with_model_v1(&mut game, actor, aegis, woodland);
+    disenchant_aegis_v1(&mut game, actor, lattice);
+    assert_eq!(game.objects.get(aegis).name, "Shifting Woodland");
+    assert_eq!(
+        game.objects.get(exiled).v4.exiled_by,
+        Some(live_link_v1(&game, aegis))
+    );
+    if matches!(
+        when,
+        WoodlandModelV1::InGraveyard | WoodlandModelV1::BeforeEquip
+    ) {
+        let model = model.unwrap();
+        if matches!(when, WoodlandModelV1::BeforeEquip) {
+            disenchant_aegis_v1(&mut game, actor, model);
+        }
+        assert_eq!(game.objects.get(model).zone, Zone::Graveyard);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
+        activate_v1(&mut game, aegis, 0, &[Target::Object(model)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
+        move_aegis_v1(&mut game, aegis, host);
+        let mut copied = reanimated_v1(&game, actor, host).unwrap();
+        golem_recipient_v1(&copied, host, false);
+        assert_relabeled_game_holds_v1("R19ba equipped", actor, &copied);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        assert_relabeled_game_holds_v1("R19ba removed", actor, &copied);
+    } else {
+        activate_v1(&mut game, ballista, 1, &[Target::Object(host)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(host).damage, 1);
+        if let Some(late) = model {
+            disenchant_aegis_v1(&mut game, actor, late);
+        }
+        assert!(!crate::standard_cards_v1::active_aegis_copy(&game, host));
+        let mut copied = reanimated_v1(&game, actor, full).unwrap();
+        check_other_donor_v1(&copied, full, host);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        check_other_donor_v1(&copied, full, host);
+    }
+}
+
+#[test]
+fn flat_v9_round19ba_eternal_woodland_uses_an_earlier_graveyard_aegis() {
+    woodland_equipment_v1(WoodlandModelV1::InGraveyard);
+}
+
+#[test]
+fn flat_v9_round19ba_eternal_woodland_uses_an_aegis_that_arrived_before_equip() {
+    woodland_equipment_v1(WoodlandModelV1::BeforeEquip);
+}
+
+#[test]
+fn flat_v9_round19ba_eternal_an_aegis_after_the_aim_cannot_supply_woodland() {
+    woodland_equipment_v1(WoodlandModelV1::AfterAim);
+}
+
+#[test]
+fn flat_v9_round19ba_eternal_woodland_with_no_graveyard_aegis_cannot_equip() {
+    woodland_equipment_v1(WoodlandModelV1::Missing);
+}
+
 #[test]
 fn flat_v9_round19am_eternal_an_attachment_or_later_change_keeps_the_borrow() {
     let actor = PlayerId::P0;
