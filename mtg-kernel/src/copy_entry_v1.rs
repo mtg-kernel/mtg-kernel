@@ -6922,8 +6922,11 @@ fn removed_from_below_v1(
 /// - Round 18a (rulings 1894-1901): or returned from a graveyard, an
 ///   incarnation named Spellstutter Sprite, by a responding Necromancy of
 ///   that controller cast after `start`, read from the Aura's own rows
-///   (`necromancy_returned_sprite_v1`). Any other origin or return refuses:
-///   its controller needs the return inference (`sprite_returned_under_v1`),
+///   (`necromancy_returned_sprite_v1`). Round 18b (rulings 1902-1909): or
+///   by the resolution of that controller's Shallow Grave, Corpse Dance or
+///   Reanimate cast after `start`, read from the spell's own rows
+///   (`spell_returned_sprite_v1`). Any other origin or return refuses: its
+///   controller needs the return inference (`sprite_returned_under_v1`),
 ///   which is never invoked here.
 /// - Every target row naming that Sprite from its target row to `at`
 ///   names the incarnation it then had, as `completed_counter_responses_v1`
@@ -6971,9 +6974,17 @@ fn removing_sprite_entry_v1(
         }
         // Round 18a (rulings 1894-1901): a return from a graveyard, whose
         // `controller_before` is that graveyard's, by a responding
-        // Necromancy of the target row's controller.
+        // Necromancy of the target row's controller. Round 18b (rulings
+        // 1902-1909): or by that controller's resolving return spell.
         Zone::Graveyard => {
-            necromancy_returned_sprite_v1(state, start, entered, sprite, controller)
+            (necromancy_returned_sprite_v1(state, start, entered, sprite, controller)
+                || spell_returned_sprite_v1(
+                    state,
+                    start,
+                    entered,
+                    (sprite, *controller_before),
+                    controller,
+                ))
                 && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered)
         }
         _ => false,
@@ -7060,6 +7071,73 @@ fn necromancy_returned_sprite_v1(
         })
 }
 
+/// Whether the Spellstutter Sprite `sprite`, entering from the graveyard of
+/// `graveyard` (the entry row's `controller_before`) at the row `entered`
+/// after the row `start`, was returned under `controller` by the
+/// resolution of a return spell that `controller` cast after `start`
+/// (round 18b of PR #1173, rulings 1902-1909; `removing_sprite_entry_v1`).
+/// Read from that spell's own rows, never through the return inference
+/// (`sprite_returned_under_v1`):
+/// - The first row after the return that could stand for another return,
+///   cast or resolution (`return_interval_crossed_v1`), or a step boundary,
+///   is that spell's move off the stack, and its latest published cast
+///   before the return is after `start`, by `controller`.
+/// - Shallow Grave or Corpse Dance (`graveyard_spell_response_v1`): the
+///   checked printing, on the stack at its cast generation at the return,
+///   the Sprite a card its caster owns and not a token, and that departure
+///   next. It returns from its caster's own graveyard, so `graveyard` is
+///   `controller` too.
+/// - Reanimate, cast as though it had flash
+///   (`targeted_spell_response_v1`): the checked printing, the Sprite in
+///   that graveyard incarnation from the cast to the return, the spell on
+///   the stack at its cast generation, its caster's one loss of the
+///   Sprite's mana value and then that departure, with nothing crossing
+///   between. Its unrecorded target can be in either graveyard.
+///
+/// Neither reads a response or another return, so nothing recurses and the
+/// work is bounded by the rows read. Any other spell, an unresolved or
+/// answered one, or one cast before `start` refuses.
+fn spell_returned_sprite_v1(
+    state: &GameState,
+    start: usize,
+    entered: usize,
+    (sprite, graveyard): (ObjectId, PlayerId),
+    controller: PlayerId,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, sprite, entered) else {
+        return false;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object: spell,
+        from: Zone::Stack,
+        ..
+    }) = history[entered + 1..history.len()]
+        .iter()
+        .find(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
+    else {
+        return false;
+    };
+    let Some((cast_at, receipt)) = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < entered)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *spell => {
+                Some((position, receipt))
+            }
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    cast_at > start
+        && receipt.controller == controller
+        && ((graveyard == controller
+            && graveyard_spell_response_v1(state, cast_at, sprite, entered))
+            || targeted_spell_response_v1(state, cast_at, (sprite, generation), entered))
+}
+
 /// Cycling Decree of Silence discards the card as a cost and queues
 /// its owner's optional counter. The target row has no source field.
 /// Require the actual printing leaving that owner's hand, a target
@@ -7118,9 +7196,10 @@ fn completed_counter_responses_v1(
     // incarnation after the target row: a cycled Decree of Silence's
     // trigger or, round 17a (rulings 1829-1838), a Spellstutter Sprite's,
     // cast or put from a hand, or, round 18a (rulings 1894-1901), returned
-    // by a responding Necromancy. Every response to that counter is cast
-    // after the target row too, so this scan has already seen them finish;
-    // no proof or scan is re-entered.
+    // by a responding Necromancy or, round 18b (rulings 1902-1909), by its
+    // controller's resolving return spell. Every response to that counter
+    // is cast after the target row too, so this scan has already seen them
+    // finish; no proof or scan is re-entered.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, targeted, i, spell, responding)
     };
