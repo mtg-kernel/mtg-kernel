@@ -39883,7 +39883,11 @@ fn r30_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   first copy's creation (the writer check itself); and with the second
 ///   trigger's row rewritten as the Counterspell's, naming the first copy
 ///   at its next stack generation, at which it never was, and the second
-///   copy's announcement naming that same incarnation (finding 3).
+///   copy's announcement naming that same incarnation (finding 3). Refused
+///   too with the second copy's announcement under the opponent, who did
+///   not make it, or replaced by an unrelated row, the first copy's
+///   cessation still after it, so that no stopped writer explains its
+///   absence (finding 4).
 /// - `CounterspellMisdirected` (findings 2 and 3): the opponent's
 ///   Misdirection writing the retarget of its Counterspell to its second
 ///   Dark Ritual, a legal observer retarget, which holds. Refused with the
@@ -40181,6 +40185,39 @@ fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                  announcement naming that incarnation",
                 vec![(second_trigger, forged), (announced, kept)],
             );
+            // Round 31d (finding 4): the second copy's announcement under the
+            // opponent, who did not make it, or none at all, the first copy's
+            // cessation still after it, so that its writer was not stopped.
+            let ceased = (announced + 1..history.len()).find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::SpellCopyCeasedV1 { copy, .. }) if *copy == first
+                )
+            });
+            assert!(
+                ceased.is_some(),
+                "the first copy ceased after the second copy's announcement"
+            );
+            let mut flipped = saved(announced);
+            flipped["Targeted"]["targeting_controller"] = serde_json::json!(opponent);
+            replace(
+                "the second Lutri copy's announcement under the opponent, who did not make it",
+                vec![(announced, flipped)],
+            );
+            let genuine = saved(announced);
+            let row = "the second Lutri copy's announcement replaced by an unrelated row";
+            edits.push((
+                row,
+                Box::new(move |state: &GameState| r9_unrelated_row_v1(state, announced)),
+            ));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    with_history_row_v1(&r9_unrelated_row_v1(state, announced), announced, |row| {
+                        *row = genuine.clone()
+                    })
+                }),
+            ));
         }
         // Round 31b,c (findings 2 and 3): the opponent's Misdirection writes
         // the retarget of its Counterspell, a physical spell whose every cast
@@ -41320,33 +41357,33 @@ fn flat_v9_round31a_eternal_concealed_exit_writes_no_retarget_after_decree_targe
     );
 }
 
-/// Round 31b,c of PR #1173 (rulings 3062-3075, review of 06fad1f02,
-/// findings 2 and 3): the opponent's Spellstutter Sprite aimed at the
+/// Round 31b-d of PR #1173 (rulings 3062-3075, review of 06fad1f02,
+/// findings 2 to 4): the opponent's Spellstutter Sprite aimed at the
 /// actor's Dark Ritual, then `R23PlayV1::CounterspellCopiesExchanged`
 /// (`r31_verdicts_v1`).
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
 #[test]
-fn flat_v9_round31bc_eternal_lutri_trigger_rows_bound_after_sprite_targets_ritual() {
+fn flat_v9_round31bcd_eternal_lutri_copy_rows_bound_after_sprite_targets_ritual() {
     r31_verdicts_v1(
         R16aCounterV1::Sprite,
         R23PlayV1::CounterspellCopiesExchanged,
-        "R31b,c the opponent's Sprite aimed at Dark Ritual, then the actor's Counterspell copied \
+        "R31b-d the opponent's Sprite aimed at Dark Ritual, then the actor's Counterspell copied \
          by its Lutri, taken and taken back, copied again, the second copy countering the first",
     );
 }
 
-/// Round 31b,c: as above, the counter a cycled Decree of Silence's trigger.
+/// Round 31b-d: as above, the counter a cycled Decree of Silence's trigger.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
 #[test]
-fn flat_v9_round31bc_eternal_lutri_trigger_rows_bound_after_decree_targets_ritual() {
+fn flat_v9_round31bcd_eternal_lutri_copy_rows_bound_after_decree_targets_ritual() {
     r31_verdicts_v1(
         R16aCounterV1::Decree,
         R23PlayV1::CounterspellCopiesExchanged,
-        "R31b,c the opponent's cycled Decree aimed at Dark Ritual, then the actor's Counterspell \
+        "R31b-d the opponent's cycled Decree aimed at Dark Ritual, then the actor's Counterspell \
          copied by its Lutri, taken and taken back, copied again, the second copy countering the \
          first",
     );
