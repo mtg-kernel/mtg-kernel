@@ -13421,7 +13421,24 @@ fn top_open_aim_v1(
         // Still on the stack when the trigger returned its card: it was
         // above the trigger then, and cannot be what resolved here.
         Some((_, copy, identity, _)) if !gone(at + 1..entry, copy, identity) => return Some(false),
-        Some((_, _, identity, printing)) => (identity, Some(printing)),
+        Some((created, _, identity, printing)) => {
+            // A later retarget cannot account for an announcement made
+            // before this copy existed. Physical casts announce separately.
+            if history
+                .of_kinds_v2(&[EventKindV1::Targeted])
+                .take_while(|(position, _)| *position < created)
+                .any(|(_, row)| {
+                    matches!(
+                        row,
+                        CommittedEvent::Targeted { targeting_stack_item, .. }
+                            if *targeting_stack_item == identity
+                    )
+                })
+            {
+                return Some(false);
+            }
+            (identity, Some(printing))
+        }
         None => {
             let cast_at = cast_at?;
             // A bare cast has no identity to read.
