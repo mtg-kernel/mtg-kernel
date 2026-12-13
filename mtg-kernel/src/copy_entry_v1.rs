@@ -10205,9 +10205,6 @@ struct TakenSpellV1 {
     /// None for the aimed spell.
     commandeer: Option<bool>,
     relevant: bool,
-    /// Round 26a (rulings 2439-2450, review of e76f918e4, finding 1): its
-    /// caster, or a copy's copier (`copy_creation_v1`).
-    caster: PlayerId,
     /// The players who may control it now, its caster at first.
     controllers: Vec<PlayerId>,
     /// A taker's current aim, its last target row's target and generation.
@@ -10299,7 +10296,8 @@ fn copy_parent_aim_v1(
 /// made it. First the player who controlled the copy then, its copier;
 /// second the parent's controller its origin records, when that is evidence
 /// of who controlled the parent at the creation. Both None when the row is
-/// no copy's creation.
+/// no copy's creation. Round 27a (rulings 2572-2583, review of 1ae4efc98,
+/// finding 1): None when the history contradicts what the writer binds.
 /// - A Storm copy (`engine::create_storm_spell_copies`,
 ///   `engine::create_targeted_storm_copies_v1`) is one of a run of creations
 ///   directly followed by its batch record, which lists it at its place in
@@ -10307,20 +10305,36 @@ fn copy_parent_aim_v1(
 ///   controller the caster as the cast bound them, both in its origin, which
 ///   the cast receipt just before the batch's `SpellCast` marker records with
 ///   that exact incarnation. That caster is frozen at the cast, so it is
-///   never evidence of a later controller of the parent. A creation the
-///   batch's place names that fails these tells no controller.
+///   never evidence of a later controller of the parent. Round 27a: a
+///   creation at a place the batch names is one of its copies, so another
+///   identity listed there, a copied parent, an arena copy owned by another
+///   player than the origin's owner, or a receipt whose owner or caster
+///   differs from the origin's contradicts the writer (the engine's batch
+///   check binds all but the arena copy's owner). An arena copy or a
+///   receipt absent, or a receipt of another incarnation (an infoset
+///   template's), contradicts nothing and binds no copier.
 /// - Any other copy (`standard_spell_copy`, `engine::copy_spell_for`,
 ///   `engine::copy_resolving_spell_for_v1`) is its copier's, its owner. Its
 ///   origin records the parent's controller as the copy was made, the
-///   source contract's then, unless an earlier creation recorded the same
-///   origin: a chain's later link keeps its physical root's first origin,
-///   which is then no evidence. A copy that a cast trigger makes from its
-///   snapshot (Casualty, Replicate, Thousand-Year Storm) records the caster
-///   frozen at the cast; the reader takes no evidence from a record of the
-///   caster (`spell_takers_v1`).
+///   source contract's then. Round 27b,c (findings 2 and 3): that record is
+///   evidence of it whenever the parent is on the stack at the incarnation
+///   it names, whether it names the parent's caster or repeats an earlier
+///   creation's: `standard_spell_copy::validate_copy_snapshot` refuses a
+///   snapshot whose live parent there has another controller, and every
+///   other writer reads the live parent. Only a record made once a
+///   physical parent has left that incarnation is none: a chain's later
+///   link keeps its root's first origin, the root resolved and gone
+///   (`engine::copy_resolving_spell_for_v1` reuses an origin only for a
+///   physical parent), and a cast trigger's snapshot copy (Casualty,
+///   Replicate, Thousand-Year Storm) made after its parent left records the
+///   controller the cast froze. A copied parent is read only before its
+///   cessation (`spell_takers_v1`), so its record is evidence.
 ///
 /// Never orders identities by number: the batch's place alone binds a copy.
-fn copy_creation_v1(state: &GameState, created: usize) -> (Option<PlayerId>, Option<PlayerId>) {
+fn copy_creation_v1(
+    state: &GameState,
+    created: usize,
+) -> Option<(Option<PlayerId>, Option<PlayerId>)> {
     let history = &state.engine.event_history;
     let Some(CommittedEvent::SpellCopyCreatedV1 {
         copy,
@@ -10328,7 +10342,7 @@ fn copy_creation_v1(state: &GameState, created: usize) -> (Option<PlayerId>, Opt
         origin,
     }) = history.get(created)
     else {
-        return (None, None);
+        return Some((None, None));
     };
     let owner = state.objects.try_get(*copy).map(|card| card.owner);
     // The first row after the run of creations this one is in.
@@ -10353,35 +10367,30 @@ fn copy_creation_v1(state: &GameState, created: usize) -> (Option<PlayerId>, Opt
                     Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => Some(receipt),
                     _ => None,
                 });
-            let bound = listed == stack_item_id
-                && !origin.parent_was_copy
-                && owner == Some(origin.parent_owner)
+            // Round 27a (rulings 2572-2583, review of 1ae4efc98, finding 1).
+            if listed != stack_item_id
+                || origin.parent_was_copy
+                || owner.is_some_and(|owner| owner != origin.parent_owner)
+                || receipt.is_some_and(|receipt| {
+                    (receipt.owner, receipt.controller)
+                        != (origin.parent_owner, origin.parent_controller)
+                })
+            {
+                return None;
+            }
+            let bound = owner.is_some()
                 && receipt.is_some_and(|receipt| {
-                    (
-                        receipt.spell,
-                        receipt.stack_zone_change_count,
-                        receipt.owner,
-                        receipt.controller,
-                    ) == (
-                        origin.parent,
-                        origin.parent_stack_zone_change_count,
-                        origin.parent_owner,
-                        origin.parent_controller,
-                    )
+                    (receipt.spell, receipt.stack_zone_change_count)
+                        == (origin.parent, origin.parent_stack_zone_change_count)
                 });
-            return (bound.then_some(origin.parent_controller), None);
+            return Some((bound.then_some(origin.parent_controller), None));
         }
     }
-    let reused = history
-        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-        .take_while(|(position, _)| *position < created)
-        .any(|(_, event)| {
-            matches!(
-                event,
-                CommittedEvent::SpellCopyCreatedV1 { origin: earlier, .. } if earlier == origin
-            )
-        });
-    (owner, (!reused).then_some(origin.parent_controller))
+    // Round 27b,c (rulings 2572-2583, review of 1ae4efc98, findings 2 and 3).
+    let live = origin.parent_was_copy
+        || zone_and_zcc_before(state, origin.parent, created)
+            == Some((Zone::Stack, origin.parent_stack_zone_change_count));
+    Some((owner, live.then_some(origin.parent_controller)))
 }
 
 /// Whether `event` casts, copies or removes a spell: a copy's announcement
@@ -10537,10 +10546,10 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   Storm copy bound to its batch and its cast is the caster's, even when
 ///   another player owns it, and any other copy its owner's. A creation's
 ///   record of its parent's controller narrows it only when that record is
-///   evidence of control at the creation and names a player other than the
-///   parent's caster or copier: a Storm copy, or a cast trigger's snapshot
-///   copy, records the caster as the cast froze it, even after a transfer,
-///   and a chain's later link keeps its root's first origin.
+///   evidence of control at the creation: a Storm copy, or a cast trigger's
+///   snapshot copy, records the caster as the cast froze it, even after a
+///   transfer, and a chain's later link keeps its root's first origin (as
+///   round 27b,c below states it).
 /// - Round 26c (finding 3): every collected cast has its announcement, read
 ///   or not. Round 26d (finding 4): an unread target's pass also reads every
 ///   run of a collected cast naming it on the stack, each keeping only the
@@ -10550,6 +10559,16 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   cessation, whose controller must be possible. Each incarnation a
 ///   collected cast's run names that no read spell tracks is so read to
 ///   `before`, whether or not anything reads that cast.
+/// - Round 27a (rulings 2572-2583, review of 1ae4efc98, finding 1): a
+///   creation the batch's place names whose copy's identity, parent kind,
+///   arena owner or cast receipt contradicts that batch's writer is refused,
+///   not left unread (`copy_creation_v1`); an absent one binds nothing.
+///   Round 27b,c (findings 2 and 3): a creation's record of its parent's
+///   controller made while that parent is on the stack at that incarnation
+///   is evidence for a read spell and an unread target alike, though it
+///   names the parent's caster or copier or repeats an earlier creation's;
+///   one made after a physical parent left, a chain's later link's or a
+///   late snapshot copy's, is none.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10573,7 +10592,6 @@ fn spell_takers_v1(
         parent: None,
         commandeer: None,
         relevant: true,
-        caster: receipt.controller,
         controllers: vec![receipt.controller],
         aim: None,
         announced: true,
@@ -10633,7 +10651,9 @@ fn spell_takers_v1(
                 else {
                     continue;
                 };
-                let (Some(copier), _) = copy_creation_v1(state, position) else {
+                // Round 27a (rulings 2572-2583, review of 1ae4efc98, finding
+                // 1): a creation that contradicts its writer, None.
+                let (Some(copier), _) = copy_creation_v1(state, position)? else {
                     continue;
                 };
                 (
@@ -10671,7 +10691,6 @@ fn spell_takers_v1(
             parent,
             commandeer: Some(is_commandeer),
             relevant: false,
-            caster: controller,
             controllers: vec![controller],
             aim: None,
             announced: false,
@@ -10934,9 +10953,10 @@ fn spell_takers_v1(
     // - a copy's creation from it records its controller then, the source
     //   contract's (round 25d), which must be possible and is then the only
     //   one. Round 26a (finding 1): only a record that is evidence of it
-    //   (`copy_creation_v1`) and names a player other than the origin's
-    //   caster or copier; a Storm copy, or a cast trigger's snapshot copy,
-    //   records the caster as the cast froze it, even after a transfer;
+    //   (`copy_creation_v1`); a Storm copy records the caster as the cast
+    //   froze it, even after a transfer. Round 27b,c (rulings 2572-2583,
+    //   review of 1ae4efc98, findings 2 and 3): every such record, whomever
+    //   it names, as for a read spell; a contradicted creation, None;
     // - only a Commandeer's resolution passes control
     //   (`E7bOpV1::CommandeerV1`): a Commandeer, cast or copied
     //   (`control_taker_identity_before_v1`), whose last target row names
@@ -11000,15 +11020,19 @@ fn spell_takers_v1(
                     stack_item_id,
                     origin: made,
                 } if *copy == object => {
-                    let copier = state
-                        .objects
-                        .try_get(object)
-                        .filter(|card| {
-                            card.spell_copy_origin == Some(*made)
-                                && zone_and_zcc_before(state, object, position + 1)
-                                    == Some((Zone::Stack, generation))
-                        })
-                        .and_then(|_| copy_creation_v1(state, position).0);
+                    let kept = state.objects.try_get(object).is_some_and(|card| {
+                        card.spell_copy_origin == Some(*made)
+                            && zone_and_zcc_before(state, object, position + 1)
+                                == Some((Zone::Stack, generation))
+                    });
+                    // Round 27a (rulings 2572-2583, review of 1ae4efc98,
+                    // finding 1): a creation that contradicts its writer,
+                    // None.
+                    let copier = if kept {
+                        copy_creation_v1(state, position)?.0
+                    } else {
+                        None
+                    };
                     origin = Some((position, Some(*stack_item_id), copier));
                 }
                 _ => {}
@@ -11056,14 +11080,16 @@ fn spell_takers_v1(
                 }
                 Some(CommittedEvent::SpellCopyCreatedV1 { origin: made, .. })
                     if made.parent_was_copy == copied
-                        && (made.parent, made.parent_stack_zone_change_count) == target
-                        && copy_creation_v1(state, m)
-                            .1
-                            .is_some_and(|recorded| recorded != first) =>
+                        && (made.parent, made.parent_stack_zone_change_count) == target =>
                 {
-                    possible.retain(|player| *player == made.parent_controller);
-                    if possible.is_empty() {
-                        return None;
+                    // Round 27b,c (rulings 2572-2583, review of 1ae4efc98,
+                    // findings 2 and 3): any record that is evidence, as
+                    // for a read spell below, whomever it names.
+                    if copy_creation_v1(state, m)?.1.is_some() {
+                        possible.retain(|player| *player == made.parent_controller);
+                        if possible.is_empty() {
+                            return None;
+                        }
                     }
                 }
                 // Round 26e: its own departure, a move off that incarnation.
@@ -11400,19 +11426,21 @@ fn spell_takers_v1(
         // histories with it, until a later possible transfer adds a player
         // again. Without such a creation the alternatives stand. Round 26a
         // (rulings 2439-2450, review of e76f918e4, finding 1): only a record
-        // that is evidence of it (`copy_creation_v1`) and names a player
-        // other than the parent's caster or copier: a Storm copy, or a cast
-        // trigger's snapshot copy, records the caster as the cast froze it,
-        // even after a transfer.
+        // that is evidence of it (`copy_creation_v1`): a Storm copy records
+        // the caster as the cast froze it, even after a transfer. Round
+        // 27b,c (rulings 2572-2583, review of 1ae4efc98, findings 2 and 3):
+        // every such record, whether it names the parent's caster or
+        // copier or repeats an earlier creation's; a contradicted creation,
+        // None.
         if let CommittedEvent::SpellCopyCreatedV1 { origin, .. } = row {
-            let recorded = copy_creation_v1(state, i).1;
+            let recorded = copy_creation_v1(state, i)?.1;
             let parent = (0..spells.len()).find(|&y| {
                 spells[y].relevant
                     && !spells[y].left
                     && spells[y].copy == origin.parent_was_copy
                     && (spells[y].spell, spells[y].generation)
                         == (origin.parent, origin.parent_stack_zone_change_count)
-                    && recorded.is_some_and(|recorded| recorded != spells[y].caster)
+                    && recorded.is_some()
             });
             if let Some(y) = parent {
                 if !spells[y].controllers.contains(&origin.parent_controller) {
