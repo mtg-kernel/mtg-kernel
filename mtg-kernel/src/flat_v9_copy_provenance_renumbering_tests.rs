@@ -39807,6 +39807,174 @@ fn r30_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 31 of PR #1173 (rulings 3062-3075, review of 06fad1f02):
+/// `counter`'s outer trigger aimed at the actor's Dark Ritual, then `play`
+/// (`r23_play_v1`) above the opponent's Shallow Grave. Each genuine game
+/// holds; each edit is refused and, undone again, held. Then B21.
+/// - `CommandeerMisdirectedRitualAbove` (finding 1): round 29c's game, the
+///   opponent's Misdirection writing the retarget of its Commandeer, which
+///   nothing else reads. Refused with its third Dark Ritual's departure
+///   moved to just after that retarget, before the Misdirection's, as in
+///   round 30a, and that Ritual's publication concealed
+///   (`PublicIdentityV1::Concealed`): affirmative evidence of a face-down
+///   spell, which is neither a Commandeer nor a Misdirection.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, _) = r9l_game_v1(
+        actor,
+        true,
+        R9lRouteV1::RemovedAfterTarget(
+            counter,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Round23(play)),
+            false,
+        ),
+    );
+    let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    // The one move of `object` after the row `from`, and the controller it
+    // records.
+    let departure = |object: ObjectId, from: usize| {
+        let [left] = r9e_moves_v1(&game, object, from + 1..history.len())[..] else {
+            panic!("one move of {object:?} after {from}")
+        };
+        let Some(CommittedEvent::ZoneChange {
+            controller_before, ..
+        }) = history.get(left)
+        else {
+            unreachable!("a move")
+        };
+        (left, *controller_before)
+    };
+    // The first row after `from` to cast, copy or remove a spell.
+    let next_changing = |from: usize| {
+        (from + 1..history.len()).find(|&at| {
+            matches!(
+                history.get(at),
+                Some(
+                    CommittedEvent::ZoneChange { .. }
+                        | CommittedEvent::PublishedCastIdentityV1 { .. }
+                        | CommittedEvent::SpellCast { .. }
+                        | CommittedEvent::SpellCopyCreatedV1 { .. }
+                        | CommittedEvent::SpellCopyCeasedV1 { .. }
+                        | CommittedEvent::PrepareCopyCeasedV1 { .. }
+                )
+            )
+        })
+    };
+    // Each target row of `identity` after the row `from`.
+    let rows_of = |identity: crate::ids::StackItemId, from: usize| -> Vec<usize> {
+        (from + 1..history.len())
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+                        if *targeting_stack_item == identity
+                )
+            })
+            .collect()
+    };
+    type OwnedEditV1 = (&'static str, Box<dyn Fn(&GameState) -> GameState>);
+    let mut edits: Vec<OwnedEditV1> = Vec::new();
+    let mut restorations: Vec<OwnedEditV1> = Vec::new();
+    match play {
+        // Round 31a (finding 1): round 30a's game, the opponent's
+        // Misdirection writing the retarget of its Commandeer as it resolves,
+        // and leaving next.
+        R23PlayV1::CommandeerMisdirectedRitualAbove => {
+            let (above_cast, above, _, _) = r25_last_cast_v1(&game, opponent, "Dark Ritual");
+            let (taken_cast, _, taken_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+            let (misdirection_cast, misdirection, _, _) =
+                r13d_cast_v1(&game, opponent, "Misdirection");
+            let (above_left, _) = departure(above, above_cast);
+            let (misdirection_left, _) = departure(misdirection, misdirection_cast);
+            let retargets = rows_of(taken_identity, taken_cast);
+            let &[retargeted] = retargets.as_slice() else {
+                panic!("one retarget of the opponent's Commandeer: {retargets:?}")
+            };
+            assert!(
+                matches!(
+                    history.get(above_cast),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                        if receipt.spell == above
+                            && matches!(
+                                receipt.public_identity,
+                                crate::cast_identity_v1::PublicIdentityV1::Known { .. }
+                            )
+                ) && above_left < retargeted
+                    && next_changing(retargeted) == Some(misdirection_left),
+                "the opponent's third Ritual published with its printing and gone before its \
+                 Misdirection wrote the Commandeer's retarget and left next"
+            );
+            // Finding 1: the departure moved there a face-down spell's.
+            let published = serde_json::to_value(
+                history
+                    .get(above_cast)
+                    .expect("the third Ritual's publication"),
+            )
+            .unwrap();
+            let concealed = move |state: &GameState| {
+                with_history_row_v1(
+                    &with_history_row_moved_v1(state, above_left, retargeted),
+                    above_cast,
+                    |row| {
+                        row["PublishedCastIdentityV1"]["receipt"]["public_identity"] =
+                            serde_json::json!({"Concealed": {"disguised": true}});
+                    },
+                )
+            };
+            let row = "the opponent's third Ritual's departure moved to just after its \
+                       Misdirection's retarget of its Commandeer, before the Misdirection's \
+                       departure, and that Ritual's publication concealed, a face-down spell's";
+            edits.push((row, Box::new(concealed)));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    with_history_row_v1(
+                        &with_history_row_raised_v1(&concealed(state), retargeted, above_left),
+                        above_cast,
+                        |row| *row = published.clone(),
+                    )
+                }),
+            ));
+        }
+        _ => unreachable!(
+            "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1, \
+             r27_verdicts_v1, r28_verdicts_v1, r29_verdicts_v1 or r30_verdicts_v1"
+        ),
+    }
+    let borrowed: Vec<GameEditV1<'_>> = edits
+        .iter()
+        .map(|(row, edit)| {
+            let edit: &dyn Fn(&GameState) -> GameState = edit.as_ref();
+            (*row, edit)
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(&mut wrong, label, &finished, &borrowed);
+    for (row, restore) in &restorations {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 23b of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
 /// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
 /// then `R23PlayV1::KeptCountered` (`r23_verdicts_v1`).
@@ -40813,6 +40981,36 @@ fn flat_v9_round30_eternal_counterspell_copy_fresh_target_after_decree_targets_r
         "R30 the opponent's cycled Decree aimed at Dark Ritual, then the actor's Counterspell \
          copied by its Lutri, taken and taken back, copied again, the second copy countering the \
          first",
+    );
+}
+
+/// Round 31a of PR #1173 (rulings 3062-3075, review of 06fad1f02, finding
+/// 1): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::CommandeerMisdirectedRitualAbove` (`r31_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round31a_eternal_concealed_exit_writes_no_retarget_after_sprite_targets_ritual() {
+    r31_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::CommandeerMisdirectedRitualAbove,
+        "R31a the opponent's Sprite aimed at Dark Ritual, then its Commandeer at the Ritual \
+         changed by its Misdirection to its second Ritual, a third Ritual above gone first",
+    );
+}
+
+/// Round 31a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round31a_eternal_concealed_exit_writes_no_retarget_after_decree_targets_ritual() {
+    r31_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::CommandeerMisdirectedRitualAbove,
+        "R31a the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer at the \
+         Ritual changed by its Misdirection to its second Ritual, a third Ritual above gone first",
     );
 }
 
