@@ -43229,20 +43229,32 @@ fn flat_v9_round19ae_eternal_curie_over_the_same_metamorph_printing() {
 
 /// C8c copies only an exposed Artifact exception. The target can still
 /// be a legal artifact by printing or through a separate continuous effect.
-fn r19o_absorbing_token_v1(same: bool) {
+fn absorbing_artifact_donor_v1(same: bool, vintage: bool) {
     use crate::copy_entry_v1::{capture_battlefield_copiable_values as capture, ProvenanceV1};
     let actor = PlayerId::P0;
-    let (mut game, token) = vaultborn_token_v1(actor, actor);
-    let token_link = live_link_v1(&game, token);
-    let born = capture(&game, token).unwrap();
+    let equal_model = if vintage {
+        "Llanowar Elves"
+    } else {
+        "Vaultborn Tyrant"
+    };
+    let (mut game, target) = if vintage {
+        let mut game = ready_v1(actor);
+        let host = vintage_artifact_host_v1(
+            &mut game,
+            actor,
+            if same { equal_model } else { "Gurmag Angler" },
+            same,
+        );
+        (game, host)
+    } else {
+        vaultborn_token_v1(actor, actor)
+    };
+    let donor_link = live_link_v1(&game, target);
+    let born = capture(&game, target).unwrap();
     assert!(born.mods.added_artifact);
     let before = game.engine.event_history.len();
-    let model = if same {
-        "Vaultborn Tyrant"
-    } else {
-        "Myr Enforcer"
-    };
-    let aegis = equip_borrowed_v1(&mut game, actor, token, model);
+    let model = if same { equal_model } else { "Myr Enforcer" };
+    let aegis = equip_borrowed_v1(&mut game, actor, target, model);
     let exile = before
         + game.engine.event_history[before..]
             .iter()
@@ -43253,8 +43265,8 @@ fn r19o_absorbing_token_v1(same: bool) {
             })
             .expect("the Aegis exile");
     let artifact =
-        |s: &GameState| engine::object_has_type(s, token, crate::card_def::CardType::Artifact);
-    let visible = capture(&game, token).unwrap();
+        |s: &GameState| engine::object_has_type(s, target, crate::card_def::CardType::Artifact);
+    let visible = capture(&game, target).unwrap();
     assert_eq!(born.card_def == visible.card_def, same);
     assert!(!visible.mods.added_artifact);
     assert_eq!(artifact(&game), !same);
@@ -43272,9 +43284,9 @@ fn r19o_absorbing_token_v1(same: bool) {
         "Absorbing Man",
         Zone::Battlefield,
     );
-    r10h_absorbing_turns_v1(&mut game, actor, man, token).unwrap();
+    r10h_absorbing_turns_v1(&mut game, actor, man, target).unwrap();
     let man_link = live_link_v1(&game, man);
-    assert_eq!(token_link, live_link_v1(&game, token));
+    assert_eq!(donor_link, live_link_v1(&game, target));
     let rows: Vec<_> = game
         .engine
         .event_history
@@ -43291,11 +43303,11 @@ fn r19o_absorbing_token_v1(same: bool) {
                     card_def,
                     added_artifact,
                     ..
-                } if *host == man_link && *donor == token_link => {
+                } if *host == man_link && *donor == donor_link => {
                     assert_eq!(*card_def, visible.card_def);
                     assert!(
                         !*added_artifact,
-                        "buried token exception reached an Absorbing Man receipt"
+                        "buried donor exception reached an Absorbing Man receipt"
                     );
                     Some(at)
                 }
@@ -43314,14 +43326,15 @@ fn r19o_absorbing_token_v1(same: bool) {
     let removed = captured.as_ref().map_err(Clone::clone).and_then(|s| {
         continued_v1(s, |s| {
             disenchant_aegis_v1(s, actor, aegis);
-            assert_eq!(capture(s, token).unwrap(), born);
+            assert_eq!(capture(s, target).unwrap(), born);
             assert_eq!(capture(s, man).unwrap().mods, exception);
             Ok(())
         })
     });
     let mut wrong = Vec::new();
     for (stage, result) in [("equipped", &captured), ("removed", &removed)] {
-        let label = format!("R19o {stage} same={same}");
+        let round = if vintage { "R19af" } else { "R19o" };
+        let label = format!("{round} {stage} same={same}");
         let add = |s: &GameState| {
             with_history_row_v1(s, *applied, |row| {
                 row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["added_artifact"] =
@@ -43352,12 +43365,22 @@ fn r19o_absorbing_token_v1(same: bool) {
 
 #[test]
 fn flat_v9_round19o_eternal_absorbing_man_takes_the_printed_artifact() {
-    r19o_absorbing_token_v1(false);
+    absorbing_artifact_donor_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19o_eternal_absorbing_man_takes_the_lattice_artifact() {
-    r19o_absorbing_token_v1(true);
+    absorbing_artifact_donor_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round19af_eternal_absorbing_man_takes_the_printed_artifact_over_metamorph() {
+    absorbing_artifact_donor_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round19af_eternal_absorbing_man_takes_the_lattice_artifact_over_metamorph() {
+    absorbing_artifact_donor_v1(true, true);
 }
 
 #[cfg(feature = "popular-202612-fixtures")]
