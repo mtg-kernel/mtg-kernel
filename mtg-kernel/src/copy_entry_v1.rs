@@ -10971,6 +10971,11 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   objects too, and a copy's kept contract reads only a parent row that
 ///   is the parent's announcement or keeps that contract
 ///   (`copy_parent_aim_v1`).
+/// - Round 31d (finding 4): each copy of a printing whose every cast names
+///   one spell has its announcement, its first row after its creation
+///   before anything else is cast, copied or leaves the stack, under its
+///   copier, as a collected copy has; only a copy with no such row before
+///   `before`, its writer stopped, may lack it.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -11015,8 +11020,16 @@ fn spell_takers_v1(
     // position and identity, and the aim its parent had as it was made
     // (`copy_parent_aim_v1`). Round 31b,c (rulings 3062-3075, review of
     // 06fad1f02, findings 2 and 3): with the copy at its stack incarnation.
-    let mut spell_copies: Vec<(usize, StackItemId, (ObjectId, u32), Option<(ObjectId, u32)>)> =
-        Vec::new();
+    // Round 31d (finding 4): and its copier as its writer made it
+    // (`copy_creation_v1`).
+    #[allow(clippy::type_complexity)]
+    let mut spell_copies: Vec<(
+        usize,
+        StackItemId,
+        (ObjectId, u32),
+        Option<(ObjectId, u32)>,
+        PlayerId,
+    )> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -11120,6 +11133,7 @@ fn spell_takers_v1(
                         identity,
                         (spell, generation),
                         copy_parent_aim_v1(state, origin, position),
+                        controller,
                     ));
                 }
             }
@@ -11382,7 +11396,7 @@ fn spell_takers_v1(
                 .any(|(_, identity, ..)| identity == targeting_stack_item) =>
             {
                 let aim = (*target, *target_zone_change_count);
-                for &(created, identity, incarnation, parent_aim) in &spell_copies {
+                for &(created, identity, incarnation, parent_aim, _) in &spell_copies {
                     if identity != *targeting_stack_item {
                         continue;
                     }
@@ -11519,6 +11533,39 @@ fn spell_takers_v1(
             });
         if !announced {
             return None;
+        }
+    }
+    // Round 31d (rulings 3062-3075, review of 06fad1f02, finding 4): each
+    // copy of such a printing (`spell_copies`) has its announcement, read
+    // or not, as a collected copy has (round 27f, and its copier, round
+    // 22b): its writer makes it under its copier and logs its one target's
+    // row under that player before anything else is cast, copied or leaves
+    // the stack (`standard_spell_copy`, which sets the copy's controller
+    // before logging; `engine::finish_spell_copy_targets`), so control of it
+    // cannot change first. Its first row after its creation, before any such
+    // row, names its copier as `copy_creation_v1` binds it, and a later run,
+    // after such a row, never stands for it: it is a retarget (above). Only
+    // a copy with no such row before `before` may lack it, as when its
+    // writer stopped at a crossed meter, which logs no row. Read by
+    // position: no identity implies a time.
+    for &(created, identity, _, _, copier) in &spell_copies {
+        let first = (created + 1..before).find(|&at| {
+            stack_changing_v1(history.get(at))
+                || matches!(
+                    history.get(at),
+                    Some(CommittedEvent::Targeted {
+                        targeting_stack_item,
+                        ..
+                    }) if *targeting_stack_item == identity
+                )
+        });
+        match first.and_then(|at| history.get(at)) {
+            None => {}
+            Some(CommittedEvent::Targeted {
+                targeting_controller,
+                ..
+            }) if *targeting_controller == copier => {}
+            Some(_) => return None,
         }
     }
     // Whether the copy created at the row `q` is still on the stack at the
