@@ -3768,6 +3768,90 @@ fn reanimated_metamorph_copies_an_uncovered_prototype_only_from_the_prototyped_g
     refuse_substituted_model(&state, full);
 }
 
+/// The first Aegis has already returned the borrowed creature. Later
+/// changes to that card must not change Phyrexian Metamorph's model.
+fn returned_aegis_card(printing: &str) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let (mut state, host) = prototyped_golem();
+    let card = put(&mut state, P0, printing, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, card);
+    equip(&mut state, aegis, host);
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    assert_form(&state, copy, printing, true, "at entry");
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the first Aegis left");
+    assert_form(&state, card, printing, true, "returned from exile");
+    (state, host, card, copy)
+}
+
+#[test]
+fn the_returned_card_can_wear_saheeli_and_a_second_aegis_in_either_order() {
+    for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
+        for newer in [Newer::Saheeli, Newer::Aegis] {
+            let (state, host, card, copy) = returned_aegis_card(printing);
+            let TwoCopies { state, who, .. } = two_copies((state, card), newer);
+            let restored = resume_copy_game(&state);
+            assert_eq!(identity(&restored, card), who);
+            assert_eq!(stored_form(&restored, card), stored_form(&state, card));
+            assert_prototyped_golem(&restored, host, "after reload");
+            assert_form(&restored, copy, printing, true, "after reload");
+        }
+    }
+}
+
+#[test]
+fn the_returned_card_can_keep_curies_copy_beneath_saheelis() {
+    let (mut state, host, card, copy) = returned_aegis_card("Myr Enforcer");
+    let curie = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, curie);
+    equip(&mut state, aegis, card);
+    let strix = put(&mut state, P0, "Baleful Strix", Zone::Battlefield);
+    activate_curie_ability_exiling(&mut state, card, strix);
+    settled(&mut state);
+    assert_form(&state, card, "Baleful Strix", true, "over the second Aegis");
+    let _ = resume_copy_game(&state);
+    disenchant(&mut state, aegis);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let saheeli = cast_saheeli(&mut state);
+    copy_angler(&mut state, saheeli, card, angler);
+    let restored = resume_copy_game(&state);
+    assert_form(&restored, card, "Gurmag Angler", true, "after reload");
+    assert_prototyped_golem(&restored, host, "after reload");
+    assert_form(&restored, copy, "Myr Enforcer", true, "after reload");
+}
+
+#[test]
+fn a_returned_enforcer_that_only_later_copies_a_golem_cannot_supply_that_golem() {
+    let (mut state, host) = prototyped_golem();
+    let card = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, card);
+    equip_aegis(&mut state, aegis, host, card);
+    let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let copy = reanimated_metamorph_copying(&mut state, full);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the first Aegis left");
+    let saheeli = cast_saheeli(&mut state);
+    saheeli_copies(&mut state, saheeli, card, full);
+    assert_form(
+        &state,
+        card,
+        "Boulderbranch Golem",
+        true,
+        "only after entry",
+    );
+    let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+    let second = aegis_exiling(&mut state, strix);
+    equip(&mut state, second, card);
+    assert_form(&state, card, "Baleful Strix", true, "under both copies");
+    assert_form(
+        &state,
+        copy,
+        "Boulderbranch Golem",
+        true,
+        "Metamorph's model",
+    );
+    refuse_substituted_model(&state, host);
+}
+
 /// P1 can take the card out of exile with Karn. On P0's next turn,
 /// Shock supplies a later target of the same permanent. Two damage lets
 /// even the original 3/3 live when the Aegis leaves.
