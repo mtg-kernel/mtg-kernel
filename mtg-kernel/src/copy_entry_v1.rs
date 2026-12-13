@@ -2675,13 +2675,33 @@ fn overwriting_definition_at_v1(
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
 }
 
-/// An announcement bounds the possible timing. Use the last one in the
-/// window because an unrelated earlier target can predate the equipment.
-fn aegis_target_in_v1(history: &[CommittedEvent], link: ObjectLinkV4) -> Option<usize> {
+/// Find the last possible activation or trigger, skipping newer spells
+/// and abilities whose own receipts identify a different operation.
+/// Both ordinary equip and the Skydiver trigger have finished before the
+/// borrowed form can be captured. Neither has a separate publication.
+fn aegis_target_in_v1(
+    state: &GameState,
+    history: &[CommittedEvent],
+    link: ObjectLinkV4,
+) -> Option<usize> {
     history.iter().rposition(|event| {
-        matches!(event, CommittedEvent::Targeted {
-            target, target_zone_change_count, ..
-        } if *target == link.object && *target_zone_change_count == link.zone_change_count)
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        *target == link.object
+            && *target_zone_change_count == link.zone_change_count
+            && stack_item_in_bounds(state, *targeting_stack_item, None)
+            && !state.engine.event_history.iter().any(|row| {
+                event_uses_stack_item(row, *targeting_stack_item, true)
+                    || matches!(row, CommittedEvent::BanishingPublishedV1 { item }
+                        if item.v4.stack_item_id == *targeting_stack_item)
+            })
     })
 }
 
@@ -2781,7 +2801,31 @@ fn aegis_borrow_at_v1(
         let Some(prior) = generation.checked_sub(1) else {
             return false;
         };
+        // A Banishing Light receipt survives the return of its card.
+        // Older saves could use the link only if this very incarnation
+        // subsequently became the Equipment.
+        let banishing = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::BanishingLinkInstalledV1])
+            .find_map(|(_, event)| match event {
+                CommittedEvent::BanishingLinkInstalledV1 {
+                    record,
+                    exile_history_index,
+                    ..
+                } if *exile_history_index == i as u64
+                    && record.exiled == *object
+                    && record.exiled_zone_change_count == generation =>
+                {
+                    Some(ObjectLinkV4 {
+                        object: record.source.source,
+                        zone_change_count: record.source.zone_change_count,
+                    })
+                }
+                _ => None,
+            });
         let chosen = aegis_target_in_v1(
+            state,
             &history[..i],
             ObjectLinkV4 {
                 object: *object,
@@ -2795,7 +2839,7 @@ fn aegis_borrow_at_v1(
             matches!(row, CommittedEvent::ZoneChange { object: moved, .. } if moved == object)
         }).map_or(at, |offset| start + offset);
         let window = &history[start..end];
-        let equipped = aegis_target_in_v1(window, donor).is_some();
+        let equipped = aegis_target_in_v1(state, window, donor).is_some();
         if !equipped && !link_had_name(state, donor, crate::eternal_cube_c8c_v1::THIEVING_SKYDIVER)
         {
             return false;
@@ -2809,14 +2853,20 @@ fn aegis_borrow_at_v1(
                 if !present(i) {
                     return false;
                 }
-                let targeted = *from == Zone::Battlefield && chosen.is_some_and(present);
-                if !targeted && !previous_exile_ability_v1(state, link, *from) {
-                    return false;
+                if let Some(exiler) = banishing {
+                    if exiler != link {
+                        return false;
+                    }
+                } else {
+                    let targeted = *from == Zone::Battlefield && chosen.is_some_and(present);
+                    if !targeted && !previous_exile_ability_v1(state, link, *from) {
+                        return false;
+                    }
                 }
                 // A kicked Skydiver attaches the targeted Equipment to
                 // itself. This choice never targets the host.
                 equipped
-                    || aegis_target_in_v1(window, link).is_some_and(|offset| {
+                    || aegis_target_in_v1(state, window, link).is_some_and(|offset| {
                         zone_and_zcc_before(state, donor.object, start + offset)
                             == Some((Zone::Battlefield, donor.zone_change_count))
                     })
