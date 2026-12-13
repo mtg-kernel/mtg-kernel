@@ -41096,6 +41096,13 @@ fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   Refused with the Counterspell's announcement and its copy's both naming
 ///   the actor's Misdirection, cast after it: a frozen announcement
 ///   impossible when it was written.
+/// - `CopiedCommandeerRetakes` (finding 2): round 29b's game, the actor's
+///   Lutri copy of its Commandeer announced once, at the opponent's
+///   Commandeer, which it then retargets. Refused with a second
+///   announcement of the copy, at Brainstorm, its parent's aim, and an
+///   unrelated row inserted just before its genuine one, every later record
+///   of a row's place kept (`with_rows_spliced_v1`): the copy's writer logs
+///   one announcement.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -41350,6 +41357,60 @@ fn r33_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                     (copy_announced, at_misdirection(copy_announced)),
                 ],
             );
+        }
+        // Round 33b (finding 2): round 29b's game, the actor's Lutri copy of
+        // its Commandeer announced once, at the opponent's Commandeer.
+        R23PlayV1::CopiedCommandeerRetakes => {
+            let (_, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+            let (_, taken, taken_identity, taken_generation) =
+                r13d_cast_v1(&game, opponent, "Commandeer");
+            let (original_cast, original, original_identity, original_generation) =
+                r13d_cast_v1(&game, actor, "Commandeer");
+            let made = copies_of((original, original_generation));
+            let &[(created, _, copy_identity)] = made.as_slice() else {
+                panic!("Lutri's copy of the actor's Commandeer: {made:?}")
+            };
+            let copy_rows = rows_of(copy_identity, created);
+            let &[announced] = copy_rows.as_slice() else {
+                panic!("the copy's one target row: {copy_rows:?}")
+            };
+            assert!(
+                rows_of(original_identity, original_cast - 2) == [original_cast - 1]
+                    && names(original_cast - 1, (lower, lower_generation), actor)
+                    && original_cast < created
+                    && next_changing(created).is_none_or(|next| announced < next)
+                    && names(announced, (taken, taken_generation), actor)
+                    && rows_of(taken_identity, created).len() == 1,
+                "the actor's Commandeer announced at its Brainstorm, then its Lutri copy, \
+                 announced once under the actor at the opponent's Commandeer, which it retargets \
+                 once"
+            );
+            // A second announcement of the copy, at Brainstorm, which its
+            // parent names, and an unrelated row, both just before its
+            // genuine one, every later record of a row's place kept
+            // (`with_rows_spliced_v1`).
+            let twice = serde_json::to_value(CommittedEvent::Targeted {
+                target: lower,
+                target_zone_change_count: lower_generation,
+                targeting_stack_item: copy_identity,
+                targeting_controller: actor,
+            })
+            .unwrap();
+            let spacer = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+            let rows = vec![twice, spacer];
+            let inserted =
+                move |state: &GameState| with_rows_spliced_v1(state, announced, 0, &rows);
+            let again = inserted.clone();
+            let row = "the Lutri copy announced first at Brainstorm, its parent's aim, then an \
+                       unrelated row, both before its genuine announcement at the opponent's \
+                       Commandeer";
+            edits.push((row, Box::new(inserted)));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    with_rows_spliced_v1(&again(state), announced, 2, &[])
+                }),
+            ));
         }
         _ => unreachable!(
             "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1, \
@@ -42607,6 +42668,36 @@ fn flat_v9_round33a_eternal_chandra_copy_keeps_frozen_aim_after_decree_targets_r
          actor's second Ritual, copied as cast by its Chandra, retargeted by the actor's \
          Misdirection and countered with that Ritual before the copy, which keeps the Ritual, \
          gone",
+    );
+}
+
+/// Round 33b of PR #1173 (rulings 3303-3315, review of 87f316456, finding
+/// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::CopiedCommandeerRetakes` (`r33_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round33b_eternal_copied_commandeer_announces_once_after_sprite_targets_ritual() {
+    r33_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::CopiedCommandeerRetakes,
+        "R33b the opponent's Sprite aimed at Dark Ritual, then the actor's Lutri copy of its \
+         Commandeer, announced once at the opponent's Commandeer, which it retargets",
+    );
+}
+
+/// Round 33b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round33b_eternal_copied_commandeer_announces_once_after_decree_targets_ritual() {
+    r33_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::CopiedCommandeerRetakes,
+        "R33b the opponent's cycled Decree aimed at Dark Ritual, then the actor's Lutri copy of \
+         its Commandeer, announced once at the opponent's Commandeer, which it retargets",
     );
 }
 
