@@ -10988,6 +10988,18 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   before anything else is cast, copied or leaves the stack, under its
 ///   copier, as a collected copy has; only a copy with no such row before
 ///   `before`, its writer stopped, may lack it.
+/// - Round 32a (rulings 3212-3227, review of 973fa2c76, finding 1): a
+///   concealed publication is affirmative evidence of a face-down spell,
+///   never a Commandeer, in an unread target's pass too
+///   (`control_taker_identity_before_v1`).
+/// - Round 32b-d (findings 2 to 4): no row of such a copy names the copy
+///   itself, its announcement included, and no crime names it, as no copy
+///   commits one. Each copy's own incarnation, a collected copy's and such
+///   a copy's, is followed to its own move or cessation (`observed`), under
+///   a player that could control it there, and each spell alive on the
+///   stack such a copy's row names is read as a collected copy's is. A
+///   copy's row imputes no crime, and a cessation with no retained arena
+///   object no controller.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -11412,6 +11424,16 @@ fn spell_takers_v1(
                     if identity != *targeting_stack_item {
                         continue;
                     }
+                    // Round 32b (rulings 3212-3227, review of 973fa2c76,
+                    // finding 2): no row names its own copy, its
+                    // announcement included: the copy's writer chooses its
+                    // targets before the copy is on the stack, and a
+                    // retarget never names the spell it changes
+                    // (`engine::retarget_spell_targets_v1`), as no collected
+                    // spell's row does (round 25c).
+                    if aim.0 == incarnation.0 {
+                        return None;
+                    }
                     let announcement = created < i
                         && !(created + 1..i).any(|at| {
                             stack_changing_v1(history.get(at))
@@ -11433,6 +11455,30 @@ fn spell_takers_v1(
                         later.push((incarnation, i, exit, *targeting_controller));
                     }
                 }
+                // Round 32d (finding 4): each spell alive on the stack such a
+                // row names is read as a collected copy's is (`observed`,
+                // round 29b); a kept contract naming one gone is not read
+                // so. The copy logs no crime, so its row is no evidence of
+                // that spell's controller (`unread_controllers` reads only
+                // `writers`' runs so).
+                if stack_incarnation_live_v1(state, aim, i) && !observed.contains(&aim) {
+                    observed.push(aim);
+                }
+            }
+            // Round 32c (finding 3): no copy commits a crime: the writer
+            // logs one only for a cast (`engine::log_final_targeting_events`,
+            // `!item.is_copy`, the one caller of `event::log_crime`). A crime
+            // naming the identity of a copy of such a printing is no
+            // writer's, wherever it stands, as a collected copy's is not
+            // (round 25c).
+            Some(CommittedEvent::CrimeCommitted {
+                targeting_stack_item,
+                ..
+            }) if spell_copies
+                .iter()
+                .any(|(_, identity, ..)| identity == targeting_stack_item) =>
+            {
+                return None;
             }
             Some(CommittedEvent::Targeted {
                 target,
@@ -12060,15 +12106,27 @@ fn spell_takers_v1(
     // each collected cast's own incarnation, and each spell observer's, so
     // that one nothing reads or names is followed to its own departure as
     // well, under a player that could control it then: its caster, unless a
-    // Commandeer's resolution passed it, which a row naming it shows. A
-    // copy's cessation records no controller; the aimed spell is read below.
+    // Commandeer's resolution passed it, which a row naming it shows. The
+    // aimed spell is read below.
+    //
+    // Round 32d (rulings 3212-3227, review of 973fa2c76, finding 4): and
+    // each copy's own incarnation, a collected copy's and each copy of a
+    // printing whose every cast names one spell (`spell_copies`), followed
+    // from its creation under its copier to its own move or cessation. Its
+    // cessation is under its arena object's controller when that object is
+    // still the ceased copy, which must be possible there; with no such
+    // object it imputes none, and the copy's own rows impute no crime.
     for incarnation in (1..spells.len())
-        .filter(|&k| !spells[k].copy)
         .map(|k| (spells[k].spell, spells[k].generation))
         .chain(
             spell_observers
                 .iter()
                 .map(|&(_, _, incarnation, _)| incarnation),
+        )
+        .chain(
+            spell_copies
+                .iter()
+                .map(|&(_, _, incarnation, _, _)| incarnation),
         )
     {
         if !observed.contains(&incarnation) {
