@@ -6044,6 +6044,47 @@ pub(crate) fn aegis_attached(
         });
 }
 
+/// The printed attachment trigger is linked to the Aegis's own entry
+/// ability (607.2a, 607.5). Another ability on the same incarnation, such
+/// as Agatha's Soul Cauldron, can set the same exiled_by marker. Check the
+/// actual exile record when offering, displaying and answering the choice.
+/// Once the copy starts, it lasts for the attachment even if the card moves.
+pub(crate) fn linked_aegis_copy_candidates(
+    state: &GameState,
+    ctx: &ExecCtx,
+    host: crate::state::ObjectLinkV4,
+    timestamp: u64,
+) -> Vec<EffectObjectBinding> {
+    let Some(source) = ctx.ability_source_contract else {
+        return Vec::new();
+    };
+    if source.zone != Zone::Battlefield
+        || CARD_DEFS
+            .get(usize::from(source.card_def))
+            .is_none_or(|def| def.name != ASSIMILATION_AEGIS)
+    {
+        return Vec::new();
+    }
+    let mut choices = aegis_copy_candidates(state, ctx, host, timestamp);
+    choices.retain(|choice| {
+        let card = state.objects.get(choice.object);
+        // The controller and attachment can have changed since entry.
+        state.engine.linked_exile_records.iter().any(|record| {
+            record.source.source == source.source
+                && record.source.zone == Zone::Battlefield
+                && record.source.zone_change_count == source.zone_change_count
+                && record.source.card_def == source.card_def
+                && record.exiled == choice.object
+                && record.exiled_zone_change_count == choice.expected_zone_change_count
+                && record.exiled_card_def == card.card_def
+                && record.exiled_owner == card.owner
+        })
+    });
+    choices
+}
+
+/// Attachment and card checks shared by the copy operation. The printed
+/// ability selects from linked_aegis_copy_candidates above.
 pub(crate) fn aegis_copy_candidates(
     state: &GameState,
     ctx: &ExecCtx,
@@ -6217,6 +6258,31 @@ pub(crate) struct SavedCopyFormV1 {
     pub(crate) face_index: u8,
     pub(crate) color_mask: u8,
     pub(crate) subtype_ids: Vec<u16>,
+}
+
+/// Ward in observations follows the printing being shown. Saheeli and
+/// Curie save that printing, so they need no extra stored ward amount.
+/// Disguise and separately granted ward are handled by their own effects.
+pub(crate) fn copy_ward_generic(card_def: u16) -> u16 {
+    match CARD_DEFS
+        .get(usize::from(card_def))
+        .and_then(|def| def.ward_cost)
+    {
+        Some(crate::card_def::WardCostDef::Generic(amount)) => u16::from(amount),
+        _ => 0,
+    }
+}
+
+impl AegisCopyV1 {
+    /// Only another Aegis has an explicit stored ward amount.
+    fn take_saved_form(&mut self, form: SavedCopyFormV1, stored_ward: Option<u16>) {
+        self.card_def = form.card_def;
+        self.name = form.name;
+        self.face_index = form.face_index;
+        self.color_mask = form.color_mask;
+        self.subtype_ids = form.subtype_ids;
+        self.ward_generic = stored_ward.unwrap_or_else(|| copy_ward_generic(self.card_def));
+    }
 }
 
 /// Whether an Assimilation Aegis copy of `host` was applied after any
@@ -6408,11 +6474,7 @@ pub(crate) fn temporary_copy_takes(
     }) else {
         return Err(form);
     };
-    copy.card_def = form.card_def;
-    copy.name = form.name;
-    copy.face_index = form.face_index;
-    copy.color_mask = form.color_mask;
-    copy.subtype_ids = form.subtype_ids;
+    copy.take_saved_form(form, None);
     Ok(())
 }
 
@@ -6450,11 +6512,7 @@ pub(crate) fn aegis_copy_above_saheeli_takes(
         .iter_mut()
         .find(|copy| copy.host == (host.object, host.zone_change_count) && !copy.beneath_saheeli_v1)
     {
-        above.card_def = form.card_def;
-        above.name = form.name;
-        above.face_index = form.face_index;
-        above.color_mask = form.color_mask;
-        above.subtype_ids = form.subtype_ids;
+        above.take_saved_form(form, None);
     }
 }
 
@@ -6507,19 +6565,14 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
         }
         form => form,
     };
-    // Ward and the copied Nightmare component are saved by Aegis copies
-    // only, so they pass between Aegis copies and the creature as before.
+    // Ward travels with the saved form. Only Aegis saves the limited
+    // catalog's copied Nightmare component, which follows the Aegis chain.
     if let Some(at) = later {
         if let Some(standard) = state.standard_v1.as_mut() {
             let later = &mut standard.aegis_copies[at];
             if let Some(form) = form {
-                later.card_def = form.card_def;
-                later.name = form.name;
-                later.face_index = form.face_index;
-                later.color_mask = form.color_mask;
-                later.subtype_ids = form.subtype_ids;
+                later.take_saved_form(form, Some(record.ward_generic));
             }
-            later.ward_generic = record.ward_generic;
             later.copied_nightmare_v1 = record.copied_nightmare_v1;
         }
         return;
@@ -6538,9 +6591,9 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
         live.v4.face_index = form.face_index;
         live.v4.effective_color_mask = form.color_mask;
         live.v4.effective_subtype_ids = form.subtype_ids;
+        live.v4.ward_generic = record.ward_generic;
     }
     let prior_nightmare = live.v4.copied_nightmare_v1;
-    live.v4.ward_generic = record.ward_generic;
     live.v4.copied_nightmare_v1 = record.copied_nightmare_v1;
     if record_layer {
         crate::effect::harvester_v1::record_layer(state, record.host.0, prior_nightmare);
