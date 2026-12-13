@@ -16611,6 +16611,23 @@ enum R18aReturnV1 {
     /// Commandeer leaves the stack with Counterspell still above it, and
     /// Shallow Grave stays the remover's.
     CounteredCommandeer,
+    /// Round 22a of PR #1173 (rulings 2190-2199, review of 51c712437,
+    /// finding 1): in round 16a's counter window only. As
+    /// `CommandeeredGrave`, but with the remover's Commandeer on top the
+    /// other player casts Lightning Bolt aimed at the remover and then its
+    /// prepared Ancestral Recall, Emeritus of Ideation's copy cast from
+    /// exile. Both resolve first, the copy leaving by its own cast identity
+    /// (`PrepareCopyCeasedV1`); the Commandeer then resolves and Shallow
+    /// Grave returns the Sprite under the remover (`r22a_prepared_above_v1`).
+    PreparedAboveCommandeer,
+    /// Round 22b (finding 2): in round 16a's counter window only. As
+    /// `ShallowGrave`, the remover's Shallow Grave cast above the trigger;
+    /// the other player Commandeers it and flashes in Lutri, the Spellchaser,
+    /// whose trigger copies that Commandeer aimed at the original. The copy
+    /// resolves and changes the original's target to the other player's own
+    /// Brainstorm; the original resolves there, and Shallow Grave, still the
+    /// remover's, returns the Sprite (`r22b_lutri_copy_v1`).
+    LutriCopiedCommandeer,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -16821,9 +16838,18 @@ fn r9l_game_from_v1(
         let hollow = put(&mut state, owner, "Hollow One", Zone::Graveyard);
         [welder, stone, hollow]
     });
+    // Round 22a (rulings 2190-2199): and for the Recall cast above a
+    // Commandeer in round 16a's counter window.
     let emeritus = matches!(
         route,
-        R9lRouteV1::Prepared | R9lRouteV1::SpriteBelow(true) | R9lRouteV1::SpriteAnswered(..)
+        R9lRouteV1::Prepared
+            | R9lRouteV1::SpriteBelow(true)
+            | R9lRouteV1::SpriteAnswered(..)
+            | R9lRouteV1::RemovedAfterTarget(
+                _,
+                R15lRemovalV1::ReturnedSprite(R18aReturnV1::PreparedAboveCommandeer),
+                _
+            )
     )
     .then(|| put(&mut state, caster, "Emeritus of Ideation", Zone::Hand));
     // Round 13e: the owner's Gurmag Angler, which the caster's Lightning
@@ -22124,8 +22150,10 @@ fn r15l_removal_v1(
                     | R18aReturnV1::RecommandeeredKeeping
                     | R18aReturnV1::RecommandeeredRetargeting
                     | R18aReturnV1::CounteredCommandeer
+                    | R18aReturnV1::PreparedAboveCommandeer
+                    | R18aReturnV1::LutriCopiedCommandeer
             ) {
-                unreachable!("rounds 19c to 21c: in round 16a's counter window only")
+                unreachable!("rounds 19c to 22b: in round 16a's counter window only")
             }
             if how == R18aReturnV1::BoltedNecromancy {
                 r19a_bolt_v1(game, player, &trigger_waits);
@@ -22317,7 +22345,9 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::CommandeerTransferredReanimate
         | R18aReturnV1::RecommandeeredKeeping
         | R18aReturnV1::RecommandeeredRetargeting
-        | R18aReturnV1::CounteredCommandeer => {}
+        | R18aReturnV1::CounteredCommandeer
+        | R18aReturnV1::PreparedAboveCommandeer
+        | R18aReturnV1::LutriCopiedCommandeer => {}
     }
 }
 
@@ -22468,7 +22498,9 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         | R18aReturnV1::CommandeerTransferredReanimate
         | R18aReturnV1::RecommandeeredKeeping
         | R18aReturnV1::RecommandeeredRetargeting
-        | R18aReturnV1::CounteredCommandeer => remover,
+        | R18aReturnV1::CounteredCommandeer
+        | R18aReturnV1::PreparedAboveCommandeer
+        | R18aReturnV1::LutriCopiedCommandeer => remover,
     }
 }
 
@@ -22633,7 +22665,229 @@ fn r18a_returner_v1(
             r21b_recommandeer_v1(game, (remover, how), grave);
             grave
         }
+        // Round 22a (rulings 2190-2199): as the Commandeered Shallow Grave,
+        // the other player's, at its own priority, which comes first.
+        R18aReturnV1::PreparedAboveCommandeer => {
+            let caster = remover.opponent();
+            let grave = put(game, caster, "Shallow Grave", Zone::Hand);
+            add_mana_v1(game, caster, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            cast_v1(game, grave, &[]);
+            r22a_prepared_above_v1(game, remover, grave);
+            grave
+        }
+        // Round 22b: the remover's Shallow Grave at its own priority.
+        R18aReturnV1::LutriCopiedCommandeer => {
+            let grave = put(game, remover, "Shallow Grave", Zone::Hand);
+            add_mana_v1(game, remover, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            cast_v1(game, grave, &[]);
+            r22b_lutri_copy_v1(game, remover, grave);
+            grave
+        }
     }
+}
+
+/// Round 22a of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 1): as `r19d_commandeer_v1`, with the other player's Shallow Grave
+/// `grave` just cast above the counter's trigger, `remover` casts Commandeer
+/// aimed at it at its own priority, paid with mana. At the other player's
+/// priority with that Commandeer on top, the other player casts Lightning
+/// Bolt aimed at `remover` and then, holding priority, its prepared
+/// Ancestral Recall, Emeritus of Ideation's copy waiting in exile, aimed at
+/// itself. The copy resolves first and leaves by its own cast identity
+/// (`PrepareCopyCeasedV1`), then the Bolt, then the Commandeer. Plays on
+/// until the Commandeer has resolved into its graveyard, Shallow Grave on
+/// top again under `remover`.
+fn r22a_prepared_above_v1(game: &mut GameState, remover: PlayerId, grave: ObjectId) {
+    let other = remover.opponent();
+    let on_top = |state: &GameState, source: ObjectId| {
+        state.stack.last().is_some_and(|item| {
+            item.source == source && item.kind == crate::state::StackItemKind::Spell
+        })
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                && on_top(state, grave)
+        },
+        |_, _| None,
+    );
+    let commandeer = put(game, remover, "Commandeer", Zone::Hand);
+    add_mana_v1(game, remover, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+    cast_v1(game, commandeer, &[Target::Object(grave)]);
+    // Paid with mana, not by exiling two blue cards.
+    if let Decision::ChooseCastMode { .. } = next_v1(game) {
+        act_v1(
+            game,
+            Action::ChooseCastMode(crate::engine::CastMode::Normal),
+        );
+    }
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == other)
+                && on_top(state, commandeer)
+        },
+        |_, _| None,
+    );
+    let copy = game
+        .exile
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Ancestral Recall")
+        .expect("the prepared Ancestral Recall waiting in exile");
+    let bolt = put(game, other, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(game, other, &[(ManaColor::R, 1)]);
+    cast_v1(game, bolt, &[Target::Player(remover)]);
+    add_mana_v1(game, other, &[(ManaColor::U, 1)]);
+    cast_v1(game, copy, &[Target::Player(other)]);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && on_top(state, grave)
+                && state.objects.get(commandeer).zone == Zone::Graveyard
+        },
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(bolt).zone, Zone::Graveyard);
+    assert!(
+        !game.stack.iter().any(|item| item.source == copy),
+        "the prepared copy left the stack"
+    );
+    assert_eq!(
+        game.stack.last().map(|item| item.controller),
+        Some(remover),
+        "Shallow Grave is the remover's now"
+    );
+    assert_eq!(game.objects.get(grave).owner, other);
+}
+
+/// Round 22b of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 2): with `remover`'s Shallow Grave `grave` just cast above the counter's
+/// trigger, plays on to the other player's priority with it on top. That
+/// player casts Commandeer aimed at it, paid with mana, and holding priority
+/// casts Lutri, the Spellchaser, with its flash. Lutri resolves and enters;
+/// its trigger, aimed at that Commandeer, copies it, and of the copy's
+/// targets the engine offers (`eternal_cube_c4a_v1`, `LutriCopyStepV1`) the
+/// other player picks the original Commandeer, the option found by playing
+/// each on a clone. The copy resolves: its controller already controls the
+/// original (`engine::gain_control_of_spell_v1`), and offered the original's
+/// target again (`stage_retarget_slot`) picks Brainstorm
+/// (`R15L_SECOND_BELOW_V1`), its own spell; the copy then ceases
+/// (`SpellCopyCeasedV1`). The original resolves on Brainstorm. Plays on until
+/// it has left the stack, Shallow Grave on top again under `remover` and
+/// Brainstorm still the other player's.
+fn r22b_lutri_copy_v1(game: &mut GameState, remover: PlayerId, grave: ObjectId) {
+    let other = remover.opponent();
+    let lower = game
+        .stack
+        .iter()
+        .map(|item| item.source)
+        .find(|&source| game.objects.get(source).name == R15L_SECOND_BELOW_V1)
+        .expect("Brainstorm on the stack");
+    let on_top = |state: &GameState, source: ObjectId| {
+        state.stack.last().is_some_and(|item| {
+            item.source == source && item.kind == crate::state::StackItemKind::Spell
+        })
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == other)
+                && on_top(state, grave)
+        },
+        |_, _| None,
+    );
+    let commandeer = put(game, other, "Commandeer", Zone::Hand);
+    add_mana_v1(game, other, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+    cast_v1(game, commandeer, &[Target::Object(grave)]);
+    // Paid with mana, not by exiling two blue cards.
+    if let Decision::ChooseCastMode { .. } = next_v1(game) {
+        act_v1(
+            game,
+            Action::ChooseCastMode(crate::engine::CastMode::Normal),
+        );
+    }
+    let lutri = put(game, other, "Lutri, the Spellchaser", Zone::Hand);
+    add_mana_v1(game, other, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+    cast_v1(game, lutri, &[]);
+    // The copy on top, aimed at the original Commandeer.
+    let aimed_copy = |state: &GameState| {
+        state.stack.last().is_some_and(|item| {
+            item.is_copy
+                && item.kind == crate::state::StackItemKind::Spell
+                && item.targets == [Target::Object(commandeer)]
+        })
+    };
+    let copied = std::cell::Cell::new(false);
+    let retargeted = std::cell::Cell::new(false);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && on_top(state, grave)
+                && state.objects.get(commandeer).zone == Zone::Graveyard
+        },
+        |state, decision| match decision {
+            Decision::ChooseTargets {
+                spell: chooser,
+                legal_targets,
+                ..
+            } if *chooser == lutri && legal_targets.contains(&Target::Object(commandeer)) => {
+                Some(Action::ChooseTarget(Target::Object(commandeer)))
+            }
+            Decision::ChooseEffectOption { option_count, .. } => {
+                let option = (0..*option_count)
+                    .find(|&option| {
+                        let mut probe = state.clone();
+                        engine::step(&mut probe, Action::ChooseEffectOption(option)).is_ok()
+                            && !matches!(
+                                engine::advance_until_decision(&mut probe),
+                                Decision::Halted { .. }
+                            )
+                            && aimed_copy(&probe)
+                    })
+                    .expect("an option copying the Commandeer aimed at the original");
+                copied.set(true);
+                Some(Action::ChooseEffectOption(option))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(lower)) =>
+            {
+                retargeted.set(true);
+                Some(Action::ChooseEffectTarget(Target::Object(lower)))
+            }
+            _ => None,
+        },
+    );
+    assert!(
+        copied.get(),
+        "Lutri's copy of the Commandeer, aimed at the original"
+    );
+    assert!(
+        retargeted.get(),
+        "the copy changed the original's target to Brainstorm"
+    );
+    assert_eq!(game.objects.get(lutri).zone, Zone::Battlefield);
+    assert!(
+        !game.stack.iter().any(|item| item.is_copy),
+        "the copy ceased"
+    );
+    assert_eq!(
+        game.stack.last().map(|item| item.controller),
+        Some(remover),
+        "Shallow Grave is still the remover's"
+    );
+    assert_eq!(
+        game.stack
+            .iter()
+            .find(|item| item.source == lower)
+            .map(|item| item.controller),
+        Some(other),
+        "Brainstorm is still the actor's"
+    );
+    assert_eq!(game.objects.get(grave).owner, remover);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
@@ -23720,6 +23974,214 @@ fn r21b_recommandeer_rows_v1(
     )
 }
 
+/// Round 22a of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 1): the rows `r22a_prepared_above_v1` plays between the remover's
+/// Commandeer's published cast at `from` and its departure at `to`, by
+/// position:
+/// - The Bolt of `other`, the other player (`r19d_spell_rows_v1`).
+/// - The prepared Ancestral Recall: its one published cast by `other` there,
+///   its `SpellCast` next, after the Bolt's; no move of its card off the
+///   stack; and its one cessation by its own cast identity
+///   (`PrepareCopyCeasedV1`), before the Bolt's departure.
+///
+/// Returns the Bolt's cast and departure, and the Recall's cast and
+/// cessation.
+fn r22a_prepared_rows_v1(game: &GameState, other: PlayerId, [from, to]: [usize; 2]) -> [usize; 4] {
+    let history = &game.engine.event_history;
+    let [bolt_cast, bolt_left] = r19d_spell_rows_v1(game, (other, "Lightning Bolt"), [from, to]);
+    let casts: Vec<(usize, ObjectId, crate::ids::StackItemId)> = (from + 1..to)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == other
+                    && game.objects.get(receipt.spell).name == "Ancestral Recall" =>
+            {
+                Some((at, receipt.spell, receipt.stack_item_id))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(recall_cast, recall, identity)] = casts.as_slice() else {
+        panic!("the prepared Recall's one published cast: {casts:?}")
+    };
+    assert!(matches!(
+        history.get(recall_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == recall
+    ));
+    assert!(
+        !(from + 1..to).any(|at| matches!(
+            history.get(at),
+            Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, .. }) if *object == recall
+        )),
+        "no move of the copy's card off the stack"
+    );
+    let ceased: Vec<usize> = (from + 1..to)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id })
+                    if *stack_item_id == identity
+            )
+        })
+        .collect();
+    let &[ceased] = ceased.as_slice() else {
+        panic!("the copy's one cessation: {ceased:?}")
+    };
+    assert!(
+        from + 1 < bolt_cast
+            && bolt_cast + 1 < recall_cast
+            && recall_cast + 1 < ceased
+            && ceased < bolt_left
+    );
+    [bolt_cast, bolt_left, recall_cast, ceased]
+}
+
+/// Round 22b of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 2): the rows `r22b_lutri_copy_v1` plays between `remover`'s Shallow
+/// Grave's published cast at `from` and the Sprite's return at `to`, by
+/// position:
+/// - The other player's Commandeer (`r19d_spell_rows_v1`) and its rows by
+///   its own identity (`r20_marks_v1`): its announcement just before its
+///   publication, naming Shallow Grave `grave` at its stack generation, with
+///   its crime (the remover's spell); then one retarget naming Brainstorm
+///   `lower` at its own, with none (that player's own spell), under that
+///   player.
+/// - Lutri's published cast by that player, its `SpellCast` next, and its
+///   one move there, from the stack onto the battlefield under that player.
+/// - The copy: its one creation there (`SpellCopyCreatedV1`), of the
+///   Commandeer at its stack generation under that player, with a new
+///   identity; the copy's object that player's, with that origin; one target
+///   row by its identity, just after its creation, naming the Commandeer at
+///   its stack generation, and no crime (a copy commits none,
+///   `engine::log_final_targeting_events`); and its one cessation by that
+///   identity (`SpellCopyCeasedV1`).
+/// - In order: the Commandeer's cast, Lutri's cast and entry, the copy's
+///   creation, the retarget, the copy's cessation, the Commandeer's
+///   departure.
+///
+/// Returns the Commandeer's cast and departure, Lutri's cast and entry, the
+/// copy's creation, the retarget row and the copy's cessation.
+fn r22b_lutri_rows_v1(
+    game: &GameState,
+    remover: PlayerId,
+    [(grave, grave_generation), (lower, lower_generation)]: [(ObjectId, u32); 2],
+    [from, to]: [usize; 2],
+) -> [usize; 7] {
+    let history = &game.engine.event_history;
+    let other = remover.opponent();
+    let [cast, left] = r19d_spell_rows_v1(game, (other, "Commandeer"), [from, to]);
+    let Some(CommittedEvent::PublishedCastIdentityV1 {
+        receipt: commandeer,
+    }) = history.get(cast)
+    else {
+        unreachable!("the Commandeer's published cast")
+    };
+    let marks = r20_marks_v1(game, commandeer.stack_item_id, from + 1..to);
+    let retarget = marks
+        .iter()
+        .find(|&&(at, _)| at > cast)
+        .map(|&(at, _)| at)
+        .expect("the Commandeer's retarget");
+    assert_eq!(
+        marks,
+        [
+            (cast - 2, R20MarkV1::Aim(grave, grave_generation, other)),
+            (cast - 1, R20MarkV1::Crime(other)),
+            (retarget, R20MarkV1::Aim(lower, lower_generation, other)),
+        ],
+        "the Commandeer's announcement and its one retarget"
+    );
+    let lutri_casts: Vec<(usize, ObjectId)> = (from + 1..to)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.controller == other
+                    && game.objects.get(receipt.spell).name == "Lutri, the Spellchaser" =>
+            {
+                Some((at, receipt.spell))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(lutri_cast, lutri)] = lutri_casts.as_slice() else {
+        panic!("Lutri's one published cast: {lutri_casts:?}")
+    };
+    assert!(matches!(
+        history.get(lutri_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == lutri
+    ));
+    let [entry] = r9e_moves_v1(game, lutri, from + 1..to)[..] else {
+        panic!("Lutri moved once")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == other
+    ));
+    let creations: Vec<usize> = (from + 1..to)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCreatedV1 { .. })
+            )
+        })
+        .collect();
+    let &[created] = creations.as_slice() else {
+        panic!("one copy created: {creations:?}")
+    };
+    let Some(CommittedEvent::SpellCopyCreatedV1 {
+        copy,
+        stack_item_id: identity,
+        origin,
+    }) = history.get(created)
+    else {
+        unreachable!("the copy's creation")
+    };
+    assert!(
+        origin.parent == commandeer.spell
+            && origin.parent_card_def == game.objects.get(commandeer.spell).card_def
+            && origin.parent_controller == other
+            && origin.parent_stack_zone_change_count == commandeer.stack_zone_change_count
+            && !origin.parent_was_copy,
+        "the copy's origin: {origin:?}"
+    );
+    let card = game.objects.get(*copy);
+    assert!(card.owner == other && card.spell_copy_origin == Some(*origin));
+    assert_ne!(*identity, commandeer.stack_item_id);
+    assert_eq!(
+        r20_marks_v1(game, *identity, from + 1..to),
+        [(
+            created + 1,
+            R20MarkV1::Aim(commandeer.spell, commandeer.stack_zone_change_count, other)
+        )],
+        "the copy's one target row just after its creation, and no crime"
+    );
+    let cessations: Vec<usize> = (from + 1..to)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: ceased, stack_item_id })
+                    if ceased == copy && stack_item_id == identity
+            )
+        })
+        .collect();
+    let &[ceased] = cessations.as_slice() else {
+        panic!("the copy's one cessation: {cessations:?}")
+    };
+    assert!(
+        cast + 1 < lutri_cast
+            && lutri_cast + 1 < entry
+            && entry < created
+            && created + 1 < retarget
+            && retarget < ceased
+            && ceased < left,
+        "the Lutri game's rows in order"
+    );
+    [cast, left, lutri_cast, entry, created, retarget, ceased]
+}
+
 /// Round 21a of PR #1173 (rulings 2054-2063, review of 11fce7756): `state`
 /// with each published cast's recorded cast marker
 /// (`spell_cast_history_index`) naming the row just after it again, as the
@@ -23990,7 +24452,9 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::RedirectedCommandeer
         | R18aReturnV1::RecommandeeredKeeping
         | R18aReturnV1::RecommandeeredRetargeting
-        | R18aReturnV1::CounteredCommandeer => "Shallow Grave",
+        | R18aReturnV1::CounteredCommandeer
+        | R18aReturnV1::PreparedAboveCommandeer
+        | R18aReturnV1::LutriCopiedCommandeer => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
         R18aReturnV1::Reanimate
         | R18aReturnV1::BloodletterReanimate
@@ -24002,7 +24466,8 @@ fn r18a_returned_sprite_rows_v1(
     // Round 19d: a Commandeered Shallow Grave is the other player's cast.
     // Round 20b: a Redirected Commandeer's too. Round 20c: and a
     // Commandeered Reanimate. Round 21a: and a transferred one. Round 21b:
-    // and the Shallow Grave of a retargeting taken Commandeer.
+    // and the Shallow Grave of a retargeting taken Commandeer. Round 22a: and
+    // the one Commandeered below the prepared Recall.
     let caster = if matches!(
         how,
         R18aReturnV1::CommandeeredGrave
@@ -24010,6 +24475,7 @@ fn r18a_returned_sprite_rows_v1(
             | R18aReturnV1::CommandeeredReanimate
             | R18aReturnV1::CommandeerTransferredReanimate
             | R18aReturnV1::RecommandeeredRetargeting
+            | R18aReturnV1::PreparedAboveCommandeer
     ) {
         remover.opponent()
     } else {
@@ -24139,7 +24605,9 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::CommandeerTransferredReanimate
         | R18aReturnV1::RecommandeeredKeeping
         | R18aReturnV1::RecommandeeredRetargeting
-        | R18aReturnV1::CounteredCommandeer => {
+        | R18aReturnV1::CounteredCommandeer
+        | R18aReturnV1::PreparedAboveCommandeer
+        | R18aReturnV1::LutriCopiedCommandeer => {
             let [departed] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning {name} left the stack once")
             };
@@ -24428,8 +24896,10 @@ fn r15l_removal_rows_v1(
                 | R18aReturnV1::CommandeerTransferredReanimate
                 | R18aReturnV1::RecommandeeredKeeping
                 | R18aReturnV1::RecommandeeredRetargeting
-                | R18aReturnV1::CounteredCommandeer => {
-                    unreachable!("rounds 19c to 21c: in round 16a's counter window only")
+                | R18aReturnV1::CounteredCommandeer
+                | R18aReturnV1::PreparedAboveCommandeer
+                | R18aReturnV1::LutriCopiedCommandeer => {
+                    unreachable!("rounds 19c to 22b: in round 16a's counter window only")
                 }
             };
             let expected: Vec<usize> = if how == R18aReturnV1::BoltedNecromancy {
@@ -24602,7 +25072,8 @@ fn r16a_counter_and_removal_v1(
     // Round 20b (rulings 2005-2017): and for a Redirected Commandeer's.
     // Round 20c: and for a Commandeered Reanimate. Round 21a: and for a
     // transferred one. Round 21b: and for a retargeting taken Commandeer's
-    // Shallow Grave.
+    // Shallow Grave. Round 22a: and for the one Commandeered below the
+    // prepared Recall.
     let first = if matches!(
         removal,
         R15lRemovalV1::ReturnedSprite(
@@ -24611,6 +25082,7 @@ fn r16a_counter_and_removal_v1(
                 | R18aReturnV1::CommandeeredReanimate
                 | R18aReturnV1::CommandeerTransferredReanimate
                 | R18aReturnV1::RecommandeeredRetargeting
+                | R18aReturnV1::PreparedAboveCommandeer
         )
     ) {
         player.opponent()
@@ -24823,14 +25295,17 @@ fn r16a_counter_and_removal_v1(
         match how {
             // Round 19d: a Commandeered one records the resolving
             // controller, the remover. Round 20b: likewise either way. Round
-            // 21b: and with a Commandeer taken or countered.
+            // 21b: and with a Commandeer taken or countered. Round 22: and
+            // below the prepared Recall or Lutri's copy.
             R18aReturnV1::ShallowGrave
             | R18aReturnV1::CommandeeredGrave
             | R18aReturnV1::SupersededCommandeer
             | R18aReturnV1::RedirectedCommandeer
             | R18aReturnV1::RecommandeeredKeeping
             | R18aReturnV1::RecommandeeredRetargeting
-            | R18aReturnV1::CounteredCommandeer => {
+            | R18aReturnV1::CounteredCommandeer
+            | R18aReturnV1::PreparedAboveCommandeer
+            | R18aReturnV1::LutriCopiedCommandeer => {
                 assert!(eternal.e7a.shallow_graves.iter().any(|record| {
                     record.source.source == remover
                         && record.controller == player
@@ -27812,8 +28287,10 @@ fn r19a_returned_edits_v1(
         | R18aReturnV1::CommandeerTransferredReanimate
         | R18aReturnV1::RecommandeeredKeeping
         | R18aReturnV1::RecommandeeredRetargeting
-        | R18aReturnV1::CounteredCommandeer => {
-            unreachable!("rounds 19c to 21c: in round 16a's counter window only")
+        | R18aReturnV1::CounteredCommandeer
+        | R18aReturnV1::PreparedAboveCommandeer
+        | R18aReturnV1::LutriCopiedCommandeer => {
+            unreachable!("rounds 19c to 22b: in round 16a's counter window only")
         }
     }
     edits
@@ -28818,6 +29295,27 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   Commandeer's last retarget row with its crime after its departure. Each
 ///   move or field undone again, held. The earlier moves are relabeled by
 ///   the cast marker each shifts.
+/// - Round 22a (rulings 2190-2199, review of 51c712437, finding 1): or the
+///   actor's Commandeered Shallow Grave with the actor's Bolt and prepared
+///   Recall cast above the Commandeer (`r22a_prepared_above_v1`,
+///   `r22a_prepared_rows_v1`): the crossing rows add the Bolt's and the
+///   Recall's casts and `SpellCast` rows and the Bolt's departure, the
+///   Recall's cessation crossing nothing. Refused as for the round 19d
+///   Commandeered Shallow Grave, and with the Bolt's departure alone or the
+///   Recall's cessation moved after the Commandeer's departure, cast markers
+///   aligned; each undone again, held.
+/// - Round 22b (finding 2): or the opponent's Shallow Grave, the actor's
+///   Commandeer of it copied by Lutri, the Spellchaser, the copy aimed at
+///   the original and redirecting it to Brainstorm (`r22b_lutri_copy_v1`,
+///   `r22b_lutri_rows_v1`): the crossing rows add the Commandeer's and
+///   Lutri's casts and `SpellCast` rows, Lutri's entry and the Commandeer's
+///   departure. Refused as for Shallow Grave, and with the copy's creation
+///   replaced by an unrelated row or naming Misdirection as its parent
+///   printing, its target row naming Brainstorm or the Commandeer's next
+///   stack generation or moved before its creation, its cessation naming
+///   the Commandeer's identity, the Commandeer's retarget row under the
+///   opponent or moved after the copy's cessation, and its departure under
+///   the opponent; each field or move undone again, held.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -29239,6 +29737,64 @@ fn counter_response_verdicts_v1(
                     expected.extend([faerie_entry, returner_row, removed]);
                     expected
                 }
+                // Round 22a (rulings 2190-2199, review of 51c712437, finding
+                // 1): as the Commandeered Shallow Grave, with the Bolt's and
+                // the prepared Recall's casts and `SpellCast` rows above the
+                // Commandeer and the Bolt's departure; the Recall's cessation
+                // crosses nothing.
+                R18aReturnV1::PreparedAboveCommandeer => {
+                    let [commandeer_cast, _, _, commandeer_left] = r19d_commandeer_rows_v1(
+                        &game,
+                        opponent,
+                        r19d_grave_v1(&game, returner_cast),
+                        [returner_cast, faerie_entry],
+                    );
+                    let [bolt_cast, bolt_left, recall_cast, _] =
+                        r22a_prepared_rows_v1(&game, actor, [commandeer_cast, commandeer_left]);
+                    vec![
+                        returner_cast,
+                        returner_cast + 1,
+                        commandeer_cast,
+                        commandeer_cast + 1,
+                        bolt_cast,
+                        bolt_cast + 1,
+                        recall_cast,
+                        recall_cast + 1,
+                        bolt_left,
+                        commandeer_left,
+                        faerie_entry,
+                        returner_row,
+                        removed,
+                    ]
+                }
+                // Round 22b (finding 2): the Commandeer's and Lutri's casts
+                // and `SpellCast` rows, Lutri's entry and the Commandeer's
+                // departure; the copy's creation, target row and cessation
+                // cross nothing.
+                R18aReturnV1::LutriCopiedCommandeer => {
+                    let [cast, left, lutri_cast, lutri_entry, ..] = r22b_lutri_rows_v1(
+                        &game,
+                        opponent,
+                        [
+                            r19d_grave_v1(&game, returner_cast),
+                            (lower, lower_generation),
+                        ],
+                        [returner_cast, faerie_entry],
+                    );
+                    vec![
+                        returner_cast,
+                        returner_cast + 1,
+                        cast,
+                        cast + 1,
+                        lutri_cast,
+                        lutri_cast + 1,
+                        lutri_entry,
+                        left,
+                        faerie_entry,
+                        returner_row,
+                        removed,
+                    ]
+                }
             };
             assert_eq!(
                 crossing, expected,
@@ -29402,10 +29958,13 @@ fn counter_response_verdicts_v1(
         changed
     };
     // Round 19d: the Commandeer's cast, its target row and its departure.
-    // Round 20c: aimed at the Commandeered Reanimate too.
+    // Round 20c: aimed at the Commandeered Reanimate too. Round 22a: and below
+    // the prepared Recall.
     let commandeer = match removal {
         R15lRemovalV1::ReturnedSprite(
-            R18aReturnV1::CommandeeredGrave | R18aReturnV1::CommandeeredReanimate,
+            R18aReturnV1::CommandeeredGrave
+            | R18aReturnV1::CommandeeredReanimate
+            | R18aReturnV1::PreparedAboveCommandeer,
         ) => Some(r19d_commandeer_rows_v1(
             &game,
             opponent,
@@ -29876,6 +30435,104 @@ fn counter_response_verdicts_v1(
             .expect("the taken Commandeer's retarget");
         r9_unrelated_row_v1(state, retarget + 1)
     };
+    // Round 22a (rulings 2190-2199, review of 51c712437, finding 1): the
+    // Bolt's and the prepared Recall's rows above the Commandeer. The Bolt's
+    // departure alone, or the Recall's cessation, moved to just after the
+    // Commandeer's departure, which then leaves with that spell still above
+    // it, every cast marker kept aligned; each undone again.
+    let prepared = match removal {
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::PreparedAboveCommandeer) => Some(
+            r22a_prepared_rows_v1(&game, actor, [commandeer_rows()[0], commandeer_rows()[3]]),
+        ),
+        _ => None,
+    };
+    let prepared_rows = || prepared.expect("the Bolt's and the prepared Recall's rows");
+    let covering = |state: &GameState, at: usize| {
+        with_cast_indices_aligned_v1(&with_history_row_moved_v1(state, at, commandeer_rows()[3]))
+    };
+    let uncovering = |state: &GameState, at: usize| {
+        with_cast_indices_aligned_v1(&with_history_row_raised_v1(state, commandeer_rows()[3], at))
+    };
+    let bolt_covering: EditFnV1<'_> = &|state| covering(state, prepared_rows()[1]);
+    let bolt_covering_back: EditFnV1<'_> =
+        &|state| uncovering(&bolt_covering(state), prepared_rows()[1]);
+    let recall_covering: EditFnV1<'_> = &|state| covering(state, prepared_rows()[3]);
+    let recall_covering_back: EditFnV1<'_> =
+        &|state| uncovering(&recall_covering(state), prepared_rows()[3]);
+    // Round 22b (finding 2): the Lutri game's rows, each edit directly
+    // contradicting the copy's creation, target, identity, parent printing
+    // or cessation, or the effect of its resolution on the Commandeer's
+    // controller and aim; each field or move undone again.
+    let lutri = match removal {
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::LutriCopiedCommandeer) => {
+            Some(r22b_lutri_rows_v1(
+                &game,
+                opponent,
+                [
+                    r19d_grave_v1(&game, returner_rows()[0]),
+                    (lower, lower_generation),
+                ],
+                [returner_rows()[0], first],
+            ))
+        }
+        _ => None,
+    };
+    let lutri_rows = || lutri.expect("the Lutri game's rows");
+    let copy_identity = || match game.engine.event_history.get(lutri_rows()[4]) {
+        Some(CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }) => *stack_item_id,
+        _ => unreachable!("the copy's creation"),
+    };
+    let copy_uncreated: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, lutri_rows()[4]);
+    let copy_printing_other: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, lutri_rows()[4], |row| {
+            row["SpellCopyCreatedV1"]["origin"]["parent_card_def"] =
+                serde_json::json!(crate::card_def::card_id_by_name("Misdirection")
+                    .expect("Misdirection's printing"));
+        })
+    };
+    let copy_aimed_lower: EditFnV1<'_> =
+        &|state| aimed_at(state, lutri_rows()[4] + 1, (lower, lower_generation));
+    let copy_restacked: EditFnV1<'_> = &|state| next_incarnation(state, lutri_rows()[4] + 1);
+    let copy_restacked_back: EditFnV1<'_> =
+        &|state| previous_incarnation(&copy_restacked(state), lutri_rows()[4] + 1);
+    let copy_aimed_early: EditFnV1<'_> =
+        &|state| with_history_row_raised_v1(state, lutri_rows()[4] + 1, lutri_rows()[4]);
+    let copy_aimed_early_back: EditFnV1<'_> = &|state| {
+        with_history_row_moved_v1(
+            &copy_aimed_early(state),
+            lutri_rows()[4],
+            lutri_rows()[4] + 1,
+        )
+    };
+    let copy_ceased_as = |state: &GameState, identity: crate::ids::StackItemId| {
+        with_history_row_v1(state, lutri_rows()[6], |row| {
+            row["SpellCopyCeasedV1"]["stack_item_id"] = serde_json::json!(identity);
+        })
+    };
+    let copy_ceased_other: EditFnV1<'_> =
+        &|state| copy_ceased_as(state, published(lutri_rows()[0]).1);
+    let copy_ceased_back: EditFnV1<'_> =
+        &|state| copy_ceased_as(&copy_ceased_other(state), copy_identity());
+    let copied_retarget_under = |state: &GameState, player: PlayerId| {
+        with_history_row_v1(state, lutri_rows()[5], |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(player);
+        })
+    };
+    let copied_retarget_other: EditFnV1<'_> = &|state| copied_retarget_under(state, opponent);
+    let copied_retarget_back: EditFnV1<'_> =
+        &|state| copied_retarget_under(&copied_retarget_other(state), actor);
+    let copied_retarget_late: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, lutri_rows()[5], lutri_rows()[6]);
+    let copied_retarget_late_back: EditFnV1<'_> = &|state| {
+        with_history_row_raised_v1(
+            &copied_retarget_late(state),
+            lutri_rows()[6],
+            lutri_rows()[5],
+        )
+    };
+    let copied_left_other: EditFnV1<'_> =
+        &|state| flipped_prior_controller_v1(state, lutri_rows()[1]);
+    let copied_left_back: EditFnV1<'_> = &|state| copied_left_other(&copied_left_other(state));
     // Round 19c (rulings 1938-1947): the answer's cast and its resolution,
     // and the answered Aura's cleanup departure.
     let answer = match removal {
@@ -30156,7 +30813,9 @@ fn counter_response_verdicts_v1(
                     | R18aReturnV1::CommandeerTransferredReanimate
                     | R18aReturnV1::RecommandeeredKeeping
                     | R18aReturnV1::RecommandeeredRetargeting
-                    | R18aReturnV1::CounteredCommandeer => {
+                    | R18aReturnV1::CounteredCommandeer
+                    | R18aReturnV1::PreparedAboveCommandeer
+                    | R18aReturnV1::LutriCopiedCommandeer => {
                         edits.extend([
                             (
                                 "the returning spell's published cast replaced by an unrelated row",
@@ -30173,7 +30832,8 @@ fn counter_response_verdicts_v1(
                         // Round 20b: a Redirected Commandeer's too. Round
                         // 20c: and a Commandeered Reanimate. Round 21a: and a
                         // transferred one. Round 21b: and the Shallow Grave
-                        // of a retargeting taken Commandeer.
+                        // of a retargeting taken Commandeer. Round 22a: and
+                        // the one Commandeered below the prepared Recall.
                         if !matches!(
                             how,
                             R18aReturnV1::CommandeeredGrave
@@ -30181,6 +30841,7 @@ fn counter_response_verdicts_v1(
                                 | R18aReturnV1::CommandeeredReanimate
                                 | R18aReturnV1::CommandeerTransferredReanimate
                                 | R18aReturnV1::RecommandeeredRetargeting
+                                | R18aReturnV1::PreparedAboveCommandeer
                         ) {
                             edits.push((
                                 "the returning spell's published cast under the other player",
@@ -30204,15 +30865,18 @@ fn counter_response_verdicts_v1(
                             "the returning spell's departure under the other player",
                             returner_departed_back,
                         ));
+                        // Round 22a: and below the prepared Recall.
                         if matches!(
                             how,
-                            R18aReturnV1::CommandeeredGrave | R18aReturnV1::CommandeeredReanimate
+                            R18aReturnV1::CommandeeredGrave
+                                | R18aReturnV1::CommandeeredReanimate
+                                | R18aReturnV1::PreparedAboveCommandeer
                         ) {
-                            let restacked = if how == R18aReturnV1::CommandeeredGrave {
-                                "the Commandeer's target row naming Shallow Grave's next stack \
+                            let restacked = if how == R18aReturnV1::CommandeeredReanimate {
+                                "the Commandeer's target row naming Reanimate's next stack \
                                  generation"
                             } else {
-                                "the Commandeer's target row naming Reanimate's next stack \
+                                "the Commandeer's target row naming Shallow Grave's next stack \
                                  generation"
                             };
                             edits.extend([
@@ -30502,6 +31166,65 @@ fn counter_response_verdicts_v1(
                                     taken_crime_dropped,
                                 ));
                             }
+                        }
+                        // Round 22a (rulings 2190-2199, review of 51c712437,
+                        // finding 1): a spell still above the Commandeer when
+                        // it leaves, an ordinary one or the prepared copy
+                        // before its cessation, leaves it unresolved, so
+                        // Shallow Grave stays the actor's. Each undone again,
+                        // held.
+                        if prepared.is_some() {
+                            let bolt = "the Bolt's departure alone moved after the Commandeer's \
+                                        departure, cast markers aligned";
+                            let recall = "the prepared Recall's cessation moved after the \
+                                          Commandeer's departure, cast markers aligned";
+                            edits.extend([(bolt, bolt_covering), (recall, recall_covering)]);
+                            restorations.extend([
+                                (bolt, bolt_covering_back),
+                                (recall, recall_covering_back),
+                            ]);
+                        }
+                        // Round 22b (finding 2): the copy, read from its
+                        // creation, target row, identity, parent printing and
+                        // cessation, changed the Commandeer's aim inside its
+                        // own resolution under its controller, who already
+                        // controlled the Commandeer. Each field or move
+                        // undone again where it changes one, held.
+                        if lutri.is_some() {
+                            let restacked = "the copy's target row naming the Commandeer's next \
+                                             stack generation";
+                            let early = "the copy's target row moved before its creation";
+                            let renamed = "the copy's cessation naming the Commandeer's identity";
+                            let retarget_other = "the Commandeer's retarget row under the remover";
+                            let retarget_late = "the Commandeer's retarget row moved after the \
+                                                 copy's cessation";
+                            let left_other = "the Commandeer's departure under the remover";
+                            edits.extend([
+                                (
+                                    "the copy's creation replaced by an unrelated row",
+                                    copy_uncreated,
+                                ),
+                                (
+                                    "the copy's creation naming Misdirection as its parent \
+                                     printing",
+                                    copy_printing_other,
+                                ),
+                                ("the copy's target row naming Brainstorm", copy_aimed_lower),
+                                (restacked, copy_restacked),
+                                (early, copy_aimed_early),
+                                (renamed, copy_ceased_other),
+                                (retarget_other, copied_retarget_other),
+                                (retarget_late, copied_retarget_late),
+                                (left_other, copied_left_other),
+                            ]);
+                            restorations.extend([
+                                (restacked, copy_restacked_back),
+                                (early, copy_aimed_early_back),
+                                (renamed, copy_ceased_back),
+                                (retarget_other, copied_retarget_back),
+                                (retarget_late, copied_retarget_late_back),
+                                (left_other, copied_left_back),
+                            ]);
                         }
                         // Round 19d: the retarget is Misdirection's own,
                         // completed while the Sprite was in its graveyard.
@@ -33235,6 +33958,88 @@ fn flat_v9_round21c_eternal_countered_commandeer_sprite_removes_brainstorm_after
         "R21c the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
          its Shallow Grave after it countered the actor's Commandeer of it, countered Brainstorm, \
          below the actor's Necromancy",
+    );
+}
+
+/// Round 22a of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 1, a completed Prepare above a taker): as the round 19d Commandeered
+/// Shallow Grave, with the actor's Lightning Bolt at the opponent and its
+/// prepared Ancestral Recall cast above the opponent's Commandeer; both
+/// resolve first, the copy leaving by its own cast identity, so the
+/// Commandeer resolves and Shallow Grave returns the opponent's Sprite,
+/// which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round22a_eternal_prepared_above_commandeer_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::PreparedAboveCommandeer),
+        ),
+        "R22a the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by the \
+         actor's Shallow Grave it Commandeered below the actor's Bolt and prepared Recall, \
+         countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 22a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round22a_eternal_prepared_above_commandeer_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::PreparedAboveCommandeer),
+        ),
+        "R22a the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         the actor's Shallow Grave it Commandeered below the actor's Bolt and prepared Recall, \
+         countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 22b (finding 2, Lutri's copy as a redirector): the opponent casts
+/// Shallow Grave; the actor Commandeers it, flashes in Lutri, the
+/// Spellchaser, and copies the Commandeer aimed at the original, which the
+/// copy redirects to the actor's own Brainstorm. Shallow Grave, still the
+/// opponent's, returns its Sprite, which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round22b_eternal_lutri_copied_commandeer_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::LutriCopiedCommandeer),
+        ),
+        "R22b the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by its \
+         Shallow Grave after Lutri's copy redirected the actor's Commandeer of it to Brainstorm, \
+         countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 22b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round22b_eternal_lutri_copied_commandeer_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::LutriCopiedCommandeer),
+        ),
+        "R22b the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         its Shallow Grave after Lutri's copy redirected the actor's Commandeer of it to \
+         Brainstorm, countered Brainstorm, below the actor's Necromancy",
     );
 }
 
