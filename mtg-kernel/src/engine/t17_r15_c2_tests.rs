@@ -2411,6 +2411,288 @@ mod eternal {
     }
 
     #[test]
+    fn pauper_dispatch_stops_at_tap_before_metalcraft_exile() {
+        let mut state = world();
+        for _ in 0..3 {
+            put(&mut state, P0, "Ancient Den", Zone::Battlefield);
+        }
+        let target = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Dispatch", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(target)],
+        );
+        let ((fit, _), (crossed, (halt, deferred))) = at_bound(
+            &state,
+            spell,
+            |s| trace_deferrals(s, Action::Pass),
+            |ev| matches!(ev, CommittedEvent::Tap { object } if *object == target),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        assert_eq!(fit.objects.get(target).zone, Zone::Exile);
+        assert!(crossed.objects.get(target).tapped);
+        assert_eq!(crossed.objects.get(target).zone, Zone::Battlefield);
+        assert!(!deferred
+            .iter()
+            .any(|site| site.contains("eternal_pauper_e6a_v1.rs")));
+    }
+
+    #[test]
+    fn pauper_stream_stops_before_shuffle_and_knowledge_reset() {
+        // A single opposing card mills without an intervening graveyard order choice.
+        let island = card_def::card_id_by_name("Island").unwrap();
+        let mut state =
+            GameState::new_from_libraries(&[island; 8], &[island], crate::rl::card_name, 17);
+        state.step = Step::Main1;
+        state.reveal_library_top(P0, P0, 2);
+        let card = put(&mut state, P0, "Lightning Bolt", Zone::Graveyard);
+        let spell = put(&mut state, P0, "Stream of Thought", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Player(P1)],
+        );
+        let pick = Target::Object(card);
+        assert!(matches!(answer_and_advance(&mut state, Action::Pass),
+            Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets.contains(&pick)));
+        let ((fit, _), (crossed, halt)) = at_bound(
+            &state,
+            spell,
+            |s| answer_and_advance(s, Action::ChooseEffectTarget(pick)),
+            zone_receipt(card, Zone::Graveyard, Zone::Library),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        assert_eq!(fit.objects.get(card).zone, Zone::Library);
+        assert_eq!(crossed.objects.get(card).zone, Zone::Library);
+        assert_ne!(fit.legacy_rng(), state.legacy_rng());
+        assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+        assert!(fit.known_library_cards(P0, P0).is_empty());
+        for known in state.known_library_cards(P0, P0) {
+            assert!(crossed
+                .known_library_cards(P0, P0)
+                .iter()
+                .any(|entry| entry.object == known.object && entry.position == known.position + 1));
+        }
+    }
+
+    #[test]
+    fn pauper_spliced_ritual_stops_before_breach_frame() {
+        use crate::effect::{EffectContinuation, EffectFrame};
+        use crate::eternal_cards_v1::{e3, EternalOpV1};
+        use crate::eternal_pauper_e8b_v1::E8bOpV1;
+
+        let mut state = world();
+        let spell = put(&mut state, P0, "Ethereal Haze", Zone::Hand);
+        put(&mut state, P0, "Desperate Ritual", Zone::Hand);
+        put(&mut state, P0, "Through the Breach", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 3;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+        cast(&mut state, spell);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectOption {
+                option_count: 4,
+                ..
+            }
+        ));
+        step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+        before_resolution(&mut state, spell, StackItemKind::Spell, &[]);
+        // Hold Haze's second instruction so the driver cannot drop its frames on halt.
+        let item = state.stack.pop().unwrap();
+        let ctx = resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        let op = EternalOpV1::E8bV1(E8bOpV1::SplicedRitualsV1);
+        let ((fit, (done, frames)), (crossed, (stopped, late))) = at_bound(
+            &state,
+            spell,
+            |s| {
+                let mut pending = EffectContinuation {
+                    resolving_item: item.clone(),
+                    ctx: ctx.clone(),
+                    frames: Vec::new(),
+                    choice: None,
+                    answered_choice_guard: None,
+                };
+                let result = e3::drive(s, &mut pending, &op, vec![1]);
+                (result, pending.frames)
+            },
+            |ev| matches!(ev, CommittedEvent::ManaAdded { player: P0, .. }),
+        );
+        assert_eq!(done, Ok(false));
+        assert_eq!(
+            frames,
+            vec![EffectFrame::Program {
+                op: crate::eternal_cube_c9c_v1::spliced_through_the_breach(),
+                path: vec![1],
+            }]
+        );
+        assert_eq!(fit.players[0].mana_pool[ManaColor::R.pool_index()], 3);
+        assert_eq!(crossed.players[0].mana_pool, fit.players[0].mana_pool);
+        assert!(stopped.is_err());
+        assert!(late.is_empty());
+    }
+
+    // Apply the issued answer through E3, retaining the local continuation to
+    // distinguish an early exit from a late frame discarded by the outer driver.
+    fn finish_pauper_selection(state: &mut GameState) -> (Vec<effect::EffectFrame>, Vec<String>) {
+        let mut pending = state.engine.pending_effect.take().unwrap();
+        let Some(effect::EffectFrame::EternalSelectionV1 { choice, selected }) =
+            pending.frames.pop()
+        else {
+            panic!("expected the answered Pauper selection");
+        };
+        deferred_sites_v1::take();
+        let result =
+            crate::eternal_cards_v1::e3::finish_selection(state, &mut pending, &choice, &selected);
+        if state.engine.halted.is_some() {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result, Ok(false));
+        }
+        (pending.frames, deferred_sites_v1::take())
+    }
+
+    #[test]
+    fn pauper_kun_lun_stops_at_discard_sacrifice_marker_or_move_before_draw() {
+        let mut state = world();
+        let warrior = put(&mut state, P0, "K'un-Lun Warrior", Zone::Hand);
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        let temper = put(&mut state, P0, "Fiery Temper", Zone::Hand);
+        let ring = put(&mut state, P0, "Sol Ring", Zone::Battlefield);
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        cast(&mut state, warrior);
+        before_resolution(&mut state, warrior, StackItemKind::TriggeredAbility, &[]);
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::ChooseEffectTargets { .. }
+        ));
+        for (payment, zone) in [
+            (bolt, Zone::Graveyard),
+            (temper, Zone::Exile),
+            (ring, Zone::Battlefield),
+            (ring, Zone::Graveyard),
+        ] {
+            let mut answered = state.clone();
+            step(
+                &mut answered,
+                Action::ChooseEffectTarget(Target::Object(payment)),
+            )
+            .unwrap();
+            let ((fit, (frames, _)), (crossed, (late, deferred))) = at_bound(
+                &answered,
+                warrior,
+                finish_pauper_selection,
+                |event| match zone {
+                    Zone::Battlefield => {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == ring)
+                    }
+                    _ => zone_receipt(payment, state.objects.get(payment).zone, zone)(event),
+                },
+            );
+            assert!(matches!(
+                frames.as_slice(),
+                [effect::EffectFrame::Program {
+                    op: effect::EffectOp::DrawCards { count: 1, .. },
+                    ..
+                }]
+            ));
+            assert!(late.is_empty());
+            assert_eq!(crossed.objects.get(payment).zone, zone);
+            assert!(!deferred
+                .iter()
+                .any(|site| site.contains("eternal_pauper_pf1a_v1.rs")));
+            if payment == temper {
+                assert!(fit
+                    .engine
+                    .pending_triggers
+                    .iter()
+                    .any(|t| t.source == temper && t.is_madness_offer));
+                assert!(crossed.engine.pending_triggers.is_empty());
+            } else if payment == ring {
+                assert_eq!(fit.objects.get(ring).zone, Zone::Graveyard);
+            } else {
+                assert_eq!(fit.objects.get(bolt).zone, Zone::Graveyard);
+            }
+        }
+    }
+
+    #[test]
+    fn pauper_insight_stops_at_hand_batch_before_graveyard_frame() {
+        let mut state = world();
+        let spell = put(&mut state, P0, "Kruphix's Insight", Zone::Hand);
+        let card = put(&mut state, P0, "Rancor", Zone::Library);
+        state.players[0].library.rotate_right(1);
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 3;
+        cast(&mut state, spell);
+        before_resolution(&mut state, spell, StackItemKind::Spell, &[]);
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::ChooseEffectTargets { .. }
+        ));
+        step(&mut state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+        let ((fit, (frames, _)), (crossed, (late, _))) = at_bound(
+            &state,
+            spell,
+            finish_pauper_selection,
+            zone_receipt(card, Zone::Library, Zone::Hand),
+        );
+        assert_eq!(fit.objects.get(card).zone, Zone::Hand);
+        let [effect::EffectFrame::MoveObjectsBatch {
+            objects,
+            to_zone: Zone::Graveyard,
+            preserve_known_identity: true,
+            ..
+        }] = frames.as_slice()
+        else {
+            panic!("expected the remaining revealed cards in a graveyard batch");
+        };
+        assert!(objects
+            .iter()
+            .map(|b| b.object)
+            .eq(state.players[0].library[1..6].iter().copied()));
+        assert_eq!(crossed.objects.get(card).zone, Zone::Hand);
+        assert!(late.is_empty());
+    }
+
+    #[test]
+    fn pauper_rescue_the_foal_stops_at_exile_before_return() {
+        let mut state = world();
+        let target = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Pegasus Guardian", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+        cast(&mut state, spell);
+        if let Decision::ChooseSpellMode { .. } = advance_until_decision(&mut state) {
+            step(&mut state, Action::ChooseSpellMode(1)).unwrap();
+        }
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(target)],
+        );
+        let ((fit, _), (crossed, (halt, deferred))) = at_bound(
+            &state,
+            spell,
+            |s| trace_deferrals(s, Action::Pass),
+            zone_receipt(target, Zone::Battlefield, Zone::Exile),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        assert_eq!(fit.objects.get(target).zone, Zone::Battlefield);
+        assert_eq!(fit.objects.get(target).zone_change_count, 2);
+        assert_eq!(crossed.objects.get(target).zone, Zone::Exile);
+        assert!(!deferred
+            .iter()
+            .any(|site| site.contains("eternal_pauper_pf2b_v1.rs")));
+    }
+
+    #[test]
     fn nacatl_avenger_crossing_stops_before_the_reflexive_damage_trigger() {
         let mut state = world();
         let ajani = put(&mut state, P0, "Ajani, Nacatl Pariah", Zone::Battlefield);
