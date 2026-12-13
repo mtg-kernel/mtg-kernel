@@ -7514,6 +7514,43 @@ fn necromancy_returned_sprite_v1(
     .then_some(aura_entry)
 }
 
+/// All three response windows read the same physical cast record. A
+/// retarget adds target rows to the same cast. A concealed printing
+/// still has an owner, one stack incarnation and an adjacent cast marker.
+fn response_cast_row_v1(
+    state: &GameState,
+    at: usize,
+    row: &CommittedEvent,
+    open: &mut Vec<(ObjectId, StackItemId, u32)>,
+) -> bool {
+    match row {
+        CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+            let Some(card) = state.objects.try_get(receipt.spell) else {
+                return false;
+            };
+            if open.iter().any(|(spell, ..)| *spell == receipt.spell)
+                || crate::cast_identity_v1::checked_printing(state, at, receipt, card.owner)
+                    .is_err()
+            {
+                return false;
+            }
+            open.push((
+                receipt.spell,
+                receipt.stack_item_id,
+                receipt.stack_zone_change_count,
+            ));
+            true
+        }
+        CommittedEvent::SpellCast { spell, controller } => {
+            matches!(at.checked_sub(1).and_then(|prev| state.engine.event_history.get(prev)),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.spell == *spell && receipt.controller == *controller
+                    && open.contains(&(*spell, receipt.stack_item_id, receipt.stack_zone_change_count)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether every row after a responding Necromancy's entry `from` and
 /// before its trigger's return at `to` that could stand for another return,
 /// cast or resolution (`return_interval_crossed_v1`) belongs to a spell
@@ -7522,10 +7559,8 @@ fn necromancy_returned_sprite_v1(
 /// `necromancy_returned_sprite_v1`): an answer to the waiting trigger, such
 /// as a second Dark Ritual, which resolves first. The checks of
 /// `completed_spells_between_v1`, by cast identity and stack generation:
-/// - Its published cast after `from`. The same identity published again
-///   while it is on the stack adds nothing; another identity for it
-///   refuses. Its bare `SpellCast` follows the publication; a bare cast
-///   with none refuses.
+/// - One checked publication followed immediately by its SpellCast marker.
+///   Retargets keep the original cast and identity.
 /// - Its departure before `to`: its move off the stack at its cast's stack
 ///   generation, not onto the battlefield unless it is an unrelated
 ///   creature's checked entry (`unrelated_creature_entry_v1`, Faerie
@@ -7548,20 +7583,9 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
             return false;
         };
         match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                let cast = (
-                    receipt.spell,
-                    receipt.stack_item_id,
-                    receipt.stack_zone_change_count,
-                );
-                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
-                    Some(&open_cast) if open_cast != cast => return false,
-                    Some(_) => {}
-                    None => open.push(cast),
-                }
-            }
-            CommittedEvent::SpellCast { spell, .. } => {
-                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut open) {
                     return false;
                 }
             }
@@ -7823,25 +7847,14 @@ fn completed_counter_responses_v1(
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, copies, targeted, i, spell, responding)
     };
-    // Responses to the trigger: spells cast after its target row, each
-    // with its cast identity and stack generation once published, still on
-    // the stack.
-    let mut responses: Vec<(ObjectId, Option<(StackItemId, u32)>)> = Vec::new();
+    // Every outstanding response has its own cast identity and generation.
+    let mut responses = Vec::new();
     for i in targeted + 1..at {
         match history.get(i)? {
-            CommittedEvent::PublishedCastIdentityV1 { receipt: cast } => {
-                let identity = Some((cast.stack_item_id, cast.stack_zone_change_count));
-                match responses
-                    .iter_mut()
-                    .find(|(response, _)| *response == cast.spell)
-                {
-                    Some(response) => response.1 = identity,
-                    None => responses.push((cast.spell, identity)),
-                }
-            }
-            CommittedEvent::SpellCast { spell: cast, .. } => {
-                if !responses.iter().any(|(response, _)| response == cast) {
-                    responses.push((*cast, None));
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut responses) {
+                    return None;
                 }
             }
             // A response leaves the stack at its own cast generation. Round
@@ -7854,7 +7867,7 @@ fn completed_counter_responses_v1(
             } => {
                 let Some(index) = responses
                     .iter()
-                    .position(|(response, _)| response == object)
+                    .position(|(response, ..)| response == object)
                 else {
                     if *left_for == Zone::Battlefield
                         || !removed_below(i, *object, !responses.is_empty())
@@ -7863,17 +7876,17 @@ fn completed_counter_responses_v1(
                     }
                     continue;
                 };
-                if responses[index].1.is_some_and(|(_, generation)| {
-                    zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, generation))
-                }) {
+                if zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, responses[index].2))
+                {
                     return None;
                 }
                 responses.remove(index);
             }
             CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
-                let Some(index) = responses.iter().position(|(_, cast)| {
-                    cast.is_some_and(|(identity, _)| identity == *stack_item_id)
-                }) else {
+                let Some(index) = responses
+                    .iter()
+                    .position(|(_, identity, _)| identity == stack_item_id)
+                else {
                     // Round 16a: a Prepare copy from below, by its own cast
                     // identity.
                     let responding = !responses.is_empty();
@@ -8168,10 +8181,8 @@ fn sprite_returned_under_v1(
 /// 1689-1696): a response to the entering Aura's trigger, which resolves
 /// first. Each is read by its own cast identity and stack generation, never
 /// by proximity, identity number or a live name:
-/// - Its published cast (`PublishedCastIdentityV1`) after `from`. The same
-///   identity published again while it is on the stack (a retarget) adds
-///   nothing; another identity for it refuses. Its bare `SpellCast` follows
-///   the publication; a bare cast with none refuses.
+/// - One checked publication followed immediately by its SpellCast marker.
+///   Retargets keep the original cast and identity.
 /// - Its departure before `to`: its move off the stack, not onto the
 ///   battlefield, at its cast's stack generation, or a Prepare copy's
 ///   cessation naming its cast identity (`PrepareCopyCeasedV1`). Round 15j
@@ -8215,20 +8226,9 @@ fn completed_spells_between_v1(
             return false;
         };
         match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                let cast = (
-                    receipt.spell,
-                    receipt.stack_item_id,
-                    receipt.stack_zone_change_count,
-                );
-                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
-                    Some(&open_cast) if open_cast != cast => return false,
-                    Some(_) => {}
-                    None => open.push(cast),
-                }
-            }
-            CommittedEvent::SpellCast { spell, .. } => {
-                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut open) {
                     return false;
                 }
             }
