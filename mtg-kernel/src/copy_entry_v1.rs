@@ -2854,6 +2854,32 @@ fn aegis_elsewhere_at_entry_v1(
         .is_some_and(|time| time.exact && moved < time.latest)
 }
 
+/// A copy with a later stack position must finish before the lower
+/// response or exile trigger can resolve. A permanent spell copy can
+/// move to the battlefield as a token instead of writing a cessation.
+fn spell_copy_outstanding_v1(state: &GameState, q: usize, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    match history.get(q) {
+        Some(CommittedEvent::SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            ..
+        }) => !(q + 1..at).any(|m| match history.get(m) {
+            Some(CommittedEvent::SpellCopyCeasedV1 {
+                copy: ceased,
+                stack_item_id: identity,
+            }) => ceased == copy && identity == stack_item_id,
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            }) => object == copy,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// An old capture may have outlived its equipment. A form still saved
 /// beneath Saheeli must come from the exact surviving Aegis at that rank.
 fn aegis_borrow_at_v1(
@@ -2994,18 +3020,20 @@ fn aegis_borrow_at_v1(
             },
         )
         .filter(|&targeted| {
-            // A later spell cannot still cover this trigger when it
-            // exiles the card. A completed Prepare cast has ceased even
-            // though its arena object retains the stack zone.
-            !history[targeted + 1..i].iter().any(|event| {
-                let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
-                    return false;
-                };
-                stack_incarnation_live_v1(
-                    state,
-                    (receipt.spell, receipt.stack_zone_change_count),
-                    i,
-                )
+            // A completed Prepare cast can keep its stack zone, and a
+            // later copy can outlive the original spell.
+            !(targeted + 1..i).any(|position| match history.get(position) {
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+                    stack_incarnation_live_v1(
+                        state,
+                        (receipt.spell, receipt.stack_zone_change_count),
+                        i,
+                    )
+                }
+                Some(CommittedEvent::SpellCopyCreatedV1 { .. }) => {
+                    spell_copy_outstanding_v1(state, position, i)
+                }
+                _ => false,
             })
         });
         // The exiled card must still be available for the attachment
@@ -11509,31 +11537,6 @@ fn spell_takers_v1(
             _ => None,
         })
         .collect();
-    // Whether the copy created at the row `q` is still on the stack at the
-    // row `at`: no cessation naming the copy and its identity between, and,
-    // round 24d (rulings 2291-2304, review of 9d93f1059, finding 4), no move
-    // of the copy off the stack, as a permanent spell's copy resolves into a
-    // token (707.10f; `engine::validate_spell_copy_departure_order_v1` reads
-    // that move as its exit).
-    let outstanding = |q: usize, at: usize| match history.get(q) {
-        Some(CommittedEvent::SpellCopyCreatedV1 {
-            copy,
-            stack_item_id,
-            ..
-        }) => !(q + 1..at).any(|m| match history.get(m) {
-            Some(CommittedEvent::SpellCopyCeasedV1 {
-                copy: ceased,
-                stack_item_id: identity,
-            }) => ceased == copy && identity == stack_item_id,
-            Some(CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Stack,
-                ..
-            }) => object == copy,
-            _ => false,
-        }),
-        _ => false,
-    };
     // Round 23d (rulings 2257-2266, review of dc0c75a3b, finding 4): the
     // player a read copy resolved under, its arena object's controller,
     // which `engine::gain_control_of_spell_v1` keeps with its stack item's,
@@ -11596,7 +11599,7 @@ fn spell_takers_v1(
                 })
             }
             Some(CommittedEvent::SpellCopyCreatedV1 { copy, .. }) if *copy != own => {
-                outstanding(q, at)
+                spell_copy_outstanding_v1(state, q, at)
             }
             _ => false,
         })
