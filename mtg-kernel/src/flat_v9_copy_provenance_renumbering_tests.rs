@@ -36415,6 +36415,13 @@ fn r38b_verdicts_v1(label: &str) {
     assert!(entry < created && created < killed);
     let finished = reanimated_v1(&game, actor, paid);
     type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    // Move the counter's result ahead of both the copied Counterspell's
+    // result and its cessation. The copy is still above the Sprite here.
+    let early_result: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, countered, removed);
+    let early_result_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&early_result(state), removed, countered);
+    let result_label = "the Sprite countered Dark Ritual before the copy removed Brainstorm";
     let late_end: EditFnV1<'_> =
         &|state: &GameState| with_history_row_moved_v1(state, ceased, countered);
     let late_end_back: EditFnV1<'_> =
@@ -36443,12 +36450,14 @@ fn r38b_verdicts_v1(label: &str) {
         label,
         &finished,
         &[
+            (result_label, early_result),
             (end_label, late_end),
             (aim_label, next_aim),
             (made_label, early_copy),
         ],
     );
     for (row, restore) in [
+        (result_label, early_result_back),
         (end_label, late_end_back),
         (aim_label, next_aim_back),
         (made_label, early_copy_back),

@@ -11867,6 +11867,13 @@ fn completed_counter_responses_v1(
                 };
                 responses.remove(index);
             }
+            // A copy can remain above this trigger without having removed
+            // a spell yet. Check it even when no departure needed it as proof.
+            CommittedEvent::SpellCopyCreatedV1 { .. }
+                if spell_copy_outstanding_v1(state, i, at) =>
+            {
+                return None;
+            }
             // A permanent leaving the battlefield, the Sprite included, shows
             // nothing by itself: the count on resolution is of Faeries the
             // rows do not record. A target row naming the Sprite names the
