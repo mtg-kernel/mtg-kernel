@@ -1874,9 +1874,9 @@ fn abort_origin_v1(
 /// Whether retained copy evidence that rewinds `object`'s movement history
 /// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
 /// copied source (every producer), an entry, Absorbing Man or token copy's
-/// donor, either permanent in a Saheeli application, or the host named
-/// by a countered Springheart landfall. The counter's Bestow check needs
-/// the host's generation even after it has left the battlefield.
+/// donor, either permanent in a Saheeli application, or a Springheart
+/// host. Bestow also rewinds prior targets of the very same cast, including
+/// after a retarget. A landfall can still be waiting for its counter.
 pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     state
@@ -1907,6 +1907,98 @@ pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) 
                 JournalV1::MetamorphCopied { copy, .. } if copy.copied.source == object
             ),
             _ => false,
+        })
+        || springheart_needs_movement_v1(state, object)
+}
+
+fn springheart_needs_movement_v1(state: &GameState, object: ObjectId) -> bool {
+    use crate::cast_identity_v1::PublicIdentityV1;
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_cube_c8b_v1::{C8bOpV1, SPRINGHEART_NANTUKO};
+    use crate::standard_cards_v1::StandardOpV1;
+    use std::collections::BTreeSet;
+
+    let Some(card_def) = card_id_by_name(SPRINGHEART_NANTUKO) else {
+        return false;
+    };
+    let history = &state.engine.event_history;
+    let mut producers = BTreeSet::new();
+    for item in &state.stack {
+        if !matches!(
+            item.inline_effect.as_ref(),
+            Some(EffectOp::StandardV1(StandardOpV1::EternalV1(
+                EternalOpV1::C8bV1(C8bOpV1::SpringheartLandfallV1)
+            )))
+        ) {
+            continue;
+        }
+        let Some(producer) = item.v4.ability_source_contract else {
+            continue;
+        };
+        if let Some(host) = producer.attached_to {
+            if host.object == object {
+                return true;
+            }
+            producers.insert((producer.source, producer.zone_change_count));
+        }
+    }
+
+    // A target row alone says nothing about which spell chose it.
+    let targeted: BTreeSet<_> = history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if *target == object => Some(*targeting_stack_item),
+            _ => None,
+        })
+        .collect();
+    if targeted.is_empty() {
+        return false;
+    }
+    for (_, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::TokenCopyCreated { producer, .. }
+            | ProvenanceV1::AbilityCountered {
+                kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                ..
+            } if producer.card_def == card_def && producer.attached_to.is_some() => {
+                producers.insert((producer.source, producer.zone_change_count));
+            }
+            _ => {}
+        }
+    }
+    history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .any(|(_, event)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return false;
+            };
+            if receipt.public_identity != (PublicIdentityV1::Known { card_def })
+                || !targeted.contains(&receipt.stack_item_id)
+            {
+                return false;
+            }
+            // The reference may already be retained, or the very same spell or
+            // attached permanent can still supply a later landfall.
+            state.stack.iter().any(|item| {
+                item.kind == StackItemKind::Spell
+                    && item.source == receipt.spell
+                    && item.v4.stack_item_id == receipt.stack_item_id
+            }) || receipt
+                .stack_zone_change_count
+                .checked_add(1)
+                .is_some_and(|generation| {
+                    producers.contains(&(receipt.spell, generation))
+                        || state.objects.try_get(receipt.spell).is_some_and(|live| {
+                            live.zone_change_count == generation && live.v4.attached_to.is_some()
+                        })
+                })
         })
 }
 
@@ -6970,10 +7062,10 @@ fn sprite_cast_entry_v1(
 /// engine logs the target rows and the crime under the item's controller,
 /// then the publication. That first publication's controller, and the
 /// player of any crime naming that identity between, must be the row's
-/// controller. A row after a publication of its identity is a retarget or
-/// republication, whose controller can lawfully differ from the first, and
-/// one with no publication is an ability's (`counter_trigger_identity_v1`);
-/// neither is read here. Identities are compared for equality only.
+/// controller. After publication, a retarget can have another controller,
+/// but only while that spell remains on the stack. The announcement's
+/// own crime still names the targeting player. An ability can have no
+/// cast publication. Identities are compared for equality only.
 fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> Option<u32> {
     let history = &state.engine.event_history;
     let (cast_at, receipt) = history
@@ -7013,18 +7105,47 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
                 CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.stack_item_id == identity =>
                 {
-                    Some((position, receipt.controller))
+                    Some((position, receipt))
                 }
                 _ => None,
             });
         match first {
-            // A retarget or republication of a spell already published:
-            // its controller then need not be the first one.
-            Some((published, _)) if published < i => true,
+            // Control can change before a retarget. The writer logs that
+            // announcement's object targets together, followed by its crime
+            // if any. Do not borrow a later announcement's controller.
+            Some((published, cast)) if published < i => {
+                if history[published + 1..i].iter().any(|row| match row {
+                    CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        ..
+                    } => *object == cast.spell,
+                    CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                        *stack_item_id == identity
+                    }
+                    _ => false,
+                }) {
+                    return false;
+                }
+                for event in &history[i + 1..at] {
+                    match event {
+                        CommittedEvent::Targeted {
+                            targeting_stack_item,
+                            ..
+                        } if *targeting_stack_item == identity => continue,
+                        CommittedEvent::CrimeCommitted {
+                            player,
+                            targeting_stack_item,
+                        } if *targeting_stack_item == identity => return *player == controller,
+                        _ => break,
+                    }
+                }
+                true
+            }
             // Its initial announcement: the spell's first publication and
             // any crime of that targeting between name the row's controller.
-            Some((published, caster)) => {
-                caster == controller
+            Some((published, cast)) => {
+                cast.controller == controller
                     && history[i + 1..published].iter().all(|event| match event {
                         CommittedEvent::CrimeCommitted {
                             player,
@@ -7045,6 +7166,9 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
             targeting_controller,
         }) if *target == spell => {
             *target_zone_change_count == generation
+                && targeting_stack_item.0 > 0
+                && targeting_stack_item.0 <= state.engine.next_stack_item_id
+                && *targeting_stack_item != receipt.stack_item_id
                 && announced(i, *targeting_stack_item, *targeting_controller)
         }
         _ => true,
@@ -7755,6 +7879,17 @@ fn sprite_entry_row_v1(
     targeting_controller: PlayerId,
 ) -> Option<usize> {
     let history = &state.engine.event_history;
+    // The engine assigns a graveyard card to its owner before the move.
+    // The return effect determines who controls it after the move.
+    let checked_entry = |i: usize| match history.get(i)? {
+        CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Graveyard,
+            controller_before,
+            ..
+        } => (state.objects.try_get(*object)?.owner == *controller_before).then_some(i),
+        _ => Some(i),
+    };
     let mut crossed = (after + 1..targeted)
         .rev()
         .filter(|&i| return_interval_crossed_v1(history.get(i)));
@@ -7763,7 +7898,7 @@ fn sprite_entry_row_v1(
         CommittedEvent::ZoneChange {
             to: Zone::Battlefield,
             ..
-        } => return Some(latest),
+        } => return checked_entry(latest),
         CommittedEvent::ZoneChange {
             object,
             from: Zone::Stack,
@@ -7803,7 +7938,7 @@ fn sprite_entry_row_v1(
         ..
     }) = history.get(entered)
     else {
-        return Some(entered);
+        return checked_entry(entered);
     };
     if *controller_before == targeting_controller {
         return Some(entered);

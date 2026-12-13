@@ -1894,6 +1894,18 @@ fn token_receipt_json_v1(state: &GameState, token: ObjectId) -> serde_json::Valu
         .expect("the token's receipt")
 }
 
+fn flipped_prior_controller_v1(state: &GameState, at: usize) -> GameState {
+    let Some(CommittedEvent::ZoneChange {
+        controller_before, ..
+    }) = state.engine.event_history.get(at)
+    else {
+        panic!("expected a zone change at {at}");
+    };
+    with_history_row_v1(state, at, |row| {
+        row["ZoneChange"]["controller_before"] = serde_json::json!(controller_before.opponent());
+    })
+}
+
 /// `state` with the history row at `at` rewritten by `edit` (as JSON).
 fn with_history_row_v1(
     state: &GameState,
@@ -2239,8 +2251,30 @@ fn with_recorded_host_v1(
 fn springheart_retargeted_bestow_v1(
     actor: PlayerId,
 ) -> (GameState, [ObjectId; 2], ObjectId, ObjectId, ObjectId) {
+    let (mut state, [first, second], giver, nantuko) =
+        retargeted_nantuko_v1(actor, "Llanowar Elves");
+    springheart_landfall_v1(&mut state, actor, false);
+    let receipts = token_receipts_v1(&state);
+    let [(_, copy, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}");
+    };
+    (state, [first, second], giver, nantuko, *copy)
+}
+
+fn retargeted_nantuko_v1(
+    actor: PlayerId,
+    first_name: &str,
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId) {
+    retargeted_nantuko_observing_spell_v1(actor, first_name, |_, _| {})
+}
+
+fn retargeted_nantuko_observing_spell_v1(
+    actor: PlayerId,
+    first_name: &str,
+    observe: impl FnOnce(&GameState, ObjectId),
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId) {
     let mut state = ready_v1(actor);
-    let first = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let first = put(&mut state, actor, first_name, Zone::Battlefield);
     let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let giver = put(&mut state, actor, "Giver of Runes", Zone::Battlefield);
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
@@ -2282,9 +2316,10 @@ fn springheart_retargeted_bestow_v1(
             .stack
             .iter()
             .any(|item| item.source == nantuko && item.targets == [Target::Object(first)]),
-        "the Bestow spell is on the stack targeting the first Elves: {:#?}",
+        "the Bestow spell is on the stack targeting the original host: {:#?}",
         state.stack
     );
+    observe(&state, first);
     let offered = next_v1(&mut state);
     assert!(
         matches!(
@@ -2329,12 +2364,7 @@ fn springheart_retargeted_bestow_v1(
         Some(second),
         "Misdirection moved the Bestow spell to the second Elves"
     );
-    springheart_landfall_v1(&mut state, actor, false);
-    let receipts = token_receipts_v1(&state);
-    let [(_, copy, _)] = receipts.as_slice() else {
-        panic!("one paid copy: {receipts:?}");
-    };
-    (state, [first, second], giver, nantuko, *copy)
+    (state, [first, second], giver, nantuko)
 }
 
 /// Lead's source ruling on 0d61d37a4 (PR #1173). The historical Bestow
@@ -5934,6 +5964,34 @@ fn kitchen_imp_madness_offer_v1(
     imp: ObjectId,
     black: bool,
 ) -> (u32, usize) {
+    kitchen_imp_offer_over_v1(game, actor, imp, black, None)
+}
+
+fn priority_over_landfall_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    trigger: crate::ids::StackItemId,
+) {
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.v4.stack_item_id == trigger)
+        },
+        |_, _| None,
+    );
+}
+
+fn kitchen_imp_offer_over_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    black: bool,
+    waiting: Option<crate::ids::StackItemId>,
+) -> (u32, usize) {
     let start = game.objects.get(imp).zone_change_count;
     assert_eq!(
         game.objects.get(imp).zone,
@@ -5944,7 +6002,11 @@ fn kitchen_imp_madness_offer_v1(
     add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
     let bounced_from = game.engine.event_history.len();
     activate_v1(game, bomb, 0, &[Target::Object(imp)]);
-    settle_choosing_v1(game, None);
+    if let Some(trigger) = waiting {
+        priority_over_landfall_v1(game, actor, trigger);
+    } else {
+        settle_choosing_v1(game, None);
+    }
     let live = game.objects.get(imp);
     let bounced = zone_changes_of_v1(game, imp, bounced_from);
     assert!(
@@ -5957,10 +6019,16 @@ fn kitchen_imp_madness_offer_v1(
     if black {
         add_mana_v1(game, actor, &[(ManaColor::B, 1)]);
     }
-    let looting = put(game, actor, "Faithless Looting", Zone::Hand);
-    add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+    // A discard on resolution leaves no stack payment naming the Imp.
+    let discard = if waiting.is_some() {
+        add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        put(game, actor, "Frantic Search", Zone::Hand)
+    } else {
+        add_mana_v1(game, actor, &[(ManaColor::R, 1)]);
+        put(game, actor, "Faithless Looting", Zone::Hand)
+    };
     let discarded_from = game.engine.event_history.len();
-    cast_v1(game, looting, &[]);
+    cast_v1(game, discard, &[]);
     let discarded = std::cell::Cell::new(false);
     run_until_v1(
         game,
@@ -5992,7 +6060,7 @@ fn kitchen_imp_madness_offer_v1(
             && game.stack.last().is_some_and(|item| {
                 item.kind == crate::state::StackItemKind::MadnessOffer && item.source == imp
             }),
-        "Looting's resolution discarded the Imp, Madness exiled it and its offer was issued: \
+        "the spell discarded the Imp, Madness exiled it and its offer was issued: \
          {offer:?}, the Imp {:?} at {exiled}, rows {moved:?}",
         live.zone
     );
@@ -6066,6 +6134,17 @@ fn unfunded_madness_attempt_v1(
     entry: Option<usize>,
     what: &str,
 ) -> (String, Option<(GameState, usize, u32)>) {
+    unfunded_madness_over_v1(state, actor, imp, entry, what, None)
+}
+
+fn unfunded_madness_over_v1(
+    state: &GameState,
+    actor: PlayerId,
+    imp: ObjectId,
+    entry: Option<usize>,
+    what: &str,
+    waiting: Option<crate::ids::StackItemId>,
+) -> (String, Option<(GameState, usize, u32)>) {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained;
 
     let mut game = state.clone();
@@ -6073,7 +6152,8 @@ fn unfunded_madness_attempt_v1(
     let reached = std::cell::Cell::new(None::<(usize, u32)>);
     let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<String, String> {
-            let (exiled, offer_at) = kitchen_imp_madness_offer_v1(&mut game, actor, imp, false);
+            let (exiled, offer_at) =
+                kitchen_imp_offer_over_v1(&mut game, actor, imp, false, waiting);
             let player = &game.players[actor.index()];
             let land = player.battlefield.iter().any(|&id| {
                 crate::card_def::CARD_DEFS[usize::from(game.objects.get(id).card_def)]
@@ -16191,7 +16271,8 @@ enum R9lRouteV1 {
     /// trigger on top, at the owner's own priority, removes Brainstorm
     /// (`R15lRemovalV1`) before the counter resolves
     /// (`r16a_counter_and_removal_v1`).
-    RemovedAfterTarget(R16aCounterV1, R15lRemovalV1),
+    /// The last field requests a Misdirection from Ritual to Brainstorm.
+    RemovedAfterTarget(R16aCounterV1, R15lRemovalV1, bool),
 }
 
 /// Round 16a of PR #1173 (rulings 1770-1779): the counter aimed at Dark
@@ -16617,14 +16698,14 @@ fn r9l_game_v1(
     };
     // Round 17a: the owner's Aether Vial at two charge counters for its
     // second Sprite.
-    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::VialSprite) = route {
+    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::VialSprite, _) = route {
         let vial = put(&mut state, owner, "Aether Vial", Zone::Battlefield);
         state.objects.get_mut(vial).counters.charge = 2;
     }
     // Round 18a: the second Sprite in a graveyard for its return
     // (`r18a_graveyard_sprite_v1`). Round 18b: in the owner's own, above
     // the Image, its top creature card.
-    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::ReturnedSprite(how)) = route {
+    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::ReturnedSprite(how), _) = route {
         // Round 19d (rulings 1938-1947): for the retarget, the owner's
         // second Sprite on its battlefield for the Bolt, and a spare Sprite
         // in the caster's graveyard for Reanimate's first target.
@@ -16989,16 +17070,19 @@ fn r9l_game_v1(
                     let [_, sprite] = teferi.expect("round 14l's setup");
                     r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
                 }
-                R9lRouteV1::RemovedAfterTarget(counter, removal) => r16a_counter_and_removal_v1(
-                    state,
-                    owner,
-                    trigger_on_top,
-                    (
-                        spell,
-                        second_below.expect("round 16a's second earlier spell"),
-                    ),
-                    (counter, removal),
-                ),
+                R9lRouteV1::RemovedAfterTarget(counter, removal, redirect) => {
+                    r16a_counter_and_removal_v1(
+                        state,
+                        owner,
+                        trigger_on_top,
+                        (
+                            spell,
+                            second_below.expect("round 16a's second earlier spell"),
+                        ),
+                        (counter, removal),
+                        redirect,
+                    )
+                }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
             };
             // Round 16a: both earlier spells are legal targets when the
@@ -19181,17 +19265,7 @@ fn stifle_arbor_landfall_v1(
     );
     let trigger = game.stack.last().unwrap().v4.stack_item_id;
     response(game);
-    run_until_v1(
-        game,
-        |state, decision| {
-            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
-                && state
-                    .stack
-                    .last()
-                    .is_some_and(|item| item.v4.stack_item_id == trigger)
-        },
-        |_, _| None,
-    );
+    priority_over_landfall_v1(game, actor, trigger);
     cast_stifle_v1(game, stifle, trigger);
     settle_choosing_v1(game, None);
     assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
@@ -19288,6 +19362,278 @@ fn flat_v9_round18d_eternal_countered_host_survives_madness_abort() {
         }
         madness_b21_verdict_v1(&mut wrong, "R18d B21", actor, &Ok(post));
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn r19e_rollback_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    imp: ObjectId,
+    named: Option<(usize, u32)>,
+    (post, offer, exiled): (GameState, usize, u32),
+    finish: impl FnOnce(&mut GameState),
+) {
+    let (records, harvester) = madness_rollbacks_v1(&post, imp);
+    assert_eq!(harvester, 0);
+    let Some((before, generation)) = named else {
+        assert!(records.is_empty(), "an unrelated Imp has no reversal");
+        let mut game = post;
+        finish(&mut game);
+        verdict_v1(wrong, &format!("{label} unrelated"), &game, false);
+        return;
+    };
+    let proof = match records.as_slice() {
+        [(at, Zone::Graveyard, restored)] if *at >= offer && *restored == exiled + 2 => {
+            madness_rewinds_v1(
+                &post,
+                imp,
+                &[
+                    ("offer", offer, (Zone::Exile, exiled)),
+                    ("target", before, (Zone::Battlefield, generation)),
+                ],
+            )
+            .map(|()| format!("one reversal at {at}, both rewinds hold"))
+        }
+        _ => Err(format!("reversal rows {records:?}")),
+    };
+    madness_reading_verdict_v1(wrong, label, "one reversal and both rewinds", proof);
+
+    // Complete the pending counter, if any. Record its genuine verdict before
+    // checking single-row edits at the original position.
+    let finished = madness_continued_v1(&post, |game| {
+        finish(game);
+        Ok(())
+    });
+    madness_b21_verdict_v1(wrong, &format!("{label} B21"), PlayerId::P0, &finished);
+    let Ok(game) = finished else {
+        return;
+    };
+    verdict_v1(wrong, &format!("{label} finished"), &game, false);
+    let [(at, _, _)] = records.as_slice() else {
+        return;
+    };
+    let mut missing = game.clone();
+    let original = missing.engine.event_history.remove(*at);
+    verdict_v1(wrong, &format!("{label} missing"), &missing, true);
+    for (zone, extra) in [(Zone::Exile, 0), (Zone::Graveyard, 1)] {
+        let edited = with_history_row_v1(&game, *at, |row| {
+            let restored = &mut row["PaidCostCardCastAbortedV1"]["restored"];
+            restored["expected_zone"] = serde_json::to_value(zone).unwrap();
+            restored["expected_zone_change_count"] = (exiled + 2 + extra).into();
+        });
+        verdict_v1(wrong, &format!("{label} {zone:?} +{extra}"), &edited, true);
+    }
+    missing.engine.event_history.insert(*at, original).unwrap();
+    verdict_v1(wrong, &format!("{label} restored"), &missing, false);
+}
+
+#[test]
+fn flat_v9_round19e_eternal_madness_original_bestow_target() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let name = if named {
+            "Kitchen Imp"
+        } else {
+            "Llanowar Elves"
+        };
+        let (mut game, [first, second], giver, nantuko) = retargeted_nantuko_v1(actor, name);
+        let imp = if named {
+            first
+        } else {
+            put(&mut game, actor, "Kitchen Imp", Zone::Battlefield)
+        };
+        let at = game
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event, CommittedEvent::Targeted { target, .. } if *target == first
+                )
+            })
+            .expect("the original Bestow target");
+        let generation = game.objects.get(imp).zone_change_count;
+        let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        act_v1(&mut game, Action::PlayLand(arbor));
+        settle_choosing_v1(&mut game, None);
+        let receipts = token_receipts_v1(&game);
+        let [(_, copy, _)] = receipts.as_slice() else {
+            panic!("one paid copy: {receipts:?}");
+        };
+        giver_protection_v1(&mut game, giver, second, GIVER_GREEN_V1);
+        assert!(game.objects.get(nantuko).v4.attached_to.is_none());
+        reanimate_metamorph_copying_v1(&mut game, actor, *copy);
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        let label = format!("R19e original target names Imp={named}");
+        let (outcome, aborted) = unfunded_madness_attempt_v1(&game, actor, imp, None, &label);
+        madness_verdict_v1(&mut wrong, &label, &outcome);
+        r19e_rollback_v1(
+            &mut wrong,
+            &label,
+            imp,
+            named.then_some((at, generation)),
+            aborted.expect("the original host attempt reached its abort"),
+            |_| {},
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19e_eternal_madness_while_landfall_waits() {
+    use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let mut game = ready_v1(actor);
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        reanimate_metamorph_copying_v1(&mut game, actor, angler);
+        let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+        let host = if named { imp } else { angler };
+        let link = live_link_v1(&game, host);
+        bestow_nantuko_v1(&mut game, actor, host);
+        let arbor = put(&mut game, actor, "Dryad Arbor", Zone::Hand);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        act_v1(&mut game, Action::PlayLand(arbor));
+        run_until_v1(
+            &mut game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && state.stack.last().is_some_and(|item| {
+                        item.kind == crate::state::StackItemKind::TriggeredAbility
+                            && item
+                                .v4
+                                .ability_source_contract
+                                .is_some_and(|c| c.attached_to == Some(link))
+                    })
+            },
+            |_, _| None,
+        );
+        let trigger = game.stack.last().unwrap().v4.stack_item_id;
+        let before = game.engine.event_history.len();
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        priority_over_landfall_v1(&mut game, actor, trigger);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+
+        let label = format!("R19e pending trigger names Imp={named}");
+        let (outcome, aborted) =
+            unfunded_madness_over_v1(&game, actor, imp, None, &label, Some(trigger));
+        madness_verdict_v1(&mut wrong, &label, &outcome);
+        r19e_rollback_v1(
+            &mut wrong,
+            &label,
+            imp,
+            named.then_some((before, link.zone_change_count)),
+            aborted.expect("the response reached its abort"),
+            |game| {
+                priority_over_landfall_v1(game, actor, trigger);
+                let after_abort = game.engine.event_history.len();
+                let stifle = put(game, actor, "Stifle", Zone::Hand);
+                add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+                cast_stifle_v1(game, stifle, trigger);
+                settle_choosing_v1(game, None);
+                assert!(game.engine.event_history[after_abort..].iter().any(|event| {
+                    matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::AbilityCountered {
+                            stack_item,
+                            kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                        } if *stack_item == trigger && producer.attached_to == Some(link)
+                    ))
+                }));
+            },
+        );
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19i_eternal_bestow_target_movement_windows() {
+    fn check(
+        wrong: &mut Vec<String>,
+        label: &str,
+        game: &GameState,
+        imp: ObjectId,
+        expected: bool,
+    ) {
+        let eligible = crate::copy_entry_v1::names_retained_copy_donor_v1(game, imp);
+        let read = format!("movement needed={eligible}");
+        madness_reading_verdict_v1(
+            wrong,
+            label,
+            &format!("movement needed={expected}"),
+            if eligible == expected {
+                Ok(read)
+            } else {
+                Err(read)
+            },
+        );
+    }
+
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut game, [imp, elves], giver, nantuko) =
+        retargeted_nantuko_observing_spell_v1(actor, "Kitchen Imp", |state, first| {
+            check(&mut wrong, "Bestow on the stack", state, first, true);
+        });
+    check(&mut wrong, "attached after Misdirection", &game, imp, true);
+
+    // With no landfall, the former target has no remaining consumer.
+    let mut detached = game.clone();
+    giver_protection_v1(&mut detached, giver, elves, GIVER_GREEN_V1);
+    assert!(detached.objects.get(nantuko).v4.attached_to.is_none());
+    let label = "detached before any landfall";
+    check(&mut wrong, label, &detached, imp, false);
+    let (outcome, aborted) = unfunded_madness_attempt_v1(&detached, actor, imp, None, label);
+    madness_verdict_v1(&mut wrong, label, &outcome);
+    r19e_rollback_v1(
+        &mut wrong,
+        label,
+        imp,
+        None,
+        aborted.expect("the former target reached its abort"),
+        |_| {},
+    );
+
+    // After landfall, the captured producer still needs the original
+    // target even though Giver has detached the Aura from the Elves.
+    let host = live_link_v1(&game, elves);
+    stifle_arbor_landfall_v1(&mut game, Some(host), |state| {
+        let trigger = state.stack.last().unwrap().v4.stack_item_id;
+        activate_v1(state, giver, 0, &[Target::Object(elves)]);
+        run_until_v1(
+            state,
+            |s, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && s.stack
+                        .last()
+                        .is_some_and(|item| item.v4.stack_item_id == trigger)
+            },
+            |_, decision| {
+                matches!(decision, Decision::ChooseEffectOption { .. })
+                    .then_some(Action::ChooseEffectOption(GIVER_GREEN_V1))
+            },
+        );
+        assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+        check(&mut wrong, "pending after detachment", state, imp, true);
+    });
+    check(&mut wrong, "countered after detachment", &game, imp, true);
+    madness_b21_verdict_v1(&mut wrong, "detached producer B21", actor, &Ok(game));
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
@@ -22979,6 +23325,7 @@ fn r16a_counter_and_removal_v1(
     waiting: impl Fn(&GameState) -> bool,
     (spell, second): (ObjectId, ObjectId),
     (counter, removal): (R16aCounterV1, R15lRemovalV1),
+    redirect: bool,
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
         |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
@@ -23055,13 +23402,54 @@ fn r16a_counter_and_removal_v1(
         R15lRemovalV1::Force => {
             let force = put(game, player, "Force of Will", Zone::Hand);
             add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
-            cast_v1(game, force, &[Target::Object(second)]);
+            let aim = if redirect { spell } else { second };
+            cast_v1(game, force, &[Target::Object(aim)]);
             // Paid with mana, not by exiling a blue card.
             if let Decision::ChooseCastMode { .. } = next_v1(game) {
                 act_v1(
                     game,
                     Action::ChooseCastMode(crate::engine::CastMode::Normal),
                 );
+            }
+            if redirect {
+                // Leave the original counter's trigger waiting below both
+                // responses. Resolve only Misdirection here.
+                let answer = put(game, player, "Misdirection", Zone::Hand);
+                add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision,
+                            Decision::CastSpellOrPass { player: p, castable_spells, .. }
+                            if *p == player && castable_spells.contains(&answer))
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == force && item.targets == [Target::Object(spell)]
+                            })
+                    },
+                    |_, _| None,
+                );
+                cast_v1(game, answer, &[Target::Object(force)]);
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { .. })
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == force && item.targets == [Target::Object(second)]
+                            })
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseCastMode { .. } => {
+                            Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+                        }
+                        Decision::ChooseEffectTargets { legal_targets, .. }
+                            if legal_targets.contains(&Target::Object(second)) =>
+                        {
+                            Some(Action::ChooseEffectTarget(Target::Object(second)))
+                        }
+                        _ => None,
+                    },
+                );
+                assert_eq!(game.objects.get(answer).zone, Zone::Graveyard);
             }
             force
         }
@@ -25291,6 +25679,16 @@ fn r14a_verdicts_v1(
         (what, &uncast),
     ];
     let mut edits = edits.to_vec();
+    let change_owner = |state: &GameState| flipped_prior_controller_v1(state, sprite_entry);
+    if matches!(
+        delivery,
+        R14aSpriteV1::Necromancy(_) | R14aSpriteV1::Reanimate
+    ) {
+        edits.push((
+            "the returned Sprite under the wrong graveyard controller",
+            &change_owner,
+        ));
+    }
     for (edit, apply) in &returned {
         edits.push((*edit, apply.as_ref()));
     }
@@ -27030,13 +27428,21 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   Sprite's death moved after Misdirection's departure.
 ///
 /// Then the B21 rebuild.
-fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV1), label: &str) {
+fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
+    counter_response_verdicts_v1(pair, false, label);
+}
+
+fn counter_response_verdicts_v1(
+    (counter, removal): (R16aCounterV1, R15lRemovalV1),
+    redirect: bool,
+    label: &str,
+) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
     let (settled, [image, necro]) = r9l_game_v1(
         actor,
         true,
-        R9lRouteV1::RemovedAfterTarget(counter, removal),
+        R9lRouteV1::RemovedAfterTarget(counter, removal, redirect),
     );
     let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
     let history = &game.engine.event_history;
@@ -27059,8 +27465,9 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
     ));
     let (ritual_cast, ritual, ritual_identity, ritual_generation) =
         r13d_cast_v1(&game, actor, "Dark Ritual");
-    let (lower_cast, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
-    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (lower_cast, lower, lower_id, lower_generation) =
+        r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+    let (necro_cast, necro_spell, necro_id, _) = r13d_cast_v1(&game, actor, "Necromancy");
     assert_eq!(necro_spell, necro);
     assert!(ritual_cast < lower_cast && lower_cast < necro_cast && necro_cast < entered);
     let gone = |spell: ObjectId, name: &str| {
@@ -27161,10 +27568,23 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             let force_left = gone(force, "Force of Will");
             let aimed = targeted_row_v1(&game, lower, identity);
             bound(aimed, lower_generation);
-            assert!(targeted < aimed && aimed < force_cast && removed < force_left);
-            // Round 18c (rulings 1902-1909): its one crime, under the
-            // opponent, between its target row and its publication.
-            let crimes: Vec<usize> = (aimed + 1..force_cast)
+            let mut expected = vec![force_cast, force_cast + 1];
+            let until = if redirect {
+                let original = targeted_row_v1(&game, ritual, identity);
+                bound(original, ritual_generation);
+                let (cast, card, misdirection, _) = r13d_cast_v1(&game, opponent, "Misdirection");
+                let chose_force = targeted_row_v1(&game, force, misdirection);
+                let left = gone(card, "Misdirection");
+                assert!(targeted < original && original < force_cast && force_cast < chose_force);
+                assert!(chose_force < cast && cast < aimed && aimed < left && left < removed);
+                expected.extend([cast, cast + 1, left]);
+                left
+            } else {
+                assert!(targeted < aimed && aimed < force_cast);
+                force_cast
+            };
+            // The crime belongs to this announcement, even on a retarget.
+            let crimes: Vec<usize> = (aimed + 1..until)
                 .filter(|&at| {
                     matches!(
                         history.get(at),
@@ -27174,12 +27594,9 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                 })
                 .collect();
             assert_eq!(crimes.len(), 1, "Force of Will's crime: {crimes:?}");
-            assert!(force_left < countered);
-            assert_eq!(
-                crossing,
-                [force_cast, force_cast + 1, removed, force_left],
-                "only Force of Will's rows and the removal cross"
-            );
+            assert!(removed < force_left && force_left < countered);
+            expected.extend([removed, force_left]);
+            assert_eq!(crossing, expected);
             ([force_cast, force_left, aimed], None, None)
         }
         R15lRemovalV1::Decree => {
@@ -27351,11 +27768,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
     let late_force: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, second, entry);
     let unfinished: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, second);
     let no_discard: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, first);
-    let other_discarder: EditFnV1<'_> = &|state| {
-        with_history_row_v1(state, first, |row| {
-            row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
-        })
-    };
+    let other_discarder: EditFnV1<'_> = &|state| flipped_prior_controller_v1(state, first);
     let late_discard: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, first, countered);
     let misaimed: EditFnV1<'_> = &|state| next_incarnation(state, aimed);
     // Round 17a: the second Sprite's cast, entry and trigger target row.
@@ -27621,6 +28034,40 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             no_counter_discard,
         )),
     }
+    let self_aimed: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(lower_id);
+        })
+    };
+    // Necromancy is on the battlefield when the response targets the
+    // lower spell. Its old cast cannot make a new announcement.
+    let spent_aimed: EditFnV1<'_> = &|state| {
+        assert!(entered < aimed);
+        with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(necro_id);
+        })
+    };
+    let wrong_crime: EditFnV1<'_> = &|state| {
+        let CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        } = history.get(aimed).unwrap()
+        else {
+            panic!("Force's target")
+        };
+        let crime = (aimed + 1..removed)
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. })
+                        if id == targeting_stack_item
+                )
+            })
+            .expect("Force's crime on Brainstorm");
+        with_history_row_v1(state, crime, |row| {
+            row["CrimeCommitted"]["player"] = serde_json::json!(actor);
+        })
+    };
     match removal {
         R15lRemovalV1::Force => edits.extend([
             (
@@ -27642,6 +28089,16 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             (
                 "Force of Will's target row under the other player",
                 other_aimer,
+            ),
+            ("Brainstorm named as targeting itself", self_aimed),
+            (
+                "Force target credited to the spent Necromancy cast",
+                spent_aimed,
+            ),
+            ("Force target without an issued identity", unissued_aimed),
+            (
+                "Force's corresponding crime under the other player",
+                wrong_crime,
             ),
         ]),
         R15lRemovalV1::Decree => edits.extend([
@@ -27683,27 +28140,10 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                     faerie_from_stack,
                 ));
             }
-            // Round 18a: the remover's Necromancy returns the other
-            // player's Sprite, whose entry already names that player. Round
-            // 18b: so does its Reanimate. Round 19c: and its answered
-            // Necromancy. Round 19d: a retargeted Reanimate's Sprite is the
-            // remover's own, but Reanimate returns from either graveyard.
-            if !matches!(
-                removal,
-                R15lRemovalV1::ReturnedSprite(
-                    R18aReturnV1::Necromancy
-                        | R18aReturnV1::Reanimate
-                        | R18aReturnV1::AnsweredNecromancy(_)
-                        | R18aReturnV1::FlashedNecromancy
-                        | R18aReturnV1::BloodletterReanimate
-                        | R18aReturnV1::RetargetedReanimate
-                )
-            ) {
-                edits.push((
-                    "the second Sprite's entry under the other player",
-                    other_discarder,
-                ));
-            }
+            edits.push((
+                "the second Sprite's entry with the wrong prior controller",
+                other_discarder,
+            ));
             if let R15lRemovalV1::ReturnedSprite(how) = removal {
                 match how {
                     R18aReturnV1::Necromancy
@@ -27942,8 +28382,35 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             }
         }
     }
+    if let (R15lRemovalV1::ReturnedSprite(_), Ok(done)) = (removal, &finished) {
+        let restored = other_discarder(&other_discarder(done));
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} prior controller restored"),
+            &restored,
+            false,
+        );
+    }
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19f_eternal_force_redirected_while_sprite_targets_ritual() {
+    counter_response_verdicts_v1(
+        (R16aCounterV1::Sprite, R15lRemovalV1::Force),
+        true,
+        "R19f Force redirected from Ritual to Brainstorm while Sprite waits",
+    );
+}
+
+#[test]
+fn flat_v9_round19f_eternal_force_redirected_while_decree_targets_ritual() {
+    counter_response_verdicts_v1(
+        (R16aCounterV1::Decree, R15lRemovalV1::Force),
+        true,
+        "R19f Force redirected from Ritual to Brainstorm while Decree waits",
+    );
 }
 
 /// Round 16a of PR #1173 (rulings 1770-1779): the opponent's Spellstutter
