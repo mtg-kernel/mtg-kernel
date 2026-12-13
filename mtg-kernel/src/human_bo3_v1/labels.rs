@@ -3312,6 +3312,17 @@ mod printed_tap_mana_tests {
                     Some((_, name)) => select(name),
                     None => finish,
                 };
+                // An independent reference of this search on a clone: only
+                // the chosen card leaves the ordered library, then one
+                // shuffle. Its unshuffled copy keeps the old randomness.
+                let mut shuffled = state.clone();
+                if let Some((object, _)) = take {
+                    shuffled.players[seat]
+                        .library
+                        .retain(|&card| card != object);
+                }
+                let unshuffled = shuffled.clone();
+                shuffled.shuffle_library(actor).unwrap();
                 engine::issue_and_step_for_test(&mut state, issued(&rows, &answer)).unwrap();
 
                 // The search ends with the fetched card on the battlefield,
@@ -3319,6 +3330,18 @@ mod printed_tap_mana_tests {
                 let settled = |state: &mut GameState, paid: i32, untapped: &[&str]| {
                     next_priority(state, actor);
                     let fetched = take.map(|(object, _)| object);
+                    // The ordered library is the reference's, and the
+                    // randomness advanced by exactly that one shuffle, even
+                    // when the permutation is the identity. Each token is
+                    // committed only on an isolated clone.
+                    assert_eq!(state.players[seat].library, shuffled.players[seat].library);
+                    let advanced = shuffled.preflight_library_shuffle(actor).unwrap();
+                    assert!(state
+                        .clone()
+                        .commit_library_shuffle(actor, advanced)
+                        .is_ok());
+                    let stale = unshuffled.preflight_library_shuffle(actor).unwrap();
+                    assert!(state.clone().commit_library_shuffle(actor, stale).is_err());
                     let mut library = state.players[seat].library.clone();
                     library.sort_unstable_by_key(|object| object.0);
                     let mut rest = [grave, island, foundry]
