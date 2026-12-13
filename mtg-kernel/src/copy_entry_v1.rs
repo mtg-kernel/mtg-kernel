@@ -5957,10 +5957,10 @@ fn reanimate_controller_v1(
             if !returns {
                 return None;
             }
-            spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))?;
             // Round 19d of PR #1173 (rulings 1938-1947): under the player it
-            // resolved under. Round 20b: none when that is contradicted.
-            resolving_controller_v1(state, at, receipt, entry)
+            // resolved under. Round 20c (rulings 2005-2017): as its departure
+            // records it (`resolved_under_v1`).
+            spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))
         })
 }
 
@@ -6002,11 +6002,13 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// (Reanimate's own, `ReanimateV1`), when that value is positive. Round 19d
 /// of PR #1173 (rulings 1938-1947): as the writer replaces that value at
 /// the loss (`replaced_loss_v1`, Bloodletter of Aclazotz), and no other
-/// amount; the caster there is the player the spell resolved under
-/// (`resolving_controller_v1`, a completed Commandeer). A spell
-/// merely waiting on the stack (another resolution first), a fizzle (no
-/// loss) or an unrelated loss shows nothing, and the entry row's own
-/// controller stands.
+/// amount; the caster there is the player the spell resolved under (a
+/// completed Commandeer). Round 20c of PR #1173 (rulings 2005-2017, review
+/// of 504207bea, finding 3): that player as the spell's move off the stack
+/// records it, bound to its caster or a completed Commandeer
+/// (`resolved_under_v1`), and returned. A spell merely waiting on the stack
+/// (another resolution first), a fizzle (no loss) or an unrelated loss
+/// shows nothing, and the entry row's own controller stands.
 ///
 /// `ReanimateV1` loses life only for a positive value (rulings 1426-1436),
 /// so a card of mana value zero leaves no loss to show the resolution. Its
@@ -6028,7 +6030,7 @@ fn spell_resolved_return_v1(
     card: (ObjectId, u32),
     entry: usize,
     responses: Option<&EntryCopiesV1>,
-) -> Option<()> {
+) -> Option<PlayerId> {
     let history = &state.engine.event_history;
     // Round 19d of PR #1173 (rulings 1938-1947): or in that incarnation when
     // a completed Misdirection chose it as the new target
@@ -6058,8 +6060,9 @@ fn spell_resolved_return_v1(
     let definition = CARD_DEFS.get(usize::from(physical_printing_v1(state, card.0)?))?;
     let value = i32::from(definition.mana_value);
     // Round 19d of PR #1173 (rulings 1938-1947): the player it resolved
-    // under loses the life (`resolving_controller_v1`).
-    let loser = resolving_controller_v1(state, cast_at, receipt, entry)?;
+    // under loses the life. Round 20c (rulings 2005-2017): as its departure
+    // records it (`resolved_under_v1`).
+    let loser = resolved_under_v1(state, (cast_at, receipt), entry, resolved)?;
     let losses: Vec<(usize, i32)> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
             Some(CommittedEvent::LifeLoss { player, amount }) if *player == loser => {
@@ -6074,7 +6077,7 @@ fn spell_resolved_return_v1(
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return (replaced_loss_v1(state, loser, value, at) == Some(amount)).then_some(());
+        return (replaced_loss_v1(state, loser, value, at) == Some(amount)).then_some(loser);
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -6087,7 +6090,7 @@ fn spell_resolved_return_v1(
         return None;
     }
     let Some(copies) = responses else {
-        return Some(());
+        return Some(loser);
     };
     completed_responses_v1(
         state,
@@ -6097,7 +6100,7 @@ fn spell_resolved_return_v1(
         entry,
         copies,
     )
-    .map(|_| ())
+    .map(|_| loser)
 }
 
 /// The life `player` loses at the row `at` when it would lose `amount`, as
@@ -7643,7 +7646,8 @@ fn inner_sprite_returns_v1(
 ///   is that spell's move off the stack, and its latest published cast
 ///   before the return is after `start`, resolving under `controller`: its
 ///   caster or, round 19d of PR #1173 (rulings 1938-1947), the caster of a
-///   completed Commandeer aimed at it (`resolving_controller_v1`).
+///   completed Commandeer aimed at it; round 20c (rulings 2005-2017), as
+///   that move records it (`resolved_under_v1`).
 /// - Shallow Grave or Corpse Dance (`graveyard_spell_response_v1`): the
 ///   checked printing, on the stack at its cast generation at the return,
 ///   the Sprite a card its caster owns and not a token, and that departure
@@ -7672,13 +7676,18 @@ fn spell_returned_sprite_v1(
     let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, sprite, entered) else {
         return false;
     };
+    let Some(left) = (entered + 1..history.len()).find(|&i| {
+        history
+            .get(i)
+            .is_some_and(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
+    }) else {
+        return false;
+    };
     let Some(CommittedEvent::ZoneChange {
         object: spell,
         from: Zone::Stack,
         ..
-    }) = history[entered + 1..history.len()]
-        .iter()
-        .find(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
+    }) = history.get(left)
     else {
         return false;
     };
@@ -7696,9 +7705,10 @@ fn spell_returned_sprite_v1(
         return false;
     };
     // Round 19d (rulings 1938-1947): the player it resolved under, its
-    // caster unless a completed Commandeer took it.
+    // caster unless a completed Commandeer took it. Round 20c (rulings
+    // 2005-2017): as that departure records it (`resolved_under_v1`).
     cast_at > start
-        && resolving_controller_v1(state, cast_at, receipt, entered) == Some(controller)
+        && resolved_under_v1(state, (cast_at, receipt), entered, left) == Some(controller)
         && ((graveyard == controller
             && graveyard_spell_response_v1(state, cast_at, sprite, entered))
             || targeted_spell_response_v1(state, cast_at, (sprite, generation), entered))
@@ -8985,7 +8995,8 @@ fn departed_with_entry_return_v1(
 /// at most one return even after the delayed exile record is consumed.
 /// Round 19d of PR #1173 (rulings 1938-1947): "its caster" is the player it
 /// resolves under, its caster or the caster of a completed Commandeer aimed
-/// at it (`resolving_controller_v1`).
+/// at it. Round 20c (rulings 2005-2017, review of 504207bea, finding 3): as
+/// that departure records it (`resolved_under_v1`).
 fn graveyard_spell_response_v1(
     state: &GameState,
     cast_at: usize,
@@ -9004,63 +9015,85 @@ fn graveyard_spell_response_v1(
     else {
         return false;
     };
-    // Round 20b of PR #1173 (rulings 2005-2017): none when contradicted.
-    let Some(resolver) = resolving_controller_v1(state, cast_at, receipt, entry) else {
+    let Some(left) = (entry + 1..history.len()).find(|&i| {
+        history
+            .get(i)
+            .is_some_and(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
+    }) else {
         return false;
     };
-    if !matches!(
+    if !matches!(history.get(left), Some(CommittedEvent::ZoneChange {
+        object: spell,
+        from: Zone::Stack,
+        to: Zone::Graveyard | Zone::Hand | Zone::Exile,
+        ..
+    }) if *spell == receipt.spell)
+    {
+        return false;
+    }
+    // Round 20b of PR #1173 (rulings 2005-2017): none when contradicted.
+    // Round 20c: under the player that departure records.
+    let Some(resolver) = resolved_under_v1(state, (cast_at, receipt), entry, left) else {
+        return false;
+    };
+    matches!(
         registered_route(printing),
         Some(Route::ResolvingSpell {
             from: Zone::Graveyard,
             targeted: false,
             under_owner: false,
         })
-    ) || !state
+    ) && state
         .objects
         .try_get(object)
         .is_some_and(|card| card.owner == resolver && !card.v4.is_token)
-        || !creature_card_v1(state, object)
-        || zone_and_zcc_before(state, receipt.spell, entry)
-            != Some((Zone::Stack, receipt.stack_zone_change_count))
-    {
-        return false;
-    }
-    let next = history[entry + 1..history.len()]
-        .iter()
-        .find(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)));
-    matches!(next, Some(CommittedEvent::ZoneChange {
-        object: spell,
-        from: Zone::Stack,
-        to: Zone::Graveyard | Zone::Hand | Zone::Exile,
-        ..
-    }) if *spell == receipt.spell)
+        && creature_card_v1(state, object)
+        && zone_and_zcc_before(state, receipt.spell, entry)
+            == Some((Zone::Stack, receipt.stack_zone_change_count))
 }
 
 /// The player under whose control the spell of the published cast
-/// `receipt`, at the row `cast_at`, resolved at the row `at` (round 19d of
-/// PR #1173, rulings 1938-1947, review of 80d283b77, finding 3): its
-/// caster, or the caster of the latest Commandeer aimed at it that
-/// completed before `at` (`engine::gain_control_of_spell_v1`), read from
-/// positive evidence only (`completed_spells_aimed_at_v1`). A Commandeer
-/// aimed at another spell or incarnation, still on the stack at `at`, or
-/// never published changes nothing, and the caster stands. The caller
-/// still requires the spell on the stack at its cast's generation at the
-/// return. Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea,
-/// finding 2): by each Commandeer's final aim before its departure; None
-/// when a Commandeer's rows contradict the history.
-fn resolving_controller_v1(
+/// `receipt`, at the row `cast_at`, resolved the return at the row `entry`,
+/// as its own move off the stack at the row `left` records it (round 20c of
+/// PR #1173, rulings 2005-2017, review of 504207bea, finding 3).
+/// `engine::gain_control_of_spell_v1` sets both the stack item's and the
+/// object's controller, so that move's `controller_before` names the
+/// player who controlled the spell as it left. That player is bound to
+/// positive evidence: the caster, or the caster of a Commandeer aimed at
+/// the spell that completed before `entry`, by its final aim
+/// (`completed_spells_aimed_at_v1`). A completed Commandeer may have been
+/// countered (a target alone does not establish its resolution), so its
+/// caster is allowed there, never required. Any other player, a row at
+/// `left` that is not that spell's move off the stack, or a Commandeer
+/// whose rows contradict the history refuses (None). Round 19d's reading
+/// (rulings 1938-1947), the latest such Commandeer's caster without the
+/// departure, is replaced. The caller requires the spell on the stack at
+/// its cast's generation at the return and no move between the return and
+/// `left`.
+fn resolved_under_v1(
     state: &GameState,
-    cast_at: usize,
-    receipt: &crate::cast_identity_v1::ReceiptV1,
-    at: usize,
+    (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
+    entry: usize,
+    left: usize,
 ) -> Option<PlayerId> {
-    let commandeers = completed_spells_aimed_at_v1(state, (cast_at, receipt), "Commandeer", at)?;
-    Some(
-        commandeers
+    let Some(CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Stack,
+        controller_before,
+        ..
+    }) = state.engine.event_history.get(left)
+    else {
+        return None;
+    };
+    if *object != receipt.spell {
+        return None;
+    }
+    let commandeers = completed_spells_aimed_at_v1(state, (cast_at, receipt), "Commandeer", entry)?;
+    (*controller_before == receipt.controller
+        || commandeers
             .iter()
-            .max_by_key(|&&(left, _)| left)
-            .map_or(receipt.controller, |&(_, controller)| controller),
-    )
+            .any(|&(_, commander)| commander == *controller_before))
+    .then_some(*controller_before)
 }
 
 /// Whether the latest Misdirection aimed at the spell of the published cast
@@ -9130,7 +9163,7 @@ fn retargeted_to_v1(
 /// not read and refuses too. One still on the stack at `before` completed
 /// nothing. Otherwise the departure and caster of each whose final aim is
 /// the aimed spell, in publication order. Shared by
-/// `resolving_controller_v1` (Commandeer) and `retargeted_to_v1`
+/// `resolved_under_v1` (Commandeer) and `retargeted_to_v1`
 /// (Misdirection), whose targets are spells and always logged.
 fn completed_spells_aimed_at_v1(
     state: &GameState,
