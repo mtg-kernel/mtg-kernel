@@ -10251,7 +10251,9 @@ struct TakenSpellV1 {
 /// (`spell_takers_v1`), never an absent aim that a copy's live fresh choice
 /// could stand beside. Round 34a (rulings 3353-3365, review of c514db205,
 /// finding 1): None too when such a frozen copy's origin records a parent
-/// controller other than the caster the parent's publication names.
+/// controller other than the caster the parent's publication names. Round
+/// 34b (finding 2): and when a physical parent of a printing whose every
+/// cast names one target has two target rows before its publication.
 fn copy_parent_aim_v1(
     state: &GameState,
     origin: crate::state::SpellCopyOriginV4,
@@ -10322,10 +10324,11 @@ fn copy_parent_aim_v1(
     if frozen && caster != Some(origin.parent_controller) {
         return None;
     }
-    let bound = if frozen { made } else { created };
-    let Some((row, aim, controller)) = history
+    // The parent's target rows before the creation: each one's place, aim
+    // and player.
+    let rows: Vec<(usize, (ObjectId, u32), PlayerId)> = history
         .of_kinds_v2(&[EventKindV1::Targeted])
-        .take_while(|(position, _)| *position < bound)
+        .take_while(|(position, _)| *position < created)
         .filter_map(|(position, event)| match event {
             CommittedEvent::Targeted {
                 target,
@@ -10339,7 +10342,26 @@ fn copy_parent_aim_v1(
             )),
             _ => None,
         })
-        .last()
+        .collect();
+    // Round 34b (rulings 3353-3365, review of c514db205, finding 2): a
+    // physical parent of a printing whose every cast names one target
+    // (`single_target_printing_v1`) is announced once before its
+    // publication: the cast logs its one target's row
+    // (`engine::log_final_targeting_events`), then publishes, and its
+    // identity exists only from that cast, with no priority between. So two
+    // of its rows before its publication cannot both be real, whichever row
+    // is read below and however a later genuine retarget follows. A cast
+    // whose publication is absent was already left absent above, and a
+    // printing with more targets is not read so.
+    let before_publication = rows.iter().filter(|(position, ..)| *position < made);
+    if !origin.parent_was_copy
+        && single_target_printing_v1(origin.parent_card_def)
+        && before_publication.count() > 1
+    {
+        return None;
+    }
+    let bound = if frozen { made } else { created };
+    let Some(&(row, aim, controller)) = rows.iter().rev().find(|(position, ..)| *position < bound)
     else {
         return Some(None);
     };
@@ -11149,6 +11171,9 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   snapshot copy made once its physical parent left the stack records
 ///   that parent's caster, as its publication names it, as the parent's
 ///   controller, the snapshot taken at the cast (`copy_parent_aim_v1`).
+///   Round 34b (finding 2): a copy's physical parent of a printing whose
+///   every cast names one target has at most one target row before its
+///   publication, its announcement, whatever later row a copy reads.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
