@@ -29196,6 +29196,41 @@ fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> Obj
 }
 
 #[test]
+fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut base = ready_v1(actor);
+        let donor = r12a_golem_v1(&mut base, actor, prototype);
+        let link = live_link_v1(&base, donor);
+        let mut game = reanimated_v1(&base, actor, donor).expect("copy the physical Golem");
+        golem_recipient_v1(&game, donor, prototype);
+        cover_with_stone_v1(&mut game, actor, donor);
+        let label = format!("R17f covered physical donor prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let pf = &mut game.eternal_v1.as_mut().unwrap().pf2c;
+        let saved = pf.saheeli_prev_prototyped.clone();
+        assert_eq!(saved.contains(&link), prototype);
+        if prototype {
+            pf.saheeli_prev_prototyped.retain(|&m| m != link);
+        } else {
+            pf.saheeli_prev_prototyped.push(link);
+        }
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &game, true);
+        game.eternal_v1
+            .as_mut()
+            .unwrap()
+            .pf2c
+            .saheeli_prev_prototyped = saved;
+        verdict_v1(&mut wrong, &format!("{label} restored"), &game, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, &game)
+        });
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round17e_eternal_saheeli_saves_each_copy_layer() {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     let actor = PlayerId::P0;
