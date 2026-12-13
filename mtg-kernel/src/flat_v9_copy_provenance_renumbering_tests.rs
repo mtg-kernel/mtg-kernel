@@ -25288,16 +25288,35 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
         ),
         ("the counter's target row with the identity zero", unissued),
     ];
-    edits.push(match counter {
-        R16aCounterV1::Sprite => (
-            "the Sprite's entry moved after its trigger's target row",
-            late_entry,
-        ),
-        R16aCounterV1::Decree => (
+    let other_cast_controller: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, bind, |row| {
+            row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
+        })
+    };
+    match counter {
+        R16aCounterV1::Sprite => {
+            assert!(matches!(
+                history.get(bind),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Stack, to: Zone::Battlefield, controller_before, ..
+                }) if *controller_before == opponent
+            ));
+            edits.extend([
+                (
+                    "the Sprite's entry moved after its trigger's target row",
+                    late_entry,
+                ),
+                (
+                    "the first Sprite left the stack under the wrong controller",
+                    other_cast_controller,
+                ),
+            ]);
+        }
+        R16aCounterV1::Decree => edits.push((
             "the counter's cycling discard replaced by an unrelated row",
             no_counter_discard,
-        ),
-    });
+        )),
+    }
     match removal {
         R15lRemovalV1::Force => edits.extend([
             (
