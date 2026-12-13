@@ -44293,6 +44293,103 @@ fn flat_v9_round19as_eternal_ballista_over_swords_after_show_and_tell() {
     unrelated_swords_v1(SwordsAimV1::Show);
 }
 
+/// Solitude is already waiting when Stoneforge puts the Aegis into play.
+/// Its target is chosen after the Aegis trigger has finished.
+fn solitude_below_stoneforge_v1(borrow_golem: bool) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let elf = put(&mut game, other, "Llanowar Elves", Zone::Battlefield);
+    let (borrow, taken) = if borrow_golem {
+        (golem, elf)
+    } else {
+        (elf, golem)
+    };
+    let mystic = put(&mut game, actor, "Stoneforge Mystic", Zone::Battlefield);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let solitude = put(&mut game, actor, "Solitude", Zone::Hand);
+    let start = game.engine.event_history.len();
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    cast_v1(&mut game, solitude, &[]);
+    run_until_v1(
+        &mut game,
+        |s, d| {
+            matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && s.stack.last().is_some_and(|item| item.source == solitude)
+        },
+        |_, d| {
+            matches!(d, Decision::ChooseCastMode { .. })
+                .then_some(Action::ChooseCastMode(engine::CastMode::Normal))
+        },
+    );
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    activate_v1(&mut game, mystic, 0, &[]);
+    run_until_v1(&mut game, idle_v1, |_, d| match d {
+        Decision::ChooseEffectTargets { source, .. } if *source == mystic => {
+            Some(Action::ChooseEffectTarget(Target::Object(aegis)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == aegis => {
+            Some(Action::ChooseTarget(Target::Object(borrow)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == solitude => {
+            Some(Action::ChooseTarget(Target::Object(taken)))
+        }
+        _ => None,
+    });
+    let mut rows = game.engine.event_history[start..].iter();
+    assert!(rows.any(
+        |e| matches!(e, CommittedEvent::PublishedCastIdentityV1 { receipt }
+        if receipt.spell == solitude)
+    ));
+    assert!(rows.any(|e| matches!(e, CommittedEvent::ZoneChange {
+        object, from: Zone::Hand, to: Zone::Battlefield, ..
+    } if *object == aegis)));
+    assert!(rows.any(|e| matches!(e, CommittedEvent::Targeted { target, .. } if *target == borrow)));
+    assert!(rows.any(|e| matches!(e, CommittedEvent::ZoneChange {
+        object, to: Zone::Exile, ..
+    } if *object == borrow)));
+    assert!(rows.any(|e| matches!(e, CommittedEvent::ZoneChange {
+        object, from: Zone::Stack, to: Zone::Battlefield, ..
+    } if *object == solitude)));
+    assert!(rows.any(|e| matches!(e, CommittedEvent::Targeted { target, .. } if *target == taken)));
+    assert_eq!(
+        game.objects.get(borrow).v4.exiled_by,
+        Some(live_link_v1(&game, aegis))
+    );
+    assert_eq!(game.objects.get(taken).zone, Zone::Exile);
+    assert_eq!(game.objects.get(taken).v4.exiled_by, None);
+    move_aegis_v1(&mut game, aegis, host);
+    let donor = if borrow_golem { host } else { model };
+    let mut copied = reanimated_v1(&game, actor, donor).unwrap();
+    golem_recipient_v1(&copied, donor, false);
+    let spare = put(&mut copied, actor, "Myr Enforcer", Zone::Battlefield);
+    move_aegis_v1(&mut copied, aegis, spare);
+    retrieve_exile_with_karn_v1(&mut copied, golem);
+    for removed in [false, true] {
+        if removed {
+            disenchant_aegis_v1(&mut copied, actor, aegis);
+        }
+        if borrow_golem {
+            assert_relabeled_game_holds_v1("R19ax earlier Aegis target", actor, &copied);
+        } else {
+            check_other_donor_v1(&copied, model, host);
+        }
+    }
+}
+
+#[test]
+fn flat_v9_round19ax_eternal_solitude_below_stoneforge_takes_the_golem() {
+    solitude_below_stoneforge_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ax_eternal_aegis_above_solitude_takes_the_golem() {
+    solitude_below_stoneforge_v1(true);
+}
+
 fn put_aegis_over_elf_v1(game: &mut GameState, show: bool) -> (ObjectId, ObjectId) {
     let actor = PlayerId::P0;
     let elf = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
