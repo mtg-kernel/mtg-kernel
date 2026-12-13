@@ -8,11 +8,14 @@ use mtg_kernel::card_def::{
     card_id_by_name, AltCostCondition, CardCapability, CardDef, CardType, Keywords, Subtype,
     Supertype, CARD_DEFS,
 };
+use mtg_kernel::cast_identity_v1::PublicIdentityV1;
 use mtg_kernel::engine::{self, Action, CastMode, Decision, OptionalCostChoice};
 use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
-use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target, Zone};
+use mtg_kernel::state::{
+    GameObject, GameState, ObjectStateV4, StackItemKind, StackTargetContractV4, Step, Target, Zone,
+};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -1323,6 +1326,318 @@ fn ragavan_dashes_with_haste_returns_at_end_and_pilfers_on_combat_damage() {
         hand_contains(&state, P0, ragavan),
         "returned at the end step"
     );
+}
+
+// ---- Storm copies of a pilfered spell (#1216) ----------------------------------
+
+/// P0 casts Lotus Petal and dashes Ragavan: two spells this turn. Ragavan's
+/// combat damage exiles the top card of P1's library, the Storm spell `name`
+/// that P1 owns, and P0 casts it with Ragavan's permission in its second main
+/// phase. Returns that spell, waiting under its Storm trigger, with its cast
+/// marker's history index and the trigger's stack identity.
+fn cast_pilfered_storm_spell(
+    state: &mut GameState,
+    name: &str,
+    color: ManaColor,
+    targets: &[Target],
+) -> (ObjectId, usize, StackItemId) {
+    let petal = put(state, P0, "Lotus Petal", Zone::Hand);
+    let ragavan = put(state, P0, "Ragavan, Nimble Pilferer", Zone::Hand);
+    cast(state, petal, &[]);
+    settled(state);
+    pool(state, P0, &[ManaColor::R], 1);
+    cast(state, ragavan, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Alternative),
+        other => first_answer(other),
+    });
+    assert_eq!(zone(state, ragavan), Zone::Battlefield);
+    let spell = state.players[1].library[0];
+    assert_eq!(name_of(state, spell), name);
+    attack_with(state, vec![ragavan], |_, _| None);
+    assert_eq!(state.players[1].life, 18);
+    assert_eq!(zone(state, spell), Zone::Exile);
+    assert_eq!(state.objects.get(spell).owner, P1);
+    let exiled = state.objects.get(spell).zone_change_count;
+
+    pool(state, P0, &[color], 1);
+    cast(state, spell, targets);
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let [original, storm] = state.stack.as_slice() else {
+        panic!("expected {name} under its Storm trigger");
+    };
+    assert_eq!(original.kind, StackItemKind::Spell);
+    assert_eq!(original.source, spell);
+    assert!(!original.is_copy);
+    assert_eq!(original.controller, P0);
+    assert_eq!(original.targets, targets);
+    assert_eq!(storm.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(storm.source, spell);
+    assert_eq!(storm.controller, P0);
+    let original_id = original.v4.stack_item_id;
+    let trigger = storm.v4.stack_item_id;
+    let object = state.objects.get(spell);
+    assert_eq!(
+        (object.owner, object.controller, object.zone),
+        (P1, P0, Zone::Stack),
+        "P0 controls the card P1 owns"
+    );
+    assert_eq!(object.zone_change_count, exiled + 1);
+
+    // The cast: its receipt directly before its marker names P1 as the
+    // owner and P0 as the controller of the card cast from exile.
+    let history = &state.engine.event_history;
+    let marker = history
+        .iter()
+        .position(|event| {
+            matches!(event, CommittedEvent::SpellCast { spell: cast, .. } if *cast == spell)
+        })
+        .expect("the cast's marker");
+    assert!(matches!(
+        history.get(marker),
+        Some(CommittedEvent::SpellCast { controller: P0, .. })
+    ));
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(marker - 1) else {
+        panic!("the cast's receipt precedes its marker");
+    };
+    assert_eq!(receipt.spell_cast_history_index, marker as u64);
+    assert_eq!(receipt.spell, spell);
+    assert_eq!((receipt.owner, receipt.controller), (P1, P0));
+    assert_eq!(receipt.origin_zone, Zone::Exile);
+    assert_eq!(receipt.origin_zone_change_count, exiled);
+    assert_eq!(receipt.stack_zone_change_count, exiled + 1);
+    assert_eq!(receipt.stack_item_id, original_id);
+    assert_eq!(
+        receipt.public_identity,
+        PublicIdentityV1::Known { card_def: id(name) }
+    );
+
+    // A positive Storm count: the trigger placed for this cast is entitled
+    // to one copy for each of the two earlier spells.
+    let placed: Vec<_> = history
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::StormTriggerPlacedV1 {
+                trigger,
+                cast,
+                entitled,
+            } => Some((*trigger, *cast, *entitled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed, [(trigger, marker as u32, 2)]);
+    assert_eq!(state.players[0].spells_cast_this_turn, 3);
+    (spell, marker, trigger)
+}
+
+/// Checks the copies the Storm trigger `trigger` made of P1's `spell`, cast
+/// by P0 at the marker `marker`, while they wait on the stack. A copy of a
+/// spell is owned by the player under whose control it was put on the stack
+/// (707.10), so P0 owns and controls each copy object, while its origin
+/// still names its parent as P1 owned it and P0 controlled it. Returns the
+/// copies in creation order.
+fn storm_copies_owned_by_p0(
+    state: &GameState,
+    spell: ObjectId,
+    marker: usize,
+    trigger: StackItemId,
+) -> Vec<(ObjectId, StackItemId)> {
+    let history = &state.engine.event_history;
+    let parent = state.objects.get(spell);
+    assert_eq!((parent.owner, parent.controller), (P1, P0));
+    let batches: Vec<&Vec<StackItemId>> = history
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::StormCopiesCreatedV1 {
+                trigger: made_by,
+                cast,
+                copies,
+            } if *made_by == trigger && *cast as usize == marker => Some(copies),
+            _ => None,
+        })
+        .collect();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one batch for the trigger: {batches:?}");
+    };
+    let copies: Vec<(ObjectId, StackItemId)> = state
+        .stack
+        .iter()
+        .filter(|item| item.is_copy)
+        .map(|item| (item.source, item.v4.stack_item_id))
+        .collect();
+    assert_eq!(copies.len(), 2, "one copy for each earlier spell");
+    let ids: Vec<StackItemId> = copies.iter().map(|&(_, id)| id).collect();
+    assert_eq!(&ids, *batch, "the batch lists the copies in creation order");
+    for &(copy, stack_item_id) in &copies {
+        let item = state
+            .stack
+            .iter()
+            .find(|item| item.v4.stack_item_id == stack_item_id)
+            .expect("the copy's stack row");
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!(item.controller, P0);
+        let contract = item.v4.source_contract.expect("the copy's source contract");
+        assert_eq!(
+            (contract.source, contract.owner, contract.controller),
+            (copy, P0, P0)
+        );
+        let object = state.objects.get(copy);
+        assert_eq!(object.card_def, parent.card_def);
+        assert_eq!(object.zone, Zone::Stack);
+        assert_eq!(
+            (object.owner, object.controller),
+            (P0, P0),
+            "the copy belongs to the player who controls it, not to its parent's owner"
+        );
+        let origin = object
+            .spell_copy_origin
+            .expect("a Storm copy records its parent");
+        assert_eq!(origin.parent, spell);
+        assert_eq!(origin.parent_card_def, parent.card_def);
+        assert_eq!((origin.parent_owner, origin.parent_controller), (P1, P0));
+        assert_eq!(
+            origin.parent_stack_zone_change_count,
+            parent.zone_change_count
+        );
+        assert!(!origin.parent_was_copy);
+        assert!(history.iter().any(|event| matches!(
+            event,
+            CommittedEvent::SpellCopyCreatedV1 { copy: c, stack_item_id: s, origin: o }
+                if *c == copy && *s == stack_item_id && *o == origin
+        )));
+    }
+    copies
+}
+
+/// After everything resolved: each copy left the stack and ceased to exist
+/// (its record says so and no zone holds it), and the card went to its
+/// owner's graveyard.
+fn storm_copies_ceased(state: &GameState, spell: ObjectId, copies: &[(ObjectId, StackItemId)]) {
+    assert!(state.stack.is_empty());
+    assert_eq!(zone(state, spell), Zone::Graveyard);
+    assert!(
+        state.players[1].graveyard.contains(&spell),
+        "its owner's graveyard"
+    );
+    for &(copy, stack_item_id) in copies {
+        assert!(state.engine.event_history.iter().any(|event| matches!(
+            event,
+            CommittedEvent::SpellCopyCeasedV1 { copy: c, stack_item_id: s }
+                if *c == copy && *s == stack_item_id
+        )));
+        let held = state.players.iter().any(|seat| {
+            seat.library.contains(&copy)
+                || seat.hand.contains(&copy)
+                || seat.battlefield.contains(&copy)
+                || seat.graveyard.contains(&copy)
+        }) || state.exile.contains(&copy);
+        assert!(!held, "a copy that left the stack is in no zone");
+    }
+}
+
+#[test]
+fn pilfered_weather_the_storm_copies_belong_to_their_controller() {
+    let mut state = game(&["Weather the Storm", "Island", "Island", "Island"]);
+    let (weather, marker, trigger) =
+        cast_pilfered_storm_spell(&mut state, "Weather the Storm", ManaColor::G, &[]);
+    pass_until(&mut state, |state| {
+        state.stack.iter().any(|item| item.is_copy)
+    });
+    assert!(
+        state
+            .stack
+            .iter()
+            .all(|item| item.v4.stack_item_id != trigger),
+        "the trigger resolved"
+    );
+    let copies = storm_copies_owned_by_p0(&state, weather, marker, trigger);
+    assert_eq!(state.stack.len(), 3, "the copies wait above the original");
+    settled(&mut state);
+    assert_eq!(
+        state.players.each_ref().map(|p| p.life),
+        [29, 18],
+        "the original and both copies resolved for 3 life each"
+    );
+    storm_copies_ceased(&state, weather, &copies);
+}
+
+#[test]
+fn pilfered_brain_freeze_storm_copies_belong_to_their_controller_and_retarget() {
+    let mut library = vec!["Brain Freeze"];
+    library.extend(["Island"; 12]);
+    let mut state = game(&library);
+    let targets = [Target::Player(P1)];
+    let (freeze, marker, trigger) =
+        cast_pilfered_storm_spell(&mut state, "Brain Freeze", ManaColor::U, &targets);
+    assert_eq!(
+        state.stack[0].v4.target_contracts,
+        [StackTargetContractV4::Player(P1)]
+    );
+    let before = state.players.each_ref().map(|p| p.library.len());
+    let finalized = |state: &GameState| {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::StormCopyTargetsFinalizedV1 { copy } => Some(*copy),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // P0, the copies' controller, is offered new targets for each copy and
+    // chooses P1 again.
+    let mut prompts = 0;
+    run_until(
+        &mut state,
+        |state| finalized(state).len() == 2 && state.engine.pending_effect.is_none(),
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets {
+                player: P0,
+                source,
+                legal_targets,
+                can_finish: true,
+                ..
+            } if *source == freeze && legal_targets.contains(&Target::Player(P1)) => {
+                prompts += 1;
+                Some(Action::ChooseEffectTarget(Target::Player(P1)))
+            }
+            Decision::ChooseEffectTargets { .. } => panic!("{decision:?}"),
+            _ => None,
+        },
+    );
+    assert_eq!(prompts, 2, "one target choice for each copy");
+    assert!(
+        state
+            .stack
+            .iter()
+            .all(|item| item.v4.stack_item_id != trigger),
+        "the trigger resolved"
+    );
+    let copies = storm_copies_owned_by_p0(&state, freeze, marker, trigger);
+    let ids: Vec<StackItemId> = copies.iter().map(|&(_, id)| id).collect();
+    assert_eq!(
+        finalized(&state),
+        ids,
+        "targets finalized in creation order"
+    );
+    for item in state.stack.iter().filter(|item| item.is_copy) {
+        assert_eq!(item.targets, targets);
+        assert_eq!(
+            item.v4.target_contracts,
+            [StackTargetContractV4::Player(P1)]
+        );
+    }
+    settled(&mut state);
+    assert_eq!(
+        state.players.each_ref().map(|p| p.library.len()),
+        [before[0], before[1] - 9],
+        "the original and both copies resolved, each milling P1 for 3"
+    );
+    storm_copies_ceased(&state, freeze, &copies);
 }
 
 #[test]
