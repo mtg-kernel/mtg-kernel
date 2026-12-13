@@ -16267,6 +16267,9 @@ enum R9lRouteV1 {
     /// The opponent reanimates its own Lion Sash while the actor's Oko
     /// activation and Necromancy trigger wait below it.
     Reconfigure,
+    /// Dress Down enters before or after Lion Sash returns. It leaves
+    /// again before Necromancy returns the Image.
+    DressedSash { before: bool },
     /// Round 16a of PR #1173 (rulings 1770-1779): as `SpriteBelow(false)`,
     /// with the caster's Brainstorm (`R15L_SECOND_BELOW_V1`) cast above Dark
     /// Ritual before Necromancy. With Necromancy's trigger waiting, the owner
@@ -16716,6 +16719,7 @@ fn r9l_game_from_v1(
             | R9lRouteV1::TeferiReanimate
             | R9lRouteV1::TeferiBallista
             | R9lRouteV1::Reconfigure
+            | R9lRouteV1::DressedSash { .. }
             | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
@@ -16830,7 +16834,11 @@ fn r9l_game_from_v1(
     }
     // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
     // Round 15h: the owner's Walking Ballista there instead.
-    let sash = (route == R9lRouteV1::Reconfigure).then(|| {
+    let sash = matches!(
+        route,
+        R9lRouteV1::Reconfigure | R9lRouteV1::DressedSash { .. }
+    )
+    .then(|| {
         // As in the Reanimate response above the counter, the opponent's
         // Teferi permission lasts through the actor's turn.
         crate::eternal_legacy_e8a_v1::e8a_state(&mut state)
@@ -17199,7 +17207,11 @@ fn r9l_game_from_v1(
             }
         }
         if let Some(sash) = sash {
-            reanimate_above_necromancy_v1(state, owner, necromancy, sash, Zone::Battlefield)?;
+            if let R9lRouteV1::DressedSash { before } = route {
+                r21h_return_v1(state, actor, necromancy, sash, before)?;
+            } else {
+                reanimate_above_necromancy_v1(state, owner, necromancy, sash, Zone::Battlefield)?;
+            }
         }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
@@ -30684,6 +30696,100 @@ fn flat_v9_round21g_eternal_reconfigure_does_not_redate_a_reanimated_lion_sash()
     });
     r20k_loss_checks_v1(&mut wrong, "unattached again", &detached, loss, 4, false);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// No Sprite trigger is needed. Leave the Image in the graveyard until
+/// the Sash has entered and Dress Down and its draw have both resolved.
+fn r21h_return_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    necro: ObjectId,
+    sash: ObjectId,
+    before: bool,
+) -> Result<(), String> {
+    let priority = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.source == necro && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+    };
+    let reanimate = |state: &mut GameState| {
+        reanimate_above_necromancy_v1(state, actor.opponent(), necro, sash, Zone::Battlefield)
+    };
+    if !before {
+        reanimate(game)?;
+    }
+    run_until_v1(game, priority, |_, _| None);
+    let dress = put(game, actor, "Dress Down", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, dress, &[]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(dress).zone, Zone::Battlefield);
+    assert!(crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(game, None).is_some());
+    if before {
+        reanimate(game)?;
+        run_until_v1(game, priority, |_, _| None);
+    }
+    let disenchant = put(game, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(game, disenchant, &[Target::Object(dress)]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(dress).zone, Zone::Graveyard);
+    assert!(crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(game, None).is_none());
+    Ok(())
+}
+
+fn r21h_loss_v1(before: bool) {
+    let actor = PlayerId::P0;
+    let (game, [image, necro]) =
+        r9l_game_setup_v1(actor, true, R9lRouteV1::DressedSash { before }, |state| {
+            put(state, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        });
+    let game = game.expect("Dress Down and Reanimate above Necromancy");
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(necro).zone, Zone::Graveyard);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    let expected = if before { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let dress = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Dress Down").then_some(id))
+        .unwrap();
+    let moves = r9e_moves_v1(&game, dress, 0..game.engine.event_history.len());
+    let &[.., entered, removed] = moves.as_slice() else {
+        panic!("Dress Down cast, resolved and destroyed: {moves:?}");
+    };
+    assert!(matches!(
+        game.engine.event_history.get(entered),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            ..
+        })
+    ));
+    assert_eq!(entered < loss, before);
+    assert!(loss < removed);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "Dress Down gone", &copied, loss, expected, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21h_eternal_dress_down_covers_the_loss_only() {
+    r21h_loss_v1(true);
+}
+
+#[test]
+fn flat_v9_round21h_eternal_dress_down_after_the_loss() {
+    r21h_loss_v1(false);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
