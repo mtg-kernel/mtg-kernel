@@ -43408,6 +43408,80 @@ fn completed_aegis_response_v1(response: AegisResponseV1) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Both entry triggers have a target, and both cards come straight
+/// back. Journey returns its card before the Equipment leaves.
+fn simultaneous_aegis_and_journey_v1(borrow_golem: bool) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let journey = put(&mut game, other, "Journey to Nowhere", Zone::Hand);
+    let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
+    let (borrow, taken) = if borrow_golem {
+        (golem, enforcer)
+    } else {
+        (enforcer, golem)
+    };
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    cast_v1(&mut game, show, &[]);
+    run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+        Decision::ChooseEffectTargets { source, player, .. } if *source == show => {
+            let card = if *player == actor { aegis } else { journey };
+            Some(Action::ChooseEffectTarget(Target::Object(card)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == aegis => {
+            Some(Action::ChooseTarget(Target::Object(borrow)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == journey => {
+            Some(Action::ChooseTarget(Target::Object(taken)))
+        }
+        _ => None,
+    });
+    for (card, source) in [(borrow, aegis), (taken, journey)] {
+        assert_eq!(game.objects.get(card).zone, Zone::Exile);
+        assert_eq!(
+            game.objects.get(card).v4.exiled_by,
+            Some(live_link_v1(&game, source))
+        );
+    }
+    move_aegis_v1(&mut game, aegis, host);
+    let donor = if borrow_golem { host } else { model };
+    let mut copied = reanimated_v1(&game, actor, donor).unwrap();
+    golem_recipient_v1(&copied, donor, false);
+    disenchant_aegis_v1(&mut copied, actor, journey);
+    assert_eq!(copied.objects.get(taken).zone, Zone::Battlefield);
+    assert_eq!(copied.objects.get(borrow).zone, Zone::Exile);
+    assert_eq!(
+        copied.objects.get(aegis).v4.attached_to,
+        Some(live_link_v1(&copied, host))
+    );
+    assert_relabeled_game_holds_v1("Journey left first", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
+    assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+        &copied, host
+    ));
+    if borrow_golem {
+        assert_relabeled_game_holds_v1("Aegis returned the Golem", actor, &copied);
+    } else {
+        check_other_donor_v1(&copied, model, host);
+    }
+}
+
+#[test]
+fn flat_v9_round19ao_eternal_journey_return_precedes_the_aegis_departure() {
+    simultaneous_aegis_and_journey_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ao_eternal_aegis_return_follows_its_own_departure() {
+    simultaneous_aegis_and_journey_v1(true);
+}
+
 fn aegis_exile_evidence_v1(printing: &str) {
     let actor = PlayerId::P0;
     let (mut copied, aegis, card, index) = moved_aegis_after_copy_v1(printing);
