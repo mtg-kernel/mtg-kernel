@@ -16398,6 +16398,8 @@ enum R9lRouteV1 {
     /// (`r16a_counter_and_removal_v1`).
     /// The last field requests a Misdirection from Ritual to Brainstorm.
     RemovedAfterTarget(R16aCounterV1, R15lRemovalV1, bool),
+    /// Lutri copies Dark Ritual after the counter trigger targets it.
+    LutriAboveCounter(R16aCounterV1),
 }
 
 /// Round 16a of PR #1173 (rulings 1770-1779): the counter aimed at Dark
@@ -16941,6 +16943,7 @@ fn r9l_game_from_v1(
             | R9lRouteV1::SpellReturn(..)
             | R9lRouteV1::Prepared
             | R9lRouteV1::SpriteBelow(..)
+            | R9lRouteV1::LutriAboveCounter(_)
             | R9lRouteV1::SpriteAnswered(..)
             | R9lRouteV1::SpriteDelivered(..)
             | R9lRouteV1::TeferiReanimate
@@ -17231,6 +17234,7 @@ fn r9l_game_from_v1(
             R9lRouteV1::SpriteBelow(prepared_below) => Some(prepared_below),
             R9lRouteV1::SpriteAnswered(_) => Some(true),
             R9lRouteV1::SpriteDelivered(_)
+            | R9lRouteV1::LutriAboveCounter(_)
             | R9lRouteV1::TeferiReanimate
             | R9lRouteV1::RemovedAfterTarget(..) => Some(false),
             _ => None,
@@ -17407,6 +17411,9 @@ fn r9l_game_from_v1(
                 })
             };
             let (_, offered) = match route {
+                R9lRouteV1::LutriAboveCounter(counter) => {
+                    lutri_over_counter_v1(state, owner, trigger_on_top, spell, counter)
+                }
                 R9lRouteV1::SpriteAnswered(answer) => {
                     sprite_answered_v1(state, (owner, caster), trigger_on_top, spell, |state| {
                         r13e_answer_v1(state, caster, answer, bolt_target)
@@ -21839,6 +21846,210 @@ fn flat_v9_round15g_eternal_cycled_decree_below_reanimate() {
     r15g_decree_below_v1(false, "R15g Decree below Reanimate");
 }
 
+fn start_ritual_counter_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    counter: R16aCounterV1,
+) -> ObjectId {
+    match counter {
+        R16aCounterV1::Sprite => {
+            let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(game, sprite, &[]);
+            sprite
+        }
+        R16aCounterV1::Decree => {
+            let decree = put(game, player, "Decree of Silence", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+            activate_v1(game, decree, 0, &[]);
+            decree
+        }
+    }
+}
+
+/// Lutri's trigger and the waiting counter both name the original Ritual.
+/// Resolve the copy first and observe the same counter still waiting.
+fn lutri_over_counter_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+    counter: R16aCounterV1,
+) -> (ObjectId, Vec<Target>) {
+    let caster = game.objects.get(spell).controller;
+    counter_answered_v1(game, (player, caster), waiting, spell, counter, |game| {
+        let trigger = game.stack.last().unwrap();
+        assert_eq!(trigger.targets, [Target::Object(spell)]);
+        let original = trigger.v4.stack_item_id;
+        let lutri = put(game, caster, "Lutri, the Spellchaser", Zone::Hand);
+        add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+        cast_v1(game, lutri, &[]);
+        run_until_v1(
+            game,
+            |state, d| {
+                matches!(d, Decision::CastSpellOrPass { .. })
+                    && state
+                        .stack
+                        .last()
+                        .is_some_and(|item| item.v4.stack_item_id == original)
+            },
+            |_, d| match d {
+                Decision::ChooseTargets {
+                    spell: source,
+                    legal_targets,
+                    ..
+                } if *source == lutri => {
+                    assert!(legal_targets.contains(&Target::Object(spell)));
+                    Some(Action::ChooseTarget(Target::Object(spell)))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(game.objects.get(lutri).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(spell).zone, Zone::Stack);
+    })
+}
+
+fn lutri_counter_verdicts_v1(counter: R16aCounterV1, necromancy: bool) {
+    let actor = PlayerId::P0;
+    let (game, land, player, returning) = if necromancy {
+        let (result, [image, _]) = r9l_game_v1(actor, true, R9lRouteV1::LutriAboveCounter(counter));
+        (
+            result.expect("Necromancy returned the Image"),
+            image,
+            actor.opponent(),
+            "Necromancy",
+        )
+    } else {
+        let (result, [arbor, ..]) =
+            reanimate_above_counter_v1(actor, false, None, None, Some(counter));
+        (
+            result.expect("Reanimate returned the Arbor"),
+            arbor,
+            actor,
+            "Reanimate",
+        )
+    };
+    let history = &game.engine.event_history;
+    let (cast, ritual, _, generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (above, ..) = r13d_cast_v1(&game, actor, returning);
+    let (lutri_cast, lutri, ..) = r13d_cast_v1(&game, actor, "Lutri, the Spellchaser");
+    let [entered] = r9e_moves_v1(&game, lutri, lutri_cast..history.len())[..] else {
+        panic!("Lutri entered once")
+    };
+    let [left] = r9e_moves_v1(&game, ritual, cast..history.len())[..] else {
+        panic!("the original Ritual left once")
+    };
+    assert_eq!(game.objects.get(ritual).zone, Zone::Graveyard);
+    let target = |at: usize, controller| {
+        let CommittedEvent::Targeted {
+            targeting_stack_item,
+            targeting_controller,
+            target_zone_change_count,
+            ..
+        } = history.get(at).unwrap()
+        else {
+            panic!("target row")
+        };
+        assert_eq!(*targeting_controller, controller);
+        assert_eq!(*target_zone_change_count, generation);
+        *targeting_stack_item
+    };
+    let aimed = targeted_after_v1(&game, above + 1, ritual);
+    let later = targeted_after_v1(&game, aimed + 1, ritual);
+    assert_ne!(target(aimed, player), target(later, actor));
+    let (made, copy, id) = (later + 1..left)
+        .find_map(|at| match history.get(at) {
+            Some(CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            }) if origin.parent == ritual => Some((at, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("Lutri copied the waiting Ritual");
+    assert!((made + 1..left).any(|at| matches!(history.get(at),
+        Some(CommittedEvent::SpellCopyCeasedV1 { copy: card, stack_item_id })
+            if *card == copy && *stack_item_id == id)));
+    assert!(
+        cast < above
+            && above < aimed
+            && aimed < lutri_cast
+            && lutri_cast < entered
+            && entered < later
+    );
+    let [returned, departed] = r9e_moves_v1(&game, land, 0..history.len())[..] else {
+        panic!("the land entered and left")
+    };
+    assert!(left < returned && returned < departed);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    assert!(returned < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    let label = format!("R24c {returning} {counter:?}");
+    let change = |s: &GameState, i, value: u32| {
+        with_history_row_v1(s, i, |row| {
+            row["Targeted"]["target_zone_change_count"] = value.into();
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &label,
+        &finished,
+        &[
+            ("only Lutri aimed", &|s| r9_unrelated_row_v1(s, aimed)),
+            ("counter has Lutri's identity", &|s| {
+                with_history_row_v1(s, aimed, |row| {
+                    row["Targeted"]["targeting_stack_item"] =
+                        serde_json::to_value(target(later, actor)).unwrap();
+                })
+            }),
+            ("counter wrong generation", &|s| {
+                change(s, aimed, generation + 1)
+            }),
+            ("Lutri wrong generation", &|s| {
+                change(s, later, generation + 1)
+            }),
+        ],
+    );
+    if let Ok(genuine) = &finished {
+        for (name, row) in [("counter", aimed), ("Lutri", later)] {
+            let restored = change(&change(genuine, row, generation + 1), row, generation);
+            verdict_v1(
+                &mut wrong,
+                &format!("{label}: restored {name}"),
+                &restored,
+                false,
+            );
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &label, actor, &finished);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round24c_eternal_lutri_over_sprite_below_necromancy() {
+    lutri_counter_verdicts_v1(R16aCounterV1::Sprite, true);
+}
+
+#[test]
+fn flat_v9_round24c_eternal_lutri_over_sprite_below_reanimate() {
+    lutri_counter_verdicts_v1(R16aCounterV1::Sprite, false);
+}
+
+#[test]
+fn flat_v9_round24c_eternal_lutri_over_decree_below_necromancy() {
+    lutri_counter_verdicts_v1(R16aCounterV1::Decree, true);
+}
+
+#[test]
+fn flat_v9_round24c_eternal_lutri_over_decree_below_reanimate() {
+    lutri_counter_verdicts_v1(R16aCounterV1::Decree, false);
+}
+
 /// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
 /// `waiting` holding and `spell` on the stack, `player` casts Spellstutter
 /// Sprite; once it enters, its trigger targets `spell` and counters it.
@@ -21898,9 +22109,27 @@ fn sprite_counters_spell_v1(
 /// battlefield: in round 13g (rulings 1620-1629) the answer may kill it.
 fn sprite_answered_v1(
     game: &mut GameState,
+    players: (PlayerId, PlayerId),
+    waiting: impl Fn(&GameState) -> bool,
+    spell: ObjectId,
+    respond: impl FnOnce(&mut GameState),
+) -> (ObjectId, Vec<Target>) {
+    counter_answered_v1(
+        game,
+        players,
+        waiting,
+        spell,
+        R16aCounterV1::Sprite,
+        respond,
+    )
+}
+
+fn counter_answered_v1(
+    game: &mut GameState,
     (player, responder): (PlayerId, PlayerId),
     waiting: impl Fn(&GameState) -> bool,
     spell: ObjectId,
+    counter: R16aCounterV1,
     respond: impl FnOnce(&mut GameState),
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
@@ -21914,26 +22143,24 @@ fn sprite_answered_v1(
         },
         |_, _| None,
     );
-    let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
-    add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-    cast_v1(game, sprite, &[]);
+    let source = start_ritual_counter_v1(game, player, counter);
     let offered = std::cell::RefCell::new(Vec::new());
     run_until_v1(
         game,
         |state, decision| {
             matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == responder)
                 && state.stack.last().is_some_and(|item| {
-                    item.source == sprite
+                    item.source == source
                         && item.kind == crate::state::StackItemKind::TriggeredAbility
                 })
                 && on_stack(state, spell)
         },
         |_, decision| match decision {
             Decision::ChooseTargets {
-                spell: source,
+                spell: chooser,
                 legal_targets,
                 ..
-            } if *source == sprite => {
+            } if *chooser == source => {
                 *offered.borrow_mut() = legal_targets.clone();
                 Some(Action::ChooseTarget(Target::Object(spell)))
             }
@@ -21946,12 +22173,17 @@ fn sprite_answered_v1(
         |state, decision| {
             matches!(decision, Decision::CastSpellOrPass { .. })
                 && waiting(state)
-                && !on_stack(state, sprite)
+                && !on_stack(state, source)
                 && !on_stack(state, spell)
         },
-        |_, _| None,
+        |_, decision| match decision {
+            Decision::ChooseEffectOption { .. } if counter == R16aCounterV1::Decree => {
+                Some(Action::ChooseEffectOption(1))
+            }
+            _ => None,
+        },
     );
-    (sprite, offered.into_inner())
+    (source, offered.into_inner())
 }
 
 /// Round 14a of PR #1173 (rulings 1630-1639): as
@@ -25855,20 +26087,7 @@ fn r16a_counter_and_removal_v1(
         },
         |_, _| None,
     );
-    let source = match counter {
-        R16aCounterV1::Sprite => {
-            let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
-            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-            cast_v1(game, sprite, &[]);
-            sprite
-        }
-        R16aCounterV1::Decree => {
-            let decree = put(game, player, "Decree of Silence", Zone::Hand);
-            add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
-            activate_v1(game, decree, 0, &[]);
-            decree
-        }
-    };
+    let source = start_ritual_counter_v1(game, player, counter);
     let offered = std::cell::RefCell::new(Vec::new());
     // Round 19d (rulings 1938-1947): the other player, the active player,
     // acts first for a Commandeered Shallow Grave.
@@ -26712,6 +26931,16 @@ fn reanimate_above_sprite_v1(
     answer: Option<R13eAnswerV1>,
     delivery: Option<R14aSpriteV1>,
 ) -> (Result<GameState, String>, [ObjectId; 3]) {
+    reanimate_above_counter_v1(actor, prepared, answer, delivery, None)
+}
+
+fn reanimate_above_counter_v1(
+    actor: PlayerId,
+    prepared: bool,
+    answer: Option<R13eAnswerV1>,
+    delivery: Option<R14aSpriteV1>,
+    lutri: Option<R16aCounterV1>,
+) -> (Result<GameState, String>, [ObjectId; 3]) {
     let opponent = actor.opponent();
     let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -26792,16 +27021,20 @@ fn reanimate_above_sprite_v1(
         add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
         cast_v1(state, reanimate, &[Target::Object(arbor)]);
         let reanimate_on_top = |state: &GameState| on_top(state, reanimate);
-        let (_, offered) = match (answer, delivery) {
-            (Some(answer), _) => {
-                sprite_answered_v1(state, (actor, actor), reanimate_on_top, spell, |state| {
-                    r13e_answer_v1(state, actor, answer, bolt_target)
-                })
+        let (_, offered) = if let Some(counter) = lutri {
+            lutri_over_counter_v1(state, actor, reanimate_on_top, spell, counter)
+        } else {
+            match (answer, delivery) {
+                (Some(answer), _) => {
+                    sprite_answered_v1(state, (actor, actor), reanimate_on_top, spell, |state| {
+                        r13e_answer_v1(state, actor, answer, bolt_target)
+                    })
+                }
+                (None, Some(delivery)) => {
+                    sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery)
+                }
+                (None, None) => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
             }
-            (None, Some(delivery)) => {
-                sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery)
-            }
-            (None, None) => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
         };
         // With no Faerie left (Engineered Plague), Reanimate's mana value of
         // one is too high.
