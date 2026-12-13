@@ -4345,8 +4345,21 @@ fn separate_hand_entry_v1(
             && zone_and_zcc_at(state, *object, entered) == zone_and_zcc_at(state, *object, i))
     };
     // An activation between entries rules out a synchronous hand batch.
-    if (entered + 1..later).any(tap) {
-        return true;
+    let mut intervening_entry = false;
+    for i in entered + 1..later {
+        if tap(i) {
+            return true;
+        }
+        if matches!(
+            history[i],
+            CommittedEvent::ZoneChange {
+                from: Zone::Hand,
+                to: Zone::Battlefield,
+                ..
+            }
+        ) {
+            intervening_entry = true;
+        }
     }
     if *from != Zone::Hand {
         return false;
@@ -4399,7 +4412,9 @@ fn separate_hand_entry_v1(
                     .get(usize::from(id))
                     .is_some_and(crate::eternal_pauper_e8b_v1::is_spliceable_arcane)
             } else {
-                matches!(registered_route(id), Some(Route::ShowAndTell))
+                // With two hands, a third entry cannot belong to the
+                // same Show, even if no earlier trigger chose a target.
+                !intervening_entry && matches!(registered_route(id), Some(Route::ShowAndTell))
             }
         }) && spell_waiting_v1(state, at, entered) == Some(true)
             && spell_waiting_v1(state, at, later) == Some(true)
