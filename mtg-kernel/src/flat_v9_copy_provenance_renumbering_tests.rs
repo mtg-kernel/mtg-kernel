@@ -16437,6 +16437,11 @@ fn r15h_reanimated_ballista_v1(
     let reanimate = put(game, player, "Reanimate", Zone::Hand);
     add_mana_v1(game, player, &[(ManaColor::B, 1)]);
     cast_v1(game, reanimate, &[Target::Object(ballista)]);
+    // Choosing a target only updates the pending cast. Advance to priority
+    // without passing so we inspect the finalized spell and its target.
+    if !matches!(next_v1(game), Decision::CastSpellOrPass { .. }) {
+        return Err("setup: no priority after casting Reanimate".into());
+    }
     if !game
         .stack
         .last()
