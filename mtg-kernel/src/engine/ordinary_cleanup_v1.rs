@@ -461,6 +461,16 @@ pub(crate) fn conflicts(state: &GameState, pool: &[ObjectId]) -> bool {
             })
         })
 }
+/// Both the discard prompt and the return from its answer precede drive's
+/// expiration pass. A stopped drive can still have the same saved phase.
+pub(crate) fn awaiting_expiration(state: &GameState) -> bool {
+    state
+        .engine
+        .ordinary_cleanup_v1
+        .0
+        .as_ref()
+        .is_some_and(|saved| matches!(saved.phase, PhaseV1::Discard | PhaseV1::Expiration))
+}
 pub(crate) fn at_priority(state: &GameState) -> bool {
     state
         .engine

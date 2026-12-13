@@ -2067,6 +2067,19 @@ fn saheeli_expired_v1(row: &CommittedEvent) -> bool {
             if stage.opens_priority())
 }
 
+// A first ordinary discard still owes expiration, even after its answer.
+// Priority in an earlier cleanup already establishes a completed pass.
+// A stopped drive can have expired the effect before updating the phase.
+fn temporary_copy_may_have_expired_v1(state: &GameState, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    (at < history.len() && history[at + 1..].iter().any(saheeli_expired_v1))
+        || state.step == crate::state::Step::Untap
+        || (state.step == crate::state::Step::Cleanup
+            && (!crate::engine::ordinary_cleanup_v1::awaiting_expiration(state)
+                || state.engine.halted.is_some()
+                || crate::step_bound_v1::work_exceeded_v1(state)))
+}
+
 fn has_upkeep_between(state: &GameState, start: usize, end: usize) -> bool {
     start < end
         && state.engine.event_history[start..end]
@@ -2961,11 +2974,7 @@ fn expired_woodland_form_v1(
 ) -> bool {
     let history = &state.engine.event_history;
     if at >= history.len()
-        || !(has_upkeep_between(state, at + 1, history.len())
-            || matches!(
-                state.step,
-                crate::state::Step::Cleanup | crate::state::Step::Untap
-            ))
+        || !temporary_copy_may_have_expired_v1(state, at)
         || ![woodland, copied].into_iter().all(|id| {
             crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
         })
@@ -2986,11 +2995,7 @@ fn woodland_lifetime_matches_v1(
 ) -> bool {
     use crate::eternal_legacy_e7a_v1::{kept_ability, RetainedAbilityV1};
     if !crate::state::battlefield_incarnation_holds(state, host)
-        || has_upkeep_between(state, at + 1, state.engine.event_history.len())
-        || matches!(
-            state.step,
-            crate::state::Step::Cleanup | crate::state::Step::Untap
-        )
+        || temporary_copy_may_have_expired_v1(state, at)
     {
         return true;
     }
@@ -17309,6 +17314,12 @@ pub(crate) fn validate_completed_copy(
         )
     };
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
+        if !donor_saheeli_live
+            && crate::state::battlefield_incarnation_holds(state, donor_link)
+            && !temporary_copy_may_have_expired_v1(state, saheeli_at)
+        {
+            return false;
+        }
         if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
             return false;
         }
