@@ -2553,6 +2553,46 @@ fn aegis_definition_at_v1(
     })
 }
 
+/// Compare a later receiver with the values installed on this donor. Aegis
+/// can replace the definition in place, retaining the underlying prototype
+/// marker for reversion. Only a prototype printing can expose that marker.
+fn installed_donor_matches_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    installed: (usize, &CopiableValuesV1),
+    card_def: u16,
+    face_index: u8,
+    prototyped: Option<bool>,
+) -> bool {
+    let (start, values) = installed;
+    if values.card_def == card_def {
+        return prototyped.is_none_or(|p| p == values.prototyped)
+            && face_after_transforms_between(
+                state,
+                donor.object,
+                values.face_index,
+                start + 1,
+                at,
+            ) == Some(face_index);
+    }
+    let exposed = values.prototyped
+        && CARD_DEFS
+            .get(usize::from(card_def))
+            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
+            .is_some();
+    prototyped.is_none_or(|p| p == exposed)
+        && aegis_definition_at_v1(
+            state,
+            donor,
+            values.card_def,
+            card_def,
+            face_index,
+            start + 1,
+            at,
+        )
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2580,15 +2620,10 @@ fn donor_def_and_face_match(
     if !live.v4.is_token && has_token_origin_v1(state, donor.object) {
         return false;
     }
-    if let Some((s_at, applied)) = saheeli_applied_at_entry(state, donor, at, depth + 1) {
-        return applied.card_def == card_def
-            && face_after_transforms_between(
-                state,
-                donor.object,
-                applied.face_index,
-                s_at + 1,
-                at,
-            ) == Some(face_index);
+    if let Some(applied) = saheeli_applied_at_entry(state, donor, at, depth + 1) {
+        return installed_donor_matches_v1(
+            state, donor, at, applied, card_def, face_index, prototyped,
+        );
     }
     let history = &state.engine.event_history[..at];
     // If `donor` has an active `AbsorbingCopyApplied` at `at`, authenticate it
@@ -2703,31 +2738,14 @@ fn donor_def_and_face_match(
             }
         }
     }
-    if let Some((start, values)) = origin {
-        // Whether this incarnation copied on entry or was created as a
-        // copy, the receiver inherited the same prototype. Aegis can
-        // expose the underlying marker only on a prototype printing.
-        let inherited = values.prototyped
-            && (values.card_def == card_def
-                || crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some());
-        if prototyped.is_some_and(|expected| expected != inherited) {
+    if let Some(installed) = origin {
+        if !installed_donor_matches_v1(
+            state, donor, at, installed, card_def, face_index, prototyped,
+        ) {
             return false;
         }
-        if values.card_def != card_def {
-            return aegis_definition_at_v1(
-                state,
-                donor,
-                values.card_def,
-                card_def,
-                face_index,
-                start + 1,
-                at,
-            );
-        }
-        if face_after_transforms_between(state, donor.object, values.face_index, start + 1, at)
-            != Some(face_index)
-        {
-            return false;
+        if installed.1.card_def != card_def {
+            return true;
         }
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
@@ -10722,18 +10740,21 @@ pub(crate) fn validate_completed_copy(
         if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
             return false;
         }
-        if copy.copied.card_def != applied.card_def
-            || face_after_transforms_between(
-                state,
-                copy.copied.source,
-                applied.face_index,
-                saheeli_at + 1,
-                entry,
-            ) != Some(face_index)
-            || mods != &applied.mods
-            || prototyped != applied.prototyped
+        // Aegis keeps Saheeli's copy modifiers but clears copied Nightmare
+        // while its borrowed definition is in effect (apply_aegis_copy).
+        let expected_nightmare =
+            copy.copied.card_def == applied.card_def && applied.copied_nightmare_v1;
+        if !installed_donor_matches_v1(
+            state,
+            donor_link,
+            entry,
+            (saheeli_at, applied),
+            copy.copied.card_def,
+            face_index,
+            Some(prototyped),
+        ) || mods != &applied.mods
             || sacrifices != applied.copied_end_step_sacrifices_v1
-            || nightmare != applied.copied_nightmare_v1
+            || nightmare != expected_nightmare
         {
             return false;
         }
