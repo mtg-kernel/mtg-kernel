@@ -44214,6 +44214,62 @@ fn flat_v9_round19an_eternal_a_ballista_above_shock_keeps_the_aegis_aim() {
     completed_aegis_response_v1(AegisResponseV1::Ballista);
 }
 
+#[test]
+fn flat_v9_round19as_eternal_ballista_over_swords_after_stoneforge() {
+    unrelated_swords_v1(SwordsAimV1::Stoneforge);
+}
+
+#[test]
+fn flat_v9_round19as_eternal_ballista_over_swords_after_show_and_tell() {
+    unrelated_swords_v1(SwordsAimV1::Show);
+}
+
+fn put_aegis_over_elf_v1(game: &mut GameState, show: bool) -> (ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let elf = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
+    let aegis = put(game, actor, "Assimilation Aegis", Zone::Hand);
+    let (source, other) = if show {
+        let spell = put(game, actor, "Show and Tell", Zone::Hand);
+        let forest = put(game, actor.opponent(), "Forest", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        cast_v1(game, spell, &[]);
+        (spell, Some(forest))
+    } else {
+        let mystic = put(game, actor, "Stoneforge Mystic", Zone::Battlefield);
+        add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+        activate_v1(game, mystic, 0, &[]);
+        (mystic, None)
+    };
+    run_until_v1(game, idle_v1, |_, decision| match decision {
+        Decision::ChooseEffectTargets {
+            source: item,
+            player,
+            ..
+        } if *item == source => {
+            let card = if *player == actor {
+                aegis
+            } else {
+                other.expect("other permanent")
+            };
+            Some(Action::ChooseEffectTarget(Target::Object(card)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == aegis => {
+            Some(Action::ChooseTarget(Target::Object(elf)))
+        }
+        _ => None,
+    });
+    assert_eq!(game.objects.get(elf).zone, Zone::Exile);
+    assert_eq!(
+        game.objects.get(elf).v4.exiled_by,
+        Some(live_link_v1(game, aegis))
+    );
+    if let Some(forest) = other {
+        assert_eq!(game.objects.get(forest).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(source).zone, Zone::Graveyard);
+    }
+    (aegis, elf)
+}
+
 fn ballista_for_response_v1(game: &mut GameState) -> ObjectId {
     let actor = PlayerId::P0;
     let ballista = put(game, actor, "Walking Ballista", Zone::Hand);
@@ -44232,6 +44288,8 @@ enum SwordsAimV1 {
     Wrenn,
     Copied,
     Ballista,
+    Stoneforge,
+    Show,
 }
 
 fn unrelated_swords_v1(aim: SwordsAimV1) {
@@ -44240,14 +44298,24 @@ fn unrelated_swords_v1(aim: SwordsAimV1) {
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
     let model = r12a_golem_v1(&mut game, actor, false);
-    let (aegis, elf) = aegis_before_equip_v1(&mut game, "Llanowar Elves");
+    let noncast = matches!(aim, SwordsAimV1::Stoneforge | SwordsAimV1::Show);
+    // No completed spell between the entry and Swords.
+    let early = noncast.then(|| ballista_for_response_v1(&mut game));
+    let through_entry = game.engine.event_history.len();
+    let (aegis, elf) = if noncast {
+        put_aegis_over_elf_v1(&mut game, matches!(aim, SwordsAimV1::Show))
+    } else {
+        aegis_before_equip_v1(&mut game, "Llanowar Elves")
+    };
     let card = put(
         &mut game,
         actor.opponent(),
         "Boulderbranch Golem",
         Zone::Battlefield,
     );
-    let ballista = if matches!(aim, SwordsAimV1::Ballista) {
+    let ballista = if noncast {
+        early
+    } else if matches!(aim, SwordsAimV1::Ballista) {
         Some(ballista_for_response_v1(&mut game))
     } else {
         let wrenn = put(&mut game, actor, "Wrenn and Six", Zone::Hand);
@@ -44285,6 +44353,25 @@ fn unrelated_swords_v1(aim: SwordsAimV1) {
     }
     assert_eq!(game.objects.get(card).zone, Zone::Exile);
     assert!(game.objects.get(card).v4.exiled_by.is_none());
+    if noncast {
+        let history = &game.engine.event_history;
+        let mut rows = history[through_entry..before].iter();
+        assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Hand, to: Zone::Battlefield, ..
+        } if *object == aegis)));
+        assert!(!rows.any(|row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. })));
+        let mut rows = history[before..].iter();
+        assert!(rows.any(
+            |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+            if receipt.spell == swords)
+        ));
+        assert!(rows.any(|row| matches!(row, CommittedEvent::Targeted {
+            target, ..
+        } if *target == card)));
+        assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+            object, to: Zone::Exile, ..
+        } if *object == card)));
+    }
     move_aegis_v1(&mut game, aegis, host);
     assert_eq!(
         game.objects.get(host).card_def,
