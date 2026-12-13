@@ -43987,6 +43987,75 @@ fn flat_v9_round19ar_eternal_old_equip_cannot_restore_an_enforcer_after_cleanup(
     detached_aegis_source_v1(false, true);
 }
 
+/// The Aegis exiled a full Golem, but only Greaves equipped the prototype.
+fn greaves_only_equip_v1(after_cleanup: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let (aegis, _) = aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
+    let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, aegis, greaves);
+    assert_eq!(game.objects.get(aegis).name, "Lightning Greaves");
+    activate_v1(&mut game, aegis, 0, &[Target::Object(host)]);
+    settle_choosing_v1(&mut game, None);
+    if after_cleanup {
+        r21k_first_main_v1(&mut game, actor.opponent());
+        r21k_first_main_v1(&mut game, actor);
+        assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
+        // A real switch away and back starts a new borrow.
+        let mut switched = game.clone();
+        move_aegis_v1(&mut switched, aegis, model);
+        move_aegis_v1(&mut switched, aegis, host);
+        let mut actual = reanimated_v1(&switched, actor, host).unwrap();
+        golem_recipient_v1(&actual, host, false);
+        assert_relabeled_game_holds_v1("R19aw switched", actor, &actual);
+        disenchant_aegis_v1(&mut actual, actor, aegis);
+        assert_relabeled_game_holds_v1("R19aw switched and removed", actor, &actual);
+    }
+    assert_eq!(
+        game.objects.get(aegis).v4.attached_to,
+        Some(live_link_v1(&game, host))
+    );
+    assert!(!crate::standard_cards_v1::active_aegis_copy(&game, host));
+    assert!(crate::eternal_pauper_pf2c_v1::shows_prototype(&game, host));
+    let mut copied = reanimated_v1(&game, actor, model).unwrap();
+    golem_recipient_v1(&copied, model, false);
+    check_other_donor_v1(&copied, model, host);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    check_other_donor_v1(&copied, model, host);
+}
+
+#[test]
+fn flat_v9_round19aw_eternal_greaves_equip_cannot_start_an_aegis_borrow() {
+    greaves_only_equip_v1(false);
+}
+
+#[test]
+fn flat_v9_round19aw_eternal_cleanup_cannot_turn_greaves_equip_into_a_borrow() {
+    greaves_only_equip_v1(true);
+}
+
+#[test]
+fn flat_v9_round19aw_eternal_earlier_borrow_survives_a_later_aim_under_lion_sash() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let ballista = ballista_for_response_v1(&mut game);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    let sash = put(&mut game, actor, "Lion Sash", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, aegis, sash);
+    activate_v1(&mut game, ballista, 1, &[Target::Object(host)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(host).damage, 1);
+    assert!(crate::standard_cards_v1::active_aegis_copy(&game, host));
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    golem_recipient_v1(&copied, host, false);
+    assert_relabeled_game_holds_v1("R19aw prior equip", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_relabeled_game_holds_v1("R19aw prior equip removed", actor, &copied);
+}
+
 #[test]
 fn flat_v9_round19am_eternal_an_attachment_or_later_change_keeps_the_borrow() {
     let actor = PlayerId::P0;
