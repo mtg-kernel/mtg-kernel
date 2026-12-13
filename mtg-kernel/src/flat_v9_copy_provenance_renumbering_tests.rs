@@ -28366,6 +28366,44 @@ fn counter_response_verdicts_v1(
     }
     let mut wrong = Vec::new();
     finished_verdicts_v1(&mut wrong, label, &finished, &edits);
+
+    // R20e. Check the separate bare cast on an answer to Necromancy and
+    // on a response directly above the counter. Leave its publication intact.
+    let publication = answer
+        .map(|[cast, _]| cast)
+        .or_else(|| (removal == R15lRemovalV1::Force).then_some(first));
+    if let (Some(cast), Ok(done)) = (publication, &finished) {
+        let marker = cast + 1;
+        let original = &done.engine.event_history[marker];
+        let CommittedEvent::SpellCast { controller, .. } = original else {
+            panic!("the response's adjacent cast marker")
+        };
+        let missing = r9_unrelated_row_v1(done, marker);
+        let other = with_history_row_v1(done, marker, |row| {
+            row["SpellCast"]["controller"] = serde_json::to_value(controller.opponent()).unwrap();
+        });
+        let restored = with_history_row_v1(&missing, marker, |row| {
+            *row = serde_json::to_value(original).unwrap();
+        });
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: missing cast marker"),
+            &missing,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: other casting player"),
+            &other,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: restored cast marker"),
+            &restored,
+            false,
+        );
+    }
     // Restored: each row moved and moved back to its place.
     let (moved, from, after) = match removal {
         R15lRemovalV1::Force => ("Force of Will's departure", second, entry),
