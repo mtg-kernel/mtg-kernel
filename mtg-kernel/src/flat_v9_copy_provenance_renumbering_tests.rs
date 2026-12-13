@@ -39582,6 +39582,86 @@ fn flat_v9_round19v_popular_three_steps_bird_kept_under_curie() {
     permanent_copy_on_three_steps_v1(true);
 }
 
+/// Phasing hides the permanent from gameplay, but keeps the same token
+/// and the modifiers which its first Metamorph copy observed.
+#[cfg(feature = "popular-202612-fixtures")]
+fn phased_three_steps_v1(bird: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_cube_c8b_v1::{current_copy_mods, has_saheeli_copy_link};
+
+    let actor = PlayerId::P0;
+    let (mut game, model) = three_steps_grant_model_v1(actor, bird);
+    let (_, token) = r9_three_steps_copying_v1(&mut game, actor, model);
+    let link = live_link_v1(&game, token);
+    let own = capture(&game, token).unwrap();
+    assert_eq!(own.mods.added_artifact, !bird);
+    assert_eq!(own.mods.creature_grant_v1.is_empty(), !bird);
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
+    let mut wrong = Vec::new();
+    let mut check = |label: &str, mut parked: GameState, covered: bool| {
+        assert_eq!(parked.objects.get(receiver).card_def, own.card_def);
+        phase_token_with_charm_v1(&mut parked, actor, token);
+        assert!(crate::state::battlefield_incarnation_holds(&parked, link));
+        assert_eq!(has_saheeli_copy_link(&parked, link), covered);
+        verdict_v1(&mut wrong, label, &parked, false);
+        b21_verdict_v1(&mut wrong, label, || {
+            assert_relabeled_game_holds_v1(label, actor, &parked)
+        });
+        if covered {
+            // Saheeli installed the model's modifiers. The first receiver
+            // still names the original grant, which was saved separately.
+            assert_ne!(current_copy_mods(&parked, link).as_ref(), Some(&own.mods));
+            return;
+        }
+        assert_eq!(current_copy_mods(&parked, link).as_ref(), Some(&own.mods));
+        let mut edit = parked.clone();
+        let mods = &mut edit.eternal_v1.as_mut().unwrap().c8b.copy_mods;
+        let index = mods.iter().position(|(host, _)| *host == link).unwrap();
+        let removed = mods.remove(index);
+        assert!(current_copy_mods(&edit, link).is_none());
+        verdict_v1(&mut wrong, &format!("{label} erased"), &edit, true);
+        edit.eternal_v1
+            .as_mut()
+            .unwrap()
+            .c8b
+            .copy_mods
+            .insert(index, removed);
+        assert_eq!(
+            edit.eternal_v1.as_ref().unwrap().c8b.copy_mods,
+            parked.eternal_v1.as_ref().unwrap().c8b.copy_mods
+        );
+        verdict_v1(&mut wrong, &format!("{label} restored"), &edit, false);
+    };
+    if !bird {
+        check("phased artifact", game.clone(), false);
+    }
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Curie, Emergent Intelligence");
+    check("phased Aegis", game.clone(), false);
+    let material = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    curie_payment_v1(&mut game, token, material);
+    check("phased Curie above Aegis", game.clone(), false);
+    disenchant_aegis_v1(&mut game, actor, aegis);
+    check("phased Curie alone", game.clone(), false);
+    if bird {
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        cover_with_model_v1(&mut game, actor, token, angler);
+        check("phased Saheeli above Curie", game, true);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19x_popular_phased_three_steps_artifact_modifiers() {
+    phased_three_steps_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19x_popular_phased_three_steps_bird_modifiers() {
+    phased_three_steps_v1(true);
+}
+
 /// The token paid for Curie under P0. Only Lutri's copy of Dominate
 /// can put it under P1 after Saheeli has saved the permanent copy.
 fn curie_payer_before_lutri_v1(take: bool) {
