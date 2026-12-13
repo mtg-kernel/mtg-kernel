@@ -313,6 +313,20 @@ fn assert_renumbered_copy_entries_hold_v1(
     label: &str,
     actor: PlayerId,
     state: &GameState,
+    pair: (u64, u64),
+    kind: &str,
+    targeted: bool,
+    others: &[(&str, u64)],
+) {
+    check_renumbered_copy_entries_v1(label, Some(actor), state, pair, kind, targeted, others);
+}
+
+/// Games outside the observation contract still undergo the same retained
+/// checks and identity edits. Only a session with a menu has an actor here.
+fn check_renumbered_copy_entries_v1(
+    label: &str,
+    menu_actor: Option<PlayerId>,
+    state: &GameState,
     (earlier, later): (u64, u64),
     kind: &str,
     targeted: bool,
@@ -322,7 +336,7 @@ fn assert_renumbered_copy_entries_hold_v1(
 
     assert!(earlier < later, "{label}: {earlier} {later}");
     validate_retained(state).unwrap_or_else(|error| panic!("{label}: live: {error}"));
-    let run = RunV1::new(label.into(), actor, state.clone());
+    let run = menu_actor.map(|actor| RunV1::new(label.into(), actor, state.clone()));
     let ids: Vec<u64> = renumbering_v1(state, 1).1.into_keys().collect();
     assert!(
         ids.contains(&earlier) && ids.contains(&later),
@@ -346,6 +360,9 @@ fn assert_renumbered_copy_entries_hold_v1(
                 .collect();
             assert_identity_edits_refused_v1(&label, &renumbered, kind, targeted, &others);
         }
+        let Some(run) = &run else {
+            continue;
+        };
         let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
         let menu = rebuilt
             .diagnostic_current_action_semantics()
@@ -30175,7 +30192,18 @@ fn r20k_loss_checks_v1(
     expected: i32,
     definite: bool,
 ) {
-    let actor = PlayerId::P0;
+    r20k_loss_edits_v1(wrong, label, result, loss, expected, definite);
+    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), PlayerId::P0, result);
+}
+
+fn r20k_loss_edits_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+    definite: bool,
+) {
     let change = |game: &GameState, value: i32| {
         with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
     };
@@ -30194,7 +30222,6 @@ fn r20k_loss_checks_v1(
             false,
         );
     }
-    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
 }
 
 /// Oko exchanges the same incarnation after the paid copy was captured.
@@ -31268,9 +31295,41 @@ fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
     r21l_manifest_v1(false);
 }
 
+/// Imprisoned in the Moon remains visible even after Disenchant. Verify
+/// that the legacy consumer refuses it, then check the retained state
+/// directly at all three B21 seeds and under full identity reversal.
+fn r21m_checks_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+) {
+    r20k_loss_edits_v1(wrong, label, result, loss, expected, true);
+    b21_verdict_v1(wrong, label, || {
+        let game = result.as_ref().expect("completed Moon game");
+        assert!(
+            crate::continuous_characteristics_v1::require_land_override_scope(
+                game,
+                PlayerId::P0,
+                None
+            )
+            .is_err()
+        );
+        let trigger = provenance_identities_v1(game, "TokenCopyCreated")[0];
+        check_renumbered_copy_entries_v1(
+            label,
+            None,
+            game,
+            (trigger, last_cast_identity_v1(game)),
+            "TokenCopyCreated",
+            false,
+            &[],
+        );
+    });
+}
+
 /// The land Aura removes abilities without changing the printed name.
-/// Check retained values and the B21 action menu, without exporting the
-/// land-only characteristics through the legacy observation contract.
 fn r21m_moon_v1(early: bool, on_host: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
@@ -31319,7 +31378,7 @@ fn r21m_moon_v1(early: bool, on_host: bool) {
             .map_err(Clone::clone)
             .and_then(|done| continued_v1(done, imprison))
     };
-    r20k_loss_checks_v1(&mut wrong, "land Aura", &enchanted, loss, expected, true);
+    r21m_checks_v1(&mut wrong, "land Aura", &enchanted, loss, expected);
     let gone = enchanted.as_ref().map_err(Clone::clone).and_then(|done| {
         continued_v1(done, |state| {
             let removal = put(state, actor, "Disenchant", Zone::Hand);
@@ -31331,7 +31390,7 @@ fn r21m_moon_v1(early: bool, on_host: bool) {
             Ok(())
         })
     });
-    r20k_loss_checks_v1(&mut wrong, "land Aura gone", &gone, loss, expected, true);
+    r21m_checks_v1(&mut wrong, "land Aura gone", &gone, loss, expected);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
