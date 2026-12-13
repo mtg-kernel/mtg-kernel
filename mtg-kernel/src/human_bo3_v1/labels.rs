@@ -805,6 +805,251 @@ fn bone_shards_cost_choice_has_a_fixed_seat_human_prompt() {
     }
 }
 
+/// #1221: an ordinary Blood Crypt land play issues the shockland's as-enters
+/// life payment (eternal wave C2a) as a two-choice menu with no pending effect.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn blood_crypt_entry_life_payment_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    fn edited(
+        actions: &[A],
+        edit: impl Fn(&mut PlayerSeatV1, &mut CardStableRefV1, &mut u16),
+    ) -> Vec<A> {
+        actions
+            .iter()
+            .cloned()
+            .map(|mut action| {
+                let A::ChooseEffectOption {
+                    actor,
+                    source,
+                    option_count,
+                    ..
+                } = &mut action
+                else {
+                    panic!("{action:?}");
+                };
+                edit(actor, source, option_count);
+                action
+            })
+            .collect()
+    }
+
+    fn handle(label: &str) -> &str {
+        label.split('[').nth(1).unwrap().split(']').next().unwrap()
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // (starting life, Root Maze makes the land enter tapped, pay)
+        for (life, root_maze, pay) in [
+            (20, false, true),
+            (20, false, false),
+            (20, true, true),
+            (20, true, false),
+            (2, false, true),
+            (2, false, false),
+        ] {
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = life;
+            let land = put(&mut state, actor, "Blood Crypt", Zone::Hand);
+            put(&mut state, actor, "Blood Crypt", Zone::Hand);
+            put(&mut state, actor, "Mountain", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Blood Crypt",
+                Zone::Battlefield,
+            );
+            if root_maze {
+                put(&mut state, actor.opponent(), "Root Maze", Zone::Battlefield);
+            }
+
+            // The land play itself is an issued engine row.
+            let decision = SurfaceDecision::Decision(engine::advance_until_decision(&mut state));
+            let play = Action::PlayLand(land);
+            assert!(legal_action_candidates_v1(&decision, &state)
+                .unwrap()
+                .iter()
+                .any(|row| row.surface_action == SurfaceAction::Action(play.clone())));
+            engine::issue_and_step_for_test(&mut state, play).unwrap();
+            let decision = engine::advance_until_decision(&mut state);
+            assert_eq!(
+                decision,
+                Decision::ChooseEffectOption {
+                    player: actor,
+                    source: land,
+                    option_count: 2,
+                }
+            );
+            assert!(state.stack.is_empty());
+            assert!(state.engine.pending_effect.is_none());
+            assert!(state.engine.pending_cast.is_none());
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(&state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            let context = &observation.projection.surface.engine_context;
+            assert!(context.pending_effect.is_none() && context.pending_cast.is_none());
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap();
+            assert_eq!(visible.tapped, root_maze);
+
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            assert_eq!(indices.len(), 2);
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                labels[0].starts_with("Do not pay 2 life for Blood Crypt [")
+                    && labels[0].ends_with("]; it enters tapped"),
+                "{labels:?}"
+            );
+            assert!(
+                labels[1].starts_with("Pay 2 life for Blood Crypt [")
+                    && labels[1].ends_with("] as it enters"),
+                "{labels:?}"
+            );
+            assert_eq!(handle(labels[0]), handle(labels[1]));
+            assert!(labels.iter().all(|label| !label.contains("untap")));
+            // Each human label binds to the engine row with that option.
+            for (position, option) in [(0usize, 0u16), (1, 1)] {
+                let row = &rows[indices[position] as usize];
+                assert_eq!(
+                    row.surface_action,
+                    SurfaceAction::Action(Action::ChooseEffectOption(option))
+                );
+                assert!(matches!(
+                    &row.record.semantic,
+                    A::ChooseEffectOption {
+                        actor: owner,
+                        option_index,
+                        option_count: 2,
+                        ..
+                    } if *owner == human && *option_index == option
+                ));
+            }
+
+            // The opponent seat never receives this menu.
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+            // Conflicting or unrelated choices keep the complete prompt
+            // unsupported instead of inferring a payment.
+            let unsupported = |actions: &[A], observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let mountain = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == "Mountain")
+                .unwrap()
+                .stable
+                .clone();
+            let in_hand = observation
+                .own_hand
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap()
+                .stable
+                .clone();
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap()
+                .stable
+                .clone();
+            for unrelated in [mountain, in_hand, theirs] {
+                assert!(unsupported(
+                    &edited(&actions, |_, source, _| *source = unrelated.clone()),
+                    &observation
+                ));
+            }
+            assert!(unsupported(
+                &edited(&actions, |_, _, count| *count = 3),
+                &observation
+            ));
+            assert!(unsupported(
+                &edited(&actions, |owner, _, _| *owner = actor.opponent().into()),
+                &observation
+            ));
+            let mut too_low = observation.clone();
+            too_low.projection.surface.life_totals[seat] = 1;
+            assert!(unsupported(&actions, &too_low));
+
+            // Answer through the human-chosen engine row.
+            let SurfaceAction::Action(action) = rows[indices[usize::from(pay)] as usize]
+                .surface_action
+                .clone()
+            else {
+                unreachable!();
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+            assert_eq!(state.players[seat].life, if pay { life - 2 } else { life });
+            // Paying never untaps a land that already entered tapped.
+            assert_eq!(state.objects.get(land).tapped, root_maze || !pay);
+            assert!(state.stack.is_empty());
+            if state.players[seat].life > 0 {
+                let decision = engine::advance_until_decision(&mut state);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{decision:?}"
+                );
+            }
+        }
+    }
+}
+
+/// #1221: below its life fee a shockland simply enters tapped; no entry
+/// menu is issued, so there is nothing to label.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn blood_crypt_below_its_life_fee_enters_tapped_without_an_entry_menu() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        state.players[actor.index()].life = 1;
+        let land = put(&mut state, actor, "Blood Crypt", Zone::Hand);
+        engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
+        assert!(state.objects.get(land).tapped);
+        assert_eq!(state.players[actor.index()].life, 1);
+    }
+}
+
 pub(super) fn label_v8(
     action: &A,
     observation: &crate::policy_observation_v8::ObservationV8,
