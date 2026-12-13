@@ -8104,11 +8104,11 @@ fn prepare_copy_cast_v1(
 ///   cast's identity (`PrepareCopyCeasedV1`). Round 17a (rulings
 ///   1829-1838): every target row between naming `spell` names that
 ///   generation (`lower_departure_v1`).
-/// - The latest `Targeted` row after `after` and before `at` naming exactly
-///   that incarnation for an item that is no published cast's (an
-///   ability's) can follow the cycling discard of a Decree of Silence
-///   (round 15g) or a Spellstutter Sprite's entry after the return began
-///   waiting. For Sprite, bind the entry with sprite_entry_row_v1. From
+/// - Use the latest targeting ability with evidence of a counter source,
+///   even if another trigger subsequently chose the same spell. Require
+///   the cycling discard of a Decree of Silence or a Spellstutter Sprite
+///   entry after the return began waiting. For the latter, bind the
+///   entry with sprite_entry_row_v1. From
 ///   the stack, the entry is of the printing of its published cast after
 ///   `after`, at the stack generation it entered from, by the target row's
 ///   controller. With no cast (round 14a, rulings 1630-1639: Aether Vial,
@@ -8164,57 +8164,57 @@ fn countered_below_evidence_v1(
     // Round 15l (rulings 1750-1761): the departure and the counter's target
     // row, shared with the removal step both response windows read
     // (`removed_from_below_v1`).
-    let (targeted, targeting_controller) = lower_counter_target_v1(state, after, at, spell)?;
-    if cycled_decree_before_v1(state, after, targeted, targeting_controller) {
-        return completed_counter_responses_v1(state, copies, targeted, at, None);
-    }
-    let (entered, sprite, from, controller_before) = sprite_counter_entry_v1(
-        state,
-        copies,
-        after,
-        (targeted, targeting_controller),
-        at,
-        spell,
-    )?;
-    // An entry no cast made (Aether Vial, Flash): its incarnation's
-    // printing, under the target row's controller. A return from a
-    // graveyard is under the player its own evidence names (round 14j).
-    if from != Zone::Stack {
-        let entering = sprite_returned_under_v1(state, after, entered, sprite, copies)
-            .unwrap_or(controller_before);
-        return (entering == targeting_controller
-            && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered))
-        .then_some(());
-    }
-    // A cast Sprite enters under its stack controller. The published
-    // cast and the counter alone cannot validate a different entry row.
-    if controller_before != targeting_controller {
-        return None;
-    }
-    sprite_cast_entry_v1(state, (after, at), entered, sprite, targeting_controller)
+    let counter = match lower_counter_target_v1(state, after, at, spell)? {
+        LowerCounterV1::CycledDecree(targeted) => {
+            return completed_counter_responses_v1(state, copies, targeted, at, None);
+        }
+        LowerCounterV1::Sprite(counter) => counter,
+    };
+    let SpriteCounterV1 {
+        targeted,
+        controller,
+        entered,
+        sprite,
+        from,
+        controller_before,
+    } = counter;
+    completed_counter_responses_v1(state, copies, targeted, at, Some(sprite))?;
+    let entering = if from == Zone::Stack {
+        controller_before
+    } else {
+        // A return can put an opponent's card under the caster's control.
+        sprite_returned_under_v1(state, after, entered, sprite, copies).unwrap_or(controller_before)
+    };
+    (entering == controller).then_some(())
 }
 
-/// The Spellstutter Sprite route of `countered_below_v1` up to the entry's
-/// origin, from the counter trigger's target row `targeted` under
-/// `targeting_controller` (`lower_counter_target_v1`) for the departure of
-/// `spell` at the row `at`: the Sprite's entry after the row `after`
-/// (`sprite_entry_row_v1`), on the battlefield there, no step boundary from
-/// it to the target row, and every response to the trigger complete before
-/// `at` (`completed_counter_responses_v1`). Returns the entry, the Sprite,
-/// the zone it entered from and its controller before the move. The outer
-/// proof only: inside a response window a Sprite removing a spell from
-/// below is bound without re-entering a scan (`removing_sprite_entry_v1`,
-/// round 17a of PR #1173, rulings 1829-1838).
+enum LowerCounterV1 {
+    CycledDecree(usize),
+    Sprite(SpriteCounterV1),
+}
+
+struct SpriteCounterV1 {
+    targeted: usize,
+    controller: PlayerId,
+    entered: usize,
+    sprite: ObjectId,
+    from: Zone,
+    controller_before: PlayerId,
+}
+
+/// Bind the entry and its printing before selecting a trigger. Both the
+/// outer return and a removal inside a response need the same evidence.
+/// The two callers check delivery and responses separately to avoid
+/// re-entering the outer scan.
 fn sprite_counter_entry_v1(
     state: &GameState,
-    copies: &EntryCopiesV1,
-    after: usize,
-    (targeted, targeting_controller): (usize, PlayerId),
-    at: usize,
+    (after, at): (usize, usize),
+    targeted: usize,
+    controller: PlayerId,
     spell: ObjectId,
-) -> Option<(usize, ObjectId, Zone, PlayerId)> {
+) -> Option<SpriteCounterV1> {
     let history = &state.engine.event_history;
-    let entered = sprite_entry_row_v1(state, after, targeted, spell, targeting_controller)?;
+    let entered = sprite_entry_row_v1(state, after, targeted, spell, controller)?;
     let Some(CommittedEvent::ZoneChange {
         object: sprite,
         from,
@@ -8231,8 +8231,19 @@ fn sprite_counter_entry_v1(
     if history[entered..targeted].iter().any(is_step_boundary) {
         return None;
     }
-    completed_counter_responses_v1(state, copies, targeted, at, Some(*sprite))?;
-    Some((entered, *sprite, *from, *controller_before))
+    if *from == Zone::Stack {
+        sprite_cast_entry_v1(state, (after, at), entered, *sprite, controller)?;
+    } else if !object_was_named_on_battlefield_at(state, *sprite, "Spellstutter Sprite", entered) {
+        return None;
+    }
+    Some(SpriteCounterV1 {
+        targeted,
+        controller,
+        entered,
+        sprite: *sprite,
+        from: *from,
+        controller_before: *controller_before,
+    })
 }
 
 /// The cast branch of `countered_below_v1`'s Spellstutter Sprite route: the
@@ -8499,43 +8510,52 @@ fn stack_incarnation_live_v1(
     !(prepared_gone || copy_gone)
 }
 
-/// The counter trigger's target row for the departure of `spell` at the
-/// row `at` (`lower_departure_v1`), and that row's controller: the latest
-/// `Targeted` row after `after` and before `at` naming exactly that
-/// incarnation for an item that is no published cast's (an ability's; a
-/// response's own target row names something else), with the counter
-/// trigger's identity (`counter_trigger_identity_v1`) and no step boundary
-/// from it to `at`. The non-recursive part of `countered_below_v1`, shared
-/// with `removed_from_below_v1` (round 15l of PR #1173, rulings
-/// 1750-1761). Round 23c (rulings 2257-2266, review of dc0c75a3b, finding
-/// 3): nor a copy's (`spell_identity_before_v1`), whose row may name it
-/// before a retarget, in either window.
+/// The latest ability targeting this spell incarnation with evidence of
+/// either counter source. Another ability can also target the spell, for
+/// example Lutri copying a Ritual above a waiting counter. Its entry
+/// cannot supply a Sprite trigger or a cycling discard. Check every
+/// announcement's generation in lower_departure_v1, and require a unique
+/// trigger identity and an uninterrupted step for the selected source.
 fn lower_counter_target_v1(
     state: &GameState,
     after: usize,
     at: usize,
     spell: ObjectId,
-) -> Option<(usize, PlayerId)> {
+) -> Option<LowerCounterV1> {
     let history = &state.engine.event_history;
     let generation = lower_departure_v1(state, after, at, spell)?;
-    let (targeted, targeting_controller, ability) =
-        (after + 1..at).rev().find_map(|i| match history.get(i) {
-            Some(CommittedEvent::Targeted {
-                target,
-                target_zone_change_count,
-                targeting_stack_item,
-                targeting_controller,
-            }) if *target == spell
-                && *target_zone_change_count == generation
-                && !spell_identity_before_v1(state, *targeting_stack_item, at) =>
-            {
-                Some((i, *targeting_controller, *targeting_stack_item))
-            }
-            _ => None,
-        })?;
-    (counter_trigger_identity_v1(state, ability, targeted, targeting_controller, at)
-        && !history[targeted..at].iter().any(is_step_boundary))
-    .then_some((targeted, targeting_controller))
+    for targeted in (after + 1..at).rev() {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+        } = history.get(targeted)?
+        else {
+            continue;
+        };
+        let ability = *targeting_stack_item;
+        if *target != spell
+            || *target_zone_change_count != generation
+            || spell_identity_before_v1(state, ability, at)
+        {
+            continue;
+        }
+        let controller = *targeting_controller;
+        let source = if cycled_decree_before_v1(state, after, targeted, controller) {
+            LowerCounterV1::CycledDecree(targeted)
+        } else if let Some(counter) =
+            sprite_counter_entry_v1(state, (after, at), targeted, controller, spell)
+        {
+            LowerCounterV1::Sprite(counter)
+        } else {
+            continue;
+        };
+        return (counter_trigger_identity_v1(state, ability, targeted, controller, at)
+            && !history[targeted..at].iter().any(is_step_boundary))
+        .then_some(source);
+    }
+    None
 }
 
 /// Whether the row `at`, the departure from the stack of `spell`, cast
@@ -8574,12 +8594,13 @@ fn removed_from_below_v1(
     if responding {
         return lower_departure_v1(state, start, at, spell).is_some();
     }
-    let Some((targeted, controller)) = lower_counter_target_v1(state, start, at, spell) else {
-        return false;
-    };
-    cycled_decree_before_v1(state, start, targeted, controller)
-        || removing_sprite_entry_v1(state, copies, start, (targeted, controller), at, spell)
-            .is_some()
+    match lower_counter_target_v1(state, start, at, spell) {
+        Some(LowerCounterV1::CycledDecree(_)) => true,
+        Some(LowerCounterV1::Sprite(counter)) => {
+            removing_sprite_entry_v1(state, copies, start, counter, at).is_some()
+        }
+        None => false,
+    }
 }
 
 /// Whether a Spellstutter Sprite's entry after the row `start` supplies the
@@ -8617,49 +8638,33 @@ fn removing_sprite_entry_v1(
     state: &GameState,
     copies: &EntryCopiesV1,
     start: usize,
-    (targeted, controller): (usize, PlayerId),
+    counter: SpriteCounterV1,
     at: usize,
-    spell: ObjectId,
 ) -> Option<(usize, Option<usize>)> {
     let history = &state.engine.event_history;
-    let entered = sprite_entry_row_v1(state, start, targeted, spell, controller)?;
-    let Some(CommittedEvent::ZoneChange {
-        object,
+    let SpriteCounterV1 {
+        targeted,
+        controller,
+        entered,
+        sprite,
         from,
-        to: Zone::Battlefield,
         controller_before,
-    }) = history.get(entered)
-    else {
-        return None;
-    };
-    let sprite = *object;
-    if !matches!(
-        zone_and_zcc_at(state, sprite, entered),
-        Some((Zone::Battlefield, _))
-    ) || history[entered..targeted].iter().any(is_step_boundary)
-    {
-        return None;
-    }
+    } = counter;
     // The Aura's entry row for a Necromancy's return, none for another.
     let delivered: Option<Option<usize>> = match from {
-        Zone::Stack => (*controller_before == controller
-            && sprite_cast_entry_v1(state, (start, at), entered, sprite, controller).is_some())
-        .then_some(None),
-        Zone::Hand => (*controller_before == controller
+        Zone::Stack => (controller_before == controller).then_some(None),
+        Zone::Hand => (controller_before == controller
             && state
                 .objects
                 .try_get(sprite)
-                .is_some_and(|card| !card.v4.is_token && card.owner == controller)
-            && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered))
+                .is_some_and(|card| !card.v4.is_token && card.owner == controller))
         .then_some(None),
         // Round 18a (rulings 1894-1901): a return from a graveyard, whose
         // `controller_before` is that graveyard's, by a responding
         // Necromancy of the target row's controller. Round 18b (rulings
         // 1902-1909): or by that controller's resolving return spell.
         Zone::Graveyard => {
-            if !object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered) {
-                None
-            } else if let Some(aura_entry) =
+            if let Some(aura_entry) =
                 necromancy_returned_sprite_v1(state, copies, start, entered, sprite, controller)
             {
                 Some(Some(aura_entry))
@@ -8668,7 +8673,7 @@ fn removing_sprite_entry_v1(
                     state,
                     start,
                     entered,
-                    (sprite, *controller_before),
+                    (sprite, controller_before),
                     controller,
                 )
                 .then_some(None)
@@ -8952,14 +8957,13 @@ fn inner_sprite_returns_v1(
         if *to == Zone::Battlefield {
             continue;
         }
-        let Some((targeted, controller)) = lower_counter_target_v1(state, start, i, *object) else {
+        let Some(LowerCounterV1::Sprite(counter)) =
+            lower_counter_target_v1(state, start, i, *object)
+        else {
             continue;
         };
-        if cycled_decree_before_v1(state, start, targeted, controller) {
-            continue;
-        }
         let Some((entered, aura_entry)) =
-            removing_sprite_entry_v1(state, copies, start, (targeted, controller), i, *object)
+            removing_sprite_entry_v1(state, copies, start, counter, i)
         else {
             continue;
         };
