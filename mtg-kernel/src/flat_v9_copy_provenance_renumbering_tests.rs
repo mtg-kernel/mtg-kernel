@@ -313,6 +313,20 @@ fn assert_renumbered_copy_entries_hold_v1(
     label: &str,
     actor: PlayerId,
     state: &GameState,
+    pair: (u64, u64),
+    kind: &str,
+    targeted: bool,
+    others: &[(&str, u64)],
+) {
+    check_renumbered_copy_entries_v1(label, Some(actor), state, pair, kind, targeted, others);
+}
+
+/// Games outside the observation contract still undergo the same retained
+/// checks and identity edits. Only a session with a menu has an actor here.
+fn check_renumbered_copy_entries_v1(
+    label: &str,
+    menu_actor: Option<PlayerId>,
+    state: &GameState,
     (earlier, later): (u64, u64),
     kind: &str,
     targeted: bool,
@@ -322,7 +336,7 @@ fn assert_renumbered_copy_entries_hold_v1(
 
     assert!(earlier < later, "{label}: {earlier} {later}");
     validate_retained(state).unwrap_or_else(|error| panic!("{label}: live: {error}"));
-    let run = RunV1::new(label.into(), actor, state.clone());
+    let run = menu_actor.map(|actor| RunV1::new(label.into(), actor, state.clone()));
     let ids: Vec<u64> = renumbering_v1(state, 1).1.into_keys().collect();
     assert!(
         ids.contains(&earlier) && ids.contains(&later),
@@ -346,6 +360,9 @@ fn assert_renumbered_copy_entries_hold_v1(
                 .collect();
             assert_identity_edits_refused_v1(&label, &renumbered, kind, targeted, &others);
         }
+        let Some(run) = &run else {
+            continue;
+        };
         let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
         let menu = rebuilt
             .diagnostic_current_action_semantics()
@@ -11359,6 +11376,17 @@ fn r9b_blue_sun_copying_v1(
     actor: PlayerId,
     target: ObjectId,
 ) -> (ObjectId, ObjectId, usize) {
+    r21k_blue_sun_v1(state, actor, target, None)
+}
+
+/// When copying the legendary Wasp, keep the new token and choose
+/// the creature to sting. Ordinary targets have no extra choices.
+fn r21k_blue_sun_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+    sting: Option<ObjectId>,
+) -> (ObjectId, ObjectId, usize) {
     let definition = state.objects.get(target).card_def;
     let before = token_copies_v1(state, actor, definition);
     let spell = put(state, actor, "Blue Sun's Twilight", Zone::Hand);
@@ -11373,6 +11401,21 @@ fn r9b_blue_sun_copying_v1(
     let targeted = std::cell::Cell::new(false);
     let announced_five = std::cell::Cell::new(false);
     run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseLegendPermanent { candidates, .. } if sting.is_some() => {
+            let copy = candidates.iter().copied().find(|&id| id != target).unwrap();
+            assert!(state.objects.get(copy).v4.is_token);
+            Some(Action::ChooseLegendPermanent(copy))
+        }
+        Decision::ChooseTargets {
+            spell: source,
+            legal_targets,
+            ..
+        } if sting.is_some() && *source != spell => {
+            let host = sting?;
+            assert!(state.objects.get(*source).v4.is_token);
+            assert!(legal_targets.contains(&Target::Object(host)));
+            Some(Action::ChooseTarget(Target::Object(host)))
+        }
         Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)) =>
         {
@@ -16262,8 +16305,14 @@ enum R9lRouteV1 {
     /// owner's Walking Ballista, in the owner's graveyard from setup, of mana
     /// value zero: it enters under the caster with no +1/+1 counter and no
     /// life loss, and the state-based check puts it into its owner's
-    /// graveyard before the trigger resolves (`r15h_reanimated_ballista_v1`).
+    /// graveyard before the trigger resolves.
     TeferiBallista,
+    /// The opponent reanimates its own Lion Sash while the actor's Oko
+    /// activation and Necromancy trigger wait below it.
+    Reconfigure,
+    /// Dress Down enters before or after Lion Sash returns. It leaves
+    /// again before Necromancy returns the Image.
+    DressedSash { before: bool },
     /// Round 16a of PR #1173 (rulings 1770-1779): as `SpriteBelow(false)`,
     /// with the caster's Brainstorm (`R15L_SECOND_BELOW_V1`) cast above Dark
     /// Ritual before Necromancy. With Necromancy's trigger waiting, the owner
@@ -16746,6 +16795,8 @@ fn r9l_game_from_v1(
             | R9lRouteV1::SpriteDelivered(..)
             | R9lRouteV1::TeferiReanimate
             | R9lRouteV1::TeferiBallista
+            | R9lRouteV1::Reconfigure
+            | R9lRouteV1::DressedSash { .. }
             | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
@@ -16871,6 +16922,18 @@ fn r9l_game_from_v1(
     }
     // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
     // Round 15h: the owner's Walking Ballista there instead.
+    let sash = matches!(
+        route,
+        R9lRouteV1::Reconfigure | R9lRouteV1::DressedSash { .. }
+    )
+    .then(|| {
+        // As in the Reanimate response above the counter, the opponent's
+        // Teferi permission lasts through the actor's turn.
+        crate::eternal_legacy_e8a_v1::e8a_state(&mut state)
+            .sorcery_flash
+            .push(owner);
+        put(&mut state, owner, "Lion Sash", Zone::Graveyard)
+    });
     let teferi = matches!(
         route,
         R9lRouteV1::TeferiReanimate | R9lRouteV1::TeferiBallista
@@ -17226,9 +17289,16 @@ fn r9l_game_from_v1(
         // Round 15h: the caster's Reanimate at the owner's Walking Ballista
         // above the waiting trigger, with no spell below it.
         if let (R9lRouteV1::TeferiBallista, Some([_, ballista])) = (route, teferi) {
-            r15h_reanimated_ballista_v1(state, caster, necromancy, ballista)?;
+            reanimate_above_necromancy_v1(state, caster, necromancy, ballista, Zone::Graveyard)?;
             if state.objects.get(image).zone != Zone::Graveyard {
                 return Err("setup: the Image left its graveyard before the return".into());
+            }
+        }
+        if let Some(sash) = sash {
+            if let R9lRouteV1::DressedSash { before } = route {
+                r21h_return_v1(state, actor, necromancy, sash, before)?;
+            } else {
+                reanimate_above_necromancy_v1(state, owner, necromancy, sash, Zone::Battlefield)?;
             }
         }
         if route == R9lRouteV1::Countered {
@@ -17329,19 +17399,15 @@ fn r14l_reanimated_sprite_v1(
     (sprite, offered.into_inner())
 }
 
-/// Round 15h of PR #1173 (rulings 1705-1712): at `player`'s priority with
-/// `necromancy`'s trigger waiting on top of the stack, `player`'s Reanimate,
-/// cast as though it had flash (Teferi's +1), at the other player's Walking
-/// Ballista `ballista` in that player's graveyard. Plays on to a priority
-/// with the trigger on top again and Reanimate gone: the Ballista, of mana
-/// value zero, entered with no +1/+1 counter and no life loss, and, a 0/0,
-/// went to its owner's graveyard by the state-based check. Why not,
-/// otherwise.
-fn r15h_reanimated_ballista_v1(
+/// Return a creature above Necromancy's trigger, checking the target and
+/// the destination before the trigger resolves. Walking Ballista dies as
+/// a 0/0 at the state-based check. Lion Sash remains on the battlefield.
+fn reanimate_above_necromancy_v1(
     game: &mut GameState,
     player: PlayerId,
     necromancy: ObjectId,
-    ballista: ObjectId,
+    card: ObjectId,
+    expected: Zone,
 ) -> Result<(), String> {
     let trigger_on_top = |state: &GameState| {
         state.stack.last().is_some_and(|item| {
@@ -17358,7 +17424,7 @@ fn r15h_reanimated_ballista_v1(
     );
     let reanimate = put(game, player, "Reanimate", Zone::Hand);
     add_mana_v1(game, player, &[(ManaColor::B, 1)]);
-    cast_v1(game, reanimate, &[Target::Object(ballista)]);
+    cast_v1(game, reanimate, &[Target::Object(card)]);
     // Choosing a target only updates the pending cast. Advance to priority
     // without passing so we inspect the finalized spell and its target.
     if !matches!(next_v1(game), Decision::CastSpellOrPass { .. }) {
@@ -17367,9 +17433,9 @@ fn r15h_reanimated_ballista_v1(
     if !game
         .stack
         .last()
-        .is_some_and(|item| item.source == reanimate && item.targets == [Target::Object(ballista)])
+        .is_some_and(|item| item.source == reanimate && item.targets == [Target::Object(card)])
     {
-        return Err("setup: Reanimate does not target the Ballista on top".into());
+        return Err("setup: Reanimate does not target the creature on top".into());
     }
     run_until_v1(
         game,
@@ -17380,9 +17446,9 @@ fn r15h_reanimated_ballista_v1(
         },
         |_, _| None,
     );
-    let zone = game.objects.get(ballista).zone;
-    if zone != Zone::Graveyard || game.objects.get(reanimate).zone != Zone::Graveyard {
-        return Err(format!("setup: the Ballista {zone:?} after Reanimate"));
+    let zone = game.objects.get(card).zone;
+    if zone != expected || game.objects.get(reanimate).zone != Zone::Graveyard {
+        return Err(format!("setup: the creature {zone:?} after Reanimate"));
     }
     Ok(())
 }
@@ -26017,8 +26083,13 @@ fn r13g_rows_v1(
     let history = &game.engine.event_history;
     let sprite_moves = r9e_moves_v1(game, sprite, 0..history.len());
     let (&sprite_entry, later) = sprite_moves.split_first().expect("the Sprite entered");
-    let (targeted, countered) =
-        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, Zone::Stack), spell, true);
+    let (targeted, countered) = sprite_entry_counter_rows_v1(
+        game,
+        controller,
+        (sprite_entry, Zone::Stack, controller),
+        spell,
+        true,
+    );
     let (cast, bolt) = (targeted + 1..countered)
         .find_map(|at| match history.get(at) {
             Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
@@ -31370,7 +31441,18 @@ fn r20k_loss_checks_v1(
     expected: i32,
     definite: bool,
 ) {
-    let actor = PlayerId::P0;
+    r20k_loss_edits_v1(wrong, label, result, loss, expected, definite);
+    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), PlayerId::P0, result);
+}
+
+fn r20k_loss_edits_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+    definite: bool,
+) {
     let change = |game: &GameState, value: i32| {
         with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
     };
@@ -31389,7 +31471,6 @@ fn r20k_loss_checks_v1(
             false,
         );
     }
-    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
 }
 
 /// Oko exchanges the same incarnation after the paid copy was captured.
@@ -31579,6 +31660,55 @@ fn flat_v9_round20l_eternal_wasp_stings_bloodletter_after_reanimate() {
     r20l_wasp_v1(false);
 }
 
+/// Attack on the previous turn and let a returning Aura's controller
+/// choose the creature it enchants separately from the attack target.
+fn r21e_attack_v1(
+    game: &mut GameState,
+    attacker: ObjectId,
+    target: ObjectId,
+    attach: Option<ObjectId>,
+) {
+    run_until_v1(
+        game,
+        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(game, Action::DeclareAttackers(vec![attacker]));
+    run_until_v1(
+        game,
+        |game, choice| {
+            game.active_player == PlayerId::P0 && game.step == Step::Main1 && idle_v1(game, choice)
+        },
+        |_, choice| match choice {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == attacker => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if attach.is_some_and(|host| legal_targets.contains(&Target::Object(host))) =>
+            {
+                attach.map(|host| Action::ChooseEffectTarget(Target::Object(host)))
+            }
+            _ => None,
+        },
+    );
+}
+
+fn r21e_response_v1(game: GameState) -> GameState {
+    let actor = PlayerId::P0;
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
+    result.expect("the response and paid landfall after the attack")
+}
+
 /// The opponent's attack can suppress the doubling through the actor's
 /// whole turn. At the next upkeep the game drops even a resolved binding.
 fn r20m_binding_v1(bind: bool) {
@@ -31594,41 +31724,13 @@ fn r20m_binding_v1(bind: bool) {
     let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
     let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
     let target = if bind { host } else { other };
-    run_until_v1(
-        &mut game,
-        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
-        |_, _| None,
-    );
-    act_v1(&mut game, Action::DeclareAttackers(vec![binder]));
-    run_until_v1(
-        &mut game,
-        |game, choice| {
-            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, choice)
-        },
-        |_, choice| match choice {
-            Decision::ChooseTargets {
-                spell,
-                legal_targets,
-                ..
-            } if *spell == binder => {
-                assert!(legal_targets.contains(&Target::Object(target)));
-                Some(Action::ChooseTarget(Target::Object(target)))
-            }
-            _ => None,
-        },
-    );
+    r21e_attack_v1(&mut game, binder, target, None);
     let bound = |game: &GameState, object| {
         crate::eternal_sideboard_s1e_v1::removal_timestamp(game, object).is_some()
     };
     assert!(bound(&game, target));
     assert_eq!(bound(&game, host), bind);
-    let route = R9lRouteV1::RemovedAfterTarget(
-        R16aCounterV1::Sprite,
-        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
-        false,
-    );
-    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
-    let state = result.expect("the response and paid landfall after the attack");
+    let state = r21e_response_v1(game);
     let expected = if bind { 2 } else { 4 };
     let (loss, paid) = r20k_loss_and_token_v1(&state, expected);
     let mut wrong = Vec::new();
@@ -31653,6 +31755,1042 @@ fn flat_v9_round20m_eternal_beastbinder_suppresses_bloodletter_through_reanimate
 #[test]
 fn flat_v9_round20m_eternal_beastbinder_targeted_another_creature() {
     r20m_binding_v1(false);
+}
+
+/// The returning Aura was never a spell. Its graveyard selection survives
+/// in neither a cast nor a record of the host chosen on the battlefield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R21eHostV1 {
+    Bloodletter,
+    Another,
+    LaterBloodletter,
+}
+
+fn r21e_returned_aura_v1(order: R21eHostV1) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(opponent);
+    let late = order == R21eHostV1::LaterBloodletter;
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        if late { Zone::Hand } else { Zone::Battlefield },
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let guardian = put(&mut game, opponent, "Guardian Scalelord", Zone::Battlefield);
+    let aura = put(&mut game, opponent, "Unable to Scream", Zone::Graveyard);
+    let enchanted = order == R21eHostV1::Bloodletter;
+    let host = if enchanted { bloodletter } else { other };
+    r21e_attack_v1(&mut game, guardian, aura, Some(host));
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(&game, host))
+    );
+    if late {
+        add_mana_v1(&mut game, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        cast_v1(&mut game, bloodletter, &[]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(bloodletter).zone, Zone::Battlefield);
+    }
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, bloodletter),
+        !enchanted,
+    );
+    let game = r21e_response_v1(game);
+    let expected = if enchanted { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "returned Aura attached",
+        &copied,
+        loss,
+        expected,
+        true,
+    );
+    let absent = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aura)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(aura).zone, Zone::Graveyard);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "returned Aura gone",
+        &absent,
+        loss,
+        expected,
+        late,
+    );
+    let gone = copied.and_then(|done| r12a_cast_down_v1(&done, actor, host));
+    r20k_loss_checks_v1(&mut wrong, "host gone", &gone, loss, expected, late);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_onto_bloodletter() {
+    r21e_returned_aura_v1(R21eHostV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_onto_another_creature() {
+    r21e_returned_aura_v1(R21eHostV1::Another);
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_before_bloodletter_enters() {
+    r21e_returned_aura_v1(R21eHostV1::LaterBloodletter);
+}
+
+/// Lattice makes the enchantment itself a legal Beastbinder target.
+/// When that effect expires the same attached Scream works again.
+fn r21f_bind_scream_v1(stop_aura: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(actor);
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Sol Ring", Zone::Battlefield);
+    put(&mut game, actor, "Mycosynth Lattice", Zone::Battlefield);
+    let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
+    r20j_scream_v1(&mut game, actor, bloodletter);
+    let aura = game
+        .objects
+        .iter()
+        .find_map(|(id, card)| (card.name == "Unable to Scream").then_some(id))
+        .unwrap();
+    r20d_next_upkeep_v1(&mut game).unwrap();
+    r21e_attack_v1(
+        &mut game,
+        binder,
+        if stop_aura { aura } else { other },
+        None,
+    );
+    let active = crate::continuous_characteristics_v1::printed_abilities_active;
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(&game, bloodletter))
+    );
+    assert_eq!(active(&game, aura), !stop_aura);
+    assert_eq!(active(&game, bloodletter), stop_aura);
+    let game = r21e_response_v1(game);
+    let expected = if stop_aura { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "bound artifact", &copied, loss, expected, true);
+    let expired = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(active(state, aura));
+            assert!(!active(state, bloodletter));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Scream active again",
+        &expired,
+        loss,
+        expected,
+        !stop_aura,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21f_eternal_beastbinder_suppresses_scream_on_bloodletter() {
+    r21f_bind_scream_v1(true);
+}
+
+#[test]
+fn flat_v9_round21f_eternal_beastbinder_leaves_scream_on_bloodletter_active() {
+    r21f_bind_scream_v1(false);
+}
+
+/// Oko resolves after the four-life loss. Reconfiguring the Sash on its
+/// controller's next turn overwrites only its layer timestamp. Its
+/// battlefield incarnation, and the earlier Reanimate, do not change.
+#[test]
+fn flat_v9_round21g_eternal_reconfigure_does_not_redate_a_reanimated_lion_sash() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (game, [image, necro]) = r9l_game_responding_v1(
+        actor,
+        true,
+        R9lRouteV1::Reconfigure,
+        |game| {
+            put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        },
+        |game| {
+            let bloodletter = game
+                .objects
+                .iter()
+                .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+                .unwrap();
+            r20i_activate_oko_v1(game, actor, bloodletter);
+            assert!(matches!(
+                next_v1(game), Decision::CastSpellOrPass { player, .. } if player == actor
+            ));
+        },
+    );
+    let game = game.expect("the Sash returned above the waiting Necromancy");
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(necro).zone, Zone::Graveyard);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    let (loss, paid) = r20k_loss_and_token_v1(&game, 4);
+    let sash = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Lion Sash").then_some(id))
+        .unwrap();
+    let link = live_link_v1(&game, sash);
+    let timestamp = |state: &GameState| state.objects.get(sash).v4.layer_timestamp.unwrap();
+    let original = timestamp(&game);
+    let elk = crate::eternal_e5a_v1::read_state(&game).unwrap().elks[0].1;
+    assert!(original < elk);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "before reconfigure", &copied, loss, 4, true);
+    let attached = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            let host = put(state, opponent, "Gurmag Angler", Zone::Battlefield);
+            add_mana_v1(state, opponent, &[(ManaColor::C, 2)]);
+            activate_v1(state, sash, 1, &[Target::Object(host)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(
+                state.objects.get(sash).v4.attached_to,
+                Some(live_link_v1(state, host))
+            );
+            assert!(elk < timestamp(state));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "reconfigured", &attached, loss, 4, false);
+    let detached = attached.and_then(|done| {
+        continued_v1(&done, |state| {
+            let changed = timestamp(state);
+            add_mana_v1(state, opponent, &[(ManaColor::C, 2)]);
+            activate_v1(state, sash, 2, &[]);
+            settle_choosing_v1(state, None);
+            assert!(state.objects.get(sash).v4.attached_to.is_none());
+            assert_eq!(timestamp(state), changed);
+            assert_eq!(live_link_v1(state, sash), link);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "unattached again", &detached, loss, 4, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// No Sprite trigger is needed. Leave the Image in the graveyard until
+/// the Sash has entered and Dress Down and its draw have both resolved.
+fn r21h_return_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    necro: ObjectId,
+    sash: ObjectId,
+    before: bool,
+) -> Result<(), String> {
+    let priority = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.source == necro && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+    };
+    let reanimate = |state: &mut GameState| {
+        reanimate_above_necromancy_v1(state, actor.opponent(), necro, sash, Zone::Battlefield)
+    };
+    if !before {
+        reanimate(game)?;
+    }
+    run_until_v1(game, priority, |_, _| None);
+    let dress = put(game, actor, "Dress Down", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, dress, &[]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(dress).zone, Zone::Battlefield);
+    assert!(crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(game, None).is_some());
+    if before {
+        reanimate(game)?;
+        run_until_v1(game, priority, |_, _| None);
+    }
+    let disenchant = put(game, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(game, disenchant, &[Target::Object(dress)]);
+    run_until_v1(game, priority, |_, _| None);
+    assert_eq!(game.objects.get(dress).zone, Zone::Graveyard);
+    assert!(crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(game, None).is_none());
+    Ok(())
+}
+
+fn r21h_loss_v1(before: bool) {
+    let actor = PlayerId::P0;
+    let (game, [image, necro]) =
+        r9l_game_setup_v1(actor, true, R9lRouteV1::DressedSash { before }, |state| {
+            put(state, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        });
+    let game = game.expect("Dress Down and Reanimate above Necromancy");
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(necro).zone, Zone::Graveyard);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    let expected = if before { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let dress = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Dress Down").then_some(id))
+        .unwrap();
+    let moves = r9e_moves_v1(&game, dress, 0..game.engine.event_history.len());
+    let &[.., entered, removed] = moves.as_slice() else {
+        panic!("Dress Down cast, resolved and destroyed: {moves:?}");
+    };
+    assert!(matches!(
+        game.engine.event_history.get(entered),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            ..
+        })
+    ));
+    assert_eq!(entered < loss, before);
+    assert!(loss < removed);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "Dress Down gone", &copied, loss, expected, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21h_eternal_dress_down_covers_the_loss_only() {
+    r21h_loss_v1(true);
+}
+
+#[test]
+fn flat_v9_round21h_eternal_dress_down_after_the_loss() {
+    r21h_loss_v1(false);
+}
+
+/// Tidebinder counters the creature's granted ability. Its equipment
+/// supplies the ability but is not the permanent that loses abilities.
+fn r21n_tidebinder_setup_v1(suppress: bool) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let shooter = if suppress { bloodletter } else { angler };
+    let bow = put(&mut game, actor, "Viridian Longbow", Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 3)]);
+    activate_v1(&mut game, bow, 0, &[Target::Object(shooter)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(bow).v4.attached_to,
+        Some(live_link_v1(&game, shooter))
+    );
+    activate_v1(&mut game, shooter, 0, &[Target::Object(angler)]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::CastSpellOrPass { player, .. } if player == actor
+    ));
+    let item = game.stack.last().unwrap();
+    assert_eq!(item.source, shooter);
+    let target = Target::StackItem(item.v4.stack_item_id);
+    let binder = put(&mut game, actor, "Tishana's Tidebinder", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    cast_v1(&mut game, binder, &[]);
+    run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+        Decision::ChooseTargets {
+            spell,
+            legal_targets,
+            ..
+        } if *spell == binder && legal_targets.contains(&target) => {
+            Some(Action::ChooseTarget(target))
+        }
+        Decision::ChooseTargets {
+            spell,
+            can_finish: true,
+            ..
+        } if *spell == binder => Some(Action::FinishEffectSelection),
+        _ => None,
+    });
+    assert_eq!(game.objects.get(angler).damage, 0);
+    let removed = crate::standard_creatures_v1::removal_timestamp;
+    assert!(removed(&game, shooter).is_some());
+    assert_eq!(removed(&game, bloodletter).is_some(), suppress);
+    (game, bloodletter, shooter, binder)
+}
+
+fn r21i_tidebinder_v1(suppress: bool) {
+    let actor = PlayerId::P0;
+    let (game, bloodletter, shooter, binder) = r21n_tidebinder_setup_v1(suppress);
+    let removed = crate::standard_creatures_v1::removal_timestamp;
+    let game = r21e_response_v1(game);
+    let expected = if suppress { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "Tidebinder live", &copied, loss, expected, true);
+    let source_gone = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|done| r12a_cast_down_v1(done, actor, binder));
+    if let Ok(state) = &source_gone {
+        assert!(removed(state, shooter).is_none());
+    }
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Tidebinder left after the loss",
+        &source_gone,
+        loss,
+        expected,
+        true,
+    );
+    if suppress {
+        let host_gone = copied.and_then(|done| r12a_cast_down_v1(&done, actor, bloodletter));
+        r20k_loss_checks_v1(
+            &mut wrong,
+            "the shooter left after the loss",
+            &host_gone,
+            loss,
+            expected,
+            false,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21i_eternal_tidebinder_counters_bloodletters_granted_ability() {
+    r21i_tidebinder_v1(true);
+}
+
+#[test]
+fn flat_v9_round21i_eternal_tidebinder_counters_another_creatures_granted_ability() {
+    r21i_tidebinder_v1(false);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R21nPhasedV1 {
+    Binder,
+    Bloodletter,
+    Other,
+}
+
+/// These games share the same historical link before and after untap.
+/// The rewind cannot tell whether the targeting trigger resolved.
+fn r21n_talon_v1(phase: R21nPhasedV1) {
+    let actor = PlayerId::P0;
+    let (mut game, host, target) = if phase == R21nPhasedV1::Binder {
+        let (game, host, _, binder) = r21n_tidebinder_setup_v1(true);
+        (game, host, binder)
+    } else {
+        let mut game = ready_v1(actor);
+        let host = put(
+            &mut game,
+            actor,
+            "Bloodletter of Aclazotz",
+            Zone::Battlefield,
+        );
+        let target = if phase == R21nPhasedV1::Other {
+            put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+        } else {
+            host
+        };
+        (game, host, target)
+    };
+    let link = live_link_v1(&game, target);
+    let gates = put(&mut game, actor, "Talon Gates of Madara", Zone::Hand);
+    act_v1(&mut game, Action::PlayLand(gates));
+    assert!(matches!(next_v1(&mut game), Decision::ChooseTargets { spell, .. } if spell == gates));
+    act_v1(&mut game, Action::ChooseTarget(Target::Object(target)));
+    settle_choosing_v1(&mut game, None);
+    assert!(crate::state::object_is_phased_out(&game, target));
+    assert!(crate::state::battlefield_incarnation_holds(&game, link));
+    if phase == R21nPhasedV1::Binder {
+        assert!(crate::standard_creatures_v1::removal_timestamp(&game, host).is_none());
+    }
+    let game = r21e_response_v1(game);
+    let expected = if phase == R21nPhasedV1::Bloodletter {
+        2
+    } else {
+        4
+    };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let definite = phase == R21nPhasedV1::Other;
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "phased out", &copied, loss, expected, definite);
+    let back = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(crate::state::object_is_phased_out(state, target));
+            r21k_first_main_v1(state, actor);
+            assert_eq!(state.objects.get(target).zone, Zone::Battlefield);
+            assert_eq!(live_link_v1(state, target), link);
+            if phase == R21nPhasedV1::Binder {
+                assert!(crate::standard_creatures_v1::removal_timestamp(state, host).is_some());
+            }
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "phased back in",
+        &back,
+        loss,
+        expected,
+        definite,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_tidebinder_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Binder);
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_bloodletter_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_another_creature_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Other);
+}
+
+/// A regenerated Bloodletter is still on the battlefield. Day of Black
+/// Sun has already removed its abilities if its mana value was in range.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r21j_regeneration_v1(in_range: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let original = live_link_v1(&game, host);
+    let hollow = put(&mut game, actor, "Yavimaya Hollow", Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+    activate_v1(&mut game, hollow, 0, &[Target::Object(host)]);
+    settle_choosing_v1(&mut game, None);
+    let sun = put(&mut game, actor, "Day of Black Sun", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 2), (ManaColor::C, 4)]);
+    let x = if in_range { 4 } else { 3 };
+    cast_v1(&mut game, sun, &[]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::ChooseEffectOption { .. } | Decision::ChooseFullRangeCastXValueV59 { .. }
+    ));
+    act_v1(&mut game, Action::ChooseEffectOption(x));
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(game.stack.last().unwrap().v4.x_value, x);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(sun).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(live_link_v1(&game, host), original);
+    assert_eq!(game.objects.get(host).tapped, in_range);
+    let removed = crate::popular_w07_v1::removal_timestamp;
+    assert_eq!(removed(&game, host).is_some(), in_range);
+    let game = r21e_response_v1(game);
+    let expected = if in_range { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "same turn", &copied, loss, expected, true);
+    let later = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            run_until_v1(
+                state,
+                |game, decision| {
+                    game.active_player == actor
+                        && game.step == Step::Main1
+                        && idle_v1(game, decision)
+                },
+                |_, _| None,
+            );
+            assert_eq!(live_link_v1(state, host), original);
+            assert!(removed(state, host).is_none());
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "after the suppression expires",
+        &later,
+        loss,
+        expected,
+        false,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21j_popular_day_of_black_sun_regenerated_bloodletter() {
+    r21j_regeneration_v1(true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21j_popular_day_of_black_sun_below_bloodletters_mana_value() {
+    r21j_regeneration_v1(false);
+}
+
+/// Enter the turn through an upkeep, so an entry at the start of
+/// history cannot explain this Wasp's sting. The original Wasp leaves
+/// by the legend rule. The token alone can remove abilities here.
+fn r21k_sting_v1(suppress: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor.opponent());
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let wasp = put(&mut game, actor, "The Wondrous Wasp", Zone::Battlefield);
+    r21k_first_main_v1(&mut game, actor);
+    let target = if suppress { host } else { other };
+    let (_, token, _) = r21k_blue_sun_v1(&mut game, actor, wasp, Some(target));
+    assert_eq!(game.objects.get(wasp).zone, Zone::Graveyard);
+    let [sting] = game.eternal_v1.as_ref().unwrap().c7c.wasp_stings.as_slice() else {
+        panic!("the Wasp token alone stung a creature")
+    };
+    assert_eq!(sting.wasp, live_link_v1(&game, token));
+    assert_eq!(sting.target, live_link_v1(&game, target));
+    let creation = game
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(
+                row, CommittedEvent::CreateToken { object, .. } if *object == token
+            )
+        })
+        .unwrap();
+    assert!(game.engine.event_history[..creation]
+        .iter()
+        .any(|row| matches!(
+            row, CommittedEvent::UpkeepBegan { player } if *player == actor
+        )));
+    let game = r21e_response_v1(game);
+    let expected = if suppress { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let sprite = game.engine.event_history[..loss]
+        .iter()
+        .rev()
+        .find_map(|row| match row {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            } => Some(*object),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(game.objects.get(sprite).name, "Spellstutter Sprite");
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "token stung", &copied, loss, expected, true);
+    let gone = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+            cast_v1(state, bolt, &[Target::Object(token)]);
+            settle_choosing_v1(state, None);
+            assert_ne!(state.objects.get(token).zone, Zone::Battlefield);
+            assert!(state
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .c7c
+                .wasp_stings
+                .is_empty());
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "token gone", &gone, loss, expected, !suppress);
+    for (label, card) in [("Bloodletter gone", host), ("Sprite gone", sprite)] {
+        let gone = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| r12a_cast_down_v1(done, actor, card));
+        r20k_loss_checks_v1(&mut wrong, label, &gone, loss, expected, !suppress);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn r21k_first_main_v1(game: &mut GameState, actor: PlayerId) {
+    run_until_v1(
+        game,
+        |game, decision| {
+            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, decision)
+        },
+        |_, _| None,
+    );
+}
+
+#[test]
+fn flat_v9_round21k_eternal_token_wasp_stings_bloodletter() {
+    r21k_sting_v1(true);
+}
+
+#[test]
+fn flat_v9_round21k_eternal_token_wasp_stings_another_creature() {
+    r21k_sting_v1(false);
+}
+
+/// The loss uses the face exposed at resolution. An earlier or later
+/// reveal survives the creature's departure as an exact incarnation row.
+fn r21l_manifest_v1(reveal_first: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_state_for(actor);
+    let host = put(&mut game, actor, "Bloodletter of Aclazotz", Zone::Library);
+    for seat in SEATS {
+        for _ in 0..8 {
+            put(&mut game, seat, "Forest", Zone::Library);
+        }
+    }
+    crate::flat_v9_history_v1::enable_v1(&mut game);
+    put(&mut game, actor, "Abhorrent Oculus", Zone::Battlefield);
+    r20d_next_upkeep_v1(&mut game).unwrap();
+    r21k_first_main_v1(&mut game, actor);
+    assert!(crate::eternal_legacy_e7a_v1::manifested(&game, host));
+    let reveal = |state: &mut GameState| {
+        add_mana_v1(state, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        activate_v1(state, host, 255, &[]);
+        settle_choosing_v1(state, None);
+        assert!(state.objects.get(host).v4.face_down_v1.is_none());
+        assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+        Ok(())
+    };
+    if reveal_first {
+        reveal(&mut game).unwrap();
+    }
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, host),
+        reveal_first
+    );
+    let game = r21e_response_v1(game);
+    let expected = if reveal_first { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "at capture", &copied, loss, expected, true);
+    let destroy = |done: &GameState| r12a_cast_down_v1(done, actor, host);
+    if !reveal_first {
+        if let Ok(done) = &copied {
+            // Replace one row in place so every later cast index stays valid.
+            let history = &done.engine.event_history;
+            let at = history[..loss]
+                .iter()
+                .rposition(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::BeginningPrecombatMainV1 { active_player }
+                            if *active_player == actor
+                    )
+                })
+                .expect("main phase after manifest dread");
+            let source = done.objects.get(host);
+            assert!(source.v4.face_down_v1.is_some());
+            verdict_v1(
+                &mut wrong,
+                "no reveal",
+                &r9_unrelated_row_v1(done, at),
+                false,
+            );
+            let reveal = CommittedEvent::TurnedFaceUp {
+                object: host,
+                zone_change_count: source.zone_change_count,
+            };
+            let shown = with_history_row_v1(done, at, |row| {
+                *row = serde_json::to_value(reveal).unwrap();
+            });
+            verdict_v1(&mut wrong, "revealed but still face down", &shown, true);
+            let doubled = with_history_row_v1(&shown, loss, |row| {
+                row["LifeLoss"]["amount"] = 4.into();
+            });
+            verdict_v1(&mut wrong, "hidden with claimed doubling", &doubled, true);
+            let restored = with_history_row_v1(&doubled, loss, |row| {
+                *row = serde_json::to_value(&history[loss]).unwrap();
+            });
+            let restored = with_history_row_v1(&restored, at, |row| {
+                *row = serde_json::to_value(&history[at]).unwrap();
+            });
+            verdict_v1(&mut wrong, "hidden again", &restored, false);
+        }
+        let hidden = copied.as_ref().map_err(Clone::clone).and_then(destroy);
+        r20k_loss_checks_v1(&mut wrong, "left face down", &hidden, loss, expected, false);
+    }
+    let visible = if reveal_first {
+        copied
+    } else {
+        let later = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, reveal));
+        r20k_loss_checks_v1(&mut wrong, "revealed later", &later, loss, expected, true);
+        later
+    };
+    let gone = visible.as_ref().map_err(Clone::clone).and_then(destroy);
+    r20k_loss_checks_v1(&mut wrong, "left face up", &gone, loss, expected, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21l_eternal_bloodletter_revealed_before_reanimate() {
+    r21l_manifest_v1(true);
+}
+
+#[test]
+fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
+    r21l_manifest_v1(false);
+}
+
+/// Imprisoned in the Moon remains visible even after Disenchant. Verify
+/// that the legacy consumer refuses it, then check the retained state
+/// directly at all three B21 seeds and under full identity reversal.
+fn r21m_checks_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+) {
+    r20k_loss_edits_v1(wrong, label, result, loss, expected, true);
+    b21_verdict_v1(wrong, label, || {
+        let game = result.as_ref().expect("completed Moon game");
+        assert!(
+            crate::continuous_characteristics_v1::require_land_override_scope(
+                game,
+                PlayerId::P0,
+                None
+            )
+            .is_err()
+        );
+        let trigger = provenance_identities_v1(game, "TokenCopyCreated")[0];
+        check_renumbered_copy_entries_v1(
+            label,
+            None,
+            game,
+            (trigger, last_cast_identity_v1(game)),
+            "TokenCopyCreated",
+            false,
+            &[],
+        );
+    });
+}
+
+/// The land Aura removes abilities without changing the printed name.
+fn r21m_moon_v1(early: bool, on_host: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let target = if on_host {
+        host
+    } else {
+        put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+    };
+    let moon = put(&mut game, actor, "Imprisoned in the Moon", Zone::Hand);
+    let imprison = |state: &mut GameState| {
+        add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        cast_v1(state, moon, &[Target::Object(target)]);
+        settle_choosing_v1(state, None);
+        assert_eq!(
+            state.objects.get(moon).v4.attached_to,
+            Some(live_link_v1(state, target))
+        );
+        assert!(
+            crate::continuous_characteristics_v1::land_override_timestamp(state, target).is_some()
+        );
+        assert_eq!(
+            crate::continuous_characteristics_v1::printed_abilities_active(state, host),
+            !on_host
+        );
+        Ok(())
+    };
+    if early {
+        imprison(&mut game).unwrap();
+    }
+    let game = r21e_response_v1(game);
+    let expected = if early && on_host { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    let enchanted = if early {
+        copied
+    } else {
+        copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, imprison))
+    };
+    r21m_checks_v1(&mut wrong, "land Aura", &enchanted, loss, expected);
+    let gone = enchanted.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let removal = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, removal, &[Target::Object(moon)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(moon).zone, Zone::Graveyard);
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+            Ok(())
+        })
+    });
+    r21m_checks_v1(&mut wrong, "land Aura gone", &gone, loss, expected);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_bloodletter_at_reanimate() {
+    r21m_moon_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_bloodletter_after_reanimate() {
+    r21m_moon_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_another_creature_at_reanimate() {
+    r21m_moon_v1(true, false);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R21oPhasedV1 {
+    Bloodletter,
+    Scream,
+    DressDown,
+    Later,
+}
+
+/// Lattice makes the permanent a legal Vision Charm target. The grant
+/// of Artifact is independent of the ability or suppression under test.
+fn r21o_charm_v1(phase: R21oPhasedV1) {
+    use R21oPhasedV1::{Bloodletter, DressDown, Later, Scream};
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    let target = match phase {
+        Bloodletter | Later => host,
+        Scream => {
+            r20j_scream_v1(&mut game, actor, host);
+            let &[aura] = game.objects.get(host).attachments.as_slice() else {
+                panic!("expected the attached Scream")
+            };
+            aura
+        }
+        DressDown => {
+            let dress = put(&mut game, actor, "Dress Down", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, dress, &[]);
+            settle_choosing_v1(&mut game, None);
+            assert!(
+                crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(&game, None).is_some()
+            );
+            dress
+        }
+    };
+    assert!(engine::object_has_type(
+        &game,
+        target,
+        crate::card_def::CardType::Artifact
+    ));
+    if phase != Later {
+        phase_token_with_charm_v1(&mut game, actor, target);
+        if phase != Bloodletter {
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(&game, host));
+        }
+    }
+    let mut game = r21e_response_v1(game);
+    let expected = if phase == Bloodletter { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    if phase == Later {
+        phase_token_with_charm_v1(&mut game, actor, target);
+    }
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "phased by Charm",
+        &copied,
+        loss,
+        expected,
+        phase == Later,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_bloodletter() {
+    r21o_charm_v1(R21oPhasedV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_scream() {
+    r21o_charm_v1(R21oPhasedV1::Scream);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_dress_down() {
+    r21o_charm_v1(R21oPhasedV1::DressDown);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_after_reanimate() {
+    r21o_charm_v1(R21oPhasedV1::Later);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding

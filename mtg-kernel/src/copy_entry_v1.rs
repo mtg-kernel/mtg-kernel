@@ -6106,6 +6106,43 @@ fn spell_resolved_return_v1(
     .map(|_| loser)
 }
 
+/// Attaching a permanent gives it a new layer timestamp. Detaching does
+/// not restore the old one. For an incarnation that can attach, an effect
+/// newer than this timestamp must follow entry. An older effect can fall
+/// on either side of entry.
+#[derive(Clone, Copy)]
+struct ReturnEntryTimeV1 {
+    latest: u64,
+    exact: bool,
+}
+
+fn return_entry_time_v1(
+    state: &GameState,
+    (object, prior): (ObjectId, u32),
+) -> Option<ReturnEntryTimeV1> {
+    let live = state.objects.try_get(object)?;
+    let generation = prior.checked_add(1)?;
+    if generation != live.zone_change_count {
+        return None;
+    }
+    let can_attach = |id: u16| {
+        CARD_DEFS.get(usize::from(id)).is_none_or(|def| {
+            def.equipment.is_some()
+                || def.attachment.is_some()
+                || def.subtypes.contains(&Subtype::Equipment)
+                || def.subtypes.contains(&Subtype::Aura)
+        })
+    };
+    Some(ReturnEntryTimeV1 {
+        latest: live.v4.layer_timestamp?,
+        exact: live.v4.attached_to.is_none()
+            && !can_attach(live.card_def)
+            && !crate::standard_cards_v1::had_card_def_matching(
+                state, object, generation, can_attach,
+            ),
+    })
+}
+
 /// The target is announced before resolution. Oko can still be waiting
 /// underneath the entire return. Both the Elk effect and an unattached
 /// creature entering use next_timestamp, and nobody receives priority
@@ -6118,7 +6155,7 @@ fn bloodletter_elk_window_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     let Some(&(_, elk)) = crate::eternal_e5a_v1::read_state(state)
         .and_then(|data| data.elks.iter().find(|(link, _)| *link == host))
@@ -6167,66 +6204,286 @@ fn bloodletter_elk_window_v1(
         return Some(false);
     };
     if let Some(entry) = entered {
-        if elk < entry {
+        if elk >= entry.latest {
+            // More than one possible activation may hide a previous +1.
+            return (candidates == 1).then_some(false);
+        }
+        if entry.exact {
             return Some(true);
         }
-        // More than one possible activation may hide a previous +1.
-        return (candidates == 1).then_some(false);
     }
     (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
 }
 
-/// A later Aura cannot erase an earlier loss. After either permanent
-/// leaves, use the final target of the spell which put that exact Aura
-/// onto the battlefield. Its original target can have changed.
-fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
-    use crate::card_def::AttachmentDef;
+/// A returning Aura enters attached, without announcing its host as
+/// a target. Once the attachment is lost it could have enchanted this
+/// incarnation only if the host already existed when the Aura arrived.
+fn bloodletter_enchanted_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    source: ObjectLinkV4,
+    at: usize,
+) -> Option<bool> {
+    let aura = state.objects.get(source.object);
+    if aura.zone_change_count == source.zone_change_count {
+        if let Some(enchanted) = aura.v4.attached_to {
+            return Some(enchanted == host);
+        }
+    }
     let history = &state.engine.event_history;
-    state.objects.iter().any(|(object, aura)| {
-        let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
-            return false;
-        };
-        if object == host.object
-            || !def.is_executable()
-            || !(def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
-                || matches!(def.attachment, Some(AttachmentDef::AuraCreatureOverride(effect))
-                    if effect.loses_abilities))
-        {
-            return false;
-        }
-        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
-            return false;
-        };
-        if aura.zone_change_count == generation && aura.v4.attached_to == Some(host) {
-            return true;
-        }
-        let Some(entry) = latest_battlefield_entry(state, object, at) else {
-            return false;
-        };
-        if !matches!(
-            history.get(entry),
+    let entry = latest_battlefield_entry(state, source.object, at);
+    if let Some(entry) = entry.filter(|&i| {
+        matches!(
+            history.get(i),
             Some(CommittedEvent::ZoneChange {
                 from: Zone::Stack,
                 ..
             })
-        ) {
-            return false;
-        }
-        history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .take_while(|(i, _)| *i < entry)
-            .any(|(i, row)| {
-                let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
-                    return false;
-                };
-                receipt.spell == object
-                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
-                    && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
-                        == Ok(Some(aura.card_def))
-                    && last_target_before_v1(state, receipt.stack_item_id, entry)
-                        == Some((host.object, host.zone_change_count))
+        )
+    }) {
+        // A cast Aura has a final target, even if the spell was redirected.
+        return Some(
+            history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .take_while(|(i, _)| *i < entry)
+                .any(|(i, row)| {
+                    let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                        return false;
+                    };
+                    receipt.spell == source.object
+                        && receipt.stack_zone_change_count.checked_add(1)
+                            == Some(source.zone_change_count)
+                        && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
+                            == Ok(Some(aura.card_def))
+                        && last_target_before_v1(state, receipt.stack_item_id, entry)
+                            == Some((host.object, host.zone_change_count))
+                }),
+        );
+    }
+    let appeared = entry
+        .or_else(|| {
+            history[..at].iter().rposition(|row| {
+                matches!(row, CommittedEvent::CreateToken {
+            object, ..
+        } if *object == source.object)
             })
-    })
+        })
+        .unwrap_or(0);
+    (zone_and_zcc_before(state, host.object, appeared)
+        != Some((Zone::Battlefield, host.zone_change_count)))
+    .then_some(false)
+}
+
+/// The zone rewind preserves incarnations through phasing. Presence
+/// during the loss is a separate question. A target can identify a
+/// possible phase-out, but the history has no row for its resolution.
+fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    for (i, row) in history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(i, _)| *i < at)
+    {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = row
+        else {
+            continue;
+        };
+        if *target != link.object || *target_zone_change_count != link.zone_change_count {
+            continue;
+        }
+        // Either player could have controlled the permanent. Each
+        // untap phases in that player's group before their upkeep.
+        if [PlayerId::P0, PlayerId::P1]
+            .into_iter()
+            .all(|p| has_player_upkeep_between(state, p, i + 1, at))
+        {
+            continue;
+        }
+        if let Some((cast, receipt)) = history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .find_map(|(cast, row)| match row {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *targeting_stack_item =>
+                {
+                    Some((cast, receipt))
+                }
+                _ => None,
+            })
+        {
+            // Vision Charm can phase out an artifact. The final target
+            // must precede this cast's departure, itself before the loss.
+            let Some(spell) = state.objects.try_get(receipt.spell) else {
+                continue;
+            };
+            if !card_id_by_name("Vision Charm").is_some_and(|charm| {
+                crate::cast_identity_v1::checked_printing(state, cast, receipt, spell.owner)
+                    == Ok(Some(charm))
+            }) {
+                continue;
+            }
+            let Some(left) = (cast + 1..at).find(|&j| {
+                matches!(history[j], CommittedEvent::ZoneChange {
+                    object, from: Zone::Stack, ..
+                } if object == receipt.spell)
+            }) else {
+                continue;
+            };
+            if i < left
+                && zone_and_zcc_before(state, receipt.spell, left)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+                && last_target_before_v1(state, *targeting_stack_item, left)
+                    == Some((link.object, link.zone_change_count))
+            {
+                return true;
+            }
+            continue;
+        }
+        // Talon Gates targets when its entry trigger joins the stack.
+        let start = history[..i]
+            .iter()
+            .rposition(is_step_boundary)
+            .map_or(0, |j| j + 1);
+        if (start..i).any(|j| {
+            crate::trigger::battlefield_entry_object(&history[j]).is_some_and(|land| {
+                object_was_named_on_battlefield_at(state, land, "Talon Gates of Madara", j)
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tidebinder writes the suppression on the source of the countered
+/// ability, including an ability granted by equipment. That list lasts
+/// for the host incarnation, even when the Tidebinder has since left.
+fn tidebinder_at_loss_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    let live = state.objects.get(host.object);
+    if live.zone_change_count != host.zone_change_count {
+        // The host lost its list. The entrance trigger needed an ability
+        // from that incarnation already on the stack. Its target is not
+        // recorded as an ordinary object target.
+        let possible = state.objects.iter().any(|(object, _)| {
+            object != host.object
+                && object_was_named_on_battlefield_at(state, object, "Tishana's Tidebinder", at)
+                && latest_battlefield_entry(state, object, at).is_none_or(|entry| {
+                    zone_and_zcc_before(state, host.object, entry)
+                        == Some((Zone::Battlefield, host.zone_change_count))
+                })
+        });
+        return (!possible).then_some(false);
+    }
+    let Some(upgrade) = &live.v4.creature_upgrade else {
+        return Some(false);
+    };
+    let mut uncertain = false;
+    for effect in &upgrade.suppressed_by {
+        let source = effect.source;
+        if zone_and_zcc_at(state, source.object, at)
+            != Some((Zone::Battlefield, source.zone_change_count))
+            || entered.is_some_and(|entry| effect.timestamp >= entry.latest)
+        {
+            continue;
+        }
+        if entered.is_some_and(|entry| entry.exact) && !phase_possible_at_loss_v1(state, source, at)
+        {
+            return Some(true);
+        }
+        uncertain = true;
+    }
+    (!uncertain).then_some(false)
+}
+
+/// Unable to Scream applies only while its own printed abilities work.
+/// Lattice, for example, lets Beastbinder target the Aura itself. These
+/// checks never follow an attachment back to its host.
+fn suppression_without_auras_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    let effects = [
+        bloodletter_elk_window_v1(state, host, at, entered),
+        bloodletter_sting_at_v1(state, host, at, entered),
+        bloodletter_binding_at_v1(state, host, at, entered),
+        tidebinder_at_loss_v1(state, host, at, entered),
+    ];
+    if effects.contains(&Some(true)) {
+        Some(true)
+    } else {
+        (!effects.contains(&None)).then_some(false)
+    }
+}
+
+fn bloodletter_aura_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    use crate::card_def::AttachmentDef;
+    let mut uncertain = false;
+    for (object, aura) in state.objects.iter() {
+        let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
+            continue;
+        };
+        let scream = def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM;
+        let moon = def.attachment == Some(AttachmentDef::AuraLandOverride);
+        let removes = matches!(
+            def.attachment,
+            Some(AttachmentDef::AuraCreatureOverride(effect)) if effect.loses_abilities
+        );
+        if object == host.object || !def.is_executable() || !(scream || moon || removes) {
+            continue;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            continue;
+        };
+        let source = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        let enchanted = bloodletter_enchanted_v1(state, host, source, at);
+        if enchanted == Some(false) {
+            continue;
+        }
+        if phase_possible_at_loss_v1(state, source, at) {
+            uncertain = true;
+            continue;
+        }
+        // Moon checks the source for Tidebinder suppression. Scream
+        // checks the broader set of effects on its own printed ability.
+        let disabled = if scream {
+            suppression_without_auras_v1(state, source, at, entered)
+        } else if moon {
+            tidebinder_at_loss_v1(state, source, at, entered)
+        } else {
+            Some(false)
+        };
+        match disabled {
+            Some(true) => continue,
+            None => {
+                uncertain = true;
+                continue;
+            }
+            Some(false) => {}
+        }
+        if enchanted == Some(true) {
+            return Some(true);
+        }
+        uncertain = true;
+    }
+    (!uncertain).then_some(false)
 }
 
 /// Outside owner ordering a transfer can leave only the targeting rows.
@@ -6370,7 +6627,7 @@ fn bloodletter_sting_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     use crate::eternal_cube_c7c_v1::THE_WONDROUS_WASP;
     let Some(wasp) = card_id_by_name(THE_WONDROUS_WASP) else {
@@ -6396,14 +6653,21 @@ fn bloodletter_sting_at_v1(
                 .find(|record| record.wasp == link && record.target == host)
         });
         if let (Some(record), Some(entry)) = (sting, entered) {
-            if record.timestamp < entry {
+            if record.timestamp >= entry.latest {
+                continue;
+            }
+            if entry.exact {
                 return Some(true);
             }
-            continue;
         }
         // Even an unchanged source link may have phased out and back,
         // pruning its stings. Its ETB cannot wait across a step boundary.
-        let entry = latest_battlefield_entry(state, object, at).unwrap_or(0);
+        // Use the same entry as the ETB trigger. A token starts at
+        // CreateToken, even after the live sting has been pruned.
+        let entry = history[..at]
+            .iter()
+            .rposition(|row| crate::trigger::battlefield_entry_object(row) == Some(object))
+            .unwrap_or(0);
         uncertain |= history
             .of_kinds_v2(&[EventKindV1::Targeted])
             .take_while(|(i, _)| *i < at)
@@ -6430,23 +6694,23 @@ fn bloodletter_binding_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     use crate::eternal_sideboard_s1e_v1::{read_state, AZURE_BEASTBINDER};
     let Some(binder) = card_id_by_name(AZURE_BEASTBINDER) else {
         return Some(false);
     };
-    if entered.is_some_and(|entry| {
+    if entered.filter(|entry| entry.exact).is_some_and(|entry| {
         read_state(state).is_some_and(|data| {
             data.bound
                 .iter()
-                .any(|effect| effect.host == host && effect.timestamp < entry)
+                .any(|effect| effect.host == host && effect.timestamp < entry.latest)
         })
     }) {
         return Some(true);
     }
     let history = &state.engine.event_history;
-    if entered.is_some()
+    if entered.is_some_and(|entry| entry.exact)
         && state.step != crate::state::Step::Untap
         && !history[at + 1..]
             .iter()
@@ -6495,6 +6759,205 @@ fn bloodletter_binding_at_v1(
     Some(false)
 }
 
+/// Dress Down is tracked as it enters. Its live entry is pruned when
+/// it leaves. A face-up cast still identifies the historical effect
+/// even if it was destroyed before the waiting Aura returned its card.
+/// A copied definition or an unrecorded face alone cannot do that.
+fn dress_down_at_loss_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<bool> {
+    let Some(dress) = card_id_by_name("Dress Down").filter(|_| cfg!(feature = "eternal-fixtures"))
+    else {
+        return Some(false);
+    };
+    let history = &state.engine.event_history;
+    let mut uncertain = false;
+    for (object, live) in state.objects.iter() {
+        if object == host.object {
+            continue;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            continue;
+        };
+        if !incarnation_had_card_def_v1(state, object, generation, dress) {
+            continue;
+        }
+        uncertain = true;
+        let source = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        if phase_possible_at_loss_v1(state, source, at) {
+            continue;
+        }
+        if crate::standard_cards_v1::had_card_def_matching(
+            state,
+            object,
+            generation,
+            |definition| definition != dress,
+        ) {
+            continue;
+        }
+        if live.zone_change_count == generation
+            && live.v4.face_down_v1.is_none()
+            && state.eternal_v1.as_ref().is_some_and(|eternal| {
+                eternal
+                    .e7a
+                    .dress_downs
+                    .iter()
+                    .any(|(link, _)| link.object == object && link.zone_change_count == generation)
+            })
+        {
+            return Some(true);
+        }
+        let Some(entry) = latest_battlefield_entry(state, object, at) else {
+            continue;
+        };
+        if matches!(history.get(entry), Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack, ..
+        })) && history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(i, _)| *i < entry)
+            .any(|(i, row)| matches!(
+                row,
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == object
+                        && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
+                        && crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                            == Ok(Some(dress))
+            ))
+        {
+            return Some(true);
+        }
+    }
+    (!uncertain).then_some(false)
+}
+
+/// A regenerated creature still loses its abilities. The live removal
+/// is keyed to the turn and incarnation. After it expires, neither the
+/// value of X nor the set of survivors is in the cast receipt.
+#[cfg(feature = "popular-202612-fixtures")]
+fn black_sun_at_loss_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    let history = &state.engine.event_history;
+    let live = state.objects.get(host.object);
+    if live.zone == Zone::Battlefield && live.zone_change_count == host.zone_change_count {
+        match crate::popular_w07_v1::removal_timestamp(state, host.object) {
+            Some(stamp) if entered.is_some_and(|e| e.exact && stamp < e.latest) => {
+                return Some(true);
+            }
+            None if state.step != crate::state::Step::Untap
+                && !history[at + 1..].iter().any(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::UpkeepBegan { .. }
+                            | CommittedEvent::ExtraTurnBeganV1 { .. }
+                    )
+                }) =>
+            {
+                return Some(false);
+            }
+            _ => {}
+        }
+    }
+    let Some(sun) = card_id_by_name("Day of Black Sun") else {
+        return Some(false);
+    };
+    // A normal round advances on the starting player's turn. Extra
+    // turns use an explicit occurrence. A later Day or an earlier
+    // incarnation of the creature cannot explain this loss.
+    let begin = history[..at]
+        .iter()
+        .rposition(|row| match row {
+            CommittedEvent::UpkeepBegan { player } => *player == state.starting_player,
+            CommittedEvent::ExtraTurnBeganV1 { .. } => true,
+            _ => false,
+        })
+        .unwrap_or(0);
+    let possible = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(i, _)| *i < at)
+        .any(|(i, row)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                return false;
+            };
+            if i < begin
+                || !state.objects.try_get(receipt.spell).is_some_and(|live| {
+                    crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                        == Ok(Some(sun))
+                })
+            {
+                return false;
+            }
+            let left = history[i + 1..at].iter().position(|event| match event {
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    ..
+                } => *object == receipt.spell,
+                CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                    *stack_item_id == receipt.stack_item_id
+                }
+                _ => false,
+            });
+            left.is_some_and(|offset| {
+                zone_and_zcc_before(state, host.object, i + 1 + offset)
+                    == Some((Zone::Battlefield, host.zone_change_count))
+            })
+        });
+    (!possible).then_some(false)
+}
+
+/// Manifest dread moves a library card directly into play. A reveal
+/// orders the two faces even after departure. Without one the departure
+/// marker only establishes lost abilities, not the cause of that loss.
+/// A single incarnation cannot turn face up and still be face down.
+fn bloodletter_face_down_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+) -> Result<Option<bool>, ()> {
+    let current = state.objects.get(host.object);
+    let live = current.zone_change_count == host.zone_change_count;
+    let history = &state.engine.event_history;
+    for (revealed, row) in history.of_kinds_v2(&[EventKindV1::TurnedFaceUp]) {
+        if matches!(row, CommittedEvent::TurnedFaceUp { object, zone_change_count }
+            if *object == host.object && *zone_change_count == host.zone_change_count)
+        {
+            if live && current.v4.face_down_v1.is_some() {
+                return Err(());
+            }
+            return Ok(Some(revealed > at));
+        }
+    }
+    if live {
+        return Ok(Some(current.v4.face_down_v1.is_some()));
+    }
+    let from_library = latest_battlefield_entry(state, host.object, at).is_some_and(|entry| {
+        matches!(
+            history[entry],
+            CommittedEvent::ZoneChange {
+                from: Zone::Library,
+                ..
+            }
+        )
+    });
+    if from_library {
+        for (i, row) in history.of_kinds_v2(&[EventKindV1::PrintedAbilitiesRemovedBeforeZoneChange])
+        {
+            if i > at
+                && matches!(row, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                object, zone_change_count
+            } if *object == host.object && *zone_change_count == host.zone_change_count)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6518,11 +6981,7 @@ fn replaced_loss_matches_v1(
     if active == player {
         return amount == recorded;
     }
-    let live_return = state.objects.get(returned.0);
-    let entered = live_return.v4.layer_timestamp.filter(|_| {
-        returned.1.checked_add(1) == Some(live_return.zone_change_count)
-            && live_return.v4.attached_to.is_none()
-    });
+    let entered = return_entry_time_v1(state, returned);
     let mut required = amount;
     let mut ambiguous = 0;
     for (object, _) in state.objects.iter() {
@@ -6536,21 +6995,28 @@ fn replaced_loss_matches_v1(
             object,
             zone_change_count: generation,
         };
+        let Ok(face_down) = bloodletter_face_down_at_v1(state, host, at) else {
+            return false;
+        };
         let controller = bloodletter_controller_v1(state, host, at);
         if controller == Some(player) {
             continue;
         }
-        if bloodletter_aura_at_v1(state, host, at) {
-            continue;
-        }
-        let elk = bloodletter_elk_window_v1(state, host, at, entered);
-        let sting = bloodletter_sting_at_v1(state, host, at, entered);
-        let binding = bloodletter_binding_at_v1(state, host, at, entered);
-        let suppressed = [elk, sting, binding];
+        let suppressed = [
+            #[cfg(feature = "popular-202612-fixtures")]
+            black_sun_at_loss_v1(state, host, at, entered),
+            face_down,
+            dress_down_at_loss_v1(state, host, at),
+            bloodletter_aura_at_v1(state, host, at, entered),
+            suppression_without_auras_v1(state, host, at, entered),
+        ];
         if suppressed.contains(&Some(true)) {
             continue;
         }
-        if controller == Some(active) && !suppressed.contains(&None) {
+        if controller == Some(active)
+            && !suppressed.contains(&None)
+            && !phase_possible_at_loss_v1(state, host, at)
+        {
             required = required.saturating_mul(2);
         } else {
             ambiguous += 1;
