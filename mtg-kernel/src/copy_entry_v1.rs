@@ -2770,9 +2770,27 @@ fn donor_def_and_face_match(
             return true;
         }
     }
-    let same_incarnation = live.zone == crate::state::Zone::Battlefield
-        && live.zone_change_count == donor.zone_change_count;
-    if same_incarnation
+    if !crate::state::battlefield_incarnation_holds(state, donor) {
+        return true;
+    }
+    // This capture predates any current Saheeli overlay. Phasing preserves
+    // both the incarnation and the marker underneath that overlay. Aegis
+    // can hide it when the captured printing does not have a prototype.
+    let saved =
+        read_state(state).and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor));
+    if crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some() {
+        let marker = state.eternal_v1.as_ref().is_some_and(|et| {
+            if saved.is_some() {
+                et.pf2c.saheeli_prev_prototyped.contains(&donor)
+            } else {
+                et.pf2c.prototyped_permanents.contains(&donor)
+            }
+        });
+        if prototyped.is_some_and(|p| p != marker) {
+            return false;
+        }
+    }
+    if live.zone == crate::state::Zone::Battlefield
         && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
         && !crate::eternal_cube_c8c_v1::active_copy(state, donor.object)
@@ -2781,30 +2799,9 @@ fn donor_def_and_face_match(
         // capture. Her saved definition and face then play exactly the
         // same role as the uncovered values. An earlier Aegis equip can
         // have ended before she saved them.
-        let (underlying, face) =
-            if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, donor.object) {
-                let Some(saved) = read_state(state)
-                    .and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor))
-                else {
-                    return false;
-                };
-                // A physical donor can have no origin receipt of its own.
-                // Its receiver still observed the marker Saheeli later
-                // saved, where the captured printing exposes a prototype.
-                if crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some()
-                    && prototyped.is_some_and(|p| {
-                        p != state
-                            .eternal_v1
-                            .as_ref()
-                            .is_some_and(|et| et.pf2c.saheeli_prev_prototyped.contains(&donor))
-                    })
-                {
-                    return false;
-                }
-                (saved.card_def, saved.face_index)
-            } else {
-                (live.card_def, live.v4.face_index)
-            };
+        let (underlying, face) = saved
+            .map(|c| (c.card_def, c.face_index))
+            .unwrap_or((live.card_def, live.v4.face_index));
         if underlying != card_def {
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
             return origin.is_none()
