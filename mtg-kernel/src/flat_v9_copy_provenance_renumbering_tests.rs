@@ -48913,8 +48913,50 @@ fn empty_aegis_capture_v1(
     check_other_donor_v1(&copied, model, host);
 }
 
-fn counter_lower_shock_v1(game: &mut GameState, shock: ObjectId) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowerShockV1 {
+    Waiting,
+    Counterspell,
+    Vial,
+    Decree,
+}
+
+fn counter_lower_shock_v1(game: &mut GameState, shock: ObjectId, answer: LowerShockV1) {
     let actor = PlayerId::P0;
+    let route = match answer {
+        LowerShockV1::Waiting => unreachable!(),
+        LowerShockV1::Vial => Some(R14aSpriteV1::Vial),
+        LowerShockV1::Decree => Some(R14aSpriteV1::CycleDecree),
+        LowerShockV1::Counterspell => None,
+    };
+    if let Some(route) = route {
+        let start = game.engine.event_history.len();
+        let (counter, offered) =
+            sprite_delivered_v1(game, actor, |_| true, shock, route, CreatureAnswerV1::Usual);
+        assert!(offered.contains(&Target::Object(shock)));
+        let zone = if answer == LowerShockV1::Vial {
+            Zone::Battlefield
+        } else {
+            Zone::Graveyard
+        };
+        assert_eq!(game.objects.get(counter).zone, zone);
+        assert_eq!(game.objects.get(shock).zone, Zone::Graveyard);
+        let mut rows = game.engine.event_history[start..].iter();
+        assert!(rows
+            .any(|row| matches!(row, CommittedEvent::Targeted { target, .. } if *target == shock)));
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Graveyard, .. }
+                if *object == shock
+        )));
+        assert!(!game.engine.event_history[start..]
+            .iter()
+            .any(|row| matches!(
+                row,
+                CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::SpellCopyCreatedV1 { .. }
+            )));
+        return;
+    }
     let counter = put(game, actor, "Counterspell", Zone::Hand);
     add_mana_v1(game, actor, &[(ManaColor::U, 2)]);
     cast_v1(game, counter, &[Target::Object(shock)]);
@@ -48930,11 +48972,16 @@ fn counter_lower_shock_v1(game: &mut GameState, shock: ObjectId) {
     assert!(!game.stack.is_empty());
 }
 
-fn shock_below_stoneforge_v1(real: bool, countered: bool) {
+fn shock_below_stoneforge_v1(real: bool, answer: LowerShockV1) {
+    let countered = answer != LowerShockV1::Waiting;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
     let ballista = ballista_for_response_v1(&mut game);
+    if answer == LowerShockV1::Vial {
+        let vial = put(&mut game, actor, "Aether Vial", Zone::Battlefield);
+        game.objects.get_mut(vial).counters.charge = 2;
+    }
     let card = put(
         &mut game,
         actor.opponent(),
@@ -48980,7 +49027,7 @@ fn shock_below_stoneforge_v1(real: bool, countered: bool) {
     if real {
         if countered {
             assert_eq!(game.stack[1].source, aegis);
-            counter_lower_shock_v1(&mut game, shock);
+            counter_lower_shock_v1(&mut game, shock, answer);
             assert_eq!(game.stack.last().unwrap().source, aegis);
             assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
             settle_choosing_v1(&mut game, None);
@@ -49008,7 +49055,7 @@ fn shock_below_stoneforge_v1(real: bool, countered: bool) {
             );
             assert_eq!(game.stack.len(), 3);
             assert_eq!(game.stack[0].source, shock);
-            counter_lower_shock_v1(&mut game, shock);
+            counter_lower_shock_v1(&mut game, shock, answer);
             assert_eq!(game.stack.len(), 2);
             assert_eq!(game.stack[0].source, swords);
             assert_eq!(game.stack[1].source, ballista);
@@ -49025,22 +49072,37 @@ fn shock_below_stoneforge_v1(real: bool, countered: bool) {
 
 #[test]
 fn flat_v9_round19ay_eternal_a_waiting_shock_cannot_defer_the_aegis_aim() {
-    shock_below_stoneforge_v1(false, false);
+    shock_below_stoneforge_v1(false, LowerShockV1::Waiting);
 }
 
 #[test]
 fn flat_v9_round19ay_eternal_aegis_can_choose_the_golem_above_a_waiting_shock() {
-    shock_below_stoneforge_v1(true, false);
+    shock_below_stoneforge_v1(true, LowerShockV1::Waiting);
 }
 
 #[test]
 fn flat_v9_round19cg_eternal_countering_shock_cannot_make_swords_a_child() {
-    shock_below_stoneforge_v1(false, true);
+    shock_below_stoneforge_v1(false, LowerShockV1::Counterspell);
 }
 
 #[test]
 fn flat_v9_round19cg_eternal_countering_shock_keeps_the_real_aegis_aim() {
-    shock_below_stoneforge_v1(true, true);
+    shock_below_stoneforge_v1(true, LowerShockV1::Counterspell);
+}
+
+#[test]
+fn flat_v9_round19cm_eternal_sprite_above_ballista_cannot_make_swords_a_child() {
+    shock_below_stoneforge_v1(false, LowerShockV1::Vial);
+}
+
+#[test]
+fn flat_v9_round19cm_eternal_decree_above_ballista_cannot_make_swords_a_child() {
+    shock_below_stoneforge_v1(false, LowerShockV1::Decree);
+}
+
+#[test]
+fn flat_v9_round19cm_eternal_sprite_above_aegis_keeps_the_real_aim() {
+    shock_below_stoneforge_v1(true, LowerShockV1::Vial);
 }
 
 /// An unrelated channel returns the Aegis. The first spell announced
