@@ -9596,6 +9596,15 @@ struct TakenSpellV1 {
 ///   the retargeted spell's possible controllers. Either way that
 ///   controller is then the retargeted spell's, and its aim changes. A row
 ///   naming the aimed spell names its cast's stack generation (round 20b).
+/// - Round 21d of PR #1173 (rulings 2054-2063, review of 11fce7756, finding
+///   4): each target row names its target on the stack at the generation
+///   it records there; a retarget's writer is aimed at the retargeted
+///   taker's own stack incarnation, and the retarget changes that taker's
+///   aim (an unchanged one writes no row). The crime is the writer's
+///   (`engine::targets_commit_crime`) where a read target's possible
+///   controllers settle it: required when none of them is the run's player,
+///   forbidden when that player is the only one, otherwise unread. The
+///   target's controller is never inferred from its final card.
 /// - A taker's departure, its first move after its publication: off the
 ///   stack, not onto the battlefield, at its cast's stack generation, under
 ///   one of its possible controllers. It could have resolved only when no
@@ -9606,7 +9615,8 @@ struct TakenSpellV1 {
 ///   could have resolved adds its departure's controller to its relevant
 ///   aim's possible controllers and removes none, since it may still have
 ///   been countered (ruling 2057). A taker aimed at the aimed spell that
-///   could have resolved is a possible retargeter of it.
+///   could have resolved is a possible retargeter of it. Its aim is read at
+///   that spell's stack incarnation (round 21d).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -9760,8 +9770,26 @@ fn spell_takers_v1(
                     end += 1;
                 }
             }
-            if ours(end) || (aim.0 == receipt.spell && aim.1 != receipt.stack_zone_change_count) {
+            // Round 21d (rulings 2054-2063, review of 11fce7756, finding
+            // 4): its target on the stack at the generation the row names,
+            // and its crime as the writer decides it
+            // (`engine::targets_commit_crime`) for a read spell whose
+            // possible controllers settle it: logged when none of them is
+            // this player, never when this player is the only one.
+            if ours(end) || zone_and_zcc_before(state, aim.0, i) != Some((Zone::Stack, aim.1)) {
                 return None;
+            }
+            let crime = end == i + 2;
+            if let Some(y) = (0..spells.len()).find(|&y| {
+                spells[y].relevant
+                    && !spells[y].left
+                    && (spells[y].spell, spells[y].generation) == aim
+            }) {
+                let others = !spells[y].controllers.contains(controller);
+                let own = spells[y].controllers == [*controller];
+                if (others && !crime) || (own && crime) {
+                    return None;
+                }
             }
             let taker = &spells[k];
             if end == taker.cast && !taker.announced {
@@ -9803,8 +9831,11 @@ fn spell_takers_v1(
                 } else {
                     taker.controllers.contains(controller)
                 };
+                // Round 21d: aimed at this taker's own stack incarnation, and
+                // a changed aim (an unchanged one writes no row).
                 if r == k
-                    || redirector.aim.map(|(aimed, _)| aimed) != Some(taker.spell)
+                    || redirector.aim != Some((taker.spell, taker.generation))
+                    || taker.aim == Some(aim)
                     || covered(redirector.cast, next)
                     || !written
                 {
@@ -9844,9 +9875,11 @@ fn spell_takers_v1(
                 // Round 21c: one that left with a later spell still above it
                 // was removed, not resolved, and authorizes nothing.
                 if !covered(cast, i) {
-                    let aimed = aim.and_then(|(aimed, _)| {
+                    let aimed = aim.and_then(|aimed| {
                         (0..spells.len()).find(|&y| {
-                            spells[y].relevant && !spells[y].left && spells[y].spell == aimed
+                            spells[y].relevant
+                                && !spells[y].left
+                                && (spells[y].spell, spells[y].generation) == aimed
                         })
                     });
                     if let Some(y) = aimed {
