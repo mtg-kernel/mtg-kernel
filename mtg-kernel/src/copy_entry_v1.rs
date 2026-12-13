@@ -2595,6 +2595,19 @@ fn aegis_definition_at_v1(
     since: usize,
     at: usize,
 ) -> bool {
+    aegis_borrow_at_v1(state, donor, (original, borrowed, face), since, at, None)
+}
+
+/// An old capture may have outlived its equipment. A form still saved
+/// beneath Saheeli must come from the exact surviving Aegis at that rank.
+fn aegis_borrow_at_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    (original, borrowed, face): (u16, u16, u8),
+    since: usize,
+    at: usize,
+    required: Option<ObjectLinkV4>,
+) -> bool {
     let Some(def) = CARD_DEFS.get(usize::from(borrowed)) else {
         return false;
     };
@@ -2618,6 +2631,8 @@ fn aegis_definition_at_v1(
             return None;
         };
         (object != donor.object
+            && required
+                .is_none_or(|link| link.object == object && link.zone_change_count == generation)
             && incarnation_had_card_def_v1(state, object, generation, equipment))
         .then_some(ObjectLinkV4 {
             object,
@@ -3812,16 +3827,18 @@ fn saved_saheeli_values_match_v1(
     {
         return true;
     }
-    if saved.card_def != definition {
+    if let Some(aegis) = crate::standard_cards_v1::nearest_aegis_beneath_saheeli(state, host) {
+        if overlay == history.len() {
+            return false;
+        }
         let borrowed_at = |at| {
-            aegis_definition_at_v1(
+            aegis_borrow_at_v1(
                 state,
                 host,
-                definition,
-                saved.card_def,
-                saved.face_index,
+                (definition, saved.card_def, saved.face_index),
                 start,
                 at,
+                Some(aegis),
             )
         };
         if borrowed_at(overlay) {
@@ -3843,8 +3860,7 @@ fn saved_saheeli_values_match_v1(
         else {
             return false;
         };
-        return crate::standard_cards_v1::active_aegis_copy(state, host.object)
-            && borrowed_at(at)
+        return borrowed_at(at)
             && saheeli_application_direct_v1(
                 state,
                 at,
@@ -3855,13 +3871,14 @@ fn saved_saheeli_values_match_v1(
                 applied,
             );
     }
-    face_after_transforms_between(
-        state,
-        host.object,
-        values.map_or(0, |v| v.face_index),
-        start,
-        overlay,
-    ) == Some(saved.face_index)
+    saved.card_def == definition
+        && face_after_transforms_between(
+            state,
+            host.object,
+            values.map_or(0, |v| v.face_index),
+            start,
+            overlay,
+        ) == Some(saved.face_index)
 }
 
 enum CopyRoleV1 {

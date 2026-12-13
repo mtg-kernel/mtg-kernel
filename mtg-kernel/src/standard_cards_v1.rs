@@ -6272,6 +6272,26 @@ pub(crate) fn aegis_copies_beneath_saheeli(
     })
 }
 
+/// The last marked Aegis on this incarnation is closest to Saheeli
+/// among the Aegises. A permanent copy can still lie between them.
+pub(crate) fn nearest_aegis_beneath_saheeli(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<crate::state::ObjectLinkV4> {
+    let layer = state
+        .standard_v1
+        .as_ref()?
+        .aegis_copies
+        .iter()
+        .rfind(|copy| {
+            copy.host == (host.object, host.zone_change_count) && copy.beneath_saheeli_v1
+        })?;
+    Some(crate::state::ObjectLinkV4 {
+        object: layer.aegis.0,
+        zone_change_count: layer.aegis.1,
+    })
+}
+
 /// How many Assimilation Aegis and Saheeli -2 copies are on `host`: the copy
 /// effects on it that end on their own.
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
