@@ -12991,25 +12991,33 @@ struct TakenSpellV1 {
 /// `Targeted` row before the creation, its announcement however early, or a
 /// later retarget. The parent is the stack incarnation the origin names:
 /// the identity its cast published at that generation, or a parent copy's
-/// as created there (`SpellCopyCreatedV1`). None when there is no such row,
-/// or, round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3), when
-/// that row names the parent itself or its run's crime is another player's
-/// or a copy's. Round 31c (rulings 3062-3075, review of 06fad1f02, finding
+/// as created there (`SpellCopyCreatedV1`). Some(None) when there is no such
+/// row, or no such publication or creation: evidence absent. None, round 25c
+/// (rulings 2365-2376, review of bc55c9bc2, finding 3), when that row names
+/// the parent itself or its run's crime is another player's or a copy's.
+/// Round 31c (rulings 3062-3075, review of 06fad1f02, finding
 /// 3): or when that row, not the parent's announcement, breaks the retarget
 /// contract (`retarget_bound_v1`) before the creation. Round 32f (rulings
 /// 3212-3227, review of 973fa2c76, finding 6): or when that row is a
 /// physical parent's announcement that is not the run just before its
 /// publication under its caster, naming a spell alive on the stack where it
-/// was written.
+/// was written. Round 33a (rulings 3303-3315, review of 87f316456, finding
+/// 1): for a snapshot copy made once its physical parent had left that
+/// incarnation, neither a Storm batch's copy nor a chain's later link, the
+/// row read is the parent's announcement, the targets the copy froze,
+/// however the parent was retargeted since. Round 33c (finding 3): each
+/// None is a contradiction the history proves, which refuses the reader
+/// (`spell_takers_v1`), never an absent aim that a copy's live fresh choice
+/// could stand beside.
 fn copy_parent_aim_v1(
     state: &GameState,
     origin: crate::state::SpellCopyOriginV4,
     created: usize,
-) -> Option<(ObjectId, u32)> {
+) -> Option<Option<(ObjectId, u32)>> {
     let history = &state.engine.event_history;
     // The parent's publication or creation, its identity, and a physical
     // parent's caster as its receipt records it.
-    let (made, parent, caster) = history
+    let Some((made, parent, caster)) = history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
             EventKindV1::SpellCopyCreatedV1,
@@ -13036,10 +13044,33 @@ fn copy_parent_aim_v1(
             }
             _ => None,
         })
-        .last()?;
-    let (row, aim, controller) = history
+        .last()
+    else {
+        return Some(None);
+    };
+    // Round 33a (rulings 3303-3315, review of 87f316456, finding 1): a
+    // snapshot copy made once its physical parent has left the incarnation
+    // its origin names keeps the targets that parent was cast with. Its
+    // writer (`standard_spell_copy::materialize_copy_snapshot`: Casualty,
+    // Replicate, Thousand-Year Storm, Chandra, Hope's Beacon) froze the stack
+    // item as its trigger was put on the stack, just after the cast, and
+    // `validate_copy_snapshot` holds it to the parent only while the parent is
+    // still there. So that parent's announcement, the run just before its
+    // publication, is its aim, not a later retarget, and it is checked below
+    // as any physical parent's announcement is. A Storm batch's copy keeps the
+    // parent's final targets (`engine::create_targeted_storm_copies_v1`), a
+    // chain's later link its resolving copy's (`chain_link_v1`), and every
+    // other writer copies a parent still on the stack, so each reads the
+    // last row before its creation, as before.
+    let frozen = !origin.parent_was_copy
+        && zone_and_zcc_before(state, origin.parent, created)
+            != Some((Zone::Stack, origin.parent_stack_zone_change_count))
+        && !storm_batch_copy_v1(state, created)
+        && !chain_link_v1(state, created, &origin);
+    let bound = if frozen { made } else { created };
+    let Some((row, aim, controller)) = history
         .of_kinds_v2(&[EventKindV1::Targeted])
-        .take_while(|(position, _)| *position < created)
+        .take_while(|(position, _)| *position < bound)
         .filter_map(|(position, event)| match event {
             CommittedEvent::Targeted {
                 target,
@@ -13053,7 +13084,10 @@ fn copy_parent_aim_v1(
             )),
             _ => None,
         })
-        .last()?;
+        .last()
+    else {
+        return Some(None);
+    };
     // Round 31c (rulings 3062-3075, review of 06fad1f02, finding 3): an
     // impossible or invented row cannot launder a copy's fresh target as
     // kept. The parent's announcement, a cast's run before its publication
@@ -13063,9 +13097,22 @@ fn copy_parent_aim_v1(
     // the copy is made, itself a row that casts or copies a spell. An aim
     // alive when its row was written and gone since, an inherited contract
     // that became illegal, is still kept, whether its parent is cast or
-    // copied.
+    // copied. Round 33b (rulings 3303-3315, review of 87f316456, finding 2):
+    // a copied parent's announcement is its first row there, the one its
+    // writer logs; a second row of its identity before anything else is
+    // cast, copied or leaves the stack is a later run.
     let announced = if origin.parent_was_copy {
-        made < row && !(made + 1..row).any(|at| stack_changing_v1(history.get(at)))
+        made < row
+            && !(made + 1..row).any(|at| {
+                stack_changing_v1(history.get(at))
+                    || matches!(
+                        history.get(at),
+                        Some(CommittedEvent::Targeted {
+                            targeting_stack_item,
+                            ..
+                        }) if *targeting_stack_item == parent
+                    )
+            })
     } else {
         row < made
     };
@@ -13115,7 +13162,7 @@ fn copy_parent_aim_v1(
     }
     (aim.0 != origin.parent
         && crime.is_none_or(|player| !origin.parent_was_copy && player == controller))
-    .then_some(aim)
+    .then_some(Some(aim))
 }
 
 /// Round 26a,b of PR #1173 (rulings 2439-2450, review of e76f918e4,
@@ -13225,54 +13272,85 @@ fn copy_creation_v1(
             return Some((bound.then_some(origin.parent_controller), None));
         }
     }
-    // Round 28a (rulings 2765-2776, review of 545140d5c, finding 1): a
-    // chain's later link, made inside the resolution of the copy it
-    // continues with that copy's origin unchanged. That copy's creation
-    // records the same origin, and its cessation is the next row to cast,
-    // copy or remove a spell; with no such row the history ends inside that
-    // resolution, the copy not yet ceased. Round 29a (rulings 2858-2869,
-    // review of 44be53ae6, finding 1): only a chain's printing makes such a
-    // link (`chain_printing_v1`).
-    let inherited = || {
-        if !chain_printing_v1(origin.parent_card_def) {
-            return false;
-        }
-        let next = (created + 1..history.len())
-            .find(|&at| stack_changing_v1(history.get(at)))
-            .and_then(|at| history.get(at));
-        history
-            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-            .take_while(|(position, _)| *position < created)
-            .any(|(position, event)| match event {
-                CommittedEvent::SpellCopyCreatedV1 {
-                    copy: resolving,
-                    stack_item_id: identity,
-                    origin: earlier,
-                } if earlier == origin => match next {
-                    Some(CommittedEvent::SpellCopyCeasedV1 {
-                        copy: ceased,
-                        stack_item_id,
-                    }) => ceased == resolving && stack_item_id == identity,
-                    Some(_) => false,
-                    None => !(position + 1..created).any(|at| {
-                        matches!(
-                            history.get(at),
-                            Some(CommittedEvent::SpellCopyCeasedV1 {
-                                copy: ceased,
-                                stack_item_id,
-                            }) if ceased == resolving && stack_item_id == identity
-                        )
-                    }),
-                },
-                _ => false,
-            })
-    };
     // Round 27b,c (rulings 2572-2583, review of 1ae4efc98, findings 2 and 3).
     let live = origin.parent_was_copy
         || (zone_and_zcc_before(state, origin.parent, created)
             == Some((Zone::Stack, origin.parent_stack_zone_change_count))
-            && !inherited());
+            && !chain_link_v1(state, created, origin));
     Some((owner, live.then_some(origin.parent_controller)))
+}
+
+/// Round 28a of PR #1173 (rulings 2765-2776, review of 545140d5c, finding
+/// 1): whether the copy created at the row `created` with `origin` is a
+/// chain's later link, made inside the resolution of the copy it continues
+/// with that copy's origin unchanged. That copy's creation records the same
+/// origin, and its cessation is the next row to cast, copy or remove a
+/// spell; with no such row the history ends inside that resolution, the
+/// copy not yet ceased. Round 29a (rulings 2858-2869, review of 44be53ae6,
+/// finding 1): only a chain's printing makes such a link
+/// (`chain_printing_v1`). Shared by `copy_creation_v1` and, round 33a,
+/// `copy_parent_aim_v1`.
+fn chain_link_v1(
+    state: &GameState,
+    created: usize,
+    origin: &crate::state::SpellCopyOriginV4,
+) -> bool {
+    let history = &state.engine.event_history;
+    if !chain_printing_v1(origin.parent_card_def) {
+        return false;
+    }
+    let next = (created + 1..history.len())
+        .find(|&at| stack_changing_v1(history.get(at)))
+        .and_then(|at| history.get(at));
+    history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .take_while(|(position, _)| *position < created)
+        .any(|(position, event)| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy: resolving,
+                stack_item_id: identity,
+                origin: earlier,
+            } if earlier == origin => match next {
+                Some(CommittedEvent::SpellCopyCeasedV1 {
+                    copy: ceased,
+                    stack_item_id,
+                }) => ceased == resolving && stack_item_id == identity,
+                Some(_) => false,
+                None => !(position + 1..created).any(|at| {
+                    matches!(
+                        history.get(at),
+                        Some(CommittedEvent::SpellCopyCeasedV1 {
+                            copy: ceased,
+                            stack_item_id,
+                        }) if ceased == resolving && stack_item_id == identity
+                    )
+                }),
+            },
+            _ => false,
+        })
+}
+
+/// Round 33a of PR #1173 (rulings 3303-3315, review of 87f316456, finding
+/// 1): whether the creation at the row `created` is one of a Storm batch's
+/// copies by its place (`copy_creation_v1`): a run of creations directly
+/// followed by its batch record, which has a place for it, counted from the
+/// run's end. Whether that place lists this copy is `copy_creation_v1`'s
+/// check, not read here.
+fn storm_batch_copy_v1(state: &GameState, created: usize) -> bool {
+    let history = &state.engine.event_history;
+    let end = (created + 1..history.len())
+        .find(|&at| {
+            !matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCreatedV1 { .. })
+            )
+        })
+        .unwrap_or(history.len());
+    matches!(
+        history.get(end),
+        Some(CommittedEvent::StormCopiesCreatedV1 { copies, .. })
+            if copies.len() >= end - created
+    )
 }
 
 /// Round 29a of PR #1173 (rulings 2858-2869, review of 44be53ae6, finding
@@ -13792,6 +13870,26 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   early, gives a copy a kept contract only when it was possible as
 ///   written: the run just before its publication, under its caster,
 ///   naming a spell alive there (`copy_parent_aim_v1`).
+/// - Round 33a (rulings 3303-3315, review of 87f316456, finding 1): a
+///   snapshot copy made once its physical parent left the stack keeps that
+///   announcement, the targets it froze at the cast, though a retarget
+///   changed the parent since; a Storm batch's copy, a chain's later link
+///   and a copy of a live parent read the parent's last row, as before
+///   (`copy_parent_aim_v1`).
+/// - Round 33b (finding 2): a copy announces its target once. Its
+///   announcement is its first row after its creation, before anything else
+///   is cast, copied or leaves the stack, wherever a copy's announcement is
+///   read (a collected copy's here and in the main loop, `spell_copies`',
+///   and a copied parent's in `copy_parent_aim_v1`); a second row there is a
+///   later run, a retarget, bound as any is.
+/// - Round 33c (finding 3): a parent contract the history contradicts
+///   (`copy_parent_aim_v1`'s None: a row naming the parent itself, a crime
+///   no writer logs, a broken retarget or an announcement impossible as
+///   written) refuses the reader, whatever the copy's own row names; only
+///   a parent row or publication absent leaves the aim absent, and a copy's
+///   live fresh choice is then read as before. Round 33d (finding 4): no
+///   crime anywhere names a collected copy, a taker's or one of
+///   `spell_copies`, before the window or the copy's creation included.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -13944,11 +14042,14 @@ fn spell_takers_v1(
                 if cfg!(feature = "standard-magezero-fixtures")
                     && single_spell_printing_v1(printing)
                 {
+                    // Round 33c (rulings 3303-3315, review of 87f316456,
+                    // finding 3): a parent contract the history contradicts,
+                    // None, not an absent aim.
                     spell_copies.push((
                         position,
                         identity,
                         (spell, generation),
-                        copy_parent_aim_v1(state, origin, position),
+                        copy_parent_aim_v1(state, origin, position)?,
                         controller,
                     ));
                 }
@@ -13962,13 +14063,18 @@ fn spell_takers_v1(
                         == (origin.parent, origin.parent_stack_zone_change_count)
             })
         });
+        // Round 33c: as for `spell_copies`.
+        let parent_aim = match copied {
+            Some(origin) => copy_parent_aim_v1(state, origin, position)?,
+            None => None,
+        };
         spells.push(TakenSpellV1 {
             spell,
             identity,
             generation,
             cast: position,
             copy: copied.is_some(),
-            parent_aim: copied.and_then(|origin| copy_parent_aim_v1(state, origin, position)),
+            parent_aim,
             parent,
             commandeer: Some(is_commandeer),
             relevant: false,
@@ -13977,6 +14083,36 @@ fn spell_takers_v1(
             announced: false,
             left: false,
         });
+    }
+    // Round 33d (rulings 3303-3315, review of 87f316456, finding 4): no
+    // crime anywhere in the history is a copy's. The writer logs one only
+    // for a cast (`engine::log_final_targeting_events`, `!item.is_copy`, the
+    // one caller of `event::log_crime`), and a copy's identity is issued at
+    // its creation. So a crime naming a copy collected here, a taker or one
+    // of `spell_copies`, refuses the reader wherever it stands: before the
+    // window, before the copy's creation, or inside the window, where round
+    // 32c read it. One pass over the crime rows, naming collected copies
+    // only; nothing else is replayed or validated.
+    let copy_identities: Vec<StackItemId> = spells
+        .iter()
+        .filter(|spell| spell.copy)
+        .map(|spell| spell.identity)
+        .chain(spell_copies.iter().map(|(_, identity, ..)| *identity))
+        .collect();
+    if !copy_identities.is_empty()
+        && history
+            .of_kinds_v2(&[EventKindV1::CrimeCommitted])
+            .any(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::CrimeCommitted {
+                        targeting_stack_item,
+                        ..
+                    } if copy_identities.contains(targeting_stack_item)
+                )
+            })
+    {
+        return None;
     }
     // The objects each taker's target rows name, read once. Round 24a
     // (rulings 2291-2304, review of 9d93f1059, finding 1): each such row,
@@ -14041,10 +14177,24 @@ fn spell_takers_v1(
                         Some(CommittedEvent::CrimeCommitted { .. })
                     );
                 let end = i + 1 + usize::from(crime);
-                // A copy's first run after its creation.
+                // A copy's first run after its creation. Round 33b (rulings
+                // 3303-3315, review of 87f316456, finding 2): its first row
+                // there, as `spell_copies`' announcement is: the writer logs
+                // one (`standard_spell_copy`), so a second row of its
+                // identity before anything else is cast, copied or leaves
+                // the stack is a later run, a retarget, bound below.
                 let first = taker.copy
                     && taker.cast < i
-                    && !(taker.cast + 1..i).any(|at| stack_changing_v1(history.get(at)));
+                    && !(taker.cast + 1..i).any(|at| {
+                        stack_changing_v1(history.get(at))
+                            || matches!(
+                                history.get(at),
+                                Some(CommittedEvent::Targeted {
+                                    targeting_stack_item: id,
+                                    ..
+                                }) if id == targeting_stack_item
+                            )
+                    });
                 let announcement = if taker.copy { first } else { i < taker.cast };
                 if aim.0 == taker.spell
                     || run_row(end)
@@ -14260,21 +14410,10 @@ fn spell_takers_v1(
                     observed.push(aim);
                 }
             }
-            // Round 32c (finding 3): no copy commits a crime: the writer
-            // logs one only for a cast (`engine::log_final_targeting_events`,
-            // `!item.is_copy`, the one caller of `event::log_crime`). A crime
-            // naming the identity of a copy of such a printing is no
-            // writer's, wherever it stands, as a collected copy's is not
-            // (round 25c).
-            Some(CommittedEvent::CrimeCommitted {
-                targeting_stack_item,
-                ..
-            }) if spell_copies
-                .iter()
-                .any(|(_, identity, ..)| identity == targeting_stack_item) =>
-            {
-                return None;
-            }
+            // Round 32c (finding 3): no copy commits a crime. Round 33d
+            // (rulings 3303-3315, review of 87f316456, finding 4): a crime
+            // naming such a copy is refused before this scan, wherever it
+            // stands, so none reaches it.
             Some(CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
