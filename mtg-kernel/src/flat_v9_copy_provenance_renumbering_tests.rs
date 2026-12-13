@@ -49472,7 +49472,7 @@ fn curie_payment_v1(game: &mut GameState, host: ObjectId, material: ObjectId) ->
 
 /// Stage keeps its ability but not the older Saheeli grant, even if the
 /// land it copies is itself a Stage.
-fn capture_after_stage_v1(same: bool) {
+fn capture_after_stage_v1(same: bool, payments: bool) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
@@ -49489,7 +49489,8 @@ fn capture_after_stage_v1(same: bool) {
     add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
     cast_v1(&mut game, lattice, &[]);
     settle_choosing_v1(&mut game, None);
-    cover_with_model_v1(&mut game, actor, host, stage);
+    let artificer = cast_artificer_v1(&mut game, actor);
+    saheeli_copy_v1(&mut game, artificer, host, stage);
     assert!(capture(&game, host).unwrap().mods.added_artifact);
     let start = game.engine.event_history.len();
     add_mana_v1(&mut game, actor, &[(ManaColor::C, 2)]);
@@ -49504,6 +49505,10 @@ fn capture_after_stage_v1(same: bool) {
         .collect();
     assert_eq!(targets.len(), 1);
     let aim = targets[0];
+    let tap = aim.checked_sub(1).unwrap();
+    assert!(
+        matches!(game.engine.event_history[tap], CommittedEvent::Tap { object } if object == host)
+    );
     assert!(game
         .eternal_v1
         .as_ref()
@@ -49531,7 +49536,7 @@ fn capture_after_stage_v1(same: bool) {
         ("cleaned", &cleaned),
         ("departed", &departed),
     ] {
-        let label = format!("R19bk {when} same={same}");
+        let label = format!("Stage {when} same={same} payments={payments}");
         let missing = |s: &GameState| r9_unrelated_row_v1(s, aim);
         let next = |s: &GameState| {
             with_history_row_v1(s, aim, |row| {
@@ -49549,16 +49554,41 @@ fn capture_after_stage_v1(same: bool) {
             assert_ne!(&edit, s);
             edit
         };
-        finished_verdicts_v1(
-            &mut wrong,
-            &label,
-            result,
-            &[
-                ("missing aim", &missing),
-                ("other generation", &next),
-                ("unmarked Stage", &unmarked),
-            ],
-        );
+        let other_tap = |s: &GameState| {
+            with_history_row_v1(s, tap, |row| {
+                row["Tap"]["object"] = land.0.into();
+            })
+        };
+        let rank = |s: &GameState, beneath: usize| {
+            let mut edit = s.clone();
+            let record = edit
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .copies
+                .iter_mut()
+                .find(|record| record.host == link)
+                .unwrap();
+            assert_eq!(record.temporaries_beneath_v1, 1);
+            record.temporaries_beneath_v1 = beneath;
+            edit
+        };
+        let lower = |s: &GameState| rank(s, 0);
+        let extra = |s: &GameState| rank(s, 2);
+        let mut edits: Vec<GameEditV1<'_>> = vec![
+            ("missing aim", &missing),
+            ("other generation", &next),
+            ("unmarked Stage", &unmarked),
+        ];
+        if payments {
+            edits.push(("other permanent tapped", &other_tap));
+            if when == "copied" {
+                edits.push(("still beneath Saheeli", &lower));
+                edits.push(("extra temporary", &extra));
+            }
+        }
+        finished_verdicts_v1(&mut wrong, &label, result, &edits);
         if let Ok(done) = result {
             let receiver = golem_recipient_v1(done, host, false);
             assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
@@ -49573,25 +49603,42 @@ fn capture_after_stage_v1(same: bool) {
         }
         finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
     }
+    if payments {
+        let renewed = copied.as_ref().map_err(Clone::clone).and_then(|s| {
+            continued_v1(s, |g| {
+                r9b_bolted_v1(g, actor, artificer)?;
+                cover_with_model_v1(g, actor, host, stage);
+                assert!(capture(g, host).unwrap().mods.added_artifact);
+                let et = g.eternal_v1.as_ref().unwrap();
+                assert!(et
+                    .e7a
+                    .copies
+                    .iter()
+                    .any(|c| c.host == link && c.temporaries_beneath_v1 == 0));
+                Ok(())
+            })
+        });
+        finished_verdicts_v1(&mut wrong, "later Saheeli", &renewed, &[]);
+        finished_relabeled_verdict_v1(&mut wrong, "later Saheeli", actor, &renewed);
+    }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 #[test]
 fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_a_different_land() {
-    capture_after_stage_v1(false);
+    capture_after_stage_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_the_same_land() {
-    capture_after_stage_v1(true);
+    capture_after_stage_v1(true, false);
 }
 
 /// The host copied the right land earlier. Only another Stage targeted
 /// that land after Saheeli covered the host.
-fn other_stage_aim_v1(same: bool) {
+fn other_stage_aim_v1(same: bool, other: PlayerId) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
-    let other = actor.opponent();
     let mut game = ready_v1(actor);
     let stage = "Thespian's Stage";
     let host = put(&mut game, actor, stage, Zone::Battlefield);
@@ -49618,7 +49665,7 @@ fn other_stage_aim_v1(same: bool) {
         .e7a
         .stage_hosts
         .contains(&link));
-    r21k_first_main_v1(&mut game, other);
+    r21k_first_main_v1(&mut game, actor.opponent());
     r21k_first_main_v1(&mut game, actor);
     assert!(!game.objects.get(host).tapped);
 
@@ -49629,7 +49676,9 @@ fn other_stage_aim_v1(same: bool) {
     cover_with_model_v1(&mut game, actor, host, cover);
     let start = game.engine.event_history.len();
     assert_eq!(game.priority_player, actor);
-    act_v1(&mut game, Action::Pass);
+    if other != actor {
+        act_v1(&mut game, Action::Pass);
+    }
     assert_eq!(game.priority_player, other);
     add_mana_v1(&mut game, other, &[(ManaColor::C, 2)]);
     activate_v1(&mut game, second, 0, &[Target::Object(land)]);
@@ -49653,6 +49702,12 @@ fn other_stage_aim_v1(same: bool) {
         })
         .collect();
     assert_eq!(players, [other]);
+    assert!(game.engine.event_history[start..]
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::Tap { object } if *object == second)));
+    assert!(!game.engine.event_history[start..]
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::Tap { object } if *object == host)));
     assert_eq!(game.objects.get(host).controller, actor);
     assert_eq!(game.objects.get(host).owner, game.objects.get(land).owner);
     assert_eq!(link.zone_change_count, aim.zone_change_count);
@@ -49668,7 +49723,7 @@ fn other_stage_aim_v1(same: bool) {
     );
     let mut wrong = Vec::new();
     let mut check = |state: &GameState, when: &str| {
-        let label = format!("R19bq same={same} {when}");
+        let label = format!("other Stage {other:?} same={same} {when}");
         verdict_v1(&mut wrong, &format!("{label} actual"), state, false);
         let changed = with_donor_source_v1(state, prepared, row, land, host);
         verdict_v1(&mut wrong, &format!("{label} other donor"), &changed, true);
@@ -49692,12 +49747,22 @@ fn other_stage_aim_v1(same: bool) {
 
 #[test]
 fn flat_v9_round19bq_eternal_the_opposing_stage_aimed_at_the_den() {
-    other_stage_aim_v1(false);
+    other_stage_aim_v1(false, PlayerId::P1);
 }
 
 #[test]
 fn flat_v9_round19bq_eternal_the_opposing_stage_aimed_at_the_stage() {
-    other_stage_aim_v1(true);
+    other_stage_aim_v1(true, PlayerId::P1);
+}
+
+#[test]
+fn flat_v9_round19br_eternal_the_same_player_tapped_another_stage() {
+    other_stage_aim_v1(false, PlayerId::P0);
+}
+
+#[test]
+fn flat_v9_round19br_eternal_active_stage_payment_and_saheeli_renewal() {
+    capture_after_stage_v1(true, true);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
