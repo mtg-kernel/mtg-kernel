@@ -16651,6 +16651,26 @@ fn r9l_game_responding_v1(
     setup: impl FnOnce(&mut GameState),
     before_earlier: impl FnOnce(&mut GameState),
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_from_v1(
+        ready_v1(actor),
+        actor,
+        returning,
+        route,
+        setup,
+        before_earlier,
+    )
+}
+
+/// Also accept a real earlier combat. Install the remaining fixture cards
+/// and the prior Teferi permission in the same main phase as the base game.
+fn r9l_game_from_v1(
+    mut state: GameState,
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+    before_earlier: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
@@ -16672,7 +16692,6 @@ fn r9l_game_responding_v1(
             | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
-    let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
@@ -29472,6 +29491,82 @@ fn flat_v9_round20l_eternal_wasp_stings_bloodletter_before_reanimate() {
 #[test]
 fn flat_v9_round20l_eternal_wasp_stings_bloodletter_after_reanimate() {
     r20l_wasp_v1(false);
+}
+
+/// The opponent's attack can suppress the doubling through the actor's
+/// whole turn. At the next upkeep the game drops even a resolved binding.
+fn r20m_binding_v1(bind: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(opponent);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
+    let target = if bind { host } else { other };
+    run_until_v1(
+        &mut game,
+        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut game, Action::DeclareAttackers(vec![binder]));
+    run_until_v1(
+        &mut game,
+        |game, choice| {
+            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, choice)
+        },
+        |_, choice| match choice {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == binder => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    let bound = |game: &GameState, object| {
+        crate::eternal_sideboard_s1e_v1::removal_timestamp(game, object).is_some()
+    };
+    assert!(bound(&game, target));
+    assert_eq!(bound(&game, host), bind);
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
+    let state = result.expect("the response and paid landfall after the attack");
+    let expected = if bind { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&state, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&state, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "before expiry", &copied, loss, expected, true);
+    let expired = copied.and_then(|state| {
+        continued_v1(&state, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(!bound(state, target));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "after expiry", &expired, loss, expected, !bind);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20m_eternal_beastbinder_suppresses_bloodletter_through_reanimate() {
+    r20m_binding_v1(true);
+}
+
+#[test]
+fn flat_v9_round20m_eternal_beastbinder_targeted_another_creature() {
+    r20m_binding_v1(false);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
