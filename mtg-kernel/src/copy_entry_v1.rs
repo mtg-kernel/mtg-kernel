@@ -6354,6 +6354,67 @@ fn bloodletter_controller_v1(state: &GameState, host: ObjectLinkV4, at: usize) -
     (live.zone_change_count == host.zone_change_count).then_some(live.controller)
 }
 
+/// The Wasp's ETB suppresses only its target, only while the source
+/// remains. A retained sting timestamps its resolution. Pruning after
+/// either permanent leaves can lose that record. An earlier target and
+/// the same Wasp present both then and at the loss still allow the sting,
+/// but the targeting row names no source and cannot prove resolution.
+fn bloodletter_sting_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    use crate::eternal_cube_c7c_v1::THE_WONDROUS_WASP;
+    let Some(wasp) = card_id_by_name(THE_WONDROUS_WASP) else {
+        return Some(false);
+    };
+    let history = &state.engine.event_history;
+    let mut uncertain = false;
+    for (object, _) in state.objects.iter() {
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            continue;
+        };
+        let link = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        if object == host.object || !link_could_have_card_def(state, link, wasp) {
+            continue;
+        }
+        let sting = state.eternal_v1.as_ref().and_then(|data| {
+            data.c7c
+                .wasp_stings
+                .iter()
+                .find(|record| record.wasp == link && record.target == host)
+        });
+        if let (Some(record), Some(entry)) = (sting, entered) {
+            if record.timestamp < entry {
+                return Some(true);
+            }
+            continue;
+        }
+        // Even an unchanged source link may have phased out and back,
+        // pruning its stings. Its ETB cannot wait across a step boundary.
+        let entry = latest_battlefield_entry(state, object, at).unwrap_or(0);
+        uncertain |= history
+            .of_kinds_v2(&[EventKindV1::Targeted])
+            .take_while(|(i, _)| *i < at)
+            .any(|(i, row)| {
+                i >= entry
+                    && !history[entry..i].iter().any(is_step_boundary)
+                    && matches!(row, CommittedEvent::Targeted {
+                    target, target_zone_change_count, targeting_stack_item, ..
+                } if *target == host.object && *target_zone_change_count == host.zone_change_count
+                    && zone_and_zcc_at(state, object, i) == Some((Zone::Battlefield, generation))
+                    && !history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1]).any(|(_, ev)|
+                        matches!(ev, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                            if receipt.stack_item_id == *targeting_stack_item)))
+            });
+    }
+    (!uncertain).then_some(false)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6402,9 +6463,13 @@ fn replaced_loss_matches_v1(
         if bloodletter_aura_at_v1(state, host, at) {
             continue;
         }
-        match bloodletter_elk_window_v1(state, host, at, entered) {
-            Some(true) => {}
-            Some(false) if controller == Some(active) => required = required.saturating_mul(2),
+        let elk = bloodletter_elk_window_v1(state, host, at, entered);
+        let sting = bloodletter_sting_at_v1(state, host, at, entered);
+        match (elk, sting) {
+            (Some(true), _) | (_, Some(true)) => {}
+            (Some(false), Some(false)) if controller == Some(active) => {
+                required = required.saturating_mul(2)
+            }
             _ => ambiguous += 1,
         }
     }
