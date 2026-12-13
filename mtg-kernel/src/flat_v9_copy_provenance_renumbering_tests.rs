@@ -29144,51 +29144,11 @@ fn r20d_loss_v1(counter: R16aCounterV1, removal: R20RemovalV1) {
         after
     );
     let expected = if early { 2 } else { 4 };
-    let history = &game.engine.event_history;
-    let losses: Vec<_> = history
-        .iter()
-        .enumerate()
-        .filter_map(|(at, row)| match row {
-            CommittedEvent::LifeLoss { player, amount } if *player == actor.opponent() => {
-                Some((at, *amount))
-            }
-            _ => None,
-        })
-        .collect();
-    let &[(loss, amount)] = losses.as_slice() else {
-        panic!("one Reanimate loss: {losses:?}")
-    };
-    assert_eq!(amount, expected);
-    let receipts = token_receipts_v1(&game);
-    let &[(_, paid, _)] = receipts.as_slice() else {
-        panic!("one paid copy: {receipts:?}")
-    };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
     let mut wrong = Vec::new();
     let check = |wrong: &mut Vec<String>, stage: &str, result: &Result<GameState, String>| {
         let label = format!("Bloodletter {stage}, {removal:?}");
-        let change = |game: &GameState, value: i32| {
-            with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
-        };
-        finished_verdicts_v1(
-            wrong,
-            &label,
-            result,
-            &[
-                ("other timing", &|g| change(g, 6 - expected)),
-                ("extra doubling", &|g| change(g, 8)),
-                ("unrelated amount", &|g| change(g, 3)),
-            ],
-        );
-        if let Ok(done) = result {
-            let edited = change(done, 3);
-            verdict_v1(
-                wrong,
-                &format!("{label}: restored"),
-                &change(&edited, expected),
-                false,
-            );
-        }
-        finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
+        r20k_loss_checks_v1(wrong, &label, result, loss, expected, true);
     };
     let copied = reanimated_v1(&game, actor, paid);
     check(&mut wrong, "capture", &copied);
@@ -29269,6 +29229,164 @@ fn flat_v9_round20j_eternal_unable_to_scream_before_the_reanimate_loss() {
 #[test]
 fn flat_v9_round20j_eternal_unable_to_scream_after_the_reanimate_loss() {
     r20d_loss_v1(R16aCounterV1::Decree, R20RemovalV1::ScreamAfter);
+}
+
+/// P1 returns the second Sprite over the waiting counter. The paid
+/// landfall is verified again when Metamorph copies its token.
+fn r20k_loss_and_token_v1(game: &GameState, expected: i32) -> (usize, ObjectId) {
+    let actor = PlayerId::P0;
+    let history = &game.engine.event_history;
+    let losses: Vec<_> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, row)| match row {
+            CommittedEvent::LifeLoss { player, amount } if *player == actor.opponent() => {
+                Some((at, *amount))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(loss, amount)] = losses.as_slice() else {
+        panic!("one Reanimate loss: {losses:?}")
+    };
+    assert_eq!(amount, expected);
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}")
+    };
+    (loss, paid)
+}
+
+fn r20k_loss_checks_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+    definite: bool,
+) {
+    let actor = PlayerId::P0;
+    let change = |game: &GameState, value: i32| {
+        with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
+    };
+    let edits: &[GameEditV1<'_>] = &[
+        ("other timing", &|g| change(g, 6 - expected)),
+        ("extra doubling", &|g| change(g, 8)),
+        ("unrelated amount", &|g| change(g, 3)),
+    ];
+    finished_verdicts_v1(wrong, label, result, &edits[usize::from(!definite)..]);
+    if let Ok(done) = result {
+        let edited = change(done, 3);
+        verdict_v1(
+            wrong,
+            &format!("{label}: restored"),
+            &change(&edited, expected),
+            false,
+        );
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
+}
+
+/// Oko exchanges the same incarnation after the paid copy was captured.
+/// Under owner ordering the records prove the original controller. In the
+/// other mode the two targets remain but the exchange has no receipt.
+fn r20k_controllers_v1(give_away: bool, ordered: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let original = if give_away { actor } else { opponent };
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (game, _) = r9l_game_setup_v1(actor, true, route, |state| {
+        if ordered {
+            state.engine.runtime_rules = crate::engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+        }
+        assert_eq!(crate::graveyard_order_v1::enabled(state), ordered);
+        put(
+            state,
+            original,
+            "Bloodletter of Aclazotz",
+            Zone::Battlefield,
+        );
+    });
+    let game = game.expect("the response and paid landfall");
+    let expected = if give_away { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let bloodletter = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+        .unwrap();
+    let link = live_link_v1(&game, bloodletter);
+    let mut wrong = Vec::new();
+    let check =
+        |wrong: &mut Vec<String>, stage: &str, game: &Result<GameState, String>, definite| {
+            r20k_loss_checks_v1(
+                wrong,
+                &format!("{stage}, from {original:?}, ordered {ordered}"),
+                game,
+                loss,
+                expected,
+                definite,
+            );
+        };
+    let copied = reanimated_v1(&game, actor, paid);
+    check(&mut wrong, "captured", &copied, true);
+    let exchanged = copied.and_then(|game| {
+        continued_v1(&game, |state| {
+            let oko = put(state, actor, "Oko, Thief of Crowns", Zone::Battlefield);
+            crate::planeswalker_v1::add_loyalty_counters(state, oko, 5);
+            let giver = put(
+                state,
+                original.opponent(),
+                "Giver of Runes",
+                Zone::Battlefield,
+            );
+            let (own, other) = if give_away {
+                (bloodletter, giver)
+            } else {
+                (giver, bloodletter)
+            };
+            activate_v1(state, oko, 2, &[Target::Object(own), Target::Object(other)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(live_link_v1(state, bloodletter), link);
+            assert_eq!(
+                state.objects.get(bloodletter).controller,
+                original.opponent()
+            );
+            assert_eq!(state.objects.get(giver).controller, original);
+            assert_eq!(state.engine.event_history.iter().any(|row|
+            matches!(row, CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
+                if *permanent == link && *controller == original.opponent())), ordered);
+            Ok(())
+        })
+    });
+    check(&mut wrong, "exchange", &exchanged, ordered);
+    let gone = exchanged.and_then(|game| r12a_cast_down_v1(&game, actor, bloodletter));
+    check(&mut wrong, "exchange then departure", &gone, ordered);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20k_eternal_bloodletter_exchanged_after_reanimate() {
+    r20k_controllers_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_acquire_bloodletter_after_reanimate() {
+    r20k_controllers_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_bloodletter_ordered_exchange_after_reanimate() {
+    r20k_controllers_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_ordered_acquisition_of_bloodletter_after_reanimate() {
+    r20k_controllers_v1(false, true);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
