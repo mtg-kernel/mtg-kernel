@@ -1874,9 +1874,9 @@ fn abort_origin_v1(
 /// Whether retained copy evidence that rewinds `object`'s movement history
 /// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
 /// copied source (every producer), an entry, Absorbing Man or token copy's
-/// donor, either permanent in a Saheeli application, or the host named
-/// by a countered Springheart landfall. The counter's Bestow check needs
-/// the host's generation even after it has left the battlefield.
+/// donor, either permanent in a Saheeli application, or a Springheart
+/// host. Bestow also rewinds prior targets of the very same cast, including
+/// after a retarget. A landfall can still be waiting for its counter.
 pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     state
@@ -1907,6 +1907,98 @@ pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) 
                 JournalV1::MetamorphCopied { copy, .. } if copy.copied.source == object
             ),
             _ => false,
+        })
+        || springheart_needs_movement_v1(state, object)
+}
+
+fn springheart_needs_movement_v1(state: &GameState, object: ObjectId) -> bool {
+    use crate::cast_identity_v1::PublicIdentityV1;
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_cube_c8b_v1::{C8bOpV1, SPRINGHEART_NANTUKO};
+    use crate::standard_cards_v1::StandardOpV1;
+    use std::collections::BTreeSet;
+
+    let Some(card_def) = card_id_by_name(SPRINGHEART_NANTUKO) else {
+        return false;
+    };
+    let history = &state.engine.event_history;
+    let mut producers = BTreeSet::new();
+    for item in &state.stack {
+        if !matches!(
+            item.inline_effect.as_ref(),
+            Some(EffectOp::StandardV1(StandardOpV1::EternalV1(
+                EternalOpV1::C8bV1(C8bOpV1::SpringheartLandfallV1)
+            )))
+        ) {
+            continue;
+        }
+        let Some(producer) = item.v4.ability_source_contract else {
+            continue;
+        };
+        if let Some(host) = producer.attached_to {
+            if host.object == object {
+                return true;
+            }
+            producers.insert((producer.source, producer.zone_change_count));
+        }
+    }
+
+    // A target row alone says nothing about which spell chose it.
+    let targeted: BTreeSet<_> = history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if *target == object => Some(*targeting_stack_item),
+            _ => None,
+        })
+        .collect();
+    if targeted.is_empty() {
+        return false;
+    }
+    for (_, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::TokenCopyCreated { producer, .. }
+            | ProvenanceV1::AbilityCountered {
+                kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                ..
+            } if producer.card_def == card_def && producer.attached_to.is_some() => {
+                producers.insert((producer.source, producer.zone_change_count));
+            }
+            _ => {}
+        }
+    }
+    history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .any(|(_, event)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return false;
+            };
+            if receipt.public_identity != (PublicIdentityV1::Known { card_def })
+                || !targeted.contains(&receipt.stack_item_id)
+            {
+                return false;
+            }
+            // The reference may already be retained, or the very same spell or
+            // attached permanent can still supply a later landfall.
+            state.stack.iter().any(|item| {
+                item.kind == StackItemKind::Spell
+                    && item.source == receipt.spell
+                    && item.v4.stack_item_id == receipt.stack_item_id
+            }) || receipt
+                .stack_zone_change_count
+                .checked_add(1)
+                .is_some_and(|generation| {
+                    producers.contains(&(receipt.spell, generation))
+                        || state.objects.try_get(receipt.spell).is_some_and(|live| {
+                            live.zone_change_count == generation && live.v4.attached_to.is_some()
+                        })
+                })
         })
 }
 
