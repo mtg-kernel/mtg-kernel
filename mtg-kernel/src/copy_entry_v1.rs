@@ -2515,6 +2515,72 @@ fn woodland_had_aegis_model(
     })
 }
 
+/// Becoming an Aegis in play cannot give the source an earlier entry
+/// trigger. Check the model when an entry copy identifies it. A cast
+/// Metamorph saves its definitions but no ordinary model link, so require
+/// that another permanent could have supplied the Aegis at its entry.
+fn could_enter_as_aegis(
+    state: &GameState,
+    source: ObjectLinkV4,
+    printed: Option<u16>,
+    token: bool,
+    exile: usize,
+    aegis: u16,
+) -> bool {
+    if printed == Some(aegis) {
+        return true;
+    }
+    if !crate::standard_cards_v1::had_card_def(
+        state,
+        source.object,
+        source.zone_change_count,
+        aegis,
+    ) {
+        return false;
+    }
+    if let Some(copy) = noncast_entry_link(state, source, exile) {
+        return copy.copied.card_def == aegis;
+    }
+    for (_, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < exile)
+    {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        if let ProvenanceV1::EntryCopyApplied { host, values, .. } = journal.as_ref() {
+            if *host == source {
+                return values.card_def == aegis && values.face_index == 0;
+            }
+        }
+    }
+    if token {
+        // A token made by a spell copy can have a stack move instead.
+        // For a created token the creation event records the printing.
+        return !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CreateToken])
+            .take_while(|(at, _)| *at < exile)
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::CreateToken { object, token_def, .. }
+                if *object == source.object && *token_def != aegis)
+            });
+    }
+    printed.is_none()
+        || printed == card_id_by_name("Phyrexian Metamorph")
+            && latest_battlefield_entry(state, source.object, exile).is_some_and(|entered| {
+                any_permanent_named_on_battlefield_at(
+                    state,
+                    "Assimilation Aegis",
+                    Some(source.object),
+                    entered,
+                )
+            })
+}
+
 /// A different host rules out this borrow only when we can date that
 /// attachment before entry. After the equipment leaves, a move in
 /// either order can leave the same records.
@@ -2527,7 +2593,6 @@ fn aegis_source_at_entry(
     entry: usize,
     aegis: u16,
 ) -> bool {
-    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
     let Some(equipment) = state.objects.try_get(source.object) else {
         return false;
     };
@@ -2545,9 +2610,9 @@ fn aegis_source_at_entry(
     {
         return false;
     }
-    if archived_copy_printing(state, current, equipment.card_def) != Some(aegis)
-        && !had_card_def(state, source.object, source.zone_change_count, aegis)
-    {
+    let printed =
+        crate::standard_cards_v1::archived_copy_printing(state, current, equipment.card_def);
+    if !could_enter_as_aegis(state, source, printed, equipment.v4.is_token, exile, aegis) {
         return false;
     }
     // Track possible equips in order. Being able to stay attached is
