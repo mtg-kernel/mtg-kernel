@@ -16075,7 +16075,11 @@ fn necromancy_can_explain_v1(
 ///   the topmost of them, the one that can be resolving
 ///   (`open_leaves_unexplained_v1`): its own recorded target naming that
 ///   incarnation explains the departure, and recorded targets naming only
-///   others leave it needing the same counter.
+///   others leave it needing the same counter. Round 37 (rulings
+///   3580-3586): with none of them still there, a copy created after the
+///   entry and still on the stack is the topmost and is read the same way,
+///   provided it ceases or leaves before `entry`. A Prepare copy's
+///   departure is read so only when its cast is known.
 /// - No copy-producer publication whose registered route returns a card
 ///   from a graveyard names `object`: that ability could be the return.
 /// - Every spell cast after the entry left the stack before `entry`: the
@@ -16141,8 +16145,7 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if (open.is_empty()
-                    || open_leaves_unexplained_v1(state, &open, entered, i, *moved))
+                } else if open_leaves_unexplained_v1(state, &open, entered, (i, entry), *moved)
                     && !countered_below_v1(state, entered, i, *moved, copies)
                 {
                     return None;
@@ -16159,11 +16162,10 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if (open.is_empty()
-                    || copy.is_some_and(|copy| {
-                        open_leaves_unexplained_v1(state, &open, entered, i, copy)
-                    }))
-                    && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
+                } else if copy.map_or(open.is_empty(), |copy| {
+                    open_leaves_unexplained_v1(state, &open, entered, (i, entry), copy)
+                }) && !copy
+                    .is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
                 {
                     return None;
                 }
@@ -16307,18 +16309,25 @@ fn aimed_above_open_v1(
 ///   target row naming `spell` after the last open cast
 ///   (`aimed_above_open_v1`).
 ///
+/// Round 37 (rulings 3580-3586, review of f8941196b): with `open` empty the
+/// topmost is a copy created after `entered` and still there, as Lutri's
+/// copy of a Counterspell from below keeping its target, Dark Ritual, read
+/// as above; it must cease or leave the stack before the row `entry` of the
+/// trigger's return, or it explains nothing. With no such copy, or its aim
+/// unread, an empty `open` leaves the departure unexplained, as before.
+///
 /// Read by position, exact incarnation and recorded identity, identities
 /// compared for equality only. No counter proof is entered.
 fn open_leaves_unexplained_v1(
     state: &GameState,
     open: &[(ObjectId, usize, bool)],
     entered: usize,
-    at: usize,
+    (at, entry): (usize, usize),
     spell: ObjectId,
 ) -> bool {
-    match top_open_aim_v1(state, open, entered, at, spell) {
+    match top_open_aim_v1(state, open, entered, (at, entry), spell) {
         Some(names) => !names,
-        None => aimed_above_open_v1(state, open, at, spell),
+        None => open.is_empty() || aimed_above_open_v1(state, open, at, spell),
     }
 }
 
@@ -16331,15 +16340,20 @@ fn open_leaves_unexplained_v1(
 /// Misdirection, and None when that cannot be read.
 /// That incarnation is a Prepare copy's by its cast's identity
 /// (`PrepareCopyCeasedV1`), any other's as the history rebuilds it.
+/// Round 37 (rulings 3580-3586): with `open` empty, only a copy created
+/// after `entered` can be that spell. A copy read as the topmost that has
+/// not ceased or left the stack by the row `entry` is `Some(false)`: it was
+/// still above the trigger when the trigger returned its card.
 fn top_open_aim_v1(
     state: &GameState,
     open: &[(ObjectId, usize, bool)],
     entered: usize,
-    at: usize,
+    (at, entry): (usize, usize),
     spell: ObjectId,
 ) -> Option<bool> {
     let history = &state.engine.event_history;
-    let cast_at = open.iter().map(|&(_, cast_at, _)| cast_at).max()?;
+    let cast_at = open.iter().map(|&(_, cast_at, _)| cast_at).max();
+    let floor = cast_at.unwrap_or(entered);
     let generation = match history.get(at)? {
         CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
             .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
@@ -16358,10 +16372,27 @@ fn top_open_aim_v1(
             _ => return None,
         },
     };
-    // A copy created after that cast and still there is above it.
+    // Whether the copy `copy` with the identity `identity` ceased or left
+    // the stack within `rows`.
+    let gone = |rows: std::ops::Range<usize>, copy: ObjectId, identity: StackItemId| {
+        history[rows].iter().any(|row| match row {
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: ceased,
+                stack_item_id,
+            } => *ceased == copy && *stack_item_id == identity,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            } => *object == copy,
+            _ => false,
+        })
+    };
+    // A copy created after that cast, or with none open after the entry,
+    // and still there is above it.
     let copied = history
         .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-        .skip_while(|(position, _)| *position <= cast_at)
+        .skip_while(|(position, _)| *position <= floor)
         .take_while(|(position, _)| *position < at)
         .filter_map(|(position, event)| match event {
             CommittedEvent::SpellCopyCreatedV1 {
@@ -16372,24 +16403,14 @@ fn top_open_aim_v1(
             } => Some((position, *copy, *stack_item_id, origin.parent_card_def)),
             _ => None,
         })
-        .filter(|&(position, copy, identity, _)| {
-            !history[position + 1..at].iter().any(|row| match row {
-                CommittedEvent::SpellCopyCeasedV1 {
-                    copy: ceased,
-                    stack_item_id,
-                } => *ceased == copy && *stack_item_id == identity,
-                CommittedEvent::ZoneChange {
-                    object,
-                    from: Zone::Stack,
-                    ..
-                } => *object == copy,
-                _ => false,
-            })
-        })
+        .filter(|&(position, copy, identity, _)| !gone(position + 1..at, copy, identity))
         .last();
     let (identity, printing) = match copied {
+        // Still on the stack when the trigger returned its card: it was
+        // above the trigger then, and cannot be what resolved here.
+        Some((_, copy, identity, _)) if !gone(at + 1..entry, copy, identity) => return Some(false),
         Some((_, _, identity, printing)) => (identity, Some(printing)),
-        None => match history.get(cast_at)? {
+        None => match history.get(cast_at?)? {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => (
                 receipt.stack_item_id,
                 state.objects.try_get(receipt.spell).and_then(|live| {
