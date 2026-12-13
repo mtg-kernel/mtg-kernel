@@ -38993,14 +38993,9 @@ fn flat_v9_round19o_eternal_absorbing_man_takes_the_lattice_artifact() {
     r19o_absorbing_token_v1(true);
 }
 
-/// Three Steps Ahead leaves no token receipt. The first receiver sees
-/// the actual grant and the second sees plain Elves under a later Aegis.
 #[cfg(feature = "popular-202612-fixtures")]
-fn r19p_borrowed_three_steps_v1(bird: bool) {
-    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
-    let actor = PlayerId::P0;
-    let (mut game, model) = if bird {
+fn three_steps_grant_model_v1(actor: PlayerId, bird: bool) -> (GameState, ObjectId) {
+    if bird {
         let mut game = ready_v1(actor);
         let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
         let model = r9_mockingbird_copying_v1(&mut game, actor, elves);
@@ -39008,7 +39003,17 @@ fn r19p_borrowed_three_steps_v1(bird: bool) {
     } else {
         let (game, [model, _]) = r10d_saheeli_stone_v1(actor);
         (game, model)
-    };
+    }
+}
+
+/// Three Steps Ahead leaves no token receipt. The first receiver sees
+/// the actual grant and the second sees plain Elves under a later Aegis.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r19p_borrowed_three_steps_v1(bird: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let (mut game, model) = three_steps_grant_model_v1(actor, bird);
     let (steps, token) = r9_three_steps_copying_v1(&mut game, actor, model);
     let (_, targets) = r9_cast_marks_v1(&game, steps);
     assert_eq!(targets.len(), 1);
@@ -39488,6 +39493,77 @@ fn flat_v9_round19u_popular_saheeli_keeps_bird_above_aegis() {
 #[test]
 fn flat_v9_round19u_popular_saheeli_keeps_bird_above_curie() {
     visible_bird_v1(true);
+}
+
+/// Curie overwrites the visible values, leaving the same token's
+/// installed modifiers available to check against an earlier receiver.
+#[cfg(feature = "popular-202612-fixtures")]
+fn permanent_copy_on_three_steps_v1(bird: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_cube_c8b_v1::current_copy_mods;
+
+    let actor = PlayerId::P0;
+    let (mut game, model) = three_steps_grant_model_v1(actor, bird);
+    let (_, token) = r9_three_steps_copying_v1(&mut game, actor, model);
+    let link = live_link_v1(&game, token);
+    let own = capture(&game, token).unwrap();
+    assert_eq!(own.mods.added_artifact, !bird);
+    assert_eq!(own.mods.creature_grant_v1.is_empty(), !bird);
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Curie, Emergent Intelligence");
+    let material = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    curie_payment_v1(&mut game, token, material);
+    let mut wrong = Vec::new();
+    for label in ["Curie above Aegis", "Curie alone"] {
+        if label == "Curie alone" {
+            disenchant_aegis_v1(&mut game, actor, aegis);
+        }
+        assert_eq!(live_link_v1(&game, token), link);
+        assert!(crate::eternal_legacy_e7a_v1::copy_on_top(&game, link));
+        assert!(capture(&game, token).unwrap().mods.is_empty());
+        assert_eq!(current_copy_mods(&game, link).as_ref(), Some(&own.mods));
+        assert_eq!(game.objects.get(receiver).card_def, own.card_def);
+        verdict_v1(&mut wrong, label, &game, false);
+
+        let mut edit = game.clone();
+        let mods = &mut edit.eternal_v1.as_mut().unwrap().c8b.copy_mods;
+        let idx = mods.iter().position(|(host, _)| *host == link).unwrap();
+        let removed = mods.remove(idx);
+        assert!(current_copy_mods(&edit, link).is_none());
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} missing modifiers"),
+            &edit,
+            true,
+        );
+        edit.eternal_v1
+            .as_mut()
+            .unwrap()
+            .c8b
+            .copy_mods
+            .insert(idx, removed);
+        assert_eq!(
+            edit.eternal_v1.as_ref().unwrap().c8b.copy_mods,
+            game.eternal_v1.as_ref().unwrap().c8b.copy_mods
+        );
+        verdict_v1(&mut wrong, &format!("{label} restored"), &edit, false);
+        b21_verdict_v1(&mut wrong, label, || {
+            assert_relabeled_game_holds_v1(label, actor, &game)
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19v_popular_three_steps_artifact_kept_under_curie() {
+    permanent_copy_on_three_steps_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19v_popular_three_steps_bird_kept_under_curie() {
+    permanent_copy_on_three_steps_v1(true);
 }
 
 #[test]
