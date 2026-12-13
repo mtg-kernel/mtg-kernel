@@ -2550,6 +2550,32 @@ fn aegis_exile_at_choice(
     let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
         return false;
     };
+    // A later cast still on the stack at the move rules out resolution of
+    // this earlier target. A response that has already left does not.
+    if state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(at, _)| *at < exile)
+        .any(|(at, event)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                return false;
+            };
+            at > chosen
+                && zone_and_zcc_before(state, receipt.spell, exile)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+        })
+    {
+        return false;
+    }
+
+    // A nontoken's link survives Karn taking the card out of exile.
+    // Only the departure of this incarnation of the equipment removes it.
+    // Phasing or copying a different permanent preserves the link.
+    let link =
+        state.engine.linked_exile_records.iter().find(|record| {
+            record.exiled == object && record.exiled_zone_change_count == generation
+        });
     // The same Aegis must have been present from targeting through entry.
     // A later copy can obscure its printing or the returned card's.
     let source_matches = |id: ObjectId, pinned: Option<u32>| {
@@ -2564,17 +2590,11 @@ fn aegis_exile_at_choice(
             zone_change_count: zcc,
         };
         pinned.is_none_or(|generation| generation == zcc)
+            && (link.is_some() || !crate::state::battlefield_incarnation_holds(state, source))
             && zone_and_zcc_before(state, id, entry) == Some((Zone::Battlefield, zcc))
             && aegis_source_at_entry(state, source, host, entry, aegis)
     };
-    // Karn can take a linked card while its original record still
-    // names both incarnations. Prefer that record when it survives.
-    if let Some(record) = state
-        .engine
-        .linked_exile_records
-        .iter()
-        .find(|record| record.exiled == object && record.exiled_zone_change_count == generation)
-    {
+    if let Some(record) = link {
         let source = record.source;
         return source.zone == Zone::Battlefield
             && source.card_def == aegis
