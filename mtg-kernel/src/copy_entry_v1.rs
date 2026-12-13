@@ -4069,7 +4069,11 @@ fn second_etali_cast_possible_v1(
                     return false;
                 }
             }
-            CommittedEvent::ZoneChange { .. } if i < end => return false,
+            // The two libraries are scanned synchronously. In particular,
+            // Ragavan makes a Treasure before exiling the opponent's card.
+            CommittedEvent::ZoneChange { .. } | CommittedEvent::CreateToken { .. } if i < end => {
+                return false;
+            }
             _ => {}
         }
     }
