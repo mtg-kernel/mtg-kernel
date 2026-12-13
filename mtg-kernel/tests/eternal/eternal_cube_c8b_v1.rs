@@ -4001,6 +4001,114 @@ fn targets_straddling_karns_exile_choice_cannot_explain_an_aegis_copy() {
     }
 }
 
+/// The only card the Aegis took was an Elf. Another effect took the
+/// full-size Golem. Karn subsequently removes that card from exile.
+fn unrelated_golem_exile(exile: fn(&mut GameState, ObjectId)) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, host) = prototyped_golem();
+    let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, elf);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    exile(&mut state, golem);
+    assert_eq!(zone(&state, golem), Zone::Exile);
+    equip(&mut state, aegis, host);
+    assert_form(
+        &state,
+        host,
+        "Llanowar Elves",
+        false,
+        "the only linked card",
+    );
+    let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let copy = reanimated_metamorph_copying(&mut state, full);
+    let other = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    equip(&mut state, aegis, other);
+    assert_prototyped_golem(&state, host, "after moving the Aegis");
+    karn_takes_the_card_then_shock_targets_the_host(&mut state, golem, host);
+    assert_eq!(equipped_creature(&state, aegis), Some(other));
+    assert_eq!(zone(&state, elf), Zone::Exile);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "after Karn");
+    (state, host, aegis)
+}
+
+#[test]
+fn a_surviving_aegis_cannot_claim_the_card_exiled_by_solitude_after_karn_takes_it() {
+    let (state, host, _) = unrelated_golem_exile(|state, card| {
+        let solitude = put(state, P0, "Solitude", Zone::Hand);
+        pool(state, P0, &[ManaColor::W; 2], 3);
+        cast(state, solitude, &[]);
+        settle_with(state, |_, decision| match decision {
+            Decision::ChooseCastMode { .. } => Action::ChooseCastMode(engine::CastMode::Normal),
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(card)),
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        assert_eq!(zone(state, solitude), Zone::Battlefield);
+    });
+    refuse_substituted_model(&state, host);
+}
+
+#[test]
+fn a_target_below_swords_to_plowshares_cannot_explain_its_exile_even_after_aegis_leaves() {
+    let (mut state, host, aegis) = unrelated_golem_exile(|state, card| {
+        // Wrenn supplies a target of the exact incarnation. The later
+        // Swords is still on the stack when the Golem goes to exile.
+        let wrenn = put(state, P0, "Wrenn and Six", Zone::Hand);
+        pool(state, P0, &[ManaColor::R, ManaColor::G], 0);
+        cast(state, wrenn, &[]);
+        settled(state);
+        activate(state, wrenn, 1, &[Target::Object(card)]);
+        settled(state);
+        assert_eq!(state.objects.get(card).damage, 1);
+        let swords = put(state, P0, "Swords to Plowshares", Zone::Hand);
+        pool(state, P0, &[ManaColor::W], 0);
+        cast(state, swords, &[Target::Object(card)]);
+        settled(state);
+    });
+    refuse_substituted_model(&state, host);
+    disenchant(&mut state, aegis);
+    refuse_substituted_model(&state, host);
+}
+
+#[test]
+fn an_answer_that_resolves_before_the_aegis_exile_does_not_hide_a_real_borrow() {
+    let (mut state, host) = prototyped_golem();
+    let card = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = put(&mut state, P0, "Assimilation Aegis", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(&mut state, Target::Object(card));
+    let shock = put(&mut state, P0, "Shock", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 0);
+    cast(&mut state, shock, &[Target::Object(card)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, shock), Zone::Graveyard);
+    assert_eq!(zone(&state, card), Zone::Exile);
+    equip(&mut state, aegis, host);
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    karn_takes_the_card_then_shock_targets_the_host(&mut state, card, host);
+    let other = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    equip(&mut state, aegis, other);
+    assert_prototyped_golem(&state, host, "after moving the Aegis");
+    assert_form(
+        &resume_copy_game(&state),
+        copy,
+        "Boulderbranch Golem",
+        true,
+        "with the link",
+    );
+    disenchant(&mut state, aegis);
+    assert_form(
+        &resume_copy_game(&state),
+        copy,
+        "Boulderbranch Golem",
+        true,
+        "after the Aegis left",
+    );
+}
+
 /// The only equipment present at entry was itself a copy, and is a
 /// Metamorph card in the graveyard by the time the save resumes.
 #[test]
