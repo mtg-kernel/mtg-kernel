@@ -18585,6 +18585,15 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
 /// Each of two Nantukos bestowed on the same host saw exactly one land.
 #[test]
 fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
+    two_paid_landfalls_v1(false);
+}
+
+#[test]
+fn flat_v9_round17b_eternal_unselected_payment_requires_bestow() {
+    two_paid_landfalls_v1(true);
+}
+
+fn two_paid_landfalls_v1(with_creature: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
@@ -18598,6 +18607,20 @@ fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
         assert_eq!(game.objects.get(aura).v4.attached_to, Some(host));
     }
     // Supply the second payment in addition to the landfall helper's.
+    let creature = with_creature.then(|| {
+        let third = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(third));
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::ChooseSpellMode { .. }
+        ));
+        act_v1(&mut game, Action::ChooseSpellMode(0));
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(third).zone, Zone::Battlefield);
+        assert!(game.objects.get(third).v4.attached_to.is_none());
+        live_link_v1(&game, third)
+    });
     add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     springheart_landfall_v1(&mut game, actor, false);
     let copies = token_receipts_v1(&game);
@@ -18621,10 +18644,28 @@ fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
     let finished = reanimated_v1(&game, actor, a);
     let good = finished.as_ref().expect("copy the first token");
     verdict_v1(&mut wrong, "two Nantukos paid once each", good, false);
-    for (row, from, to, label) in [
-        (row_b, y, x, "unselected token reuses selected source"),
-        (row_a, x, y, "selected token reuses unselected source"),
-    ] {
+    let checks = if let Some(third) = creature {
+        let insect =
+            crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                .unwrap();
+        assert_eq!(token_copies_v1(&game, actor, insect).len(), 1);
+        assert_eq!(
+            second["producer"]["zone_change_count"],
+            serde_json::to_value(third.zone_change_count).unwrap()
+        );
+        let z = serde_json::to_value(third.object)
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        assert!(z != x && z != y);
+        vec![(row_b, y, z, "unselected token from an unattached Nantuko")]
+    } else {
+        vec![
+            (row_b, y, x, "unselected token reuses selected source"),
+            (row_a, x, y, "selected token reuses unselected source"),
+        ]
+    };
+    for (row, from, to, label) in checks {
         let edit = |state: &GameState, source: u64| {
             with_history_row_v1(state, row, |record| {
                 record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"]["producer"]
@@ -18661,6 +18702,16 @@ fn flat_v9_round16k_eternal_countered_landfall_names_the_bestow_host() {
         &[("R16k countered Bestow host", true, false)],
         true,
         ArborLandfallV1::CounterBestow,
+    );
+}
+
+#[test]
+fn flat_v9_round16k_eternal_countered_host_left_before_bestow() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("R16k former Imp host", true, false)],
+        true,
+        ArborLandfallV1::CounterFormerHost,
     );
 }
 
@@ -18734,6 +18785,7 @@ enum ArborLandfallV1 {
     Counter,
     CounterAttachment,
     CounterBestow,
+    CounterFormerHost,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
     EarlierInsect,
@@ -18762,9 +18814,15 @@ fn competing_arbor_return_with_counter_v1(
     let mut wrong = Vec::new();
     for &(name, aura, stifled) in cases {
         let mut game = ready_v1(actor);
-        let activation = (landfall == ArborLandfallV1::CounterAfterSpellbomb).then(|| {
+        let mut former_host = None;
+        let activation = matches!(
+            landfall,
+            ArborLandfallV1::CounterAfterSpellbomb | ArborLandfallV1::CounterFormerHost
+        )
+        .then(|| {
             let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
             let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+            former_host = Some(live_link_v1(&game, imp));
             add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
             let start = game.engine.event_history.len();
             activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
@@ -19071,7 +19129,9 @@ fn competing_arbor_return_with_counter_v1(
         );
         if matches!(
             landfall,
-            ArborLandfallV1::CounterAttachment | ArborLandfallV1::CounterBestow
+            ArborLandfallV1::CounterAttachment
+                | ArborLandfallV1::CounterBestow
+                | ArborLandfallV1::CounterFormerHost
         ) {
             use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
             let good = finished.as_ref().expect("the paid copy was reanimated");
@@ -19101,6 +19161,18 @@ fn competing_arbor_return_with_counter_v1(
                         serde_json::to_value(to).unwrap();
                 })
             };
+            if let Some(imp) = former_host {
+                let edited = attach(good, imp);
+                verdict_v1(&mut wrong, "host gone before Bestow", &edited, true);
+                verdict_v1(
+                    &mut wrong,
+                    "actual Bestow host restored",
+                    &attach(&edited, host),
+                    false,
+                );
+                finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+                continue;
+            }
             if landfall == ArborLandfallV1::CounterBestow {
                 // Arbor was on the battlefield before Stifle resolved, but
                 // Nantuko was bestowed on Elves, never on Arbor.
