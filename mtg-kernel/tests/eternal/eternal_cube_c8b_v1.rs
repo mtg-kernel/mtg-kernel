@@ -3885,6 +3885,91 @@ fn aegis_that_was_a_cauldron_can_only_lend_its_own_exiled_card() {
 
 const CURIE: &str = "Curie, Emergent Intelligence";
 
+/// Generic ward in the public view comes from the stored characteristics,
+/// while actual ward triggers consult the definition of the visible form.
+fn assert_copy_ward(state: &GameState, host: ObjectId, expected: u16, when: &str) {
+    use mtg_kernel::rl::observe_v2;
+    use mtg_kernel::surface_v2::HarnessSurfaceV2;
+    let live = state.objects.get(host);
+    let printed = ObjectStateV4::from_card_def(live.card_def).ward_generic;
+    assert_eq!(printed, expected, "{when}");
+    for viewer in [P0, P1] {
+        let seen = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+        let card = seen
+            .projection
+            .battlefield
+            .iter()
+            .flatten()
+            .find(|card| card.stable.arena_id == host.0)
+            .unwrap();
+        assert_eq!(
+            card.stable.zone_change_count, live.zone_change_count,
+            "{when}"
+        );
+        assert_eq!(
+            card.characteristics.effective_keywords.ward_generic, expected,
+            "{when} for {viewer:?}"
+        );
+    }
+    assert_eq!(live.v4.ward_generic, expected, "{when}");
+}
+
+#[test]
+fn ward_returns_only_when_saheelis_copy_above_the_aegis_ends() {
+    let mut state = plains();
+    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, enforcer);
+    let saheeli = cast_saheeli(&mut state);
+    let host = put(&mut state, P0, "Patchwork Automaton", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    assert_copy_ward(&state, host, 2, "before copying");
+    equip_aegis(&mut state, aegis, host, enforcer);
+    assert_copy_ward(&state, host, 0, "as Myr Enforcer");
+    copy_angler(&mut state, saheeli, host, angler);
+    disenchant(&mut state, aegis);
+    assert_form(&state, host, "Gurmag Angler", true, "after Aegis left");
+    assert_copy_ward(&state, host, 0, "while Saheeli's copy remains");
+    through_cleanup(&mut state);
+    assert_form(&state, host, "Patchwork Automaton", true, "after cleanup");
+    assert_copy_ward(&state, host, 2, "after cleanup");
+}
+
+#[test]
+fn saheelis_ward_ends_under_a_newer_aegis_copy() {
+    let mut state = plains();
+    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, enforcer);
+    let saheeli = cast_saheeli(&mut state);
+    let host = put(&mut state, P0, "Patchwork Automaton", Zone::Battlefield);
+    let kappa = put(&mut state, P0, "Kappa Cannoneer", Zone::Battlefield);
+    saheeli_copies(&mut state, saheeli, host, kappa);
+    assert_copy_ward(&state, host, 4, "as Kappa Cannoneer");
+    equip_aegis(&mut state, aegis, host, enforcer);
+    through_cleanup(&mut state);
+    assert_copy_ward(&state, host, 0, "still Myr Enforcer after cleanup");
+    to_next_main(&mut state, P0);
+    disenchant(&mut state, aegis);
+    assert_copy_ward(&state, host, 2, "the Automaton, not the expired copy");
+}
+
+#[test]
+fn curies_copy_keeps_its_ward_when_the_aegis_beneath_it_leaves() {
+    let mut state = plains();
+    let curie = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, curie);
+    let host = put(&mut state, P0, "Patchwork Automaton", Zone::Battlefield);
+    let kappa = put(&mut state, P0, "Kappa Cannoneer", Zone::Battlefield);
+    equip(&mut state, aegis, host);
+    assert_copy_ward(&state, host, 0, "as Curie");
+    activate_curie_ability_exiling(&mut state, host, kappa);
+    settled(&mut state);
+    assert_copy_ward(&state, host, 4, "as Kappa Cannoneer");
+    disenchant(&mut state, aegis);
+    assert_copy_ward(&state, host, 4, "after Aegis left");
+    through_cleanup(&mut state);
+    assert_copy_ward(&state, host, 4, "still Kappa Cannoneer");
+}
+
 /// P0's Llanowar Elves under three copy effects at once, oldest first: the
 /// copy of an Aegis that exiled Curie, the copy of Myr Enforcer that the
 /// borrowed Curie ability made it, and Saheeli's copy of Gurmag Angler.
