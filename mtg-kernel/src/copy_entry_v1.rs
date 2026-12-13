@@ -10834,6 +10834,11 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   row and at most its crime, never followed directly by another row of
 ///   its identity; before its publication only its announcement; and its
 ///   crime has its own target row just before it, under the same player.
+/// - Round 30f,g (findings 6 and 7): a copy of a printing whose every cast
+///   names one spell, under the same fixtures, names a spell alive on the
+///   stack at the generation its row records, unless its announcement keeps
+///   its parent's aim, as a collected copy does. And no cast here publishes
+///   an identity past the allocator's last (`next_stack_item_id`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10873,6 +10878,11 @@ fn spell_takers_v1(
     // spell and caster. Round 30d (rulings 2973-2986, review of 2c7b76e25,
     // finding 4): the spell at its stack incarnation.
     let mut spell_observers: Vec<(usize, StackItemId, (ObjectId, u32), PlayerId)> = Vec::new();
+    // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6): the
+    // copies of such printings, under the same fixtures: each creation's
+    // position and identity, and the aim its parent had as it was made
+    // (`copy_parent_aim_v1`).
+    let mut spell_copies: Vec<(usize, StackItemId, Option<(ObjectId, u32)>)> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -10883,6 +10893,15 @@ fn spell_takers_v1(
     {
         let (spell, identity, generation, printing, controller, copied) = match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt: taker } => {
+                // Round 30g (rulings 2973-2986, review of 2c7b76e25, finding
+                // 7): each identity a cast here publishes was issued by the
+                // allocator (`engine::next_stack_item_id`, which counts up
+                // and returns the value it reached), so none is past the
+                // last one issued, as a copy's below. One past it was never
+                // issued: None. No order among issued values is read.
+                if taker.stack_item_id.0 > state.engine.next_stack_item_id {
+                    return None;
+                }
                 let Some(owner) = state.objects.try_get(taker.spell).map(|card| card.owner) else {
                     continue;
                 };
@@ -10954,6 +10973,19 @@ fn spell_takers_v1(
                     && single_spell_printing_v1(printing)
                 {
                     spell_observers.push((position, identity, (spell, generation), controller));
+                }
+            }
+            // Round 30f: a copy of a printing whose every cast names one
+            // spell.
+            if let Some(origin) = copied {
+                if cfg!(feature = "standard-magezero-fixtures")
+                    && single_spell_printing_v1(printing)
+                {
+                    spell_copies.push((
+                        position,
+                        identity,
+                        copy_parent_aim_v1(state, origin, position),
+                    ));
                 }
             }
             continue;
@@ -11183,6 +11215,35 @@ fn spell_takers_v1(
     // announcement row, or a crime standing alone, is no writer's.
     for i in cast_at + 2..before {
         match history.get(i) {
+            // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6):
+            // a row of a copy of such a printing (`spell_copies`) names a
+            // spell alive on the stack at the generation it records
+            // (`stack_incarnation_live_v1`), as a collected copy's does,
+            // unless it is its announcement, its first run after its
+            // creation before anything else is cast, copied or leaves the
+            // stack, keeping its parent's aim as the copy was made: an
+            // unchanged illegal original may remain, a new choice must be
+            // legal (`standard_spell_copy::copy_snapshot_assignment_is_legal`).
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            }) if spell_copies
+                .iter()
+                .any(|(_, identity, _)| identity == targeting_stack_item) =>
+            {
+                let aim = (*target, *target_zone_change_count);
+                let kept = spell_copies.iter().any(|&(created, identity, parent_aim)| {
+                    identity == *targeting_stack_item
+                        && created < i
+                        && !(created + 1..i).any(|at| stack_changing_v1(history.get(at)))
+                        && parent_aim == Some(aim)
+                });
+                if !(kept || stack_incarnation_live_v1(state, aim, i)) {
+                    return None;
+                }
+            }
             Some(CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
