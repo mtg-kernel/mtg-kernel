@@ -39409,6 +39409,87 @@ fn flat_v9_round19t_eternal_curie_layer_on_an_earlier_physical_donor() {
     curie_and_saheeli_order_v1(true);
 }
 
+/// The visible grant must agree in the game, at capture and on both
+/// kinds of Metamorph. A lower copy cannot erase Saheeli's exceptions.
+#[cfg(feature = "popular-202612-fixtures")]
+fn visible_bird_v1(permanent: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let model = r9_mockingbird_copying_v1(&mut game, actor, elves);
+    let host = put(&mut game, actor, "Boulderbranch Golem", Zone::Battlefield);
+    let enforcer = "Myr Enforcer";
+    if permanent {
+        let lower = equip_borrowed_v1(&mut game, actor, host, "Curie, Emergent Intelligence");
+        let material = put(&mut game, actor, enforcer, Zone::Battlefield);
+        curie_payment_v1(&mut game, host, material);
+        disenchant_aegis_v1(&mut game, actor, lower);
+        assert!(crate::eternal_legacy_e7a_v1::copy_on_top(
+            &game,
+            live_link_v1(&game, host)
+        ));
+    } else {
+        equip_borrowed_v1(&mut game, actor, host, enforcer);
+    }
+    let lower = capture(&game, host).unwrap();
+    assert!(lower.mods.creature_grant_v1.is_empty());
+    cover_with_model_v1(&mut game, actor, host, model);
+    let bird = capture(&game, host).unwrap();
+    assert_ne!(bird.card_def, lower.card_def);
+    assert!(!bird.mods.creature_grant_v1.is_empty());
+    assert!(bird.mods.added_artifact);
+    let check = |state: &GameState, object, visible| {
+        let grant = capture(state, object).unwrap().mods.creature_grant_v1;
+        assert_eq!(!grant.is_empty(), visible);
+        assert_eq!(crate::copy_entry_v1::creature_grant(state, object), grant);
+        assert_eq!(
+            engine::has_effective_subtype(state, object, crate::card_def::Subtype::Bird),
+            visible
+        );
+        assert_eq!(
+            engine::has_effective_keyword(state, object, crate::card_def::Keywords::FLYING),
+            visible
+        );
+    };
+    check(&game, host, true);
+    let cast = put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+    cast_v1(&mut game, cast, &[]);
+    settle_choosing_v1(&mut game, Some(host));
+    let returned = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    for receiver in [cast, returned] {
+        check(&game, receiver, true);
+    }
+    let upper = equip_borrowed_v1(&mut game, actor, host, "Llanowar Elves");
+    assert_eq!(capture(&game, host).unwrap().card_def, bird.card_def);
+    check(&game, host, false);
+    assert_relabeled_game_holds_v1("R19u covered Bird", actor, &game);
+    disenchant_aegis_v1(&mut game, actor, upper);
+    assert_eq!(capture(&game, host).unwrap(), bird);
+    check(&game, host, true);
+    assert_relabeled_game_holds_v1("R19u exposed Bird", actor, &game);
+    r20d_next_upkeep_v1(&mut game).unwrap();
+    assert_eq!(capture(&game, host).unwrap(), lower);
+    check(&game, host, false);
+    for receiver in [cast, returned] {
+        check(&game, receiver, true);
+    }
+    assert_relabeled_game_holds_v1("R19u after cleanup", actor.opponent(), &game);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19u_popular_saheeli_keeps_bird_above_aegis() {
+    visible_bird_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19u_popular_saheeli_keeps_bird_above_curie() {
+    visible_bird_v1(true);
+}
+
 #[test]
 fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
     physical_donor_prototype_v1(false);
