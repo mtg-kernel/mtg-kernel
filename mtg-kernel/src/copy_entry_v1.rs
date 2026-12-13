@@ -2181,6 +2181,75 @@ pub(crate) fn absorbing_form_at_payment(
         && donor_def_and_face_match(state, host, before, card_def, 0, 0)
 }
 
+/// Equip and the Aegis entry trigger publish no source on Targeted. A
+/// surviving stack item, a spell or a recorded *other* ability cannot be
+/// that resolved ability. A different unrecorded ability may be ambiguous.
+fn possible_aegis_target(state: &GameState, item: StackItemId) -> bool {
+    stack_item_in_bounds(state, item)
+        && !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[
+                EventKindV1::PublishedCastIdentityV1,
+                EventKindV1::SpellCopyCreatedV1,
+                EventKindV1::CopyEntryProvenanceV1,
+                EventKindV1::CopyProducerAbilityPublishedV1,
+                EventKindV1::BanishingPublishedV1,
+            ])
+            .any(|(_, event)| match event {
+                CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => *stack_item_id == item,
+                CommittedEvent::BanishingPublishedV1 { item: published } => {
+                    published.v4.stack_item_id == item
+                }
+                CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+                | CommittedEvent::CopyEntryProvenanceV1 { .. } => {
+                    event_uses_stack_item(event, item, true)
+                }
+                _ => false,
+            })
+}
+
+/// Changing hosts updates the attachment's timestamp, even after a later
+/// detach. Use the recipient as a clock only while this is its original
+/// battlefield incarnation and none of its forms could have attached.
+fn unchanged_entry_timestamp(state: &GameState, entry: usize) -> Option<u64> {
+    let CommittedEvent::ZoneChange {
+        object,
+        to: Zone::Battlefield,
+        ..
+    } = state.engine.event_history.get(entry)?
+    else {
+        return None;
+    };
+    let live = state.objects.try_get(*object)?;
+    let can_attach = |id: u16| {
+        CARD_DEFS.get(usize::from(id)).is_none_or(|def| {
+            def.equipment.is_some()
+                || def.attachment.is_some()
+                || [0, 1].into_iter().any(|face| {
+                    let subtypes = def.subtypes_for_face(face);
+                    subtypes.contains(&Subtype::Equipment) || subtypes.contains(&Subtype::Aura)
+                })
+        })
+    };
+    if live.zone != Zone::Battlefield
+        || live.v4.attached_to.is_some()
+        || can_attach(live.card_def)
+        || crate::standard_cards_v1::had_card_def_matching(
+            state,
+            *object,
+            live.zone_change_count,
+            can_attach,
+        )
+        || zone_and_zcc_at(state, *object, entry)
+            != Some((Zone::Battlefield, live.zone_change_count))
+    {
+        return None;
+    }
+    live.v4.layer_timestamp
+}
+
 /// Targeted records name the exact target but do not preserve the source
 /// of an ordinary equip activation. Use them only to constrain the window.
 fn targets_before(
@@ -2197,8 +2266,12 @@ fn targets_before(
             CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
+                targeting_stack_item,
                 ..
-            } if *target == link.object && *target_zone_change_count == link.zone_change_count => {
+            } if *target == link.object
+                && *target_zone_change_count == link.zone_change_count
+                && possible_aegis_target(state, *targeting_stack_item) =>
+            {
                 Some(at)
             }
             _ => None,
@@ -2261,6 +2334,61 @@ fn aegis_over_prototype_at_entry(
         })
 }
 
+/// A Banishing Light or Fiend/Journey exile can retain independent
+/// evidence after the card and source both moved (CR 607.2a).
+fn foreign_exile(state: &GameState, exile: usize, object: ObjectId, generation: u32) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::BanishingLinkInstalledV1,
+            EventKindV1::LinkedExileDepartureV1,
+        ])
+        .any(|(_, event)| match event {
+            CommittedEvent::BanishingLinkInstalledV1 {
+                exile_history_index,
+                ..
+            } => *exile_history_index == exile as u64,
+            CommittedEvent::LinkedExileDepartureV1 { exiled, .. } => {
+                exiled.object == object && exiled.zone_change_count == generation
+            }
+            _ => false,
+        })
+}
+
+/// A different host rules out this borrow only when we can date that
+/// attachment before entry. After the equipment leaves, a move in
+/// either order can leave the same records.
+fn aegis_source_at_entry(
+    state: &GameState,
+    source: ObjectLinkV4,
+    host: ObjectLinkV4,
+    entry: usize,
+    aegis: u16,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    let Some(equipment) = state.objects.try_get(source.object) else {
+        return false;
+    };
+    let current = ObjectLinkV4 {
+        object: source.object,
+        zone_change_count: equipment.zone_change_count,
+    };
+    if equipment.zone == Zone::Battlefield
+        && current == source
+        && equipment.v4.attached_to.is_some_and(|other| other != host)
+        && equipment
+            .v4
+            .layer_timestamp
+            .zip(unchanged_entry_timestamp(state, entry))
+            .is_some_and(|(attached, entered)| attached < entered)
+    {
+        return false;
+    }
+    archived_copy_printing(state, current, equipment.card_def) == Some(aegis)
+        || had_card_def(state, source.object, source.zone_change_count, aegis)
+}
+
 fn aegis_exile_at_choice(
     state: &GameState,
     host: ObjectLinkV4,
@@ -2269,7 +2397,7 @@ fn aegis_exile_at_choice(
     entry: usize,
     borrowed: u16,
 ) -> bool {
-    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    use crate::standard_cards_v1::archived_copy_printing;
     let Some(card) = state.objects.try_get(object) else {
         return false;
     };
@@ -2283,6 +2411,9 @@ fn aegis_exile_at_choice(
     let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, object, exile) else {
         return false;
     };
+    if foreign_exile(state, exile, object, generation) {
+        return false;
+    }
     // The card must be available for the Aegis choice. Karn can take it
     // afterward without ending the attached copy. Check the first target
     // after exile so a later spell on the host cannot hide that window.
@@ -2309,24 +2440,41 @@ fn aegis_exile_at_choice(
     // The same Aegis must have been present from targeting through entry.
     // A later copy can obscure its printing or the returned card's.
     let source_matches = |id: ObjectId, pinned: Option<u32>| {
-        let Some(equipment) = state.objects.try_get(id) else {
-            return false;
-        };
         if id == host.object || id == object {
             return false;
         }
         let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, chosen) else {
             return false;
         };
-        let current = ObjectLinkV4 {
+        let source = ObjectLinkV4 {
             object: id,
-            zone_change_count: equipment.zone_change_count,
+            zone_change_count: zcc,
         };
         pinned.is_none_or(|generation| generation == zcc)
-            && (archived_copy_printing(state, current, equipment.card_def) == Some(aegis)
-                || had_card_def(state, id, zcc, aegis))
             && zone_and_zcc_before(state, id, entry) == Some((Zone::Battlefield, zcc))
+            && aegis_source_at_entry(state, source, host, entry, aegis)
     };
+    // Karn can take a linked card while its original record still
+    // names both incarnations. Prefer that record when it survives.
+    if let Some(record) = state
+        .engine
+        .linked_exile_records
+        .iter()
+        .find(|record| record.exiled == object && record.exiled_zone_change_count == generation)
+    {
+        let source = record.source;
+        return source.zone == Zone::Battlefield
+            && source.card_def == aegis
+            && record.exiled_card_def == borrowed
+            && record.exiled_owner == card.owner
+            && (card.zone_change_count != generation
+                || card.v4.exiled_by
+                    == Some(ObjectLinkV4 {
+                        object: source.source,
+                        zone_change_count: source.zone_change_count,
+                    }))
+            && source_matches(source.source, Some(source.zone_change_count));
+    }
     if card.zone_change_count == generation {
         return card
             .v4
