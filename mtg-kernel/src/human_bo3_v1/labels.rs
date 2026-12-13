@@ -1113,6 +1113,356 @@ fn blood_crypt_below_its_life_fee_enters_tapped_without_an_entry_menu() {
     }
 }
 
+/// #1223: Multiversal Passage asks its controller for a basic land type and
+/// then, while that player has 2 life, for the shockland life fee. Both
+/// menus reach the fixed-seat human projector from the engine's own rows,
+/// each label submitting the option with its meaning; wrong, stale or
+/// conflicting evidence keeps the complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn multiversal_passage_entry_choices_have_a_fixed_seat_human_prompt() {
+    use crate::card_def::Subtype;
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::GameState;
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const PASSAGE: &str = "Multiversal Passage";
+    const TYPES: [(&str, Subtype); 5] = [
+        ("Plains", Subtype::Plains),
+        ("Island", Subtype::Island),
+        ("Swamp", Subtype::Swamp),
+        ("Mountain", Subtype::Mountain),
+        ("Forest", Subtype::Forest),
+    ];
+
+    /// The issued menu's observation and engine rows, the handle of the
+    /// human's visible Passage and, in prompt order, each label with the
+    /// engine option its row submits.
+    fn prompt(
+        state: &mut GameState,
+        actor: PlayerId,
+        land: ObjectId,
+        option_count: u16,
+    ) -> (ObservationV6, Vec<A>, String, Vec<(String, u16)>) {
+        let decision = engine::advance_until_decision(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: actor,
+                source: land,
+                option_count,
+            }
+        );
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_effect.is_none() && state.engine.pending_cast.is_none());
+        let human: PlayerSeatV1 = actor.into();
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+        let handle = |seat: usize| {
+            prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == PASSAGE)
+                .unwrap()
+                .stable
+                .handle
+                .clone()
+        };
+        let own = handle(actor.index());
+        assert_ne!(own, handle(actor.opponent().index()));
+        let bound = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(|(action, &index)| {
+                let row = &rows[index as usize];
+                let SurfaceAction::Action(Action::ChooseEffectOption(option)) = &row.surface_action
+                else {
+                    panic!("{:?}", row.surface_action);
+                };
+                assert!(matches!(
+                    &row.record.semantic,
+                    A::ChooseEffectOption {
+                        actor: owner,
+                        option_index,
+                        option_count: count,
+                        ..
+                    } if *owner == human && option_index == option && *count == option_count
+                ));
+                (action.label.clone(), *option)
+            })
+            .collect();
+        (observation, actions, own, bound)
+    }
+
+    fn edited(
+        actions: &[A],
+        edit: impl Fn(&mut PlayerSeatV1, &mut CardStableRefV1, &mut u16),
+    ) -> Vec<A> {
+        actions
+            .iter()
+            .cloned()
+            .map(|mut action| {
+                let A::ChooseEffectOption {
+                    actor,
+                    source,
+                    option_count,
+                    ..
+                } = &mut action
+                else {
+                    panic!("{action:?}");
+                };
+                edit(actor, source, option_count);
+                action
+            })
+            .collect()
+    }
+
+    /// The rejections both menus share: the opponent seat never receives
+    /// the menu, and another source, a wrong width, actor or option, a stale
+    /// incarnation or a pending discard keeps the prompt unsupported.
+    fn assert_rejected(
+        observation: &ObservationV6,
+        actions: &[A],
+        human: PlayerSeatV1,
+        opponent: PlayerSeatV1,
+        wrong_widths: &[u16],
+    ) {
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        assert!(matches!(
+            super::visible::project_decision(observation, actions, opponent, 1),
+            Err(Error::NotHumanTurn)
+        ));
+        let seat = usize::from(human == PlayerSeatV1::P1);
+        let surface = &observation.projection.surface;
+        let on_battlefield = |seat: usize, name: &str| {
+            surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == name)
+                .unwrap()
+                .stable
+                .clone()
+        };
+        let in_hand = observation
+            .own_hand
+            .iter()
+            .find(|card| card.card_name == PASSAGE)
+            .unwrap()
+            .stable
+            .clone();
+        for unrelated in [
+            on_battlefield(seat, "Mountain"),
+            in_hand,
+            on_battlefield(1 - seat, PASSAGE),
+        ] {
+            assert!(unsupported(
+                &edited(actions, |_, source, _| *source = unrelated.clone()),
+                observation
+            ));
+        }
+        for &width in wrong_widths {
+            assert!(unsupported(
+                &edited(actions, |_, _, count| *count = width),
+                observation
+            ));
+        }
+        assert!(unsupported(
+            &edited(actions, |owner, _, _| *owner = opponent),
+            observation
+        ));
+        let mut invalid = actions.to_vec();
+        let Some(A::ChooseEffectOption {
+            option_index,
+            option_count,
+            ..
+        }) = invalid.last_mut()
+        else {
+            unreachable!();
+        };
+        *option_index = *option_count;
+        assert!(unsupported(&invalid, observation));
+        assert!(unsupported(
+            &edited(actions, |_, source, _| source.zone_change_count += 1),
+            observation
+        ));
+        let mut discarding = observation.clone();
+        discarding.projection.surface.engine_context.pending_discard =
+            Some(crate::rl::PendingDiscardSemanticV2 {
+                player: human,
+                count: 1,
+                resume_stage: crate::rl::DiscardResumeSemanticV2::None,
+                resume_source: None,
+            });
+        assert!(unsupported(actions, &discarding));
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let opponent: PlayerSeatV1 = actor.opponent().into();
+        // (starting life, Root Maze makes the land enter tapped, chosen
+        // type, pay); 1 life is below the fee, 2 is exactly the fee.
+        for (life, root_maze, chosen, pay) in [
+            (20, false, "Plains", true),
+            (20, false, "Island", false),
+            (20, true, "Swamp", true),
+            (20, true, "Mountain", false),
+            (2, false, "Forest", true),
+            (2, false, "Mountain", false),
+            (1, false, "Island", false),
+        ] {
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = life;
+            let land = put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor, "Mountain", Zone::Battlefield);
+            put(&mut state, actor.opponent(), PASSAGE, Zone::Battlefield);
+            if root_maze {
+                put(&mut state, actor.opponent(), "Root Maze", Zone::Battlefield);
+            }
+            let decision = SurfaceDecision::Decision(engine::advance_until_decision(&mut state));
+            let play = Action::PlayLand(land);
+            assert!(legal_action_candidates_v1(&decision, &state)
+                .unwrap()
+                .iter()
+                .any(|row| row.surface_action == SurfaceAction::Action(play.clone())));
+            engine::issue_and_step_for_test(&mut state, play).unwrap();
+
+            // First the basic land type, whatever the life total.
+            let (observation, actions, handle, bound) = prompt(&mut state, actor, land, 5);
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+            let passage = |observation: &ObservationV6| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.card_name == PASSAGE)
+                    .unwrap()
+                    .clone()
+            };
+            assert!(passage(&observation)
+                .characteristics
+                .effective_subtype_ids
+                .is_empty());
+            let expected = [
+                ("Forest", 4),
+                ("Island", 1),
+                ("Mountain", 3),
+                ("Plains", 0),
+                ("Swamp", 2),
+            ]
+            .map(|(name, option)| {
+                (
+                    format!("Choose {name} as the basic land type of {PASSAGE} [{handle}]"),
+                    option,
+                )
+            });
+            assert_eq!(bound, expected);
+            // The type rows read as a 1- or 2-option menu are no payment:
+            // the visible Passage has no basic land type yet.
+            assert_rejected(&observation, &actions, human, opponent, &[1, 2, 4, 6]);
+            let (_, option) = bound
+                .iter()
+                .find(|(label, _)| label.starts_with(&format!("Choose {chosen} ")))
+                .unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(*option))
+                .unwrap();
+            // The labeled type is the type the Passage now has, and only it.
+            for (name, subtype) in TYPES {
+                assert_eq!(
+                    engine::has_effective_subtype(&state, land, subtype),
+                    name == chosen,
+                    "{chosen}: {name}"
+                );
+            }
+            let (_, chosen_type) = TYPES.iter().find(|(name, _)| *name == chosen).unwrap();
+
+            if life < 2 {
+                // Below the fee no life menu is issued: the land enters tapped.
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                assert!(state.objects.get(land).tapped);
+                assert_eq!(state.players[seat].life, life);
+                continue;
+            }
+
+            // Then the life fee, on the Passage that now shows its type.
+            let (observation, actions, handle, bound) = prompt(&mut state, actor, land, 2);
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+            assert_eq!(
+                passage(&observation).characteristics.effective_subtype_ids,
+                vec![chosen_type.stable_id()]
+            );
+            assert_eq!(
+                bound,
+                [
+                    (
+                        format!("Do not pay 2 life for {PASSAGE} [{handle}] (enters tapped)"),
+                        0
+                    ),
+                    (
+                        format!("Pay 2 life for {PASSAGE} [{handle}] as it enters"),
+                        1
+                    ),
+                ]
+            );
+            assert!(bound.iter().all(|(label, _)| !label.contains("untap")));
+            assert_rejected(&observation, &actions, human, opponent, &[1, 3]);
+            let unsupported = |observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, &actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let mut too_low = observation.clone();
+            too_low.projection.surface.life_totals[seat] = 1;
+            assert!(unsupported(&too_low));
+            // A Passage visibly without a basic land type has not made its
+            // type choice, so the menu cannot be its payment.
+            let mut untyped = observation.clone();
+            let row = untyped.projection.surface.battlefield[seat]
+                .iter_mut()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap();
+            row.characteristics.effective_subtype_ids.clear();
+            assert!(unsupported(&untyped));
+
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectOption(bound[usize::from(pay)].1),
+            )
+            .unwrap();
+            assert_eq!(state.players[seat].life, if pay { life - 2 } else { life });
+            // Paying never untaps a land that already entered tapped.
+            assert_eq!(state.objects.get(land).tapped, root_maze || !pay);
+            assert!(engine::has_effective_subtype(&state, land, *chosen_type));
+            assert!(state.stack.is_empty());
+            if state.players[seat].life > 0 {
+                let decision = engine::advance_until_decision(&mut state);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{decision:?}"
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn label_v8(
     action: &A,
     observation: &crate::policy_observation_v8::ObservationV8,
