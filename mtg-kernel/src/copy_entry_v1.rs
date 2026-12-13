@@ -2818,6 +2818,104 @@ fn stage_definition_at_v1(
     false
 }
 
+/// The latest Saheeli form can activate Woodland. A receiver keeps the
+/// resulting front face (or a subsequent transform) even after both
+/// temporary copies and the donor itself have gone.
+fn woodland_over_saheeli_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    original: u16,
+    copied: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    use crate::card_def::CardType;
+    let recorded =
+        |id| crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id);
+    let Some(woodland) = card_id_by_name("Shifting Woodland") else {
+        return false;
+    };
+    if !recorded(woodland) || !recorded(copied) || (original != woodland && original != copied) {
+        return false;
+    }
+    let Some(def) = CARD_DEFS.get(usize::from(copied)) else {
+        return false;
+    };
+    if ![
+        CardType::Land,
+        CardType::Creature,
+        CardType::Artifact,
+        CardType::Enchantment,
+        CardType::Planeswalker,
+    ]
+    .into_iter()
+    .any(|kind| def.has_type(kind))
+    {
+        return false;
+    }
+
+    let history = &state.engine.event_history;
+    for applied in (0..at).rev() {
+        if matches!(history[applied], CommittedEvent::UpkeepBegan { .. }) {
+            break;
+        }
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = &history[applied] else {
+            continue;
+        };
+        let ProvenanceV1::SaheeliApplied {
+            source,
+            stack_item,
+            host: link,
+            model,
+            values,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *link != host {
+            continue;
+        }
+        if applied + 1 < since
+            || values.card_def != woodland
+            || values.face_index != 0
+            || !saheeli_application_direct_v1(
+                state,
+                applied,
+                *source,
+                *stack_item,
+                host,
+                *model,
+                values,
+            )
+        {
+            return false;
+        }
+        if crate::state::battlefield_incarnation_holds(state, host)
+            && !has_cleanup_boundary_after(state, applied)
+        {
+            if !crate::eternal_legacy_e7a_v1::active_copy(state, host.object) {
+                return false;
+            }
+            // Only a lasting Stage or Curie renewal can retire the
+            // Woodland expiration while this incarnation remains.
+            if !state.eternal_v1.as_ref().is_some_and(|et| {
+                et.c5c.woodland_copies.contains(&host) || et.e7a.stage_hosts.contains(&host)
+            }) && !link_had_name(state, host, "Curie, Emergent Intelligence")
+            {
+                return false;
+            }
+        }
+        let Some(start) = woodland_model_start_v1(state, host, copied, applied, at) else {
+            return false;
+        };
+        return face == 0
+            || (def.transform_face.is_some()
+                && face_after_transforms_between(state, host.object, 0, start, at) == Some(face));
+    }
+    false
+}
+
 /// At a receiver's capture, a later copy can supply a normal printing
 /// in place of the donor's installed form.
 fn overwriting_definition_at_v1(
@@ -2832,6 +2930,7 @@ fn overwriting_definition_at_v1(
     aegis_borrow_at_v1(state, donor, (original, borrowed, face), since, at, None)
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
         || stage_definition_at_v1(state, donor, original, borrowed, face, since, at)
+        || woodland_over_saheeli_v1(state, donor, original, borrowed, face, since, at)
 }
 
 /// A target announcing a different, identified operation cannot be the
@@ -2983,9 +3082,7 @@ fn matching_exile_record_v1(
         }
 }
 
-/// The Woodland target need not be published. A different physical Aegis
-/// must have been in its owner's graveyard while that player could have
-/// activated this Woodland. A change of control after activation is fine.
+/// First possible equip following a Woodland activation on a different Aegis.
 fn woodland_aegis_start_v1(
     state: &GameState,
     source: ObjectLinkV4,
@@ -2993,6 +3090,19 @@ fn woodland_aegis_start_v1(
     end: usize,
 ) -> Option<usize> {
     let aegis = card_id_by_name("Assimilation Aegis")?;
+    woodland_model_start_v1(state, source, aegis, applied, end)
+}
+
+/// The Woodland target need not be published. A different physical card
+/// must have been in its owner's graveyard while that player could have
+/// activated this Woodland. A change of control after activation is fine.
+fn woodland_model_start_v1(
+    state: &GameState,
+    source: ObjectLinkV4,
+    definition: u16,
+    applied: usize,
+    end: usize,
+) -> Option<usize> {
     let start = applied + 1;
     let window = state.engine.event_history.get_range_v2(start..end)?;
     // These two transfers need not target the permanent or leave a
@@ -3007,8 +3117,9 @@ fn woodland_aegis_start_v1(
         .filter_map(|(object, live)| {
             if object == source.object
                 || live.v4.is_token
-                || !incarnation_had_card_def_v1(state, object, live.zone_change_count, aegis)
-                || physical_printing_v1(state, object).is_some_and(|printed| printed != aegis)
+                || live.spell_copy_origin.is_some()
+                || !incarnation_had_card_def_v1(state, object, live.zone_change_count, definition)
+                || physical_printing_v1(state, object).is_some_and(|printed| printed != definition)
             {
                 return None;
             }
