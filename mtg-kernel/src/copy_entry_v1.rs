@@ -2609,6 +2609,54 @@ fn installed_donor_matches_v1(
         )
 }
 
+/// A later Saheeli activation can save the Aegis printing over the
+/// donor's own installed values. Check the first save of that turn, not
+/// the last model copied. The same printing can be present just after
+/// cleanup if the equipment left before the saved layer was restored.
+fn aegis_saved_after_capture_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    capture: usize,
+    original: u16,
+    borrowed: u16,
+    face: u8,
+    covered: bool,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some(later) = history.get_range_v2(capture + 1..) else {
+        return false;
+    };
+    let mut first = None;
+    for (offset, event) in later.iter().enumerate().rev() {
+        if matches!(event, CommittedEvent::UpkeepBegan { .. }) && (first.is_some() || covered) {
+            break;
+        }
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        let ProvenanceV1::SaheeliApplied {
+            source,
+            stack_item,
+            host,
+            model,
+            values,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *host == donor {
+            first = Some((capture + 1 + offset, *source, *stack_item, *model, values));
+        }
+    }
+    let Some((at, source, item, model, values)) = first else {
+        return false;
+    };
+    (covered || has_cleanup_boundary_after(state, at))
+        && saheeli_application_direct_v1(state, at, source, item, donor, model, values)
+        && link_could_have_card_def(state, model, values.card_def)
+        && aegis_definition_at_v1(state, donor, original, borrowed, face, capture + 1, at)
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2803,11 +2851,24 @@ fn donor_def_and_face_match(
             .map(|c| (c.card_def, c.face_index))
             .unwrap_or((live.card_def, live.v4.face_index));
         if underlying != card_def {
-            let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
-            return origin.is_none()
-                && aegis_definition_at_v1(
-                    state, donor, underlying, card_def, face_index, since, at,
+            // An independent installation already proved the captured
+            // printing and face. The saved one can instead be a later
+            // Aegis printing, which must have its own exile and source.
+            if origin.is_some() {
+                return aegis_saved_after_capture_v1(
+                    state,
+                    donor,
+                    at,
+                    card_def,
+                    underlying,
+                    face,
+                    saved.is_some(),
                 );
+            }
+            let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
+            return aegis_definition_at_v1(
+                state, donor, underlying, card_def, face_index, since, at,
+            );
         }
         if reconstruct_face_at_entry(state, donor.object, face, at) != Some(face_index) {
             return false;
