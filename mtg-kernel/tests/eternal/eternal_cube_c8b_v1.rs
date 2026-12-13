@@ -5323,6 +5323,50 @@ fn borrow_after_response(
     );
 }
 
+/// Show and Tell puts Greaves and Solitude onto the battlefield.
+/// Saheeli makes the Greaves an Aegis only after Solitude's exile.
+#[test]
+fn becoming_an_aegis_after_solitudes_exile_cannot_explain_the_earlier_target() {
+    let (mut state, host, full) = earlier_full_golem();
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let greaves = put(&mut state, P0, "Lightning Greaves", Zone::Hand);
+    let solitude = put(&mut state, P1, "Solitude", Zone::Hand);
+    let show = put(&mut state, P0, "Show and Tell", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 2);
+    cast(&mut state, show, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectTargets { source, player, .. } if source == show => {
+            Action::ChooseEffectTarget(Target::Object(if player == P0 {
+                greaves
+            } else {
+                solitude
+            }))
+        }
+        Decision::ChooseTargets { spell, .. } if spell == solitude => {
+            Action::ChooseTarget(Target::Object(golem))
+        }
+        other => first_answer(other),
+    });
+    assert_eq!(zone(&state, golem), Zone::Exile);
+    assert_eq!(zone(&state, greaves), Zone::Battlefield);
+    let aegis = put(&mut state, P0, "Assimilation Aegis", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    decline_aegis(&mut state, aegis);
+    settled(&mut state);
+    let saheeli = named(&state, P0, "Saheeli, Sublime Artificer")[0];
+    saheeli_copies(&mut state, saheeli, greaves, aegis);
+    equip(&mut state, greaves, host);
+    assert_prototyped_golem(&state, host, "neither equipment exiled a card");
+    reanimated_metamorph_copying(&mut state, full);
+    karn_takes_the_card(&mut state, golem);
+    disenchant(&mut state, greaves);
+    assert_eq!(state.objects.get(greaves).card_def, id("Lightning Greaves"));
+    refuse_substituted_model(&state, host);
+}
+
 /// The only equipment present at entry was itself a copy, and is a
 /// Metamorph card in the graveyard by the time the save resumes.
 #[test]
