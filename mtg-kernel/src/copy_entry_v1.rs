@@ -5880,7 +5880,6 @@ fn fractured_identity_grant_v1(
 /// target resolves with, after any retarget. Only battlefield targets (and
 /// Zul Ashur's graveyard ones) write that row (`engine.rs`), so the
 /// graveyard returns below never use it (rulings 1229-1241).
-#[cfg(feature = "popular-202612-fixtures")]
 fn last_target_before_v1(
     state: &GameState,
     identity: StackItemId,
@@ -6170,6 +6169,59 @@ fn bloodletter_elk_window_v1(
     (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
 }
 
+/// A later Aura cannot erase an earlier loss. After either permanent
+/// leaves, use the final target of the spell which put that exact Aura
+/// onto the battlefield. Its original target can have changed.
+fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::card_def::AttachmentDef;
+    let history = &state.engine.event_history;
+    state.objects.iter().any(|(object, aura)| {
+        let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
+            return false;
+        };
+        if object == host.object
+            || !def.is_executable()
+            || !(def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
+                || matches!(def.attachment, Some(AttachmentDef::AuraCreatureOverride(effect))
+                    if effect.loses_abilities))
+        {
+            return false;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            return false;
+        };
+        if aura.zone_change_count == generation && aura.v4.attached_to == Some(host) {
+            return true;
+        }
+        let Some(entry) = latest_battlefield_entry(state, object, at) else {
+            return false;
+        };
+        if !matches!(
+            history.get(entry),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                ..
+            })
+        ) {
+            return false;
+        }
+        history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(i, _)| *i < entry)
+            .any(|(i, row)| {
+                let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                    return false;
+                };
+                receipt.spell == object
+                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
+                    && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
+                        == Ok(Some(aura.card_def))
+                    && last_target_before_v1(state, receipt.stack_item_id, entry)
+                        == Some((host.object, host.zone_change_count))
+            })
+    })
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6228,6 +6280,9 @@ fn replaced_loss_matches_v1(
             object,
             zone_change_count: generation,
         };
+        if bloodletter_aura_at_v1(state, host, at) {
+            continue;
+        }
         match bloodletter_elk_window_v1(state, host, at, entered) {
             Some(true) => {}
             None => ambiguous += 1,
