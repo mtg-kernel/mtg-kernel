@@ -25442,8 +25442,13 @@ fn r13g_rows_v1(
     let history = &game.engine.event_history;
     let sprite_moves = r9e_moves_v1(game, sprite, 0..history.len());
     let (&sprite_entry, later) = sprite_moves.split_first().expect("the Sprite entered");
-    let (targeted, countered) =
-        sprite_entry_counter_rows_v1(game, controller, (sprite_entry, Zone::Stack), spell, true);
+    let (targeted, countered) = sprite_entry_counter_rows_v1(
+        game,
+        controller,
+        (sprite_entry, Zone::Stack, controller),
+        spell,
+        true,
+    );
     let (cast, bolt) = (targeted + 1..countered)
         .find_map(|at| match history.get(at) {
             Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
