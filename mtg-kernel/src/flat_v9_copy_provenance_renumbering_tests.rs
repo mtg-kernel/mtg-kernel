@@ -22350,19 +22350,29 @@ fn r18a_returner_v1(
 /// casts Misdirection aimed at Reanimate, paid with mana, and changes its
 /// target to that Sprite. Plays on until Misdirection has resolved,
 /// Reanimate on top again aimed at the Sprite.
+///
+/// Round 20a of PR #1173 (rulings 2005-2017, review of 504207bea, finding
+/// 1): that second Sprite is the one from setup, which has never moved. In
+/// the Sprite counter's game the counter's own Sprite, which entered from
+/// the stack, is on the remover's battlefield too.
 fn r19d_retarget_v1(
     game: &mut GameState,
     remover: PlayerId,
     (reanimate, spare): (ObjectId, ObjectId),
 ) {
-    let mine: Vec<ObjectId> = game.players[remover.index()]
+    let setup: &GameState = game;
+    let len = setup.engine.event_history.len();
+    let mine: Vec<ObjectId> = setup.players[remover.index()]
         .battlefield
         .iter()
         .copied()
-        .filter(|&object| game.objects.get(object).name == "Spellstutter Sprite")
+        .filter(|&object| {
+            setup.objects.get(object).name == "Spellstutter Sprite"
+                && r9e_moves_v1(setup, object, 0..len).is_empty()
+        })
         .collect();
     let &[faerie] = mine.as_slice() else {
-        panic!("the remover's one Sprite on its battlefield: {mine:?}")
+        panic!("the remover's one unmoved Sprite on its battlefield: {mine:?}")
     };
     let bolt = put(game, remover, "Lightning Bolt", Zone::Hand);
     add_mana_v1(game, remover, &[(ManaColor::R, 1)]);
@@ -22527,19 +22537,73 @@ fn r19d_grave_v1(game: &GameState, cast: usize) -> (ObjectId, u32) {
     (receipt.spell, receipt.stack_zone_change_count)
 }
 
+/// Round 20a of PR #1173 (rulings 2005-2017): a `Targeted` row's target,
+/// its stack or battlefield generation and its controller, or a crime's
+/// player, read by the stack identity the row names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R20MarkV1 {
+    Aim(ObjectId, u32, PlayerId),
+    Crime(PlayerId),
+}
+
+/// Round 20a: the rows in `range` naming the stack identity `identity`,
+/// its `Targeted` rows and crimes, in history order. The writer logs an
+/// announcement's target rows, then its crime, then for a cast its
+/// publication (`engine::log_final_targeting_events`; a retarget the same
+/// rows without a publication).
+fn r20_marks_v1(
+    game: &GameState,
+    identity: crate::ids::StackItemId,
+    range: std::ops::Range<usize>,
+) -> Vec<(usize, R20MarkV1)> {
+    range
+        .filter_map(|at| match game.engine.event_history.get(at) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if *targeting_stack_item == identity => Some((
+                at,
+                R20MarkV1::Aim(*target, *target_zone_change_count, *targeting_controller),
+            )),
+            Some(CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            }) if *targeting_stack_item == identity => Some((at, R20MarkV1::Crime(*player))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Round 20a: `state` with the history row at `from` moved to the place
+/// `to` (`to < from`), the rows from `to` one place later. Undone by
+/// `with_history_row_moved_v1(state, to, from)`.
+fn with_history_row_raised_v1(state: &GameState, from: usize, to: usize) -> GameState {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let row = history.remove(from);
+    history.insert(to, row).unwrap();
+    altered
+}
+
 /// Round 19d: the rows of the remover's Commandeer between the other
 /// player's Shallow Grave cast at `from` and the Sprite's return at `to`,
 /// by position: its one published cast by `remover` there, its `SpellCast`
-/// next, its `Targeted` row naming the Shallow Grave `grave` at its stack
-/// generation `generation` under `remover`, and its one move, off the stack
-/// into its owner's graveyard, in that order. Returns the cast, that target
-/// row and that move.
+/// next, and its one move, off the stack into its owner's graveyard. Round
+/// 20a of PR #1173 (rulings 2005-2017, review of 504207bea, finding 1): its
+/// announcement as the writer logs it, just before that publication: its
+/// one `Targeted` row naming the Shallow Grave `grave` at its stack
+/// generation `generation`, by the Commandeer's own cast identity and under
+/// `remover`, then its crime under `remover` (aimed at the other player's
+/// spell), and no other row naming that identity there. Returns the cast,
+/// that target row, that crime and that move.
 fn r19d_commandeer_rows_v1(
     game: &GameState,
     remover: PlayerId,
     (grave, generation): (ObjectId, u32),
     [from, to]: [usize; 2],
-) -> [usize; 3] {
+) -> [usize; 4] {
     let history = &game.engine.event_history;
     let casts: Vec<(usize, ObjectId)> = (from + 1..to)
         .filter_map(|at| match history.get(at) {
@@ -22571,17 +22635,19 @@ fn r19d_commandeer_rows_v1(
             ..
         }) if *controller_before == remover
     ));
-    let targeted = targeted_after_v1(game, cast, grave);
-    assert!(matches!(
-        history.get(targeted),
-        Some(CommittedEvent::Targeted {
-            target_zone_change_count,
-            targeting_controller,
-            ..
-        }) if *target_zone_change_count == generation && *targeting_controller == remover
-    ));
-    assert!(cast + 1 < targeted && targeted < left);
-    [cast, targeted, left]
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast) else {
+        unreachable!("the Commandeer's published cast")
+    };
+    assert_eq!(
+        r20_marks_v1(game, receipt.stack_item_id, from + 1..to),
+        [
+            (cast - 2, R20MarkV1::Aim(grave, generation, remover)),
+            (cast - 1, R20MarkV1::Crime(remover)),
+        ],
+        "the Commandeer's target row and crime just before its publication"
+    );
+    assert!(cast + 1 < left);
+    [cast, cast - 2, cast - 1, left]
 }
 
 /// Round 19c of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
@@ -27426,6 +27492,15 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   Misdirection's published cast replaced by an unrelated row, its target
 ///   row naming Reanimate's next stack generation or Brainstorm, or the
 ///   Sprite's death moved after Misdirection's departure.
+/// - Round 20a (rulings 2005-2017, review of 504207bea, finding 1): each
+///   announcement as the writer logs it, its target rows and crime just
+///   before its publication (`r20_marks_v1`): the Commandeer's target row
+///   and crime, Misdirection's target row, Reanimate's crime for the spare
+///   Sprite and nothing for its new target, and the Bolt's target row naming
+///   the returning Sprite, the one from setup (`r19d_retarget_v1`). Refused
+///   too with the Commandeer's or Misdirection's target row moved after its
+///   publication, Misdirection's moved before the Bolt's announcement, or
+///   the Commandeer's crime under the actor; each undone again, held.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -27676,7 +27751,7 @@ fn counter_response_verdicts_v1(
                 // Round 19d: the Commandeer's cast, `SpellCast` and departure
                 // between the Shallow Grave's cast and the Sprite's entry.
                 R18aReturnV1::CommandeeredGrave => {
-                    let [commandeer_cast, _, commandeer_left] = r19d_commandeer_rows_v1(
+                    let [commandeer_cast, _, _, commandeer_left] = r19d_commandeer_rows_v1(
                         &game,
                         opponent,
                         r19d_grave_v1(&game, returner_cast),
@@ -27701,6 +27776,28 @@ fn counter_response_verdicts_v1(
                         &game,
                         (opponent, "Lightning Bolt"),
                         [returner_cast, faerie_entry],
+                    );
+                    // Round 20a (rulings 2005-2017): the Bolt's one target
+                    // row, just before its publication, names the second
+                    // Sprite that returns, by the Bolt's own identity and
+                    // under the remover; no crime, the Sprite being its own.
+                    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt: bolt }) =
+                        history.get(bolt_cast)
+                    else {
+                        unreachable!("the Bolt's published cast")
+                    };
+                    let Some(CommittedEvent::ZoneChange { object: faerie, .. }) =
+                        history.get(faerie_entry)
+                    else {
+                        unreachable!("the second Sprite's entry")
+                    };
+                    assert!(
+                        matches!(
+                            r20_marks_v1(&game, bolt.stack_item_id, returner_cast..faerie_entry)[..],
+                            [(at, R20MarkV1::Aim(target, _, controller))]
+                                if at + 1 == bolt_cast && target == *faerie && controller == opponent
+                        ),
+                        "the Bolt aimed at the returning Sprite just before its publication"
                     );
                     let [misdirection_cast, misdirection_left] = r19d_spell_rows_v1(
                         &game,
@@ -27910,9 +28007,32 @@ fn counter_response_verdicts_v1(
         })
     };
     let commandeer_unfinished: EditFnV1<'_> =
-        &|state| with_history_row_moved_v1(state, commandeer_rows()[2], first);
+        &|state| with_history_row_moved_v1(state, commandeer_rows()[3], first);
+    // Round 20a (rulings 2005-2017, review of 504207bea, finding 1): the
+    // Commandeer's target row moved after its publication, out of its
+    // announcement, or its crime under the actor; each undone again.
+    let commandeer_aim_late: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, commandeer_rows()[1], commandeer_rows()[0] + 1);
+    let commandeer_aim_back: EditFnV1<'_> = &|state| {
+        let [cast, aim, ..] = commandeer_rows();
+        with_history_row_raised_v1(&commandeer_aim_late(state), cast + 1, aim)
+    };
+    let commandeer_crime_actor: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, commandeer_rows()[2], |row| {
+            row["CrimeCommitted"]["player"] = serde_json::json!(actor);
+        })
+    };
+    let commandeer_crime_back: EditFnV1<'_> = &|state| {
+        with_history_row_v1(
+            &commandeer_crime_actor(state),
+            commandeer_rows()[2],
+            |row| {
+                row["CrimeCommitted"]["player"] = serde_json::json!(opponent);
+            },
+        )
+    };
     // Round 19d: Misdirection's cast, its target row and its departure, and
-    // the retargeted Sprite's death.
+    // the retargeted Sprite's death. Round 20a: and the Bolt's cast.
     let retarget = match removal {
         R15lRemovalV1::ReturnedSprite(R18aReturnV1::RetargetedReanimate) => {
             let history = &game.engine.event_history;
@@ -27929,12 +28049,44 @@ fn counter_response_verdicts_v1(
                 (opponent, "Misdirection"),
                 [returner_rows()[0], first],
             );
-            let targeted = targeted_after_v1(&game, cast, receipt.spell);
+            let [bolt_cast, _] = r19d_spell_rows_v1(
+                &game,
+                (opponent, "Lightning Bolt"),
+                [returner_rows()[0], first],
+            );
+            let Some(CommittedEvent::PublishedCastIdentityV1 {
+                receipt: misdirection,
+            }) = history.get(cast)
+            else {
+                unreachable!("Misdirection's published cast")
+            };
+            // Round 20a: Misdirection's one target row, naming Reanimate's
+            // stack incarnation by Misdirection's own identity and under the
+            // remover, just before its publication; no crime, Reanimate
+            // being the remover's own.
+            assert_eq!(
+                r20_marks_v1(&game, misdirection.stack_item_id, returner_rows()[0]..first),
+                [(
+                    cast - 1,
+                    R20MarkV1::Aim(receipt.spell, receipt.stack_zone_change_count, opponent)
+                )],
+                "Misdirection's target row just before its publication"
+            );
+            // Reanimate's own announcement: no target row for its graveyard
+            // target, the other player's spare Sprite, but its crime, just
+            // before its publication. Its new graveyard target, the
+            // remover's own Sprite, writes neither.
+            assert_eq!(
+                r20_marks_v1(&game, receipt.stack_item_id, returner_rows()[0] - 1..first),
+                [(returner_rows()[0] - 1, R20MarkV1::Crime(opponent))],
+                "Reanimate's crime just before its publication, and nothing on its retarget"
+            );
+            let targeted = cast - 1;
             let [died] = r9e_moves_v1(&game, *faerie, returner_rows()[0]..first)[..] else {
                 panic!("the second Sprite died once before its return")
             };
-            assert!(cast < targeted && targeted < left && died < cast);
-            Some([cast, targeted, left, died])
+            assert!(died < targeted && cast < left && bolt_cast < died);
+            Some([cast, targeted, left, died, bolt_cast])
         }
         _ => None,
     };
@@ -27955,6 +28107,20 @@ fn counter_response_verdicts_v1(
     };
     let retarget_late_death: EditFnV1<'_> =
         &|state| with_history_row_moved_v1(state, retarget_rows()[3], retarget_rows()[2]);
+    // Round 20a: Misdirection's target row moved after its publication, or
+    // before the Bolt's announcement, each out of its own; each undone again.
+    let retarget_aim_late: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, retarget_rows()[1], retarget_rows()[0] + 1);
+    let retarget_aim_late_back: EditFnV1<'_> = &|state| {
+        let [cast, aim, ..] = retarget_rows();
+        with_history_row_raised_v1(&retarget_aim_late(state), cast + 1, aim)
+    };
+    let retarget_aim_early: EditFnV1<'_> =
+        &|state| with_history_row_raised_v1(state, retarget_rows()[1], retarget_rows()[4] - 1);
+    let retarget_aim_early_back: EditFnV1<'_> = &|state| {
+        let [_, aim, _, _, bolt_cast] = retarget_rows();
+        with_history_row_moved_v1(&retarget_aim_early(state), bolt_cast - 1, aim)
+    };
     // Round 19c (rulings 1938-1947): the answer's cast and its resolution,
     // and the answered Aura's cleanup departure.
     let answer = match removal {
@@ -28005,6 +28171,8 @@ fn counter_response_verdicts_v1(
         ),
         ("the counter's target row with the identity zero", unissued),
     ];
+    // Round 20a (rulings 2005-2017): each new edit and its undoing, held.
+    let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
     let other_cast_controller: EditFnV1<'_> = &|state| {
         with_history_row_v1(state, bind, |row| {
             row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
@@ -28268,6 +28436,26 @@ fn counter_response_verdicts_v1(
                                      entry",
                                     commandeer_unfinished,
                                 ),
+                                // Round 20a (rulings 2005-2017): out of its
+                                // announcement, or a conflicting crime.
+                                (
+                                    "the Commandeer's target row moved after its publication",
+                                    commandeer_aim_late,
+                                ),
+                                (
+                                    "the Commandeer's crime under the actor",
+                                    commandeer_crime_actor,
+                                ),
+                            ]);
+                            restorations.extend([
+                                (
+                                    "the Commandeer's target row moved after its publication",
+                                    commandeer_aim_back,
+                                ),
+                                (
+                                    "the Commandeer's crime under the actor",
+                                    commandeer_crime_back,
+                                ),
                             ]);
                         }
                         if matches!(
@@ -28302,6 +28490,28 @@ fn counter_response_verdicts_v1(
                                     "the second Sprite's death moved after Misdirection's \
                                      departure",
                                     retarget_late_death,
+                                ),
+                                // Round 20a (rulings 2005-2017): out of its
+                                // announcement, either way.
+                                (
+                                    "Misdirection's target row moved after its publication",
+                                    retarget_aim_late,
+                                ),
+                                (
+                                    "Misdirection's target row moved before the Bolt's \
+                                     announcement",
+                                    retarget_aim_early,
+                                ),
+                            ]);
+                            restorations.extend([
+                                (
+                                    "Misdirection's target row moved after its publication",
+                                    retarget_aim_late_back,
+                                ),
+                                (
+                                    "Misdirection's target row moved before the Bolt's \
+                                     announcement",
+                                    retarget_aim_early_back,
                                 ),
                             ]);
                         }
@@ -28390,6 +28600,17 @@ fn counter_response_verdicts_v1(
             &restored,
             false,
         );
+    }
+    for (row, restore) in restorations {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
     }
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
