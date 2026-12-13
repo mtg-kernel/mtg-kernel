@@ -3813,6 +3813,30 @@ fn second_etali_cast_possible_v1(
             == Some((Zone::Exile, next.origin_zone_change_count))
 }
 
+/// A later incarnation of the printed Aegis can be under several copies.
+/// Recover its bottom printing only for the old loan or its entry model.
+/// The earlier incarnation can also have acquired the name by copying.
+fn earlier_aegis_v1(state: &GameState, link: ObjectLinkV4, aegis: u16) -> bool {
+    if link_could_have_card_def(state, link, aegis) {
+        return true;
+    }
+    let Some(live) = state.objects.try_get(link.object) else {
+        return false;
+    };
+    !live.v4.is_token
+        && live.zone_change_count > link.zone_change_count
+        && physical_printing_v1(state, link.object).is_none()
+        && crate::standard_cards_v1::stacked_printing_after_exile(
+            state,
+            ObjectLinkV4 {
+                object: link.object,
+                zone_change_count: live.zone_change_count,
+            },
+            link.zone_change_count,
+        ) == Some(aegis)
+        && entering_definition_v1(state, link).is_none_or(|printed| printed == aegis)
+}
+
 /// A cast Metamorph need not name its model. A later change on another
 /// permanent is not evidence that it could supply the earlier Aegis.
 fn aegis_model_at_entry_v1(
@@ -3829,7 +3853,7 @@ fn aegis_model_at_entry_v1(
         object,
         zone_change_count,
     };
-    if !link_could_have_card_def(state, link, aegis) {
+    if !earlier_aegis_v1(state, link, aegis) {
         return false;
     }
     let history = &state.engine.event_history;
@@ -4237,14 +4261,14 @@ fn aegis_borrow_at_v1(
         let (Zone::Battlefield, generation) = zone_and_zcc_before(state, object, at)? else {
             return None;
         };
-        (object != donor.object
-            && required
-                .is_none_or(|link| link.object == object && link.zone_change_count == generation)
-            && incarnation_had_card_def_v1(state, object, generation, equipment))
-        .then_some(ObjectLinkV4 {
+        let link = ObjectLinkV4 {
             object,
             zone_change_count: generation,
-        })
+        };
+        (object != donor.object
+            && required.is_none_or(|matched| matched == link)
+            && earlier_aegis_v1(state, link, equipment))
+        .then_some(link)
     };
     let history = &state.engine.event_history[..at];
     if face != 0
