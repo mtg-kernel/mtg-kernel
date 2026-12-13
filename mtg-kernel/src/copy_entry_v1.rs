@@ -6539,6 +6539,56 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
+fn spell_copy_creation_v1(state: &GameState, identity: StackItemId) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .find_map(|(created, row)| match row {
+            CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                if *stack_item_id == identity =>
+            {
+                Some(created)
+            }
+            _ => None,
+        })
+}
+
+/// A spell copy announces targets after its own creation. Its object
+/// retains the source snapshot even after it ceases to exist.
+fn ended_spell_copy_v1(state: &GameState, created: usize, before: usize) -> Option<(u16, usize)> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::SpellCopyCreatedV1 {
+        copy,
+        stack_item_id,
+        origin,
+    } = history.get(created)?
+    else {
+        return None;
+    };
+    let spell = state.objects.try_get(*copy)?;
+    if stack_item_id.0 == 0
+        || stack_item_id.0 > state.engine.next_stack_item_id
+        || spell.spell_copy_origin != Some(*origin)
+        || spell.card_def != origin.parent_card_def
+    {
+        return None;
+    }
+    for i in created + 1..before {
+        let Some(CommittedEvent::SpellCopyCeasedV1 {
+            copy: object,
+            stack_item_id: id,
+        }) = history.get(i)
+        else {
+            continue;
+        };
+        if object == copy || id == stack_item_id {
+            return (object == copy && id == stack_item_id).then_some((spell.card_def, i));
+        }
+    }
+    None
+}
+
 /// The zone rewind preserves incarnations through phasing. Presence
 /// during the loss is a separate question. A target can identify a
 /// possible phase-out, but the history has no row for its resolution.
@@ -6602,6 +6652,19 @@ fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -
                     == Some((Zone::Stack, receipt.stack_zone_change_count))
                 && last_target_before_v1(state, *targeting_stack_item, left)
                     == Some((link.object, link.zone_change_count))
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some(created) = spell_copy_creation_v1(state, *targeting_stack_item) {
+            if created < i
+                && ended_spell_copy_v1(state, created, at).is_some_and(|(def, left)| {
+                    Some(def) == card_id_by_name("Vision Charm")
+                        && i < left
+                        && last_target_before_v1(state, *targeting_stack_item, left)
+                            == Some((link.object, link.zone_change_count))
+                })
             {
                 return true;
             }
@@ -6757,6 +6820,11 @@ fn bloodletter_aura_at_v1(
 fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
     use crate::cast_identity_v1::PublicIdentityV1;
     let history = &state.engine.event_history;
+    let transfers = |def: u16| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|card| matches!(card.name, "Dominate" | "Blue Sun's Twilight"))
+    };
     let start = history[..at]
         .iter()
         .rposition(is_step_boundary)
@@ -6798,8 +6866,19 @@ fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: u
                     return true;
                 }
                 return matches!(receipt.public_identity, PublicIdentityV1::Known { card_def }
-                if CARD_DEFS.get(usize::from(card_def)).is_some_and(|def|
-                    matches!(def.name, "Dominate" | "Blue Sun's Twilight")));
+                    if transfers(card_def));
+            }
+            if let Some(created) = spell_copy_creation_v1(state, *id) {
+                return created < i
+                    && ended_spell_copy_v1(state, created, history.len()).is_some_and(
+                        |(def, left)| {
+                            transfers(def)
+                                && left > at
+                                && left > i
+                                && last_target_before_v1(state, *id, left)
+                                    == Some((host.object, host.zone_change_count))
+                        },
+                    );
             }
             let paired = history.of_kinds_v2(&[EventKindV1::Targeted]).any(|(_, row)| {
             matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
@@ -7140,19 +7219,32 @@ fn black_sun_at_loss_v1(
             _ => false,
         })
         .unwrap_or(0);
+    let present = |departure| {
+        zone_and_zcc_before(state, host.object, departure)
+            == Some((Zone::Battlefield, host.zone_change_count))
+    };
     let possible = history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .skip_while(|(i, _)| *i < begin)
         .take_while(|(i, _)| *i < at)
         .any(|(i, row)| {
-            let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
-                return false;
+            let receipt = match row {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt,
+                CommittedEvent::SpellCopyCreatedV1 { origin, .. }
+                    if origin.parent_card_def == sun =>
+                {
+                    return ended_spell_copy_v1(state, i, at)
+                        .is_some_and(|(_, left)| present(left));
+                }
+                _ => return false,
             };
-            if i < begin
-                || !state.objects.try_get(receipt.spell).is_some_and(|live| {
-                    crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
-                        == Ok(Some(sun))
-                })
-            {
+            if !state.objects.try_get(receipt.spell).is_some_and(|live| {
+                crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                    == Ok(Some(sun))
+            }) {
                 return false;
             }
             let left = history[i + 1..at].iter().position(|event| match event {
@@ -7166,10 +7258,7 @@ fn black_sun_at_loss_v1(
                 }
                 _ => false,
             });
-            left.is_some_and(|offset| {
-                zone_and_zcc_before(state, host.object, i + 1 + offset)
-                    == Some((Zone::Battlefield, host.zone_change_count))
-            })
+            left.is_some_and(|offset| present(i + 1 + offset))
         });
     (!possible).then_some(false)
 }

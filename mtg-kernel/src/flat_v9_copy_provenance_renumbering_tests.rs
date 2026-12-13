@@ -32448,6 +32448,111 @@ fn flat_v9_round21j_popular_day_of_black_sun_below_bloodletters_mana_value() {
     r21j_regeneration_v1(false);
 }
 
+/// Only the copy can affect this incarnation. The physical Day has
+/// already gone to the graveyard when Shallow Grave returns the host.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r21u_copied_day_v1(early: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Bloodletter of Aclazotz", Zone::Graveyard);
+    let hollow = put(&mut game, actor, "Yavimaya Hollow", Zone::Battlefield);
+    let chandra = put(
+        &mut game,
+        actor,
+        "Chandra, Hope's Beacon",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, chandra, 5);
+    let sun = put(&mut game, actor, "Day of Black Sun", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 2), (ManaColor::C, 4)]);
+    cast_v1(&mut game, sun, &[]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::ChooseEffectOption { .. } | Decision::ChooseFullRangeCastXValueV59 { .. }
+    ));
+    act_v1(&mut game, Action::ChooseEffectOption(4));
+    let at_copy = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.is_copy
+                    && item.v4.x_value == 4
+                    && state
+                        .objects
+                        .get(item.source)
+                        .spell_copy_origin
+                        .is_some_and(|origin| origin.parent == sun)
+            })
+    };
+    run_until_v1(&mut game, at_copy, |_, _| None);
+    let copy = game.stack.last().unwrap().source;
+    let counter = put(&mut game, actor, "Counterspell", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 2)]);
+    cast_v1(&mut game, counter, &[Target::Object(sun)]);
+    run_until_v1(&mut game, at_copy, |_, _| None);
+    assert_eq!(game.objects.get(sun).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(host).zone, Zone::Graveyard);
+    if !early {
+        settle_choosing_v1(&mut game, None);
+    }
+    let grave = put(&mut game, actor, "Shallow Grave", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, grave, &[]);
+    if early {
+        run_until_v1(&mut game, at_copy, |_, _| None);
+        assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+        activate_v1(&mut game, hollow, 0, &[Target::Object(host)]);
+    }
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(
+        crate::popular_w07_v1::removal_timestamp(&game, host).is_some(),
+        early
+    );
+    let history = &game.engine.event_history;
+    let left = history
+        .iter()
+        .position(|row| {
+            matches!(row,
+                CommittedEvent::SpellCopyCeasedV1 { copy: object, .. } if *object == copy
+            )
+        })
+        .expect("the virtual Day ceased");
+    let entered = history.iter().position(|row| matches!(row,
+        CommittedEvent::ZoneChange { object, from: Zone::Graveyard, to: Zone::Battlefield, .. }
+            if *object == host
+    )).expect("the Bloodletter entered from the graveyard");
+    assert_eq!(entered < left, early);
+    let game = r21e_response_v1(game);
+    let expected = if early { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "Day copy", &copied, loss, expected, true);
+    let gone = copied.and_then(|state| r12a_cast_down_v1(&state, actor, host));
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Day copy after departure",
+        &gone,
+        loss,
+        expected,
+        !early,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21u_popular_chandras_day_suppresses_returned_bloodletter() {
+    r21u_copied_day_v1(true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21u_popular_bloodletter_returned_after_chandras_day() {
+    r21u_copied_day_v1(false);
+}
+
 /// Enter the turn through an upkeep, so an entry at the start of
 /// history cannot explain this Wasp's sting. The original Wasp leaves
 /// by the legend rule. The token alone can remove abilities here.
@@ -32868,6 +32973,222 @@ fn flat_v9_round21o_eternal_vision_charm_phases_dress_down() {
 #[test]
 fn flat_v9_round21o_eternal_vision_charm_after_reanimate() {
     r21o_charm_v1(R21oPhasedV1::Later);
+}
+
+/// Choose by target from Lutri's keep-first menu and verify that the
+/// resulting spell has its own announcement and departure.
+fn r21t_lutri_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    lutri: ObjectId,
+    parent: ObjectId,
+    initial: ObjectId,
+    target: ObjectId,
+) {
+    let original = game.stack.last().expect("spell to copy").v4.stack_item_id;
+    cast_v1(game, lutri, &[]);
+    run_until_v1(game, idle_v1, |state, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(parent)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(parent)))
+        }
+        Decision::ChooseEffectOption { option_count, .. } => {
+            let spell = state
+                .stack
+                .iter()
+                .find(|item| item.source == parent)
+                .unwrap();
+            let legal = engine::copy_snapshot_replacement_targets(state, spell, actor, &[])
+                .expect("Lutri can copy the spell");
+            let options: Vec<_> = std::iter::once(Target::Object(initial))
+                .chain(
+                    legal
+                        .into_iter()
+                        .filter(|item| *item != Target::Object(initial)),
+                )
+                .collect();
+            assert_eq!(options.len(), usize::from(*option_count));
+            let chosen = options
+                .iter()
+                .position(|item| *item == Target::Object(target))
+                .unwrap();
+            Some(Action::ChooseEffectOption(u16::try_from(chosen).unwrap()))
+        }
+        _ => None,
+    });
+    let history = &game.engine.event_history;
+    let (start, copy, id) = history
+        .iter()
+        .enumerate()
+        .find_map(|(at, row)| match row {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            } if origin.parent == parent => Some((at, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("Lutri made the copy");
+    assert_ne!(id, original);
+    assert_eq!(casts_of_v1(game, copy, start), 0);
+    let left = (start + 1..history.len())
+        .find(|&i| {
+            matches!(
+                history.get(i),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: object, stack_item_id })
+                    if *object == copy && *stack_item_id == id
+            )
+        })
+        .expect("the copy ceased");
+    assert!((start + 1..left).any(|i| matches!(
+        history.get(i),
+        Some(CommittedEvent::Targeted { targeting_stack_item, target: aimed, .. })
+            if *targeting_stack_item == id && *aimed == target
+    )));
+}
+
+/// Lutri can choose a different artifact for the copy. Only the original
+/// spell has a cast receipt, and it is always aimed at the Lattice.
+fn r21s_lutri_charm_v1(change: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    let charm = put(&mut game, actor, "Vision Charm", Zone::Hand);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 4)]);
+    cast_v1(&mut game, charm, &[]);
+    run_until_v1(
+        &mut game,
+        |_, d| matches!(d, Decision::CastSpellOrPass { .. }),
+        |_, d| match d {
+            Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
+            Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(lattice))),
+            _ => None,
+        },
+    );
+    let target = if change { host } else { lattice };
+    r21t_lutri_v1(&mut game, actor, lutri, charm, lattice, target);
+    assert!(crate::state::object_is_phased_out(&game, lattice));
+    assert_eq!(crate::state::object_is_phased_out(&game, host), change);
+    let game = r21e_response_v1(game);
+    let expected = if change { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "Lutri copy", &copied, loss, expected, !change);
+    let back = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            r21k_first_main_v1(state, actor);
+            assert_eq!(state.objects.get(lattice).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(host).zone, Zone::Battlefield);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Lutri copy after untap",
+        &back,
+        loss,
+        expected,
+        !change,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21s_eternal_lutri_phases_bloodletter() {
+    r21s_lutri_charm_v1(true);
+}
+
+#[test]
+fn flat_v9_round21s_eternal_lutri_keeps_unrelated_lattice() {
+    r21s_lutri_charm_v1(false);
+}
+
+/// The original never targeted Bloodletter. Only Lutri's copy can
+/// explain the change of control after the opponent lost two life.
+fn r21t_dominate_v1(take: bool, ordered: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    if ordered {
+        game.engine.runtime_rules = crate::engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+    }
+    assert_eq!(crate::graveyard_order_v1::enabled(&game), ordered);
+    let host = put(
+        &mut game,
+        actor.opponent(),
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let game = r21e_response_v1(game);
+    let (loss, paid) = r20k_loss_and_token_v1(&game, 2);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "before Dominate", &copied, loss, 2, true);
+    let after = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            let other = put(state, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
+            let dominate = put(state, actor, "Dominate", Zone::Hand);
+            let lutri = put(state, actor, "Lutri, the Spellchaser", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+            cast_v1(state, dominate, &[Target::Object(other)]);
+            let x = engine::object_mana_value(state, host);
+            assert_eq!(x, 4);
+            let option = x - engine::object_mana_value(state, other);
+            assert!(
+                matches!(next_v1(state), Decision::ChooseEffectOption { option_count, .. }
+                if option < option_count)
+            );
+            act_v1(state, Action::ChooseEffectOption(option));
+            assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.stack.last().unwrap().v4.x_value, x);
+            add_mana_v1(state, actor, &[(ManaColor::U, 3)]);
+            let target = if take { host } else { other };
+            r21t_lutri_v1(state, actor, lutri, dominate, other, target);
+            assert_eq!(state.objects.get(other).controller, actor);
+            assert_eq!(state.objects.get(host).controller == actor, take);
+            let link = live_link_v1(state, host);
+            assert_eq!(
+                state.engine.event_history.iter().any(|row| matches!(row,
+                    CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
+                        if *permanent == link && *controller == actor
+                )),
+                ordered && take
+            );
+            Ok(())
+        })
+    });
+    let definite = ordered || !take;
+    r20k_loss_checks_v1(&mut wrong, "after Dominate", &after, loss, 2, definite);
+    let gone = after.and_then(|state| r12a_cast_down_v1(&state, actor, host));
+    r20k_loss_checks_v1(&mut wrong, "after departure", &gone, loss, 2, definite);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21t_eternal_lutri_takes_bloodletter_after_reanimate() {
+    r21t_dominate_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round21t_eternal_lutri_takes_another_after_reanimate() {
+    r21t_dominate_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round21t_eternal_ordered_lutri_takes_bloodletter_after_reanimate() {
+    r21t_dominate_v1(true, true);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
