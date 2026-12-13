@@ -44675,11 +44675,13 @@ enum LinkedRemovalV1 {
     JourneyFirst,
     AegisFirst,
     AegisInResponse,
+    Priest,
+    SolitudeThenKarn,
 }
 
-/// Both entry triggers have a target, and both cards come straight
-/// back. Aegis returns its own card during the Equipment's departure.
-fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1) {
+/// Both entry triggers choose targets before either card leaves. Keep
+/// the two sources separate even after the linked records are gone.
+fn simultaneous_aegis_exiles_v1(borrow_golem: bool, order: LinkedRemovalV1) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -44688,7 +44690,13 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1)
     let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
     let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
-    let journey = put(&mut game, other, "Journey to Nowhere", Zone::Hand);
+    let solitude = matches!(order, LinkedRemovalV1::SolitudeThenKarn);
+    let name = if solitude {
+        "Solitude"
+    } else {
+        "Journey to Nowhere"
+    };
+    let second_source = put(&mut game, other, name, Zone::Hand);
     let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
     let (borrow, taken) = if borrow_golem {
         (golem, enforcer)
@@ -44699,22 +44707,29 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1)
     cast_v1(&mut game, show, &[]);
     run_until_v1(&mut game, idle_v1, |_, decision| match decision {
         Decision::ChooseEffectTargets { source, player, .. } if *source == show => {
-            let card = if *player == actor { aegis } else { journey };
+            let card = if *player == actor {
+                aegis
+            } else {
+                second_source
+            };
             Some(Action::ChooseEffectTarget(Target::Object(card)))
         }
         Decision::ChooseTargets { spell, .. } if *spell == aegis => {
             Some(Action::ChooseTarget(Target::Object(borrow)))
         }
-        Decision::ChooseTargets { spell, .. } if *spell == journey => {
+        Decision::ChooseTargets { spell, .. } if *spell == second_source => {
             Some(Action::ChooseTarget(Target::Object(taken)))
         }
         _ => None,
     });
-    for (card, source) in [(borrow, aegis), (taken, journey)] {
+    for (card, source) in [
+        (borrow, Some(aegis)),
+        (taken, (!solitude).then_some(second_source)),
+    ] {
         assert_eq!(game.objects.get(card).zone, Zone::Exile);
         assert_eq!(
             game.objects.get(card).v4.exiled_by,
-            Some(live_link_v1(&game, source))
+            source.map(|id| live_link_v1(&game, id))
         );
     }
     move_aegis_v1(&mut game, aegis, host);
@@ -44722,8 +44737,51 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1)
     let mut copied = reanimated_v1(&game, actor, donor).unwrap();
     golem_recipient_v1(&copied, donor, false);
     match order {
+        LinkedRemovalV1::SolitudeThenKarn => {
+            assert!(!borrow_golem);
+            disenchant_aegis_v1(&mut copied, actor, aegis);
+            assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
+            assert_eq!(copied.objects.get(taken).zone, Zone::Exile);
+            check_other_donor_v1(&copied, model, host);
+            retrieve_exile_with_karn_v1(&mut copied, taken);
+            check_other_donor_v1(&copied, model, host);
+            return;
+        }
+        LinkedRemovalV1::Priest => {
+            let priest = put(&mut copied, actor, "Containment Priest", Zone::Hand);
+            add_mana_v1(&mut copied, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut copied, priest, &[]);
+            settle_choosing_v1(&mut copied, None);
+            assert_eq!(copied.objects.get(priest).zone, Zone::Battlefield);
+            let before = copied.engine.event_history.len();
+            for (piece, card) in [(aegis, borrow), (second_source, taken)] {
+                let generation = copied.objects.get(card).zone_change_count;
+                disenchant_aegis_v1(&mut copied, actor, piece);
+                let live = copied.objects.get(card);
+                assert_eq!(live.zone, Zone::Exile);
+                assert_eq!(live.zone_change_count, generation + 1);
+                assert!(copied.engine.event_history[before..]
+                    .iter()
+                    .any(|row| matches!(row,
+                        CommittedEvent::ZoneChange {
+                            object, from: Zone::Exile, to: Zone::Exile, ..
+                        } if *object == card
+                    )));
+            }
+            let check = |state: &GameState| {
+                if borrow_golem {
+                    assert_relabeled_game_holds_v1("new exile", actor, state);
+                } else {
+                    check_other_donor_v1(state, model, host);
+                }
+            };
+            check(&copied);
+            r9b_bolted_v1(&mut copied, actor, priest).unwrap();
+            check(&copied);
+            return;
+        }
         LinkedRemovalV1::JourneyFirst => {
-            disenchant_aegis_v1(&mut copied, actor, journey);
+            disenchant_aegis_v1(&mut copied, actor, second_source);
             assert_eq!(copied.objects.get(taken).zone, Zone::Battlefield);
             assert_eq!(copied.objects.get(borrow).zone, Zone::Exile);
             assert_eq!(
@@ -44738,13 +44796,13 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1)
             assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
             assert_eq!(copied.objects.get(taken).zone, Zone::Exile);
             assert_relabeled_game_holds_v1("Aegis left first", actor, &copied);
-            disenchant_aegis_v1(&mut copied, actor, journey);
+            disenchant_aegis_v1(&mut copied, actor, second_source);
         }
         LinkedRemovalV1::AegisInResponse => {
             let first = put(&mut copied, actor, "Disenchant", Zone::Hand);
             let second = put(&mut copied, actor, "Disenchant", Zone::Hand);
             add_mana_v1(&mut copied, actor, &[(ManaColor::W, 4)]);
-            cast_v1(&mut copied, first, &[Target::Object(journey)]);
+            cast_v1(&mut copied, first, &[Target::Object(second_source)]);
             run_until_v1(
                 &mut copied,
                 |s, d| {
@@ -44783,27 +44841,42 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1)
 
 #[test]
 fn flat_v9_round19ao_eternal_journey_return_precedes_the_aegis_departure() {
-    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::JourneyFirst);
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::JourneyFirst);
 }
 
 #[test]
 fn flat_v9_round19ao_eternal_aegis_return_follows_its_own_departure() {
-    simultaneous_aegis_and_journey_v1(true, LinkedRemovalV1::JourneyFirst);
+    simultaneous_aegis_exiles_v1(true, LinkedRemovalV1::JourneyFirst);
 }
 
 #[test]
 fn flat_v9_round19aq_eternal_journey_returns_its_golem_after_a_later_disenchant() {
-    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::AegisFirst);
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::AegisFirst);
 }
 
 #[test]
 fn flat_v9_round19aq_eternal_journey_returns_its_golem_after_an_earlier_disenchant() {
-    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::AegisInResponse);
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::AegisInResponse);
 }
 
 #[test]
 fn flat_v9_round19aq_eternal_the_aegis_returns_its_golem_with_a_spell_waiting() {
-    simultaneous_aegis_and_journey_v1(true, LinkedRemovalV1::AegisInResponse);
+    simultaneous_aegis_exiles_v1(true, LinkedRemovalV1::AegisInResponse);
+}
+
+#[test]
+fn flat_v9_round19at_eternal_aegis_return_under_containment_priest() {
+    simultaneous_aegis_exiles_v1(true, LinkedRemovalV1::Priest);
+}
+
+#[test]
+fn flat_v9_round19at_eternal_journey_return_under_containment_priest() {
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::Priest);
+}
+
+#[test]
+fn flat_v9_round19at_eternal_karn_after_source_loss_cannot_hide_solitude() {
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::SolitudeThenKarn);
 }
 
 fn aegis_exile_evidence_v1(printing: &str) {
