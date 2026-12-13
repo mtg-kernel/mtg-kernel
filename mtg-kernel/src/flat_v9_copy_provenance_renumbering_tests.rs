@@ -9210,6 +9210,62 @@ fn flat_v9_round15m_eternal_golem_wearing_aegis() {
 }
 
 #[test]
+fn flat_v9_round16g_eternal_nantuko_copies_aegis_definition() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        let original = game.objects.get(golem).card_def;
+        r10_aegis_after_action_v1(&mut game, actor, golem);
+        let model = game.objects.get(golem).card_def;
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+            .expect("equipped Aegis");
+        bestow_nantuko_v1(&mut game, actor, golem);
+        springheart_landfall_v1(&mut game, actor, false);
+        let receipts = token_receipts_v1(&game);
+        let &[(_, token, _)] = receipts.as_slice() else {
+            panic!("one paid Elves token: {receipts:?}");
+        };
+        assert_eq!(game.objects.get(token).card_def, model);
+        assert_eq!(is_prototyped_permanent(&game, golem), prototype);
+        assert!(!is_prototyped_permanent(&game, token));
+        let values = token_receipt_json_v1(&game, token)["values"].clone();
+        assert_eq!(values["card_def"], model);
+        assert!(!values["prototyped"].as_bool().unwrap_or(false));
+        let equipped = reanimated_v1(&game, actor, token);
+        let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(golem).card_def, original);
+                assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                Ok(())
+            })
+        });
+        for (stage, result) in [("equipped", &equipped), ("removed", &removed)] {
+            let label = format!("R16g paid Elves {stage} prototype={prototype}");
+            finished_verdicts_v1(&mut wrong, &label, result, &[]);
+            if let Ok(good) = result {
+                let changed = r12a_prototyped_v1(good, token, true);
+                verdict_v1(&mut wrong, &format!("{label} inherited"), &changed, true);
+                let restored = r12a_prototyped_v1(&changed, token, false);
+                verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            }
+            finished_b21_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
     let (mut game, _, _) = springheart_on_its_insect_v1(actor, false);
