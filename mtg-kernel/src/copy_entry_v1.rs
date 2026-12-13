@@ -10494,6 +10494,15 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 /// published cast or its copy's creation records is either, or cannot be
 /// read. The departure of a spell of another printing, such as a Dark
 /// Ritual, or any other row, is no writer's.
+///
+/// Round 31a (rulings 3062-3075, review of 06fad1f02, finding 1): a
+/// concealed publication (`PublicIdentityV1::Concealed`) is affirmative
+/// evidence, not absent evidence: it is published exactly when the cast
+/// spell is face down (`cast_identity_v1::publish`), and a face-down spell
+/// is neither a Commandeer nor a Misdirection, which have no face-down
+/// cast. Such a departure is no writer's. Only no publication, a missing
+/// object or a publication that fails its check leaves the printing
+/// unread.
 fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
     let history = &state.engine.event_history;
     let writes = |printing: u16| {
@@ -10505,23 +10514,29 @@ fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
             object,
             from: Zone::Stack,
             ..
-        }) => history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .take_while(|(position, _)| *position < exit)
-            .filter_map(|(position, event)| match event {
-                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *object => {
-                    Some((position, receipt))
-                }
-                _ => None,
-            })
-            .last()
-            .and_then(|(position, receipt)| {
-                let owner = state.objects.try_get(*object)?.owner;
-                crate::cast_identity_v1::checked_printing(state, position, receipt, owner)
-                    .ok()
-                    .flatten()
-            })
-            .is_none_or(writes),
+        }) => {
+            let published = history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .take_while(|(position, _)| *position < exit)
+                .filter_map(|(position, event)| match event {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.spell == *object =>
+                    {
+                        Some((position, receipt))
+                    }
+                    _ => None,
+                })
+                .last()
+                .map(|(position, receipt)| {
+                    let owner = state.objects.try_get(*object).ok_or(())?.owner;
+                    crate::cast_identity_v1::checked_printing(state, position, receipt, owner)
+                });
+            match published {
+                Some(Ok(Some(printing))) => writes(printing),
+                Some(Ok(None)) => false,
+                None | Some(Err(())) => true,
+            }
+        }
         Some(CommittedEvent::SpellCopyCeasedV1 {
             copy,
             stack_item_id,
