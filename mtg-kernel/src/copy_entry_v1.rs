@@ -1044,15 +1044,24 @@ fn object_was_link_on_battlefield_prior_to(
     link: ObjectLinkV4,
     at: usize,
 ) -> bool {
+    battlefield_until_v1(state, link, at).is_some()
+}
+
+/// Exclusive end of this battlefield incarnation, capped at the observation.
+/// Phasing leaves this interval intact, as in the movement rewind.
+fn battlefield_until_v1(state: &GameState, link: ObjectLinkV4, at: usize) -> Option<usize> {
+    if at > state.engine.event_history.len() {
+        return None;
+    }
     if zone_and_zcc_before(state, link.object, at)
         == Some((crate::state::Zone::Battlefield, link.zone_change_count))
     {
-        return true;
+        return Some(at);
     }
     state.engine.event_history[..at]
         .iter()
         .enumerate()
-        .any(|(i, ev)| {
+        .position(|(i, ev)| {
             matches!(
                 ev,
                 event::CommittedEvent::ZoneChange {
@@ -6021,8 +6030,10 @@ fn springheart_counter_witnessed_v1(
 
 /// A counter or paid copy names its Nantuko. An Insect usually does not.
 /// Reserve each named outcome's latest available earlier trigger on its
-/// own incarnation, in reverse outcome order. This leaves the largest
-/// possible number of early triggers for the unattributed Insects.
+/// own incarnation, in reverse deadline order. A Bestow host was present
+/// when that Nantuko entered and can leave before a counter resolves.
+/// Its departure shortens the window for that outcome. Reserving as late
+/// as possible leaves the most early triggers for unattributed Insects.
 fn springheart_outcomes_witnessed_v1(
     state: &GameState,
     producer: &AbilitySourceContractV4,
@@ -6032,7 +6043,7 @@ fn springheart_outcomes_witnessed_v1(
     let history = &state.engine.event_history;
     let controller = producer.controller;
     let mut items = std::collections::BTreeSet::new();
-    let mut named: std::collections::BTreeMap<_, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut named: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
     for (i, event) in history.of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1]) {
         let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
             continue;
@@ -6055,23 +6066,37 @@ fn springheart_outcomes_witnessed_v1(
             }
             _ => continue,
         };
+        let deadline = if let Some(host) = source.attached_to {
+            let Some(until) = battlefield_until_v1(state, host, end) else {
+                return false;
+            };
+            until
+        } else {
+            end
+        };
         named
             .entry((source.source, source.zone_change_count))
             .or_default()
-            .push(end);
+            .push((deadline, source.attached_to));
     }
     let mut reserved = vec![0usize; landfalls.len()];
     let possible = |link, i| control.is_none_or(|facts| facts.possible(link, i, controller));
     for (link, mut ends) in named {
-        ends.sort_unstable();
+        ends.sort_unstable_by_key(|&(deadline, _)| deadline);
         let mut available = landfalls.iter().enumerate().rev().filter(|&(_, &i)| {
             zone_and_zcc_at(state, link.0, i) == Some((Zone::Battlefield, link.1))
                 && possible(link, i)
         });
-        for end in ends.into_iter().rev() {
-            let Some((index, _)) = available.find(|&(_, &i)| i < end) else {
+        for (end, host) in ends.into_iter().rev() {
+            let Some((index, &at)) = available.find(|&(_, &i)| i < end) else {
                 return false;
             };
+            if host.is_some_and(|h| {
+                zone_and_zcc_at(state, h.object, at)
+                    != Some((Zone::Battlefield, h.zone_change_count))
+            }) {
+                return false;
+            }
             reserved[index] += 1;
         }
     }
