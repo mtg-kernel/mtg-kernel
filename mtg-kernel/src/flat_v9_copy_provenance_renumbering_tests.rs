@@ -33116,6 +33116,49 @@ fn flat_v9_round21s_eternal_lutri_keeps_unrelated_lattice() {
     r21s_lutri_charm_v1(false);
 }
 
+/// The physical spell takes the Elves. Its copy can take a second
+/// creature of mana value four or keep the original target.
+fn lutri_copies_dominate_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    host: ObjectId,
+    take: bool,
+    ordered: bool,
+) {
+    let other = put(state, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
+    let dominate = put(state, actor, "Dominate", Zone::Hand);
+    let lutri = put(state, actor, "Lutri, the Spellchaser", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+    if state.priority_player != actor {
+        act_v1(state, Action::Pass);
+    }
+    assert_eq!(state.priority_player, actor);
+    cast_v1(state, dominate, &[Target::Object(other)]);
+    let x = engine::object_mana_value(state, host);
+    assert_eq!(x, 4);
+    let option = x - engine::object_mana_value(state, other);
+    assert!(
+        matches!(next_v1(state), Decision::ChooseEffectOption { option_count, .. }
+        if option < option_count)
+    );
+    act_v1(state, Action::ChooseEffectOption(option));
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.last().unwrap().v4.x_value, x);
+    add_mana_v1(state, actor, &[(ManaColor::U, 3)]);
+    let target = if take { host } else { other };
+    r21t_lutri_v1(state, actor, lutri, dominate, other, target);
+    assert_eq!(state.objects.get(other).controller, actor);
+    assert_eq!(state.objects.get(host).controller == actor, take);
+    let link = live_link_v1(state, host);
+    assert_eq!(
+        state.engine.event_history.iter().any(|row| matches!(row,
+            CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
+                if *permanent == link && *controller == actor
+        )),
+        ordered && take
+    );
+}
+
 /// The original never targeted Bloodletter. Only Lutri's copy can
 /// explain the change of control after the opponent lost two life.
 fn r21t_dominate_v1(take: bool, ordered: bool) {
@@ -33138,34 +33181,7 @@ fn r21t_dominate_v1(take: bool, ordered: bool) {
     r20k_loss_checks_v1(&mut wrong, "before Dominate", &copied, loss, 2, true);
     let after = copied.and_then(|done| {
         continued_v1(&done, |state| {
-            let other = put(state, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
-            let dominate = put(state, actor, "Dominate", Zone::Hand);
-            let lutri = put(state, actor, "Lutri, the Spellchaser", Zone::Hand);
-            add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
-            cast_v1(state, dominate, &[Target::Object(other)]);
-            let x = engine::object_mana_value(state, host);
-            assert_eq!(x, 4);
-            let option = x - engine::object_mana_value(state, other);
-            assert!(
-                matches!(next_v1(state), Decision::ChooseEffectOption { option_count, .. }
-                if option < option_count)
-            );
-            act_v1(state, Action::ChooseEffectOption(option));
-            assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
-            assert_eq!(state.stack.last().unwrap().v4.x_value, x);
-            add_mana_v1(state, actor, &[(ManaColor::U, 3)]);
-            let target = if take { host } else { other };
-            r21t_lutri_v1(state, actor, lutri, dominate, other, target);
-            assert_eq!(state.objects.get(other).controller, actor);
-            assert_eq!(state.objects.get(host).controller == actor, take);
-            let link = live_link_v1(state, host);
-            assert_eq!(
-                state.engine.event_history.iter().any(|row| matches!(row,
-                    CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
-                        if *permanent == link && *controller == actor
-                )),
-                ordered && take
-            );
+            lutri_copies_dominate_v1(state, actor, host, take, ordered);
             Ok(())
         })
     });
@@ -39156,7 +39172,7 @@ fn curie_payment_v1(game: &mut GameState, host: ObjectId, material: ObjectId) ->
 }
 
 /// The permanent copy hides the temporary Artifact grant or the raw prototype.
-/// Neither the source of Curie's ability nor the payment is the host's printing.
+/// The payment can have the same printing as the prototyped host.
 fn capture_after_curie_v1(same: bool) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
@@ -39564,6 +39580,65 @@ fn flat_v9_round19v_popular_three_steps_artifact_kept_under_curie() {
 #[test]
 fn flat_v9_round19v_popular_three_steps_bird_kept_under_curie() {
     permanent_copy_on_three_steps_v1(true);
+}
+
+/// The token paid for Curie under P0. Only Lutri's copy of Dominate
+/// can put it under P1 after Saheeli has saved the permanent copy.
+fn curie_payer_before_lutri_v1(take: bool) {
+    let actor = PlayerId::P0;
+    let (mut game, host) = unselected_golem_v1();
+    assert!(!crate::graveyard_order_v1::enabled(&game));
+    let link = live_link_v1(&game, host);
+    let golem = game.objects.get(host).card_def;
+    let model = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let material = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    let enforcer = game.objects.get(material).card_def;
+    equip_borrowed_v1(&mut game, actor, host, "Curie, Emergent Intelligence");
+    let payment = curie_payment_v1(&mut game, host, material);
+    cover_with_model_v1(&mut game, actor, host, model);
+    assert_eq!(game.objects.get(host).controller, actor);
+    let mut wrong = Vec::new();
+    check_saved_form_v1(&mut wrong, "before Lutri", &game, host, enforcer, golem);
+    verdict_v1(
+        &mut wrong,
+        "opponent paid before control changed",
+        &flipped_prior_controller_v1(&game, payment),
+        true,
+    );
+    lutri_copies_dominate_v1(&mut game, actor.opponent(), host, take, false);
+    assert_eq!(live_link_v1(&game, host), link);
+    assert_eq!(game.priority_player, actor);
+    check_saved_form_v1(&mut wrong, "after Lutri", &game, host, enforcer, golem);
+    verdict_v1(
+        &mut wrong,
+        "missing payment after Lutri",
+        &r9_unrelated_row_v1(&game, payment),
+        true,
+    );
+    if !take {
+        verdict_v1(
+            &mut wrong,
+            "opponent paid after unrelated copy",
+            &flipped_prior_controller_v1(&game, payment),
+            true,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19w_eternal_lutri_takes_the_curie_token_after_payment() {
+    curie_payer_before_lutri_v1(true);
+}
+
+#[test]
+fn flat_v9_round19w_eternal_lutri_leaves_the_curie_token_with_the_payer() {
+    curie_payer_before_lutri_v1(false);
 }
 
 #[test]
