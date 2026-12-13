@@ -12791,6 +12791,68 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
     )
 }
 
+/// Round 30a of PR #1173 (rulings 2973-2986, review of 2c7b76e25, finding
+/// 1): whether the row `exit`, the first after a retarget to cast, copy or
+/// remove a spell (`stack_changing_v1`), may be the departure of a writer
+/// that `spell_takers_v1` does not collect. Only a Commandeer or a
+/// Misdirection, cast or copied, writes a retarget
+/// (`engine::retarget_spell_targets_v1`), as it resolves, and leaves next:
+/// by its move off the stack, or a copy by its cessation. No Prepare copy
+/// is either (`eternal_vintage_e7b_v1::is_prepare_spell_definition`). That
+/// reader collects each one cast or copied after the aimed spell; one cast
+/// before it and later moved onto a collected spell is a genuine writer it
+/// does not collect, as is a cast whose printing cannot be read. So the
+/// departure is a possible writer's when the printing its spell's latest
+/// published cast or its copy's creation records is either, or cannot be
+/// read. The departure of a spell of another printing, such as a Dark
+/// Ritual, or any other row, is no writer's.
+fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
+    let history = &state.engine.event_history;
+    let writes = |printing: u16| {
+        Some(printing) == card_id_by_name("Commandeer")
+            || Some(printing) == card_id_by_name("Misdirection")
+    };
+    match history.get(exit) {
+        Some(CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            ..
+        }) => history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < exit)
+            .filter_map(|(position, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *object => {
+                    Some((position, receipt))
+                }
+                _ => None,
+            })
+            .last()
+            .and_then(|(position, receipt)| {
+                let owner = state.objects.try_get(*object)?.owner;
+                crate::cast_identity_v1::checked_printing(state, position, receipt, owner)
+                    .ok()
+                    .flatten()
+            })
+            .is_none_or(writes),
+        Some(CommittedEvent::SpellCopyCeasedV1 {
+            copy,
+            stack_item_id,
+        }) => history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+            .take_while(|(position, _)| *position < exit)
+            .find_map(|(_, event)| match event {
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: made,
+                    stack_item_id: identity,
+                    origin,
+                } if made == copy && identity == stack_item_id => Some(origin.parent_card_def),
+                _ => None,
+            })
+            .is_none_or(writes),
+        _ => false,
+    }
+}
+
 /// Round 27e of PR #1173 (rulings 2572-2583, review of 1ae4efc98, finding
 /// 5): whether a cast of this printing names exactly one target in all the
 /// forms it may take together, its base, kicked, modal, adventure, omen and
@@ -13071,6 +13133,24 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   before its publication, under its caster, its target row naming
 ///   another spell alive on the stack at the generation it records, then at
 ///   most its crime. Its later runs are read as before.
+/// - Round 30a-c (rulings 2973-2986, review of 2c7b76e25, findings 1 to 3):
+///   a retarget of a collected spell nothing reads keeps the read path's
+///   contract: that spell still on the stack at its incarnation, its aim
+///   changed, and the next spell to leave its writer, a collected one or a
+///   Commandeer or Misdirection this reader does not collect
+///   (`uncollected_writer_exit_v1`). Any other spell leaving there, or the
+///   spell itself, refuses it.
+/// - Round 30d,e (findings 4 and 5): each collected cast's own incarnation,
+///   and each spell observer's, is read to its own departure (`observed`),
+///   though nothing reads or names it. A spell observer's run is one target
+///   row and at most its crime, never followed directly by another row of
+///   its identity; before its publication only its announcement; and its
+///   crime has its own target row just before it, under the same player.
+/// - Round 30f,g (findings 6 and 7): a copy of a printing whose every cast
+///   names one spell, under the same fixtures, names a spell alive on the
+///   stack at the generation its row records, unless its announcement keeps
+///   its parent's aim, as a collected copy does. And no cast here publishes
+///   an identity past the allocator's last (`next_stack_item_id`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -13107,8 +13187,14 @@ fn spell_takers_v1(
     // 5): the observers whose every cast names one spell
     // (`single_spell_printing_v1`), under the Standard MageZero fixtures,
     // which log that target's row: each publication's position, identity,
-    // spell and caster.
-    let mut spell_observers: Vec<(usize, StackItemId, ObjectId, PlayerId)> = Vec::new();
+    // spell and caster. Round 30d (rulings 2973-2986, review of 2c7b76e25,
+    // finding 4): the spell at its stack incarnation.
+    let mut spell_observers: Vec<(usize, StackItemId, (ObjectId, u32), PlayerId)> = Vec::new();
+    // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6): the
+    // copies of such printings, under the same fixtures: each creation's
+    // position and identity, and the aim its parent had as it was made
+    // (`copy_parent_aim_v1`).
+    let mut spell_copies: Vec<(usize, StackItemId, Option<(ObjectId, u32)>)> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -13119,6 +13205,15 @@ fn spell_takers_v1(
     {
         let (spell, identity, generation, printing, controller, copied) = match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt: taker } => {
+                // Round 30g (rulings 2973-2986, review of 2c7b76e25, finding
+                // 7): each identity a cast here publishes was issued by the
+                // allocator (`engine::next_stack_item_id`, which counts up
+                // and returns the value it reached), so none is past the
+                // last one issued, as a copy's below. One past it was never
+                // issued: None. No order among issued values is read.
+                if taker.stack_item_id.0 > state.engine.next_stack_item_id {
+                    return None;
+                }
                 let Some(owner) = state.objects.try_get(taker.spell).map(|card| card.owner) else {
                     continue;
                 };
@@ -13189,7 +13284,20 @@ fn spell_takers_v1(
                 if cfg!(feature = "standard-magezero-fixtures")
                     && single_spell_printing_v1(printing)
                 {
-                    spell_observers.push((position, identity, spell, controller));
+                    spell_observers.push((position, identity, (spell, generation), controller));
+                }
+            }
+            // Round 30f: a copy of a printing whose every cast names one
+            // spell.
+            if let Some(origin) = copied {
+                if cfg!(feature = "standard-magezero-fixtures")
+                    && single_spell_printing_v1(printing)
+                {
+                    spell_copies.push((
+                        position,
+                        identity,
+                        copy_parent_aim_v1(state, origin, position),
+                    ));
                 }
             }
             continue;
@@ -13407,29 +13515,107 @@ fn spell_takers_v1(
     // as a collected cast's is (`observed`, below), its whole pass to
     // `before`, so the crime its runs require or forbid there is checked
     // though no taker names it.
+    //
+    // Round 30e (rulings 2973-2986, review of 2c7b76e25, finding 5): an
+    // observer whose every cast names one spell (`spell_observers`) logs one
+    // target row per run, as a collected cast does: its target row, then at
+    // most its crime, never another row of its identity directly after
+    // them, and before its publication only the run that ends there, its
+    // announcement (below). Its crime has its own target row just before
+    // it, under the same player, as a collected cast's has: its one target
+    // is a spell, whose row the writer always logs. So a second
+    // announcement row, or a crime standing alone, is no writer's.
     for i in cast_at + 2..before {
-        let Some(CommittedEvent::Targeted {
-            target,
-            target_zone_change_count,
-            targeting_stack_item,
-            targeting_controller,
-        }) = history.get(i)
-        else {
-            continue;
-        };
-        if !observers.contains(targeting_stack_item) {
-            continue;
-        }
-        if matches!(
-            history.get(i + 1),
-            Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item: id })
-                if id == targeting_stack_item && player != targeting_controller
-        ) {
-            return None;
-        }
-        let aim = (*target, *target_zone_change_count);
-        if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
-            observed.push(aim);
+        match history.get(i) {
+            // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6):
+            // a row of a copy of such a printing (`spell_copies`) names a
+            // spell alive on the stack at the generation it records
+            // (`stack_incarnation_live_v1`), as a collected copy's does,
+            // unless it is its announcement, its first run after its
+            // creation before anything else is cast, copied or leaves the
+            // stack, keeping its parent's aim as the copy was made: an
+            // unchanged illegal original may remain, a new choice must be
+            // legal (`standard_spell_copy::copy_snapshot_assignment_is_legal`).
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            }) if spell_copies
+                .iter()
+                .any(|(_, identity, _)| identity == targeting_stack_item) =>
+            {
+                let aim = (*target, *target_zone_change_count);
+                let kept = spell_copies.iter().any(|&(created, identity, parent_aim)| {
+                    identity == *targeting_stack_item
+                        && created < i
+                        && !(created + 1..i).any(|at| stack_changing_v1(history.get(at)))
+                        && parent_aim == Some(aim)
+                });
+                if !(kept || stack_incarnation_live_v1(state, aim, i)) {
+                    return None;
+                }
+            }
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if observers.contains(targeting_stack_item) => {
+                if matches!(
+                    history.get(i + 1),
+                    Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item: id })
+                        if id == targeting_stack_item && player != targeting_controller
+                ) {
+                    return None;
+                }
+                if let Some(&(published, ..)) = spell_observers
+                    .iter()
+                    .find(|(_, identity, ..)| identity == targeting_stack_item)
+                {
+                    let run_row = |at: usize| {
+                        matches!(
+                            history.get(at),
+                            Some(
+                                CommittedEvent::Targeted { targeting_stack_item: id, .. }
+                                    | CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. }
+                            ) if id == targeting_stack_item
+                        )
+                    };
+                    let crime = run_row(i + 1)
+                        && matches!(
+                            history.get(i + 1),
+                            Some(CommittedEvent::CrimeCommitted { .. })
+                        );
+                    let end = i + 1 + usize::from(crime);
+                    if run_row(end) || (i < published && end != published) {
+                        return None;
+                    }
+                }
+                let aim = (*target, *target_zone_change_count);
+                if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
+                    observed.push(aim);
+                }
+            }
+            Some(CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            }) if spell_observers
+                .iter()
+                .any(|(_, identity, ..)| identity == targeting_stack_item) =>
+            {
+                if !matches!(
+                    i.checked_sub(1).and_then(|at| history.get(at)),
+                    Some(CommittedEvent::Targeted {
+                        targeting_stack_item: id,
+                        targeting_controller,
+                        ..
+                    }) if id == targeting_stack_item && targeting_controller == player
+                ) {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
     // Round 29d,e (rulings 2858-2869, review of 44be53ae6, findings 4 and
@@ -13443,7 +13629,7 @@ fn spell_takers_v1(
     // before its publication, and the row that the crime and the observed
     // spell's pass read above is its own. Its later runs, its retargets,
     // are read as above.
-    for &(published, identity, spell, caster) in &spell_observers {
+    for &(published, identity, (spell, _), caster) in &spell_observers {
         let crime = matches!(
             published.checked_sub(1).and_then(|at| history.get(at)),
             Some(CommittedEvent::CrimeCommitted {
@@ -13925,6 +14111,26 @@ fn spell_takers_v1(
     // run's crime, its creations, transfers and its own departure or
     // cessation. A read spell's are checked below, as every run naming it is
     // a read taker's.
+    //
+    // Round 30d (rulings 2973-2986, review of 2c7b76e25, finding 4): and
+    // each collected cast's own incarnation, and each spell observer's, so
+    // that one nothing reads or names is followed to its own departure as
+    // well, under a player that could control it then: its caster, unless a
+    // Commandeer's resolution passed it, which a row naming it shows. A
+    // copy's cessation records no controller; the aimed spell is read below.
+    for incarnation in (1..spells.len())
+        .filter(|&k| !spells[k].copy)
+        .map(|k| (spells[k].spell, spells[k].generation))
+        .chain(
+            spell_observers
+                .iter()
+                .map(|&(_, _, incarnation, _)| incarnation),
+        )
+    {
+        if !observed.contains(&incarnation) {
+            observed.push(incarnation);
+        }
+    }
     for &target in &observed {
         let tracked = spells
             .iter()
@@ -13949,9 +14155,45 @@ fn spell_takers_v1(
     // resolved, and wrote nothing. Only a Commandeer or a Misdirection, cast
     // or copied, both collected, retargets a spell
     // (`engine::retarget_spell_targets_v1`).
+    //
+    // Round 30a-c (rulings 2973-2986, review of 2c7b76e25, findings 1 to 3):
+    // the read path's retarget contract, though the retargeted spell never
+    // names the aimed one. That spell is still on the stack at that
+    // incarnation (`stack_incarnation_live_v1`; the writer finds it there or
+    // fails), and the row changes its aim, its last target row before naming
+    // something else (an unchanged target writes no row). The next spell to
+    // leave is the writer: a collected one, checked as before, or one this
+    // reader does not collect (`uncollected_writer_exit_v1`), which is left
+    // as it is. Anything else leaving there, such as a Dark Ritual cast
+    // between the writer's aim and its departure, or the spell itself,
+    // explains nothing. None before `before` still leaves it as it is.
     for &(k, at, end, player) in &retargets {
         if spells[k].relevant {
             continue;
+        }
+        let Some(CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            ..
+        }) = history.get(at)
+        else {
+            return None;
+        };
+        let previous = (cast_at + 2..at).rev().find_map(|m| match history.get(m) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            }) if *targeting_stack_item == spells[k].identity => {
+                Some((*target, *target_zone_change_count))
+            }
+            _ => None,
+        });
+        if !stack_incarnation_live_v1(state, (spells[k].spell, spells[k].generation), at)
+            || previous == Some((*target, *target_zone_change_count))
+        {
+            return None;
         }
         let Some(next) = (end..before).find(|&m| stack_changing_v1(history.get(m))) else {
             continue;
@@ -13985,7 +14227,10 @@ fn spell_takers_v1(
             _ => None,
         };
         let Some((r, resolver)) = writer.filter(|&(r, _)| r != k) else {
-            continue;
+            if writer.is_none() && uncollected_writer_exit_v1(state, next) {
+                continue;
+            }
+            return None;
         };
         let aimed = (cast_at + 2..at).rev().find_map(|m| match history.get(m) {
             Some(CommittedEvent::Targeted {
