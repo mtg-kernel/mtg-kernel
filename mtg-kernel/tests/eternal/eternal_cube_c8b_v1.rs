@@ -3467,6 +3467,91 @@ fn reanimated_metamorph_keeps_the_full_size_golem_after_the_aegis_moves_and_leav
     assert_form(&restored, copy, "Boulderbranch Golem", true, "after reload");
 }
 
+fn springheart_copy_of_golem(state: &mut GameState, golem: ObjectId) -> ObjectId {
+    let nantuko = put(state, P0, "Springheart Nantuko", Zone::Hand);
+    pool(state, P0, &[ManaColor::G], 1);
+    cast_mode(state, nantuko, 1, &[Target::Object(golem)]);
+    settled(state);
+    let forest = put(state, P0, "Forest", Zone::Hand);
+    pool(state, P0, &[ManaColor::G], 1);
+    play_land(state, forest);
+    assert_eq!(mana(state, P0, ManaColor::G), 0);
+    assert_eq!(mana(state, P0, ManaColor::C), 0);
+    let tokens: Vec<_> = named(state, P0, "Boulderbranch Golem")
+        .into_iter()
+        .filter(|&id| state.objects.get(id).v4.is_token)
+        .collect();
+    assert_eq!(tokens.len(), 1);
+    tokens[0]
+}
+
+fn borrow_full_golem_over_prototype(mut state: GameState, host: ObjectId) {
+    let original = identity(&state, host);
+    assert_prototyped_golem(&state, host, "the copy before equip");
+    let full = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, full);
+    equip(&mut state, aegis, host);
+    assert_form(
+        &state,
+        host,
+        "Boulderbranch Golem",
+        true,
+        "the full-size model",
+    );
+    let receiver = reanimated_metamorph_copying(&mut state, host);
+    assert_form(&state, receiver, "Boulderbranch Golem", true, "at entry");
+    disenchant(&mut state, aegis);
+    let restored = resume_copy_game(&state);
+    assert_eq!(identity(&restored, host), original);
+    assert_prototyped_golem(&restored, host, "after losing Aegis");
+    assert_form(
+        &restored,
+        receiver,
+        "Boulderbranch Golem",
+        true,
+        "after reload",
+    );
+}
+
+#[test]
+fn metamorph_keeps_the_full_golem_borrowed_over_a_springheart_token() {
+    let (mut state, golem) = prototyped_golem();
+    let token = springheart_copy_of_golem(&mut state, golem);
+    borrow_full_golem_over_prototype(state, token);
+}
+
+#[test]
+fn metamorph_keeps_the_full_golem_borrowed_over_an_earlier_metamorph() {
+    for cast_first in [true, false] {
+        let (mut state, golem) = prototyped_golem();
+        let host = if cast_first {
+            let morph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::U], 3);
+            cast(&mut state, morph, &[]);
+            settle_choosing(&mut state, golem);
+            morph
+        } else {
+            reanimated_metamorph_copying(&mut state, golem)
+        };
+        borrow_full_golem_over_prototype(state, host);
+    }
+}
+
+#[test]
+fn a_prototyped_token_cannot_lend_an_aegis_copy_it_only_gets_later() {
+    let (mut state, golem) = prototyped_golem();
+    let token = springheart_copy_of_golem(&mut state, golem);
+    let full = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, full);
+    let model = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let receiver = reanimated_metamorph_copying(&mut state, model);
+    assert_form(&state, receiver, "Boulderbranch Golem", true, "at entry");
+    equip(&mut state, aegis, token);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, token, "after the later borrow");
+    refuse_substituted_model(&state, token);
+}
+
 #[test]
 fn saheeli_copies_the_full_size_golem_shown_over_a_prototype() {
     let (mut state, host) = prototyped_golem();
