@@ -3854,6 +3854,41 @@ fn kept_stage_ability(card: &str) -> u8 {
     u8::try_from(def(card).activated_abilities.len()).unwrap()
 }
 
+/// The Stage keeps its copy ability when it copies Shifting Woodland.
+/// The Woodland ability itself makes a copy with no such exception.
+#[test]
+fn shifting_woodland_copy_over_a_stage_copy_does_not_keep_the_stage_ability() {
+    let mut state = plains();
+    let stage = put(&mut state, P0, "Thespian's Stage", Zone::Battlefield);
+    let woodland = put(&mut state, P1, "Shifting Woodland", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Graveyard);
+    for card in ["Lightning Bolt", "Mind Stone", "Island"] {
+        put(&mut state, P0, card, Zone::Graveyard);
+    }
+    pool(&mut state, P0, &[], 2);
+    activate(&mut state, stage, 0, &[Target::Object(woodland)]);
+    settled(&mut state);
+    to_next_main(&mut state, P0);
+    assert_eq!(named(&state, P0, "Shifting Woodland"), [stage]);
+    assert!(activatable_with_two_more(
+        &state,
+        stage,
+        kept_stage_ability("Shifting Woodland")
+    ));
+
+    pool(&mut state, P0, &[ManaColor::G, ManaColor::G], 2);
+    activate(&mut state, stage, 0, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(named(&state, P0, "Gurmag Angler"), [stage]);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert!(!state.objects.get(stage).tapped);
+    assert!(!activatable_with_two_more(
+        &state,
+        stage,
+        kept_stage_ability("Gurmag Angler")
+    ));
+}
+
 /// The Curie ability renewed over a newer Aegis copy on a permanent whose
 /// earlier copy kept another ability. P0's Thespian's Stage is a copy of
 /// P1's Dryad Arbor and has the ability it kept. An Aegis that exiled P1's
@@ -4388,6 +4423,133 @@ fn curie_trigger_that_resolved_records_nothing_when_its_source_leaves_as_saheeli
     assert_eq!(stored_form(&state, host), own, "{when}");
     assert_eq!(state.players[P0.index()].hand.len(), hand_before, "{when}");
     assert!(curie_departure_powers(&state).is_empty(), "{when}");
+}
+
+/// Trample and deathtouch put the draw and the death in the same checkpoint.
+/// The stack is still empty when both creatures die. Curie's trigger must
+/// count the Dreadnought's base power, not the damage that got through.
+#[test]
+fn curie_dying_in_combat_records_its_power_before_the_draw_reaches_the_stack() {
+    let mut state = plains();
+    let curie = put(&mut state, P0, CURIE, Zone::Battlefield);
+    let dreadnought = put(&mut state, P0, "Phyrexian Dreadnought", Zone::Battlefield);
+    let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+    activate_curie_ability_exiling(&mut state, curie, dreadnought);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, curie), (12, 12));
+    assert!(keyword(&state, curie, Keywords::TRAMPLE));
+    assert!(keyword(&state, strix, Keywords::DEATHTOUCH));
+
+    let hand = state.players[P0.index()].hand.len();
+    let before = life(&state, P1);
+    attack_with(&mut state, vec![curie], |_, choice| match choice {
+        Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(vec![(strix, curie)])),
+        // Assign one lethal damage to the Strix and the remaining eleven to P1.
+        Decision::ChooseCombatDamageRange { .. } => {
+            Some(Action::ChooseCombatDamageRange { upper_half: false })
+        }
+        _ => None,
+    });
+    assert_eq!(life(&state, P1), before - 11);
+    assert_eq!(zone(&state, strix), Zone::Graveyard);
+    assert_eq!(zone(&state, curie), Zone::Graveyard);
+    assert_eq!(state.objects.get(curie).card_def, id(CURIE));
+    assert_eq!(curie_departure_powers(&state), [12]);
+    assert_eq!(state.players[P0.index()].hand.len(), hand + 12);
+}
+
+/// Minsc's damage needs the history entry immediately after the source's move.
+/// A resolved draw from an earlier turn has no claim on that entry, even
+/// though the same permanent still has a copy record with Curie's grant.
+#[test]
+fn resolved_curie_draw_leaves_the_departure_entry_for_minsc_and_boo() {
+    const MINSC: &str = "Minsc & Boo, Timeless Heroes";
+    let mut state = plains();
+    let host = put(&mut state, P0, MINSC, Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R, ManaColor::G], 2);
+    cast(&mut state, host, &[]);
+    settle_option(&mut state, 1);
+    let [boo] = named(&state, P0, "Boo Token").try_into().unwrap();
+    let who = identity(&state, host);
+    to_next_main(&mut state, P0);
+    assert_eq!(loyalty(&state, host), Some(3));
+
+    // Lattice makes both the planeswalker and Absorbing Man artifacts.
+    let lattice = put(&mut state, P0, "Mycosynth Lattice", Zone::Hand);
+    pool(&mut state, P0, &[], 6);
+    cast(&mut state, lattice, &[]);
+    settled(&mut state);
+    let donor = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, donor);
+    let saheeli = cast_saheeli(&mut state);
+    let strix = put(&mut state, P0, "Baleful Strix", Zone::Battlefield);
+    let man = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
+    saheeli_copies(&mut state, saheeli, host, strix);
+    equip(&mut state, aegis, host);
+    assert_eq!(named(&state, P0, CURIE), [host]);
+    activate_curie_ability_exiling(&mut state, host, man);
+    settled(&mut state);
+    assert_eq!(named(&state, P0, "Absorbing Man"), [host]);
+    assert_kept_trigger_draws(&mut state, host, 4, "as Absorbing Man");
+
+    // End both lower copies. On P0's next turn Absorbing Man copies P1's
+    // artifact planeswalker. The three loyalty counters are still P0's.
+    through_cleanup(&mut state);
+    let other = put(&mut state, P1, MINSC, Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::R, ManaColor::G], 2);
+    cast(&mut state, other, &[]);
+    settle_option(&mut state, 0);
+    act(&mut state, Action::Pass);
+    disenchant(&mut state, aegis);
+    assert_eq!(named(&state, P1, CURIE), [donor]);
+    assert_eq!(named(&state, P0, "Absorbing Man"), [host]);
+    pass_until(&mut state, |s| {
+        s.active_player == P0 && s.step == Step::Main1
+    });
+    assert!(matches!(next(&mut state), Decision::ChooseTargets { spell, .. } if spell == host));
+    choose_target(&mut state, Target::Object(other));
+    settled(&mut state);
+    assert_eq!(identity(&state, host), who);
+    assert_eq!(named(&state, P0, MINSC), [host]);
+    assert_eq!(loyalty(&state, host), Some(3));
+
+    // Remove the source with its -2 on the stack, then sacrifice Boo.
+    activate(&mut state, host, 1, &[]);
+    assert_eq!(loyalty(&state, host), Some(1));
+    let removal = put(&mut state, P0, "Disenchant", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 1);
+    cast(&mut state, removal, &[Target::Object(host)]);
+    pass_until(&mut state, |s| zone(s, host) == Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, host);
+    let hand = state.players[P0.index()].hand.len();
+    let before = life(&state, P1);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+    choose_target(&mut state, Target::Object(boo));
+    choose_target(&mut state, Target::Player(P1));
+    settled(&mut state);
+    assert_eq!(life(&state, P1), before - 1);
+    assert_eq!(state.players[P0.index()].hand.len(), hand + 1);
+    assert!(curie_departure_powers(&state).is_empty());
+    let at = state
+        .engine
+        .event_history
+        .iter()
+        .position(|entry| {
+            matches!(entry, event::CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Graveyard, ..
+        } if *object == host)
+        })
+        .unwrap();
+    let save = serde_json::to_value(&state).unwrap();
+    let next_entry = &save["engine"]["event_history"][at + 1];
+    assert_eq!(
+        next_entry["EternalOwnedDrawV1"]["journal"]["MinscDeparture"]["at"],
+        at
+    );
 }
 
 /// What P0 could target with Disenchant now, tried on a copy of `state`.

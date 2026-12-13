@@ -6406,7 +6406,7 @@ impl NativeMaterializationV1<'_> {
                     })
                     .copied()
             }
-            Self::Commit(None) => crate::eternal_legacy_e7a_v1::curie::departure(state, id),
+            Self::Commit(None) => crate::eternal_legacy_e7a_v1::curie::departure(state, id, &[]),
         }
     }
 
@@ -6471,7 +6471,8 @@ impl FinalZonePtPlanV1 {
         events: &[ProposedEvent],
         checkpoint_triggers: &[crate::trigger::PendingTrigger],
     ) -> Option<Self> {
-        let curie_departures = crate::eternal_legacy_e7a_v1::curie::capture_batch(state, events);
+        let curie_departures =
+            crate::eternal_legacy_e7a_v1::curie::capture_batch(state, events, checkpoint_triggers);
         let minsc_departures = crate::eternal_vintage_e7b_v1::minsc::capture_batch(state, events);
         let full_text_departures =
             crate::full_text_v1::capture_batch(state, events, checkpoint_triggers);
@@ -6535,7 +6536,11 @@ impl FinalZonePtPlanV1 {
         let events = progenitus_preview.as_deref().unwrap_or(events);
         let mut plan = Self {
             departures: Vec::new(),
-            curie_departures: crate::eternal_legacy_e7a_v1::curie::capture_batch(original, events),
+            curie_departures: crate::eternal_legacy_e7a_v1::curie::capture_batch(
+                original,
+                events,
+                checkpoint_triggers,
+            ),
             minsc_departures: crate::eternal_vintage_e7b_v1::minsc::capture_batch(original, events),
             full_text_departures: crate::full_text_v1::capture_batch(
                 original,
