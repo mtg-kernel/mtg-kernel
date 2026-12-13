@@ -10336,7 +10336,11 @@ fn copy_parent_aim_v1(
 ///   to cast, copy or remove a spell (none when the history ends inside
 ///   that resolution, the copy not yet ceased). Chain of Vapor and Chain of
 ///   Smog share that writer. An equal record made any other way, an
-///   independent copy's, stays evidence.
+///   independent copy's, stays evidence. Round 29a (rulings 2858-2869,
+///   review of 44be53ae6, finding 1): only a root of one of those printings
+///   can have such a link (`chain_printing_v1`), so an equal record of any
+///   other printing's copy is evidence, even when the copy it equals ceases
+///   next, as a second Lutri copy of a Counterspell countering the first.
 ///
 /// Never orders identities by number: the batch's place alone binds a copy.
 fn copy_creation_v1(
@@ -10399,8 +10403,13 @@ fn copy_creation_v1(
     // continues with that copy's origin unchanged. That copy's creation
     // records the same origin, and its cessation is the next row to cast,
     // copy or remove a spell; with no such row the history ends inside that
-    // resolution, the copy not yet ceased.
+    // resolution, the copy not yet ceased. Round 29a (rulings 2858-2869,
+    // review of 44be53ae6, finding 1): only a chain's printing makes such a
+    // link (`chain_printing_v1`).
     let inherited = || {
+        if !chain_printing_v1(origin.parent_card_def) {
+            return false;
+        }
         let next = (created + 1..history.len())
             .find(|&at| stack_changing_v1(history.get(at)))
             .and_then(|at| history.get(at));
@@ -10437,6 +10446,20 @@ fn copy_creation_v1(
             == Some((Zone::Stack, origin.parent_stack_zone_change_count))
             && !inherited());
     Some((owner, live.then_some(origin.parent_controller)))
+}
+
+/// Round 29a of PR #1173 (rulings 2858-2869, review of 44be53ae6, finding
+/// 1): whether a spell of this printing copies itself while it resolves,
+/// the copy naming the same root (`engine::copy_resolving_spell_for_v1`):
+/// Chain of Vapor and Chain of Smog, read by their programs as
+/// `engine::printing_copies_itself_resolving_v1` reads them.
+fn chain_printing_v1(printing: u16) -> bool {
+    let Some(definition) = CARD_DEFS.get(usize::from(printing)) else {
+        return false;
+    };
+    let effect = (definition.spell_effect)();
+    effect == Some(crate::eternal_cube_c1b_v1::chain_of_smog())
+        || effect == Some(crate::eternal_vintage_e7b_v1::chain_of_vapor())
 }
 
 /// Whether `event` casts, copies or removes a spell: a copy's announcement
@@ -10680,6 +10703,10 @@ fn single_target_printing_v1(printing: u16) -> bool {
 ///   crime directly after its target row is under that row's player, and
 ///   each spell on the stack an observer names is read as a collected
 ///   cast's targets are (`observed`).
+/// - Round 29a (rulings 2858-2869, review of 44be53ae6, finding 1): only a
+///   chain's printing makes such a link (`chain_printing_v1`); an equal
+///   record of another printing's independent copy stays evidence, though
+///   the copy it equals ceases next.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
