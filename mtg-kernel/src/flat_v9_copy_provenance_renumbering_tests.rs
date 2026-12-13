@@ -18655,6 +18655,16 @@ fn flat_v9_round16d_eternal_countered_landfall_attachment() {
 }
 
 #[test]
+fn flat_v9_round16k_eternal_countered_landfall_names_the_bestow_host() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("R16k countered Bestow host", true, false)],
+        true,
+        ArborLandfallV1::CounterBestow,
+    );
+}
+
+#[test]
 fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
     competing_arbor_return_with_counter_v1(
         "Flash",
@@ -18723,6 +18733,7 @@ enum ArborLandfallV1 {
     Ordinary,
     Counter,
     CounterAttachment,
+    CounterBestow,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
     EarlierInsect,
@@ -18932,6 +18943,7 @@ fn competing_arbor_return_with_counter_v1(
             game.objects.get(arbor).controller,
             if stifled { caster } else { actor }
         );
+        let arbor_host = live_link_v1(&game, arbor);
         let moves = |id| r9e_moves_v1(&game, id, 0..game.engine.event_history.len());
         let entry = moves(arbor)[0];
         if let Some(stifle) = counter {
@@ -19057,7 +19069,10 @@ fn competing_arbor_return_with_counter_v1(
             &finished,
             &[("unexplained Insect", &extra)],
         );
-        if landfall == ArborLandfallV1::CounterAttachment {
+        if matches!(
+            landfall,
+            ArborLandfallV1::CounterAttachment | ArborLandfallV1::CounterBestow
+        ) {
             use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
             let good = finished.as_ref().expect("the paid copy was reanimated");
             let source = live_link_v1(good, nantuko);
@@ -19086,6 +19101,41 @@ fn competing_arbor_return_with_counter_v1(
                         serde_json::to_value(to).unwrap();
                 })
             };
+            if landfall == ArborLandfallV1::CounterBestow {
+                // Arbor was on the battlefield before Stifle resolved, but
+                // Nantuko was bestowed on Elves, never on Arbor.
+                let mut departed = good.clone();
+                let disenchant = put(&mut departed, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(
+                    &mut departed,
+                    actor,
+                    &[(ManaColor::W, 1), (ManaColor::C, 1)],
+                );
+                cast_v1(&mut departed, disenchant, &[Target::Object(nantuko)]);
+                settle_choosing_v1(&mut departed, None);
+                assert_eq!(departed.objects.get(nantuko).zone, Zone::Graveyard);
+                assert_eq!(live_link_v1(&departed, elves), host);
+                for (phase, state) in [("live", good), ("departed", &departed)] {
+                    let label = format!("{name} {phase}");
+                    let edited = attach(state, arbor_host);
+                    verdict_v1(
+                        &mut wrong,
+                        &format!("{label} other creature"),
+                        &edited,
+                        true,
+                    );
+                    verdict_v1(
+                        &mut wrong,
+                        &format!("{label} restored"),
+                        &attach(&edited, host),
+                        false,
+                    );
+                    b21_verdict_v1(&mut wrong, &label, || {
+                        assert_relabeled_game_holds_v1(&label, actor, state);
+                    });
+                }
+                continue;
+            }
             let mut future = host;
             future.zone_change_count += 1;
             let changed = attach(good, source);
