@@ -43033,6 +43033,200 @@ fn flat_v9_round19n_eternal_paid_token_copies_borrow_above_different_saheeli_pri
     r19n_borrow_v1(false, false);
 }
 
+/// A Metamorph's own Artifact exception is stored independently of
+/// its model. Use both Vintage entry routes and keep the model in play.
+fn vintage_artifact_host_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    name: &str,
+    cast: bool,
+) -> ObjectId {
+    let model = put(game, actor, name, Zone::Battlefield);
+    let host = if cast {
+        let morph = put(game, actor, "Phyrexian Metamorph", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+        cast_v1(game, morph, &[]);
+        settle_choosing_v1(game, Some(model));
+        morph
+    } else {
+        reanimate_metamorph_copying_v1(game, actor, model)
+    };
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(
+        game.objects.get(host).card_def,
+        game.objects.get(model).card_def
+    );
+    assert!(crate::eternal_vintage_v1::active_copy(game, host));
+    host
+}
+
+fn vintage_artifact_response_v1(cast: bool, same: bool, curie: bool) {
+    use crate::card_def::CardType;
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let exposed = if curie {
+        "Myr Enforcer"
+    } else {
+        "Llanowar Elves"
+    };
+    let model = if same { exposed } else { "Gurmag Angler" };
+    let host = vintage_artifact_host_v1(&mut game, actor, model, cast);
+    let artifact = |s: &GameState, object| engine::object_has_type(s, object, CardType::Artifact);
+    let own = capture(&game, host).unwrap();
+    assert!(artifact(&game, host) && own.mods.added_artifact);
+    let earlier = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let before = game.engine.event_history.len();
+    let borrowed = if curie {
+        "Curie, Emergent Intelligence"
+    } else {
+        exposed
+    };
+    let aegis = equip_borrowed_v1(&mut game, actor, host, borrowed);
+    let evidence = if curie {
+        let material = put(&mut game, actor, exposed, Zone::Battlefield);
+        curie_payment_v1(&mut game, host, material)
+    } else {
+        before
+            + game.engine.event_history[before..]
+                .iter()
+                .position(|row| {
+                    matches!(row, CommittedEvent::ZoneChange {
+                object, from: Zone::Battlefield, to: Zone::Exile, ..
+            } if game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+                })
+                .expect("the Aegis exile")
+    };
+    let visible = capture(&game, host).unwrap();
+    assert_eq!(visible.card_def == own.card_def, same);
+    assert!(crate::eternal_vintage_v1::active_copy(&game, host));
+    // Enforcer is printed as an artifact. The Elves have no such type.
+    assert_eq!(artifact(&game, host), curie, "covered Vintage type");
+    assert!(visible.mods.is_empty(), "covered Vintage modifier");
+
+    let later = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let record = |receiver| {
+        game.engine
+            .event_history
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| {
+                let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    JournalV1::MetamorphCopied { entrant, copy, .. }
+                        if entrant.source == receiver =>
+                    {
+                        assert_eq!(copy.copied.source, host);
+                        Some((i, copy.values.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the receiver's record")
+    };
+    let (original, first) = record(earlier);
+    let (covered, second) = record(later);
+    assert!(original < evidence && evidence < covered);
+    assert_eq!(first.as_ref(), Some(&own));
+    assert!(second.is_none());
+    let image = put(&mut game, actor, "Phantasmal Image", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, image, &[]);
+    entry_choosing_v1(&mut game, image, host, idle_v1);
+    let mut removed = game.clone();
+    let spell = put(&mut removed, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(&mut removed, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut removed, spell, &[]);
+    let Decision::ChooseTargets { legal_targets, .. } = next_v1(&mut removed) else {
+        panic!("expected Disenchant targets")
+    };
+    let legal = |id| legal_targets.contains(&Target::Object(id));
+    assert!(legal(aegis) && legal(earlier) && legal(later));
+    assert_eq!(legal(host), curie);
+    assert_eq!(legal(image), curie);
+    act_v1(&mut removed, Action::ChooseTarget(Target::Object(aegis)));
+    settle_choosing_v1(&mut removed, None);
+    assert_eq!(removed.objects.get(aegis).zone, Zone::Graveyard);
+    assert_eq!(
+        capture(&removed, host).unwrap(),
+        if curie { visible.clone() } else { own }
+    );
+    assert!(artifact(&removed, host));
+    let departed = r12a_cast_down_v1(&removed, actor, host).expect("the donor left");
+    let mut wrong = Vec::new();
+    for (stage, state) in [
+        ("equipped", &game),
+        ("removed", &removed),
+        ("departed", &departed),
+    ] {
+        let label = format!("R19ae {stage} cast={cast} same={same} Curie={curie}");
+        for morph in [earlier, later] {
+            assert!(artifact(state, morph));
+            assert!(capture(state, morph).unwrap().mods.added_artifact);
+        }
+        let illusion = capture(state, image).unwrap();
+        assert_eq!(illusion.card_def, visible.card_def);
+        assert!(illusion.mods.illusion_sacrifice && !illusion.mods.added_artifact);
+        assert_eq!(artifact(state, image), curie);
+        let erased = with_history_row_v1(state, original, |row| {
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                serde_json::Value::Null;
+        });
+        let altered = with_history_row_v1(state, covered, |row| {
+            let mut values = visible.clone();
+            values.mods.added_vigilance = true;
+            row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                serde_json::to_value(values).unwrap();
+        });
+        let restored = with_history_row_v1(&altered, covered, |row| {
+            *row = serde_json::to_value(&state.engine.event_history[covered]).unwrap();
+        });
+        verdict_v1(&mut wrong, &format!("{label} genuine"), state, false);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} before payment"),
+            &erased,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} unrelated grant"),
+            &altered,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} evidence missing"),
+            &r9_unrelated_row_v1(state, evidence),
+            true,
+        );
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, state)
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19ae_eternal_cast_metamorph_borrows_the_same_elves() {
+    vintage_artifact_response_v1(true, true, false);
+}
+
+#[test]
+fn flat_v9_round19ae_eternal_returned_metamorph_borrows_different_elves() {
+    vintage_artifact_response_v1(false, false, false);
+}
+
+#[test]
+fn flat_v9_round19ae_eternal_curie_over_the_same_metamorph_printing() {
+    vintage_artifact_response_v1(false, true, true);
+}
+
 /// C8c copies only an exposed Artifact exception. The target can still
 /// be a legal artifact by printing or through a separate continuous effect.
 fn r19o_absorbing_token_v1(same: bool) {
