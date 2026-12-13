@@ -1788,6 +1788,326 @@ fn multiversal_passage_typed_mana_has_a_fixed_seat_human_prompt() {
     }
 }
 
+/// #1224: Urborg, Tomb of Yawgmoth makes each land a Swamp and Yavimaya,
+/// Cradle of Growth makes each land a Forest, so the human's untapped
+/// Mountain also has that type's "{T}: Add {B}." or "{T}: Add {G}." beside its
+/// own red, whichever seat controls the grant. The priority prompt labels
+/// every engine mana row, and submitting a granted row taps the land for that
+/// one mana. A printed ability of the same color keeps its single printed
+/// row, a removed grant removes its row, and stale or conflicting evidence
+/// keeps the complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const URBORG: &str = "Urborg, Tomb of Yawgmoth";
+    const YAVIMAYA: &str = "Yavimaya, Cradle of Growth";
+    const MOUNTAIN: &str = "Mountain";
+    const CRYPT: &str = "Blood Crypt";
+    const B: ManaColor = ManaColor::B;
+    const G: ManaColor = ManaColor::G;
+    const R: ManaColor = ManaColor::R;
+    // The grants (true: the human controls it), a further land of the human,
+    // and the mana of each of the human's lands.
+    let cases: [(&[(&str, bool)], Option<&str>, &[(&str, &[ManaColor])]); 6] = [
+        (&[(URBORG, false)], None, &[(MOUNTAIN, &[B, R])]),
+        (&[(YAVIMAYA, false)], None, &[(MOUNTAIN, &[G, R])]),
+        (
+            &[(URBORG, true)],
+            None,
+            &[(MOUNTAIN, &[B, R]), (URBORG, &[B])],
+        ),
+        (
+            &[(YAVIMAYA, true)],
+            None,
+            &[(MOUNTAIN, &[G, R]), (YAVIMAYA, &[G])],
+        ),
+        (
+            &[(URBORG, true), (YAVIMAYA, false)],
+            None,
+            &[(MOUNTAIN, &[B, G, R]), (URBORG, &[B, G])],
+        ),
+        // Blood Crypt's printed {B} is its one black row; Yavimaya adds {G}.
+        (
+            &[(URBORG, false), (YAVIMAYA, true)],
+            Some(CRYPT),
+            &[
+                (MOUNTAIN, &[B, G, R]),
+                (YAVIMAYA, &[B, G]),
+                (CRYPT, &[B, G, R]),
+            ],
+        ),
+    ];
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // The human's next actual priority, its engine rows and observation.
+        let issue = |state: &mut crate::state::GameState| {
+            let decision = engine::advance_until_decision(state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+                "{decision:?}"
+            );
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            (rows, actions, observation)
+        };
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        for (grants, further, lands) in cases {
+            let mut state = ready_state_for(actor);
+            let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            if let Some(name) = further {
+                put(&mut state, actor, name, Zone::Battlefield);
+            }
+            let grant_ids = grants
+                .iter()
+                .map(|&(name, mine)| {
+                    let controller = if mine { actor } else { actor.opponent() };
+                    (
+                        put(&mut state, controller, name, Zone::Battlefield),
+                        controller,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let base = state.clone();
+            let (rows, actions, observation) = issue(&mut state);
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            let handle = |name: &str| {
+                prompt.state.public.battlefield[seat]
+                    .iter()
+                    .find(|card| card.stable.name == name)
+                    .unwrap()
+                    .stable
+                    .handle
+                    .clone()
+            };
+            let mut expected = vec!["Pass priority".to_string()];
+            for &(name, colors) in lands {
+                for &mana in colors {
+                    expected.push(format!(
+                        "Tap {name} [{}]: add 1 {{{}}}",
+                        handle(name),
+                        color(mana)
+                    ));
+                }
+            }
+            expected.sort();
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, expected);
+            // Each sorted label binds to the engine's own row for that land
+            // and color, and the human cannot answer the other seat's prompt.
+            for (action, &index) in prompt.actions.iter().zip(&indices) {
+                let index = index as usize;
+                match &actions[index] {
+                    A::Pass { .. } => assert_eq!(action.label, "Pass priority"),
+                    A::ActivateManaAbility {
+                        actor: owner,
+                        source,
+                        mana_choice: Some(mana),
+                        cost_target: None,
+                    } => {
+                        assert_eq!(*owner, human);
+                        let card = observation.projection.surface.battlefield[seat]
+                            .iter()
+                            .find(|card| card.stable == *source)
+                            .unwrap();
+                        assert_eq!(
+                            action.label,
+                            format!(
+                                "Tap {} [{}]: add 1 {{{}}}",
+                                card.card_name,
+                                handle(card.card_name.as_str()),
+                                color(*mana)
+                            )
+                        );
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == MOUNTAIN)
+                .unwrap()
+                .clone();
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == MOUNTAIN)
+                .unwrap()
+                .stable
+                .clone();
+            for &(subtype, mana) in [
+                (card_def::Subtype::Swamp, B),
+                (card_def::Subtype::Forest, G),
+            ]
+            .iter()
+            .filter(|(_, mana)| lands[0].1.contains(mana))
+            {
+                assert!(visible
+                    .characteristics
+                    .effective_subtype_ids
+                    .contains(&subtype.stable_id()));
+                let index = actions
+                    .iter()
+                    .position(|action| {
+                        *action
+                            == A::ActivateManaAbility {
+                                actor: human,
+                                source: visible.stable.clone(),
+                                mana_choice: Some(mana),
+                                cost_target: None,
+                            }
+                    })
+                    .unwrap();
+                assert_eq!(
+                    rows[index].surface_action,
+                    SurfaceAction::Action(Action::ActivateManaAbilityChoice(mountain, mana))
+                );
+
+                // Another color, a cost target, the opponent's Mountain or a
+                // stale incarnation is no mana of this land's granted type.
+                let edited = |edit: &dyn Fn(
+                    &mut CardStableRefV1,
+                    &mut Option<ManaColor>,
+                    &mut Option<CardStableRefV1>,
+                )| {
+                    let mut edited = actions.clone();
+                    let A::ActivateManaAbility {
+                        source,
+                        mana_choice,
+                        cost_target,
+                        ..
+                    } = &mut edited[index]
+                    else {
+                        unreachable!();
+                    };
+                    edit(source, mana_choice, cost_target);
+                    edited
+                };
+                for actions in [
+                    edited(&|_, choice, _| *choice = Some(ManaColor::W)),
+                    edited(&|_, _, target| *target = Some(theirs.clone())),
+                    edited(&|source, _, _| *source = theirs.clone()),
+                    edited(&|source, _, _| source.zone_change_count += 1),
+                ] {
+                    assert!(unsupported(&actions, &observation));
+                }
+                // A visibly tapped Mountain, one without the granted type, or
+                // one that is not a land conflicts with the row.
+                let conflicting = |edit: &dyn Fn(&mut crate::rl::CardPublicV2)| {
+                    let mut conflicting = observation.clone();
+                    edit(
+                        conflicting.projection.surface.battlefield[seat]
+                            .iter_mut()
+                            .find(|card| card.card_name == MOUNTAIN)
+                            .unwrap(),
+                    );
+                    conflicting
+                };
+                for observation in [
+                    conflicting(&|card| card.tapped = true),
+                    conflicting(&|card| {
+                        card.characteristics
+                            .effective_subtype_ids
+                            .retain(|id| *id != subtype.stable_id());
+                    }),
+                    conflicting(&|card| card.characteristics.type_flags.land = false),
+                ] {
+                    assert!(unsupported(&actions, &observation));
+                }
+
+                // Submitting the human's row taps the Mountain for that one
+                // mana and costs nothing else.
+                let mut submitted = base.clone();
+                let (rows, actions, _) = issue(&mut submitted);
+                let row = actions
+                    .iter()
+                    .position(|action| {
+                        matches!(action, A::ActivateManaAbility { source, mana_choice: Some(choice), .. }
+                            if *source == visible.stable && *choice == mana)
+                    })
+                    .unwrap();
+                let SurfaceAction::Action(action) = rows[row].surface_action.clone() else {
+                    unreachable!();
+                };
+                let life = submitted.players[seat].life;
+                engine::issue_and_step_for_test(&mut submitted, action).unwrap();
+                assert!(submitted.objects.get(mountain).tapped);
+                let pool = submitted.players[seat].mana_pool;
+                assert_eq!(pool[mana.pool_index()], 1);
+                assert_eq!(pool.iter().map(|&amount| u32::from(amount)).sum::<u32>(), 1);
+                assert_eq!(submitted.players[seat].life, life);
+            }
+
+            // Removing each grant removes its row; the old row then conflicts.
+            for &(grant, controller) in &grant_ids {
+                let mut removed = base.clone();
+                removed.players[controller.index()]
+                    .battlefield
+                    .retain(|&id| id != grant);
+                removed.objects.get_mut(grant).zone = Zone::Graveyard;
+                removed.players[controller.index()].graveyard.push(grant);
+                let (_, after, observation) = issue(&mut removed);
+                let lost = if removed.objects.get(grant).name == URBORG {
+                    B
+                } else {
+                    G
+                };
+                let lost_by_mountain = |action: &A| {
+                    matches!(action, A::ActivateManaAbility { source, mana_choice: Some(choice), .. }
+                        if source.card_db_id == visible.stable.card_db_id
+                            && source.controller == human
+                            && *choice == lost)
+                };
+                assert!(!after.iter().any(|action| lost_by_mountain(action)));
+                assert!(super::visible::project_decision(&observation, &after, human, 1).is_ok());
+                let mut stale = after.clone();
+                stale.push(
+                    actions
+                        .iter()
+                        .find(|action| lost_by_mountain(*action))
+                        .unwrap()
+                        .clone(),
+                );
+                assert!(unsupported(&stale, &observation));
+            }
+        }
+    }
+}
+
 pub(super) fn label_v8(
     action: &A,
     observation: &crate::policy_observation_v8::ObservationV8,
