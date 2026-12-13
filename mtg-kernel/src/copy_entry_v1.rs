@@ -2077,6 +2077,21 @@ fn has_player_upkeep_between(
         )
 }
 
+/// C8c expires at untap. A land choice can expose that state before
+/// UpkeepBegan is committed. Only the full history reaches the current
+/// step. Earlier captures still use the recorded upkeeps alone.
+fn absorbing_expired_before_v1(
+    state: &GameState,
+    until_turn_of: PlayerId,
+    start: usize,
+    before: usize,
+) -> bool {
+    has_player_upkeep_between(state, until_turn_of, start, before)
+        || (before == state.engine.event_history.len()
+            && state.step == crate::state::Step::Untap
+            && state.active_player == until_turn_of)
+}
+
 /// Reconstructs the donor's exact `face_index` as of `entry` by inverting each
 /// committed in-place `Transformed` event for the same battlefield incarnation
 /// after `entry` (CR 707.2, 712.8).
@@ -2469,7 +2484,7 @@ fn absorbing_application_direct_v1(
     let host_still_same = live.zone == crate::state::Zone::Battlefield
         && live.zone_change_count == host.zone_change_count;
     if host_still_same
-        && !has_player_upkeep_between(state, until_turn_of, at + 1, history.len())
+        && !absorbing_expired_before_v1(state, until_turn_of, at + 1, history.len())
         && !crate::eternal_cube_c8c_v1::active_copy(state, host.object)
     {
         return false;
@@ -2557,7 +2572,7 @@ fn absorbing_change_after_entry_v1(
         if *host != link {
             continue;
         }
-        let expired = has_player_upkeep_between(state, *until_turn_of, at + 1, history.len());
+        let expired = absorbing_expired_before_v1(state, *until_turn_of, at + 1, history.len());
         // Entry checked the original application. A newer receipt must
         // establish its own controller and donor even after expiry.
         let authenticated = || {
@@ -2621,7 +2636,7 @@ fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before:
             else {
                 return false;
             };
-            *host == link && !has_player_upkeep_between(state, *until_turn_of, i + 1, before)
+            *host == link && !absorbing_expired_before_v1(state, *until_turn_of, i + 1, before)
         })
 }
 
@@ -3781,7 +3796,7 @@ fn aegis_model_at_entry_v1(
                 ..
             } if *host == link && !absorbing => {
                 absorbing = true;
-                if !has_player_upkeep_between(state, *until_turn_of, i + 1, entered) {
+                if !absorbing_expired_before_v1(state, *until_turn_of, i + 1, entered) {
                     return (*card_def == aegis
                         && absorbing_application_direct_v1(
                             state,
@@ -4603,7 +4618,7 @@ fn donor_def_and_face_match(
         if *host != donor {
             continue;
         }
-        if has_player_upkeep_between(state, *until_turn_of, abs_at + 1, at) {
+        if absorbing_expired_before_v1(state, *until_turn_of, abs_at + 1, at) {
             break;
         }
         if !validate_absorbing_provenance(
@@ -6690,7 +6705,7 @@ fn token_def_at_v1(state: &GameState, token: ObjectId, at: usize) -> Option<u16>
                 stack_item,
                 ..
             } if *host == link => {
-                if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
+                if absorbing_expired_before_v1(state, *until_turn_of, i + 1, at) {
                     continue;
                 }
                 let agrees = absorbing_application_direct_v1(
@@ -15191,7 +15206,7 @@ fn incarnation_def_at_v1(state: &GameState, link: ObjectLinkV4, at: usize) -> Op
                         stack_item,
                         ..
                     } if *host == link => {
-                        if has_player_upkeep_between(state, *until_turn_of, i + 1, at) {
+                        if absorbing_expired_before_v1(state, *until_turn_of, i + 1, at) {
                             continue;
                         }
                         let agrees = absorbing_application_direct_v1(
@@ -15750,7 +15765,7 @@ fn authenticated_mods_for_link(
         if *host != link {
             continue;
         }
-        if has_player_upkeep_between(state, *until_turn_of, at + 1, before) {
+        if absorbing_expired_before_v1(state, *until_turn_of, at + 1, before) {
             break;
         }
         if !validate_absorbing_provenance(
