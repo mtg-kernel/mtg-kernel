@@ -1640,6 +1640,89 @@ fn pilfered_brain_freeze_storm_copies_belong_to_their_controller_and_retarget() 
     storm_copies_ceased(&state, freeze, &copies);
 }
 
+/// The ordinary case: P0 casts its own Weather the Storm from hand after one
+/// earlier spell. P0 owns and controls the original and its copy alike.
+#[test]
+fn own_weather_the_storm_copy_belongs_to_its_owner_and_controller() {
+    let mut state = islands();
+    let petal = put(&mut state, P0, "Lotus Petal", Zone::Hand);
+    let weather = put(&mut state, P0, "Weather the Storm", Zone::Hand);
+    cast(&mut state, petal, &[]);
+    settled(&mut state);
+    pool(&mut state, P0, &[ManaColor::G], 1);
+    cast(&mut state, weather, &[]);
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let [original, storm] = state.stack.as_slice() else {
+        panic!("expected Weather the Storm under its Storm trigger");
+    };
+    assert_eq!(original.source, weather);
+    assert_eq!(original.controller, P0);
+    assert_eq!(storm.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(storm.source, weather);
+    assert_eq!(storm.controller, P0);
+    let trigger = storm.v4.stack_item_id;
+    let object = state.objects.get(weather);
+    assert_eq!(
+        (object.owner, object.controller, object.zone),
+        (P0, P0, Zone::Stack)
+    );
+    let generation = object.zone_change_count;
+
+    pass_until(&mut state, |state| {
+        state.stack.iter().any(|item| item.is_copy)
+    });
+    let [original, copy] = state.stack.as_slice() else {
+        panic!("expected one copy above the original, the trigger resolved");
+    };
+    assert_eq!(original.source, weather);
+    assert!(copy.is_copy);
+    assert_eq!(copy.kind, StackItemKind::Spell);
+    assert_eq!(copy.controller, P0);
+    let (copy, copy_id) = (copy.source, copy.v4.stack_item_id);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::StormCopiesCreatedV1 { trigger: t, copies, .. }
+            if *t == trigger && *copies == [copy_id]
+    )));
+    let object = state.objects.get(copy);
+    assert_eq!(
+        (object.owner, object.controller, object.zone),
+        (P0, P0, Zone::Stack)
+    );
+    let origin = object
+        .spell_copy_origin
+        .expect("a Storm copy records its parent");
+    assert_eq!(origin.parent, weather);
+    assert_eq!(origin.parent_card_def, id("Weather the Storm"));
+    assert_eq!((origin.parent_owner, origin.parent_controller), (P0, P0));
+    assert_eq!(origin.parent_stack_zone_change_count, generation);
+    assert!(!origin.parent_was_copy);
+
+    settled(&mut state);
+    assert_eq!(
+        state.players.each_ref().map(|p| p.life),
+        [26, 20],
+        "the original and its copy resolved for 3 life each"
+    );
+    assert!(state.stack.is_empty());
+    assert!(state.players[0].graveyard.contains(&weather));
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::SpellCopyCeasedV1 { copy: c, stack_item_id: s }
+            if *c == copy && *s == copy_id
+    )));
+    let held = state.players.iter().any(|seat| {
+        seat.library.contains(&copy)
+            || seat.hand.contains(&copy)
+            || seat.battlefield.contains(&copy)
+            || seat.graveyard.contains(&copy)
+    }) || state.exile.contains(&copy);
+    assert!(!held, "a copy that left the stack is in no zone");
+}
+
 #[test]
 fn carnivorous_cultivator_enters_prepared_and_its_enroot_copy_is_cast_from_exile() {
     let copies = |state: &GameState| {
