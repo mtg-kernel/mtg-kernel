@@ -18,9 +18,10 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 17 preserves the order of Assimilation Aegis and Saheeli copy effects
-/// when either ends and restores the underlying prototype and copy
-/// modifications when they become visible again (#1211).
+/// 17 preserves the order of copy effects from Assimilation Aegis, Saheeli
+/// and abilities such as Curie's. When a copy ends, the newest remaining
+/// effect determines which abilities, copy modifications and prototype
+/// characteristics the permanent shows (#1211).
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).
