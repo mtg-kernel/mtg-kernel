@@ -6801,6 +6801,46 @@ fn black_sun_at_loss_v1(
     (!possible).then_some(false)
 }
 
+/// Manifest dread moves a library card directly into play. A reveal
+/// orders the two faces even after departure. Without one the departure
+/// marker only establishes lost abilities, not the cause of that loss.
+fn bloodletter_face_down_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<bool> {
+    let history = &state.engine.event_history;
+    for (revealed, row) in history.of_kinds_v2(&[EventKindV1::TurnedFaceUp]) {
+        if matches!(row, CommittedEvent::TurnedFaceUp { object, zone_change_count }
+            if *object == host.object && *zone_change_count == host.zone_change_count)
+        {
+            return Some(revealed > at);
+        }
+    }
+    let current = state.objects.get(host.object);
+    if current.zone_change_count == host.zone_change_count {
+        return Some(current.v4.face_down_v1.is_some());
+    }
+    let from_library = latest_battlefield_entry(state, host.object, at).is_some_and(|entry| {
+        matches!(
+            history[entry],
+            CommittedEvent::ZoneChange {
+                from: Zone::Library,
+                ..
+            }
+        )
+    });
+    if from_library {
+        for (i, row) in history.of_kinds_v2(&[EventKindV1::PrintedAbilitiesRemovedBeforeZoneChange])
+        {
+            if i > at
+                && matches!(row, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                object, zone_change_count
+            } if *object == host.object && *zone_change_count == host.zone_change_count)
+            {
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6845,6 +6885,7 @@ fn replaced_loss_matches_v1(
         let suppressed = [
             #[cfg(feature = "popular-202612-fixtures")]
             black_sun_at_loss_v1(state, host, at, entered),
+            bloodletter_face_down_at_v1(state, host, at),
             dress_down_at_loss_v1(state, host, at),
             bloodletter_aura_at_v1(state, host, at, entered),
             suppression_without_auras_v1(state, host, at, entered),
