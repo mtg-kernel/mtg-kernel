@@ -3942,10 +3942,20 @@ fn aegis_deferral_possible_v1(
     // An older spell countered by such a response was only waiting below it.
     let history = &state.engine.event_history;
     let parent_limit = (publication + 1..exile).find(|&i| {
+        // A copy announces its own targets after creation. A separate
+        // announcement or activation requires priority after the parent.
+        if let CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        } = &history[i]
+        {
+            return !event_uses_stack_item(&history[publication], *targeting_stack_item, false);
+        }
         matches!(
             history[i],
             CommittedEvent::PublishedCastIdentityV1 { .. }
                 | CommittedEvent::SpellCopyCreatedV1 { .. }
+                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
                 | CommittedEvent::ZoneChange {
                     from: Zone::Stack,
                     ..
