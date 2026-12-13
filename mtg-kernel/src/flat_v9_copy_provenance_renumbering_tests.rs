@@ -9104,6 +9104,29 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
 /// prototype marker. The recipient keeps that definition after Disenchant.
 #[test]
 fn flat_v9_round15m_eternal_golem_wearing_aegis() {
+    aegis_golem_v1(false);
+}
+
+#[test]
+fn flat_v9_round17d_eternal_saheeli_after_aegis_capture() {
+    aegis_golem_v1(true);
+}
+
+fn cover_with_stone_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let saheeli = put(game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    let model = put(game, actor, "Mind Stone", Zone::Battlefield);
+    add_mana_v1(
+        game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(game, saheeli, &[]);
+    settle_choosing_v1(game, None);
+    saheeli_copy_v1(game, saheeli, host, model);
+    assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy(game, host));
+}
+
+fn aegis_golem_v1(later_overlay: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
@@ -9144,6 +9167,59 @@ fn flat_v9_round15m_eternal_golem_wearing_aegis() {
                 Ok(())
             })
         });
+        if later_overlay {
+            let covered = removed.as_ref().map_err(Clone::clone).and_then(|g| {
+                continued_v1(g, |state| {
+                    cover_with_stone_v1(state, actor, golem);
+                    assert_eq!(live_link_v1(state, golem), link);
+                    assert!(!is_prototyped_permanent(state, golem));
+                    let et = state.eternal_v1.as_ref().unwrap();
+                    let saved = et
+                        .c8b
+                        .saheeli_copies
+                        .iter()
+                        .find(|saved| saved.host == link)
+                        .unwrap();
+                    assert_eq!(saved.card_def, original);
+                    assert_eq!(et.pf2c.saheeli_prev_prototyped.contains(&link), prototype);
+                    Ok(())
+                })
+            });
+            let cleaned = covered.as_ref().map_err(Clone::clone).and_then(|g| {
+                continued_v1(g, |state| {
+                    let turn = state.turn;
+                    run_until_v1(
+                        state,
+                        |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                        |_, _| None,
+                    );
+                    assert_eq!(live_link_v1(state, golem), link);
+                    assert_eq!(state.objects.get(golem).card_def, original);
+                    assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                    Ok(())
+                })
+            });
+            for (stage, result) in [("covered", &covered), ("cleaned", &cleaned)] {
+                let label = format!("R17d {stage} prototype={prototype}");
+                finished_verdicts_v1(
+                    &mut wrong,
+                    &label,
+                    result,
+                    &[("missing exile", &|s| r9_unrelated_row_v1(s, exile))],
+                );
+                if let Ok(state) = result {
+                    let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap())
+                        .unwrap();
+                    let restored =
+                        with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| {
+                            *x = row
+                        });
+                    verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+                }
+                finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+            }
+            continue;
+        }
         for (stage, result) in [("equipped", &finished), ("disenchanted", &removed)] {
             let label = format!("R15m {stage} prototype={prototype}");
             finished_verdicts_v1(&mut wrong, &label, result, &[]);
