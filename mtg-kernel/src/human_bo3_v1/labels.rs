@@ -554,6 +554,50 @@ fn optional_source<'a>(observation: &LabelInput<'a>) -> Result<&'a CardStableRef
         .ok_or(Error::UnsupportedPrompt)
 }
 
+/// #1221: the life fee of a shockland's as-enters menu ("As this land enters,
+/// you may pay 2 life. If you don't, it enters tapped."). The eternal C2a
+/// entry hook issues it with the land's controller choosing, option 0
+/// declining and option 1 paying, and offers both only while that player
+/// has the life. `None` unless every visible fact matches that issuer and no
+/// pending cast, activation, discard, optional cost, spell copy or effect
+/// could own the menu instead; an arbitrary two-choice menu is never read as
+/// a payment.
+fn shockland_entry_life_fee(
+    source: &CardStableRefV1,
+    option_count: u16,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<i32> {
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || !crate::eternal_cube_c2a_v1::SHOCKLANDS.contains(&def.name)
+    {
+        return None;
+    }
+    let fee = crate::eternal_cube_c2a_v1::as_enters_life_cost(def.name)?;
+    let surface = &observation.projection.surface;
+    let context = &surface.engine_context;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    (option_count == 2
+        && source.zone == Zone::Battlefield
+        && source.controller == human
+        && surface.battlefield[seat]
+            .iter()
+            .any(|card| card.stable == *source)
+        && surface.life_totals[seat] >= fee
+        && context.pending_cast.is_none()
+        && context.pending_activation.is_none()
+        && context.pending_discard.is_none()
+        && context.pending_optional_cost.is_none()
+        && context.pending_optional_cost_sacrifice.is_none()
+        && context.pending_spell_copy.is_none()
+        && context.pending_effect.is_none())
+    .then_some(fee)
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -2445,6 +2489,19 @@ fn label_common(
                     mana(crate::eternal_premodern_p2b_v1::THORNSCAPE_WHITE_KICKER),
                     handles.name(source)?
                 ));
+            }
+            if let Some(fee) = shockland_entry_life_fee(source, *option_count, observation, human) {
+                return match *option_index {
+                    0 => Ok(format!(
+                        "Do not pay {fee} life for {} (enters tapped)",
+                        handles.name(source)?
+                    )),
+                    1 => Ok(format!(
+                        "Pay {fee} life for {} as it enters",
+                        handles.name(source)?
+                    )),
+                    _ => Err(Error::UnsupportedPrompt),
+                };
             }
             let pending = context
                 .pending_effect
