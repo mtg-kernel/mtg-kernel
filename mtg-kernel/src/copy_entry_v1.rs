@@ -3010,11 +3010,20 @@ fn donor_def_and_face_match(
             return false;
         }
     }
-    if live.zone == crate::state::Zone::Battlefield
-        && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
+    // An Aegis above Saheeli changes the visible form, never her save.
+    if (saved.is_some()
+        || (live.zone == crate::state::Zone::Battlefield
+            && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)))
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
         && !crate::eternal_cube_c8c_v1::active_copy(state, donor.object)
     {
+        if let (Some(row), Some(aegis)) = (
+            saved,
+            crate::standard_cards_v1::nearest_aegis_beneath_saheeli(state, donor),
+        ) {
+            let start = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
+            return saved_aegis_form_v1(state, row, card_def, start, aegis);
+        }
         // The host may have been covered by Saheeli only after this
         // capture. Her saved definition and face then play exactly the
         // same role as the uncovered values. An earlier Aegis equip can
@@ -3747,6 +3756,56 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
+/// A renewal moves any newer Aegis below the new application. Check the
+/// nearest surviving borrow at the last application, even when an earlier
+/// receiver has no token or entry receipt for its physical donor.
+fn saved_aegis_form_v1(
+    state: &GameState,
+    saved: &crate::eternal_cube_c8b_v1::C8bTempCopyV1,
+    original: u16,
+    start: usize,
+    aegis: ObjectLinkV4,
+) -> bool {
+    for (offset, event) in state.engine.event_history[start..].iter().enumerate().rev() {
+        if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
+            break;
+        }
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        let ProvenanceV1::SaheeliApplied {
+            source,
+            stack_item,
+            host,
+            model,
+            values,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *host != saved.host {
+            continue;
+        }
+        let at = start + offset;
+        return saheeli_application_direct_v1(
+            state,
+            at,
+            *source,
+            *stack_item,
+            *host,
+            *model,
+            values,
+        ) && aegis_borrow_at_v1(
+            state,
+            *host,
+            (original, saved.card_def, saved.face_index),
+            start,
+            at,
+            Some(aegis),
+        );
+    }
+    false
+}
 /// Saheeli saves the raw modifiers and prototype on first use. Renewing
 /// over an intervening Aegis can replace the definition she will uncover.
 /// An entry copy can supersede a token's creation before either effect.
@@ -3776,12 +3835,10 @@ fn saved_saheeli_values_match_v1(
         .or_else(|| latest_battlefield_entry(state, host.object, history.len()))
         .map_or(0, |at| at + 1);
     let mut overlay = history.len();
-    let mut renewal = None;
     for (offset, event) in history[start..].iter().enumerate() {
         match event {
             CommittedEvent::UpkeepBegan { .. } => {
                 overlay = history.len();
-                renewal = None;
             }
             CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
                 ProvenanceV1::EntryCopyApplied { host: later, .. }
@@ -3789,12 +3846,10 @@ fn saved_saheeli_values_match_v1(
                 {
                     return true
                 }
-                ProvenanceV1::SaheeliApplied { host: target, .. } if *target == host => {
-                    if overlay == history.len() {
-                        overlay = start + offset;
-                    } else {
-                        renewal = Some((start + offset, journal.as_ref()));
-                    }
+                ProvenanceV1::SaheeliApplied { host: target, .. }
+                    if *target == host && overlay == history.len() =>
+                {
+                    overlay = start + offset;
                 }
                 _ => {}
             },
@@ -3828,48 +3883,7 @@ fn saved_saheeli_values_match_v1(
         return true;
     }
     if let Some(aegis) = crate::standard_cards_v1::nearest_aegis_beneath_saheeli(state, host) {
-        if overlay == history.len() {
-            return false;
-        }
-        let borrowed_at = |at| {
-            aegis_borrow_at_v1(
-                state,
-                host,
-                (definition, saved.card_def, saved.face_index),
-                start,
-                at,
-                Some(aegis),
-            )
-        };
-        if borrowed_at(overlay) {
-            return true;
-        }
-        // A later equip can supply the saved form only through another
-        // activation on this host. Keep the first overlay as the boundary
-        // for transforms and for unrelated replacement effects.
-        let Some((
-            at,
-            ProvenanceV1::SaheeliApplied {
-                source,
-                stack_item,
-                model,
-                values: applied,
-                ..
-            },
-        )) = renewal
-        else {
-            return false;
-        };
-        return borrowed_at(at)
-            && saheeli_application_direct_v1(
-                state,
-                at,
-                *source,
-                *stack_item,
-                host,
-                *model,
-                applied,
-            );
+        return saved_aegis_form_v1(state, saved, definition, start, aegis);
     }
     saved.card_def == definition
         && face_after_transforms_between(
@@ -13347,8 +13361,8 @@ pub(crate) fn validate_completed_copy(
     };
     let donor_same_incarnation = donor_live.zone == crate::state::Zone::Battlefield
         && donor_live.zone_change_count == copy.copied.zone_change_count;
-    let donor_saheeli_live = donor_same_incarnation
-        && crate::eternal_cube_c8b_v1::has_saheeli_copy(state, copy.copied.source);
+    let donor_saheeli_live = crate::state::battlefield_incarnation_holds(state, donor_link)
+        && crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, donor_link);
     let saheeli_at_entry = saheeli_applied_at_entry(state, donor_link, entry, 0);
     let saheeli_covered = saheeli_at_entry.is_some();
     let captured = |installed: &C8bCopyModsV1| {
@@ -13402,8 +13416,9 @@ pub(crate) fn validate_completed_copy(
             return false;
         }
 
-        if donor_same_incarnation
-            && !crate::standard_cards_v1::active_aegis_copy(state, copy.copied.source)
+        if (donor_saheeli_live
+            || (donor_same_incarnation
+                && !crate::standard_cards_v1::active_aegis_copy(state, copy.copied.source)))
             && !crate::eternal_legacy_e7a_v1::active_copy(state, copy.copied.source)
         {
             if donor_live.v4.face_down_v1.is_some() {
