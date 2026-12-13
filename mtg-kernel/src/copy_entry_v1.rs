@@ -2323,30 +2323,15 @@ fn unchanged_entry_timestamp(state: &GameState, entry: usize) -> Option<u64> {
 
 /// Targeted records name the exact target but do not preserve the source
 /// of an ordinary equip activation. Use them only to constrain the window.
-fn targets_before(
-    state: &GameState,
-    link: ObjectLinkV4,
-    before: usize,
-) -> impl Iterator<Item = usize> + '_ {
-    state
-        .engine
-        .event_history
-        .of_kinds_v2(&[EventKindV1::Targeted])
-        .take_while(move |(at, _)| *at < before)
-        .filter_map(move |(at, event)| match event {
-            CommittedEvent::Targeted {
-                target,
-                target_zone_change_count,
-                targeting_stack_item,
-                ..
-            } if *target == link.object
-                && *target_zone_change_count == link.zone_change_count
-                && possible_aegis_target(state, *targeting_stack_item) =>
-            {
-                Some(at)
-            }
-            _ => None,
-        })
+fn could_be_aegis_target(state: &GameState, link: ObjectLinkV4, event: &CommittedEvent) -> bool {
+    matches!(event, CommittedEvent::Targeted {
+        target,
+        target_zone_change_count,
+        targeting_stack_item,
+        ..
+    } if *target == link.object
+        && *target_zone_change_count == link.zone_change_count
+        && possible_aegis_target(state, *targeting_stack_item))
 }
 
 /// An entry copy or a paid token can itself be the prototyped Golem.
@@ -2487,6 +2472,49 @@ fn foreign_exile(state: &GameState, exile: usize, object: ObjectId, generation: 
         })
 }
 
+/// Woodland can become an Aegis without another -2. Its graveyard
+/// target is not journaled. A second physical Aegis must nevertheless
+/// have been available between becoming Woodland and the possible equip.
+fn woodland_had_aegis_model(
+    state: &GameState,
+    source: ObjectId,
+    aegis: u16,
+    since: usize,
+    equip: usize,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    state.objects.iter().any(|(object, live)| {
+        if object == source
+            || live.v4.is_token
+            || (live.card_def != aegis
+                && !had_card_def(state, object, live.zone_change_count, aegis))
+        {
+            return false;
+        }
+        let current = ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        };
+        if archived_copy_printing(state, current, live.card_def).is_some_and(|def| def != aegis) {
+            return false;
+        }
+        matches!(
+            zone_and_zcc_at(state, object, since),
+            Some((Zone::Graveyard, _))
+        ) || state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::ZoneChange])
+            .take_while(|(at, _)| *at < equip)
+            .any(|(at, event)| {
+                at > since
+                    && matches!(event, CommittedEvent::ZoneChange {
+                    object: moved, to: Zone::Graveyard, ..
+                } if *moved == object)
+            })
+    })
+}
+
 /// A different host rules out this borrow only when we can date that
 /// attachment before entry. After the equipment leaves, a move in
 /// either order can leave the same records.
@@ -2494,7 +2522,8 @@ fn aegis_source_at_entry(
     state: &GameState,
     source: ObjectLinkV4,
     host: ObjectLinkV4,
-    targeted: usize,
+    card: ObjectLinkV4,
+    exile: usize,
     entry: usize,
     aegis: u16,
 ) -> bool {
@@ -2521,11 +2550,11 @@ fn aegis_source_at_entry(
     {
         return false;
     }
-    // A later -2 or cleanup can restore the Equipment type, never the
-    // attachment. Even earlier turns matter. The last possible equip must
-    // follow every interval in which this source could not stay attached.
+    // Track possible equips in order. Being able to stay attached is
+    // different from being able to start a borrow. Later unrelated aims
+    // cannot erase an earlier equip, but a forced detachment does.
     let mut form = None;
-    let mut detached = false;
+    let mut equipped = false;
     for (at, event) in state
         .engine
         .event_history
@@ -2533,11 +2562,35 @@ fn aegis_source_at_entry(
             EventKindV1::UpkeepBegan,
             EventKindV1::CopyEntryProvenanceV1,
             EventKindV1::Transformed,
+            EventKindV1::Targeted,
         ])
         .take_while(|(at, _)| *at < entry)
     {
         match event {
-            CommittedEvent::UpkeepBegan { .. } if form.is_some() => form = None,
+            CommittedEvent::Targeted { .. } => {
+                if !equipped
+                    && at > exile
+                    && could_be_aegis_target(state, host, event)
+                    && zone_and_zcc_before(state, card.object, at)
+                        == Some((Zone::Exile, card.zone_change_count))
+                    && form.is_none_or(|(def, face, since)| {
+                        face == 0
+                            && (def == aegis
+                                || (Some(def) == card_id_by_name("Shifting Woodland")
+                                    && woodland_had_aegis_model(
+                                        state,
+                                        source.object,
+                                        aegis,
+                                        since,
+                                        at,
+                                    )))
+                    })
+                {
+                    equipped = true;
+                }
+                continue;
+            }
+            CommittedEvent::UpkeepBegan { .. } => form = None,
             CommittedEvent::CopyEntryProvenanceV1 { journal } => {
                 let ProvenanceV1::SaheeliApplied {
                     source: walker,
@@ -2563,24 +2616,24 @@ fn aegis_source_at_entry(
                 {
                     continue;
                 }
-                form = Some((values.card_def, values.face_index));
+                form = Some((values.card_def, values.face_index, at));
             }
             CommittedEvent::Transformed { object, face_index } if *object == source.object => {
-                let Some((def, old)) = form else { continue };
+                let Some((def, old, since)) = form else {
+                    continue;
+                };
                 if *face_index > 1 || old == *face_index {
                     return false;
                 }
-                form = Some((def, *face_index));
+                form = Some((def, *face_index, since));
             }
             _ => continue,
         }
-        let was_detached = detached;
-        detached = form.is_some_and(|(card, face)| !can_stay_attached(card, face));
-        if at >= targeted && (was_detached || detached) {
-            return false;
+        if form.is_some_and(|(card, face, _)| !can_stay_attached(card, face)) {
+            equipped = false;
         }
     }
-    !detached
+    equipped
 }
 
 /// Reconfigure can keep a printed creature attached. A legal Aura also
@@ -2842,7 +2895,10 @@ fn aegis_target_in_entry_window(
             before = before.min(at);
         }
     }
-    targets_before(state, creature, before).any(|at| at > after)
+    history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(at, _)| *at < before)
+        .any(|(at, event)| at > after && could_be_aegis_target(state, creature, event))
 }
 
 /// Date only the first move of this card out of its linked exile. A card
@@ -2973,16 +3029,6 @@ fn aegis_exile_at_choice(
     if printing != Some(borrowed) || foreign_exile(state, exile, object, generation) {
         return false;
     }
-    // The latest possible equip while the card was still available must
-    // postdate any forced detach. Karn can take the card afterward without
-    // ending the attached copy or invalidating that earlier choice.
-    let Some(targeted) = targets_before(state, host, entry)
-        .filter(|&at| at > exile)
-        .take_while(|&at| zone_and_zcc_before(state, object, at) == Some((Zone::Exile, generation)))
-        .last()
-    else {
-        return false;
-    };
     // This battlefield-to-exile move advances the incarnation once.
     let Some(prior) = generation.checked_sub(1) else {
         return false;
@@ -3024,7 +3070,7 @@ fn aegis_exile_at_choice(
             && (link.is_some() || !crate::state::battlefield_incarnation_holds(state, source))
             && aegis_return_matches(state, source, entry, exiled, exit, borrowed)
             && aegis_target_in_entry_window(state, id, entry, creature, exile)
-            && aegis_source_at_entry(state, source, host, targeted, entry, aegis)
+            && aegis_source_at_entry(state, source, host, exiled, exile, entry, aegis)
     };
     if let Some(record) = link {
         let source = record.source;
