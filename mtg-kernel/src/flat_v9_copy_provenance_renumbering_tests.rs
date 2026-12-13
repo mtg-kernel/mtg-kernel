@@ -44419,6 +44419,199 @@ fn flat_v9_round19af_eternal_absorbing_man_takes_the_lattice_artifact_over_metam
     absorbing_artifact_donor_v1(true, true);
 }
 
+/// Pass to the other player's next main. Only the named Absorbing
+/// Man trigger may choose a target, including a deliberate decline.
+fn absorbing_main_v1(state: &mut GameState, source: ObjectId, target: Option<ObjectId>) {
+    let player = state.active_player.opponent();
+    assert_eq!(state.objects.get(source).controller, player);
+    let prompts = std::cell::Cell::new(0);
+    run_until_v1(
+        state,
+        |s, decision| s.active_player == player && s.step == Step::Main1 && idle_v1(s, decision),
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                can_finish: true,
+                ..
+            } if *spell == source => {
+                prompts.set(prompts.get() + 1);
+                Some(match target {
+                    Some(id) => {
+                        assert!(legal_targets.contains(&Target::Object(id)));
+                        Action::ChooseTarget(Target::Object(id))
+                    }
+                    None => Action::FinishEffectSelection,
+                })
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(prompts.get(), 1);
+}
+
+fn covered_vintage_man_v1(granted: bool) -> (GameState, ObjectId, ObjectId) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let man = put(
+        &mut game,
+        actor.opponent(),
+        "Absorbing Man",
+        Zone::Battlefield,
+    );
+    let host = reanimate_metamorph_copying_v1(&mut game, actor, man);
+    let model = if granted {
+        vintage_artifact_host_v1(&mut game, actor, "Llanowar Elves", true)
+    } else {
+        put(&mut game, actor, "Forest", Zone::Battlefield)
+    };
+    assert!(capture(&game, host).unwrap().mods.added_artifact);
+    absorbing_main_v1(&mut game, man, None);
+    absorbing_main_v1(&mut game, host, Some(model));
+    assert_eq!(
+        game.objects.get(host).card_def,
+        game.objects.get(model).card_def
+    );
+    assert!(crate::eternal_vintage_v1::active_copy(&game, host));
+    assert!(crate::eternal_cube_c8c_v1::is_absorbing_copy(&game, host));
+    assert_eq!(capture(&game, host).unwrap().mods.added_artifact, granted);
+    (game, host, man)
+}
+
+fn absorbing_vintage_type_v1(granted: bool) {
+    use crate::card_def::CardType;
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let (mut game, host, man) = covered_vintage_man_v1(granted);
+    let artifact = |s: &GameState| engine::object_has_type(s, host, CardType::Artifact);
+    let mut aim = game.clone();
+    let stone = put(&mut aim, actor, "Mind Stone", Zone::Battlefield);
+    let removal = put(&mut aim, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(&mut aim, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut aim, removal, &[]);
+    let Decision::ChooseTargets { legal_targets, .. } = next_v1(&mut aim) else {
+        panic!("Disenchant should see the Stone")
+    };
+    assert!(legal_targets.contains(&Target::Object(stone)));
+    assert_eq!(
+        (
+            artifact(&game),
+            legal_targets.contains(&Target::Object(host))
+        ),
+        (granted, granted)
+    );
+    assert_relabeled_game_holds_v1("R19ak covered", actor, &game);
+    absorbing_main_v1(&mut game, man, None);
+    absorbing_main_v1(&mut game, host, None);
+    assert!(!crate::eternal_cube_c8c_v1::is_absorbing_copy(&game, host));
+    assert!(artifact(&game) && capture(&game, host).unwrap().mods.added_artifact);
+    assert_relabeled_game_holds_v1("R19ak uncovered", actor, &game);
+}
+
+#[test]
+fn flat_v9_round19ak_eternal_absorbing_forest_hides_the_entry_artifact() {
+    absorbing_vintage_type_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ak_eternal_absorbing_keeps_the_models_own_artifact_grant() {
+    absorbing_vintage_type_v1(true);
+}
+
+/// Take a second copy while the Forest shows, then reanimate a third
+/// receiver. The first Metamorph has reverted to Absorbing Man by then.
+#[test]
+fn flat_v9_round19ak_eternal_another_man_copies_the_visible_forest() {
+    use crate::copy_entry_v1::{capture_battlefield_copiable_values as capture, ProvenanceV1};
+    let actor = PlayerId::P0;
+    let (mut game, host, man) = covered_vintage_man_v1(false);
+    let donor = live_link_v1(&game, host);
+    let receiver = live_link_v1(&game, man);
+    let before = game.engine.event_history.len();
+    absorbing_main_v1(&mut game, man, Some(host));
+    let (applied, inherited) = (before..game.engine.event_history.len())
+        .find_map(|i| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } =
+                game.engine.event_history.get(i)?
+            else {
+                return None;
+            };
+            match journal.as_ref() {
+                ProvenanceV1::AbsorbingCopyApplied {
+                    host,
+                    donor: model,
+                    added_artifact,
+                    ..
+                } if *host == receiver && *model == donor => Some((i, *added_artifact)),
+                _ => None,
+            }
+        })
+        .expect("the other Man copied the covered Metamorph");
+    assert_eq!(capture(&game, man).unwrap().mods.added_artifact, inherited);
+    absorbing_main_v1(&mut game, host, None);
+    assert!(capture(&game, host).unwrap().mods.added_artifact);
+    assert!(crate::eternal_cube_c8c_v1::is_absorbing_copy(&game, man));
+    let finished = continued_v1(&game, |s| {
+        let next = put(s, actor.opponent(), "Phyrexian Metamorph", Zone::Graveyard);
+        let spell = put(s, actor, "Reanimate", Zone::Hand);
+        add_mana_v1(s, actor, &[(ManaColor::B, 1)]);
+        cast_v1(s, spell, &[Target::Object(next)]);
+        run_until_v1(s, idle_v1, |_, decision| match decision {
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                ..
+            } if *source == next => {
+                assert!(legal_targets.contains(&Target::Object(man)));
+                Some(Action::ChooseEffectTarget(Target::Object(man)))
+            }
+            Decision::ChooseLegendPermanent { candidates, .. } => {
+                assert!(candidates.contains(&host) && candidates.contains(&next));
+                Some(Action::ChooseLegendPermanent(next))
+            }
+            _ => None,
+        });
+        assert_eq!(s.objects.get(host).zone, Zone::Graveyard);
+        assert_eq!(s.objects.get(next).zone, Zone::Battlefield);
+        assert_eq!(s.objects.get(next).card_def, s.objects.get(man).card_def);
+        assert!(capture(s, next).unwrap().mods.added_artifact);
+        Ok(())
+    });
+    let edit = |s: &GameState, bit: bool| {
+        with_history_row_v1(s, applied, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["added_artifact"] =
+                bit.into();
+        })
+    };
+    let mut wrong = Vec::new();
+    let label = "R19ak second Man";
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            ("borrowed entry grant", &|s| edit(s, true)),
+            ("wrong donor generation", &|s| {
+                with_history_row_v1(s, applied, |row| {
+                    row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["donor"]
+                        ["zone_change_count"] = (donor.zone_change_count + 1).into();
+                })
+            }),
+        ],
+    );
+    if let Ok(s) = &finished {
+        let restored = edit(&edit(s, true), false);
+        verdict_v1(&mut wrong, "R19ak restored", &restored, false);
+        assert_relabeled_game_holds_v1(label, actor, s);
+    }
+    assert!(
+        !inherited,
+        "a Forest did not give the second Man an Artifact exception"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[cfg(feature = "popular-202612-fixtures")]
 fn three_steps_grant_model_v1(actor: PlayerId, bird: bool) -> (GameState, ObjectId) {
     if bird {
