@@ -2582,11 +2582,75 @@ fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
         })
 }
 
-/// Aegis writes both definitions for the exact host incarnation. Its
-/// attachment record ends when it falls off, but the definitions survive.
-/// Check that the source and an eligible exiled card could supply the
-/// borrowed face by the copy. The history has no equip-resolution row.
-fn aegis_definition_at_v1(
+/// Curie can copy the creature exiled for its activation even if another
+/// copy ends in response. The host records its definitions by incarnation.
+/// The payment is a plain move to exile, unlike an Aegis-linked card.
+/// There is no lasting link from the move to the activation, so require
+/// the opportunity before capture and the permanent record while it lasts.
+fn curie_definition_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    original: u16,
+    copied: u16,
+    face: u8,
+    at: usize,
+) -> bool {
+    let Some(curie) = card_id_by_name("Curie, Emergent Intelligence") else {
+        return false;
+    };
+    if ![curie, original, copied].into_iter().all(|id| {
+        crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
+    }) || !CARD_DEFS
+        .get(usize::from(copied))
+        .is_some_and(crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def)
+        || (crate::state::battlefield_incarnation_holds(state, host)
+            && !crate::eternal_legacy_e7a_v1::active_copy(state, host.object))
+    {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .take_while(|(i, _)| *i < at)
+        .any(|(i, row)| {
+            let CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Exile,
+                ..
+            } = row
+            else {
+                return false;
+            };
+            let Some(card) = state.objects.try_get(*object) else {
+                return false;
+            };
+            if *object == host.object || card.v4.is_token {
+                return false;
+            }
+            let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
+                return false;
+            };
+            if card.zone == Zone::Exile
+                && card.zone_change_count == generation
+                && card.v4.exiled_by.is_some()
+            {
+                return false;
+            }
+            zone_and_zcc_before(state, host.object, i)
+                == Some((Zone::Battlefield, host.zone_change_count))
+                && generation
+                    .checked_sub(1)
+                    .is_some_and(|prior| incarnation_had_card_def_v1(state, *object, prior, copied))
+                && (face == 0
+                    || face_after_transforms_between(state, host.object, 0, i + 1, at)
+                        == Some(face))
+        })
+}
+
+/// At a receiver's capture, either an Aegis or Curie's permanent copy
+/// can supply a normal printing in place of the donor's installed form.
+fn overwriting_definition_at_v1(
     state: &GameState,
     donor: ObjectLinkV4,
     original: u16,
@@ -2596,6 +2660,7 @@ fn aegis_definition_at_v1(
     at: usize,
 ) -> bool {
     aegis_borrow_at_v1(state, donor, (original, borrowed, face), since, at, None)
+        || curie_definition_at_v1(state, donor, original, borrowed, face, at)
 }
 
 /// An old capture may have outlived its equipment. A form still saved
@@ -2687,8 +2752,8 @@ fn aegis_borrow_at_v1(
 
 /// Check the modifiers inherited by a receiver. Installation, including a
 /// covered token's own receipt, always uses the original modifiers. A later
-/// receiver can instead see the normal exiled printing. The equip itself
-/// has no history row, so require the borrow's evidence at this capture.
+/// receiver can instead see the normal exiled printing where the evidence
+/// supports that form at capture.
 /// In either case the receiver applies its own exceptions to what it saw.
 fn captured_mods_match_v1(
     state: &GameState,
@@ -2704,7 +2769,7 @@ fn captured_mods_match_v1(
     let (card_def, face, prototype) = printing;
     if prototype
         || installed.is_empty()
-        || !aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
+        || !overwriting_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
     {
         return false;
     }
@@ -2780,7 +2845,7 @@ fn prototype_capture_matches_v1(
     installed == captured
         || (installed
             && !captured
-            && aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at))
+            && overwriting_definition_at_v1(state, donor, card_def, card_def, face, 0, at))
 }
 
 /// Compare a later receiver with the values installed on this donor. Aegis
@@ -2816,7 +2881,7 @@ fn installed_donor_matches_v1(
         ) == Some(face_index);
     }
     prototyped != Some(true)
-        && aegis_definition_at_v1(
+        && overwriting_definition_at_v1(
             state,
             donor,
             values.card_def,
@@ -2905,7 +2970,15 @@ fn donor_def_and_face_match(
             face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
                 == Some(face_index)
         } else {
-            aegis_definition_at_v1(state, donor, *abs_def, card_def, face_index, abs_at + 1, at)
+            overwriting_definition_at_v1(
+                state,
+                donor,
+                *abs_def,
+                card_def,
+                face_index,
+                abs_at + 1,
+                at,
+            )
         };
     }
     // A receiver that captured prototype status also witnesses this
@@ -3034,7 +3107,7 @@ fn donor_def_and_face_match(
         if underlying != card_def {
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
             return origin.is_none()
-                && aegis_definition_at_v1(
+                && overwriting_definition_at_v1(
                     state, donor, underlying, card_def, face_index, since, at,
                 );
         }
@@ -11594,7 +11667,15 @@ fn observed_token_grant_v1(
         };
         let layer = layer_at(at)?;
         if observed.is_empty()
-            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+            && overwriting_definition_at_v1(
+                state,
+                token,
+                definition,
+                definition,
+                0,
+                created + 1,
+                at,
+            )
         {
             continue;
         }
@@ -12537,7 +12618,15 @@ fn token_mods_seen_v1(
     // the normal form, including its own independently added exceptions.
     let plain_borrow = |at, receiver: &TokenModsSeenV1| {
         receiver.admits(&C8bCopyModsV1::default())
-            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+            && overwriting_definition_at_v1(
+                state,
+                token,
+                definition,
+                definition,
+                0,
+                created + 1,
+                at,
+            )
     };
     for (at, event) in history
         .of_kinds_v2(&[
