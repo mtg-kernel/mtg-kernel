@@ -6954,19 +6954,32 @@ fn black_sun_at_loss_v1(
             _ => false,
         })
         .unwrap_or(0);
+    let present = |departure| {
+        zone_and_zcc_before(state, host.object, departure)
+            == Some((Zone::Battlefield, host.zone_change_count))
+    };
     let possible = history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .skip_while(|(i, _)| *i < begin)
         .take_while(|(i, _)| *i < at)
         .any(|(i, row)| {
-            let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
-                return false;
+            let receipt = match row {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt,
+                CommittedEvent::SpellCopyCreatedV1 { origin, .. }
+                    if origin.parent_card_def == sun =>
+                {
+                    return ended_spell_copy_v1(state, i, at)
+                        .is_some_and(|(_, left)| present(left));
+                }
+                _ => return false,
             };
-            if i < begin
-                || !state.objects.try_get(receipt.spell).is_some_and(|live| {
-                    crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
-                        == Ok(Some(sun))
-                })
-            {
+            if !state.objects.try_get(receipt.spell).is_some_and(|live| {
+                crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                    == Ok(Some(sun))
+            }) {
                 return false;
             }
             let left = history[i + 1..at].iter().position(|event| match event {
@@ -6980,10 +6993,7 @@ fn black_sun_at_loss_v1(
                 }
                 _ => false,
             });
-            left.is_some_and(|offset| {
-                zone_and_zcc_before(state, host.object, i + 1 + offset)
-                    == Some((Zone::Battlefield, host.zone_change_count))
-            })
+            left.is_some_and(|offset| present(i + 1 + offset))
         });
     (!possible).then_some(false)
 }
