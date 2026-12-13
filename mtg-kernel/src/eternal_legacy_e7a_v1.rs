@@ -157,19 +157,20 @@ pub struct CopyRecordV1 {
     /// Order against the host's Assimilation Aegis and Saheeli -2 copies,
     /// which end on their own: how many of those still in effect were
     /// applied before this copy and so lie beneath it. The others lie above
-    /// it.
-    #[serde(default, skip_serializing_if = "is_zero_u8")]
-    pub temporaries_beneath_v1: u8,
+    /// it. The count is exact: nothing bounds how many Aegis copies one
+    /// permanent carries.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub temporaries_beneath_v1: usize,
     /// The ability this copy keeps, once noted. Until then it is the one
-    /// `card_def` has, the definition of the permanent that became the copy.
-    /// It is noted before the saved values are replaced by those of another
-    /// copy, which happens when the copy directly beneath this one ends or
-    /// this copy is renewed over a newer one.
+    /// `card_def` has: the definition the permanent showed when it became
+    /// the copy, or when the copy was last renewed over a newer Aegis or
+    /// Saheeli copy. It is noted before the saved values are replaced by
+    /// those of a copy that lay directly beneath this one and ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_v1: Option<RetainedAbilityV1>,
 }
 
-fn is_zero_u8(value: &u8) -> bool {
+fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
@@ -1908,7 +1909,7 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
                 color_mask: live.v4.effective_color_mask,
                 subtype_ids: std::mem::take(&mut live.v4.effective_subtype_ids),
                 face_index: live.v4.face_index,
-                temporaries_beneath_v1: u8::try_from(temporaries).unwrap_or(u8::MAX),
+                temporaries_beneath_v1: temporaries,
                 retained_v1: None,
             };
             e7a_state(state).copies.push(record);
@@ -1957,7 +1958,7 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
         return;
     };
     let record = e7a_state(state).copies.remove(index);
-    let place = usize::from(record.temporaries_beneath_v1);
+    let place = record.temporaries_beneath_v1;
     let form = SavedCopyFormV1 {
         card_def: record.card_def,
         name: record.name,
@@ -1981,13 +1982,15 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
 /// which has `temporaries` Assimilation Aegis and Saheeli -2 copies. With
 /// one of those applied after the earlier copy, that copy leaves its place:
 /// the one directly above it takes over the values it saved, and the record
-/// saves what `host` shows now. With none, the record already saves what
-/// lies beneath the copy.
+/// starts over as for a first copy. It saves what `host` shows now, and the
+/// ability the new copy keeps is the one those values have (the trigger of
+/// a borrowed Curie), whatever the earlier copy kept. With none, the record
+/// already saves what lies beneath the copy.
 fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: usize) {
     let Some(record) = read_state(state).and_then(|e7a| e7a.copies.get(index)) else {
         return;
     };
-    let place = usize::from(record.temporaries_beneath_v1);
+    let place = record.temporaries_beneath_v1;
     if place >= temporaries {
         return;
     }
@@ -2011,12 +2014,15 @@ fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: 
         subtype_ids: live.v4.effective_subtype_ids.clone(),
     };
     let record = &mut e7a_state(state).copies[index];
-    save_beneath(record, shown);
-    record.temporaries_beneath_v1 = u8::try_from(temporaries).unwrap_or(u8::MAX);
+    record.retained_v1 = None;
+    save_form(record, shown);
+    record.temporaries_beneath_v1 = temporaries;
 }
 
-/// `record`'s copy now saves `form`, the values of what lies beneath it. The
-/// ability the copy keeps no longer follows from them, so it is noted first.
+/// `record`'s copy now saves `form`, the values of what lies beneath it, in
+/// place of those of a copy that lay directly beneath it and ended. The
+/// ability the copy keeps no longer follows from the saved values, so it is
+/// noted first.
 fn save_beneath(record: &mut CopyRecordV1, form: SavedCopyFormV1) {
     if record.retained_v1.is_none() {
         let own = CARD_DEFS.get(usize::from(record.card_def));
@@ -2026,6 +2032,11 @@ fn save_beneath(record: &mut CopyRecordV1, form: SavedCopyFormV1) {
             _ => RetainedAbilityV1::NoAbility,
         });
     }
+    save_form(record, form);
+}
+
+/// Replaces the values `record` saves with `form`.
+fn save_form(record: &mut CopyRecordV1, form: SavedCopyFormV1) {
     record.card_def = form.card_def;
     record.name = form.name;
     record.face_index = form.face_index;
@@ -2052,7 +2063,7 @@ pub(crate) fn temporary_copy_ends(
     else {
         return Some(form);
     };
-    let beneath = usize::from(record.temporaries_beneath_v1);
+    let beneath = record.temporaries_beneath_v1;
     if place >= beneath {
         return Some(form);
     }
@@ -2070,7 +2081,7 @@ pub(crate) fn copy_lies_above(state: &GameState, host: ObjectLinkV4, place: usiz
     read_state(state).is_some_and(|e7a| {
         e7a.copies
             .iter()
-            .any(|copy| copy.host == host && usize::from(copy.temporaries_beneath_v1) > place)
+            .any(|copy| copy.host == host && copy.temporaries_beneath_v1 > place)
     })
 }
 
@@ -2079,12 +2090,16 @@ pub(crate) fn copy_lies_above(state: &GameState, host: ObjectLinkV4, place: usiz
 /// is still in effect.
 pub(crate) fn copy_on_top(state: &GameState, host: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|e7a| {
-        e7a.copies.iter().any(|copy| {
-            copy.host == host
-                && usize::from(copy.temporaries_beneath_v1)
-                    >= crate::standard_cards_v1::temporary_copy_count(state, host)
-        })
+        e7a.copies
+            .iter()
+            .any(|copy| copy.host == host && is_newest(state, copy))
     })
+}
+
+/// Whether `record`'s copy is the newest copy effect on its host.
+fn is_newest(state: &GameState, record: &CopyRecordV1) -> bool {
+    record.temporaries_beneath_v1
+        >= crate::standard_cards_v1::temporary_copy_count(state, record.host)
 }
 
 /// Agatha's Soul Cauldron marks the cards it exiles without a linked-exile
@@ -2123,12 +2138,22 @@ pub(crate) fn release_unlinked_exiles(state: &mut GameState, departing: ObjectId
     }
 }
 
-/// The definition whose abilities a battlefield permanent has as its own:
-/// the one its copy record keeps, or its live one.
+/// The definition whose abilities a battlefield permanent has as its own.
+/// One that became a copy here has the ability that copy keeps while the
+/// copy is the newest copy effect on it. Beneath a newer Assimilation Aegis
+/// or Saheeli -2 copy the kept ability is part of the values that copy
+/// overwrites (707.9a), so the permanent has only what it shows: its live
+/// definition, as for one that never became a copy here.
 fn own_definition(state: &GameState, object: ObjectId) -> Option<u16> {
-    match copy_index(state, object) {
-        Some(index) => read_state(state).and_then(|e7a| kept_definition(&e7a.copies[index])),
-        None => state.objects.try_get(object).map(|live| live.card_def),
+    let shown = state.objects.try_get(object).map(|live| live.card_def);
+    let Some(index) = copy_index(state, object) else {
+        return shown;
+    };
+    let record = &read_state(state)?.copies[index];
+    if is_newest(state, record) {
+        kept_definition(record)
+    } else {
+        shown
     }
 }
 
@@ -3622,13 +3647,20 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield.
+/// `object` is a Stage copy on the battlefield and that copy is the newest
+/// copy effect on it. Beneath a newer Assimilation Aegis or Saheeli -2 copy
+/// it has only the abilities it shows (707.9a). An ability it activated
+/// before that still resolves, through `retained_stage_ability_on_stack`.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
     let index = copy_index(state, object)?;
-    let own = kept_definition(&read_state(state)?.copies[index])?;
+    let record = &read_state(state)?.copies[index];
+    if !is_newest(state, record) {
+        return None;
+    }
+    let own = kept_definition(record)?;
     let def = CARD_DEFS.get(usize::from(own))?;
     if def.name != THESPIANS_STAGE {
         return None;
