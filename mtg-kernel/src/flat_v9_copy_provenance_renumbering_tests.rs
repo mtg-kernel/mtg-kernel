@@ -30509,7 +30509,6 @@ fn r10h_absorbing_facts_v1(
 /// main phase its Absorbing Man becomes a copy of `token`, then play
 /// reaches `actor`'s next main phase with that copy still applying. Why
 /// not, when it does not.
-#[cfg(feature = "popular-202612-fixtures")]
 fn r10h_absorbing_turns_v1(
     game: &mut GameState,
     actor: PlayerId,
@@ -34030,6 +34029,139 @@ fn flat_v9_round19n_eternal_image_copies_borrow_above_same_saheeli_printing() {
 #[test]
 fn flat_v9_round19n_eternal_paid_token_copies_borrow_above_different_saheeli_printing() {
     r19n_borrow_v1(false, false);
+}
+
+/// C8c copies only an exposed Artifact exception. The target can still
+/// be a legal artifact by printing or through a separate continuous effect.
+fn r19o_absorbing_token_v1(same: bool) {
+    use crate::copy_entry_v1::{capture_battlefield_copiable_values as capture, ProvenanceV1};
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let token_link = live_link_v1(&game, token);
+    let born = capture(&game, token).unwrap();
+    assert!(born.mods.added_artifact);
+    let before = game.engine.event_history.len();
+    let model = if same {
+        "Vaultborn Tyrant"
+    } else {
+        "Myr Enforcer"
+    };
+    let aegis = equip_borrowed_v1(&mut game, actor, token, model);
+    let exile = before
+        + game.engine.event_history[before..]
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+            })
+            .expect("the Aegis exile");
+    let artifact =
+        |s: &GameState| engine::object_has_type(s, token, crate::card_def::CardType::Artifact);
+    let visible = capture(&game, token).unwrap();
+    assert_eq!(born.card_def == visible.card_def, same);
+    assert!(!visible.mods.added_artifact);
+    assert_eq!(artifact(&game), !same);
+    if same {
+        let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+        cast_v1(&mut game, lattice, &[]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(lattice).zone, Zone::Battlefield);
+    }
+    assert!(artifact(&game));
+    let man = put(
+        &mut game,
+        actor.opponent(),
+        "Absorbing Man",
+        Zone::Battlefield,
+    );
+    r10h_absorbing_turns_v1(&mut game, actor, man, token).unwrap();
+    let man_link = live_link_v1(&game, man);
+    assert_eq!(token_link, live_link_v1(&game, token));
+    let rows: Vec<_> = game
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return None;
+            };
+            match journal.as_ref() {
+                ProvenanceV1::AbsorbingCopyApplied {
+                    host,
+                    donor,
+                    card_def,
+                    added_artifact,
+                    ..
+                } if *host == man_link && *donor == token_link => {
+                    assert_eq!(*card_def, visible.card_def);
+                    assert!(
+                        !*added_artifact,
+                        "buried token exception reached an Absorbing Man receipt"
+                    );
+                    Some(at)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let [applied] = rows.as_slice() else {
+        panic!("expected one Absorbing Man application")
+    };
+    assert!(exile < *applied);
+    let exception = capture(&game, man).unwrap().mods;
+    assert!(!exception.added_artifact);
+    assert!(exception.added_creature && exception.added_legendary && exception.added_vigilance);
+    let captured = reanimated_v1(&game, actor, man);
+    let removed = captured.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |s| {
+            disenchant_aegis_v1(s, actor, aegis);
+            assert_eq!(capture(s, token).unwrap(), born);
+            assert_eq!(capture(s, man).unwrap().mods, exception);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (stage, result) in [("equipped", &captured), ("removed", &removed)] {
+        let label = format!("R19o {stage} same={same}");
+        let add = |s: &GameState| {
+            with_history_row_v1(s, *applied, |row| {
+                row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["added_artifact"] =
+                    true.into();
+            })
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[
+                ("missing exile", &|s| r9_unrelated_row_v1(s, exile)),
+                ("grant contradicts the receiver", &add),
+            ],
+        );
+        if let Ok(s) = result {
+            let restored = with_history_row_v1(&add(s), *applied, |row| {
+                *row = serde_json::to_value(&s.engine.event_history[*applied]).unwrap();
+            });
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            b21_verdict_v1(&mut wrong, &label, || {
+                assert_relabeled_game_holds_v1(&label, actor, s)
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19o_eternal_absorbing_man_takes_the_printed_artifact() {
+    r19o_absorbing_token_v1(false);
+}
+
+#[test]
+fn flat_v9_round19o_eternal_absorbing_man_takes_the_lattice_artifact() {
+    r19o_absorbing_token_v1(true);
 }
 
 #[test]
