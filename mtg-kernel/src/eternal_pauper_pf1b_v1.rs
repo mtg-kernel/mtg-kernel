@@ -371,7 +371,7 @@ pub(crate) fn drive(
                 })
                 .collect::<Vec<_>>();
             if enchantments.is_empty() {
-                finish_insight(state, continuation, path, &revealed, &[]);
+                finish_insight(state, continuation, path, &revealed, &[])?;
                 return Ok(false);
             }
             let max = u16::try_from(enchantments.len().min(3)).unwrap_or(3);
@@ -458,7 +458,7 @@ fn finish_insight(
     path: Vec<u16>,
     revealed: &[EffectObjectBinding],
     chosen: &[EffectObjectBinding],
-) {
+) -> Result<(), String> {
     let live = revealed
         .iter()
         .copied()
@@ -472,7 +472,8 @@ fn finish_insight(
         })
         .collect::<Vec<_>>();
     if !to_hand.is_empty() {
-        event::propose_and_commit_batch(state, to_hand);
+        event::try_propose_and_commit_batch(state, to_hand)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     let rest = live
         .into_iter()
@@ -487,6 +488,7 @@ fn finish_insight(
             path,
         });
     }
+    Ok(())
 }
 
 /// Militia Bugler's end: `chosen` revealed and put into the hand, the rest
@@ -546,7 +548,7 @@ pub(crate) fn finish_selection(
                 choice.path.clone(),
                 revealed,
                 &bindings,
-            );
+            )?;
             Ok(false)
         }
         Pf1bChoiceV1::BuglerPickV1 { looked } => {
