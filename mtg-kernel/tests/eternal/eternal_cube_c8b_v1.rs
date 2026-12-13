@@ -5349,21 +5349,72 @@ fn becoming_an_aegis_after_solitudes_exile_cannot_explain_the_earlier_target() {
         }
         other => first_answer(other),
     });
+    // Saheeli's trigger on Show and Tell also put a Servo into play
+    // before Solitude targeted the Golem. It entered as a Servo.
+    let servos = named(&state, P0, "Servo Token");
+    assert_eq!(servos.len(), 1);
+    refuse_later_aegis(state.clone(), host, full, golem, servos[0], "Servo Token");
+    refuse_later_aegis(state, host, full, golem, greaves, "Lightning Greaves");
+}
+
+/// The Metamorph entered as Solitude. No Aegis was available at entry.
+/// Its first chance to become an Aegis came after exiling the Golem.
+#[test]
+fn a_cast_metamorph_needs_an_aegis_to_copy_when_it_enters() {
+    let (mut state, host, full) = earlier_full_golem();
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let solitude = put(&mut state, P0, "Solitude", Zone::Battlefield);
+    let equipment = put(&mut state, P0, "Phyrexian Metamorph", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 3);
+    cast(&mut state, equipment, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(solitude)) =>
+        {
+            Action::ChooseEffectTarget(Target::Object(solitude))
+        }
+        Decision::ChooseTargets { spell, .. } if spell == equipment => {
+            Action::ChooseTarget(Target::Object(golem))
+        }
+        other => first_answer(other),
+    });
+    assert_eq!(state.objects.get(equipment).card_def, id("Solitude"));
+    refuse_later_aegis(state, host, full, golem, equipment, "Phyrexian Metamorph");
+}
+
+fn refuse_later_aegis(
+    mut state: GameState,
+    host: ObjectId,
+    full: ObjectId,
+    golem: ObjectId,
+    equipment: ObjectId,
+    printing: &str,
+) {
     assert_eq!(zone(&state, golem), Zone::Exile);
-    assert_eq!(zone(&state, greaves), Zone::Battlefield);
+    assert_eq!(zone(&state, equipment), Zone::Battlefield);
     let aegis = put(&mut state, P0, "Assimilation Aegis", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
     cast(&mut state, aegis, &[]);
     decline_aegis(&mut state, aegis);
     settled(&mut state);
     let saheeli = named(&state, P0, "Saheeli, Sublime Artificer")[0];
-    saheeli_copies(&mut state, saheeli, greaves, aegis);
-    equip(&mut state, greaves, host);
+    saheeli_copies(&mut state, saheeli, equipment, aegis);
+    equip(&mut state, equipment, host);
     assert_prototyped_golem(&state, host, "neither equipment exiled a card");
     reanimated_metamorph_copying(&mut state, full);
     karn_takes_the_card(&mut state, golem);
-    disenchant(&mut state, greaves);
-    assert_eq!(state.objects.get(greaves).card_def, id("Lightning Greaves"));
+    if state.objects.get(equipment).v4.is_token {
+        let spell = put(&mut state, P0, "Disenchant", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::W], 1);
+        cast(&mut state, spell, &[Target::Object(equipment)]);
+        settled(&mut state);
+        assert_ne!(zone(&state, equipment), Zone::Battlefield);
+    } else {
+        disenchant(&mut state, equipment);
+        assert_eq!(state.objects.get(equipment).card_def, id(printing));
+    }
     refuse_substituted_model(&state, host);
 }
 
