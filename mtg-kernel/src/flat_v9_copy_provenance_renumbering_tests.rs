@@ -52216,9 +52216,7 @@ fn flat_v9_round19bz_eternal_printed_stage_uses_woodland() {
     stage_becomes_woodland_v1(None);
 }
 
-/// A discard trigger opens priority after the current turn's temporary
-/// effects have expired. The next upkeep is still in the future.
-fn capture_at_cleanup_v1(stage: bool, step: Step) {
+fn covered_cleanup_host_v1(stage: bool) -> (GameState, ObjectId, ObjectId, ObjectId, u16) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let inti = put(
@@ -52249,6 +52247,16 @@ fn capture_at_cleanup_v1(stage: bool, step: Step) {
     let link = live_link_v1(&game, host);
     let model = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
     cover_with_model_v1(&mut game, actor, host, model);
+    assert_eq!(live_link_v1(&game, host), link);
+    (game, host, model, inti, underlying)
+}
+
+/// A discard trigger opens priority after the current turn's temporary
+/// effects have expired. The next upkeep is still in the future.
+fn capture_at_cleanup_v1(stage: bool, step: Step) {
+    let actor = PlayerId::P0;
+    let (mut game, host, model, inti, underlying) = covered_cleanup_host_v1(stage);
+    let link = live_link_v1(&game, host);
     let start = game.engine.event_history.len();
     for _ in 0..8 {
         put(&mut game, actor, "Forest", Zone::Hand);
@@ -52317,6 +52325,150 @@ fn flat_v9_round19bw_eternal_stage_after_cleanup_expiration() {
 #[test]
 fn flat_v9_round19bw_eternal_stage_still_covered_at_end_step() {
     capture_at_cleanup_v1(true, Step::End);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn ultima_capture_v1(
+    mut game: GameState,
+    host: ObjectId,
+    inti: ObjectId,
+    ultima: ObjectId,
+    underlying: u16,
+) -> GameState {
+    use crate::engine::{ordinary_cleanup_v1, time_stop_v1};
+    let actor = PlayerId::P0;
+    let link = live_link_v1(&game, host);
+    let start = game.engine.event_history.len();
+    cast_v1(&mut game, ultima, &[]);
+    run_until_v1(
+        &mut game,
+        |g, d| g.step == Step::Cleanup && matches!(d, Decision::Discard { count: 1, .. }),
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(ultima).zone, Zone::Exile);
+    assert_eq!(game.objects.get(inti).zone, Zone::Battlefield);
+    assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+        &game, link
+    ));
+    assert!(!time_stop_v1::at_priority(&game));
+    let mut resumed = r12a_round_trip_v1(&game);
+    assert_eq!(game.state_hash(), resumed.state_hash());
+    for s in [&mut game, &mut resumed] {
+        run_until_v1(
+            s,
+            |s, d| time_stop_v1::at_priority(s) && idle_v1(s, d),
+            |_, _| None,
+        );
+    }
+    assert_eq!(game.state_hash(), resumed.state_hash());
+    assert_eq!(game.step, Step::Cleanup);
+    assert!(!ordinary_cleanup_v1::at_priority(&game));
+    assert!(crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(
+        &game, actor
+    ));
+    assert!(
+        !game.engine.event_history[start..].iter().any(|ev| matches!(
+            ev,
+            CommittedEvent::BeginningEndStep { .. }
+                | CommittedEvent::UpkeepBegan { .. }
+                | CommittedEvent::OrdinaryCleanupStageV1 { .. }
+        ))
+    );
+    assert_eq!(live_link_v1(&game, host), link);
+    assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+        &game, link
+    ));
+    assert_eq!(game.objects.get(host).card_def, underlying);
+    let mut wrong = Vec::new();
+    let result = reanimated_v1(&game, actor, host);
+    finished_verdicts_v1(&mut wrong, "R19ca Ultima", &result, &[]);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+    let copied = result.unwrap();
+    assert!(time_stop_v1::at_priority(&copied));
+    let receiver = golem_recipient_v1(&copied, host, false);
+    assert_eq!(copied.objects.get(receiver).card_def, underlying);
+    let (row, copy) = r10d_claim_v1(&copied, host).unwrap();
+    let prepared = usize::try_from(copy["prepared_at"].as_u64().unwrap()).unwrap();
+    let edited = with_donor_source_v1(&copied, prepared, row, host, inti);
+    verdict_v1(&mut wrong, "R19ca other donor", &edited, true);
+    let mut restored = with_donor_source_v1(&edited, prepared, row, inti, host);
+    assert_eq!(copied, restored);
+    verdict_v1(&mut wrong, "R19ca restored", &restored, false);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+    let mut saved = r12a_round_trip_v1(&copied);
+    assert_eq!(saved.state_hash(), copied.state_hash());
+    for s in [&mut saved, &mut restored] {
+        r21k_first_main_v1(s, actor.opponent());
+        assert_eq!(s.objects.get(receiver).card_def, underlying);
+    }
+    assert_eq!(saved.state_hash(), restored.state_hash());
+    copied
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+fn capture_in_ultima_cleanup_v1(stage: bool) {
+    let actor = PlayerId::P0;
+    let (mut game, host, _, inti, underlying) = covered_cleanup_host_v1(stage);
+    for object in [host, inti] {
+        let spell = put(&mut game, actor, "Tamiyo's Safekeeping", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+        cast_v1(&mut game, spell, &[Target::Object(object)]);
+        settle_choosing_v1(&mut game, None);
+    }
+    let ultima = put(&mut game, actor, "Ultima", Zone::Hand);
+    for _ in 0..8 {
+        put(&mut game, actor, "Forest", Zone::Hand);
+    }
+    // Teferi allows Ultima here. The ordinary end step has begun,
+    // but only the end-turn journal can mark this later expiration.
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert!(game
+        .engine
+        .event_history
+        .iter()
+        .any(|ev| matches!(ev, CommittedEvent::BeginningEndStep { .. })));
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    let base = ultima_capture_v1(game.clone(), host, inti, ultima, underlying);
+    let menu = RunV1::new("R19ca Ultima".into(), actor, base.clone()).menu();
+    // The end-turn journal stores serialized worlds. Relabel the input
+    // before the spell so every recorded world uses its native identities.
+    for (seed, reverse) in [(1, false), (2, false), (3, false), (1, true)] {
+        let (mut objects, mut items) = renumbering_v1(&game, seed);
+        assert!(items.len() > 1);
+        if reverse {
+            items = items
+                .keys()
+                .copied()
+                .zip(items.keys().rev().copied())
+                .collect();
+        }
+        let renamed = relabeled_state_v1(&game, &objects, &items);
+        let map = |id: ObjectId| ObjectId(objects[id.0 as usize]);
+        let rebuilt = ultima_capture_v1(renamed, map(host), map(inti), map(ultima), underlying);
+        assert_eq!(rebuilt.objects.len(), base.objects.len());
+        objects.extend((objects.len()..base.objects.len()).map(|i| u32::try_from(i).unwrap()));
+        let other = RunV1::new("R19ca rebuilt".into(), actor, rebuilt).menu();
+        assert_eq!(
+            menu_rows_v1(&other, None),
+            menu_rows_v1(&menu, Some(&objects))
+        );
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19ca_popular_stone_after_ultima_expiration() {
+    capture_in_ultima_cleanup_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19ca_popular_stage_after_ultima_expiration() {
+    capture_in_ultima_cleanup_v1(true);
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
