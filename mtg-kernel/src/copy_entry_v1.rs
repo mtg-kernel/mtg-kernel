@@ -10541,6 +10541,15 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   parent's caster or copier: a Storm copy, or a cast trigger's snapshot
 ///   copy, records the caster as the cast froze it, even after a transfer,
 ///   and a chain's later link keeps its root's first origin.
+/// - Round 26c (finding 3): every collected cast has its announcement, read
+///   or not. Round 26d (finding 4): an unread target's pass also reads every
+///   run of a collected cast naming it on the stack, each keeping only the
+///   possible controllers its crime or its absence fits, so later runs are
+///   read against earlier ones; only a possible transfer adds a player back.
+///   Round 26e (finding 5): the pass ends at the target's own departure or
+///   cessation, whose controller must be possible. Each incarnation a
+///   collected cast's run names that no read spell tracks is so read to
+///   `before`, whether or not anything reads that cast.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10690,8 +10699,14 @@ fn spell_takers_v1(
     // caster; a copy writes nothing before its creation, and its first run
     // after it, before anything else is cast, copied or leaves the stack, is
     // under its copier.
+    //
+    // Round 26c,d (rulings 2439-2450, review of e76f918e4, findings 3 and 4):
+    // whether each collected cast was announced, and the incarnations its
+    // runs name, read or not (`observed`, below).
     let mut named: Vec<Vec<ObjectId>> = vec![Vec::new(); spells.len()];
     let mut kept_contract = vec![false; spells.len()];
+    let mut cast_announced = vec![false; spells.len()];
+    let mut observed: Vec<(ObjectId, u32)> = Vec::new();
     let taker_identity =
         |identity: &StackItemId| (1..spells.len()).find(|&k| spells[k].identity == *identity);
     for i in cast_at + 2..before {
@@ -10741,6 +10756,12 @@ fn spell_takers_v1(
                 }
                 kept_contract[k] |= kept;
                 named[k].push(*target);
+                if !taker.copy {
+                    cast_announced[k] |= i < taker.cast;
+                    if !observed.contains(&aim) {
+                        observed.push(aim);
+                    }
+                }
             }
             Some(CommittedEvent::CrimeCommitted {
                 player,
@@ -10760,6 +10781,12 @@ fn spell_takers_v1(
             }
             _ => {}
         }
+    }
+    // Round 26c (rulings 2439-2450, review of e76f918e4, finding 3): every
+    // collected cast has its announcement, read below or not: each has a
+    // target, whose row the writer logs (`engine::log_final_targeting_events`).
+    if (1..spells.len()).any(|k| !spells[k].copy && !cast_announced[k]) {
+        return None;
     }
     // Relevance, to a fixpoint: each round marks at least one more spell.
     // Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): a read
@@ -10919,10 +10946,34 @@ fn spell_takers_v1(
     //   departure's controller or the arena copy's, keeping the alternative
     //   that it was countered. One still waiting, removed under a later
     //   spell or aimed away adds nothing, nor does any other spell or an
-    //   ability.
-    // None when no origin is read there; an empty set when the evidence
-    // contradicts itself, which the run's crime check then refuses.
-    let unread_controllers = |target: (ObjectId, u32), at: usize| -> Option<Vec<PlayerId>> {
+    //   ability;
+    // - round 26d (rulings 2439-2450, review of e76f918e4, finding 4): a run
+    //   of a collected cast (`writers`) naming `target` while it is on the
+    //   stack at that incarnation is evidence of its controller then: the
+    //   writer logs the crime exactly when that controller is not the run's
+    //   player (`engine::targets_commit_crime`), Commandeer and Misdirection
+    //   each having one target. Only the players that fit stay, so each
+    //   later run is read against every earlier one, a possible transfer
+    //   alone adding a player back; a retarget that transfers nothing adds
+    //   none;
+    // - round 26e (finding 5): its own departure ends it, under the player
+    //   it records, which must be possible: a physical spell's move off that
+    //   incarnation, or a copy's move or its cessation, under its arena
+    //   object's controller, kept from its time on the stack (the arena
+    //   object of a copy that moved, a permanent's, may change since).
+    // Some(None) when no origin is read there, or a copy that may have
+    // resolved under a player this pass cannot read; None when the evidence
+    // contradicts itself.
+    //
+    // Round 26d: the collected casts, read or not, but Prepare copies, which
+    // are cast as virtual copies.
+    let writers: Vec<StackItemId> = (1..spells.len())
+        .filter(|&k| !spells[k].copy && !prepared.contains(&spells[k].identity))
+        .map(|k| spells[k].identity)
+        .collect();
+    let unread_controllers = |target: (ObjectId, u32),
+                              at: usize|
+     -> Option<Option<Vec<PlayerId>>> {
         let (object, generation) = target;
         let mut origin = None;
         for (position, event) in history
@@ -10942,10 +10993,12 @@ fn spell_takers_v1(
                         )
                         .is_ok()
                     });
-                    origin = Some((position, false, proved.then_some(receipt.controller)));
+                    origin = Some((position, None, proved.then_some(receipt.controller)));
                 }
                 CommittedEvent::SpellCopyCreatedV1 {
-                    copy, origin: made, ..
+                    copy,
+                    stack_item_id,
+                    origin: made,
                 } if *copy == object => {
                     let copier = state
                         .objects
@@ -10956,14 +11009,16 @@ fn spell_takers_v1(
                                     == Some((Zone::Stack, generation))
                         })
                         .and_then(|_| copy_creation_v1(state, position).0);
-                    origin = Some((position, true, copier));
+                    origin = Some((position, Some(*stack_item_id), copier));
                 }
                 _ => {}
             }
         }
-        let (start, copied, Some(first)) = origin? else {
-            return None;
+        let Some((start, identity, Some(first))) = origin else {
+            return Some(None);
         };
+        // A copy's identity, its creation's.
+        let copied = identity.is_some();
         let mut possible = vec![first];
         // Each identity's last target row so far.
         let mut aims: Vec<(StackItemId, (ObjectId, u32))> = Vec::new();
@@ -10973,12 +11028,30 @@ fn spell_takers_v1(
                     target: named,
                     target_zone_change_count,
                     targeting_stack_item,
-                    ..
+                    targeting_controller,
                 }) => {
                     let aim = (*named, *target_zone_change_count);
                     match aims.iter_mut().find(|(id, _)| id == targeting_stack_item) {
                         Some((_, last)) => *last = aim,
                         None => aims.push((*targeting_stack_item, aim)),
+                    }
+                    // Round 26d: a collected cast's run naming it on the
+                    // stack, its crime directly after its target row.
+                    if aim == target
+                        && writers.contains(targeting_stack_item)
+                        && zone_and_zcc_before(state, object, m) == Some((Zone::Stack, generation))
+                    {
+                        let crime = matches!(
+                            history.get(m + 1),
+                            Some(CommittedEvent::CrimeCommitted {
+                                targeting_stack_item: id,
+                                ..
+                            }) if id == targeting_stack_item
+                        );
+                        possible.retain(|player| (player != targeting_controller) == crime);
+                        if possible.is_empty() {
+                            return None;
+                        }
                     }
                 }
                 Some(CommittedEvent::SpellCopyCreatedV1 { origin: made, .. })
@@ -10989,6 +11062,41 @@ fn spell_takers_v1(
                             .is_some_and(|recorded| recorded != first) =>
                 {
                     possible.retain(|player| *player == made.parent_controller);
+                    if possible.is_empty() {
+                        return None;
+                    }
+                }
+                // Round 26e: its own departure, a move off that incarnation.
+                Some(CommittedEvent::ZoneChange {
+                    object: moved,
+                    from: Zone::Stack,
+                    to,
+                    controller_before,
+                }) if *moved == object
+                    && *to != Zone::Stack
+                    && zone_and_zcc_before(state, object, m) == Some((Zone::Stack, generation)) =>
+                {
+                    return possible
+                        .contains(controller_before)
+                        .then(|| Some(vec![*controller_before]));
+                }
+                // Round 26e: a copy's cessation, under its arena object's
+                // controller when that object is still the ceased copy.
+                Some(CommittedEvent::SpellCopyCeasedV1 {
+                    copy,
+                    stack_item_id,
+                }) if *copy == object && identity == Some(*stack_item_id) => {
+                    let retained = state
+                        .objects
+                        .try_get(object)
+                        .filter(|card| {
+                            card.zone == Zone::Stack && card.zone_change_count == generation
+                        })
+                        .map(|card| card.controller);
+                    return match retained {
+                        Some(player) => possible.contains(&player).then(|| Some(vec![player])),
+                        None => Some(Some(possible)),
+                    };
                 }
                 Some(CommittedEvent::ZoneChange {
                     object: moved,
@@ -11048,7 +11156,7 @@ fn spell_takers_v1(
                     // pass cannot read leaves the target unread.
                     let resolver = state.objects.try_get(*copy).map(|card| card.controller);
                     let (Some(created), Some(resolver)) = (created, resolver) else {
-                        return None;
+                        return Some(None);
                     };
                     if !covered(*copy, created + 1, m) && !possible.contains(&resolver) {
                         possible.push(resolver);
@@ -11057,7 +11165,7 @@ fn spell_takers_v1(
                 _ => {}
             }
         }
-        Some(possible)
+        Some(Some(possible))
     };
     // The relevant taker `found` picks.
     fn taker_of(spells: &[TakenSpellV1], found: impl Fn(&TakenSpellV1) -> bool) -> Option<usize> {
@@ -11066,6 +11174,20 @@ fn spell_takers_v1(
     // The first row after a spell's cast marker, or after a copy's creation.
     fn start_of(spell: &TakenSpellV1) -> usize {
         spell.cast + if spell.copy { 1 } else { 2 }
+    }
+    // Round 26c-e (rulings 2439-2450, review of e76f918e4, findings 3 to 5):
+    // each incarnation a collected cast's run names, read or not, that no
+    // read spell tracks, its whole pass to `before` consistent: every such
+    // run's crime, its creations, transfers and its own departure or
+    // cessation. A read spell's are checked below, as every run naming it is
+    // a read taker's.
+    for &target in &observed {
+        let tracked = spells
+            .iter()
+            .any(|spell| spell.relevant && (spell.spell, spell.generation) == target);
+        if !tracked {
+            unread_controllers(target, before)?;
+        }
     }
     // Round 22c: the aimed spell's possible histories, at first its caster
     // and its cast's own target.
@@ -11173,7 +11295,7 @@ fn spell_takers_v1(
                 });
                 let possible = match tracked {
                     Some(y) => Some(spells[y].controllers.clone()),
-                    None => unread_controllers(aim, i),
+                    None => unread_controllers(aim, i)?,
                 };
                 // Round 24g (rulings 2291-2304, review of 9d93f1059, finding
                 // 7): the writer logs the crime exactly when the target's
