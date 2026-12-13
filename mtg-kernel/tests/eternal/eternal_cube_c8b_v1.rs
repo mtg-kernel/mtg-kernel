@@ -5972,8 +5972,21 @@ fn resolved_curie_draw_leaves_the_departure_entry_for_minsc_and_boo() {
     assert_eq!(named(&state, P0, MINSC), [host]);
     assert_eq!(loyalty(&state, host), Some(3));
 
-    // Remove the source with its -2 on the stack, then sacrifice Boo.
+    // The activation is staged until the next decision pays its cost.
+    // Hold priority with the -2 on the stack, then remove the source.
     activate(&mut state, host, 1, &[]);
+    let decision = next(&mut state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(
+        state.stack[0].kind,
+        mtg_kernel::state::StackItemKind::ActivatedAbility
+    );
+    assert_eq!(state.stack[0].source, host);
+    let activation = state.stack[0].v4.stack_item_id;
     assert_eq!(loyalty(&state, host), Some(1));
     let removal = put(&mut state, P0, "Disenchant", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::W], 1);
@@ -5981,6 +5994,7 @@ fn resolved_curie_draw_leaves_the_departure_entry_for_minsc_and_boo() {
     pass_until(&mut state, |s| zone(s, host) == Zone::Graveyard);
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, host);
+    assert_eq!(state.stack[0].v4.stack_item_id, activation);
     let hand = state.players[P0.index()].hand.len();
     let before = life(&state, P1);
     assert!(matches!(
