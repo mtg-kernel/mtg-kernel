@@ -35230,6 +35230,10 @@ fn flat_v9_round22c_eternal_recommandeered_reanimate_sprite_removes_brainstorm_a
 ///   Counterspell's, which leaves nothing reading the copy (round 24a,
 ///   finding 1); or with the parent's retarget and its crime replaced by
 ///   unrelated rows, its aim then Brainstorm. The first and the third undone
+///   again, held. Round 25c (rulings 2365-2376, review of bc55c9bc2, finding
+///   3): also refused with the copy's retarget naming the copy itself at the
+///   stack generation it keeps, or with the parent's retarget row written
+///   under the actor, its adjacent crime still the opponent's; each undone
 ///   again, held.
 /// - Taken copy misdirected (round 24g, finding 7): the actor's Misdirection
 ///   is announced at the opponent's copy with the actor's crime, and its
@@ -35478,6 +35482,46 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             .expect("the Misdirection's crime");
         r24_crime_restored_v1(&misdirection_crimeless(state), aim, &crime)
     };
+    // Round 25c (rulings 2365-2376, review of bc55c9bc2, finding 3): the
+    // copy's retarget naming the copy itself, at the stack generation its
+    // arena object keeps; and the opponent's Commandeer's last target row
+    // before the copy, its retarget, written under the actor, its adjacent
+    // crime still the opponent's. Each undone again.
+    let copy_self_aimed: EditFnV1<'_> = &|state| {
+        aimed_at(
+            state,
+            copy_aims[1],
+            (copy, game.objects.get(copy).zone_change_count),
+        )
+    };
+    let copy_self_aimed_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &copy_self_aimed(state),
+            copy_aims[1],
+            (grave, grave_generation),
+        )
+    };
+    let parent_retarget = || {
+        let (parent_cast, _, parent_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+        (parent_cast + 1..created)
+            .rev()
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+                        if *targeting_stack_item == parent_identity
+                )
+            })
+            .expect("the opponent's Commandeer's retarget row")
+    };
+    let parent_retarget_under = |state: &GameState, player: PlayerId| {
+        with_history_row_v1(state, parent_retarget(), |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(player);
+        })
+    };
+    let parent_retarget_actor: EditFnV1<'_> = &|state| parent_retarget_under(state, actor);
+    let parent_retarget_back: EditFnV1<'_> =
+        &|state| parent_retarget_under(&parent_retarget_actor(state), opponent);
     let mut edits: Vec<GameEditV1<'_>> = Vec::new();
     let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
     match play {
@@ -35701,9 +35745,33 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                 !r9e_moves_v1(&game, taken, parent_aims[1]..created).is_empty(),
                 "the countered Commandeer left before the copy was made"
             );
+            // Round 25c: the parent's retarget under the opponent with its
+            // crime, and the copy still on the stack at its own retarget.
+            assert!(
+                parent_retarget() == parent_aims[1]
+                    && matches!(
+                        history.get(parent_aims[1]),
+                        Some(CommittedEvent::Targeted { targeting_controller, .. })
+                            if *targeting_controller == opponent
+                    )
+                    && matches!(
+                        history.get(parent_aims[1] + 1),
+                        Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                            if *player == opponent && *targeting_stack_item == parent_identity
+                    ),
+                "the opponent's Commandeer's retarget written under the opponent, with its crime"
+            );
+            assert!(
+                copy_aims[1] < ceased(),
+                "the copy retargeted before it ceased"
+            );
             let kept_next = "the copy's announcement naming the countered Commandeer's next \
                              incarnation";
             let retarget_gone = "the copy's retarget row naming Counterspell's stack incarnation";
+            let self_aimed = "the copy's retarget row naming the copy itself at the stack \
+                              generation it keeps";
+            let parent_actor = "the opponent's Commandeer's retarget row written under the \
+                                actor, its adjacent crime still the opponent's";
             edits.extend([
                 (kept_next, copy_restacked),
                 (
@@ -35715,10 +35783,14 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                     "the opponent's Commandeer's retarget and its crime replaced by unrelated rows",
                     parent_unchanged,
                 ),
+                (self_aimed, copy_self_aimed),
+                (parent_actor, parent_retarget_actor),
             ]);
             restorations.extend([
                 (kept_next, copy_restacked_back),
                 (retarget_gone, copy_retarget_back),
+                (self_aimed, copy_self_aimed_back),
+                (parent_actor, parent_retarget_back),
             ]);
         }
     }
@@ -36354,6 +36426,10 @@ fn r24_above_reanimate_v1(
 /// - Sage (finding 4): the Sage copy's move onto the battlefield as a
 ///   token, and Sage of the Skies' own.
 /// - Ritual (finding 5): Dark Ritual's move to its owner's graveyard.
+///   Round 25b of PR #1173 (rulings 2365-2376, review of bc55c9bc2, finding
+///   2): also that move with only its `from` the hand, its cast, marker and
+///   destination kept, so no move takes the Ritual off its stack
+///   incarnation: refused; undone again, held.
 fn r24de_verdicts_v1(above: R24AboveV1, label: &str) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
@@ -36421,6 +36497,16 @@ fn r24de_verdicts_v1(above: R24AboveV1, label: &str) {
         &|state| back(state, cast_left(state, actor, "Sage of the Skies"));
     let ritual_late: EditFnV1<'_> = &|state| late(state, cast_left(state, opponent, "Dark Ritual"));
     let ritual_back: EditFnV1<'_> = &|state| back(state, cast_left(state, opponent, "Dark Ritual"));
+    // Round 25b (rulings 2365-2376, review of bc55c9bc2, finding 2): the
+    // Ritual's departure in place, only its `from` changed; undone again.
+    let ritual_from = |state: &GameState, zone: Zone| {
+        with_history_row_v1(state, cast_left(state, opponent, "Dark Ritual"), |row| {
+            row["ZoneChange"]["from"] = serde_json::json!(zone);
+        })
+    };
+    let ritual_from_hand: EditFnV1<'_> = &|state| ritual_from(state, Zone::Hand);
+    let ritual_from_hand_back: EditFnV1<'_> =
+        &|state| ritual_from(&ritual_from_hand(state), Zone::Stack);
     let (edits, moved): (Vec<GameEditV1<'_>>, Vec<GameEditV1<'_>>) = match above {
         R24AboveV1::Sage => {
             let copy = "the Sage copy's move onto the battlefield moved just after Reanimate's \
@@ -36435,7 +36521,12 @@ fn r24de_verdicts_v1(above: R24AboveV1, label: &str) {
         R24AboveV1::Ritual => {
             let ritual = "the opponent's Dark Ritual's move off the stack moved just after \
                           Reanimate's departure";
-            (vec![(ritual, ritual_late)], vec![(ritual, ritual_back)])
+            let hand = "the opponent's Dark Ritual's move to its graveyard recorded from the \
+                        hand, its cast, marker and destination kept";
+            (
+                vec![(ritual, ritual_late), (hand, ritual_from_hand)],
+                vec![(ritual, ritual_back), (hand, ritual_from_hand_back)],
+            )
         }
     };
     if let Ok(game) = &finished {
@@ -36497,7 +36588,8 @@ fn flat_v9_round24d_eternal_reanimate_return_below_resolved_sage_copy() {
 
 /// Round 24e of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
 /// 5): `r24de_verdicts_v1` with the opponent's Dark Ritual resolved above
-/// the actor's Reanimate.
+/// the actor's Reanimate. Round 25b (rulings 2365-2376, review of
+/// bc55c9bc2, finding 2): also its departure recorded from the hand.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
