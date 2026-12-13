@@ -6466,7 +6466,12 @@ fn prepare_copy_cast_v1(
 ///   1610-1619): every spell cast after the target row leaves the stack
 ///   before `at`, by a move at its own cast generation or a cessation naming
 ///   its identity, and nothing else leaves the stack there. A response's
-///   own target row names something else.
+///   own target row names something else. Round 16a (rulings 1770-1779):
+///   except a spell from below the trigger, removed, never onto the
+///   battlefield, by its exact cast before the target row and departure:
+///   with a response still open, or with none, under its own cycled Decree
+///   of Silence's counter after the target row
+///   (`completed_counter_responses_v1`).
 /// - A later departure shows nothing by itself (round 13g, rulings
 ///   1620-1629). The trigger stays on the stack and can still counter after
 ///   a permanent leaves, the Sprite included: on resolution the engine
@@ -6729,6 +6734,25 @@ fn completed_counter_responses_v1(
     sprite: Option<ObjectId>,
 ) -> Option<()> {
     let history = &state.engine.event_history;
+    // Round 16a (rulings 1770-1779): a spell from below the trigger leaving
+    // the stack at `i` before it resolves. It cannot have resolved, so it was
+    // removed: its latest published cast lies before the target row and `i`
+    // is that incarnation's departure (`lower_departure_v1`). With a
+    // response still open that is enough; the response must still finish.
+    // With none open it needs its own counter, a cycled Decree of Silence's
+    // trigger aimed at exactly that incarnation after the target row
+    // (`lower_counter_target_v1`, `cycled_decree_before_v1`). Every response
+    // to that trigger is cast after the target row too, so this scan has
+    // already seen them finish; no proof is re-entered.
+    let removed_below = |i: usize, spell: ObjectId, responding: bool| {
+        if responding {
+            lower_departure_v1(state, targeted, i, spell).is_some()
+        } else {
+            lower_counter_target_v1(state, targeted, i, spell).is_some_and(
+                |(decree, controller)| cycled_decree_before_v1(state, targeted, decree, controller),
+            )
+        }
+    };
     // Responses to the trigger: spells cast after its target row, each
     // with its cast identity and stack generation once published, still on
     // the stack.
@@ -6750,15 +6774,25 @@ fn completed_counter_responses_v1(
                     responses.push((*cast, None));
                 }
             }
-            // Only a response leaves the stack, at its own cast generation.
+            // A response leaves the stack at its own cast generation. Round
+            // 16a: or a spell from below, removed, never onto the battlefield.
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Stack,
+                to: left_for,
                 ..
             } => {
-                let index = responses
+                let Some(index) = responses
                     .iter()
-                    .position(|(response, _)| response == object)?;
+                    .position(|(response, _)| response == object)
+                else {
+                    if *left_for == Zone::Battlefield
+                        || !removed_below(i, *object, !responses.is_empty())
+                    {
+                        return None;
+                    }
+                    continue;
+                };
                 if responses[index].1.is_some_and(|(_, generation)| {
                     zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, generation))
                 }) {
@@ -6767,9 +6801,19 @@ fn completed_counter_responses_v1(
                 responses.remove(index);
             }
             CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
-                let index = responses.iter().position(|(_, cast)| {
+                let Some(index) = responses.iter().position(|(_, cast)| {
                     cast.is_some_and(|(identity, _)| identity == *stack_item_id)
-                })?;
+                }) else {
+                    // Round 16a: a Prepare copy from below, by its own cast
+                    // identity.
+                    let responding = !responses.is_empty();
+                    if !prepare_copy_cast_v1(state, i, *stack_item_id)
+                        .is_some_and(|copy| removed_below(i, copy, responding))
+                    {
+                        return None;
+                    }
+                    continue;
+                };
                 responses.remove(index);
             }
             // A permanent leaving the battlefield, the Sprite included, shows
