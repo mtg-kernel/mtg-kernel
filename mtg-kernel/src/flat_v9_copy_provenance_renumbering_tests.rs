@@ -38946,6 +38946,131 @@ fn flat_v9_round19s_eternal_curie_over_the_same_golem_hides_prototype() {
     capture_after_curie_v1(true);
 }
 
+/// One Curie payment persists across the removal of a borrowed Curie.
+/// Compare the saved form with the immediate lower effect on both orders.
+fn curie_and_saheeli_order_v1(physical: bool) {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for saheeli_first in [false, true] {
+        let (mut game, host) = if physical {
+            let mut state = ready_v1(actor);
+            let host = r12a_golem_v1(&mut state, actor, false);
+            (
+                reanimated_v1(&state, actor, host).expect("copy the physical Golem"),
+                host,
+            )
+        } else {
+            unselected_golem_v1()
+        };
+        let link = live_link_v1(&game, host);
+        let golem = game.objects.get(host).card_def;
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        let material = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+        let enforcer = game.objects.get(material).card_def;
+        if saheeli_first {
+            cover_with_model_v1(&mut game, actor, host, angler);
+        }
+        let aegis = equip_borrowed_v1(&mut game, actor, host, "Curie, Emergent Intelligence");
+        let curie = game.objects.get(host).card_def;
+        let payment = curie_payment_v1(&mut game, host, material);
+        if !saheeli_first {
+            let mut layered = game.clone();
+            let upper = equip_borrowed_v1(&mut layered, actor, host, "Wurmcoil Engine");
+            let wurm = layered.objects.get(host).card_def;
+            cover_with_model_v1(&mut layered, actor, host, angler);
+            assert_eq!(
+                crate::standard_cards_v1::aegis_copies_beneath_saheeli(&layered, link),
+                2
+            );
+            let label = format!("R19t Curie under two later effects physical={physical}");
+            check_saved_form_v1(&mut wrong, &label, &layered, host, wurm, enforcer);
+            disenchant_aegis_v1(&mut layered, actor, upper);
+            check_saved_form_v1(
+                &mut wrong,
+                &format!("{label} upper gone"),
+                &layered,
+                host,
+                enforcer,
+                wurm,
+            );
+            cover_with_model_v1(&mut game, actor, host, angler);
+        }
+        let (saved, other) = if saheeli_first {
+            (golem, enforcer)
+        } else {
+            (enforcer, golem)
+        };
+        for attached in [true, false] {
+            if !attached {
+                disenchant_aegis_v1(&mut game, actor, aegis);
+            }
+            let label =
+                format!("R19t physical={physical} first={saheeli_first} attached={attached}");
+            let copies = &game.eternal_v1.as_ref().unwrap().e7a.copies;
+            let record = copies
+                .iter()
+                .find(|c| c.host == link)
+                .expect("permanent copy");
+            let rank = crate::standard_cards_v1::aegis_copies_beneath_saheeli(&game, link);
+            assert_eq!(rank, usize::from(attached && !saheeli_first));
+            assert_eq!(
+                record.temporaries_beneath_v1,
+                usize::from(attached) + usize::from(saheeli_first)
+            );
+            assert_eq!(
+                crate::eternal_legacy_e7a_v1::copy_on_top(&game, link),
+                saheeli_first
+            );
+            check_saved_form_v1(&mut wrong, &label, &game, host, saved, other);
+            if !saheeli_first {
+                check_saved_form_v1(
+                    &mut wrong,
+                    &format!("{label} borrowed source"),
+                    &game,
+                    host,
+                    saved,
+                    curie,
+                );
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} missing payment"),
+                    &r9_unrelated_row_v1(&game, payment),
+                    true,
+                );
+            }
+            let mut changed = game.clone();
+            let copies = &mut changed.eternal_v1.as_mut().unwrap().e7a.copies;
+            let c = copies.iter_mut().find(|c| c.host == link).unwrap();
+            c.temporaries_beneath_v1 = usize::from(attached) + 2;
+            verdict_v1(
+                &mut wrong,
+                &format!("{label} impossible rank"),
+                &changed,
+                true,
+            );
+        }
+        let cleaned = continued_v1(&game, r20d_next_upkeep_v1);
+        if let Ok(done) = &cleaned {
+            assert_eq!(done.objects.get(host).card_def, enforcer);
+            assert!(crate::eternal_legacy_e7a_v1::copy_on_top(done, link));
+        }
+        let label = format!("R19t after cleanup physical={physical} first={saheeli_first}");
+        finished_verdicts_v1(&mut wrong, &label, &cleaned, &[]);
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, &cleaned);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19t_eternal_curie_layer_on_the_other_paid_golem() {
+    curie_and_saheeli_order_v1(false);
+}
+
+#[test]
+fn flat_v9_round19t_eternal_curie_layer_on_an_earlier_physical_donor() {
+    curie_and_saheeli_order_v1(true);
+}
+
 #[test]
 fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
     physical_donor_prototype_v1(false);
