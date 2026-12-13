@@ -16502,6 +16502,20 @@ enum R18aReturnV1 {
     /// Reanimate then returns (`eternal_cards_v1::e3`,
     /// `engine::retarget_spell_targets_v1`).
     RetargetedReanimate,
+    /// Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea,
+    /// finding 2): in round 16a's counter window only. As `ShallowGrave`,
+    /// the remover's Shallow Grave cast above the trigger; the other player
+    /// Commandeers Brainstorm, its own spell, then Misdirects that Commandeer
+    /// to Shallow Grave, and the remover Misdirects it back to Brainstorm. The
+    /// Commandeer resolves on Brainstorm, and Shallow Grave, still the
+    /// remover's, returns the Sprite (`r20b_commandeer_v1`).
+    SupersededCommandeer,
+    /// Round 20b: in round 16a's counter window only. As `CommandeeredGrave`,
+    /// the other player's Shallow Grave cast first; the remover Commandeers
+    /// Brainstorm, then Misdirects its own Commandeer to Shallow Grave once.
+    /// The Commandeer resolves on Shallow Grave, which then returns the
+    /// Sprite under the remover (`r20b_commandeer_v1`).
+    RedirectedCommandeer,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -21929,8 +21943,10 @@ fn r15l_removal_v1(
                     | R18aReturnV1::BloodletterReanimate
                     | R18aReturnV1::CommandeeredGrave
                     | R18aReturnV1::RetargetedReanimate
+                    | R18aReturnV1::SupersededCommandeer
+                    | R18aReturnV1::RedirectedCommandeer
             ) {
-                unreachable!("rounds 19c and 19d: in round 16a's counter window only")
+                unreachable!("rounds 19c to 20b: in round 16a's counter window only")
             }
             if how == R18aReturnV1::BoltedNecromancy {
                 r19a_bolt_v1(game, player, &trigger_waits);
@@ -22113,7 +22129,9 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
-        | R18aReturnV1::RetargetedReanimate => {}
+        | R18aReturnV1::RetargetedReanimate
+        | R18aReturnV1::SupersededCommandeer
+        | R18aReturnV1::RedirectedCommandeer => {}
     }
 }
 
@@ -22254,7 +22272,9 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         | R18aReturnV1::CorpseDance
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::CommandeeredGrave
-        | R18aReturnV1::RetargetedReanimate => remover,
+        | R18aReturnV1::RetargetedReanimate
+        | R18aReturnV1::SupersededCommandeer
+        | R18aReturnV1::RedirectedCommandeer => remover,
     }
 }
 
@@ -22280,7 +22300,9 @@ fn r18a_graveyard_sprite_v1(game: &GameState, graveyard: PlayerId) -> ObjectId {
 /// its Reanimate at that Sprite, the one in `graveyard`'s graveyard. Round
 /// 19a: likewise with the responding Aura's trigger on top. Round 19c: or
 /// its Necromancy whose trigger, aimed here at that Sprite, the other
-/// player answers (`r19c_answer_v1`).
+/// player answers (`r19c_answer_v1`). Round 20b: or a Shallow Grave, its own
+/// or the other player's, with a Commandeer and Misdirections played above
+/// it (`r20b_commandeer_v1`).
 fn r18a_returner_v1(
     game: &mut GameState,
     remover: PlayerId,
@@ -22338,6 +22360,21 @@ fn r18a_returner_v1(
             cast_v1(game, reanimate, &[Target::Object(spare)]);
             r19d_retarget_v1(game, remover, (reanimate, spare));
             reanimate
+        }
+        // Round 20b (rulings 2005-2017): the remover's Shallow Grave, or for
+        // a Redirected Commandeer the other player's, at its own priority,
+        // which then comes first (`r16a_counter_and_removal_v1`).
+        R18aReturnV1::SupersededCommandeer | R18aReturnV1::RedirectedCommandeer => {
+            let caster = if how == R18aReturnV1::RedirectedCommandeer {
+                remover.opponent()
+            } else {
+                remover
+            };
+            let grave = put(game, caster, "Shallow Grave", Zone::Hand);
+            add_mana_v1(game, caster, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            cast_v1(game, grave, &[]);
+            r20b_commandeer_v1(game, (remover, how), grave);
+            grave
         }
     }
 }
@@ -22526,6 +22563,151 @@ fn r19d_commandeer_v1(game: &mut GameState, remover: PlayerId, grave: ObjectId) 
     assert_eq!(game.objects.get(grave).owner, remover.opponent());
 }
 
+/// Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea, finding
+/// 2): with Shallow Grave `grave` just cast above the counter's trigger, the
+/// remover's for `SupersededCommandeer` and the other player's for
+/// `RedirectedCommandeer`, the player who did not cast it plays on to its
+/// own priority with it on top and casts Commandeer aimed at Brainstorm
+/// (`R15L_SECOND_BELOW_V1`), the actor's spell below the trigger, paid with
+/// mana. Then each Misdirection, paid with mana and cast at its caster's
+/// priority with that Commandeer on top, changes the Commandeer's one
+/// target to a new target the engine offers
+/// (`engine::spell_retarget_candidates_v1`):
+/// - Superseded: the actor, the Commandeer's caster, from Brainstorm to
+///   Shallow Grave, then `remover` back to Brainstorm. The Commandeer
+///   resolves on Brainstorm, its caster's own, and Shallow Grave stays the
+///   remover's.
+/// - Redirected: `remover`, its caster, from Brainstorm to Shallow Grave.
+///   The Commandeer resolves on Shallow Grave, now the remover's.
+///
+/// Plays on until the Commandeer has resolved into its graveyard, Shallow
+/// Grave on top again under `remover` and Brainstorm still the actor's.
+fn r20b_commandeer_v1(
+    game: &mut GameState,
+    (remover, how): (PlayerId, R18aReturnV1),
+    grave: ObjectId,
+) {
+    let lower = game
+        .stack
+        .iter()
+        .map(|item| item.source)
+        .find(|&source| game.objects.get(source).name == R15L_SECOND_BELOW_V1)
+        .expect("Brainstorm on the stack");
+    let superseded = how == R18aReturnV1::SupersededCommandeer;
+    let commander = if superseded {
+        remover.opponent()
+    } else {
+        remover
+    };
+    let on_top = |state: &GameState, source: ObjectId| {
+        state.stack.last().is_some_and(|item| {
+            item.source == source && item.kind == crate::state::StackItemKind::Spell
+        })
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == commander)
+                && on_top(state, grave)
+        },
+        |_, _| None,
+    );
+    let commandeer = put(game, commander, "Commandeer", Zone::Hand);
+    add_mana_v1(game, commander, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+    cast_v1(game, commandeer, &[Target::Object(lower)]);
+    // Paid with mana, not by exiling two blue cards.
+    if let Decision::ChooseCastMode { .. } = next_v1(game) {
+        act_v1(
+            game,
+            Action::ChooseCastMode(crate::engine::CastMode::Normal),
+        );
+    }
+    let aimed_at = |state: &GameState, target: ObjectId| {
+        state.stack.last().is_some_and(|item| {
+            item.source == commandeer && item.targets == [Target::Object(target)]
+        })
+    };
+    let redirect = |game: &mut GameState, caster: PlayerId, [from, to]: [ObjectId; 2]| {
+        let misdirection = put(game, caster, "Misdirection", Zone::Hand);
+        add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision,
+                    Decision::CastSpellOrPass { player: priority, castable_spells, .. }
+                    if *priority == caster && castable_spells.contains(&misdirection))
+                    && aimed_at(state, from)
+            },
+            |_, _| None,
+        );
+        cast_v1(game, misdirection, &[Target::Object(commandeer)]);
+        // Paid with mana, not by exiling a blue card.
+        if let Decision::ChooseCastMode { .. } = next_v1(game) {
+            act_v1(
+                game,
+                Action::ChooseCastMode(crate::engine::CastMode::Normal),
+            );
+        }
+        let offered = std::cell::Cell::new(false);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && state.objects.get(misdirection).zone == Zone::Graveyard
+                    && on_top(state, commandeer)
+            },
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(to)) =>
+                {
+                    offered.set(true);
+                    Some(Action::ChooseEffectTarget(Target::Object(to)))
+                }
+                _ => None,
+            },
+        );
+        assert!(offered.get(), "Misdirection offered the new target, chosen");
+        assert!(
+            aimed_at(game, to),
+            "Misdirection changed the Commandeer's target"
+        );
+    };
+    if superseded {
+        redirect(game, commander, [lower, grave]);
+        redirect(game, remover, [grave, lower]);
+    } else {
+        redirect(game, remover, [lower, grave]);
+    }
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && on_top(state, grave)
+                && state.objects.get(commandeer).zone == Zone::Graveyard
+        },
+        |_, _| None,
+    );
+    assert_eq!(
+        game.stack.last().map(|item| item.controller),
+        Some(remover),
+        "Shallow Grave is the remover's"
+    );
+    assert_eq!(
+        game.stack
+            .iter()
+            .find(|item| item.source == lower)
+            .map(|item| item.controller),
+        Some(remover.opponent()),
+        "Brainstorm is still the actor's"
+    );
+    let caster = if superseded {
+        remover
+    } else {
+        remover.opponent()
+    };
+    assert_eq!(game.objects.get(grave).owner, caster);
+}
+
 /// Round 19d: the Shallow Grave whose published cast is the row `cast`, and
 /// its stack generation there.
 fn r19d_grave_v1(game: &GameState, cast: usize) -> (ObjectId, u32) {
@@ -22648,6 +22830,134 @@ fn r19d_commandeer_rows_v1(
     );
     assert!(cast + 1 < left);
     [cast, cast - 2, cast - 1, left]
+}
+
+/// Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea, finding
+/// 2): the rows of the Commandeer and the Misdirections `how` plays
+/// (`r20b_commandeer_v1`) between Shallow Grave's published cast at `from`
+/// and the Sprite's return at `to`, each spell's by `r19d_spell_rows_v1`:
+/// the Commandeer's under its caster, the actor for `SupersededCommandeer`
+/// and `remover` for `RedirectedCommandeer`; each Misdirection's under its
+/// caster, the Commandeer's caster's and then `remover`'s, or `remover`'s
+/// alone. By position:
+/// - Each Misdirection's announcement just before its publication
+///   (`r20_marks_v1`): its one target row naming the Commandeer's stack
+///   incarnation under its caster, then its crime when the Commandeer is
+///   the other player's.
+/// - The Commandeer's rows by its own identity: its announcement naming
+///   Brainstorm `lower` at its stack generation, with its crime when
+///   Brainstorm is the other player's; then each retarget, written inside
+///   one Misdirection's resolution, between that Misdirection's `SpellCast`
+///   and its departure, under the Commandeer's caster: Shallow Grave `grave`
+///   at its stack generation with its crime, Shallow Grave being the other
+///   player's, or Brainstorm again with none.
+/// - Each Misdirection leaves before the next is cast, the last before the
+///   Commandeer leaves.
+///
+/// Returns the Commandeer's cast and departure, and for each Misdirection in
+/// history order its cast, the retarget row it wrote and its departure.
+fn r20b_commandeer_rows_v1(
+    game: &GameState,
+    (how, remover): (R18aReturnV1, PlayerId),
+    [(grave, grave_generation), (lower, lower_generation)]: [(ObjectId, u32); 2],
+    [from, to]: [usize; 2],
+) -> ([usize; 2], Vec<[usize; 3]>) {
+    let history = &game.engine.event_history;
+    let published = |cast: usize| match history.get(cast) {
+        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => (
+            receipt.spell,
+            receipt.stack_item_id,
+            receipt.stack_zone_change_count,
+        ),
+        _ => unreachable!("a published cast at {cast}"),
+    };
+    let superseded = how == R18aReturnV1::SupersededCommandeer;
+    let commander = if superseded {
+        remover.opponent()
+    } else {
+        remover
+    };
+    let [cast, left] = r19d_spell_rows_v1(game, (commander, "Commandeer"), [from, to]);
+    let (commandeer, identity, generation) = published(cast);
+    let casters = if superseded {
+        vec![commander, remover]
+    } else {
+        vec![remover]
+    };
+    let misdirections: Vec<[usize; 2]> = casters
+        .into_iter()
+        .map(|caster| {
+            let [misdirection_cast, misdirection_left] =
+                r19d_spell_rows_v1(game, (caster, "Misdirection"), [from, to]);
+            let (_, misdirection, _) = published(misdirection_cast);
+            let aim = R20MarkV1::Aim(commandeer, generation, caster);
+            let expected = if caster == commander {
+                vec![(misdirection_cast - 1, aim)]
+            } else {
+                vec![
+                    (misdirection_cast - 2, aim),
+                    (misdirection_cast - 1, R20MarkV1::Crime(caster)),
+                ]
+            };
+            assert_eq!(
+                r20_marks_v1(game, misdirection, from + 1..to),
+                expected,
+                "Misdirection's announcement just before its publication"
+            );
+            [misdirection_cast, misdirection_left]
+        })
+        .collect();
+    let marks = r20_marks_v1(game, identity, from + 1..to);
+    let retargets: Vec<usize> = marks
+        .iter()
+        .filter(|&&(at, mark)| at > cast && matches!(mark, R20MarkV1::Aim(..)))
+        .map(|&(at, _)| at)
+        .collect();
+    assert_eq!(
+        retargets.len(),
+        misdirections.len(),
+        "one retarget for each Misdirection: {marks:?}"
+    );
+    let to_lower = R20MarkV1::Aim(lower, lower_generation, commander);
+    let to_grave = R20MarkV1::Aim(grave, grave_generation, commander);
+    let crime = R20MarkV1::Crime(commander);
+    let expected = if superseded {
+        vec![
+            (cast - 1, to_lower),
+            (retargets[0], to_grave),
+            (retargets[0] + 1, crime),
+            (retargets[1], to_lower),
+        ]
+    } else {
+        vec![
+            (cast - 2, to_lower),
+            (cast - 1, crime),
+            (retargets[0], to_grave),
+            (retargets[0] + 1, crime),
+        ]
+    };
+    assert_eq!(
+        marks, expected,
+        "the Commandeer's announcement and each retarget"
+    );
+    let mut rows = Vec::new();
+    let mut previous = cast + 1;
+    for (&[misdirection_cast, misdirection_left], &retarget) in misdirections.iter().zip(&retargets)
+    {
+        assert!(
+            previous < misdirection_cast
+                && misdirection_cast + 1 < retarget
+                && retarget < misdirection_left,
+            "each retarget inside its Misdirection's resolution, in turn"
+        );
+        previous = misdirection_left;
+        rows.push([misdirection_cast, retarget, misdirection_left]);
+    }
+    assert!(
+        previous < left,
+        "the last Misdirection left before the Commandeer"
+    );
+    ([cast, left], rows)
 }
 
 /// Round 19c of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
@@ -22846,7 +23156,10 @@ fn r19c_cleaned_up_v1(mut state: GameState, removal: R15lRemovalV1) -> GameState
 ///   A Commandeered Shallow Grave is the other player's cast, read as
 ///   Shallow Grave; the Commandeer's rows by `r19d_commandeer_rows_v1`. A
 ///   retargeted Reanimate, as Reanimate, with the Sprite's one earlier move
-///   in the window, its death under `remover`, after that cast.
+///   in the window, its death under `remover`, after that cast. Round 20b
+///   (rulings 2005-2017): a Superseded Commandeer's Shallow Grave is the
+///   remover's cast and a Redirected Commandeer's the other player's, each
+///   read as Shallow Grave; their other rows by `r20b_commandeer_rows_v1`.
 /// - Round 19a (rulings 1922-1931): Bolted, as Necromancy, with the
 ///   Sprite's one earlier move in the window, its death from the
 ///   battlefield under `remover` into its graveyard, before that cast.
@@ -22873,14 +23186,21 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::AnsweredNecromancy(_)
         | R18aReturnV1::FlashedNecromancy => "Necromancy",
-        R18aReturnV1::ShallowGrave | R18aReturnV1::CommandeeredGrave => "Shallow Grave",
+        R18aReturnV1::ShallowGrave
+        | R18aReturnV1::CommandeeredGrave
+        | R18aReturnV1::SupersededCommandeer
+        | R18aReturnV1::RedirectedCommandeer => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
         R18aReturnV1::Reanimate
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::RetargetedReanimate => "Reanimate",
     };
     // Round 19d: a Commandeered Shallow Grave is the other player's cast.
-    let caster = if how == R18aReturnV1::CommandeeredGrave {
+    // Round 20b: a Redirected Commandeer's too.
+    let caster = if matches!(
+        how,
+        R18aReturnV1::CommandeeredGrave | R18aReturnV1::RedirectedCommandeer
+    ) {
         remover.opponent()
     } else {
         remover
@@ -22991,7 +23311,9 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::Reanimate
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
-        | R18aReturnV1::RetargetedReanimate => {
+        | R18aReturnV1::RetargetedReanimate
+        | R18aReturnV1::SupersededCommandeer
+        | R18aReturnV1::RedirectedCommandeer => {
             let [departed] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning {name} left the stack once")
             };
@@ -23251,8 +23573,10 @@ fn r15l_removal_rows_v1(
                 | R18aReturnV1::FlashedNecromancy
                 | R18aReturnV1::BloodletterReanimate
                 | R18aReturnV1::CommandeeredGrave
-                | R18aReturnV1::RetargetedReanimate => {
-                    unreachable!("rounds 19c and 19d: in round 16a's counter window only")
+                | R18aReturnV1::RetargetedReanimate
+                | R18aReturnV1::SupersededCommandeer
+                | R18aReturnV1::RedirectedCommandeer => {
+                    unreachable!("rounds 19c to 20b: in round 16a's counter window only")
                 }
             };
             let expected: Vec<usize> = if how == R18aReturnV1::BoltedNecromancy {
@@ -23422,7 +23746,13 @@ fn r16a_counter_and_removal_v1(
     let offered = std::cell::RefCell::new(Vec::new());
     // Round 19d (rulings 1938-1947): the other player, the active player,
     // acts first for a Commandeered Shallow Grave.
-    let first = if removal == R15lRemovalV1::ReturnedSprite(R18aReturnV1::CommandeeredGrave) {
+    // Round 20b (rulings 2005-2017): and for a Redirected Commandeer's.
+    let first = if matches!(
+        removal,
+        R15lRemovalV1::ReturnedSprite(
+            R18aReturnV1::CommandeeredGrave | R18aReturnV1::RedirectedCommandeer
+        )
+    ) {
         player.opponent()
     } else {
         player
@@ -23631,8 +23961,11 @@ fn r16a_counter_and_removal_v1(
         let eternal = game.eternal_v1.as_ref().expect("the Eternal state");
         match how {
             // Round 19d: a Commandeered one records the resolving
-            // controller, the remover.
-            R18aReturnV1::ShallowGrave | R18aReturnV1::CommandeeredGrave => {
+            // controller, the remover. Round 20b: likewise either way.
+            R18aReturnV1::ShallowGrave
+            | R18aReturnV1::CommandeeredGrave
+            | R18aReturnV1::SupersededCommandeer
+            | R18aReturnV1::RedirectedCommandeer => {
                 assert!(eternal.e7a.shallow_graves.iter().any(|record| {
                     record.source.source == remover
                         && record.controller == player
@@ -26563,8 +26896,10 @@ fn r19a_returned_edits_v1(
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
-        | R18aReturnV1::RetargetedReanimate => {
-            unreachable!("rounds 19c and 19d: in round 16a's counter window only")
+        | R18aReturnV1::RetargetedReanimate
+        | R18aReturnV1::SupersededCommandeer
+        | R18aReturnV1::RedirectedCommandeer => {
+            unreachable!("rounds 19c to 20b: in round 16a's counter window only")
         }
     }
     edits
@@ -27501,6 +27836,19 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   too with the Commandeer's or Misdirection's target row moved after its
 ///   publication, Misdirection's moved before the Bolt's announcement, or
 ///   the Commandeer's crime under the actor; each undone again, held.
+/// - Round 20b (rulings 2005-2017, review of 504207bea, finding 2): or the
+///   opponent's Shallow Grave, the actor's Commandeer aimed at Brainstorm
+///   Misdirected to it by the actor and back by the opponent; or the
+///   actor's Shallow Grave, cast first, the opponent's Commandeer aimed at
+///   Brainstorm Misdirected to it once by the opponent
+///   (`r20b_commandeer_v1`, `r20b_commandeer_rows_v1`): the crossing rows
+///   add the Commandeer's and each Misdirection's. Refused as for Shallow
+///   Grave (but the cast under the other player for the actor's), and with
+///   the Commandeer's crime on its retarget to Shallow Grave or that
+///   retarget row under the other player, that row naming Shallow Grave's
+///   next stack generation, its last retarget row moved after its departure,
+///   or its departure moved after the Sprite's entry; each undone again,
+///   held.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -27768,6 +28116,32 @@ fn counter_response_verdicts_v1(
                         removed,
                     ]
                 }
+                // Round 20b (rulings 2005-2017): the Commandeer's and each
+                // Misdirection's cast, `SpellCast` and departure between the
+                // Shallow Grave's cast and the Sprite's entry.
+                R18aReturnV1::SupersededCommandeer | R18aReturnV1::RedirectedCommandeer => {
+                    let ([commandeer_cast, commandeer_left], misdirections) =
+                        r20b_commandeer_rows_v1(
+                            &game,
+                            (how, opponent),
+                            [
+                                r19d_grave_v1(&game, returner_cast),
+                                (lower, lower_generation),
+                            ],
+                            [returner_cast, faerie_entry],
+                        );
+                    let mut expected = vec![
+                        returner_cast,
+                        returner_cast + 1,
+                        commandeer_cast,
+                        commandeer_cast + 1,
+                    ];
+                    for [cast, _, left] in misdirections {
+                        expected.extend([cast, cast + 1, left]);
+                    }
+                    expected.extend([commandeer_left, faerie_entry, returner_row, removed]);
+                    expected
+                }
                 // Round 19d: the Bolt's and Misdirection's casts, `SpellCast`
                 // rows and departures between Reanimate's cast and the
                 // Sprite's entry; the Sprite's death crosses nothing.
@@ -28030,6 +28404,73 @@ fn counter_response_verdicts_v1(
                 row["CrimeCommitted"]["player"] = serde_json::json!(opponent);
             },
         )
+    };
+    // Round 20b (rulings 2005-2017, review of 504207bea, finding 2): the
+    // Commandeer's and each Misdirection's rows, with the retarget each wrote,
+    // and the Commandeer's caster.
+    let redirected = match removal {
+        R15lRemovalV1::ReturnedSprite(
+            how @ (R18aReturnV1::SupersededCommandeer | R18aReturnV1::RedirectedCommandeer),
+        ) => Some(r20b_commandeer_rows_v1(
+            &game,
+            (how, opponent),
+            [
+                r19d_grave_v1(&game, returner_rows()[0]),
+                (lower, lower_generation),
+            ],
+            [returner_rows()[0], first],
+        )),
+        _ => None,
+    };
+    let redirected_rows = || {
+        redirected
+            .as_ref()
+            .expect("the Commandeer's and Misdirections' rows")
+    };
+    let commander = if removal == R15lRemovalV1::ReturnedSprite(R18aReturnV1::SupersededCommandeer)
+    {
+        actor
+    } else {
+        opponent
+    };
+    // The first retarget, to Shallow Grave, with its crime; the last, the
+    // Commandeer's final aim; and the Commandeer's departure.
+    let to_grave = || redirected_rows().1[0][1];
+    let last_retarget = || redirected_rows().1.last().expect("a Misdirection")[1];
+    let redirected_left = || redirected_rows().0[1];
+    let to_grave_crime_under = |state: &GameState, player: PlayerId| {
+        with_history_row_v1(state, to_grave() + 1, |row| {
+            row["CrimeCommitted"]["player"] = serde_json::json!(player);
+        })
+    };
+    let to_grave_crime_other: EditFnV1<'_> =
+        &|state| to_grave_crime_under(state, commander.opponent());
+    let to_grave_crime_back: EditFnV1<'_> =
+        &|state| to_grave_crime_under(&to_grave_crime_other(state), commander);
+    let to_grave_restacked: EditFnV1<'_> = &|state| next_incarnation(state, to_grave());
+    let to_grave_restacked_back: EditFnV1<'_> = &|state| {
+        let (_, generation) = r19d_grave_v1(&game, returner_rows()[0]);
+        with_history_row_v1(&to_grave_restacked(state), to_grave(), |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(generation);
+        })
+    };
+    let to_grave_aimer = |state: &GameState, player: PlayerId| {
+        with_history_row_v1(state, to_grave(), |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(player);
+        })
+    };
+    let to_grave_other: EditFnV1<'_> = &|state| to_grave_aimer(state, commander.opponent());
+    let to_grave_other_back: EditFnV1<'_> =
+        &|state| to_grave_aimer(&to_grave_other(state), commander);
+    let final_aim_late: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, last_retarget(), redirected_left());
+    let final_aim_late_back: EditFnV1<'_> = &|state| {
+        with_history_row_raised_v1(&final_aim_late(state), redirected_left(), last_retarget())
+    };
+    let redirected_unfinished: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, redirected_left(), first);
+    let redirected_unfinished_back: EditFnV1<'_> = &|state| {
+        with_history_row_raised_v1(&redirected_unfinished(state), first, redirected_left())
     };
     // Round 19d: Misdirection's cast, its target row and its departure, and
     // the retargeted Sprite's death. Round 20a: and the Bolt's cast.
@@ -28387,7 +28828,9 @@ fn counter_response_verdicts_v1(
                     | R18aReturnV1::Reanimate
                     | R18aReturnV1::BloodletterReanimate
                     | R18aReturnV1::CommandeeredGrave
-                    | R18aReturnV1::RetargetedReanimate => {
+                    | R18aReturnV1::RetargetedReanimate
+                    | R18aReturnV1::SupersededCommandeer
+                    | R18aReturnV1::RedirectedCommandeer => {
                         edits.extend([
                             (
                                 "the returning spell's published cast replaced by an unrelated row",
@@ -28401,7 +28844,11 @@ fn counter_response_verdicts_v1(
                         ]);
                         // Round 19d: a Commandeered Shallow Grave is already
                         // the actor's cast; its Commandeer is edited below.
-                        if how != R18aReturnV1::CommandeeredGrave {
+                        // Round 20b: a Redirected Commandeer's too.
+                        if !matches!(
+                            how,
+                            R18aReturnV1::CommandeeredGrave | R18aReturnV1::RedirectedCommandeer
+                        ) {
                             edits.push((
                                 "the returning spell's published cast under the other player",
                                 returner_other_caster,
@@ -28456,6 +28903,46 @@ fn counter_response_verdicts_v1(
                                     "the Commandeer's crime under the actor",
                                     commandeer_crime_back,
                                 ),
+                            ]);
+                        }
+                        // Round 20b (rulings 2005-2017, review of 504207bea,
+                        // finding 2): each retarget's evidence broken alone,
+                        // then undone again. The retarget to Shallow Grave is
+                        // superseded or final; the last retarget is final.
+                        if redirected.is_some() {
+                            let retargets: [GameEditV1<'_>; 5] = [
+                                (
+                                    "the Commandeer's crime on its retarget to Shallow Grave \
+                                     under the other player",
+                                    to_grave_crime_other,
+                                ),
+                                (
+                                    "the Commandeer's retarget row naming Shallow Grave's next \
+                                     stack generation",
+                                    to_grave_restacked,
+                                ),
+                                (
+                                    "the Commandeer's retarget row to Shallow Grave under the \
+                                     other player",
+                                    to_grave_other,
+                                ),
+                                (
+                                    "the Commandeer's last retarget row moved after its departure",
+                                    final_aim_late,
+                                ),
+                                (
+                                    "the Commandeer's departure moved after the second Sprite's \
+                                     entry",
+                                    redirected_unfinished,
+                                ),
+                            ];
+                            edits.extend(retargets);
+                            restorations.extend([
+                                (retargets[0].0, to_grave_crime_back),
+                                (retargets[1].0, to_grave_restacked_back),
+                                (retargets[2].0, to_grave_other_back),
+                                (retargets[3].0, final_aim_late_back),
+                                (retargets[4].0, redirected_unfinished_back),
                             ]);
                         }
                         if matches!(
@@ -29169,6 +29656,88 @@ fn flat_v9_round19d_eternal_retargeted_reanimate_sprite_removes_brainstorm_after
         "R19d the opponent's cycled Decree aimed at Dark Ritual, then its own Bolted Sprite, \
          returned by its Reanimate after Misdirection changed its target, countered Brainstorm, \
          below the actor's Necromancy",
+    );
+}
+
+/// Round 20b of PR #1173 (rulings 2005-2017, review of 504207bea, finding
+/// 2, the superseded retarget): as the round 18b Shallow Grave game, the
+/// opponent's Sprite aimed at Dark Ritual; with its trigger on top the
+/// opponent casts Shallow Grave. The actor Commandeers its own Brainstorm
+/// and Misdirects that Commandeer to Shallow Grave; the opponent Misdirects
+/// it back to Brainstorm. Shallow Grave stays the opponent's and returns
+/// its own Sprite, which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round20b_eternal_superseded_commandeer_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::SupersededCommandeer),
+        ),
+        "R20b the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by its \
+         Shallow Grave after the actor's Commandeer was Misdirected to it and back, countered \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 20b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round20b_eternal_superseded_commandeer_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::SupersededCommandeer),
+        ),
+        "R20b the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         its Shallow Grave after the actor's Commandeer was Misdirected to it and back, countered \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 20b (finding 2, the final retarget): as the round 19d Commandeered
+/// Shallow Grave game, but the opponent's Commandeer aims at Brainstorm and
+/// the opponent then Misdirects it to the actor's Shallow Grave, so it
+/// resolves on Shallow Grave, which returns the opponent's own Sprite under
+/// the opponent, and that Sprite counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round20b_eternal_redirected_commandeer_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RedirectedCommandeer),
+        ),
+        "R20b the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by the \
+         actor's Shallow Grave that its Commandeer took after Misdirection, countered Brainstorm, \
+         below the actor's Necromancy",
+    );
+}
+
+/// Round 20b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round20b_eternal_redirected_commandeer_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RedirectedCommandeer),
+        ),
+        "R20b the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         the actor's Shallow Grave that its Commandeer took after Misdirection, countered \
+         Brainstorm, below the actor's Necromancy",
     );
 }
 
