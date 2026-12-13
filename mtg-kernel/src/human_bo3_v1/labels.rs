@@ -919,7 +919,7 @@ fn blood_crypt_entry_life_payment_has_a_fixed_seat_human_prompt() {
                 .collect::<Vec<_>>();
             assert!(
                 labels[0].starts_with("Do not pay 2 life for Blood Crypt [")
-                    && labels[0].ends_with("]; it enters tapped"),
+                    && labels[0].ends_with("] (enters tapped)"),
                 "{labels:?}"
             );
             assert!(
@@ -1001,6 +1001,25 @@ fn blood_crypt_entry_life_payment_has_a_fixed_seat_human_prompt() {
             let mut too_low = observation.clone();
             too_low.projection.surface.life_totals[seat] = 1;
             assert!(unsupported(&actions, &too_low));
+            let mut invalid = actions.clone();
+            let A::ChooseEffectOption { option_index, .. } = &mut invalid[1] else {
+                unreachable!();
+            };
+            *option_index = 2;
+            assert!(unsupported(&invalid, &observation));
+            assert!(unsupported(
+                &edited(&actions, |_, source, _| source.zone_change_count += 1),
+                &observation
+            ));
+            let mut discarding = observation.clone();
+            discarding.projection.surface.engine_context.pending_discard =
+                Some(crate::rl::PendingDiscardSemanticV2 {
+                    player: human,
+                    count: 1,
+                    resume_stage: crate::rl::DiscardResumeSemanticV2::None,
+                    resume_source: None,
+                });
+            assert!(unsupported(&actions, &discarding));
 
             // Answer through the human-chosen engine row.
             let SurfaceAction::Action(action) = rows[indices[usize::from(pay)] as usize]
