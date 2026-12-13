@@ -30792,6 +30792,102 @@ fn flat_v9_round21h_eternal_dress_down_after_the_loss() {
     r21h_loss_v1(false);
 }
 
+/// Tidebinder counters the creature's granted ability. Its equipment
+/// supplies the ability but is not the permanent that loses abilities.
+fn r21i_tidebinder_v1(suppress: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let shooter = if suppress { bloodletter } else { angler };
+    let bow = put(&mut game, actor, "Viridian Longbow", Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 3)]);
+    activate_v1(&mut game, bow, 0, &[Target::Object(shooter)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(bow).v4.attached_to,
+        Some(live_link_v1(&game, shooter))
+    );
+    activate_v1(&mut game, shooter, 0, &[Target::Object(angler)]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::CastSpellOrPass { player, .. } if player == actor
+    ));
+    let item = game.stack.last().unwrap();
+    assert_eq!(item.source, shooter);
+    let target = Target::StackItem(item.v4.stack_item_id);
+    let binder = put(&mut game, actor, "Tishana's Tidebinder", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    cast_v1(&mut game, binder, &[]);
+    run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+        Decision::ChooseTargets {
+            spell,
+            legal_targets,
+            ..
+        } if *spell == binder && legal_targets.contains(&target) => {
+            Some(Action::ChooseTarget(target))
+        }
+        Decision::ChooseTargets {
+            spell,
+            can_finish: true,
+            ..
+        } if *spell == binder => Some(Action::FinishEffectSelection),
+        _ => None,
+    });
+    assert_eq!(game.objects.get(angler).damage, 0);
+    let removed = crate::standard_creatures_v1::removal_timestamp;
+    assert!(removed(&game, shooter).is_some());
+    assert_eq!(removed(&game, bloodletter).is_some(), suppress);
+    let game = r21e_response_v1(game);
+    let expected = if suppress { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "Tidebinder live", &copied, loss, expected, true);
+    let source_gone = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|done| r12a_cast_down_v1(done, actor, binder));
+    if let Ok(state) = &source_gone {
+        assert!(removed(state, shooter).is_none());
+    }
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Tidebinder left after the loss",
+        &source_gone,
+        loss,
+        expected,
+        true,
+    );
+    if suppress {
+        let host_gone = copied.and_then(|done| r12a_cast_down_v1(&done, actor, bloodletter));
+        r20k_loss_checks_v1(
+            &mut wrong,
+            "the shooter left after the loss",
+            &host_gone,
+            loss,
+            expected,
+            false,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21i_eternal_tidebinder_counters_bloodletters_granted_ability() {
+    r21i_tidebinder_v1(true);
+}
+
+#[test]
+fn flat_v9_round21i_eternal_tidebinder_counters_another_creatures_granted_ability() {
+    r21i_tidebinder_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
