@@ -42715,8 +42715,100 @@ fn retrieve_exile_with_karn_v1(game: &mut GameState, card: ObjectId) {
     r21k_first_main_v1(game, actor);
 }
 
+/// Keep the original aim and counter only the physical spell. The
+/// response to Aegis and the unrelated exile differ in when the copy ends.
+fn copy_then_counter_original_v1(game: &mut GameState, spell: ObjectId, target: ObjectId) {
+    let actor = PlayerId::P0;
+    let lutri = put(game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+    cast_v1(game, lutri, &[]);
+    let copy_on_top = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.is_copy
+                    && item.targets == [Target::Object(target)]
+                    && state
+                        .objects
+                        .get(item.source)
+                        .spell_copy_origin
+                        .is_some_and(|origin| origin.parent == spell)
+            })
+    };
+    run_until_v1(game, copy_on_top, |_, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(spell)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(spell)))
+        }
+        Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(0)),
+        _ => None,
+    });
+    let counter = put(game, actor, "Counterspell", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 2)]);
+    cast_v1(game, counter, &[Target::Object(spell)]);
+    run_until_v1(game, copy_on_top, |_, _| None);
+    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+}
+
+fn copy_and_exile_order_v1(
+    game: &GameState,
+    before: usize,
+    spell: ObjectId,
+    card: ObjectId,
+) -> (usize, usize) {
+    let rows = &game.engine.event_history[before..];
+    let (created, copy, id) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| match row {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            } if origin.parent == spell => Some((i, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("response copy");
+    let end = rows
+        .iter()
+        .position(|row| match row {
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: object,
+                stack_item_id,
+            } => *object == copy && *stack_item_id == id,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } => *object == copy && game.objects.get(copy).v4.is_token,
+            _ => false,
+        })
+        .expect("finished copy");
+    let exile = rows
+        .iter()
+        .position(|row| {
+            matches!(row,
+                CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Exile, .. }
+                    if *object == card
+            )
+        })
+        .expect("card exiled");
+    assert!(created < end && created < exile);
+    (end, exile)
+}
+
 #[test]
 fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
+    wrenn_then_swords_v1(false);
+}
+
+#[test]
+fn flat_v9_round19aj_eternal_a_lutri_copy_exiles_above_the_earlier_target() {
+    wrenn_then_swords_v1(true);
+}
+
+fn wrenn_then_swords_v1(copy: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -42737,8 +42829,16 @@ fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
     assert_eq!(game.objects.get(card).damage, 1);
     let swords = put(&mut game, actor, "Swords to Plowshares", Zone::Hand);
     add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
+    let before = game.engine.event_history.len();
     cast_v1(&mut game, swords, &[Target::Object(card)]);
+    if copy {
+        copy_then_counter_original_v1(&mut game, swords, card);
+    }
     settle_choosing_v1(&mut game, None);
+    if copy {
+        let (end, exile) = copy_and_exile_order_v1(&game, before, swords, card);
+        assert!(exile < end);
+    }
     assert_eq!(game.objects.get(card).zone, Zone::Exile);
     assert!(game.objects.get(card).v4.exiled_by.is_none());
     move_aegis_v1(&mut game, aegis, host);
@@ -42758,15 +42858,33 @@ fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
 
 #[test]
 fn flat_v9_round19ai_eternal_a_completed_response_allows_the_earlier_exile_trigger() {
-    completed_aegis_response_v1(false);
+    completed_aegis_response_v1(AegisResponseV1::Shock);
 }
 
 #[test]
 fn flat_v9_round19ai_eternal_a_ceased_prepare_spell_allows_the_earlier_exile_trigger() {
-    completed_aegis_response_v1(true);
+    completed_aegis_response_v1(AegisResponseV1::Recall);
 }
 
-fn completed_aegis_response_v1(prepare: bool) {
+#[test]
+fn flat_v9_round19aj_eternal_a_shock_copy_ceases_before_the_aegis_exile() {
+    completed_aegis_response_v1(AegisResponseV1::CopiedShock);
+}
+
+#[test]
+fn flat_v9_round19aj_eternal_a_sage_copy_enters_before_the_aegis_exile() {
+    completed_aegis_response_v1(AegisResponseV1::Sage);
+}
+
+#[derive(Clone, Copy)]
+enum AegisResponseV1 {
+    Shock,
+    Recall,
+    CopiedShock,
+    Sage,
+}
+
+fn completed_aegis_response_v1(response: AegisResponseV1) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -42776,7 +42894,7 @@ fn completed_aegis_response_v1(prepare: bool) {
         "Boulderbranch Golem",
         Zone::Battlefield,
     );
-    let response = if prepare {
+    let answer = if matches!(response, AegisResponseV1::Recall) {
         let emeritus = put(&mut game, actor, "Emeritus of Ideation", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
         cast_v1(&mut game, emeritus, &[]);
@@ -42787,12 +42905,14 @@ fn completed_aegis_response_v1(prepare: bool) {
             .copied()
             .find(|&id| game.objects.get(id).name == "Ancestral Recall")
             .expect("prepared Recall");
-        (copy, ManaColor::U, Target::Player(actor))
+        (copy, Some((ManaColor::U, Target::Player(actor))))
+    } else if matches!(response, AegisResponseV1::Sage) {
+        put(&mut game, actor, "Aluren", Zone::Battlefield);
+        (put(&mut game, actor, "Sage of the Skies", Zone::Hand), None)
     } else {
         (
             put(&mut game, actor, "Shock", Zone::Hand),
-            ManaColor::R,
-            Target::Object(card),
+            Some((ManaColor::R, Target::Object(card))),
         )
     };
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
@@ -42808,12 +42928,19 @@ fn completed_aegis_response_v1(prepare: bool) {
         |_, _| None,
     );
     act_v1(&mut game, Action::ChooseTarget(Target::Object(card)));
-    let (spell, color, target) = response;
+    let (spell, payment) = answer;
     let before = game.engine.event_history.len();
-    add_mana_v1(&mut game, actor, &[(color, 1)]);
-    cast_v1(&mut game, spell, &[target]);
+    if let Some((color, target)) = payment {
+        add_mana_v1(&mut game, actor, &[(color, 1)]);
+        cast_v1(&mut game, spell, &[target]);
+    } else {
+        cast_v1(&mut game, spell, &[]);
+    }
+    if matches!(response, AegisResponseV1::CopiedShock) {
+        copy_then_counter_original_v1(&mut game, spell, card);
+    }
     settle_choosing_v1(&mut game, None);
-    if prepare {
+    if matches!(response, AegisResponseV1::Recall) {
         let response_rows = &game.engine.event_history[before..];
         let identity = response_rows
             .iter()
@@ -42831,6 +42958,12 @@ fn completed_aegis_response_v1(prepare: bool) {
             CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Exile, .. }
             if *object == card
         )));
+    } else if matches!(
+        response,
+        AegisResponseV1::CopiedShock | AegisResponseV1::Sage
+    ) {
+        let (end, exile) = copy_and_exile_order_v1(&game, before, spell, card);
+        assert!(end < exile);
     } else {
         assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
     }
