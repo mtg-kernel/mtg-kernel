@@ -10198,6 +10198,22 @@ fn grant_origin_recorded_v1(
         })
 }
 
+/// Aegis changes the visible printing and leaves the token's own
+/// modifier record in place. Read it on the same link, independently
+/// of what its receivers saw. Saheeli has a separate saved record.
+#[cfg(feature = "popular-202612-fixtures")]
+fn token_mods_under_aegis_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
+    let live = state.objects.try_get(token.object)?;
+    (live.zone == Zone::Battlefield
+        && live.zone_change_count == token.zone_change_count
+        && live.v4.face_down_v1.is_none()
+        && crate::standard_cards_v1::active_aegis_copy(state, token.object)
+        && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, token.object)
+        && !crate::eternal_cube_c8c_v1::active_copy(state, token.object)
+        && !crate::eternal_legacy_e7a_v1::active_copy(state, token.object))
+    .then(|| current_copy_mods(state, token).unwrap_or_default())
+}
+
 /// The creature grant observed on the receipt-free token `token`, created
 /// at `created` with `definition` (rulings 918-945 on PR #1173):
 /// `Ok(Some(grant))` while that incarnation is on the battlefield with no
@@ -10215,10 +10231,10 @@ fn grant_origin_recorded_v1(
 /// latest on it, no upkeep since) observes that application's values and
 /// must record its grant, else it contradicts the effect it was taken
 /// under, and so does an application failing its direct checks
-/// (`saheeli_application_direct_v1`); the others observe the token's own
-/// grant and must agree. `Ok(None)` when nothing observes the token's own
-/// grant (the absence of an observation is no empty grant), `Err(())` on a
-/// contradiction.
+/// (`saheeli_application_direct_v1`). A matching Aegis can instead
+/// expose a normal printing. A receiver seeing just that form observes
+/// no underlying grant. All other observations of the token agree, or
+/// the function reports a contradiction.
 #[cfg(feature = "popular-202612-fixtures")]
 fn observed_token_grant_v1(
     state: &GameState,
@@ -10232,6 +10248,9 @@ fn observed_token_grant_v1(
     }) && !copy_layer_over_v1(state, token.object)
     {
         return Ok(Some(creature_grant(state, token.object)));
+    }
+    if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+        return Ok(Some(installed.creature_grant_v1));
     }
     let history = &state.engine.event_history;
     let preserved = |values: &CopiableValuesV1| {
@@ -10314,7 +10333,13 @@ fn observed_token_grant_v1(
         let Some(observed) = observed else {
             continue;
         };
-        match layer_at(at)? {
+        let layer = layer_at(at)?;
+        if observed.is_empty()
+            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+        {
+            continue;
+        }
+        match layer {
             Some(layer) => {
                 if observed != layer {
                     return Err(());
@@ -11209,6 +11234,8 @@ fn token_mods_seen_v1(
         seen.push(TokenModsSeenV1::Exact(
             crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
         ));
+    } else if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+        seen.push(TokenModsSeenV1::Exact(installed));
     }
     let history = &state.engine.event_history;
     let covered_at = |at: usize| -> Result<bool, ()> {
@@ -11247,6 +11274,12 @@ fn token_mods_seen_v1(
         Ok(false)
     };
     let vaultborn = card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT);
+    // An equal-printing borrow is visible only in a receiver that saw
+    // the normal form, including its own independently added exceptions.
+    let plain_borrow = |at, receiver: &TokenModsSeenV1| {
+        receiver.admits(&C8bCopyModsV1::default())
+            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+    };
     for (at, event) in history
         .of_kinds_v2(&[
             EventKindV1::CopyEntryProvenanceV1,
@@ -11281,15 +11314,20 @@ fn token_mods_seen_v1(
                     values,
                 } if *donor == token && values.card_def == definition => {
                     if !covered_at(at)? {
-                        match entry_application_direct_v1(state, at, *host, *donor, values)
-                            .ok_or(())?
-                        {
-                            EntryCopyKindV1::Creature(rule) => seen
-                                .push(TokenModsSeenV1::Granted(rule.grant(), values.mods.clone())),
-                            EntryCopyKindV1::PhantasmalImage => {
-                                seen.push(TokenModsSeenV1::Image(values.mods.clone()))
-                            }
-                            EntryCopyKindV1::SuperiorSpiderMan => {}
+                        let receiver =
+                            match entry_application_direct_v1(state, at, *host, *donor, values)
+                                .ok_or(())?
+                            {
+                                EntryCopyKindV1::Creature(rule) => {
+                                    TokenModsSeenV1::Granted(rule.grant(), values.mods.clone())
+                                }
+                                EntryCopyKindV1::PhantasmalImage => {
+                                    TokenModsSeenV1::Image(values.mods.clone())
+                                }
+                                EntryCopyKindV1::SuperiorSpiderMan => continue,
+                            };
+                        if !plain_borrow(at, &receiver) {
+                            seen.push(receiver);
                         }
                     }
                     continue;
@@ -11323,7 +11361,7 @@ fn token_mods_seen_v1(
         let Some(receiver) = receiver else {
             continue;
         };
-        if covered_at(at)? {
+        if covered_at(at)? || plain_borrow(at, &receiver) {
             continue;
         }
         seen.push(receiver);
