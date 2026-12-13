@@ -11359,6 +11359,17 @@ fn r9b_blue_sun_copying_v1(
     actor: PlayerId,
     target: ObjectId,
 ) -> (ObjectId, ObjectId, usize) {
+    r21k_blue_sun_v1(state, actor, target, None)
+}
+
+/// When copying the legendary Wasp, keep the new token and choose
+/// the creature to sting. Ordinary targets have no extra choices.
+fn r21k_blue_sun_v1(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+    sting: Option<ObjectId>,
+) -> (ObjectId, ObjectId, usize) {
     let definition = state.objects.get(target).card_def;
     let before = token_copies_v1(state, actor, definition);
     let spell = put(state, actor, "Blue Sun's Twilight", Zone::Hand);
@@ -11373,6 +11384,21 @@ fn r9b_blue_sun_copying_v1(
     let targeted = std::cell::Cell::new(false);
     let announced_five = std::cell::Cell::new(false);
     run_until_v1(state, idle_v1, |state, decision| match decision {
+        Decision::ChooseLegendPermanent { candidates, .. } if sting.is_some() => {
+            let copy = candidates.iter().copied().find(|&id| id != target).unwrap();
+            assert!(state.objects.get(copy).v4.is_token);
+            Some(Action::ChooseLegendPermanent(copy))
+        }
+        Decision::ChooseTargets {
+            spell: source,
+            legal_targets,
+            ..
+        } if *source != spell => {
+            let host = sting?;
+            assert!(state.objects.get(*source).v4.is_token);
+            assert!(legal_targets.contains(&Target::Object(host)));
+            Some(Action::ChooseTarget(Target::Object(host)))
+        }
         Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)) =>
         {
@@ -30970,6 +30996,112 @@ fn flat_v9_round21j_popular_day_of_black_sun_regenerated_bloodletter() {
 #[test]
 fn flat_v9_round21j_popular_day_of_black_sun_below_bloodletters_mana_value() {
     r21j_regeneration_v1(false);
+}
+
+/// Enter the turn through an upkeep, so an entry at the start of
+/// history cannot explain this Wasp's sting. The original Wasp leaves
+/// by the legend rule. The token alone can remove abilities here.
+fn r21k_sting_v1(suppress: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor.opponent());
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let wasp = put(&mut game, actor, "The Wondrous Wasp", Zone::Battlefield);
+    r21k_first_main_v1(&mut game, actor);
+    let target = if suppress { host } else { other };
+    let (_, token, _) = r21k_blue_sun_v1(&mut game, actor, wasp, Some(target));
+    assert_eq!(game.objects.get(wasp).zone, Zone::Graveyard);
+    let [sting] = game.eternal_v1.as_ref().unwrap().c7c.wasp_stings.as_slice() else {
+        panic!("the Wasp token alone stung a creature")
+    };
+    assert_eq!(sting.wasp, live_link_v1(&game, token));
+    assert_eq!(sting.target, live_link_v1(&game, target));
+    let creation = game
+        .engine
+        .event_history
+        .iter()
+        .position(|row| {
+            matches!(
+                row, CommittedEvent::CreateToken { object, .. } if *object == token
+            )
+        })
+        .unwrap();
+    assert!(game.engine.event_history[..creation]
+        .iter()
+        .any(|row| matches!(
+            row, CommittedEvent::UpkeepBegan { player } if *player == actor
+        )));
+    let game = r21e_response_v1(game);
+    let expected = if suppress { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let sprite = game.engine.event_history[..loss]
+        .iter()
+        .rev()
+        .find_map(|row| match row {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            } => Some(*object),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(game.objects.get(sprite).name, "Spellstutter Sprite");
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "token stung", &copied, loss, expected, true);
+    let gone = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+            cast_v1(state, bolt, &[Target::Object(token)]);
+            settle_choosing_v1(state, None);
+            assert_ne!(state.objects.get(token).zone, Zone::Battlefield);
+            assert!(state
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .c7c
+                .wasp_stings
+                .is_empty());
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "token gone", &gone, loss, expected, !suppress);
+    for (label, card) in [("Bloodletter gone", host), ("Sprite gone", sprite)] {
+        let gone = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| r12a_cast_down_v1(done, actor, card));
+        r20k_loss_checks_v1(&mut wrong, label, &gone, loss, expected, !suppress);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn r21k_first_main_v1(game: &mut GameState, actor: PlayerId) {
+    run_until_v1(
+        game,
+        |game, decision| {
+            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, decision)
+        },
+        |_, _| None,
+    );
+}
+
+#[test]
+fn flat_v9_round21k_eternal_token_wasp_stings_bloodletter() {
+    r21k_sting_v1(true);
+}
+
+#[test]
+fn flat_v9_round21k_eternal_token_wasp_stings_another_creature() {
+    r21k_sting_v1(false);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
