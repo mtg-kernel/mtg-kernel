@@ -2058,13 +2058,15 @@ fn has_cleanup_boundary_after(state: &GameState, entry: usize) -> bool {
     })
 }
 
-/// Ordinary cleanup can give players priority after expiring Saheeli's
-/// copy, even before the next upkeep. The preceding discard and the
-/// transition into expiration still have the old form.
+/// Ordinary cleanup and an effect ending the turn can both open priority
+/// after Saheeli's copy expires. A discard answer alone leaves expiration
+/// pending on both paths.
 fn saheeli_expired_v1(row: &CommittedEvent) -> bool {
     matches!(row, CommittedEvent::UpkeepBegan { .. })
         || matches!(row, CommittedEvent::OrdinaryCleanupStageV1 { stage }
             if stage.opens_priority())
+        || matches!(row, CommittedEvent::TimeStopJournalV1 { journal }
+            if journal.expires_effects())
 }
 
 // A first ordinary discard still owes expiration, even after its answer.

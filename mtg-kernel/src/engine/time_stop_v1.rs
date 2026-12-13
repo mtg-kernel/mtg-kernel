@@ -108,6 +108,14 @@ pub struct JournalV1 {
     output: WorldV1,
 }
 
+impl JournalV1 {
+    /// The driver records this operation after it expires effects. The
+    /// preceding discard can leave the phase at Expiration with work due.
+    pub(crate) fn expires_effects(&self) -> bool {
+        matches!(self.operation, OperationV1::Expire)
+    }
+}
+
 fn journal(event: &CommittedEvent) -> Option<&JournalV1> {
     match event {
         CommittedEvent::TimeStopJournalV1 { journal } => Some(journal),
