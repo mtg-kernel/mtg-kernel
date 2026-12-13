@@ -8577,7 +8577,7 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
     )
 }
 
-/// Losing the wrong amount is positive evidence against this resolution.
+/// A loss by the wrong player or for the wrong amount contradicts the resolution.
 /// Keep it distinct from the absence of a matching return.
 enum ReturnEvidenceV1 {
     Resolved(PlayerId),
@@ -8608,7 +8608,7 @@ enum ReturnEvidenceV1 {
 /// records it, bound to its caster or a completed Commandeer
 /// (`resolved_under_v1`; round 21b, rulings 2054-2063: one that could have
 /// resolved, under its controller as its own departure records it), and
-/// returned. A single incompatible amount is distinguished only when the
+/// returned. A single incompatible loss is distinguished only when the
 /// cast, target incarnation, resolving controller and interval all match.
 /// A spell merely waiting on the stack
 /// (another resolution first), a fizzle (no loss) or an unrelated loss
@@ -8677,20 +8677,28 @@ fn spell_resolved_return_v1(
     if !aimed_under.contains(&loser) {
         return None;
     }
-    let losses: Vec<(usize, i32)> = (entry + 1..resolved)
-        .filter_map(|i| match history.get(i) {
-            Some(CommittedEvent::LifeLoss { player, amount }) if *player == loser => {
-                Some((i, *amount))
-            }
-            _ => None,
-        })
-        .collect();
+    let mut loss = None;
+    let mut other_losses = 0_usize;
+    for i in entry + 1..resolved {
+        let Some(CommittedEvent::LifeLoss { player, amount }) = history.get(i) else {
+            continue;
+        };
+        if *player != loser {
+            other_losses += 1;
+        } else if loss.replace((i, *amount)).is_some() {
+            // More than one loss by the controller does not identify a return.
+            return None;
+        }
+    }
     if value > 0 {
+        // A single loss in this interval must be the resolving player's.
+        // No loss, or several other losses, cannot identify this return.
+        if loss.is_none() && other_losses == 1 {
+            return Some(ReturnEvidenceV1::ConflictingLoss(loser));
+        }
         // Round 19d: that loss as the writer replaces it
         // (`replaced_loss_matches_v1`).
-        let &[(at, amount)] = losses.as_slice() else {
-            return None;
-        };
+        let (at, amount) = loss?;
         return Some(
             if replaced_loss_matches_v1(state, loser, value, at, amount, card) {
                 ReturnEvidenceV1::Resolved(loser)
@@ -8700,7 +8708,7 @@ fn spell_resolved_return_v1(
         );
     }
     // checked_printing already bound the next row to this cast.
-    if !losses.is_empty()
+    if loss.is_some()
         || !definition.has_type(crate::card_def::CardType::Creature)
         || cast_at + 1 >= entry
         || history[entry + 1..resolved]
