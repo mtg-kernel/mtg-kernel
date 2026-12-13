@@ -2645,16 +2645,6 @@ fn donor_def_and_face_match(
         };
         (*host == donor).then_some((i, values))
     });
-    if entry.is_some_and(|(_, values)| {
-        // A different definition must independently pass the Aegis history
-        // check below. Its profile can hide the original prototype marker.
-        let inherited = values.prototyped
-            && (values.card_def == card_def
-                || crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some());
-        prototyped.is_some_and(|expected| expected != inherited)
-    }) {
-        return false;
-    }
     if entry.is_none()
         && crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
         && !anonymous_origin_at_entry(state, donor, card_def, at)
@@ -2714,6 +2704,15 @@ fn donor_def_and_face_match(
         }
     }
     if let Some((start, values)) = origin {
+        // Whether this incarnation copied on entry or was created as a
+        // copy, the receiver inherited the same prototype. Aegis can
+        // expose the underlying marker only on a prototype printing.
+        let inherited = values.prototyped
+            && (values.card_def == card_def
+                || crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some());
+        if prototyped.is_some_and(|expected| expected != inherited) {
+            return false;
+        }
         if values.card_def != card_def {
             return aegis_definition_at_v1(
                 state,
