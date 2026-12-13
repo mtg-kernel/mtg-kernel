@@ -1,10 +1,18 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import Game from "@/views/Game";
 import { applySnapshot, applyState, applyPrompt } from "@/stores/gameStore.constants";
 import { useGameStore } from "@/stores/useGameStore";
 import { usePromptPreferencesStore } from "@/stores/usePromptPreferencesStore";
 import { useGameUIStore } from "@/stores/useGameUIStore";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from "@/components/ui/dialog";
 import { interaction } from "./decisions";
 import { table, player, type Decision, type Opening } from "./table";
 import type { Frame, Round, Submit } from "./pod";
@@ -21,6 +29,10 @@ export function Table({ frame, round, busy, submit }: Props) {
   const gameId = frame.session + "-" + round.round;
   const [ready, setReady] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const paused = useRef(false);
+  useLayoutEffect(() => {
+    paused.current = busy || confirming;
+  }, [busy, confirming]);
   useLayoutEffect(() => {
     const store = useGameStore;
     const previous = store.getState();
@@ -50,7 +62,15 @@ export function Table({ frame, round, busy, submit }: Props) {
     const board = table(frame.view, round, gameId);
     const { prompt, respond } = interaction(frame.view, board, frame.revision, submit);
     const confirm = async () => setConfirming(true);
-    setState({ respond, concede: confirm, endGame: confirm, currentPrompt: null });
+    setState({
+      // The board's global shortcuts and timed passes bypass DOM inertness.
+      respond: async (output) => {
+        if (!paused.current) await respond(output);
+      },
+      concede: confirm,
+      endGame: confirm,
+      currentPrompt: null,
+    });
     applyState(board, "Cube", setState, getState);
     // A fixed-seat frame already contains the resulting board and decision.
     // Do not expose the next choice over the previous board during a turn flash.
@@ -71,40 +91,41 @@ export function Table({ frame, round, busy, submit }: Props) {
         {ready && <Game />}
       </div>
       <aside className="pod-menu" aria-label="Game decisions">
-        {confirming ? (
+        {frame.event === "decision" && (
+          <Menu key={frame.revision} decision={frame.view} submit={submit} busy={busy} />
+        )}
+        {opening && (
           <div className="pod-list">
-            <strong>Concede this game?</strong>
+            <h2>Opening hand</h2>
+            <span>
+              {opening.human_seat === opening.starting_player ? "You play first" : "You draw first"}{" "}
+              · {opening.mulligans_taken} {opening.mulligans_taken === 1 ? "mulligan" : "mulligans"}
+            </span>
+            <Hand key={frame.revision} opening={opening} busy={busy} submit={submit} />
+          </div>
+        )}
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirming(true)}>
+          Concede game
+        </Button>
+      </aside>
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Concede this game?</DialogTitle>
+            <DialogDescription>
+              This counts as a loss for round {round.round + 1}.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="primary" onClick={() => setConfirming(false)}>
               Keep playing
             </Button>
             <Button variant="secondary" disabled={busy} onClick={() => submit({ kind: "concede" })}>
               Confirm concession
             </Button>
-          </div>
-        ) : (
-          <>
-            {frame.event === "decision" && (
-              <Menu key={frame.revision} decision={frame.view} submit={submit} busy={busy} />
-            )}
-            {opening && (
-              <div className="pod-list">
-                <h2>Opening hand</h2>
-                <span>
-                  {opening.human_seat === opening.starting_player
-                    ? "You play first"
-                    : "You draw first"}{" "}
-                  · {opening.mulligans_taken}{" "}
-                  {opening.mulligans_taken === 1 ? "mulligan" : "mulligans"}
-                </span>
-                <Hand key={frame.revision} opening={opening} busy={busy} submit={submit} />
-              </div>
-            )}
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirming(true)}>
-              Concede game
-            </Button>
-          </>
-        )}
-      </aside>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

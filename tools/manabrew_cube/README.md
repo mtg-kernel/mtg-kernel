@@ -45,7 +45,7 @@ The launcher binds an ephemeral port on `127.0.0.1` and opens the private link. 
 
 1. Open each booster. Pick to the pool or directly to the main deck. Use **Pool / build** to start sorting during the draft.
 2. Finish the main deck in the Limited builder. Add or remove basics with the counters. **Play round 1** submits exactly 40 cards from this pool plus basics. The deck stays fixed through all rounds.
-3. Keep or mulligan. When putting cards back, select them in order. The last card goes at the bottom. Use the board or the **Legal actions** panel. Card references distinguish copies. The panel also exposes choices without board shortcuts. Conceding ends just that game.
+3. Keep or mulligan. When putting cards back, select them in order. The last card goes at the bottom. Use the board or the **Legal actions** panel. Card references distinguish copies. The panel also exposes choices without board shortcuts. Each game starts in full control. Tab toggles Manabrew's autopass mode, which can pass priority on a timer when only mana abilities or passing are available. Conceding ends just that game.
 4. After the other tables finish, check the points and enter the next round. **Pod complete** requires final standings and a clean engine exit. If the engine stops early, retain the private journal and check the launcher output.
 
 ## Data boundary

@@ -162,6 +162,24 @@ class AdapterTest(unittest.TestCase):
         self.assertNotIn("canary", str(public_view("decision", view)))
         self.assertEqual(public_view("decision", view)["hand"][0]["name"], "Plains")
 
+    def test_bad_nested_frame_stops_reader_and_process(self):
+        pod = picking()
+        submit(pod, CHOICE)
+        pod.receive(frame(DRAFT, "build", pool=[card(17, "Card")], basics=BASICS))
+        submit(pod, {"kind": "build", "cards": [17] + [1000] * 39})
+        pod.receive(frame(DRAFT, "build_accepted"))
+        pod.receive(frame(POD, "round", round=0, play_chair=3, draw_chair=1, human_seat="p0"))
+        pod.receive(opening("p0", 12, 1, "mulligan", 0))
+        submit(pod, {"kind": "keep"})
+        malformed = decision("p0", 12, 2, ["Pass priority"])
+        malformed["view"]["decision"]["state"]["extensions"] = []
+        line = json.dumps(malformed).encode() + b"\n"
+        proc = Mock(stdout=BytesIO(line), poll=Mock(return_value=None))
+        with contextlib.redirect_stderr(StringIO()):
+            read_pod(proc, pod)
+        self.assertEqual(pod.snapshot()["event"], "stopped")
+        proc.kill.assert_called_once()
+
     def test_incomplete_malformed_or_unexpected_stream_stops(self):
         for bad in (b"", b"null\n", b"{", b"{}\n", b"bad\n", json.dumps(START).encode(),
                     json.dumps(frame(POD, "pod_complete", standings=[])).encode() + b"\n"):

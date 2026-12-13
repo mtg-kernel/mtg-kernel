@@ -12,6 +12,10 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15000);
   const errors = [];
+  let submissions = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url().endsWith("/api/pod")) submissions++;
+  });
   page.on("pageerror", (err) => errors.push(err.message));
   const button = (name) => page.getByRole("button", { name, exact: true });
   const action = (name) => page.locator(".pod-menu").getByRole("button", { name, exact: true });
@@ -57,13 +61,24 @@ try {
   await action("Put back 1").waitFor();
   await action("Plains").nth(1).click();
   await action("Put back 1").click();
+  await action("Pass priority").waitFor();
+  await action("Concede game").click();
+  await button("Keep playing").waitFor();
+  const before = submissions;
+  // Window-level game shortcuts must not answer through the dialog.
+  await page.evaluate(() =>
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true })),
+  );
+  await page.waitForTimeout(350);
+  assert.equal(submissions, before);
+  await button("Keep playing").click();
   await action("Pass priority").click();
   await action("Decline the effect").click();
   await next(3).click();
   await action("Concede game").click();
-  await action("Keep playing").click();
+  await button("Keep playing").click();
   await action("Concede game").click();
-  await action("Confirm concession").click();
+  await button("Confirm concession").click();
   await page.getByRole("heading", { name: "Pod complete" }).waitFor();
   assert.equal(await page.locator("tbody tr").count(), 8);
   assert.equal(await page.locator("tr[data-you=true] td").innerText(), "6");

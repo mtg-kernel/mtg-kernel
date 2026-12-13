@@ -163,11 +163,13 @@ def read_pod(process: subprocess.Popen, pod: Pod) -> None:
         if process.wait(timeout=10):
             raise ValueError("Unsuccessful engine exit")
         pod.finish()
-    except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError, subprocess.TimeoutExpired) as error:
-        print(f"Human pod stopped ({type(error).__name__}). Check the operator log.", file=sys.stderr)
+    except Exception as error:
+        # This thread is the sole reader. Any decoding or protocol failure must
+        # wake the UI and end the child, including malformed nested records.
         pod.stop()
         if process.poll() is None:
             process.kill()
+        print(f"Human pod stopped ({type(error).__name__}). Check the operator log.", file=sys.stderr)
 
 
 @contextmanager
