@@ -42738,6 +42738,70 @@ fn flat_v9_round19ab_eternal_aegis_moved_before_and_after_the_copy() {
     check_other_donor_v1(&before, other, host);
 }
 
+/// Vision Charm can phase out the Equipment, its new host (with the
+/// Equipment), or the receiver. None of those choices redates the move.
+fn dated_aegis_phasing_v1(before: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let other = r12a_golem_v1(&mut game, actor, false);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    if before {
+        move_aegis_v1(&mut game, aegis, other);
+    }
+    let donor = if before { other } else { host };
+    let mut copied = reanimated_v1(&game, actor, donor).unwrap();
+    let receiver = golem_recipient_v1(&copied, donor, false);
+    if !before {
+        move_aegis_v1(&mut copied, aegis, other);
+    }
+    let link = live_link_v1(&copied, aegis);
+    let new_host = live_link_v1(&copied, other);
+    let stamp = |s: &GameState, id| s.objects.get(id).v4.layer_timestamp.unwrap();
+    let moved = stamp(&copied, aegis);
+    let entered = stamp(&copied, receiver);
+    assert_ne!(moved, entered);
+    assert_eq!(moved < entered, before);
+    for target in [receiver, other, aegis] {
+        let mut state = copied.clone();
+        phase_token_with_charm_v1(&mut state, actor, target);
+        assert_eq!(stamp(&state, aegis), moved);
+        assert_eq!(stamp(&state, receiver), entered);
+        assert!(crate::state::battlefield_incarnation_holds(&state, link));
+        let attached = state.objects.get(aegis).v4.attached_to;
+        let saved = crate::eternal_e5a_v1::read_state(&state)
+            .unwrap()
+            .phased_out
+            .iter()
+            .find(|row| row.object == link);
+        if target == aegis {
+            assert_eq!(attached, None);
+            assert_eq!(saved.unwrap().attached_to, Some(new_host));
+        } else {
+            assert_eq!(attached, Some(new_host));
+            assert_eq!(
+                saved.and_then(|row| row.with),
+                (target == other).then_some(new_host)
+            );
+        }
+        if before {
+            check_other_donor_v1(&state, other, host);
+        } else {
+            assert_relabeled_game_holds_v1("Aegis moved after capture", actor, &state);
+        }
+    }
+}
+
+#[test]
+fn flat_v9_round19al_eternal_phasing_keeps_the_move_before_capture() {
+    dated_aegis_phasing_v1(true);
+}
+
+#[test]
+fn flat_v9_round19al_eternal_phasing_keeps_the_move_after_capture() {
+    dated_aegis_phasing_v1(false);
+}
+
 #[test]
 fn flat_v9_round19ab_eternal_reconfiguring_the_receiver_keeps_the_earlier_borrow() {
     let actor = PlayerId::P0;
