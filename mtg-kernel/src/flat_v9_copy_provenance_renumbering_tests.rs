@@ -31104,6 +31104,73 @@ fn flat_v9_round21k_eternal_token_wasp_stings_another_creature() {
     r21k_sting_v1(false);
 }
 
+/// The loss uses the face exposed at resolution. An earlier or later
+/// reveal survives the creature's departure as an exact incarnation row.
+fn r21l_manifest_v1(reveal_first: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_state_for(actor);
+    let host = put(&mut game, actor, "Bloodletter of Aclazotz", Zone::Library);
+    for seat in SEATS {
+        for _ in 0..8 {
+            put(&mut game, seat, "Forest", Zone::Library);
+        }
+    }
+    crate::flat_v9_history_v1::enable_v1(&mut game);
+    put(&mut game, actor, "Abhorrent Oculus", Zone::Battlefield);
+    r20d_next_upkeep_v1(&mut game).unwrap();
+    r21k_first_main_v1(&mut game, actor);
+    assert!(crate::eternal_legacy_e7a_v1::manifested(&game, host));
+    let reveal = |state: &mut GameState| {
+        add_mana_v1(state, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        activate_v1(state, host, 255, &[]);
+        settle_choosing_v1(state, None);
+        assert!(state.objects.get(host).v4.face_down_v1.is_none());
+        assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+        Ok(())
+    };
+    if reveal_first {
+        reveal(&mut game).unwrap();
+    }
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, host),
+        reveal_first
+    );
+    let game = r21e_response_v1(game);
+    let expected = if reveal_first { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "at capture", &copied, loss, expected, true);
+    let destroy = |done: &GameState| r12a_cast_down_v1(done, actor, host);
+    if !reveal_first {
+        let hidden = copied.as_ref().map_err(Clone::clone).and_then(destroy);
+        r20k_loss_checks_v1(&mut wrong, "left face down", &hidden, loss, expected, false);
+    }
+    let visible = if reveal_first {
+        copied
+    } else {
+        let later = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, reveal));
+        r20k_loss_checks_v1(&mut wrong, "revealed later", &later, loss, expected, true);
+        later
+    };
+    let gone = visible.as_ref().map_err(Clone::clone).and_then(destroy);
+    r20k_loss_checks_v1(&mut wrong, "left face up", &gone, loss, expected, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21l_eternal_bloodletter_revealed_before_reanimate() {
+    r21l_manifest_v1(true);
+}
+
+#[test]
+fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
+    r21l_manifest_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
