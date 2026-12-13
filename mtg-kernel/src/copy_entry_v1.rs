@@ -8083,7 +8083,9 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
 /// incarnation to its cessation naming that cast's identity
 /// (`PrepareCopyCeasedV1`); a copy from its creation (`SpellCopyCreatedV1`)
 /// to its cessation naming it and its identity (`SpellCopyCeasedV1`). Read
-/// for any spell, whoever cast it.
+/// for any spell, whoever cast it. Round 24f (rulings 2291-2304, review of
+/// 9d93f1059, finding 6): a copy with no creation recorded, until any
+/// cessation naming it. A copy's move off the stack changes its zone.
 fn stack_incarnation_live_v1(
     state: &GameState,
     (object, generation): (ObjectId, u32),
@@ -8128,20 +8130,27 @@ fn stack_incarnation_live_v1(
             } if *copy == object => Some((position, *stack_item_id)),
             _ => None,
         });
-    let copy_gone = created.is_some_and(|(created_at, identity)| {
-        created_at >= at
-            || history
-                .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1])
-                .skip_while(|(position, _)| *position <= created_at)
-                .take_while(|(position, _)| *position < at)
-                .any(|(_, event)| {
-                    matches!(
-                        event,
-                        CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id }
-                            if *copy == object && *stack_item_id == identity
-                    )
-                })
-    });
+    // Round 24f (rulings 2291-2304, review of 9d93f1059, finding 6): with no
+    // creation, a cessation naming the copy before `at` still ends it, as
+    // the engine accepts a copy made before the records with its departure
+    // alone (`engine::validate_ceased_spell_copy_v1`).
+    let ceased = |after: Option<(usize, StackItemId)>| {
+        history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1])
+            .skip_while(|(position, _)| {
+                after.is_some_and(|(created_at, _)| *position <= created_at)
+            })
+            .take_while(|(position, _)| *position < at)
+            .any(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id }
+                        if *copy == object
+                            && after.is_none_or(|(_, identity)| *stack_item_id == identity)
+                )
+            })
+    };
+    let copy_gone = created.is_some_and(|(created_at, _)| created_at >= at) || ceased(created);
     !(prepared_gone || copy_gone)
 }
 
@@ -10324,6 +10333,13 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   nothing reading its spell. Round 24b (finding 2): the kept contract is
 ///   the parent's aim as the copy was made, read from the history whether or
 ///   not the parent is read (`copy_parent_aim_v1`).
+/// - Round 24d (finding 4): a copy leaves the stack by its cessation or by
+///   its move off it, a permanent spell's copy resolving into a token.
+///   Round 24e (finding 5): at `before` nothing cast or copied after the
+///   aimed spell is still on the stack, by the covering test that tells a
+///   taker's removal: a physical spell's move, a Prepare copy's cessation, a
+///   copy's cessation or move. That binds the return alone; a taker may
+///   leave under a later spell.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10497,20 +10513,27 @@ fn spell_takers_v1(
         })
         .collect();
     // Whether the copy created at the row `q` is still on the stack at the
-    // row `at`: no cessation naming the copy and its identity between.
+    // row `at`: no cessation naming the copy and its identity between, and,
+    // round 24d (rulings 2291-2304, review of 9d93f1059, finding 4), no move
+    // of the copy off the stack, as a permanent spell's copy resolves into a
+    // token (707.10f; `engine::validate_spell_copy_departure_order_v1` reads
+    // that move as its exit).
     let outstanding = |q: usize, at: usize| match history.get(q) {
         Some(CommittedEvent::SpellCopyCreatedV1 {
             copy,
             stack_item_id,
             ..
-        }) => !(q + 1..at).any(|m| {
-            matches!(
-                history.get(m),
-                Some(CommittedEvent::SpellCopyCeasedV1 {
-                    copy: ceased,
-                    stack_item_id: identity,
-                }) if ceased == copy && identity == stack_item_id
-            )
+        }) => !(q + 1..at).any(|m| match history.get(m) {
+            Some(CommittedEvent::SpellCopyCeasedV1 {
+                copy: ceased,
+                stack_item_id: identity,
+            }) => ceased == copy && identity == stack_item_id,
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            }) => object == copy,
+            _ => false,
         }),
         _ => false,
     };
@@ -10529,7 +10552,9 @@ fn spell_takers_v1(
     // past its own cast marker or creation), is still on the stack at the
     // row `at`. A physical spell leaves by its move, a Prepare copy by its
     // cessation naming the identity published just before its cast, and a
-    // copy by its cessation naming the copy and its identity.
+    // copy by its cessation naming the copy and its identity or its move off
+    // the stack (round 24d). The one covering test, for a taker's removal and
+    // for the return itself (round 24d,e, below).
     let covered = |own: ObjectId, start: usize, at: usize| {
         (start..at).any(|q| match history.get(q) {
             Some(CommittedEvent::SpellCast { spell, .. }) if *spell != own => {
@@ -10888,13 +10913,13 @@ fn spell_takers_v1(
     // Round 23e (rulings 2257-2266, review of dc0c75a3b, finding 5): the
     // aimed spell resolves at `before` only with no copy made after its cast
     // still above it there; a copy made earlier, or one that has ceased, is
-    // not.
-    if history
-        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-        .skip_while(|(position, _)| *position <= cast_at)
-        .take_while(|(position, _)| *position < before)
-        .any(|(position, _)| outstanding(position, before))
-    {
+    // not. Round 24d,e (rulings 2291-2304, review of 9d93f1059, findings 4
+    // and 5): nor any spell cast after it, by the covering test the removals
+    // above read: a physical spell until its move, a Prepare copy until its
+    // cessation, a copy until its cessation or its move off the stack (a
+    // resolved permanent copy's). Read for the return alone: a taker that
+    // left under a later spell was removed (round 21c), no contradiction.
+    if covered(receipt.spell, cast_at + 2, before) {
         return None;
     }
     Some(SpellTakersV1 {
