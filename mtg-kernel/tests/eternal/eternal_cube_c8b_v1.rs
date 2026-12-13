@@ -4016,7 +4016,9 @@ fn targets_straddling_karns_exile_choice_cannot_explain_an_aegis_copy() {
 
 /// The only card the Aegis took was an Elf. Another effect took the
 /// full-size Golem. Karn subsequently removes that card from exile.
-fn unrelated_golem_exile(exile: fn(&mut GameState, ObjectId)) -> (GameState, ObjectId, ObjectId) {
+fn unrelated_golem_exile(
+    exile: impl FnOnce(&mut GameState, ObjectId),
+) -> (GameState, ObjectId, ObjectId) {
     let (mut state, host) = prototyped_golem();
     let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
     let aegis = aegis_exiling(&mut state, elf);
@@ -4059,31 +4061,104 @@ fn a_surviving_aegis_cannot_claim_the_card_exiled_by_solitude_after_karn_takes_i
     refuse_substituted_model(&state, host);
 }
 
+/// Cast Emeritus of Ideation for the Ancestral Recall it prepares in exile.
+fn prepare_recall(state: &mut GameState) -> ObjectId {
+    let emeritus = put(state, P0, "Emeritus of Ideation", Zone::Hand);
+    pool(state, P0, &[ManaColor::U; 2], 3);
+    cast(state, emeritus, &[]);
+    settled(state);
+    let mut copies = state
+        .exile
+        .iter()
+        .copied()
+        .filter(|&object| state.objects.get(object).card_def == id("Ancestral Recall"));
+    let recall = copies.next().expect("Emeritus prepared Recall");
+    assert_eq!(copies.next(), None);
+    recall
+}
+
+/// The prepared copy ceases after it draws three. Its object still
+/// shows the stack zone while the original spell or trigger waits.
+fn resolve_prepared_recall_in_response(state: &mut GameState, recall: ObjectId) {
+    let hand = state.players[P0.index()].hand.len();
+    pool(state, P0, &[ManaColor::U], 0);
+    cast(state, recall, &[Target::Player(P0)]);
+    let _ = priority(state);
+    let [lower, response] = state.stack.as_slice() else {
+        panic!("expected Recall above the original spell or trigger");
+    };
+    assert_eq!(response.source, recall);
+    let lower = lower.v4.stack_item_id;
+    let cast_id = response.v4.stack_item_id;
+    pass_until(state, |s| {
+        s.stack.len() == 1 && s.stack[0].v4.stack_item_id == lower
+    });
+    assert_eq!(state.players[P0.index()].hand.len(), hand + 3);
+    assert_eq!(zone(state, recall), Zone::Stack);
+    assert!(state.engine.event_history.iter().any(|entry| matches!(
+        entry,
+        event::CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == cast_id
+    )));
+}
+
 #[test]
 fn a_target_below_swords_to_plowshares_cannot_explain_its_exile_even_after_aegis_leaves() {
-    let (mut state, host, aegis) = unrelated_golem_exile(|state, card| {
-        // Wrenn supplies a target of the exact incarnation. The later
-        // Swords is still on the stack when the Golem goes to exile.
-        let wrenn = put(state, P0, "Wrenn and Six", Zone::Hand);
-        pool(state, P0, &[ManaColor::R, ManaColor::G], 0);
-        cast(state, wrenn, &[]);
-        settled(state);
-        activate(state, wrenn, 1, &[Target::Object(card)]);
-        settled(state);
-        assert_eq!(state.objects.get(card).damage, 1);
-        let swords = put(state, P0, "Swords to Plowshares", Zone::Hand);
-        pool(state, P0, &[ManaColor::W], 0);
-        cast(state, swords, &[Target::Object(card)]);
-        settled(state);
-    });
-    refuse_substituted_model(&state, host);
-    disenchant(&mut state, aegis);
-    refuse_substituted_model(&state, host);
+    for with_response in [false, true] {
+        let (mut state, host, aegis) = unrelated_golem_exile(|state, card| {
+            let recall = with_response.then(|| prepare_recall(state));
+            // Wrenn supplies a target of the exact incarnation. The later
+            // Swords is still on the stack when the Golem goes to exile.
+            let wrenn = put(state, P0, "Wrenn and Six", Zone::Hand);
+            pool(state, P0, &[ManaColor::R, ManaColor::G], 0);
+            cast(state, wrenn, &[]);
+            settled(state);
+            activate(state, wrenn, 1, &[Target::Object(card)]);
+            settled(state);
+            assert_eq!(state.objects.get(card).damage, 1);
+            let swords = put(state, P0, "Swords to Plowshares", Zone::Hand);
+            pool(state, P0, &[ManaColor::W], 0);
+            cast(state, swords, &[Target::Object(card)]);
+            if let Some(recall) = recall {
+                // The cessation is for Recall alone. Swords still owns the exile.
+                resolve_prepared_recall_in_response(state, recall);
+                assert_eq!(state.stack[0].source, swords);
+            }
+            settled(state);
+        });
+        refuse_substituted_model(&state, host);
+        disenchant(&mut state, aegis);
+        refuse_substituted_model(&state, host);
+    }
 }
 
 #[test]
 fn an_answer_that_resolves_before_the_aegis_exile_does_not_hide_a_real_borrow() {
+    let (state, host) = prototyped_golem();
+    borrow_after_response(state, host, |state, card| {
+        let shock = put(state, P0, "Shock", Zone::Hand);
+        pool(state, P0, &[ManaColor::R], 0);
+        cast(state, shock, &[Target::Object(card)]);
+        settled(state);
+        assert_eq!(zone(state, shock), Zone::Graveyard);
+    });
+}
+
+#[test]
+fn a_prepared_recall_that_ceased_before_the_aegis_exile_allows_the_real_borrow() {
     let (mut state, host) = prototyped_golem();
+    let recall = prepare_recall(&mut state);
+    borrow_after_response(state, host, |state, card| {
+        resolve_prepared_recall_in_response(state, recall);
+        assert_eq!(zone(state, card), Zone::Battlefield);
+        settled(state);
+    });
+}
+
+fn borrow_after_response(
+    mut state: GameState,
+    host: ObjectId,
+    respond: impl FnOnce(&mut GameState, ObjectId),
+) {
     let card = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
     let aegis = put(&mut state, P0, "Assimilation Aegis", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
@@ -4093,11 +4168,7 @@ fn an_answer_that_resolves_before_the_aegis_exile_does_not_hide_a_real_borrow() 
         Some(Decision::ChooseTargets { .. })
     ));
     choose_target(&mut state, Target::Object(card));
-    let shock = put(&mut state, P0, "Shock", Zone::Hand);
-    pool(&mut state, P0, &[ManaColor::R], 0);
-    cast(&mut state, shock, &[Target::Object(card)]);
-    settled(&mut state);
-    assert_eq!(zone(&state, shock), Zone::Graveyard);
+    respond(&mut state, card);
     assert_eq!(zone(&state, card), Zone::Exile);
     equip(&mut state, aegis, host);
     let copy = reanimated_metamorph_copying(&mut state, host);
