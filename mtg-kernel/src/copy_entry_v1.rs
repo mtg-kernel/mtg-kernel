@@ -3429,6 +3429,148 @@ fn woodland_model_start_v1(
         .min()
 }
 
+/// A noncreature printing can still carry equipment through an independent
+/// type effect. Preserve both live grants and ones that could have ended
+/// since the change. The host may itself have left after the capture.
+fn aegis_host_could_stay_creature_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    values: &CopiableValuesV1,
+    at: usize,
+) -> bool {
+    use crate::card_def::CardType;
+    let Some(def) = CARD_DEFS.get(usize::from(values.card_def)) else {
+        return false;
+    };
+    let id = host.object;
+    let types = def.types_for_face(values.face_index);
+    if types.contains(&CardType::Creature)
+        || values.mods.added_creature
+        || has_unexpired_absorbing_before(state, host, at)
+        || crate::eternal_vintage_v1::has_type_override(state, id, CardType::Creature) == Some(true)
+        || crate::continuous_characteristics_v1::creature_override(state, id).is_some()
+        || crate::standard_creatures_v1::animated_creature(state, id)
+        || crate::eternal_cube_c9a_v1::is_earthbent(state, id)
+        || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, id).is_some()
+        || crate::eternal_sideboard_s1q_v1::animated(state, id)
+        || crate::standard_cards_v1::is_crewed_creature(state, id)
+    {
+        return true;
+    }
+    if types.contains(&CardType::Enchantment)
+        && any_permanent_named_on_battlefield_at(state, "Opalescence", Some(id), at)
+    {
+        return true;
+    }
+    // A prior land or vehicle form may have acquired an animation which
+    // outlasts that form. The self-activations do not all name a target.
+    if crate::standard_cards_v1::had_card_def_matching(state, id, host.zone_change_count, |index| {
+        CARD_DEFS.get(usize::from(index)).is_some_and(|form| {
+            form.has_type(CardType::Land)
+                || form.subtypes.contains(&Subtype::Vehicle)
+                || matches!(
+                    form.name,
+                    "Invasion Submersible"
+                        | "The Fantasticar"
+                        | "Kaito, Bane of Nightmares"
+                        | "Extinguisher Battleship"
+                        | "Lurking Skirge"
+                )
+        })
+    }) {
+        return true;
+    }
+    if ["Unable to Scream", "Swift Reconfiguration"]
+        .into_iter()
+        .any(|name| any_permanent_named_on_battlefield_at(state, name, Some(id), at))
+    {
+        return true;
+    }
+    state.engine.event_history[..at]
+        .iter()
+        .enumerate()
+        .any(|(time, row)| {
+            let CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_controller,
+                ..
+            } = row
+            else {
+                return false;
+            };
+            if *target != id || *target_zone_change_count != host.zone_change_count {
+                return false;
+            }
+            let present = |name| any_permanent_named_on_battlefield_at(state, name, None, time);
+            present("Oko, Thief of Crowns")
+                || (present("Tough Cookie") && !has_upkeep_between(state, time + 1, at))
+                || (present("Karn, the Great Creator")
+                    && !has_player_upkeep_between(state, *targeting_controller, time + 1, at))
+                || state
+                    .eternal_v1
+                    .as_ref()
+                    .is_some_and(|e| !e.vintage.tezzeret_emblems.is_empty())
+        })
+}
+
+/// Only an attachment made after a forced detach can explain the borrow.
+/// Another Aura form can change what the source may legally enchant.
+fn aegis_host_window_v1(
+    state: &GameState,
+    equipment: ObjectLinkV4,
+    host: ObjectLinkV4,
+    start: usize,
+    before: usize,
+) -> Option<usize> {
+    for (offset, row) in state
+        .engine
+        .event_history
+        .get_range_v2(start..before)?
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+            continue;
+        };
+        let ProvenanceV1::SaheeliApplied {
+            source,
+            stack_item,
+            host: changed,
+            model,
+            values,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *changed != host {
+            continue;
+        }
+        let at = start + offset;
+        if !saheeli_application_direct_v1(state, at, *source, *stack_item, host, *model, values) {
+            return None;
+        }
+        if !aegis_host_could_stay_creature_v1(state, host, values, at)
+            && !crate::standard_cards_v1::had_card_def_matching(
+                state,
+                equipment.object,
+                equipment.zone_change_count,
+                |i| {
+                    CARD_DEFS.get(usize::from(i)).is_some_and(|form| {
+                        form.bestow.is_some()
+                            || crate::standard_cards_v1::is_aura(form)
+                            || form.subtypes.contains(&Subtype::Aura)
+                    })
+                },
+            )
+        {
+            return Some(at + 1);
+        }
+    }
+    Some(start)
+}
+
 /// Search disjoint intervals for a possible attachment. Greaves can keep
 /// an earlier borrow, but equipping while showing Greaves cannot start
 /// one. A nonattachment form ends all earlier borrows. Read only direct
@@ -4452,7 +4594,10 @@ fn aegis_borrow_at_v1(
                         return false;
                     }
                 }
-                aegis_attachment_possible_v1(state, link, start, at, |lo, hi| {
+                let Some(since) = aegis_host_window_v1(state, link, donor, start, at) else {
+                    return false;
+                };
+                aegis_attachment_possible_v1(state, link, since, at, |lo, hi| {
                     let hi = hi.min(end);
                     if lo >= hi {
                         return false;
