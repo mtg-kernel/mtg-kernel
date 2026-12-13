@@ -5219,8 +5219,18 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         && zone_and_zcc_at(state, donor.object, *create_at)
             == Some((battlefield, donor.zone_change_count))
         && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
+            // This is the donor, not a check of the token's own marker.
+            // Aegis preserves the former marker for reversion. Only a
+            // prototype printing exposes it to a new copy, even if the
+            // donor has since phased out.
+            let visible = installed.prototyped
+                && (!crate::standard_cards_v1::active_aegis_copy(state, donor.object)
+                    || CARD_DEFS
+                        .get(usize::from(installed.card_def))
+                        .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
+                        .is_some());
             (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                || (installed.mods == values.mods && installed.prototyped == values.prototyped)
+                || (installed.mods == values.mods && visible == values.prototyped)
         })
 }
 
