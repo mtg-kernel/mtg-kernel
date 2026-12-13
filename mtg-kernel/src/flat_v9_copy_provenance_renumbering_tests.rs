@@ -57264,6 +57264,7 @@ fn flat_v9_round12k_eternal_reanimate_arbor_with_flashback() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShowCopySaveV1 {
     Current,
+    CheckBounds,
     BeforeResolution,
     AfterResolution,
 }
@@ -57381,6 +57382,47 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
     assert_eq!(copied.objects.get(enforcer).zone, Zone::Battlefield);
     assert_eq!(copied.objects.get(golem).zone, Zone::Exile);
     assert_relabeled_game_holds_v1("copied Show with Aegis", actor, &copied);
+    if saved == CheckBounds {
+        // A missing creation cannot excuse contradictory surviving rows.
+        // Exercise the retained reader, independently of the restore checks
+        // on the copy itself. Keep the original cast below the trigger.
+        let departure = serde_json::to_value(&copied.engine.event_history[ceased]).unwrap();
+        let gap = with_rows_spliced_v1(&copied, ceased, 1, &[]);
+        let mut wrong = Vec::new();
+        let resumed = with_rows_spliced_v1(&copied, creation, 1, &[]);
+        verdict_v1(&mut wrong, "old copy with departure", &resumed, false);
+        let resolved = with_rows_spliced_v1(&gap, creation, 1, &[]);
+        verdict_v1(&mut wrong, "old copy before both records", &resolved, false);
+        for (at, label) in [
+            (first, "old copy gone before entry"),
+            (second, "old copy gone between entries"),
+            // After removing the departure, the original aim is at aim - 1.
+            (aim, "old copy still waiting when the trigger aimed"),
+        ] {
+            let shifted = with_rows_spliced_v1(&gap, at, 0, std::slice::from_ref(&departure));
+            let old = with_rows_spliced_v1(&shifted, creation, 1, &[]);
+            verdict_v1(&mut wrong, label, &old, true);
+        }
+
+        // Even without a departure, the parent must be the right cast
+        // and the stack cannot have cleared since its announcement.
+        let boundary = serde_json::to_value(CommittedEvent::BeginningOfCombat {
+            active_player: actor,
+        })
+        .unwrap();
+        let earlier = with_rows_spliced_v1(&gap, creation, 1, &[boundary]);
+        verdict_v1(&mut wrong, "old copy across combat", &earlier, true);
+        let mut other_cast = resolved;
+        other_cast
+            .objects
+            .get_mut(copy)
+            .spell_copy_origin
+            .as_mut()
+            .unwrap()
+            .parent_stack_zone_change_count += 1;
+        verdict_v1(&mut wrong, "old copy of another cast", &other_cast, true);
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
     disenchant_aegis_v1(&mut copied, actor, aegis);
     assert_eq!(copied.objects.get(golem).zone, Zone::Battlefield);
     assert_relabeled_game_holds_v1("copied Show after both returns", actor, &copied);
@@ -57399,4 +57441,9 @@ fn flat_v9_round19cs_eternal_old_live_show_copy_joins_the_entries() {
 #[test]
 fn flat_v9_round19cs_eternal_old_resolved_show_copy_joins_the_entries() {
     copied_show_joint_entries_v1(ShowCopySaveV1::AfterResolution);
+}
+
+#[test]
+fn flat_v9_round19ct_eternal_old_show_copy_must_span_both_entries() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::CheckBounds);
 }
