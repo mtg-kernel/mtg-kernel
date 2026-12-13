@@ -2610,9 +2610,9 @@ fn tidehollow_sculler_leaving_as_a_copy_has_no_return_trigger() {
 // both last and the other one as soon as either ends. It is its own card
 // again when both have ended, or when it leaves the battlefield.
 //
-// The Aegis always exiles Myr Enforcer, an artifact creature card, so the
-// creature under the Aegis copy is an artifact by that copy's own values
-// wherever Saheeli's "target artifact you control" has to choose it.
+// When Saheeli targets a creature already equipped with the Aegis, the
+// exiled card is itself an artifact creature. This keeps the target legal
+// without relying on an earlier copy's artifact type.
 
 /// The stored copiable values of a permanent: definition, name, face, colors
 /// and subtypes.
