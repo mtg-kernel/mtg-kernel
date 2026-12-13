@@ -3356,13 +3356,24 @@ fn aegis_return_possible_v1(
     let history = &state.engine.event_history;
     let end = movement.map_or(history.len(), |(at, ..)| at);
     let rows = &history[start..end];
+    let returns = |when, to| {
+        to == Zone::Battlefield
+            || (to == Zone::Exile
+                && any_permanent_named_on_battlefield_at(
+                    state,
+                    crate::eternal_sideboard_s1a_v1::CONTAINMENT_PRIEST,
+                    Some(card.object),
+                    when,
+                ))
+    };
     let Some(left) = rows.iter().position(|row| {
         matches!(row, CommittedEvent::ZoneChange {
             object, from: Zone::Battlefield, ..
         } if *object == equipment.object)
     }) else {
-        // No independent direct return of a nonland from this exile.
-        return movement.is_none_or(|(_, _, to)| to != Zone::Battlefield);
+        // An earlier retrieval to hand is possible. A direct return,
+        // including a return replaced by Priest, needs this departure.
+        return movement.is_none_or(|(when, _, to)| !returns(when, to));
     };
     if zone_and_zcc_before(state, equipment.object, start + left)
         != Some((Zone::Battlefield, equipment.zone_change_count))
@@ -3381,16 +3392,8 @@ fn aegis_return_possible_v1(
     {
         return false;
     }
-    match to {
-        Zone::Battlefield => {}
-        Zone::Exile
-            if any_permanent_named_on_battlefield_at(
-                state,
-                crate::eternal_sideboard_s1a_v1::CONTAINMENT_PRIEST,
-                Some(card.object),
-                when,
-            ) => {}
-        _ => return false,
+    if !returns(when, to) {
+        return false;
     }
     // Other cards can return in the same commit. No player can respond
     // between the Equipment's departure and the return.
