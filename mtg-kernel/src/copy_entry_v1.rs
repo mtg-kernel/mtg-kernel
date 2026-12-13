@@ -2067,7 +2067,7 @@ fn saheeli_expired_v1(row: &CommittedEvent) -> bool {
             if journal.expires_effects())
 }
 
-// A first ordinary discard still owes expiration, even after its answer.
+// A first discard on either path still owes expiration after its answer.
 // Priority in an earlier cleanup already establishes a completed pass.
 // A stopped drive can have expired the effect before updating the phase.
 fn temporary_copy_may_have_expired_v1(state: &GameState, at: usize) -> bool {
@@ -2075,7 +2075,8 @@ fn temporary_copy_may_have_expired_v1(state: &GameState, at: usize) -> bool {
     (at < history.len() && history[at + 1..].iter().any(saheeli_expired_v1))
         || state.step == crate::state::Step::Untap
         || (state.step == crate::state::Step::Cleanup
-            && (!crate::engine::ordinary_cleanup_v1::awaiting_expiration(state)
+            && ((!crate::engine::ordinary_cleanup_v1::awaiting_expiration(state)
+                && !crate::engine::time_stop_v1::awaiting_expiration(state))
                 || state.engine.halted.is_some()
                 || crate::step_bound_v1::work_exceeded_v1(state)))
 }
@@ -17122,7 +17123,8 @@ fn donor_land_animated_at_entry(
     // Phasing keeps the activation on its original incarnation. Only a
     // departure moves the same-turn uses into the archive.
     let donor_same_incarnation = crate::state::battlefield_incarnation_holds(state, host_link);
-    let can_have_expired_eot = !donor_same_incarnation || has_cleanup_boundary_after(state, entry);
+    let can_have_expired_eot =
+        !donor_same_incarnation || temporary_copy_may_have_expired_v1(state, entry);
     state.engine.event_history[..entry]
         .iter()
         .enumerate()
