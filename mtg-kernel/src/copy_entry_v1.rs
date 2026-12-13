@@ -6102,6 +6102,43 @@ fn spell_resolved_return_v1(
     .map(|_| loser)
 }
 
+/// Attaching a permanent gives it a new layer timestamp. Detaching does
+/// not restore the old one. For an incarnation that can attach, an effect
+/// newer than this timestamp must follow entry. An older effect can fall
+/// on either side of entry.
+#[derive(Clone, Copy)]
+struct ReturnEntryTimeV1 {
+    latest: u64,
+    exact: bool,
+}
+
+fn return_entry_time_v1(
+    state: &GameState,
+    (object, prior): (ObjectId, u32),
+) -> Option<ReturnEntryTimeV1> {
+    let live = state.objects.try_get(object)?;
+    let generation = prior.checked_add(1)?;
+    if generation != live.zone_change_count {
+        return None;
+    }
+    let can_attach = |id: u16| {
+        CARD_DEFS.get(usize::from(id)).is_none_or(|def| {
+            def.equipment.is_some()
+                || def.attachment.is_some()
+                || def.subtypes.contains(&Subtype::Equipment)
+                || def.subtypes.contains(&Subtype::Aura)
+        })
+    };
+    Some(ReturnEntryTimeV1 {
+        latest: live.v4.layer_timestamp?,
+        exact: live.v4.attached_to.is_none()
+            && !can_attach(live.card_def)
+            && !crate::standard_cards_v1::had_card_def_matching(
+                state, object, generation, can_attach,
+            ),
+    })
+}
+
 /// The target is announced before resolution. Oko can still be waiting
 /// underneath the entire return. Both the Elk effect and an unattached
 /// creature entering use next_timestamp, and nobody receives priority
@@ -6114,7 +6151,7 @@ fn bloodletter_elk_window_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     let Some(&(_, elk)) = crate::eternal_e5a_v1::read_state(state)
         .and_then(|data| data.elks.iter().find(|(link, _)| *link == host))
@@ -6163,11 +6200,13 @@ fn bloodletter_elk_window_v1(
         return Some(false);
     };
     if let Some(entry) = entered {
-        if elk < entry {
+        if elk >= entry.latest {
+            // More than one possible activation may hide a previous +1.
+            return (candidates == 1).then_some(false);
+        }
+        if entry.exact {
             return Some(true);
         }
-        // More than one possible activation may hide a previous +1.
-        return (candidates == 1).then_some(false);
     }
     (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
 }
@@ -6238,7 +6277,7 @@ fn suppression_without_auras_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     let effects = [
         bloodletter_elk_window_v1(state, host, at, entered),
@@ -6256,7 +6295,7 @@ fn bloodletter_aura_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     use crate::card_def::AttachmentDef;
     let mut uncertain = false;
@@ -6442,7 +6481,7 @@ fn bloodletter_sting_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     use crate::eternal_cube_c7c_v1::THE_WONDROUS_WASP;
     let Some(wasp) = card_id_by_name(THE_WONDROUS_WASP) else {
@@ -6468,10 +6507,12 @@ fn bloodletter_sting_at_v1(
                 .find(|record| record.wasp == link && record.target == host)
         });
         if let (Some(record), Some(entry)) = (sting, entered) {
-            if record.timestamp < entry {
+            if record.timestamp >= entry.latest {
+                continue;
+            }
+            if entry.exact {
                 return Some(true);
             }
-            continue;
         }
         // Even an unchanged source link may have phased out and back,
         // pruning its stings. Its ETB cannot wait across a step boundary.
@@ -6502,23 +6543,23 @@ fn bloodletter_binding_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
     at: usize,
-    entered: Option<u64>,
+    entered: Option<ReturnEntryTimeV1>,
 ) -> Option<bool> {
     use crate::eternal_sideboard_s1e_v1::{read_state, AZURE_BEASTBINDER};
     let Some(binder) = card_id_by_name(AZURE_BEASTBINDER) else {
         return Some(false);
     };
-    if entered.is_some_and(|entry| {
+    if entered.filter(|entry| entry.exact).is_some_and(|entry| {
         read_state(state).is_some_and(|data| {
             data.bound
                 .iter()
-                .any(|effect| effect.host == host && effect.timestamp < entry)
+                .any(|effect| effect.host == host && effect.timestamp < entry.latest)
         })
     }) {
         return Some(true);
     }
     let history = &state.engine.event_history;
-    if entered.is_some()
+    if entered.is_some_and(|entry| entry.exact)
         && state.step != crate::state::Step::Untap
         && !history[at + 1..]
             .iter()
@@ -6590,11 +6631,7 @@ fn replaced_loss_matches_v1(
     if active == player {
         return amount == recorded;
     }
-    let live_return = state.objects.get(returned.0);
-    let entered = live_return.v4.layer_timestamp.filter(|_| {
-        returned.1.checked_add(1) == Some(live_return.zone_change_count)
-            && live_return.v4.attached_to.is_none()
-    });
+    let entered = return_entry_time_v1(state, returned);
     let mut required = amount;
     let mut ambiguous = 0;
     for (object, _) in state.objects.iter() {
