@@ -31350,6 +31350,100 @@ fn flat_v9_round21m_eternal_imprisoned_another_creature_at_reanimate() {
     r21m_moon_v1(true, false);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R21oPhasedV1 {
+    Bloodletter,
+    Scream,
+    DressDown,
+    Later,
+}
+
+/// Lattice makes the permanent a legal Vision Charm target. The grant
+/// of Artifact is independent of the ability or suppression under test.
+fn r21o_charm_v1(phase: R21oPhasedV1) {
+    use R21oPhasedV1::{Bloodletter, DressDown, Later, Scream};
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    let target = match phase {
+        Bloodletter | Later => host,
+        Scream => {
+            r20j_scream_v1(&mut game, actor, host);
+            let &[aura] = game.objects.get(host).attachments.as_slice() else {
+                panic!("expected the attached Scream")
+            };
+            aura
+        }
+        DressDown => {
+            let dress = put(&mut game, actor, "Dress Down", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, dress, &[]);
+            settle_choosing_v1(&mut game, None);
+            assert!(
+                crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(&game, None).is_some()
+            );
+            dress
+        }
+    };
+    assert!(engine::object_has_type(
+        &game,
+        target,
+        crate::card_def::CardType::Artifact
+    ));
+    if phase != Later {
+        phase_token_with_charm_v1(&mut game, actor, target);
+        if phase != Bloodletter {
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(&game, host));
+        }
+    }
+    let mut game = r21e_response_v1(game);
+    let expected = if phase == Bloodletter { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    if phase == Later {
+        phase_token_with_charm_v1(&mut game, actor, target);
+    }
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "phased by Charm",
+        &copied,
+        loss,
+        expected,
+        phase == Later,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_bloodletter() {
+    r21o_charm_v1(R21oPhasedV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_scream() {
+    r21o_charm_v1(R21oPhasedV1::Scream);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_phases_dress_down() {
+    r21o_charm_v1(R21oPhasedV1::DressDown);
+}
+
+#[test]
+fn flat_v9_round21o_eternal_vision_charm_after_reanimate() {
+    r21o_charm_v1(R21oPhasedV1::Later);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
