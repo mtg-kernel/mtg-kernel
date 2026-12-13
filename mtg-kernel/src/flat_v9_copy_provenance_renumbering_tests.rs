@@ -35468,6 +35468,179 @@ fn flat_v9_round38a_eternal_lutri_copied_counterspell_removes_prepared_recall_be
     );
 }
 
+/// Round 38b of PR #1173 (rulings 3594-3620): the facts and verdicts of
+/// `r38_reanimate_copied_counter_v1` with `nested`. Here
+/// `completed_counter_responses_v1` reads the responses to the actor's
+/// Spellstutter Sprite's trigger aimed at Dark Ritual (`countered_below_v1`
+/// in Reanimate's window), and Brainstorm leaves from below that trigger
+/// with no response open. The original Counterspell is below the return
+/// and cannot account for that departure.
+///
+/// Facts, by history position:
+/// - Brainstorm's cast, the Counterspell's target row naming its
+///   incarnation and then the Counterspell's own cast, then Dark Ritual's
+///   and Reanimate's casts, then the Sprite's.
+/// - The Sprite's entry, its trigger's target row naming Dark Ritual's
+///   incarnation, and the counter (`sprite_counter_rows_v1`).
+/// - Between that target row and the counter, the Lutri copy's rows
+///   (`r38_lutri_copy_rows_v1`), with Brainstorm's one move to the
+///   graveyard between the copy's own target row and its cessation.
+/// - The return (`r38_arbor_rows_v1`) and the Counterspell's departure
+///   after it.
+/// - In the trigger's wait, the crossing rows are exactly Lutri's cast,
+///   its marker and entry, and Brainstorm's departure.
+///
+/// Held: the genuine game. Refused, each undone again and then held:
+/// - the copy's cessation moved after Dark Ritual's departure, still before
+///   the Arbor's entry: an order that a bound at the entry alone accepts;
+/// - the copy's target row naming Brainstorm's next incarnation;
+/// - the copy's creation moved before the Sprite trigger's target row, so
+///   no copy was made above the waiting counter.
+///
+/// Then the B21 rebuild.
+fn r38b_verdicts_v1(label: &str) {
+    let actor = PlayerId::P0;
+    let (result, [arbor, reanimate]) = r38_reanimate_copied_counter_v1(actor, false, true);
+    let game = result.expect(
+        "Lutri's copy removed Brainstorm, the Sprite countered Dark Ritual, then Reanimate \
+         returned the Arbor",
+    );
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [reanimate_cast, entry, _, killed] = r38_arbor_rows_v1(&game, actor, [arbor, reanimate]);
+    let (brainstorm_cast, brainstorm, _, brainstorm_generation) =
+        r13d_cast_v1(&game, actor, "Brainstorm");
+    let (counter_cast, counterspell, counter_identity, counter_generation) =
+        r13d_cast_v1(&game, actor, "Counterspell");
+    let (ritual_cast, ritual, ritual_identity, ritual_generation) =
+        r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, actor, "Spellstutter Sprite");
+    let counter_aimed = targeted_row_v1(&game, brainstorm, counter_identity);
+    assert!(matches!(
+        history.get(counter_aimed),
+        Some(CommittedEvent::Targeted {
+            target_zone_change_count,
+            targeting_controller,
+            ..
+        }) if *target_zone_change_count == brainstorm_generation
+            && *targeting_controller == actor
+    ));
+    assert!(brainstorm_cast < counter_aimed && counter_aimed < counter_cast);
+    assert!(counter_cast < ritual_cast && ritual_cast < reanimate_cast);
+    assert!(reanimate_cast < sprite_cast);
+    let (sprite_entry, targeted, countered) = sprite_counter_rows_v1(
+        &game,
+        actor,
+        sprite,
+        (ritual, ritual_identity, ritual_generation),
+        false,
+    );
+    assert!(sprite_cast < sprite_entry && countered < entry);
+    let [lutri_cast, lutri_entry, made, copy_aimed, ceased] = r38_lutri_copy_rows_v1(
+        &game,
+        actor,
+        targeted,
+        (counterspell, counter_generation),
+        (brainstorm, brainstorm_generation),
+    );
+    let [removed] = moves(brainstorm)[..] else {
+        panic!("Brainstorm left the stack once")
+    };
+    assert!(matches!(
+        history.get(removed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let [counter_left] = moves(counterspell)[..] else {
+        panic!("the Counterspell left the stack once")
+    };
+    assert!(copy_aimed < removed && removed < ceased && ceased < countered);
+    assert!(entry < counter_left && counter_left < killed);
+    let crossing: Vec<usize> = (targeted + 1..countered)
+        .filter(|&at| r9e_interferes_v1(history.get(at)))
+        .collect();
+    assert_eq!(
+        crossing,
+        [lutri_cast, lutri_cast + 1, lutri_entry, removed],
+        "the rows crossing the Sprite trigger's wait"
+    );
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created && created < killed);
+    let finished = reanimated_v1(&game, actor, paid);
+    type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    let late_end: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, ceased, countered);
+    let late_end_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_end(state), countered, ceased);
+    let next_aim: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(state, copy_aimed, |row| {
+            row["Targeted"]["target_zone_change_count"] =
+                serde_json::json!(brainstorm_generation + 1);
+        })
+    };
+    let next_aim_back: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(&next_aim(state), copy_aimed, |row| {
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(brainstorm_generation);
+        })
+    };
+    let early_copy: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, made, targeted);
+    let early_copy_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&early_copy(state), targeted, made);
+    let end_label = "the copy's cessation moved after Dark Ritual's departure, before the entry";
+    let aim_label = "the copy's target row naming Brainstorm's next incarnation";
+    let made_label = "the copy's creation moved before the Sprite trigger's target row";
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (end_label, late_end),
+            (aim_label, next_aim),
+            (made_label, early_copy),
+        ],
+    );
+    for (row, restore) in [
+        (end_label, late_end_back),
+        (aim_label, next_aim_back),
+        (made_label, early_copy_back),
+    ] {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 38b of PR #1173 (rulings 3594-3620): with the actor's Sprite
+/// trigger aimed at its Dark Ritual and waiting, Lutri's copy of the
+/// actor's Counterspell from below removes its Brainstorm and ceases before
+/// the counter (`r38b_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round38b_eternal_lutri_copy_removes_brainstorm_below_waiting_sprite_counter() {
+    r38b_verdicts_v1(
+        "R38b the actor's Lutri copied its Counterspell at its Brainstorm above its Sprite's \
+         trigger at Dark Ritual",
+    );
+}
+
 /// Round 16a: as the Sprite game, Brainstorm removed instead by a cycled
 /// Decree of Silence's trigger, with no spell above it.
 ///
