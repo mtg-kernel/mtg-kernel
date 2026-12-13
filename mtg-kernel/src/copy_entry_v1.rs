@@ -10828,6 +10828,12 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   Commandeer or Misdirection this reader does not collect
 ///   (`uncollected_writer_exit_v1`). Any other spell leaving there, or the
 ///   spell itself, refuses it.
+/// - Round 30d,e (findings 4 and 5): each collected cast's own incarnation,
+///   and each spell observer's, is read to its own departure (`observed`),
+///   though nothing reads or names it. A spell observer's run is one target
+///   row and at most its crime, never followed directly by another row of
+///   its identity; before its publication only its announcement; and its
+///   crime has its own target row just before it, under the same player.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10864,8 +10870,9 @@ fn spell_takers_v1(
     // 5): the observers whose every cast names one spell
     // (`single_spell_printing_v1`), under the Standard MageZero fixtures,
     // which log that target's row: each publication's position, identity,
-    // spell and caster.
-    let mut spell_observers: Vec<(usize, StackItemId, ObjectId, PlayerId)> = Vec::new();
+    // spell and caster. Round 30d (rulings 2973-2986, review of 2c7b76e25,
+    // finding 4): the spell at its stack incarnation.
+    let mut spell_observers: Vec<(usize, StackItemId, (ObjectId, u32), PlayerId)> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -10946,7 +10953,7 @@ fn spell_takers_v1(
                 if cfg!(feature = "standard-magezero-fixtures")
                     && single_spell_printing_v1(printing)
                 {
-                    spell_observers.push((position, identity, spell, controller));
+                    spell_observers.push((position, identity, (spell, generation), controller));
                 }
             }
             continue;
@@ -11164,29 +11171,78 @@ fn spell_takers_v1(
     // as a collected cast's is (`observed`, below), its whole pass to
     // `before`, so the crime its runs require or forbid there is checked
     // though no taker names it.
+    //
+    // Round 30e (rulings 2973-2986, review of 2c7b76e25, finding 5): an
+    // observer whose every cast names one spell (`spell_observers`) logs one
+    // target row per run, as a collected cast does: its target row, then at
+    // most its crime, never another row of its identity directly after
+    // them, and before its publication only the run that ends there, its
+    // announcement (below). Its crime has its own target row just before
+    // it, under the same player, as a collected cast's has: its one target
+    // is a spell, whose row the writer always logs. So a second
+    // announcement row, or a crime standing alone, is no writer's.
     for i in cast_at + 2..before {
-        let Some(CommittedEvent::Targeted {
-            target,
-            target_zone_change_count,
-            targeting_stack_item,
-            targeting_controller,
-        }) = history.get(i)
-        else {
-            continue;
-        };
-        if !observers.contains(targeting_stack_item) {
-            continue;
-        }
-        if matches!(
-            history.get(i + 1),
-            Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item: id })
-                if id == targeting_stack_item && player != targeting_controller
-        ) {
-            return None;
-        }
-        let aim = (*target, *target_zone_change_count);
-        if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
-            observed.push(aim);
+        match history.get(i) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if observers.contains(targeting_stack_item) => {
+                if matches!(
+                    history.get(i + 1),
+                    Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item: id })
+                        if id == targeting_stack_item && player != targeting_controller
+                ) {
+                    return None;
+                }
+                if let Some(&(published, ..)) = spell_observers
+                    .iter()
+                    .find(|(_, identity, ..)| identity == targeting_stack_item)
+                {
+                    let run_row = |at: usize| {
+                        matches!(
+                            history.get(at),
+                            Some(
+                                CommittedEvent::Targeted { targeting_stack_item: id, .. }
+                                    | CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. }
+                            ) if id == targeting_stack_item
+                        )
+                    };
+                    let crime = run_row(i + 1)
+                        && matches!(
+                            history.get(i + 1),
+                            Some(CommittedEvent::CrimeCommitted { .. })
+                        );
+                    let end = i + 1 + usize::from(crime);
+                    if run_row(end) || (i < published && end != published) {
+                        return None;
+                    }
+                }
+                let aim = (*target, *target_zone_change_count);
+                if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
+                    observed.push(aim);
+                }
+            }
+            Some(CommittedEvent::CrimeCommitted {
+                player,
+                targeting_stack_item,
+            }) if spell_observers
+                .iter()
+                .any(|(_, identity, ..)| identity == targeting_stack_item) =>
+            {
+                if !matches!(
+                    i.checked_sub(1).and_then(|at| history.get(at)),
+                    Some(CommittedEvent::Targeted {
+                        targeting_stack_item: id,
+                        targeting_controller,
+                        ..
+                    }) if id == targeting_stack_item && targeting_controller == player
+                ) {
+                    return None;
+                }
+            }
+            _ => {}
         }
     }
     // Round 29d,e (rulings 2858-2869, review of 44be53ae6, findings 4 and
@@ -11200,7 +11256,7 @@ fn spell_takers_v1(
     // before its publication, and the row that the crime and the observed
     // spell's pass read above is its own. Its later runs, its retargets,
     // are read as above.
-    for &(published, identity, spell, caster) in &spell_observers {
+    for &(published, identity, (spell, _), caster) in &spell_observers {
         let crime = matches!(
             published.checked_sub(1).and_then(|at| history.get(at)),
             Some(CommittedEvent::CrimeCommitted {
@@ -11707,6 +11763,26 @@ fn spell_takers_v1(
     // run's crime, its creations, transfers and its own departure or
     // cessation. A read spell's are checked below, as every run naming it is
     // a read taker's.
+    //
+    // Round 30d (rulings 2973-2986, review of 2c7b76e25, finding 4): and
+    // each collected cast's own incarnation, and each spell observer's, so
+    // that one nothing reads or names is followed to its own departure as
+    // well, under a player that could control it then: its caster, unless a
+    // Commandeer's resolution passed it, which a row naming it shows. A
+    // copy's cessation records no controller; the aimed spell is read below.
+    for incarnation in (1..spells.len())
+        .filter(|&k| !spells[k].copy)
+        .map(|k| (spells[k].spell, spells[k].generation))
+        .chain(
+            spell_observers
+                .iter()
+                .map(|&(_, _, incarnation, _)| incarnation),
+        )
+    {
+        if !observed.contains(&incarnation) {
+            observed.push(incarnation);
+        }
+    }
     for &target in &observed {
         let tracked = spells
             .iter()
