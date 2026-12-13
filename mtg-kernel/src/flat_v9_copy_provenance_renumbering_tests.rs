@@ -16640,6 +16640,17 @@ fn r9l_game_setup_v1(
     route: R9lRouteV1,
     setup: impl FnOnce(&mut GameState),
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_responding_v1(actor, returning, route, setup, |_| {})
+}
+
+/// The earlier spell and both responses may themselves answer an activated ability.
+fn r9l_game_responding_v1(
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+    before_earlier: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
@@ -16889,6 +16900,7 @@ fn r9l_game_setup_v1(
             }
             None => None,
         };
+        before_earlier(state);
         // Round 13d: the caster's earlier spell, still on the stack at its
         // own priority when Necromancy is cast above it.
         let below_prepared = match route {
@@ -29036,10 +29048,14 @@ fn r20d_next_upkeep_v1(state: &mut GameState) -> Result<(), String> {
     Ok(())
 }
 
-fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+fn r20i_activate_oko_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
     let thief = put(game, actor, "Oko, Thief of Crowns", Zone::Battlefield);
     crate::planeswalker_v1::add_loyalty_counters(game, thief, 4);
     activate_v1(game, thief, 1, &[Target::Object(bloodletter)]);
+}
+
+fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    r20i_activate_oko_v1(game, actor, bloodletter);
     settle_choosing_v1(game, None);
     assert!(!crate::continuous_characteristics_v1::printed_abilities_active(game, bloodletter));
     assert_eq!(
@@ -29048,9 +29064,19 @@ fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
     );
 }
 
-/// The same printed card throughout. Oko acts on either side of the Reanimate life
-/// loss. Its timing must survive both an upkeep and the creature's departure.
-fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R20iOkoV1 {
+    Before,
+    Waiting,
+    After,
+}
+
+/// The same printed card throughout. In the middle case, activate before
+/// Ritual and leave the ability waiting until after Reanimate. The loss
+/// differs from the first game despite the earlier target in both histories.
+fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
+    let early = oko == R20iOkoV1::Before;
+    let waiting = oko == R20iOkoV1::Waiting;
     let actor = PlayerId::P0;
     let how = if early {
         R18aReturnV1::Reanimate
@@ -29058,18 +29084,48 @@ fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
         R18aReturnV1::BloodletterReanimate
     };
     let route = R9lRouteV1::RemovedAfterTarget(counter, R15lRemovalV1::ReturnedSprite(how), false);
-    let (settled, _) = r9l_game_setup_v1(actor, true, route, |game| {
-        if early {
-            let bloodletter = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
-            r20d_elk_v1(game, actor, bloodletter);
-        }
-    });
+    let (settled, _) = r9l_game_responding_v1(
+        actor,
+        true,
+        route,
+        |game| {
+            if early {
+                let bloodletter = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+                r20d_elk_v1(game, actor, bloodletter);
+            }
+        },
+        |game| {
+            if waiting {
+                let bloodletter = game
+                    .objects
+                    .iter()
+                    .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+                    .unwrap();
+                r20i_activate_oko_v1(game, actor, bloodletter);
+                assert!(
+                    matches!(next_v1(game), Decision::CastSpellOrPass { player, .. }
+                if player == actor)
+                );
+                assert_eq!(game.stack.len(), 1);
+                assert!(
+                    crate::continuous_characteristics_v1::printed_abilities_active(
+                        game,
+                        bloodletter
+                    )
+                );
+            }
+        },
+    );
     let game = settled.expect("the Sprite counters Brainstorm before Ritual is countered");
     let bloodletter = game
         .objects
         .iter()
         .find_map(|(object, live)| (live.name == "Bloodletter of Aclazotz").then_some(object))
         .unwrap();
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, bloodletter),
+        oko == R20iOkoV1::After
+    );
     let expected = if early { 2 } else { 4 };
     let history = &game.engine.event_history;
     let losses: Vec<_> = history
@@ -29092,7 +29148,7 @@ fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
     };
     let mut wrong = Vec::new();
     let check = |wrong: &mut Vec<String>, stage: &str, result: &Result<GameState, String>| {
-        let label = format!("R20d {stage}, early Elk {early}");
+        let label = format!("Bloodletter {stage}, Oko {oko:?}");
         let change = |game: &GameState, value: i32| {
             with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
         };
@@ -29119,14 +29175,14 @@ fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
     };
     let copied = reanimated_v1(&game, actor, paid);
     check(&mut wrong, "capture", &copied);
-    if !early {
+    if oko == R20iOkoV1::After {
         let boundary = copied
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|done| continued_v1(done, r20d_next_upkeep_v1));
         check(&mut wrong, "active through next upkeep", &boundary);
     }
-    let elk = if early {
+    let elk = if early || waiting {
         copied
     } else {
         copied.and_then(|done| {
@@ -29136,7 +29192,7 @@ fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
             })
         })
     };
-    if !early {
+    if oko == R20iOkoV1::After {
         check(&mut wrong, "later Elk", &elk);
     }
     let gone = elk
@@ -29151,12 +29207,17 @@ fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
 
 #[test]
 fn flat_v9_round20d_eternal_oko_removes_bloodletter_before_reanimate() {
-    r20d_loss_v1(R16aCounterV1::Sprite, true);
+    r20d_loss_v1(R16aCounterV1::Sprite, R20iOkoV1::Before);
 }
 
 #[test]
 fn flat_v9_round20d_eternal_oko_removes_bloodletter_after_reanimate() {
-    r20d_loss_v1(R16aCounterV1::Decree, false);
+    r20d_loss_v1(R16aCounterV1::Decree, R20iOkoV1::After);
+}
+
+#[test]
+fn flat_v9_round20i_eternal_oko_waits_below_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Sprite, R20iOkoV1::Waiting);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
