@@ -18885,6 +18885,128 @@ fn two_paid_landfalls_v1(with_creature: bool) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+fn stifle_arbor_landfall_v1(
+    game: &mut GameState,
+    host: Option<crate::state::ObjectLinkV4>,
+) -> (ObjectId, usize) {
+    use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+    let actor = PlayerId::P0;
+    let arbor = put(game, actor, "Dryad Arbor", Zone::Hand);
+    let stifle = put(game, actor, "Stifle", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+    assert!(matches!(next_v1(game), Decision::CastSpellOrPass { player, .. } if player == actor));
+    act_v1(game, Action::PlayLand(arbor));
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state.stack.last().is_some_and(|item| {
+                    item.controller == actor
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                })
+        },
+        |_, _| None,
+    );
+    let trigger = game.stack.last().unwrap().v4.stack_item_id;
+    cast_stifle_v1(game, stifle, trigger);
+    settle_choosing_v1(game, None);
+    assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
+    let row = game
+        .engine
+        .event_history
+        .iter()
+        .position(|event| {
+            matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                journal.as_ref(),
+                ProvenanceV1::AbilityCountered {
+                    stack_item,
+                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                } if *stack_item == trigger && producer.attached_to == host
+            ))
+        })
+        .expect("Stifle countered the landfall with the expected attachment");
+    (arbor, row)
+}
+
+#[test]
+fn flat_v9_round18d_eternal_countered_host_survives_madness_abort() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for named in [false, true] {
+        let mut game = ready_v1(actor);
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        reanimate_metamorph_copying_v1(&mut game, actor, angler);
+        let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+        let host = if named { imp } else { angler };
+        let link = live_link_v1(&game, host);
+        bestow_nantuko_v1(&mut game, actor, host);
+        let (arbor, counter) = stifle_arbor_landfall_v1(&mut game, Some(link));
+        // Deny the real Madness attempt any land or black mana.
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(arbor).zone, Zone::Graveyard);
+        let label = format!("R18d counter names Imp={named}");
+        let (outcome, aborted) = unfunded_madness_attempt_v1(&game, actor, imp, None, &label);
+        madness_verdict_v1(&mut wrong, &label, &outcome);
+        let (post, offer, exiled) = aborted.expect("the unfunded Madness cast reached its abort");
+        let (records, harvester) = madness_rollbacks_v1(&post, imp);
+        assert_eq!(harvester, 0);
+        if !named {
+            assert!(
+                records.is_empty(),
+                "an unrelated copy and counter do not name the Imp"
+            );
+            continue;
+        }
+        let proof = match records.as_slice() {
+            [(at, Zone::Graveyard, restored)] if *at >= offer && *restored == exiled + 2 => {
+                madness_rewinds_v1(
+                    &post,
+                    imp,
+                    &[
+                        ("offer", offer, (Zone::Exile, exiled)),
+                        (
+                            "counter",
+                            counter,
+                            (Zone::Battlefield, link.zone_change_count),
+                        ),
+                    ],
+                )
+                .map(|()| format!("one rollback at {at}, both rewinds hold"))
+            }
+            _ => Err(format!("rollback rows {records:?}")),
+        };
+        madness_reading_verdict_v1(
+            &mut wrong,
+            "R18d evidence",
+            "one rollback and both rewinds",
+            proof,
+        );
+        let mut absent = post.clone();
+        for &(at, _, _) in records.iter().rev() {
+            absent.engine.event_history.remove(at);
+        }
+        verdict_v1(&mut wrong, "R18d missing rollback", &absent, true);
+        for (zone, change, refuse) in [
+            (Zone::Exile, 0, true),
+            (Zone::Graveyard, 1, true),
+            (Zone::Graveyard, 0, false),
+        ] {
+            let edited = with_one_rollback_v1(&absent, imp, zone, exiled + 2 + change);
+            verdict_v1(
+                &mut wrong,
+                &format!("R18d restored {zone:?} +{change}"),
+                &edited,
+                refuse,
+            );
+        }
+        madness_b21_verdict_v1(&mut wrong, "R18d B21", actor, &Ok(post));
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round16d_eternal_countered_landfall_attachment() {
     competing_arbor_return_with_counter_v1(
