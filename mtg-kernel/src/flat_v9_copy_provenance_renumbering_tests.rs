@@ -15832,7 +15832,8 @@ enum R14aSpriteV1 {
     /// (`R15L_SECOND_BELOW_V1`), cast above Dark Ritual before Necromancy.
     /// Once the responding Aura's trigger, aimed at the Sprite, waits on
     /// top, the deliverer removes Brainstorm at its own priority
-    /// (`R15lRemovalV1`); the Sprite then counters Dark Ritual.
+    /// (`R15lRemovalV1`); the Sprite then counters Dark Ritual. Round 16j
+    /// (rulings 1780-1787): the removal may be a second Sprite's trigger.
     RemovedNecromancy(R15lRemovalV1, bool),
 }
 
@@ -15847,6 +15848,12 @@ enum R15lRemovalV1 {
     /// Decree of Silence, cycled, its trigger aimed at it: no response is
     /// open when Brainstorm leaves.
     Decree,
+    /// Round 16j of PR #1173 (rulings 1780-1787): a second Spellstutter
+    /// Sprite cast from the hand, which resolves onto the battlefield and
+    /// stays; its entry trigger, with Dark Ritual also offered, aimed at
+    /// Brainstorm: no response is open when Brainstorm leaves. Only in the
+    /// R15l game (`R14aSpriteV1::RemovedNecromancy`), not in round 16a's.
+    Sprite,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -20349,9 +20356,12 @@ fn sprite_delivered_v1(
 /// with `aura`'s trigger on top, aimed at `sprite`, `player` removes the
 /// second earlier spell (`R15L_SECOND_BELOW_V1`) by `removal`: Force of
 /// Will hard cast at it, or Decree of Silence cycled with its trigger aimed
-/// at it and its counter chosen. Plays on until the trigger is on top again
-/// with neither the remover nor that spell on the stack, both in their
-/// graveyards.
+/// at it and its counter chosen. Round 16j (rulings 1780-1787): or a second
+/// Spellstutter Sprite cast from the hand, its trigger, offered Dark Ritual
+/// too, aimed at it. Plays on until the trigger is on top again with
+/// neither the remover nor that spell on the stack, that spell in its
+/// graveyard and the remover there too (the second Sprite on the
+/// battlefield), Dark Ritual still on the stack.
 fn r15l_removal_v1(
     game: &mut GameState,
     player: PlayerId,
@@ -20413,7 +20423,22 @@ fn r15l_removal_v1(
             activate_v1(game, decree, 0, &[]);
             decree
         }
+        // Round 16j: a second Spellstutter Sprite, with its own flash.
+        R15lRemovalV1::Sprite => {
+            let faerie = put(game, player, "Spellstutter Sprite", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(game, faerie, &[]);
+            faerie
+        }
     };
+    // Round 16j: the first earlier spell, also a legal target of the second
+    // Sprite's trigger.
+    let first = game
+        .stack
+        .iter()
+        .map(|item| item.source)
+        .find(|&source| game.objects.get(source).name == "Dark Ritual")
+        .expect("the first earlier spell on the stack");
     run_until_v1(
         game,
         |state, decision| {
@@ -20434,6 +20459,12 @@ fn r15l_removal_v1(
                     legal_targets.contains(&Target::Object(second)),
                     "the second earlier spell is a legal target: {legal_targets:?}"
                 );
+                if removal == R15lRemovalV1::Sprite {
+                    assert!(
+                        legal_targets.contains(&Target::Object(first)),
+                        "Dark Ritual is a legal target too: {legal_targets:?}"
+                    );
+                }
                 Some(Action::ChooseTarget(Target::Object(second)))
             }
             // Decree of Silence's trigger: counter it (as in round 15g).
@@ -20444,7 +20475,15 @@ fn r15l_removal_v1(
         },
     );
     assert_eq!(game.objects.get(second).zone, Zone::Graveyard);
-    assert_eq!(game.objects.get(remover).zone, Zone::Graveyard);
+    let stays = match removal {
+        R15lRemovalV1::Sprite => Zone::Battlefield,
+        R15lRemovalV1::Force | R15lRemovalV1::Decree => Zone::Graveyard,
+    };
+    assert_eq!(game.objects.get(remover).zone, stays);
+    assert!(
+        game.stack.iter().any(|item| item.source == first),
+        "Dark Ritual still waits"
+    );
 }
 
 /// Round 15l of PR #1173 (rulings 1750-1761): the rows of the removal of
@@ -20462,13 +20501,21 @@ fn r15l_removal_v1(
 ///   hand to the graveyard, in that window, then the next `Targeted` row
 ///   naming the second spell, its trigger's, under `remover` and naming
 ///   exactly that incarnation, before the removal.
+/// - Round 16j (rulings 1780-1787), a second Spellstutter Sprite: its
+///   published cast by `remover` in that window (the delivered Sprite is
+///   never cast), its `SpellCast` next, its one move before the return,
+///   from the stack onto the battlefield under `remover`, then the next
+///   `Targeted` row naming the second spell, its trigger's, under `remover`
+///   and naming exactly that incarnation, before the removal.
 /// - No step boundary in the window. The rows that could stand for another
 ///   return, cast or resolution there (`r9e_interferes_v1`) are exactly
-///   Force of Will's cast, `SpellCast` and move and the removal, or the
-///   removal alone.
+///   Force of Will's cast, `SpellCast` and move and the removal, the
+///   removal alone, or the second Sprite's cast, `SpellCast` and entry and
+///   the removal.
 ///
 /// Returns the second spell's cast and move, and Force of Will's cast and
-/// move or the cycling discard and the trigger's target row.
+/// move, the cycling discard and the trigger's target row, or the second
+/// Sprite's entry and its trigger's target row.
 fn r15l_removal_rows_v1(
     game: &GameState,
     (removal, remover): (R15lRemovalV1, PlayerId),
@@ -20564,6 +20611,42 @@ fn r15l_removal_rows_v1(
             assert!(entered < discard && discard < targeted && targeted < removed);
             assert_eq!(crossing, [removed], "only the removal crosses");
             [discard, targeted]
+        }
+        // Round 16j: the second Sprite's cast, entry and trigger target row.
+        R15lRemovalV1::Sprite => {
+            let (faerie_cast, faerie, ..) = r13d_cast_v1(game, remover, "Spellstutter Sprite");
+            assert!(matches!(
+                history.get(faerie_cast + 1),
+                Some(CommittedEvent::SpellCast { spell, .. }) if *spell == faerie
+            ));
+            let [faerie_entry] = r9e_moves_v1(game, faerie, entered + 1..sprite_entry)[..] else {
+                panic!("the second Sprite entered once before the return")
+            };
+            assert!(matches!(
+                history.get(faerie_entry),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    to: Zone::Battlefield,
+                    controller_before,
+                    ..
+                }) if *controller_before == remover
+            ));
+            let targeted = targeted_after_v1(game, faerie_entry + 1, lower);
+            assert!(matches!(
+                history.get(targeted),
+                Some(CommittedEvent::Targeted {
+                    target_zone_change_count,
+                    targeting_controller,
+                    ..
+                }) if *target_zone_change_count == generation && *targeting_controller == remover
+            ));
+            assert!(entered < faerie_cast && faerie_entry < targeted && targeted < removed);
+            assert_eq!(
+                crossing,
+                [faerie_cast, faerie_cast + 1, faerie_entry, removed],
+                "only the second Sprite's rows and the removal cross"
+            );
+            [faerie_entry, targeted]
         }
     };
     [[lower_cast, removed], rows]
@@ -20683,6 +20766,7 @@ fn r16a_counter_and_removal_v1(
             activate_v1(game, decree, 0, &[]);
             decree
         }
+        R15lRemovalV1::Sprite => unreachable!("round 16j's removal is only in the R15l game"),
     };
     run_until_v1(
         game,
@@ -22386,7 +22470,8 @@ fn flat_v9_round13g_eternal_bolt_kills_sprite_second_faerie_below_reanimate() {
 /// `spell` (Dark Ritual or Mox Diamond, cast with that identity to that
 /// stack incarnation) by `controller`'s Sprite delivered by `delivery`, by
 /// position. The Sprite is the one that moved (a second Sprite from setup
-/// never does):
+/// never does; round 16j's second Sprite, cast by `controller` to remove
+/// Brainstorm, is not it):
 /// - Cast: its one published cast, by `controller`, then its one move, from
 ///   the stack onto the battlefield.
 /// - Aether Vial: its one move, from the hand onto the battlefield, and no
@@ -22415,10 +22500,18 @@ fn r14a_rows_v1(
     spell: (ObjectId, crate::ids::StackItemId, u32),
 ) -> [usize; 3] {
     let history = &game.engine.event_history;
+    // Round 16j (rulings 1780-1787): the second Sprite, cast by the same
+    // controller to remove Brainstorm, moved too; it is not the delivered
+    // one (`r15l_removal_rows_v1` reads its rows).
+    let removing = matches!(
+        delivery,
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, _)
+    )
+    .then(|| r13d_cast_v1(game, controller, "Spellstutter Sprite").1);
     let moved: Vec<(ObjectId, Vec<usize>)> = game
         .objects
         .iter()
-        .filter(|(_, live)| live.name == "Spellstutter Sprite")
+        .filter(|&(object, live)| live.name == "Spellstutter Sprite" && Some(object) != removing)
         .map(|(object, _)| (object, r9e_moves_v1(game, object, 0..history.len())))
         .filter(|(_, moves)| !moves.is_empty())
         .collect();
@@ -22856,6 +22949,13 @@ fn r14j_edit_v1(
 ///   row). Decree of Silence: the cycling discard replaced by an unrelated
 ///   row, under the other player, or moved after the return, and its
 ///   trigger's target row naming the spell's next incarnation.
+/// - Round 16j (rulings 1780-1787), removed by a second Spellstutter Sprite
+///   cast by the deliverer: its published cast replaced by an unrelated
+///   row, or naming its next stack generation; its entry under the other
+///   player, moved after its trigger's target row, or moved after the
+///   return (still open there); and that target row naming the spell's
+///   next incarnation, naming Dark Ritual instead, under the other player,
+///   or with the identity zero.
 fn r14j_edits_v1(
     game: &GameState,
     delivery: R14aSpriteV1,
@@ -23013,6 +23113,79 @@ fn r14j_edits_v1(
                     },
                 ),
             ]),
+            // Round 16j (rulings 1780-1787): the second Sprite's cast,
+            // entry and trigger target row, each broken.
+            R15lRemovalV1::Sprite => {
+                let faerie_cast = r13d_cast_v1(game, remover, "Spellstutter Sprite").0;
+                let (_, ritual, _, ritual_generation) =
+                    r13d_cast_v1(game, remover.opponent(), "Dark Ritual");
+                edits.extend([
+                    r14j_edit_v1(
+                        "the second Sprite's published cast replaced by an unrelated row",
+                        move |state| r9_unrelated_row_v1(state, faerie_cast),
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite's published cast naming its next stack generation",
+                        move |state| r15l_cast_next_generation_v1(state, faerie_cast),
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite's entry under the other player",
+                        move |state| {
+                            with_history_row_v1(state, first, |row| {
+                                row["ZoneChange"]["controller_before"] =
+                                    serde_json::json!(remover.opponent());
+                            })
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite's entry moved after its trigger's target row",
+                        move |state| with_history_row_moved_v1(state, first, second),
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite's entry moved after the Sprite's return",
+                        move |state| with_history_row_moved_v1(state, first, sprite_entry),
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite trigger's target row naming the removed \
+                         Brainstorm's next incarnation",
+                        move |state| {
+                            with_history_row_v1(state, second, |row| {
+                                let named = &mut row["Targeted"]["target_zone_change_count"];
+                                if let Some(generation) = named.as_u64() {
+                                    *named = (generation + 1).into();
+                                }
+                            })
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite trigger's target row naming Dark Ritual",
+                        move |state| {
+                            with_history_row_v1(state, second, |row| {
+                                row["Targeted"]["target"] = ritual.0.into();
+                                row["Targeted"]["target_zone_change_count"] =
+                                    serde_json::json!(ritual_generation);
+                            })
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite trigger's target row under the other player",
+                        move |state| {
+                            with_history_row_v1(state, second, |row| {
+                                row["Targeted"]["targeting_controller"] =
+                                    serde_json::json!(remover.opponent());
+                            })
+                        },
+                    ),
+                    r14j_edit_v1(
+                        "the second Sprite trigger's target row with the identity zero",
+                        move |state| {
+                            with_history_row_v1(state, second, |row| {
+                                row["Targeted"]["targeting_stack_item"] = 0.into();
+                            })
+                        },
+                    ),
+                ]);
+            }
         }
     }
     match delivery {
@@ -23545,8 +23718,9 @@ fn r15a_answer_rows_v1(
 /// after the Sprite's return at `sprite_entry` (refused by `r14j_edits_v1`)
 /// and moved back to its place: held. Round 15j (rulings 1725-1732): the
 /// answering Faerie Mastermind's entry likewise. Round 15l (rulings
-/// 1750-1761): Force of Will's departure, or the cycling discard. Nothing
-/// for another delivery.
+/// 1750-1761): Force of Will's departure, or the cycling discard. Round 16j
+/// (rulings 1780-1787): the second Sprite's entry. Nothing for another
+/// delivery.
 fn r15a_restored_verdict_v1(
     wrong: &mut Vec<String>,
     label: &str,
@@ -23558,6 +23732,7 @@ fn r15a_restored_verdict_v1(
         R14aSpriteV1::FlashedNecromancy(_) => "the answering Mastermind's entry",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Force, _) => "Force of Will's departure",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Decree, _) => "the cycling discard",
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, _) => "the second Sprite's entry",
         _ => return,
     };
     let Some(CommittedEvent::Targeted {
@@ -23568,14 +23743,15 @@ fn r15a_restored_verdict_v1(
         unreachable!()
     };
     let (_, [_, entered]) = r14j_returner_rows_v1(game, *controller, delivery, sprite_entry);
-    // Round 15l: Force of Will's departure, or the cycling discard.
+    // Round 15l: Force of Will's departure, or the cycling discard. Round
+    // 16j: the second Sprite's entry.
     let answered = match delivery {
         R14aSpriteV1::RemovedNecromancy(removal, _) => {
             let [_, [first, second]] =
                 r15l_removal_rows_v1(game, (removal, *controller), [entered, sprite_entry]);
             match removal {
                 R15lRemovalV1::Force => second,
-                R15lRemovalV1::Decree => first,
+                R15lRemovalV1::Decree | R15lRemovalV1::Sprite => first,
             }
         }
         _ => r15a_answer_rows_v1(game, delivery, [entered, sprite_entry])[1],
@@ -23990,6 +24166,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             assert_eq!(crossing, [removed], "only the removal crosses");
             [discard, aimed]
         }
+        R15lRemovalV1::Sprite => unreachable!("round 16j's removal is only in the R15l game"),
     };
     assert!(!history[necro_cast..=left]
         .iter()
@@ -24085,6 +24262,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                 misaimed,
             ),
         ]),
+        R15lRemovalV1::Sprite => unreachable!("round 16j's removal is only in the R15l game"),
     }
     let mut wrong = Vec::new();
     finished_verdicts_v1(&mut wrong, label, &finished, &edits);
@@ -24092,6 +24270,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
     let (moved, from, after) = match removal {
         R15lRemovalV1::Force => ("Force of Will's departure", second, entry),
         R15lRemovalV1::Decree => ("the second cycling discard", first, countered),
+        R15lRemovalV1::Sprite => unreachable!("round 16j's removal is only in the R15l game"),
     };
     for (row, from, after) in [
         ("Brainstorm's departure", removed, countered),
@@ -24169,6 +24348,45 @@ fn flat_v9_round16a_eternal_cycled_decree_removes_brainstorm_after_decree_target
         (R16aCounterV1::Decree, R15lRemovalV1::Decree),
         "R16a the opponent's cycled Decree aimed at Dark Ritual, then its second cycled Decree \
          countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 16j of PR #1173 (rulings 1780-1787): as the round 15l Decree
+/// game, the opponent instead casting a second Spellstutter Sprite from its
+/// hand while its Necromancy's trigger waits. That Sprite resolves onto the
+/// battlefield and stays, and its trigger, offered Dark Ritual too, counters
+/// Brainstorm, so no response is open when Brainstorm leaves; the returned
+/// Sprite then counters Dark Ritual. The responding Aura's pair retained.
+///
+/// - Facts: as round 15l, with the second Sprite's rows by
+///   `r15l_removal_rows_v1`.
+/// - Verdicts: `r14a_verdicts_v1`, with the round 16j edits of
+///   `r14j_edits_v1` refused and the second Sprite's entry moved after the
+///   return and back held (`r15a_restored_verdict_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16j_eternal_second_sprite_removes_brainstorm_below_both_necromancies() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, false),
+        "R16j the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Sprite countered Brainstorm, countering Dark Ritual below both",
+    );
+}
+
+/// Round 16j: as above, played on through the responding Aura's cleanup
+/// sacrifice and its leave trigger's sacrifice of the returned Sprite.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16j_eternal_second_sprite_removes_brainstorm_below_both_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, true),
+        "R16j the opponent's Necromancy returned the actor's Sprite after the opponent's second \
+         Sprite countered Brainstorm, countering Dark Ritual below both, after the responding \
+         Aura's cleanup",
     );
 }
 
