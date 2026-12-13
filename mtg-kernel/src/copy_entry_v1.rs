@@ -4258,6 +4258,47 @@ fn linked_exile_entry_possible_v1(
     )
 }
 
+/// An activated Vial can put a creature onto the battlefield above the
+/// Aegis trigger. That creature's own entry aim comes too late. When only
+/// the tap survives, keep a possible joint entry from Show and Tell.
+fn later_vial_delivery_v1(
+    state: &GameState,
+    entered: usize,
+    later: usize,
+    player: PlayerId,
+) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let history = &state.engine.event_history;
+    let separate = || match history.get(entered) {
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack, ..
+        }) => true,
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Hand,
+            controller_before,
+            ..
+        }) => {
+            *controller_before == player
+                || !(0..entered).any(|at| {
+                    spell_waiting_v1(state, at, entered) == Some(true)
+                        && spell_waiting_v1(state, at, later) == Some(true)
+                })
+        }
+        _ => false,
+    };
+    (entered + 1..later).any(|i| match &history[i] {
+        CommittedEvent::MeddlingMageEntryV1 { journal } => {
+            matches!(journal.as_ref(), JournalV1::VialPaid { tap_at, .. } if *tap_at > entered)
+        }
+        CommittedEvent::Tap { object } => {
+            object_was_named_on_battlefield_at(state, *object, "Aether Vial", i)
+                && zone_and_zcc_at(state, *object, entered) == zone_and_zcc_at(state, *object, i)
+                && separate()
+        }
+        _ => false,
+    })
+}
+
 /// Aegis chooses its target as the entry trigger goes on the stack.
 /// A later ability can target the same creature, so keep every possible
 /// aim between the last spell below the trigger and the first above it.
@@ -4317,6 +4358,16 @@ fn aegis_entry_aim_v1(
                 {
                     lower = LowerSpell::Closed;
                 }
+                continue;
+            }
+            CommittedEvent::ZoneChange {
+                from: Zone::Hand,
+                to: Zone::Battlefield,
+                controller_before,
+                ..
+            } if later_vial_delivery_v1(state, entered, at, *controller_before) => {
+                end = end.min(at);
+                lower = LowerSpell::Closed;
                 continue;
             }
             // A permanent spell can have been below the effect that
