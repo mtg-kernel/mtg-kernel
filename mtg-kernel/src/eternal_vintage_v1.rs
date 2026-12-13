@@ -1447,14 +1447,15 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// Metamorph's own Artifact exception is part of its entry copy.
-/// A later Aegis or permanent copy hides it without retiring the
-/// record needed to restore the physical card on departure.
+/// A later Aegis, permanent copy or Absorbing Man effect hides it.
+/// The underlying record still restores the physical card on departure.
 pub(crate) fn shows_metamorph_artifact(state: &GameState, link: ObjectLinkV4) -> bool {
     state
         .eternal_v1
         .as_ref()
         .is_some_and(|eternal| eternal.vintage.copies.iter().any(|copy| copy.host == link))
         && !crate::standard_cards_v1::overwriting_copy_on_top(state, link)
+        && !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
 }
 
 /// A copy leaving the battlefield stops being a copy first, so it arrives
@@ -1472,8 +1473,8 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_subtype_ids = record.subtype_ids;
 }
 
-/// Card-type changes from this module: Karn's and the Tezzeret emblem's
-/// animated artifacts are creatures, and copies and Robots are artifacts.
+/// Karn and the Tezzeret emblem animate artifacts. Robots and a
+/// visible Metamorph entry copy have the Artifact type.
 pub(crate) fn has_type_override(
     state: &GameState,
     object: ObjectId,
