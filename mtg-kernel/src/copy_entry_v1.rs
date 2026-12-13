@@ -10322,13 +10322,21 @@ fn copy_parent_aim_v1(
 ///   creation's: `standard_spell_copy::validate_copy_snapshot` refuses a
 ///   snapshot whose live parent there has another controller, and every
 ///   other writer reads the live parent. Only a record made once a
-///   physical parent has left that incarnation is none: a chain's later
-///   link keeps its root's first origin, the root resolved and gone
-///   (`engine::copy_resolving_spell_for_v1` reuses an origin only for a
-///   physical parent), and a cast trigger's snapshot copy (Casualty,
-///   Replicate, Thousand-Year Storm) made after its parent left records the
-///   controller the cast froze. A copied parent is read only before its
-///   cessation (`spell_takers_v1`), so its record is evidence.
+///   physical parent has left that incarnation is none: a cast trigger's
+///   snapshot copy (Casualty, Replicate, Thousand-Year Storm) made after
+///   its parent left records the controller the cast froze. A copied
+///   parent is read only before its cessation (`spell_takers_v1`), so its
+///   record is evidence. Round 28a (rulings 2765-2776, review of 545140d5c,
+///   finding 1): nor is a chain's later link's, whether or not its physical
+///   root is still on the stack: `engine::copy_resolving_spell_for_v1`
+///   gives it the resolving copy's origin unchanged when that names a
+///   physical parent, a Lutri copy's still waiting root included, though a
+///   Commandeer has taken that root since. Such a link's record equals the
+///   resolving copy's creation's, and that copy's cessation is the next row
+///   to cast, copy or remove a spell (none when the history ends inside
+///   that resolution, the copy not yet ceased). Chain of Vapor and Chain of
+///   Smog share that writer. An equal record made any other way, an
+///   independent copy's, stays evidence.
 ///
 /// Never orders identities by number: the batch's place alone binds a copy.
 fn copy_creation_v1(
@@ -10386,10 +10394,48 @@ fn copy_creation_v1(
             return Some((bound.then_some(origin.parent_controller), None));
         }
     }
+    // Round 28a (rulings 2765-2776, review of 545140d5c, finding 1): a
+    // chain's later link, made inside the resolution of the copy it
+    // continues with that copy's origin unchanged. That copy's creation
+    // records the same origin, and its cessation is the next row to cast,
+    // copy or remove a spell; with no such row the history ends inside that
+    // resolution, the copy not yet ceased.
+    let inherited = || {
+        let next = (created + 1..history.len())
+            .find(|&at| stack_changing_v1(history.get(at)))
+            .and_then(|at| history.get(at));
+        history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+            .take_while(|(position, _)| *position < created)
+            .any(|(position, event)| match event {
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: resolving,
+                    stack_item_id: identity,
+                    origin: earlier,
+                } if earlier == origin => match next {
+                    Some(CommittedEvent::SpellCopyCeasedV1 {
+                        copy: ceased,
+                        stack_item_id,
+                    }) => ceased == resolving && stack_item_id == identity,
+                    Some(_) => false,
+                    None => !(position + 1..created).any(|at| {
+                        matches!(
+                            history.get(at),
+                            Some(CommittedEvent::SpellCopyCeasedV1 {
+                                copy: ceased,
+                                stack_item_id,
+                            }) if ceased == resolving && stack_item_id == identity
+                        )
+                    }),
+                },
+                _ => false,
+            })
+    };
     // Round 27b,c (rulings 2572-2583, review of 1ae4efc98, findings 2 and 3).
     let live = origin.parent_was_copy
-        || zone_and_zcc_before(state, origin.parent, created)
-            == Some((Zone::Stack, origin.parent_stack_zone_change_count));
+        || (zone_and_zcc_before(state, origin.parent, created)
+            == Some((Zone::Stack, origin.parent_stack_zone_change_count))
+            && !inherited());
     Some((owner, live.then_some(origin.parent_controller)))
 }
 
@@ -10622,6 +10668,11 @@ fn single_target_printing_v1(printing: u16) -> bool {
 ///   stack, read or not, keeps only the possible controllers its crime or
 ///   its absence fits, as a taker's does. Round 27f (finding 6): a collected
 ///   copy has its announcement, its first run, as a cast does.
+/// - Round 28a (rulings 2765-2776, review of 545140d5c, finding 1): a
+///   chain's later link keeps the origin of the copy it continues, so its
+///   record is no evidence even while its physical root is still on the
+///   stack, taken since (`copy_creation_v1`); an equal record of an
+///   independent copy still is.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
