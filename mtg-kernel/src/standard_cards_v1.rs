@@ -6044,6 +6044,47 @@ pub(crate) fn aegis_attached(
         });
 }
 
+/// The printed attachment trigger is linked to the Aegis's own entry
+/// ability (607.2a, 607.5). Another ability on the same incarnation, such
+/// as Agatha's Soul Cauldron, can set the same exiled_by marker. Check the
+/// actual exile record when offering, displaying and answering the choice.
+/// Once the copy starts, it lasts for the attachment even if the card moves.
+pub(crate) fn linked_aegis_copy_candidates(
+    state: &GameState,
+    ctx: &ExecCtx,
+    host: crate::state::ObjectLinkV4,
+    timestamp: u64,
+) -> Vec<EffectObjectBinding> {
+    let Some(source) = ctx.ability_source_contract else {
+        return Vec::new();
+    };
+    if source.zone != Zone::Battlefield
+        || CARD_DEFS
+            .get(usize::from(source.card_def))
+            .is_none_or(|def| def.name != ASSIMILATION_AEGIS)
+    {
+        return Vec::new();
+    }
+    let mut choices = aegis_copy_candidates(state, ctx, host, timestamp);
+    choices.retain(|choice| {
+        let card = state.objects.get(choice.object);
+        // The controller and attachment can have changed since entry.
+        state.engine.linked_exile_records.iter().any(|record| {
+            record.source.source == source.source
+                && record.source.zone == Zone::Battlefield
+                && record.source.zone_change_count == source.zone_change_count
+                && record.source.card_def == source.card_def
+                && record.exiled == choice.object
+                && record.exiled_zone_change_count == choice.expected_zone_change_count
+                && record.exiled_card_def == card.card_def
+                && record.exiled_owner == card.owner
+        })
+    });
+    choices
+}
+
+/// Attachment and card checks shared by the copy operation. The printed
+/// ability selects from linked_aegis_copy_candidates above.
 pub(crate) fn aegis_copy_candidates(
     state: &GameState,
     ctx: &ExecCtx,

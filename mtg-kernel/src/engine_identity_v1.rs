@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 /// including one awaiting placement during lethal combat.
 /// Copying a permanent takes the prototype characteristics it shows.
 /// A reanimated Metamorph keeps the borrowed form after the Aegis moves.
+/// Aegis may lend only a card its own linked entry ability exiled.
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).

@@ -127,7 +127,7 @@ pub(crate) fn options(kind: CreatureChoiceV1, ctx: &ExecCtx, state: &GameState) 
             host,
             attachment_timestamp,
         } => {
-            answers = (0..crate::standard_cards_v1::aegis_copy_candidates(
+            answers = (0..crate::standard_cards_v1::linked_aegis_copy_candidates(
                 state,
                 ctx,
                 host,
@@ -197,7 +197,7 @@ pub(crate) fn answer(
             host,
             attachment_timestamp,
         } => {
-            let choices = crate::standard_cards_v1::aegis_copy_candidates(
+            let choices = crate::standard_cards_v1::linked_aegis_copy_candidates(
                 state,
                 ctx,
                 host,
@@ -460,13 +460,16 @@ pub(crate) fn public_option(
         CreatureChoiceV1::AegisCopy {
             host,
             attachment_timestamp,
-        } => {
-            crate::standard_cards_v1::aegis_copy_candidates(state, ctx, host, attachment_timestamp)
-                .get(usize::from(answer))
-                .map(|chosen| CreatureChoiceOptionV1::CopyExiledCreature {
-                    card_def: state.objects.get(chosen.object).card_def,
-                })
-        }
+        } => crate::standard_cards_v1::linked_aegis_copy_candidates(
+            state,
+            ctx,
+            host,
+            attachment_timestamp,
+        )
+        .get(usize::from(answer))
+        .map(|chosen| CreatureChoiceOptionV1::CopyExiledCreature {
+            card_def: state.objects.get(chosen.object).card_def,
+        }),
         CreatureChoiceV1::FrillbackPayment => Some(CreatureChoiceOptionV1::PayGreen(answer)),
         CreatureChoiceV1::ZoralinePayment => Some(CreatureChoiceOptionV1::PayWhiteBlackAndTwoLife),
         CreatureChoiceV1::GlissaCounters(_) => CounterKindV1::ALL
