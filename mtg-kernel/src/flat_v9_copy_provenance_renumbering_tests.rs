@@ -57256,3 +57256,147 @@ fn flat_v9_round12k_eternal_reanimate_arbor_with_flashback() {
     finished_b21_verdict_v1(&mut wrong, label, actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
+
+/// An older copy keeps the source contract in its arena object. A save
+/// made before spell-copy records can resume with the copy still on the
+/// stack or after it resolved. The physical Show is still below the copy
+/// when the entry triggers aim in all three cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShowCopySaveV1 {
+    Current,
+    BeforeResolution,
+    AfterResolution,
+}
+
+fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
+    use ShowCopySaveV1::*;
+
+    fn restored(state: &GameState) -> GameState {
+        let mut game: GameState =
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+        engine::validate_restored_cast_receipts_v1(&mut game).unwrap();
+        game
+    }
+
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    let chandra = put(
+        &mut game,
+        actor,
+        "Chandra, Hope's Beacon",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, chandra, 5);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let journey = put(&mut game, other, "Journey to Nowhere", Zone::Hand);
+    let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    cast_v1(&mut game, show, &[]);
+    run_until_v1(
+        &mut game,
+        |s, d| {
+            matches!(d, Decision::CastSpellOrPass { .. })
+                && s.stack.last().is_some_and(|item| item.is_copy)
+        },
+        |_, _| None,
+    );
+    let copy = game.stack.last().unwrap().source;
+    let origin = game.objects.get(copy).spell_copy_origin.unwrap();
+    assert_eq!(origin.parent, show);
+    assert!(!origin.parent_was_copy);
+    let creation = game.engine.event_history.iter().position(|event| {
+        matches!(event, CommittedEvent::SpellCopyCreatedV1 { copy: card, .. } if *card == copy)
+    }).unwrap();
+    if saved == BeforeResolution {
+        game = with_rows_spliced_v1(&game, creation, 1, &[]);
+    }
+    game = restored(&game);
+    let start = game.engine.event_history.len();
+    run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+        Decision::ChooseEffectTargets { source, player, .. } if *source == copy => {
+            let card = if *player == actor { aegis } else { journey };
+            Some(Action::ChooseEffectTarget(Target::Object(card)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == aegis => {
+            Some(Action::ChooseTarget(Target::Object(golem)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == journey => {
+            Some(Action::ChooseTarget(Target::Object(enforcer)))
+        }
+        _ => None,
+    });
+    for (victim, source) in [(golem, aegis), (enforcer, journey)] {
+        assert_eq!(game.objects.get(victim).zone, Zone::Exile);
+        assert_eq!(
+            game.objects.get(victim).v4.exiled_by,
+            Some(live_link_v1(&game, source))
+        );
+    }
+    let history = &game.engine.event_history;
+    let entry = |card: ObjectId| {
+        (start..history.len())
+            .find(|&i| {
+                matches!(
+                    history[i], CommittedEvent::ZoneChange {
+                        object, from: Zone::Hand, to: Zone::Battlefield, ..
+                    } if object == card
+                )
+            })
+            .unwrap()
+    };
+    let (first, second) = (entry(aegis), entry(journey));
+    let ceased = (start..history.len())
+        .find(|&i| {
+            matches!(
+                history[i], CommittedEvent::SpellCopyCeasedV1 { copy: card, .. } if card == copy
+            )
+        })
+        .unwrap();
+    let aim = (second + 1..history.len())
+        .find(|&i| {
+            matches!(
+                history[i], CommittedEvent::Targeted { target, .. } if target == golem
+            )
+        })
+        .unwrap();
+    let departed = (start..history.len()).find(|&i| matches!(
+        history[i], CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if object == show
+    )).unwrap();
+    assert!(first < second && second < ceased && ceased < aim && aim < departed);
+    if saved == AfterResolution {
+        game = with_rows_spliced_v1(&game, ceased, 1, &[]);
+        game = with_rows_spliced_v1(&game, creation, 1, &[]);
+    }
+    game = restored(&game);
+    assert_eq!(game.objects.get(copy).spell_copy_origin, Some(origin));
+    move_aegis_v1(&mut game, aegis, host);
+    let mut copied =
+        reanimated_v1(&game, actor, host).unwrap_or_else(|why| panic!("{saved:?}: {why}"));
+    golem_recipient_v1(&copied, host, false);
+    disenchant_aegis_v1(&mut copied, actor, journey);
+    assert_eq!(copied.objects.get(enforcer).zone, Zone::Battlefield);
+    assert_eq!(copied.objects.get(golem).zone, Zone::Exile);
+    assert_relabeled_game_holds_v1("copied Show with Aegis", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_eq!(copied.objects.get(golem).zone, Zone::Battlefield);
+    assert_relabeled_game_holds_v1("copied Show after both returns", actor, &copied);
+}
+
+#[test]
+fn flat_v9_round19cs_eternal_recorded_show_copy_joins_the_entries() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::Current);
+}
+
+#[test]
+fn flat_v9_round19cs_eternal_old_live_show_copy_joins_the_entries() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::BeforeResolution);
+}
+
+#[test]
+fn flat_v9_round19cs_eternal_old_resolved_show_copy_joins_the_entries() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::AfterResolution);
+}
