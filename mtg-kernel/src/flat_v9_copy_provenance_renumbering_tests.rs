@@ -52096,6 +52096,126 @@ fn flat_v9_round19bu_eternal_returned_metamorph_copies_another_woodland() {
     woodland_on_metamorph_v1(false, "Shifting Woodland");
 }
 
+/// Only Stage was available to the first copy. Its target enters later.
+/// The receiver must keep the Enforcer regardless of the form revealed
+/// on the land when the temporary copy expires.
+fn stage_becomes_woodland_v1(metamorph: Option<bool>) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    let host = match metamorph {
+        Some(cast) => vintage_artifact_host_v1(&mut game, actor, "Thespian's Stage", cast),
+        None => put(&mut game, actor, "Thespian's Stage", Zone::Battlefield),
+    };
+    let link = live_link_v1(&game, host);
+    let woodland = put(&mut game, actor, "Shifting Woodland", Zone::Hand);
+    let start = game.engine.event_history.len();
+    act_v1(&mut game, Action::PlayLand(woodland));
+    settle_choosing_v1(&mut game, None);
+    let [played] = r9e_moves_v1(&game, woodland, start..game.engine.event_history.len())[..] else {
+        panic!("expected the Woodland land play");
+    };
+    let model = put(&mut game, actor, "Myr Enforcer", Zone::Graveyard);
+    for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
+        put(&mut game, actor, filler, Zone::Graveyard);
+    }
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(woodland)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(host).name, "Shifting Woodland");
+    let aim = game
+        .engine
+        .event_history
+        .iter()
+        .rposition(
+            |row| matches!(row, CommittedEvent::Targeted { target, .. } if *target == woodland),
+        )
+        .unwrap();
+    assert!(aim > played);
+    assert!(
+        matches!(game.engine.event_history[aim - 1], CommittedEvent::Tap { object } if object == host)
+    );
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(model)]);
+    settle_choosing_v1(&mut game, None);
+    let shown = capture(&game, host).unwrap();
+    assert_eq!(shown.card_def, game.objects.get(model).card_def);
+    assert!(shown.mods.is_empty());
+    let et = game.eternal_v1.as_ref().unwrap();
+    assert!(et.e7a.stage_hosts.contains(&link));
+    assert!(et.c5c.woodland_copies.contains(&link));
+    let copied = reanimated_v1(&game, actor, host);
+    let cleaned = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| continued_v1(s, r20d_next_upkeep_v1));
+    let departed = copied.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |g| {
+            disenchant_aegis_v1(g, actor, host);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (when, result) in [
+        ("copied", &copied),
+        ("cleaned", &cleaned),
+        ("departed", &departed),
+    ] {
+        let label = format!("Stage to Woodland {metamorph:?} {when}");
+        let missing = |s: &GameState| r9_unrelated_row_v1(s, aim);
+        let unmarked = |s: &GameState| {
+            let mut edit = s.clone();
+            edit.eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .stage_hosts
+                .retain(|l| *l != link);
+            assert_ne!(&edit, s);
+            edit
+        };
+        let opposing = |s: &GameState| r12a_owned_by_v1(s, model, actor.opponent());
+        let edits: Vec<GameEditV1<'_>> = if metamorph.is_some() {
+            vec![
+                ("missing aim", &missing),
+                ("unmarked Stage", &unmarked),
+                ("opposing model", &opposing),
+            ]
+        } else {
+            Vec::new()
+        };
+        finished_verdicts_v1(&mut wrong, &label, result, &edits);
+        if let Ok(done) = result {
+            let receiver = golem_recipient_v1(done, host, false);
+            assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
+            let restored = r12a_round_trip_v1(done);
+            assert_eq!(done.state_hash(), restored.state_hash());
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bz_eternal_cast_metamorph_uses_stage_then_woodland() {
+    stage_becomes_woodland_v1(Some(true));
+}
+
+#[test]
+fn flat_v9_round19bz_eternal_returned_metamorph_uses_stage_then_woodland() {
+    stage_becomes_woodland_v1(Some(false));
+}
+
+#[test]
+fn flat_v9_round19bz_eternal_printed_stage_uses_woodland() {
+    stage_becomes_woodland_v1(None);
+}
+
 /// A discard trigger opens priority after the current turn's temporary
 /// effects have expired. The next upkeep is still in the future.
 fn capture_at_cleanup_v1(stage: bool, step: Step) {
