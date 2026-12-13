@@ -10479,6 +10479,68 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
     )
 }
 
+/// Round 30a of PR #1173 (rulings 2973-2986, review of 2c7b76e25, finding
+/// 1): whether the row `exit`, the first after a retarget to cast, copy or
+/// remove a spell (`stack_changing_v1`), may be the departure of a writer
+/// that `spell_takers_v1` does not collect. Only a Commandeer or a
+/// Misdirection, cast or copied, writes a retarget
+/// (`engine::retarget_spell_targets_v1`), as it resolves, and leaves next:
+/// by its move off the stack, or a copy by its cessation. No Prepare copy
+/// is either (`eternal_vintage_e7b_v1::is_prepare_spell_definition`). That
+/// reader collects each one cast or copied after the aimed spell; one cast
+/// before it and later moved onto a collected spell is a genuine writer it
+/// does not collect, as is a cast whose printing cannot be read. So the
+/// departure is a possible writer's when the printing its spell's latest
+/// published cast or its copy's creation records is either, or cannot be
+/// read. The departure of a spell of another printing, such as a Dark
+/// Ritual, or any other row, is no writer's.
+fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
+    let history = &state.engine.event_history;
+    let writes = |printing: u16| {
+        Some(printing) == card_id_by_name("Commandeer")
+            || Some(printing) == card_id_by_name("Misdirection")
+    };
+    match history.get(exit) {
+        Some(CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            ..
+        }) => history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < exit)
+            .filter_map(|(position, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *object => {
+                    Some((position, receipt))
+                }
+                _ => None,
+            })
+            .last()
+            .and_then(|(position, receipt)| {
+                let owner = state.objects.try_get(*object)?.owner;
+                crate::cast_identity_v1::checked_printing(state, position, receipt, owner)
+                    .ok()
+                    .flatten()
+            })
+            .is_none_or(writes),
+        Some(CommittedEvent::SpellCopyCeasedV1 {
+            copy,
+            stack_item_id,
+        }) => history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+            .take_while(|(position, _)| *position < exit)
+            .find_map(|(_, event)| match event {
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: made,
+                    stack_item_id: identity,
+                    origin,
+                } if made == copy && identity == stack_item_id => Some(origin.parent_card_def),
+                _ => None,
+            })
+            .is_none_or(writes),
+        _ => false,
+    }
+}
+
 /// Round 27e of PR #1173 (rulings 2572-2583, review of 1ae4efc98, finding
 /// 5): whether a cast of this printing names exactly one target in all the
 /// forms it may take together, its base, kicked, modal, adventure, omen and
@@ -10759,6 +10821,13 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   before its publication, under its caster, its target row naming
 ///   another spell alive on the stack at the generation it records, then at
 ///   most its crime. Its later runs are read as before.
+/// - Round 30a-c (rulings 2973-2986, review of 2c7b76e25, findings 1 to 3):
+///   a retarget of a collected spell nothing reads keeps the read path's
+///   contract: that spell still on the stack at its incarnation, its aim
+///   changed, and the next spell to leave its writer, a collected one or a
+///   Commandeer or Misdirection this reader does not collect
+///   (`uncollected_writer_exit_v1`). Any other spell leaving there, or the
+///   spell itself, refuses it.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -11662,9 +11731,45 @@ fn spell_takers_v1(
     // resolved, and wrote nothing. Only a Commandeer or a Misdirection, cast
     // or copied, both collected, retargets a spell
     // (`engine::retarget_spell_targets_v1`).
+    //
+    // Round 30a-c (rulings 2973-2986, review of 2c7b76e25, findings 1 to 3):
+    // the read path's retarget contract, though the retargeted spell never
+    // names the aimed one. That spell is still on the stack at that
+    // incarnation (`stack_incarnation_live_v1`; the writer finds it there or
+    // fails), and the row changes its aim, its last target row before naming
+    // something else (an unchanged target writes no row). The next spell to
+    // leave is the writer: a collected one, checked as before, or one this
+    // reader does not collect (`uncollected_writer_exit_v1`), which is left
+    // as it is. Anything else leaving there, such as a Dark Ritual cast
+    // between the writer's aim and its departure, or the spell itself,
+    // explains nothing. None before `before` still leaves it as it is.
     for &(k, at, end, player) in &retargets {
         if spells[k].relevant {
             continue;
+        }
+        let Some(CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            ..
+        }) = history.get(at)
+        else {
+            return None;
+        };
+        let previous = (cast_at + 2..at).rev().find_map(|m| match history.get(m) {
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            }) if *targeting_stack_item == spells[k].identity => {
+                Some((*target, *target_zone_change_count))
+            }
+            _ => None,
+        });
+        if !stack_incarnation_live_v1(state, (spells[k].spell, spells[k].generation), at)
+            || previous == Some((*target, *target_zone_change_count))
+        {
+            return None;
         }
         let Some(next) = (end..before).find(|&m| stack_changing_v1(history.get(m))) else {
             continue;
@@ -11698,7 +11803,10 @@ fn spell_takers_v1(
             _ => None,
         };
         let Some((r, resolver)) = writer.filter(|&(r, _)| r != k) else {
-            continue;
+            if writer.is_none() && uncollected_writer_exit_v1(state, next) {
+                continue;
+            }
+            return None;
         };
         let aimed = (cast_at + 2..at).rev().find_map(|m| match history.get(m) {
             Some(CommittedEvent::Targeted {
