@@ -16742,6 +16742,26 @@ enum R23PlayV1 {
     /// Misdirection changes the Commandeer's target to Shallow Grave. The
     /// Commandeer resolves there, then the copy and the second Ritual.
     LiveCopyCommandeered,
+    /// Round 26a of PR #1173 (rulings 2439-2450, review of e76f918e4,
+    /// finding 1): Shallow Grave the other player's; at its priority, its
+    /// Weather the Storm. With the Storm trigger on top the remover
+    /// Commandeers Weather, with its crime; that Commandeer resolves, then
+    /// the trigger, whose copies record Weather's cast, the other player as
+    /// its controller, and are the other player's. The remover then
+    /// Commandeers its own Weather, with no crime, and its Misdirection
+    /// changes that Commandeer's target to Shallow Grave. The Commandeer
+    /// resolves there, then the copies and Weather.
+    StormTakenRecommandeered,
+    /// Round 26b (finding 2): as `StormTakenRecommandeered`, but Weather the
+    /// Storm is the remover's card, which the other player's Ragavan, Nimble
+    /// Pilferer exiled from the top of the remover's library in combat this
+    /// turn (`r26b_ragavan_exiled_weather_v1`), and the other player casts it
+    /// from exile (Ragavan's permission). Its Storm copies are the other
+    /// player's and the remover owns them. With a copy on top the remover
+    /// casts Commandeer aimed at it, with its crime, and its Misdirection
+    /// changes the Commandeer's target to Shallow Grave. The Commandeer
+    /// resolves there, then the copies and Weather.
+    RagavanStormCopyCommandeered,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -22823,7 +22843,7 @@ fn r18a_returner_v1(
         // Round 23 (rulings 2257-2266, review of dc0c75a3b): the remover's
         // Shallow Grave at its own priority; round 23g: the other player's,
         // which then comes first, as for a Redirected Commandeer (round 24f
-        // and 24h too, and round 25e,f).
+        // and 24h too, and round 25e,f and 26a,b).
         R18aReturnV1::Round23(play) => {
             let caster = if matches!(
                 play,
@@ -22832,6 +22852,8 @@ fn r18a_returner_v1(
                     | R23PlayV1::RitualCounterCountered
                     | R23PlayV1::RitualCommandeerCountered
                     | R23PlayV1::LiveCopyCommandeered
+                    | R23PlayV1::StormTakenRecommandeered
+                    | R23PlayV1::RagavanStormCopyCommandeered
             ) {
                 remover.opponent()
             } else {
@@ -23167,6 +23189,22 @@ fn r23_copy_v1(
 ///   top, `remover`'s Commandeer aimed at the copy and its Misdirection
 ///   changing the Commandeer's target to Shallow Grave (`misdirect`). The
 ///   Commandeer, the copy and the second Ritual then resolve.
+/// - Storm taken and recommandeered (round 26a, rulings 2439-2450, review of
+///   e76f918e4, finding 1): `grave` the other player's; at its priority, its
+///   Weather the Storm from its hand. At `remover`'s priority with the Storm
+///   trigger on top, `remover`'s Commandeer aimed at Weather, which resolves
+///   first: `remover` gains control of Weather. The trigger then makes the
+///   copies, the other player's. At `remover`'s priority with a copy on top,
+///   `remover`'s second Commandeer aimed at Weather, now its own, and its
+///   Misdirection changing that Commandeer's target to Shallow Grave. The
+///   Commandeer, the copies and Weather then resolve.
+/// - Ragavan's Storm copy Commandeered (round 26b, finding 2): `grave` the
+///   other player's; at its priority, the remover's Weather the Storm, cast
+///   by the other player from exile (`r26b_ragavan_exiled_weather_v1`). At
+///   `remover`'s priority with a copy on top, the other player's and owned
+///   by `remover`, `remover`'s Commandeer aimed at that copy and its
+///   Misdirection changing the Commandeer's target to Shallow Grave. The
+///   Commandeer, the copies and Weather then resolve.
 fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), grave: ObjectId) {
     let other = remover.opponent();
     let named = |state: &GameState, name: &str| {
@@ -23715,6 +23753,118 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
             assert!(
                 !game.stack.iter().any(|item| item.is_copy),
                 "the copy ceased"
+            );
+            assert_eq!(
+                game.stack.last().map(|item| item.controller),
+                Some(remover),
+                "Shallow Grave is the remover's"
+            );
+            return;
+        }
+        // Round 26a,b (rulings 2439-2450, review of e76f918e4, findings 1
+        // and 2): Weather the Storm, the other player's cast, from its hand
+        // or from exile under Ragavan's permission.
+        R23PlayV1::StormTakenRecommandeered | R23PlayV1::RagavanStormCopyCommandeered => {
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, other, grave),
+                |_, _| None,
+            );
+            let taken = play == R23PlayV1::StormTakenRecommandeered;
+            let weather = if taken {
+                put(game, other, "Weather the Storm", Zone::Hand)
+            } else {
+                game.exile
+                    .iter()
+                    .copied()
+                    .find(|&card| game.objects.get(card).name == "Weather the Storm")
+                    .expect("Ragavan exiled the remover's Weather the Storm")
+            };
+            add_mana_v1(game, other, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            cast_v1(game, weather, &[]);
+            let copy_on_top = |state: &GameState| {
+                state.stack.last().is_some_and(|item| {
+                    item.is_copy
+                        && item.kind == crate::state::StackItemKind::Spell
+                        && state.objects.get(item.source).name == "Weather the Storm"
+                })
+            };
+            let commandeer = if taken {
+                // At `remover`'s priority with the Storm trigger on top,
+                // `remover`'s Commandeer takes Weather before the copies.
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == weather
+                                    && item.kind == crate::state::StackItemKind::TriggeredAbility
+                            })
+                    },
+                    |_, _| None,
+                );
+                let first = commandeer_at(game, remover, weather);
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                            && state.objects.get(first).zone == Zone::Graveyard
+                            && copy_on_top(state)
+                    },
+                    |_, _| None,
+                );
+                assert!(
+                    game.stack.iter().any(|item| {
+                        item.source == weather && !item.is_copy && item.controller == remover
+                    }),
+                    "the remover's first Commandeer took Weather the Storm"
+                );
+                commandeer_at(game, remover, weather)
+            } else {
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                            && copy_on_top(state)
+                    },
+                    |_, _| None,
+                );
+                let copy = game.stack.last().expect("a Storm copy on top").source;
+                commandeer_at(game, remover, copy)
+            };
+            // Weather's owner, the other player in round 26a and the remover
+            // in round 26b, owns every Storm copy; its caster controls them.
+            let owner = if taken { other } else { remover };
+            let copies: Vec<(ObjectId, PlayerId)> = game
+                .stack
+                .iter()
+                .filter(|item| {
+                    item.is_copy && game.objects.get(item.source).name == "Weather the Storm"
+                })
+                .map(|item| (item.source, item.controller))
+                .collect();
+            assert!(
+                !copies.is_empty()
+                    && copies.iter().all(|&(copy, controller)| {
+                        let live = game.objects.get(copy);
+                        (live.owner, live.controller, controller) == (owner, other, other)
+                    }),
+                "Weather's Storm copies the other player's, owned by Weather's owner: {copies:?}"
+            );
+            misdirect(game, remover, (commandeer, grave));
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && on_top(state, grave)
+                        && state.objects.get(commandeer).zone == Zone::Graveyard
+                        && state.objects.get(weather).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+            assert!(
+                !game.stack.iter().any(|item| item.is_copy),
+                "the copies ceased"
             );
             assert_eq!(
                 game.stack.last().map(|item| item.controller),
@@ -25597,7 +25747,8 @@ fn r18a_returned_sprite_rows_v1(
     // of a Commandeer first aimed at Dark Ritual (round 24f: after a copied
     // second Ritual too; round 24h: after a countered Counterspell at it;
     // round 25e: after a countered Commandeer at it). Round 25f: and the one
-    // of a Commandeer aimed at a live copy of a second Ritual.
+    // of a Commandeer aimed at a live copy of a second Ritual. Round 26a,b:
+    // and the one of a Commandeer aimed at Weather the Storm or its copy.
     let caster = if matches!(
         how,
         R18aReturnV1::CommandeeredGrave
@@ -25612,6 +25763,8 @@ fn r18a_returned_sprite_rows_v1(
                     | R23PlayV1::RitualCounterCountered
                     | R23PlayV1::RitualCommandeerCountered
                     | R23PlayV1::LiveCopyCommandeered
+                    | R23PlayV1::StormTakenRecommandeered
+                    | R23PlayV1::RagavanStormCopyCommandeered
             )
     ) {
         remover.opponent()
@@ -26222,7 +26375,8 @@ fn r16a_counter_and_removal_v1(
     // aimed at Dark Ritual (round 24f: after a copied second Ritual too;
     // round 24h: after a countered Counterspell at it; round 25e: after a
     // countered Commandeer at it). Round 25f: and for the one of a
-    // Commandeer aimed at a live copy of a second Ritual.
+    // Commandeer aimed at a live copy of a second Ritual. Round 26a,b: and
+    // for the one of a Commandeer aimed at Weather the Storm or its copy.
     let first = if matches!(
         removal,
         R15lRemovalV1::ReturnedSprite(
@@ -26238,6 +26392,8 @@ fn r16a_counter_and_removal_v1(
                         | R23PlayV1::RitualCounterCountered
                         | R23PlayV1::RitualCommandeerCountered
                         | R23PlayV1::LiveCopyCommandeered
+                        | R23PlayV1::StormTakenRecommandeered
+                        | R23PlayV1::RagavanStormCopyCommandeered
                 )
         )
     ) {
@@ -35886,6 +36042,10 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
         | R23PlayV1::LiveCopyCommandeered => {
             unreachable!("round 23g: read by r23g_verdicts_v1")
         }
+        // Round 26a,b (rulings 2439-2450, review of e76f918e4).
+        R23PlayV1::StormTakenRecommandeered | R23PlayV1::RagavanStormCopyCommandeered => {
+            unreachable!("round 26a,b: read by r26_verdicts_v1")
+        }
         // Round 25d (rulings 2365-2376, review of bc55c9bc2, finding 4): the
         // copy's creation records the opponent as its parent's controller,
         // and no transfer follows; the actor's Commandeer's departure under
@@ -36326,6 +36486,283 @@ fn r24_crime_restored_v1(state: &GameState, aim: usize, crime: &CommittedEvent) 
     )
 }
 
+/// Round 26b of PR #1173 (rulings 2439-2450, review of e76f918e4, finding
+/// 2): `actor`'s game in its second main phase after its Ragavan, Nimble
+/// Pilferer attacked alone and its combat damage trigger exiled the
+/// opponent's Weather the Storm from the top of the opponent's library,
+/// which `actor` may cast this turn (as in `springheart_ragavan_bestow_v1`).
+fn r26b_ragavan_exiled_weather_v1(actor: PlayerId) -> GameState {
+    let mut state = ready_v1(actor);
+    let owner = actor.opponent();
+    let ragavan = put(
+        &mut state,
+        actor,
+        "Ragavan, Nimble Pilferer",
+        Zone::Battlefield,
+    );
+    let weather = put(&mut state, owner, "Weather the Storm", Zone::Library);
+    let library = &mut state.players[owner.index()].library;
+    library.retain(|&card| card != weather);
+    library.insert(0, weather);
+    run_until_v1(
+        &mut state,
+        |_, decision| matches!(decision, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut state, Action::DeclareAttackers(vec![ragavan]));
+    run_until_v1(
+        &mut state,
+        |state, decision| state.step == Step::Main2 && idle_v1(state, decision),
+        |_, _| None,
+    );
+    let live = state.objects.get(weather);
+    assert_eq!(
+        (live.zone, live.owner),
+        (Zone::Exile, owner),
+        "Ragavan exiled the opponent's Weather the Storm"
+    );
+    state
+}
+
+/// Round 26a,b of PR #1173 (rulings 2439-2450, review of e76f918e4,
+/// findings 1 and 2): `counter`'s outer trigger aimed at the actor's Dark
+/// Ritual, then `play`, the actor's Weather the Storm above its Shallow
+/// Grave, which the opponent's last Commandeer takes (`r23_play_v1`). Its
+/// Storm copies, made together and listed by the one batch record bound to
+/// Weather's cast, record the actor, Weather's caster, as its controller
+/// and are the actor's, owned by Weather's owner.
+/// - `StormTakenRecommandeered`: the opponent's first Commandeer, announced
+///   at Weather with its crime, left under the opponent before the copies
+///   were made; its second Commandeer's announcement at Weather, after
+///   them, has no crime. Held. Refused with the first Commandeer's departure
+///   under the actor, so that no transfer to the opponent precedes the
+///   crimeless announcement; flipped back, held.
+/// - `RagavanStormCopyCommandeered`: Weather the opponent's card, cast by
+///   the actor from exile; the opponent's Commandeer announced at a Storm
+///   copy, the actor's and owned by the opponent, with its crime. Held.
+///   Refused with that crime dropped; restored, held.
+///
+/// Then B21 on the finished game. Every check runs and prints its verdict;
+/// the test fails at the end on any wrong one.
+fn r26_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let route = R9lRouteV1::RemovedAfterTarget(
+        counter,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Round23(play)),
+        false,
+    );
+    let (settled, _) = match play {
+        R23PlayV1::StormTakenRecommandeered => r9l_game_v1(actor, true, route),
+        R23PlayV1::RagavanStormCopyCommandeered => r9l_game_from_v1(
+            r26b_ragavan_exiled_weather_v1(actor),
+            actor,
+            true,
+            route,
+            |_| {},
+            |_| {},
+        ),
+        _ => unreachable!("read by r23_verdicts_v1 or r23g_verdicts_v1"),
+    };
+    let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let (weather_cast, weather, _, weather_generation) =
+        r13d_cast_v1(&game, actor, "Weather the Storm");
+    let owner = game.objects.get(weather).owner;
+    let (last_cast, _, last_identity, _) = r25_last_cast_v1(&game, opponent, "Commandeer");
+    // Weather's Storm batch record, naming Weather's `SpellCast` marker just
+    // after its published cast, right after the copies' creations, which
+    // name them in its order.
+    let batch = (weather_cast + 1..history.len())
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::StormCopiesCreatedV1 { .. })
+            )
+        })
+        .expect("Weather's Storm batch");
+    let Some(CommittedEvent::StormCopiesCreatedV1 { cast, copies, .. }) = history.get(batch) else {
+        unreachable!("Weather's Storm batch")
+    };
+    let made = batch
+        .checked_sub(copies.len())
+        .expect("the batch's creations before it");
+    let made_copies: Vec<ObjectId> = (made..batch)
+        .filter_map(|at| match history.get(at) {
+            Some(CommittedEvent::SpellCopyCreatedV1 { copy, .. }) => Some(*copy),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        usize::try_from(*cast).ok() == Some(weather_cast + 1)
+            && !copies.is_empty()
+            && made_copies.len() == copies.len()
+            && copies.iter().enumerate().all(|(index, listed)| {
+                matches!(
+                    history.get(made + index),
+                    Some(CommittedEvent::SpellCopyCreatedV1 { copy, stack_item_id, origin })
+                        if stack_item_id == listed
+                            && origin.parent == weather
+                            && origin.parent_stack_zone_change_count == weather_generation
+                            && origin.parent_owner == owner
+                            && origin.parent_controller == actor
+                            && !origin.parent_was_copy
+                            && game.objects.get(*copy).owner == owner
+                            && game.objects.get(*copy).controller == actor
+                )
+            }),
+        "Weather's Storm copies made together, the actor's, owned by Weather's owner, its caster \
+         recorded as its controller"
+    );
+    type OwnedEditV1 = (&'static str, Box<dyn Fn(&GameState) -> GameState>);
+    let mut edits: Vec<OwnedEditV1> = Vec::new();
+    let mut restorations: Vec<OwnedEditV1> = Vec::new();
+    match play {
+        // Round 26a (finding 1): an actual transfer of Weather to the
+        // opponent before its copies record the actor, its caster.
+        R23PlayV1::StormTakenRecommandeered => {
+            let (first_cast, first, first_identity, _) =
+                r13d_cast_v1(&game, opponent, "Commandeer");
+            let [left] = r9e_moves_v1(&game, first, first_cast + 1..last_cast)[..] else {
+                panic!("the opponent's first Commandeer left the stack once before its second")
+            };
+            assert!(
+                owner == actor
+                    && first_cast < last_cast
+                    && left < made
+                    && matches!(
+                        history.get(first_cast - 2),
+                        Some(CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            targeting_controller,
+                        }) if (*target, *target_zone_change_count) == (weather, weather_generation)
+                            && *targeting_stack_item == first_identity
+                            && *targeting_controller == opponent
+                    )
+                    && matches!(
+                        history.get(first_cast - 1),
+                        Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                            if *player == opponent && *targeting_stack_item == first_identity
+                    )
+                    && matches!(
+                        history.get(left),
+                        Some(CommittedEvent::ZoneChange {
+                            from: Zone::Stack,
+                            to: Zone::Graveyard,
+                            controller_before,
+                            ..
+                        }) if *controller_before == opponent
+                    ),
+                "the opponent's first Commandeer announced at the actor's Weather with its crime, \
+                 left under the opponent before the copies were made"
+            );
+            assert!(
+                batch < last_cast
+                    && matches!(
+                        history.get(last_cast - 1),
+                        Some(CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            targeting_controller,
+                        }) if (*target, *target_zone_change_count) == (weather, weather_generation)
+                            && *targeting_stack_item == last_identity
+                            && *targeting_controller == opponent
+                    ),
+                "the opponent's second Commandeer announced at Weather, after the copies, with no \
+                 crime"
+            );
+            let flipped = "the opponent's first Commandeer's departure under the actor, Weather's \
+                           caster";
+            edits.push((
+                flipped,
+                Box::new(move |state: &GameState| flipped_prior_controller_v1(state, left)),
+            ));
+            restorations.push((
+                flipped,
+                Box::new(move |state: &GameState| {
+                    flipped_prior_controller_v1(&flipped_prior_controller_v1(state, left), left)
+                }),
+            ));
+        }
+        // Round 26b (finding 2): a Storm copy whose owner is not its
+        // controller.
+        R23PlayV1::RagavanStormCopyCommandeered => {
+            let aim = last_cast - 2;
+            assert!(
+                owner == opponent
+                    && batch < aim
+                    && matches!(
+                        history.get(aim),
+                        Some(CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            targeting_controller,
+                        }) if made_copies.contains(target)
+                            && *target_zone_change_count == game.objects.get(*target).zone_change_count
+                            && *targeting_stack_item == last_identity
+                            && *targeting_controller == opponent
+                    )
+                    && matches!(
+                        history.get(aim + 1),
+                        Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                            if *player == opponent && *targeting_stack_item == last_identity
+                    ),
+                "the opponent's Commandeer announced at a Storm copy of its own Weather, the \
+                 actor's, with its crime"
+            );
+            let crime = history
+                .get(aim + 1)
+                .cloned()
+                .expect("the Commandeer's crime");
+            let dropped =
+                "the opponent's Commandeer's announcement crime at the actor's Storm copy \
+                           dropped, the announcement still just before its publication";
+            edits.push((
+                dropped,
+                Box::new(move |state: &GameState| r24_crimeless_v1(state, aim)),
+            ));
+            restorations.push((
+                dropped,
+                Box::new(move |state: &GameState| {
+                    r24_crime_restored_v1(&r24_crimeless_v1(state, aim), aim, &crime)
+                }),
+            ));
+        }
+        _ => unreachable!("read by r23_verdicts_v1 or r23g_verdicts_v1"),
+    }
+    let borrowed: Vec<GameEditV1<'_>> = edits
+        .iter()
+        .map(|(row, edit)| {
+            let edit: &dyn Fn(&GameState) -> GameState = edit.as_ref();
+            (*row, edit)
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(&mut wrong, label, &finished, &borrowed);
+    for (row, restore) in &restorations {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 23b of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
 /// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
 /// then `R23PlayV1::KeptCountered` (`r23_verdicts_v1`).
@@ -36728,6 +37165,73 @@ fn flat_v9_round25f_eternal_commandeer_at_live_ritual_copy_after_decree_targets_
         "R25f the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer aimed at the \
          actor's live copy of its second Ritual with its crime, redirected to the actor's Shallow \
          Grave",
+    );
+}
+
+/// Round 26a of PR #1173 (rulings 2439-2450, review of e76f918e4, finding
+/// 1): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::StormTakenRecommandeered` (`r26_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round26a_eternal_storm_copies_after_taken_weather_recommandeered_after_sprite_targets_ritual(
+) {
+    r26_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::StormTakenRecommandeered,
+        "R26a the opponent's Sprite aimed at Dark Ritual, then its Commandeer took the actor's \
+         Weather the Storm before its Storm copies, the actor's, and its second Commandeer at \
+         Weather, with no crime, redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 26a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round26a_eternal_storm_copies_after_taken_weather_recommandeered_after_decree_targets_ritual(
+) {
+    r26_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::StormTakenRecommandeered,
+        "R26a the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer took the \
+         actor's Weather the Storm before its Storm copies, the actor's, and its second \
+         Commandeer at Weather, with no crime, redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 26b of PR #1173 (rulings 2439-2450, review of e76f918e4, finding
+/// 2): after the actor's Ragavan exiled the opponent's Weather the Storm,
+/// the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::RagavanStormCopyCommandeered` (`r26_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round26b_eternal_ragavan_weather_storm_copy_commandeered_after_sprite_targets_ritual() {
+    r26_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::RagavanStormCopyCommandeered,
+        "R26b the opponent's Sprite aimed at Dark Ritual, then its Commandeer aimed at a Storm \
+         copy of its own Weather the Storm, cast by the actor from exile, with its crime, \
+         redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 26b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round26b_eternal_ragavan_weather_storm_copy_commandeered_after_decree_targets_ritual() {
+    r26_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::RagavanStormCopyCommandeered,
+        "R26b the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer aimed at a \
+         Storm copy of its own Weather the Storm, cast by the actor from exile, with its crime, \
+         redirected to the actor's Shallow Grave",
     );
 }
 
