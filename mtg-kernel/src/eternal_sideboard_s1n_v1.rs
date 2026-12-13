@@ -310,7 +310,7 @@ fn destroy_all_nonbasic_lands(
             !crate::engine::has_effective_keyword(state, object, Keywords::INDESTRUCTIBLE)
         })
         .collect::<Vec<_>>();
-    let doomed = crate::effect::without_regenerated_v1(state, candidates);
+    let doomed = crate::effect::without_regenerated_v1(state, candidates)?;
     if doomed.is_empty() {
         return Ok([0, 0]);
     }

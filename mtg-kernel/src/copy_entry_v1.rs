@@ -1312,7 +1312,12 @@ pub(crate) fn capture_battlefield_copiable_values(
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
         crate::effect::harvester_v1::copiable_nightmare(state, object).unwrap_or(false);
-    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object);
+    // Aegis keeps the host's PF2c marker for when the equipment leaves.
+    // Only copy a prototype the borrowed definition can actually install.
+    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object)
+        && (!crate::standard_cards_v1::active_aegis_copy(state, object)
+            || crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value(state, object)
+                .is_some());
     Some(CopiableValuesV1 {
         card_def: live.card_def,
         face_index: live.v4.face_index,
@@ -2633,9 +2638,14 @@ fn donor_def_and_face_match(
         };
         (*host == donor).then_some((i, values))
     });
-    if entry
-        .is_some_and(|(_, values)| prototyped.is_some_and(|expected| expected != values.prototyped))
-    {
+    if entry.is_some_and(|(_, values)| {
+        // A different definition must independently pass the Aegis history
+        // check below. Its profile can hide the original prototype marker.
+        let inherited = values.prototyped
+            && (values.card_def == card_def
+                || crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some());
+        prototyped.is_some_and(|expected| expected != inherited)
+    }) {
         return false;
     }
     if entry.is_none()
@@ -2733,9 +2743,22 @@ fn donor_def_and_face_match(
             {
                 return false;
             }
-        } else if live.card_def != card_def
-            || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-                != Some(face_index)
+        } else if live.card_def != card_def {
+            // The same uncovered permanent can outlive the equipment.
+            // A physical donor has no entry-copy or token origin above.
+            let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
+            return origin.is_none()
+                && aegis_definition_at_v1(
+                    state,
+                    donor,
+                    live.card_def,
+                    card_def,
+                    face_index,
+                    since,
+                    at,
+                );
+        } else if reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
+            != Some(face_index)
         {
             return false;
         }
@@ -3499,9 +3522,10 @@ fn installed_values_since_v1(
         return None;
     }
     let mut installed = capture_battlefield_copiable_values(state, link.object)?;
-    // Phasing leaves this incarnation's installed modifications and PF2c
-    // marker in place. The play query deliberately hides that marker.
-    if live.zone == Zone::Command {
+    // Phasing and an Aegis overlay can hide the installed marker from a
+    // fresh copy. The underlying receipt still binds the actual marker.
+    if live.zone == Zone::Command || crate::standard_cards_v1::active_aegis_copy(state, link.object)
+    {
         installed.prototyped = state
             .eternal_v1
             .as_ref()

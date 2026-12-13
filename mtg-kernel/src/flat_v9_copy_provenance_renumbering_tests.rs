@@ -9096,6 +9096,119 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Aegis lends an Elves definition without erasing the underlying Golem's
+/// prototype marker. The recipient keeps that definition after Disenchant.
+#[test]
+fn flat_v9_round15m_eternal_golem_wearing_aegis() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        let link = live_link_v1(&game, golem);
+        let original = game.objects.get(golem).card_def;
+        r10_aegis_after_action_v1(&mut game, actor, golem);
+        let model = game.objects.get(golem).card_def;
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+            .expect("equipped Aegis");
+        let exile = game
+            .engine
+            .event_history
+            .iter()
+            .position(|row| {
+                matches!(row,
+                    CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Exile, .. }
+                        if game.objects.get(*object).card_def == model)
+            })
+            .expect("the exiled Elves");
+        let finished = reanimated_v1(&game, actor, golem);
+        let removed = finished.as_ref().map_err(Clone::clone).and_then(|state| {
+            continued_v1(state, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+                assert_eq!(live_link_v1(state, golem), link);
+                assert_eq!(state.objects.get(golem).card_def, original);
+                Ok(())
+            })
+        });
+        for (stage, result) in [("equipped", &finished), ("disenchanted", &removed)] {
+            let label = format!("R15m {stage} prototype={prototype}");
+            finished_verdicts_v1(&mut wrong, &label, result, &[]);
+            if let Ok(state) = result {
+                assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                let recipient = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .find_map(|event| {
+                        let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                            return None;
+                        };
+                        match journal.as_ref() {
+                            JournalV1::MetamorphCopied { entrant, copy, .. }
+                                if copy.copied.source == golem =>
+                            {
+                                assert_eq!(copy.copied.card_def, model);
+                                assert!(!copy.values.as_ref().is_some_and(|v| v.prototyped));
+                                Some(entrant.source)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .expect("Metamorph copied the equipped Golem");
+                assert_eq!(state.objects.get(recipient).card_def, model);
+                assert!(!is_prototyped_permanent(state, recipient));
+                let mut altered = state.clone();
+                let marker = live_link_v1(state, recipient);
+                altered
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .pf2c
+                    .prototyped_permanents
+                    .push(marker);
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} marker leaked"),
+                    &altered,
+                    true,
+                );
+                assert_eq!(
+                    altered
+                        .eternal_v1
+                        .as_mut()
+                        .unwrap()
+                        .pf2c
+                        .prototyped_permanents
+                        .pop(),
+                    Some(marker)
+                );
+                verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+                if stage == "disenchanted" {
+                    let missing = r9_unrelated_row_v1(state, exile);
+                    verdict_v1(
+                        &mut wrong,
+                        &format!("{label} missing exile"),
+                        &missing,
+                        true,
+                    );
+                }
+            }
+            finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
@@ -17996,7 +18109,7 @@ fn r10a_arbor_facts_v1(
     ))
 }
 
-/// Put Guide in with Flash and sacrifice it. Stop with the targeted
+/// Pay for Guide during Flash so it is present at trigger collection. Stop with its targeted
 /// trigger on top of the waiting spell or Aura trigger.
 fn r10_flash_guide_v1(
     game: &mut GameState,
@@ -18007,6 +18120,8 @@ fn r10_flash_guide_v1(
     target: ObjectId,
 ) {
     cast_v1(game, flash, &[]);
+    // Guide costs {3}{W}{W}. Flash reduces its generic cost by two.
+    add_mana_v1(game, owner, &[(ManaColor::W, 2), (ManaColor::C, 1)]);
     run_until_v1(
         game,
         |state, decision| {
@@ -18028,7 +18143,7 @@ fn r10_flash_guide_v1(
                 Some(Action::ChooseEffectTarget(Target::Object(guide)))
             }
             Decision::ChooseEffectOption { source, .. } if *source == flash => {
-                Some(Action::ChooseEffectOption(1))
+                Some(Action::ChooseEffectOption(0))
             }
             Decision::ChooseTargets {
                 spell,
@@ -18040,12 +18155,13 @@ fn r10_flash_guide_v1(
             _ => None,
         },
     );
-    assert_eq!(game.objects.get(guide).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(guide).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(guide).controller, owner);
     assert_eq!(game.objects.get(flash).zone, Zone::Graveyard);
 }
 
-/// Flash puts Karmic Guide above a zero-value Reanimate and sacrifices
-/// it. The Guide can still return the Arbor itself, in which case the
+/// Flash puts Karmic Guide above a zero-value Reanimate and its caster
+/// pays to keep it. Guide can return the Arbor itself, in which case the
 /// paid copy is already made when Reanimate leaves the stack. If the
 /// Guide returns another card, Reanimate supplies the landfall instead.
 #[test]
@@ -18104,12 +18220,12 @@ fn flat_v9_round10_eternal_guide_above_zero_value_return() {
         assert_eq!(game.objects.get(target).zone, Zone::Battlefield);
         assert_eq!(game.objects.get(reanimate).zone, Zone::Graveyard);
         let moves = |card| r9e_moves_v1(&game, card, 0..game.engine.event_history.len());
-        let [entered, left] = moves(guide)[..] else {
-            panic!("expected the Guide's entry and sacrifice");
+        let [entered] = moves(guide)[..] else {
+            panic!("expected the paid Guide to enter and stay");
         };
         let entry = moves(arbor)[0];
         let end = moves(reanimate)[0];
-        assert!(entered < left && left < moves(flash)[0] && moves(flash)[0] < moves(target)[0]);
+        assert!(entered < moves(flash)[0] && moves(flash)[0] < moves(target)[0]);
         assert_eq!(moves(target)[0] == entry, intercept);
         assert!(moves(target)[0] <= entry && entry < end);
         let receipts = token_receipts_v1(&game);
@@ -19313,10 +19429,10 @@ fn r11_flash_above_necromancy_v1(
     assert_eq!(game.objects.get(angler).zone, Zone::Battlefield);
     assert_eq!(game.objects.get(angler).controller, actor);
     let moves = |id| r9e_moves_v1(game, id, 0..game.engine.event_history.len());
-    let [entered, left] = moves(guide)[..] else {
-        panic!("the Guide entered and left")
+    let [entered] = moves(guide)[..] else {
+        panic!("the paid Guide entered and stayed")
     };
-    assert!(moves(necro)[0] < entered && entered < left && left < moves(flash)[0]);
+    assert!(moves(necro)[0] < entered && entered < moves(flash)[0]);
     assert!(moves(flash)[0] < moves(angler)[0]);
 }
 

@@ -14297,19 +14297,55 @@ pub(crate) fn resumable_program_supported(op: &EffectOp) -> bool {
     validate_resumable_program(op).is_ok()
 }
 
-/// Regeneration (wave E7b): the objects of a destroy that regenerate
-/// instead are left out of it.
+/// Compact the candidates in order. Unlike Vec::retain, stop immediately
+/// when a tap crosses the bound, before spending another shield.
+pub(crate) fn retain_unregenerated_v1(
+    objects: &mut Vec<ObjectId>,
+    mut regenerate: impl FnMut(ObjectId) -> Result<bool, BoundCrossedV1>,
+) -> ChargeV1 {
+    let mut kept = 0;
+    for index in 0..objects.len() {
+        let id = objects[index];
+        if !regenerate(id)? {
+            objects[kept] = id;
+            kept += 1;
+        }
+    }
+    objects.truncate(kept);
+    Ok(())
+}
+
+/// Leave objects that regenerated out of the simultaneous destruction.
 pub(crate) fn without_regenerated_v1(
     state: &mut GameState,
-    objects: Vec<ObjectId>,
-) -> Vec<ObjectId> {
-    if !cfg!(feature = "eternal-fixtures") {
-        return objects;
+    mut objects: Vec<ObjectId>,
+) -> Result<Vec<ObjectId>, BoundCrossedV1> {
+    crossed_v1(state)?;
+    if cfg!(feature = "eternal-fixtures") {
+        retain_unregenerated_v1(&mut objects, |id| {
+            crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id)
+        })?;
     }
-    objects
+    Ok(objects)
+}
+
+/// Destroy a simultaneous batch after the caller has checked eligibility
+/// and indestructible. A crossed tap stops before any graveyard proposals.
+pub(crate) fn try_destroy_batch_with_regeneration_v1(
+    state: &mut GameState,
+    objects: Vec<ObjectId>,
+) -> ChargeV1 {
+    let events = without_regenerated_v1(state, objects)?
         .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
-        .collect()
+        .map(|id| event::ProposedEvent::zone_change(id, Zone::Graveyard))
+        .collect();
+    event::try_propose_and_commit_batch(state, events)
+}
+
+/// Terminal operation of a native effect. Its enclosing driver settles
+/// the crossing on the resolving spell or ability.
+pub(crate) fn destroy_batch_with_regeneration_v1(state: &mut GameState, objects: Vec<ObjectId>) {
+    try_destroy_batch_with_regeneration_v1(state, objects).defer_crossing_v1();
 }
 
 fn validate_resumable_program(op: &EffectOp) -> Result<(), String> {
@@ -25157,7 +25193,7 @@ fn execute_in_departure_scope_v1(
                     object,
                     crate::card_def::Keywords::INDESTRUCTIBLE,
                 )
-                && !without_regenerated_v1(state, vec![object]).is_empty()
+                && !without_regenerated_v1(state, vec![object])?.is_empty()
             {
                 event::try_propose_and_commit(
                     state,
@@ -25992,11 +26028,7 @@ fn execute_in_departure_scope_v1(
                     !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
                 })
                 .collect::<Vec<_>>();
-            let events = without_regenerated_v1(state, destroyed)
-                .into_iter()
-                .map(|id| event::ProposedEvent::zone_change(id, Zone::Graveyard))
-                .collect();
-            event::propose_and_commit_batch(state, events);
+            try_destroy_batch_with_regeneration_v1(state, destroyed)?;
         }
         EffectOp::DestroyPermanentsSharingTargetNameV1 { index } => {
             if !ctx.target_incarnation_matches(usize::from(*index), state) {
@@ -26018,11 +26050,7 @@ fn execute_in_departure_scope_v1(
                     !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
                 })
                 .collect::<Vec<_>>();
-            let events = without_regenerated_v1(state, destroyed)
-                .into_iter()
-                .map(|id| event::ProposedEvent::zone_change(id, Zone::Graveyard))
-                .collect();
-            event::propose_and_commit_batch(state, events);
+            try_destroy_batch_with_regeneration_v1(state, destroyed)?;
         }
         EffectOp::CreateTokensWithHasteUntilEndOfTurnV1 { token_def, count } => {
             if crate::doubling_season_v48::requires_successor(state)
@@ -26080,11 +26108,7 @@ fn execute_in_departure_scope_v1(
                         )
                 })
                 .collect::<Vec<_>>();
-            let events = without_regenerated_v1(state, destroyed)
-                .into_iter()
-                .map(|object| event::ProposedEvent::zone_change(object, Zone::Graveyard))
-                .collect();
-            event::propose_and_commit_batch(state, events);
+            try_destroy_batch_with_regeneration_v1(state, destroyed)?;
         }
         EffectOp::ExileAllGraveyards => {
             let events = [PlayerId::P0, PlayerId::P1]

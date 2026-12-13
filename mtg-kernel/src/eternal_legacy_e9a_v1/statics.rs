@@ -360,7 +360,11 @@ pub(crate) fn special_activation(
     {
         return Err("not a special activation".to_string());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+    {
+        return Ok(());
+    }
     if state.objects.get(source).zone != Zone::Exile {
         return Err("Simian Spirit Guide stayed in its owner's hand".to_string());
     }

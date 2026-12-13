@@ -33,6 +33,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_premodern_p1a_v1::destroy_batch;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::{Cost, Pip};
@@ -433,29 +434,6 @@ fn may(op: EffectOp) -> EffectOp {
     EffectOp::Choice {
         controller: PlayerRef::Controller,
         options: vec![nothing(), op],
-    }
-}
-
-/// Destroys `objects` as one simultaneous event: indestructible permanents
-/// stay, and a regeneration shield replaces a destruction.
-fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
-    let events = objects
-        .into_iter()
-        .filter(|&id| {
-            state.objects.get(id).zone == Zone::Battlefield
-                && !crate::engine::has_effective_keyword(
-                    state,
-                    id,
-                    crate::card_def::Keywords::INDESTRUCTIBLE,
-                )
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
-        .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
-        .collect::<Vec<_>>();
-    if !events.is_empty() {
-        event::propose_and_commit_batch(state, events);
     }
 }
 
