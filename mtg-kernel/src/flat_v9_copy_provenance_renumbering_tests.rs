@@ -29939,18 +29939,21 @@ fn flat_v9_round12j_eternal_prototype_through_vision_charm() {
                     assert!(!is_prototyped_permanent(state, token));
                 }
                 phase_token_with_charm_v1(state, actor, token);
-                for player in [actor.opponent(), actor] {
-                    let turn = state.turn;
+                // The turn counter advances only when the starting player returns.
+                assert_eq!(state.active_player, actor);
+                assert_eq!(state.starting_player, actor);
+                let turn = state.turn;
+                for (player, expected) in [(actor.opponent(), turn), (actor, turn + 1)] {
                     run_until_v1(
                         state,
                         |game, d| {
                             game.active_player == player
-                                && game.turn > turn
                                 && game.step == Step::Main1
                                 && idle_v1(game, d)
                         },
                         |_, _| None,
                     );
+                    assert_eq!(state.turn, expected);
                     assert_eq!(live_link_v1(state, token), original);
                     assert_eq!(state.objects.get(token).card_def, original_def);
                     assert_eq!(
