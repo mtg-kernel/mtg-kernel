@@ -37691,7 +37691,7 @@ fn flat_v9_round19k_eternal_paid_golem_under_aegis_and_saheeli() {
     golem_beneath_layers_v1(true);
 }
 
-fn cover_with_model_v1(game: &mut GameState, actor: PlayerId, host: ObjectId, model: ObjectId) {
+fn cast_artificer_v1(game: &mut GameState, actor: PlayerId) -> ObjectId {
     let saheeli = put(game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
     add_mana_v1(
         game,
@@ -37700,6 +37700,11 @@ fn cover_with_model_v1(game: &mut GameState, actor: PlayerId, host: ObjectId, mo
     );
     cast_v1(game, saheeli, &[]);
     settle_choosing_v1(game, None);
+    saheeli
+}
+
+fn cover_with_model_v1(game: &mut GameState, actor: PlayerId, host: ObjectId, model: ObjectId) {
+    let saheeli = cast_artificer_v1(game, actor);
     saheeli_copy_v1(game, saheeli, host, model);
 }
 
@@ -38789,6 +38794,156 @@ fn flat_v9_round19p_popular_three_steps_artifact_before_and_under_an_equal_borro
 #[test]
 fn flat_v9_round19p_popular_three_steps_bird_before_and_under_an_equal_borrow() {
     r19p_borrowed_three_steps_v1(true);
+}
+
+/// Resolve the ability of the Curie printing on this host with one real payment.
+fn curie_payment_v1(game: &mut GameState, host: ObjectId, material: ObjectId) -> usize {
+    let actor = PlayerId::P0;
+    let before = game.engine.event_history.len();
+    let link = live_link_v1(game, host);
+    let printing = game.objects.get(material).card_def;
+    add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    activate_v1(game, host, 0, &[]);
+    run_until_v1(game, idle_v1, |_, decision| match decision {
+        Decision::ChooseCostTargets { candidates, .. } => {
+            assert!(candidates.contains(&material));
+            Some(Action::ChooseCostTarget(material))
+        }
+        _ => None,
+    });
+    assert_eq!(game.objects.get(material).zone, Zone::Exile);
+    assert_eq!(game.objects.get(host).card_def, printing);
+    assert!(crate::eternal_legacy_e7a_v1::copy_on_top(game, link));
+    let [payment] = r9e_moves_v1(game, material, before..game.engine.event_history.len())[..]
+    else {
+        panic!("expected one permanent exiled for Curie")
+    };
+    assert!(matches!(
+        game.engine.event_history[payment],
+        CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Exile,
+            ..
+        }
+    ));
+    payment
+}
+
+/// The permanent copy hides the temporary Artifact grant or the raw prototype.
+/// Neither the source of Curie's ability nor the payment is the host's printing.
+fn capture_after_curie_v1(same: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let curie = "Curie, Emergent Intelligence";
+    let host = if same {
+        r12a_golem_v1(&mut game, actor, true)
+    } else {
+        put(&mut game, actor, "Baleful Strix", Zone::Battlefield)
+    };
+    let link = live_link_v1(&game, host);
+    let own = game.objects.get(host).card_def;
+    let material = put(
+        &mut game,
+        actor,
+        if same {
+            "Boulderbranch Golem"
+        } else {
+            "Myr Enforcer"
+        },
+        Zone::Battlefield,
+    );
+    let aegis = if same {
+        Some(equip_borrowed_v1(&mut game, actor, host, curie))
+    } else {
+        let model = put(&mut game, actor, curie, Zone::Battlefield);
+        let saheeli = cast_artificer_v1(&mut game, actor);
+        activate_v1(
+            &mut game,
+            saheeli,
+            0,
+            &[Target::Object(host), Target::Object(model)],
+        );
+        run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+            Decision::ChooseLegendPermanent { candidates, .. } => {
+                assert!(candidates.contains(&host) && candidates.contains(&model));
+                Some(Action::ChooseLegendPermanent(host))
+            }
+            _ => None,
+        });
+        assert_eq!(game.objects.get(model).zone, Zone::Graveyard);
+        assert!(capture(&game, host).unwrap().mods.added_artifact);
+        None
+    };
+    let payment = curie_payment_v1(&mut game, host, material);
+    if let Some(aegis) = aegis {
+        disenchant_aegis_v1(&mut game, actor, aegis);
+        assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+            &game, host
+        ));
+    }
+    let shown = capture(&game, host).unwrap();
+    assert_eq!(shown.card_def == own, same);
+    assert!(!shown.prototyped && shown.mods.is_empty());
+    let copied = reanimated_v1(&game, actor, host);
+    let cleaned = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| continued_v1(state, r20d_next_upkeep_v1));
+    let departed = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| r12a_cast_down_v1(state, actor, host));
+    let mut wrong = Vec::new();
+    for (stage, result) in [
+        ("copied", &copied),
+        ("cleaned", &cleaned),
+        ("departed", &departed),
+    ] {
+        let label = format!("R19s {stage} same={same}");
+        let missing = |state: &GameState| r9_unrelated_row_v1(state, payment);
+        let no_record = |state: &GameState| {
+            let mut edit = state.clone();
+            edit.eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .copies
+                .retain(|c| c.host != link);
+            edit
+        };
+        let mut edits: Vec<GameEditV1<'_>> = Vec::new();
+        if stage != "departed" {
+            edits.push(("missing permanent copy", &no_record));
+        }
+        if stage != "departed" || !same {
+            edits.push(("missing payment", &missing));
+        }
+        finished_verdicts_v1(&mut wrong, &label, result, &edits);
+        if let Ok(done) = result {
+            golem_recipient_v1(done, host, false);
+            if stage != "departed" {
+                assert_eq!(capture(done, host).unwrap(), shown);
+            }
+            let restored = with_history_row_v1(&missing(done), payment, |row| {
+                *row = serde_json::to_value(&done.engine.event_history[payment]).unwrap();
+            });
+            assert_eq!(&restored, done);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19s_eternal_curie_over_saheeli_hides_the_artifact_grant() {
+    capture_after_curie_v1(false);
+}
+
+#[test]
+fn flat_v9_round19s_eternal_curie_over_the_same_golem_hides_prototype() {
+    capture_after_curie_v1(true);
 }
 
 #[test]
