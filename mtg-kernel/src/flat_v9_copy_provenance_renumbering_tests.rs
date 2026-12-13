@@ -511,32 +511,8 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
 #[test]
 fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
     let actor = PlayerId::P0;
-    let other = actor.opponent();
-    let mut state = ready_v1(actor);
-    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
-    let donor = put(&mut state, other, "Absorbing Man", Zone::Battlefield);
-    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
-    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    cast_v1(&mut state, bolt, &[Target::Player(other)]);
-    settle_choosing_v1(&mut state, None);
+    let (mut state, donor, stone_def) = absorbing_stone_v1(actor);
     let turn = state.turn;
-    let stone_def = state.objects.get(stone).card_def;
-    run_until_v1(
-        &mut state,
-        |state, decision| {
-            state.active_player == other
-                && idle_v1(state, decision)
-                && state.objects.get(donor).card_def == stone_def
-        },
-        |_, decision| match decision {
-            Decision::ChooseTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(stone)) =>
-            {
-                Some(Action::ChooseTarget(Target::Object(stone)))
-            }
-            _ => None,
-        },
-    );
     run_until_v1(
         &mut state,
         |state, decision| {
@@ -560,6 +536,34 @@ fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
         true,
         &[],
     );
+}
+fn absorbing_stone_v1(actor: PlayerId) -> (GameState, ObjectId, u16) {
+    let other = actor.opponent();
+    let mut state = ready_v1(actor);
+    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let donor = put(&mut state, other, "Absorbing Man", Zone::Battlefield);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Player(other)]);
+    settle_choosing_v1(&mut state, None);
+    let stone_def = state.objects.get(stone).card_def;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == other
+                && idle_v1(state, decision)
+                && state.objects.get(donor).card_def == stone_def
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(stone)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(stone)))
+            }
+            _ => None,
+        },
+    );
+    (state, donor, stone_def)
 }
 
 /// Wrath of God destroys the actor's Vaultborn Tyrant, whose death trigger
@@ -9100,6 +9104,29 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
 /// prototype marker. The recipient keeps that definition after Disenchant.
 #[test]
 fn flat_v9_round15m_eternal_golem_wearing_aegis() {
+    aegis_golem_v1(false);
+}
+
+#[test]
+fn flat_v9_round17d_eternal_saheeli_after_aegis_capture() {
+    aegis_golem_v1(true);
+}
+
+fn cover_with_stone_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let saheeli = put(game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    let model = put(game, actor, "Mind Stone", Zone::Battlefield);
+    add_mana_v1(
+        game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(game, saheeli, &[]);
+    settle_choosing_v1(game, None);
+    saheeli_copy_v1(game, saheeli, host, model);
+    assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy(game, host));
+}
+
+fn aegis_golem_v1(later_overlay: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
@@ -9140,6 +9167,59 @@ fn flat_v9_round15m_eternal_golem_wearing_aegis() {
                 Ok(())
             })
         });
+        if later_overlay {
+            let covered = removed.as_ref().map_err(Clone::clone).and_then(|g| {
+                continued_v1(g, |state| {
+                    cover_with_stone_v1(state, actor, golem);
+                    assert_eq!(live_link_v1(state, golem), link);
+                    assert!(!is_prototyped_permanent(state, golem));
+                    let et = state.eternal_v1.as_ref().unwrap();
+                    let saved = et
+                        .c8b
+                        .saheeli_copies
+                        .iter()
+                        .find(|saved| saved.host == link)
+                        .unwrap();
+                    assert_eq!(saved.card_def, original);
+                    assert_eq!(et.pf2c.saheeli_prev_prototyped.contains(&link), prototype);
+                    Ok(())
+                })
+            });
+            let cleaned = covered.as_ref().map_err(Clone::clone).and_then(|g| {
+                continued_v1(g, |state| {
+                    let turn = state.turn;
+                    run_until_v1(
+                        state,
+                        |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                        |_, _| None,
+                    );
+                    assert_eq!(live_link_v1(state, golem), link);
+                    assert_eq!(state.objects.get(golem).card_def, original);
+                    assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                    Ok(())
+                })
+            });
+            for (stage, result) in [("covered", &covered), ("cleaned", &cleaned)] {
+                let label = format!("R17d {stage} prototype={prototype}");
+                finished_verdicts_v1(
+                    &mut wrong,
+                    &label,
+                    result,
+                    &[("missing exile", &|s| r9_unrelated_row_v1(s, exile))],
+                );
+                if let Ok(state) = result {
+                    let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap())
+                        .unwrap();
+                    let restored =
+                        with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| {
+                            *x = row
+                        });
+                    verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+                }
+                finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+            }
+            continue;
+        }
         for (stage, result) in [("equipped", &finished), ("disenchanted", &removed)] {
             let label = format!("R15m {stage} prototype={prototype}");
             finished_verdicts_v1(&mut wrong, &label, result, &[]);
@@ -9387,6 +9467,94 @@ fn flat_v9_round16h_eternal_aegis_over_saheelis_stone() {
             }
             finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
         }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round17c_eternal_aegis_over_absorbing_man() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let (mut game, donor, stone) = absorbing_stone_v1(actor);
+    let main = |state: &GameState, decision: &Decision, player: PlayerId| {
+        state.active_player == player
+            && state.step == Step::Main1
+            && idle_v1(state, decision)
+            && matches!(decision, Decision::CastSpellOrPass { player: p, .. } if *p == player)
+    };
+    run_until_v1(&mut game, |s, d| main(s, d, other), |_, _| None);
+    let host = live_link_v1(&game, donor);
+    let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+    let borrowed = game.objects.get(imp).card_def;
+    assert_eq!(
+        madness_aegis_layer_v1(&mut game, other, donor, imp),
+        "played to idle"
+    );
+    let aegis = game.players[other.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
+        .unwrap();
+    let exile = game.engine.event_history.iter().position(|row| matches!(row,
+        CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..} if *object == imp
+    )).expect("Aegis exiled Kitchen Imp");
+    run_until_v1(&mut game, |s, d| main(s, d, actor), |_, _| None);
+    assert_eq!(live_link_v1(&game, donor), host);
+    assert_eq!(game.objects.get(donor).card_def, borrowed);
+    assert!(crate::eternal_cube_c8c_v1::is_absorbing_copy(&game, donor));
+    let equipped = reanimated_v1(&game, actor, donor);
+    let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+        continued_v1(g, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aegis)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(live_link_v1(state, donor), host);
+            assert_eq!(state.objects.get(donor).card_def, stone);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (label, result) in [
+        ("R17c equipped", &equipped),
+        ("R17c disenchanted", &removed),
+    ] {
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            result,
+            &[("no exile", &|s| r9_unrelated_row_v1(s, exile))],
+        );
+        if let Ok(state) = result {
+            let recipient = state
+                .engine
+                .event_history
+                .iter()
+                .find_map(|row| {
+                    let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                        return None;
+                    };
+                    match journal.as_ref() {
+                        JournalV1::MetamorphCopied { entrant, copy, .. }
+                            if copy.copied.source == donor =>
+                        {
+                            assert_eq!(copy.copied.card_def, borrowed);
+                            Some(entrant.source)
+                        }
+                        _ => None,
+                    }
+                })
+                .expect("Metamorph copied the equipped Absorbing Man");
+            assert_eq!(state.objects.get(recipient).card_def, borrowed);
+            assert_eq!(engine::effective_name(state, recipient), "Absorbing Man");
+            let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
+            let restored =
+                with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| *x = row);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, label, actor, result);
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
@@ -18617,6 +18785,15 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
 /// Each of two Nantukos bestowed on the same host saw exactly one land.
 #[test]
 fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
+    two_paid_landfalls_v1(false);
+}
+
+#[test]
+fn flat_v9_round17b_eternal_unselected_payment_requires_bestow() {
+    two_paid_landfalls_v1(true);
+}
+
+fn two_paid_landfalls_v1(with_creature: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
@@ -18630,6 +18807,20 @@ fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
         assert_eq!(game.objects.get(aura).v4.attached_to, Some(host));
     }
     // Supply the second payment in addition to the landfall helper's.
+    let creature = with_creature.then(|| {
+        let third = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(third));
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::ChooseSpellMode { .. }
+        ));
+        act_v1(&mut game, Action::ChooseSpellMode(0));
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(third).zone, Zone::Battlefield);
+        assert!(game.objects.get(third).v4.attached_to.is_none());
+        live_link_v1(&game, third)
+    });
     add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     springheart_landfall_v1(&mut game, actor, false);
     let copies = token_receipts_v1(&game);
@@ -18653,10 +18844,28 @@ fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
     let finished = reanimated_v1(&game, actor, a);
     let good = finished.as_ref().expect("copy the first token");
     verdict_v1(&mut wrong, "two Nantukos paid once each", good, false);
-    for (row, from, to, label) in [
-        (row_b, y, x, "unselected token reuses selected source"),
-        (row_a, x, y, "selected token reuses unselected source"),
-    ] {
+    let checks = if let Some(third) = creature {
+        let insect =
+            crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::GREEN_INSECT_TOKEN)
+                .unwrap();
+        assert_eq!(token_copies_v1(&game, actor, insect).len(), 1);
+        assert_eq!(
+            second["producer"]["zone_change_count"],
+            serde_json::to_value(third.zone_change_count).unwrap()
+        );
+        let z = serde_json::to_value(third.object)
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        assert!(z != x && z != y);
+        vec![(row_b, y, z, "unselected token from an unattached Nantuko")]
+    } else {
+        vec![
+            (row_b, y, x, "unselected token reuses selected source"),
+            (row_a, x, y, "selected token reuses unselected source"),
+        ]
+    };
+    for (row, from, to, label) in checks {
         let edit = |state: &GameState, source: u64| {
             with_history_row_v1(state, row, |record| {
                 record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"]["producer"]
@@ -18693,6 +18902,16 @@ fn flat_v9_round16k_eternal_countered_landfall_names_the_bestow_host() {
         &[("R16k countered Bestow host", true, false)],
         true,
         ArborLandfallV1::CounterBestow,
+    );
+}
+
+#[test]
+fn flat_v9_round16k_eternal_countered_host_left_before_bestow() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("R16k former Imp host", true, false)],
+        true,
+        ArborLandfallV1::CounterFormerHost,
     );
 }
 
@@ -18766,6 +18985,7 @@ enum ArborLandfallV1 {
     Counter,
     CounterAttachment,
     CounterBestow,
+    CounterFormerHost,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
     EarlierInsect,
@@ -18794,9 +19014,15 @@ fn competing_arbor_return_with_counter_v1(
     let mut wrong = Vec::new();
     for &(name, aura, stifled) in cases {
         let mut game = ready_v1(actor);
-        let activation = (landfall == ArborLandfallV1::CounterAfterSpellbomb).then(|| {
+        let mut former_host = None;
+        let activation = matches!(
+            landfall,
+            ArborLandfallV1::CounterAfterSpellbomb | ArborLandfallV1::CounterFormerHost
+        )
+        .then(|| {
             let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
             let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+            former_host = Some(live_link_v1(&game, imp));
             add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
             let start = game.engine.event_history.len();
             activate_v1(&mut game, bomb, 0, &[Target::Object(imp)]);
@@ -19103,7 +19329,9 @@ fn competing_arbor_return_with_counter_v1(
         );
         if matches!(
             landfall,
-            ArborLandfallV1::CounterAttachment | ArborLandfallV1::CounterBestow
+            ArborLandfallV1::CounterAttachment
+                | ArborLandfallV1::CounterBestow
+                | ArborLandfallV1::CounterFormerHost
         ) {
             use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
             let good = finished.as_ref().expect("the paid copy was reanimated");
@@ -19133,6 +19361,18 @@ fn competing_arbor_return_with_counter_v1(
                         serde_json::to_value(to).unwrap();
                 })
             };
+            if let Some(imp) = former_host {
+                let edited = attach(good, imp);
+                verdict_v1(&mut wrong, "host gone before Bestow", &edited, true);
+                verdict_v1(
+                    &mut wrong,
+                    "actual Bestow host restored",
+                    &attach(&edited, host),
+                    false,
+                );
+                finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+                continue;
+            }
             if landfall == ArborLandfallV1::CounterBestow {
                 // Arbor was on the battlefield before Stifle resolved, but
                 // Nantuko was bestowed on Elves, never on Arbor.
@@ -29468,36 +29708,148 @@ fn flat_v9_round16c_eternal_battlefield_metamorph_prototype() {
     metamorph_prototype_markers_v1(false);
 }
 
+fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> ObjectId {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    base.engine
+        .event_history
+        .iter()
+        .find_map(|event| {
+            let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                return None;
+            };
+            match journal.as_ref() {
+                JournalV1::MetamorphCopied { entrant, copy, .. } if copy.copied.source == first => {
+                    assert_eq!(
+                        copy.values.as_ref().is_some_and(|v| v.prototyped),
+                        prototype
+                    );
+                    Some(entrant.source)
+                }
+                _ => None,
+            }
+        })
+        .expect("the Metamorph receipt")
+}
+
+#[test]
+fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut base = ready_v1(actor);
+        let donor = r12a_golem_v1(&mut base, actor, prototype);
+        let link = live_link_v1(&base, donor);
+        let mut game = reanimated_v1(&base, actor, donor).expect("copy the physical Golem");
+        golem_recipient_v1(&game, donor, prototype);
+        cover_with_stone_v1(&mut game, actor, donor);
+        let label = format!("R17f covered physical donor prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        let pf = &mut game.eternal_v1.as_mut().unwrap().pf2c;
+        let saved = pf.saheeli_prev_prototyped.clone();
+        assert_eq!(saved.contains(&link), prototype);
+        if prototype {
+            pf.saheeli_prev_prototyped.retain(|&m| m != link);
+        } else {
+            pf.saheeli_prev_prototyped.push(link);
+        }
+        verdict_v1(&mut wrong, &format!("{label} reversed"), &game, true);
+        game.eternal_v1
+            .as_mut()
+            .unwrap()
+            .pf2c
+            .saheeli_prev_prototyped = saved;
+        verdict_v1(&mut wrong, &format!("{label} restored"), &game, false);
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, &game)
+        });
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round17e_eternal_saheeli_saves_each_copy_layer() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, second) = r12a_golem_copies_v1(actor, prototype);
+        let base = copy.expect("Metamorph copied the first paid Golem");
+        let recipient = golem_recipient_v1(&base, first, prototype);
+        for (role, id) in [
+            ("receiver", recipient),
+            ("donor", first),
+            ("unselected", second),
+        ] {
+            let mut game = base.clone();
+            let host = live_link_v1(&game, id);
+            let original = game.objects.get(id).card_def;
+            cover_with_stone_v1(&mut game, actor, id);
+            let stone = game.objects.get(id).card_def;
+            assert_ne!(stone, original);
+            let label = format!("R17e {role} prototype={prototype}");
+            verdict_v1(&mut wrong, &label, &game, false);
+            let et = game.eternal_v1.as_ref().unwrap();
+            let slot = et
+                .c8b
+                .saheeli_copies
+                .iter()
+                .position(|s| s.host == host)
+                .unwrap();
+            let saved = &et.c8b.saheeli_copies[slot];
+            assert_eq!((saved.card_def, saved.face_index), (original, 0));
+            assert_eq!(et.pf2c.saheeli_prev_prototyped.contains(&host), prototype);
+            let mut altered = game.clone();
+            for field in ["definition", "face", "modifiers", "prototype"] {
+                let et = altered.eternal_v1.as_mut().unwrap();
+                let row = &mut et.c8b.saheeli_copies[slot];
+                match field {
+                    "definition" => row.card_def = stone,
+                    "face" => row.face_index = 1,
+                    "modifiers" => {
+                        let mods = row.prev_mods.get_or_insert_default();
+                        mods.added_vigilance = !mods.added_vigilance;
+                    }
+                    "prototype" if prototype => {
+                        et.pf2c.saheeli_prev_prototyped.retain(|&link| link != host)
+                    }
+                    "prototype" => et.pf2c.saheeli_prev_prototyped.push(host),
+                    _ => unreachable!(),
+                }
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} changed {field}"),
+                    &altered,
+                    true,
+                );
+                altered.clone_from(&game);
+            }
+            verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+            b21_verdict_v1(&mut wrong, &label, || {
+                assert_relabeled_game_holds_v1(&label, actor, &game)
+            });
+            let turn = game.turn;
+            run_until_v1(
+                &mut game,
+                |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                |_, _| None,
+            );
+            assert_eq!(live_link_v1(&game, id), host);
+            assert_eq!(game.objects.get(id).card_def, original);
+            assert_eq!(is_prototyped_permanent(&game, id), prototype);
+            verdict_v1(&mut wrong, &format!("{label} cleaned"), &game, false);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 fn metamorph_prototype_markers_v1(phase: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
     for prototype in [false, true] {
         let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
         let base = copy.expect("Metamorph copied the first paid Golem");
-        let recipient = base
-            .engine
-            .event_history
-            .iter()
-            .find_map(|event| {
-                let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
-                    return None;
-                };
-                match journal.as_ref() {
-                    JournalV1::MetamorphCopied { entrant, copy, .. }
-                        if copy.copied.source == first =>
-                    {
-                        assert_eq!(
-                            copy.values.as_ref().is_some_and(|v| v.prototyped),
-                            prototype
-                        );
-                        Some(entrant.source)
-                    }
-                    _ => None,
-                }
-            })
-            .expect("the Metamorph receipt");
+        let recipient = golem_recipient_v1(&base, first, prototype);
         let link = live_link_v1(&base, recipient);
         assert_eq!(is_prototyped_permanent(&base, recipient), prototype);
         for overlay in [false, true] {

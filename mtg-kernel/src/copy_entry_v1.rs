@@ -2665,9 +2665,15 @@ fn donor_def_and_face_match(
         ) {
             return false;
         }
-        return *abs_def == card_def
-            && face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
-                == Some(face_index);
+        // The upkeep receipt binds the underlying artifact. A later
+        // Aegis equip can replace the exposed definition while Absorbing
+        // Man keeps its copy exceptions and battlefield incarnation.
+        return if *abs_def == card_def {
+            face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
+                == Some(face_index)
+        } else {
+            aegis_definition_at_v1(state, donor, *abs_def, card_def, face_index, abs_at + 1, at)
+        };
     }
     // A receiver that captured prototype status also witnesses this
     // entry copy after its donor leaves. The intervening Saheeli and
@@ -2756,35 +2762,42 @@ fn donor_def_and_face_match(
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
         && !crate::eternal_cube_c8c_v1::active_copy(state, donor.object)
     {
-        if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, donor.object) {
-            let Some(saved) = read_state(state)
-                .and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor))
-            else {
-                return false;
+        // The host may have been covered by Saheeli only after this
+        // capture. Her saved definition and face then play exactly the
+        // same role as the uncovered values. An earlier Aegis equip can
+        // have ended before she saved them.
+        let (underlying, face) =
+            if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, donor.object) {
+                let Some(saved) = read_state(state)
+                    .and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor))
+                else {
+                    return false;
+                };
+                // A physical donor can have no origin receipt of its own.
+                // Its receiver still observed the marker Saheeli later
+                // saved, where the captured printing exposes a prototype.
+                if crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some()
+                    && prototyped.is_some_and(|p| {
+                        p != state
+                            .eternal_v1
+                            .as_ref()
+                            .is_some_and(|et| et.pf2c.saheeli_prev_prototyped.contains(&donor))
+                    })
+                {
+                    return false;
+                }
+                (saved.card_def, saved.face_index)
+            } else {
+                (live.card_def, live.v4.face_index)
             };
-            if saved.card_def != card_def
-                || reconstruct_face_at_entry(state, donor.object, saved.face_index, at)
-                    != Some(face_index)
-            {
-                return false;
-            }
-        } else if live.card_def != card_def {
-            // The same uncovered permanent can outlive the equipment.
-            // A physical donor has no entry-copy or token origin above.
+        if underlying != card_def {
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
             return origin.is_none()
                 && aegis_definition_at_v1(
-                    state,
-                    donor,
-                    live.card_def,
-                    card_def,
-                    face_index,
-                    since,
-                    at,
+                    state, donor, underlying, card_def, face_index, since, at,
                 );
-        } else if reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-            != Some(face_index)
-        {
+        }
+        if reconstruct_face_at_entry(state, donor.object, face, at) != Some(face_index) {
             return false;
         }
     }
@@ -3483,6 +3496,13 @@ fn token_copy_receipt_admissible_v1(
                     values.copied_end_step_sacrifices_v1,
                     values.copied_nightmare_v1,
                 ))
+            && saved_saheeli_values_match_v1(
+                state,
+                *token,
+                Some(*create_at),
+                values.card_def,
+                Some(values),
+            )
             && installed_values_since_v1(state, *token, *create_at).is_none_or(|installed| {
                 installed.mods == values.mods && installed.prototyped == values.prototyped
             })
@@ -3494,6 +3514,98 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
+/// Saheeli saves a host once even if she copies over it repeatedly.
+/// Cleanup installs that saved definition, face, modifiers and prototype.
+/// Compare the layer immediately below her first application. An entry
+/// copy can supersede a token's creation values before she ever sees it.
+fn saved_saheeli_values_match_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    installed_at: Option<usize>,
+    definition: u16,
+    values: Option<&CopiableValuesV1>,
+) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let Some(c8b) = read_state(state) else {
+        return true;
+    };
+    let mut covers = c8b.saheeli_copies.iter().filter(|s| s.host == host);
+    let Some(saved) = covers.next() else {
+        return true;
+    };
+    if covers.next().is_some() {
+        return false;
+    }
+    if !crate::state::battlefield_incarnation_holds(state, host) {
+        return true;
+    }
+    let history = &state.engine.event_history;
+    let start = installed_at
+        .or_else(|| latest_battlefield_entry(state, host.object, history.len()))
+        .map_or(0, |at| at + 1);
+    let mut overlay = history.len();
+    for (offset, event) in history[start..].iter().enumerate() {
+        match event {
+            CommittedEvent::UpkeepBegan { .. } => overlay = history.len(),
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
+                ProvenanceV1::EntryCopyApplied { host: later, .. }
+                    if installed_at.is_some() && *later == host =>
+                {
+                    return true
+                }
+                ProvenanceV1::SaheeliApplied { host: target, .. } if *target == host => {
+                    overlay = overlay.min(start + offset);
+                }
+                _ => {}
+            },
+            CommittedEvent::MeddlingMageEntryV1 { journal }
+                if installed_at.is_some()
+                    && matches!(
+                        journal.as_ref(), JournalV1::MetamorphCopied { entrant, .. }
+                            if entrant.source == host.object && entrant.zone_change_count == host.zone_change_count
+                    ) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    let prototype = state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|et| et.pf2c.saheeli_prev_prototyped.contains(&host));
+    let expected_mods = values.map(|v| &v.mods).filter(|mods| !mods.is_empty());
+    if prototype != values.is_some_and(|v| v.prototyped)
+        || saved.prev_mods.as_ref().filter(|mods| !mods.is_empty()) != expected_mods
+    {
+        return false;
+    }
+    // The Legacy and Absorbing Man effects can replace the definition
+    // independently while leaving both checks above intact.
+    if crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
+        || has_unexpired_absorbing_before(state, host, overlay)
+    {
+        return true;
+    }
+    if saved.card_def != definition {
+        return aegis_definition_at_v1(
+            state,
+            host,
+            definition,
+            saved.card_def,
+            saved.face_index,
+            start,
+            overlay,
+        );
+    }
+    face_after_transforms_between(
+        state,
+        host.object,
+        values.map_or(0, |v| v.face_index),
+        start,
+        overlay,
+    ) == Some(saved.face_index)
+}
 /// The copiable values that the writer's capture
 /// (`capture_battlefield_copiable_values`) reads from the incarnation
 /// `link` now, when its modifications are still the ones that capture read
@@ -5043,6 +5155,7 @@ fn entry_application_direct_v1(
             values.card_def,
         )
         || !token_copy_values_structurally_valid_v1(values)
+        || !saved_saheeli_values_match_v1(state, host, Some(at), values.card_def, Some(values))
         || (host_still_same
             && !read_state(state)
                 .is_some_and(|c8b| c8b.permanent_copies.iter().any(|saved| saved.host == host)))
@@ -5169,7 +5282,6 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
     };
     let ProvenanceV1::TokenCopyCreated {
         create_at,
-        producer,
         donor,
         values,
         ..
@@ -5178,8 +5290,7 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
         return None;
     };
     let authenticated = springheart_receipt_direct_v1(state, at)
-        && link_could_have_card_def(state, *donor, values.card_def)
-        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
+        && link_could_have_card_def(state, *donor, values.card_def);
     authenticated.then_some(*create_at)
 }
 
@@ -5198,8 +5309,10 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
 /// (`installed_values_since_v1`), its modifications are the recorded ones:
 /// evidence independent of the token that survives its departure (round
 /// 11a of PR #1173, finding 5 of the review at dec9bec72, rulings
-/// 1455-1462). The same holds for prototype status. Nothing is authenticated
-/// recursively, and no attachment today and no later receipt is required.
+/// 1455-1462). The same holds for prototype status. Every counted payment
+/// also needs its own live attachment or exact historical Bestow target,
+/// even when a different copy was selected. No recursive authentication
+/// or later receipt is required.
 fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
     let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
         state.engine.event_history.get(at)
@@ -5237,6 +5350,7 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         )
         && zone_and_zcc_at(state, donor.object, *create_at)
             == Some((battlefield, donor.zone_change_count))
+        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
         && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
             // This is the donor, not a check of the token's own marker.
             // Aegis preserves the former marker for reversion. Only a
@@ -10999,11 +11113,10 @@ pub(crate) fn validate_completed_copy(
                 return false;
             }
             if donor_saheeli_live {
-                // Donor was NOT covered by Saheeli at `entry`, so a live
-                // `saheeli_copies` record must belong to a post-entry Saheeli
-                // resolution. Compare unconditionally against its saved
-                // pre-Saheeli definition, modifications, and face unless an
-                // Absorbing Man copy covered the donor.
+                // donor_def_and_face_match has already checked the captured
+                // definition and face, including any intervening Aegis.
+                // A later Saheeli activation also preserves the prior
+                // modifications unless Absorbing Man covered the donor.
                 if !has_valid_post_entry_saheeli(state, donor_link, entry) {
                     return false;
                 }
@@ -11015,21 +11128,11 @@ pub(crate) fn validate_completed_copy(
                 if !crate::eternal_cube_c8c_v1::active_copy(state, copy.copied.source)
                     && !has_unexpired_absorbing_before(state, donor_link, entry)
                 {
-                    if saved.card_def != copy.copied.card_def {
-                        return false;
-                    }
                     let mut saved_mods = saved.prev_mods.clone().unwrap_or_default();
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if mods != &saved_mods
-                        || reconstruct_face_at_entry(
-                            state,
-                            copy.copied.source,
-                            saved.face_index,
-                            entry,
-                        ) != Some(face_index)
-                    {
+                    if mods != &saved_mods {
                         return false;
                     }
                 }
@@ -11218,21 +11321,20 @@ pub(crate) fn installed_values_match(
     // The entry marker survives phasing and every later copy layer.
     // Saheeli alone replaces it, saving the original on the first overlay
     // for cleanup. Compare the exact link before skipping covered values.
-    let covered = read_state(state)
-        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host));
-    let prototype = state.eternal_v1.as_ref().is_some_and(|eternal| {
-        if covered {
-            eternal.pf2c.saheeli_prev_prototyped.contains(&host)
-        } else {
-            eternal.pf2c.prototyped_permanents.contains(&host)
-        }
-    });
     let values = copy.values.as_ref();
+    if read_state(state)
+        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == host))
+    {
+        return saved_saheeli_values_match_v1(state, host, None, entrant.card_def, values);
+    }
+    let prototype = state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|eternal| eternal.pf2c.prototyped_permanents.contains(&host));
     if prototype != values.is_some_and(|values| values.prototyped) {
         return false;
     }
     if live.zone == crate::state::Zone::Command
-        || covered
         || crate::standard_cards_v1::active_aegis_copy(state, entrant.source)
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, entrant.source)
         || crate::eternal_legacy_e7a_v1::active_copy(state, entrant.source)
