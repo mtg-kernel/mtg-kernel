@@ -8142,7 +8142,7 @@ fn stack_incarnation_live_v1(
                     )
                 })
     });
-    !prepared_gone && !copy_gone
+    !(prepared_gone || copy_gone)
 }
 
 /// The counter trigger's target row for the departure of `spell` at the
@@ -10561,7 +10561,7 @@ fn spell_takers_v1(
             // Round 23f (finding 6): on the stack within its lifetime, a
             // virtual spell's included, taker or not
             // (`stack_incarnation_live_v1`).
-            if ours(end) || !kept && !stack_incarnation_live_v1(state, aim, i) {
+            if ours(end) || !(kept || stack_incarnation_live_v1(state, aim, i)) {
                 return None;
             }
             // Round 22d (rulings 2190-2199, review of 51c712437, finding 4):
