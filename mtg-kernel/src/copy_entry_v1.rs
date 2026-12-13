@@ -4308,9 +4308,9 @@ fn linked_exile_entry_possible_v1(
     )
 }
 
-/// An activated Vial can put a creature onto the battlefield above the
-/// Aegis trigger. That creature's own entry aim comes too late. When only
-/// the tap survives, keep a possible joint entry from Show and Tell.
+/// Even a Vial activated before Stoneforge can deliver a creature after
+/// the Aegis trigger. Keep both entries together when Show and Tell
+/// could have put one card from each hand onto the battlefield.
 fn later_vial_delivery_v1(
     state: &GameState,
     entered: usize,
@@ -4319,34 +4319,59 @@ fn later_vial_delivery_v1(
 ) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let history = &state.engine.event_history;
-    let separate = || match history.get(entered) {
-        Some(CommittedEvent::ZoneChange {
-            from: Zone::Stack, ..
-        }) => true,
-        Some(CommittedEvent::ZoneChange {
-            from: Zone::Hand,
-            controller_before,
-            ..
-        }) => {
-            *controller_before == player
-                || !(0..entered).any(|at| {
-                    spell_waiting_v1(state, at, entered) == Some(true)
-                        && spell_waiting_v1(state, at, later) == Some(true)
-                })
-        }
-        _ => false,
+    if (entered + 1..later).any(|i| {
+        matches!(&history[i],
+            CommittedEvent::MeddlingMageEntryV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::VialPaid { tap_at, .. } if *tap_at > entered)
+        )
+    }) {
+        return true;
+    }
+    let Some(CommittedEvent::ZoneChange {
+        from,
+        controller_before,
+        ..
+    }) = history.get(entered)
+    else {
+        return false;
     };
-    (entered + 1..later).any(|i| match &history[i] {
-        CommittedEvent::MeddlingMageEntryV1 { journal } => {
-            matches!(journal.as_ref(), JournalV1::VialPaid { tap_at, .. } if *tap_at > entered)
-        }
-        CommittedEvent::Tap { object } => {
-            object_was_named_on_battlefield_at(state, *object, "Aether Vial", i)
-                && zone_and_zcc_at(state, *object, entered) == zone_and_zcc_at(state, *object, i)
-                && separate()
-        }
-        _ => false,
-    })
+    if !matches!(from, Zone::Stack | Zone::Hand) {
+        return false;
+    }
+    let tap = |i: usize| {
+        matches!(&history[i], CommittedEvent::Tap { object }
+        if object_was_named_on_battlefield_at(state, *object, "Aether Vial", i)
+            && zone_and_zcc_at(state, *object, entered) == zone_and_zcc_at(state, *object, i))
+    };
+    // An activation between entries rules out a synchronous hand batch.
+    if (entered + 1..later).any(tap) {
+        return true;
+    }
+    if *from != Zone::Hand
+        || !(0..entered)
+            .rev()
+            .take_while(|&i| !aegis_step_crossed_v1(&history[i]))
+            .any(tap)
+    {
+        return false;
+    }
+    *controller_before == player
+        || !(0..entered).any(|at| {
+            let printing = match &history[at] {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                    state.objects.try_get(receipt.spell).and_then(|card| {
+                        crate::cast_identity_v1::checked_printing(state, at, receipt, card.owner)
+                            .ok()
+                            .flatten()
+                    })
+                }
+                CommittedEvent::SpellCopyCreatedV1 { origin, .. } => Some(origin.parent_card_def),
+                _ => return false,
+            };
+            printing.is_none_or(|id| matches!(registered_route(id), Some(Route::ShowAndTell)))
+                && spell_waiting_v1(state, at, entered) == Some(true)
+                && spell_waiting_v1(state, at, later) == Some(true)
+        })
 }
 
 /// Aegis chooses its target as the entry trigger goes on the stack.
