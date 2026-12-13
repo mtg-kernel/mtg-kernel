@@ -38780,6 +38780,13 @@ fn r28_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   moved to just after the Misdirection's, and with the Misdirection's
 ///   announcement naming the second Ritual instead, its aim then not the
 ///   Commandeer it retargets.
+/// - `RecommandeeredCounterExchanged` (findings 4 and 5): round 27e's game.
+///   The opponent's Counterspell, never retargeted, is announced just before
+///   its publication under the opponent, with its crime, at the actor's
+///   Counterspell live on the stack. Refused with that announcement without
+///   its crime and then under the actor, with its target row replaced by an
+///   unrelated row and its crime kept, and with it naming the actor's
+///   Counterspell's next stack generation.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -39171,6 +39178,103 @@ fn r29_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                         &aimed(state, (below, below_generation)),
                         (taken, taken_generation),
                     )
+                }),
+            ));
+        }
+        // Round 29d,e (findings 4 and 5): round 27e's game, the opponent's
+        // Counterspell's announcement, the run just before its publication,
+        // under its caster at the actor's live Counterspell.
+        R23PlayV1::RecommandeeredCounterExchanged => {
+            let (taken_cast, taken, _, taken_generation) = r13d_cast_v1(&game, actor, "Commandeer");
+            let (aimed_cast, aimed, aimed_identity, aimed_generation) =
+                r13d_cast_v1(&game, actor, "Counterspell");
+            let (answer_cast, answer, answer_identity, _) =
+                r13d_cast_v1(&game, opponent, "Counterspell");
+            let (left, under) = departure(taken, taken_cast);
+            let (countered, countered_under) = departure(aimed, aimed_cast);
+            let (answered, answered_under) = departure(answer, answer_cast);
+            assert!(
+                announced_with_crime(
+                    aimed_cast,
+                    (aimed_identity, actor),
+                    (taken, taken_generation)
+                ) && aimed_cast < answer_cast
+                    && announced_with_crime(
+                        answer_cast,
+                        (answer_identity, opponent),
+                        (aimed, aimed_generation)
+                    )
+                    && rows_of(answer_identity, answer_cast).is_empty()
+                    && answer_cast < countered
+                    && countered_under == actor
+                    && countered < answered
+                    && answered_under == opponent
+                    && countered < left
+                    && under == opponent,
+                "the actor's Counterspell at its taken Commandeer and the opponent's at that one, \
+                 each announced with its crime, the opponent's never retargeted, the actor's \
+                 countered under the actor before the opponent's left under the opponent and the \
+                 Commandeer under the opponent"
+            );
+            let answer_at = answer_cast - 2;
+            let answer_row = history
+                .get(answer_at)
+                .cloned()
+                .expect("the opponent's Counterspell's target row");
+            let answer_crime = history
+                .get(answer_at + 1)
+                .cloned()
+                .expect("the opponent's Counterspell's crime");
+            // Finding 4, first edit: its announcement without its crime, then
+            // under the actor, which controls the Counterspell it names.
+            let mine = move |state: &GameState| {
+                with_history_row_v1(&r24_crimeless_v1(state, answer_at), answer_at + 1, |row| {
+                    row["Targeted"]["targeting_controller"] = serde_json::json!(actor);
+                })
+            };
+            let row = "the opponent's Counterspell's announcement at the actor's without its \
+                       crime, under the actor";
+            edits.push((row, Box::new(mine)));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    let theirs = with_history_row_v1(&mine(state), answer_at + 1, |row| {
+                        row["Targeted"]["targeting_controller"] = serde_json::json!(opponent);
+                    });
+                    r24_crime_restored_v1(&theirs, answer_at, &answer_crime)
+                }),
+            ));
+            // Finding 4, second edit: its target row replaced, its crime kept.
+            let row = "the opponent's Counterspell's target row replaced by an unrelated row, its \
+                       crime kept";
+            edits.push((
+                row,
+                Box::new(move |state: &GameState| r9_unrelated_row_v1(state, answer_at)),
+            ));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    with_history_row_v1(&r9_unrelated_row_v1(state, answer_at), answer_at, |row| {
+                        *row = serde_json::to_value(&answer_row).unwrap();
+                    })
+                }),
+            ));
+            // Finding 5: its announcement at the next stack generation.
+            let named = move |state: &GameState, generation: u32| {
+                with_history_row_v1(state, answer_at, |row| {
+                    row["Targeted"]["target_zone_change_count"] = serde_json::json!(generation);
+                })
+            };
+            let row = "the opponent's Counterspell's announcement at the actor's next stack \
+                       generation";
+            edits.push((
+                row,
+                Box::new(move |state: &GameState| named(state, aimed_generation + 1)),
+            ));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    named(&named(state, aimed_generation + 1), aimed_generation)
                 }),
             ));
         }
@@ -40048,6 +40152,39 @@ fn flat_v9_round29c_eternal_misdirected_commandeer_with_ritual_above_after_decre
         R23PlayV1::CommandeerMisdirectedRitualAbove,
         "R29c the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer at the \
          Ritual changed by its Misdirection to its second Ritual, a third Ritual above gone first",
+    );
+}
+
+/// Round 29d,e of PR #1173 (rulings 2858-2869, review of 44be53ae6,
+/// findings 4 and 5): the opponent's Spellstutter Sprite aimed at the
+/// actor's Dark Ritual, then `R23PlayV1::RecommandeeredCounterExchanged`
+/// (`r29_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round29de_eternal_counterspell_announcement_bound_after_sprite_targets_ritual() {
+    r29_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::RecommandeeredCounterExchanged,
+        "R29d,e the opponent's Sprite aimed at Dark Ritual, then the actor's Commandeer at its \
+         Shallow Grave, taken by its Commandeer, the actor's Counterspell at it countered by the \
+         opponent's",
+    );
+}
+
+/// Round 29d,e: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round29de_eternal_counterspell_announcement_bound_after_decree_targets_ritual() {
+    r29_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::RecommandeeredCounterExchanged,
+        "R29d,e the opponent's cycled Decree aimed at Dark Ritual, then the actor's Commandeer at \
+         its Shallow Grave, taken by its Commandeer, the actor's Counterspell at it countered by \
+         the opponent's",
     );
 }
 
