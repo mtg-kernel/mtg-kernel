@@ -5866,7 +5866,9 @@ fn reanimate_controller_v1(
                 return None;
             }
             spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))?;
-            Some(receipt.controller)
+            // Round 19d of PR #1173 (rulings 1938-1947): under the player it
+            // resolved under.
+            Some(resolving_controller_v1(state, at, receipt, entry))
         })
 }
 
@@ -5906,7 +5908,8 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// (Reanimate's own, `ReanimateV1`), when that value is positive. Round 19d
 /// of PR #1173 (rulings 1938-1947): as the writer replaces that value at
 /// the loss (`replaced_loss_v1`, Bloodletter of Aclazotz), and no other
-/// amount. A spell
+/// amount; the caster there is the player the spell resolved under
+/// (`resolving_controller_v1`, a completed Commandeer). A spell
 /// merely waiting on the stack (another resolution first), a fizzle (no
 /// loss) or an unrelated loss shows nothing, and the entry row's own
 /// controller stands.
@@ -5956,22 +5959,24 @@ fn spell_resolved_return_v1(
     }
     let definition = CARD_DEFS.get(usize::from(physical_printing_v1(state, card.0)?))?;
     let value = i32::from(definition.mana_value);
+    // Round 19d of PR #1173 (rulings 1938-1947): the player it resolved
+    // under loses the life (`resolving_controller_v1`).
+    let loser = resolving_controller_v1(state, cast_at, receipt, entry);
     let losses: Vec<(usize, i32)> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
-            Some(CommittedEvent::LifeLoss { player, amount }) if *player == receipt.controller => {
+            Some(CommittedEvent::LifeLoss { player, amount }) if *player == loser => {
                 Some((i, *amount))
             }
             _ => None,
         })
         .collect();
     if value > 0 {
-        // Round 19d of PR #1173 (rulings 1938-1947): that loss as the
-        // writer replaces it (`replaced_loss_v1`).
+        // Round 19d: that loss as the writer replaces it
+        // (`replaced_loss_v1`).
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return (replaced_loss_v1(state, receipt.controller, value, at) == Some(amount))
-            .then_some(());
+        return (replaced_loss_v1(state, loser, value, at) == Some(amount)).then_some(());
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -7506,7 +7511,9 @@ fn inner_sprite_returns_v1(
 /// - The first row after the return that could stand for another return,
 ///   cast or resolution (`return_interval_crossed_v1`), or a step boundary,
 ///   is that spell's move off the stack, and its latest published cast
-///   before the return is after `start`, by `controller`.
+///   before the return is after `start`, resolving under `controller`: its
+///   caster or, round 19d of PR #1173 (rulings 1938-1947), the caster of a
+///   completed Commandeer aimed at it (`resolving_controller_v1`).
 /// - Shallow Grave or Corpse Dance (`graveyard_spell_response_v1`): the
 ///   checked printing, on the stack at its cast generation at the return,
 ///   the Sprite a card its caster owns and not a token, and that departure
@@ -7556,8 +7563,10 @@ fn spell_returned_sprite_v1(
     else {
         return false;
     };
+    // Round 19d (rulings 1938-1947): the player it resolved under, its
+    // caster unless a completed Commandeer took it.
     cast_at > start
-        && receipt.controller == controller
+        && resolving_controller_v1(state, cast_at, receipt, entered) == controller
         && ((graveyard == controller
             && graveyard_spell_response_v1(state, cast_at, sprite, entered))
             || targeted_spell_response_v1(state, cast_at, (sprite, generation), entered))
@@ -8831,6 +8840,9 @@ fn departed_with_entry_return_v1(
 /// and its own departure before another return, spell or step. Buyback
 /// can return it to hand and flashback sends it to exile. It can explain
 /// at most one return even after the delayed exile record is consumed.
+/// Round 19d of PR #1173 (rulings 1938-1947): "its caster" is the player it
+/// resolves under, its caster or the caster of a completed Commandeer aimed
+/// at it (`resolving_controller_v1`).
 fn graveyard_spell_response_v1(
     state: &GameState,
     cast_at: usize,
@@ -8849,6 +8861,7 @@ fn graveyard_spell_response_v1(
     else {
         return false;
     };
+    let resolver = resolving_controller_v1(state, cast_at, receipt, entry);
     if !matches!(
         registered_route(printing),
         Some(Route::ResolvingSpell {
@@ -8859,7 +8872,7 @@ fn graveyard_spell_response_v1(
     ) || !state
         .objects
         .try_get(object)
-        .is_some_and(|card| card.owner == receipt.controller && !card.v4.is_token)
+        .is_some_and(|card| card.owner == resolver && !card.v4.is_token)
         || !creature_card_v1(state, object)
         || zone_and_zcc_before(state, receipt.spell, entry)
             != Some((Zone::Stack, receipt.stack_zone_change_count))
@@ -8875,6 +8888,82 @@ fn graveyard_spell_response_v1(
         to: Zone::Graveyard | Zone::Hand | Zone::Exile,
         ..
     }) if *spell == receipt.spell)
+}
+
+/// The player under whose control the spell of the published cast
+/// `receipt`, at the row `cast_at`, resolved at the row `at` (round 19d of
+/// PR #1173, rulings 1938-1947, review of 80d283b77, finding 3): its
+/// caster, or the caster of the latest Commandeer aimed at it that
+/// completed before `at` (`engine::gain_control_of_spell_v1`), read from
+/// positive evidence only:
+/// - The Commandeer's published cast after `cast_at`, of its checked
+///   printing (`checked_printing`).
+/// - Its `Targeted` row naming exactly that spell's stack incarnation, by
+///   the Commandeer's own cast identity and under its caster.
+/// - Its next move, off the stack and not onto the battlefield, at its
+///   cast's stack generation, before `at`.
+///
+/// A Commandeer aimed at another spell or incarnation, still on the stack at
+/// `at`, or never published changes nothing, and the caster stands. The
+/// caller still requires the spell on the stack at its cast's generation at
+/// the return.
+fn resolving_controller_v1(
+    state: &GameState,
+    cast_at: usize,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    at: usize,
+) -> PlayerId {
+    let history = &state.engine.event_history;
+    let Some(commandeer) = card_id_by_name("Commandeer") else {
+        return receipt.controller;
+    };
+    history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .skip_while(|(position, _)| *position <= cast_at)
+        .take_while(|(position, _)| *position < at)
+        .filter_map(|(position, event)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt: taker } = event else {
+                return None;
+            };
+            let owner = state.objects.try_get(taker.spell)?.owner;
+            if crate::cast_identity_v1::checked_printing(state, position, taker, owner)
+                != Ok(Some(commandeer))
+            {
+                return None;
+            }
+            let aimed = (position + 1..at).any(|i| {
+                matches!(
+                    history.get(i),
+                    Some(CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        targeting_controller,
+                    }) if *target == receipt.spell
+                        && *target_zone_change_count == receipt.stack_zone_change_count
+                        && *targeting_stack_item == taker.stack_item_id
+                        && *targeting_controller == taker.controller
+                )
+            });
+            let left = (position + 1..at).find(|&i| {
+                matches!(
+                    history.get(i),
+                    Some(CommittedEvent::ZoneChange { object, .. }) if *object == taker.spell
+                )
+            })?;
+            let completed = matches!(
+                history.get(left),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    to,
+                    ..
+                }) if *to != Zone::Battlefield
+            ) && zone_and_zcc_before(state, taker.spell, left)
+                == Some((Zone::Stack, taker.stack_zone_change_count));
+            (aimed && completed).then_some((left, taker.controller))
+        })
+        .max_by_key(|&(left, _)| left)
+        .map_or(receipt.controller, |(_, controller)| controller)
 }
 
 /// A targeted graveyard return spell cast above the waiting trigger
