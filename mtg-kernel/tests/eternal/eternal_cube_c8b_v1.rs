@@ -3570,6 +3570,146 @@ fn reanimated_metamorph_copies_an_uncovered_prototype_only_from_the_prototyped_g
     refuse_substituted_model(&state, full);
 }
 
+/// P1 can take the card out of exile with Karn. On P0's next turn,
+/// Shock supplies a later target of the same permanent. Two damage lets
+/// even the original 3/3 live when the Aegis leaves.
+fn karn_takes_the_card_then_shock_targets_the_host(
+    state: &mut GameState,
+    card: ObjectId,
+    host: ObjectId,
+) {
+    through_cleanup(state);
+    let karn = put(state, P1, "Karn, the Great Creator", Zone::Hand);
+    pool(state, P1, &[], 4);
+    cast(state, karn, &[]);
+    settled(state);
+    activate(state, karn, 1, &[]);
+    let prompt = settle(state);
+    assert!(
+        matches!(&prompt, Some(Decision::ChooseEffectTargets { player: P1, legal_targets, .. })
+            if legal_targets == &[Target::Object(card)]),
+        "{prompt:?}"
+    );
+    act(state, Action::ChooseEffectTarget(Target::Object(card)));
+    settle_with(state, |_, choice| match choice {
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => Action::FinishEffectSelection,
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert_eq!(loyalty(state, karn), Some(3));
+    assert_eq!(zone(state, card), Zone::Hand);
+    assert!(state.players[P1.index()].hand.contains(&card));
+
+    to_next_main(state, P0);
+    let shock = put(state, P0, "Shock", Zone::Hand);
+    pool(state, P0, &[ManaColor::R], 0);
+    cast(state, shock, &[Target::Object(host)]);
+    settled(state);
+    assert_eq!(state.objects.get(host).damage, 2);
+}
+
+#[test]
+fn metamorph_keeps_the_borrowed_form_when_karn_took_the_card_before_entry() {
+    for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
+        let (mut state, host) = prototyped_golem();
+        let who = identity(&state, host);
+        let card = put(&mut state, P1, printing, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, card);
+        equip(&mut state, aegis, host);
+        karn_takes_the_card_then_shock_targets_the_host(&mut state, card, host);
+        assert_eq!(equipped_creature(&state, aegis), Some(host));
+        assert_form(&state, host, printing, true, "after Karn took the card");
+
+        let copy = reanimated_metamorph_copying(&mut state, host);
+        assert_form(&state, copy, printing, true, "at entry");
+        disenchant(&mut state, aegis);
+        assert_eq!(identity(&state, host), who);
+        assert_eq!(zone(&state, card), Zone::Hand);
+        assert_prototyped_golem(&state, host, "after the Aegis left");
+        let restored = resume_copy_game(&state);
+        assert_prototyped_golem(&restored, host, "after reload");
+        assert_form(&restored, copy, printing, true, "after reload");
+    }
+}
+
+/// Both forms are in the host's history. Saheeli targeted it before
+/// the exile and Shock targeted it afterward. Neither happened while
+/// the card could supply the Aegis's copy.
+#[test]
+fn targets_straddling_karns_exile_choice_cannot_explain_an_aegis_copy() {
+    for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
+        let (mut state, host) = prototyped_golem();
+        let model = put(&mut state, P0, printing, Zone::Battlefield);
+        let saheeli = cast_saheeli(&mut state);
+        saheeli_copies(&mut state, saheeli, host, model);
+        assert_form(&state, host, printing, true, "during Saheeli's copy");
+        let card = put(&mut state, P1, printing, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, card);
+        karn_takes_the_card_then_shock_targets_the_host(&mut state, card, host);
+        assert_eq!(equipped_creature(&state, aegis), None);
+        assert_prototyped_golem(&state, host, "Saheeli's copy has ended");
+        let copy = reanimated_metamorph_copying(&mut state, model);
+        assert_form(&state, copy, printing, true, "at entry");
+        refuse_substituted_model(&state, host);
+    }
+}
+
+/// The only equipment present at entry was itself a copy, and is a
+/// Metamorph card in the graveyard by the time the save resumes.
+#[test]
+fn metamorph_keeps_the_golem_borrowed_from_a_departed_copy_of_aegis() {
+    let (mut state, host) = prototyped_golem();
+    let original = put(&mut state, P0, "Assimilation Aegis", Zone::Battlefield);
+    let card = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let equipment = put(&mut state, P0, "Phyrexian Metamorph", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 3);
+    cast(&mut state, equipment, &[]);
+    let prompt = settle(&mut state);
+    assert!(
+        matches!(&prompt, Some(Decision::ChooseEffectTargets { legal_targets, .. })
+            if legal_targets.contains(&Target::Object(original))),
+        "{prompt:?}"
+    );
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(original)),
+    );
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(&mut state, Target::Object(card));
+    settled(&mut state);
+    assert_eq!(zone(&state, card), Zone::Exile);
+    assert_eq!(
+        state.objects.get(equipment).card_def,
+        id("Assimilation Aegis")
+    );
+    equip(&mut state, equipment, host);
+    disenchant(&mut state, original);
+    assert_eq!(zone(&state, card), Zone::Exile);
+    assert_form(
+        &state,
+        host,
+        "Boulderbranch Golem",
+        true,
+        "the equipped model",
+    );
+
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
+    disenchant(&mut state, equipment);
+    assert_eq!(
+        state.objects.get(equipment).card_def,
+        id("Phyrexian Metamorph")
+    );
+    assert_eq!(zone(&state, card), Zone::Battlefield);
+    let restored = resume_copy_game(&state);
+    assert_prototyped_golem(&restored, host, "after reload");
+    assert_form(&restored, copy, "Boulderbranch Golem", true, "after reload");
+}
+
 const CURIE: &str = "Curie, Emergent Intelligence";
 
 /// P0's Llanowar Elves under three copy effects at once, oldest first: the
