@@ -4399,9 +4399,14 @@ fn legacy_show_batch_v1(state: &GameState, entered: usize, later: usize, limit: 
         }
         // A recorded creation has its own window. A surviving departure
         // must follow both entries and precede the first trigger target.
+        // Storm records came later. Even an empty batch or a placement
+        // without a batch proves copy recording had begun by that row.
         let records = state.engine.event_history.of_kinds_v2(&[
             EventKindV1::SpellCopyCreatedV1,
             EventKindV1::SpellCopyCeasedV1,
+            EventKindV1::StormTriggerPlacedV1,
+            EventKindV1::StormCopiesCreatedV1,
+            EventKindV1::StormCopyTargetsFinalizedV1,
         ]);
         let mut recorded_from = state.engine.event_history.len();
         let mut departed = false;
