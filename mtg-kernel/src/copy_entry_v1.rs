@@ -11677,25 +11677,37 @@ fn grant_origin_recorded_v1(
         })
 }
 
-/// Aegis and permanent copies change the visible printing but leave the
-/// token's own modifiers in place. A Saheeli copy has a separate save.
+/// Aegis and E7a can hide the installed modifiers. Phasing also hides
+/// the permanent, without ending its incarnation. Check the saved links
+/// directly because the gameplay queries exclude phased permanents.
+/// Saheeli replaces the installed modifiers and Absorbing Man has a
+/// separate copy record.
 #[cfg(feature = "popular-202612-fixtures")]
-fn token_mods_under_copy_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
+fn hidden_token_mods_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(token.object)?;
-    (live.zone == Zone::Battlefield
-        && live.zone_change_count == token.zone_change_count
-        && live.v4.face_down_v1.is_none()
-        && crate::standard_cards_v1::overwriting_copy_on_top(state, token)
-        && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, token.object)
-        && !crate::eternal_cube_c8c_v1::active_copy(state, token.object))
-    .then(|| current_copy_mods(state, token).unwrap_or_default())
+    if !crate::state::battlefield_incarnation_holds(state, token)
+        || live.v4.face_down_v1.is_some()
+        || (live.zone == Zone::Battlefield
+            && !crate::standard_cards_v1::overwriting_copy_on_top(state, token))
+        || crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, token)
+        || state.eternal_v1.as_ref().is_some_and(|eternal| {
+            eternal
+                .c8c
+                .absorbing_copies
+                .iter()
+                .any(|copy| copy.host == token)
+        })
+    {
+        return None;
+    }
+    Some(current_copy_mods(state, token).unwrap_or_default())
 }
 
 /// The creature grant observed on the receipt-free token `token`, created
 /// at `created` with `definition` (rulings 918-945 on PR #1173):
 /// `Ok(Some(grant))` while that incarnation is on the battlefield with no
 /// copy layer over it, its own installed grant, also read directly from
-/// the same link under Aegis or a permanent copy when available. Otherwise
+/// the same link under Aegis or E7a or while phased out. Otherwise
 /// use the grant in the values that later copies taken from it with its
 /// definition record, which preserve the source's grant: a Phyrexian
 /// Metamorph copy naming it as copied, a token receipt naming it as donor,
@@ -11726,7 +11738,7 @@ fn observed_token_grant_v1(
     {
         return Ok(Some(creature_grant(state, token.object)));
     }
-    if let Some(installed) = token_mods_under_copy_v1(state, token) {
+    if let Some(installed) = hidden_token_mods_v1(state, token) {
         return Ok(Some(installed.creature_grant_v1));
     }
     let history = &state.engine.event_history;
@@ -12688,9 +12700,8 @@ fn token_creation_v1(
 
 /// The receivers of the receipt-free token `token`, created at `created`
 /// with `definition` (rounds 10d and 10h of PR #1173): while that
-/// with `definition` while that incarnation is on the battlefield and
-/// face up, its own installed modifications when visible or preserved
-/// beneath Aegis or a permanent copy, and each later copy taken from it
+/// incarnation remains face up, its installed modifications (including
+/// while phased out or covered by Aegis or E7a), and each later copy taken from it
 /// with its definition, by what that copy preserves (`TokenModsSeenV1`): a
 /// Phyrexian Metamorph copy naming it as copied, a token receipt naming it
 /// as donor, a Saheeli, Sublime Artificer application naming it as model,
@@ -12720,7 +12731,7 @@ fn token_mods_seen_v1(
         seen.push(TokenModsSeenV1::Exact(
             crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
         ));
-    } else if let Some(installed) = token_mods_under_copy_v1(state, token) {
+    } else if let Some(installed) = hidden_token_mods_v1(state, token) {
         seen.push(TokenModsSeenV1::Exact(installed));
     }
     let history = &state.engine.event_history;
