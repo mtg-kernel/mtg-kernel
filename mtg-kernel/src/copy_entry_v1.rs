@@ -2735,8 +2735,91 @@ fn curie_definition_at_v1(
         })
 }
 
-/// At a receiver's capture, either an Aegis or Curie's permanent copy
-/// can supply a normal printing in place of the donor's installed form.
+/// Stage records each host incarnation, including after it leaves. The
+/// activation has no dedicated receipt. Look for a possible land target
+/// after the installed form and before the receiver took its snapshot.
+fn stage_definition_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    original: u16,
+    copied: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    if !state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|et| et.e7a.stage_hosts.contains(&host))
+        || !definition_is_land_v1(copied, None)
+    {
+        return false;
+    }
+    let Some(stage) = card_id_by_name("Thespian's Stage") else {
+        return false;
+    };
+    if ![stage, original, copied].into_iter().all(|id| {
+        crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
+    }) {
+        return false;
+    }
+    // Only a subsequent Woodland expiration can remove the permanent
+    // record without ending the host incarnation.
+    if crate::state::battlefield_incarnation_holds(state, host)
+        && !crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
+        && !link_had_name(state, host, "Shifting Woodland")
+    {
+        return false;
+    }
+
+    let Some(land) = CARD_DEFS.get(usize::from(copied)) else {
+        return false;
+    };
+    let history = &state.engine.event_history;
+    let mut this_turn = true;
+    for i in (since..at).rev() {
+        let row = &history[i];
+        if matches!(row, CommittedEvent::UpkeepBegan { .. }) {
+            this_turn = false;
+        }
+        // An older Stage activation cannot hide a same-turn Saheeli
+        // grant. Modifier comparisons can start at the very first row.
+        if this_turn
+            && matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host: applied, .. } if *applied == host))
+        {
+            return false;
+        }
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = row
+        else {
+            continue;
+        };
+        if !incarnation_had_card_def_v1(state, *target, *target_zone_change_count, copied)
+            || zone_and_zcc_before(state, *target, i)
+                != Some((Zone::Battlefield, *target_zone_change_count))
+            || zone_and_zcc_before(state, host.object, i)
+                != Some((Zone::Battlefield, host.zone_change_count))
+            || !unclaimed_ability_target_v1(state, *targeting_stack_item)
+        {
+            continue;
+        }
+        if (0..=u8::from(land.transform_face.is_some())).any(|first| {
+            definition_is_land_v1(copied, Some(first))
+                && face_after_transforms_between(state, host.object, first, i + 1, at) == Some(face)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// At a receiver's capture, a later copy can supply a normal printing
+/// in place of the donor's installed form.
 fn overwriting_definition_at_v1(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2748,6 +2831,7 @@ fn overwriting_definition_at_v1(
 ) -> bool {
     aegis_borrow_at_v1(state, donor, (original, borrowed, face), since, at, None)
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
+        || stage_definition_at_v1(state, donor, original, borrowed, face, since, at)
 }
 
 /// A target announcing a different, identified operation cannot be the
@@ -2790,6 +2874,15 @@ fn other_target_owner_v1(row: &CommittedEvent, item: StackItemId) -> bool {
     }
 }
 
+fn unclaimed_ability_target_v1(state: &GameState, item: StackItemId) -> bool {
+    stack_item_in_bounds(state, item, None)
+        && !state
+            .engine
+            .event_history
+            .iter()
+            .any(|row| other_target_owner_v1(row, item))
+}
+
 /// Find the last possible activation or trigger, skipping newer spells
 /// and abilities whose own receipts identify a different operation.
 /// Both ordinary equip and the Skydiver trigger have finished before the
@@ -2811,12 +2904,7 @@ fn aegis_target_in_v1(
         };
         *target == link.object
             && *target_zone_change_count == link.zone_change_count
-            && stack_item_in_bounds(state, *targeting_stack_item, None)
-            && !state
-                .engine
-                .event_history
-                .iter()
-                .any(|row| other_target_owner_v1(row, *targeting_stack_item))
+            && unclaimed_ability_target_v1(state, *targeting_stack_item)
     })
 }
 
