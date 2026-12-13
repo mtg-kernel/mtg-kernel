@@ -16480,6 +16480,9 @@ enum R18aReturnV1 {
     /// Mastermind cast with its own flash, which resolves onto the
     /// battlefield under its caster, stays and returns nothing.
     FlashedNecromancy,
+    /// Another Ritual is already on the stack when the Aura is cast.
+    /// The opponent counters it while the Aura trigger waits.
+    RitualBelowNecromancy,
     /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77,
     /// finding 3): in round 16a's counter window only. As `Reanimate`, with
     /// the other player's Bloodletter of Aclazotz on its battlefield during
@@ -21935,6 +21938,7 @@ fn r15l_removal_v1(
             if matches!(
                 how,
                 R18aReturnV1::AnsweredNecromancy(_)
+                    | R18aReturnV1::RitualBelowNecromancy
                     | R18aReturnV1::FlashedNecromancy
                     | R18aReturnV1::BloodletterReanimate
                     | R18aReturnV1::CommandeeredGrave
@@ -22120,6 +22124,7 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
@@ -22258,6 +22263,7 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         R18aReturnV1::Necromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate => remover.opponent(),
         R18aReturnV1::ShallowGrave
@@ -22304,12 +22310,25 @@ fn r18a_returner_v1(
             cast_v1(game, necromancy, &[]);
             necromancy
         }
-        R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
+        R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
+        | R18aReturnV1::FlashedNecromancy => {
             let faerie = r18a_graveyard_sprite_v1(game, graveyard);
+            let below = (how == R18aReturnV1::RitualBelowNecromancy).then(|| {
+                let ritual = put(game, remover, "Dark Ritual", Zone::Hand);
+                add_mana_v1(game, remover, &[(ManaColor::B, 1)]);
+                cast_v1(game, ritual, &[]);
+                assert!(
+                    matches!(next_v1(game), Decision::CastSpellOrPass { player, .. }
+                    if player == remover)
+                );
+                assert_eq!(game.stack.last().unwrap().source, ritual);
+                ritual
+            });
             let necromancy = put(game, remover, "Necromancy", Zone::Hand);
             add_mana_v1(game, remover, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
             cast_v1(game, necromancy, &[]);
-            r19c_answer_v1(game, (remover, necromancy), faerie, how);
+            r19c_answer_v1(game, (remover, necromancy), faerie, how, below);
             necromancy
         }
         R18aReturnV1::ShallowGrave => {
@@ -22607,6 +22626,7 @@ fn r19c_answer_v1(
     (remover, necromancy): (PlayerId, ObjectId),
     faerie: ObjectId,
     how: R18aReturnV1,
+    below: Option<ObjectId>,
 ) {
     let answerer = remover.opponent();
     let trigger_waits = |state: &GameState| {
@@ -22642,18 +22662,23 @@ fn r19c_answer_v1(
         game.active_player, answerer,
         "the answering player is the active player, with priority first"
     );
-    let (name, resolved) = if how == R18aReturnV1::FlashedNecromancy {
-        ("Faerie Mastermind", Zone::Battlefield)
-    } else {
-        ("Dark Ritual", Zone::Graveyard)
+    let (name, resolved) = match how {
+        R18aReturnV1::FlashedNecromancy => ("Faerie Mastermind", Zone::Battlefield),
+        R18aReturnV1::RitualBelowNecromancy => ("Counterspell", Zone::Graveyard),
+        _ => ("Dark Ritual", Zone::Graveyard),
     };
     let answer = put(game, answerer, name, Zone::Hand);
-    if how == R18aReturnV1::FlashedNecromancy {
-        add_mana_v1(game, answerer, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    if let Some(ritual) = below {
+        add_mana_v1(game, answerer, &[(ManaColor::U, 2)]);
+        cast_v1(game, answer, &[Target::Object(ritual)]);
     } else {
-        add_mana_v1(game, answerer, &[(ManaColor::B, 1)]);
+        if how == R18aReturnV1::FlashedNecromancy {
+            add_mana_v1(game, answerer, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        } else {
+            add_mana_v1(game, answerer, &[(ManaColor::B, 1)]);
+        }
+        cast_v1(game, answer, &[]);
     }
-    cast_v1(game, answer, &[]);
     run_until_v1(
         game,
         |state, decision| {
@@ -22663,6 +22688,9 @@ fn r19c_answer_v1(
         },
         |_, _| None,
     );
+    if let Some(ritual) = below {
+        assert_eq!(game.objects.get(ritual).zone, Zone::Graveyard);
+    }
     assert_eq!(game.objects.get(answer).controller, answerer);
     assert_eq!(
         game.objects.get(faerie).zone,
@@ -22683,10 +22711,10 @@ fn r19c_answer_rows_v1(
     [from, to]: [usize; 2],
 ) -> [usize; 2] {
     let history = &game.engine.event_history;
-    let name = if how == R18aReturnV1::FlashedNecromancy {
-        "Faerie Mastermind"
-    } else {
-        "Dark Ritual"
+    let name = match how {
+        R18aReturnV1::FlashedNecromancy => "Faerie Mastermind",
+        R18aReturnV1::RitualBelowNecromancy => "Counterspell",
+        _ => "Dark Ritual",
     };
     let casts: Vec<(usize, ObjectId)> = (from + 1..to)
         .filter_map(|at| match history.get(at) {
@@ -22816,6 +22844,7 @@ fn r18a_returned_sprite_rows_v1(
         R18aReturnV1::Necromancy
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy => "Necromancy",
         R18aReturnV1::ShallowGrave | R18aReturnV1::CommandeeredGrave => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
@@ -22898,6 +22927,7 @@ fn r18a_returned_sprite_rows_v1(
         R18aReturnV1::Necromancy
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy => {
             let [entered] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning Necromancy entered once")
@@ -23192,6 +23222,7 @@ fn r15l_removal_rows_v1(
                     removed,
                 ],
                 R18aReturnV1::AnsweredNecromancy(_)
+                | R18aReturnV1::RitualBelowNecromancy
                 | R18aReturnV1::FlashedNecromancy
                 | R18aReturnV1::BloodletterReanimate
                 | R18aReturnV1::CommandeeredGrave
@@ -23556,6 +23587,7 @@ fn r16a_counter_and_removal_v1(
         | R15lRemovalV1::ReturnedSprite(
             R18aReturnV1::Necromancy
             | R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
             | R18aReturnV1::FlashedNecromancy,
         ) => Zone::Battlefield,
         R15lRemovalV1::Force | R15lRemovalV1::Decree | R15lRemovalV1::ReturnedSprite(_) => {
@@ -23589,6 +23621,7 @@ fn r16a_counter_and_removal_v1(
             R18aReturnV1::Necromancy
             | R18aReturnV1::Reanimate
             | R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
             | R18aReturnV1::FlashedNecromancy
             | R18aReturnV1::BloodletterReanimate
             | R18aReturnV1::RetargetedReanimate => {}
@@ -26504,6 +26537,7 @@ fn r19a_returned_edits_v1(
             }
         }
         R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
@@ -27669,6 +27703,29 @@ fn counter_response_verdicts_v1(
                 }
                 // Round 19c: the answer's cast, `SpellCast` and resolution
                 // between the Aura's entry and the Sprite's.
+                R18aReturnV1::RitualBelowNecromancy => {
+                    let [ritual, left] = r19d_spell_rows_v1(
+                        &game,
+                        (opponent, "Dark Ritual"),
+                        [targeted, faerie_entry],
+                    );
+                    let [answer, resolved] =
+                        r19c_answer_rows_v1(&game, (how, actor), [returner_row, faerie_entry]);
+                    assert!(ritual + 1 < returner_cast && answer + 1 < left && left < resolved);
+                    vec![
+                        ritual,
+                        ritual + 1,
+                        returner_cast,
+                        returner_cast + 1,
+                        returner_row,
+                        answer,
+                        answer + 1,
+                        left,
+                        resolved,
+                        faerie_entry,
+                        removed,
+                    ]
+                }
                 R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
                     let [answer_cast, answered] =
                         r19c_answer_rows_v1(&game, (how, actor), [returner_row, faerie_entry]);
@@ -27969,7 +28026,9 @@ fn counter_response_verdicts_v1(
     // and the answered Aura's cleanup departure.
     let answer = match removal {
         R15lRemovalV1::ReturnedSprite(
-            how @ (R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy),
+            how @ (R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
+            | R18aReturnV1::FlashedNecromancy),
         ) => Some(r19c_answer_rows_v1(
             &game,
             (how, actor),
@@ -28159,6 +28218,7 @@ fn counter_response_verdicts_v1(
                     R18aReturnV1::Necromancy
                     | R18aReturnV1::BoltedNecromancy
                     | R18aReturnV1::AnsweredNecromancy(_)
+                    | R18aReturnV1::RitualBelowNecromancy
                     | R18aReturnV1::FlashedNecromancy => {
                         edits.extend([
                             (
@@ -28366,6 +28426,43 @@ fn counter_response_verdicts_v1(
     }
     let mut wrong = Vec::new();
     finished_verdicts_v1(&mut wrong, label, &finished, &edits);
+
+    if removal == R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy) {
+        let [cast, departed] =
+            r19d_spell_rows_v1(&game, (opponent, "Dark Ritual"), [targeted, first]);
+        let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast) else {
+            unreachable!("the answering player's lower Ritual")
+        };
+        let chose = targeted_after_v1(&game, returner_rows()[1], receipt.spell);
+        assert!(chose < answer_rows()[0]);
+        assert!(matches!(
+            history.get(chose),
+            Some(CommittedEvent::Targeted { targeting_controller, target_zone_change_count, .. })
+                if *targeting_controller == actor && *target_zone_change_count == receipt.stack_zone_change_count
+        ));
+        if let Ok(done) = &finished {
+            for (kind, edited) in [
+                ("another lower incarnation", next_incarnation(done, chose)),
+                (
+                    "the lower spell never left",
+                    r9_unrelated_row_v1(done, departed),
+                ),
+                ("the lower cast is missing", r9_unrelated_row_v1(done, cast)),
+            ] {
+                verdict_v1(&mut wrong, &format!("{label}: {kind}"), &edited, true);
+            }
+            let edited = next_incarnation(done, chose);
+            let restored = with_history_row_v1(&edited, chose, |row| {
+                *row = serde_json::to_value(&done.engine.event_history[chose]).unwrap();
+            });
+            verdict_v1(
+                &mut wrong,
+                &format!("{label}: lower target restored"),
+                &restored,
+                false,
+            );
+        }
+    }
 
     // R20e. Check the separate bare cast on an answer to Necromancy and
     // on a response directly above the counter. Leave its publication intact.
@@ -28875,6 +28972,28 @@ fn flat_v9_round19c_eternal_flashed_necromancy_sprite_removes_brainstorm_after_d
         "R19c the opponent's cycled Decree aimed at Dark Ritual, then the actor's Sprite, returned \
          by the opponent's Necromancy after the actor's Faerie Mastermind answered its trigger, \
          countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+#[test]
+fn flat_v9_round20f_eternal_ritual_countered_below_necromancy_after_sprite_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy),
+        ),
+        "R20f a Ritual between the countering Sprite and the answering Aura is countered",
+    );
+}
+
+#[test]
+fn flat_v9_round20f_eternal_ritual_countered_below_necromancy_after_decree_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy),
+        ),
+        "R20f a Ritual between the cycled Decree and the answering Aura is countered",
     );
 }
 
