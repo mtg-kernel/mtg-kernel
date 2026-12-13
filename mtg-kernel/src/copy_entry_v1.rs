@@ -2953,9 +2953,21 @@ fn aegis_attachment_possible_v1(
     let mut current = true;
     let mut found = false;
     let mut upper = before;
-    for at in (start..before).rev() {
+    // A Cauldron form can predate the exile it caused. Read the form
+    // covering the start of the window, but count only later targets.
+    let aimed = |lo: usize, hi: usize| {
+        let lo = lo.max(start);
+        lo < hi && aimed(lo, hi)
+    };
+    for at in (0..before).rev() {
+        if upper <= start {
+            break;
+        }
         let event = &history[at];
         if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
+            if at < start {
+                break;
+            }
             // Cleanup has ended the preceding turn's temporary copy.
             found = found || aimed(at + 1, upper);
             upper = at;
