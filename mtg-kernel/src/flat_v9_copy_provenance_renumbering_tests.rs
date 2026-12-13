@@ -45651,7 +45651,21 @@ fn empty_aegis_capture_v1(
     golem_recipient_v1(&copied, model, false);
     retrieve_exile_with_karn_v1(&mut copied, card);
     check_other_donor_v1(&copied, model, host);
-    disenchant_aegis_v1(&mut copied, actor, aegis);
+    if copied.objects.get(aegis).v4.is_token {
+        let start = copied.engine.event_history.len();
+        let spell = put(&mut copied, actor, "Disenchant", Zone::Hand);
+        add_mana_v1(&mut copied, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut copied, spell, &[Target::Object(aegis)]);
+        settle_choosing_v1(&mut copied, None);
+        assert_ne!(copied.objects.get(aegis).zone, Zone::Battlefield);
+        assert!(copied.engine.event_history[start..]
+            .iter()
+            .any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. }
+                if *object == aegis)));
+    } else {
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+    }
     check_other_donor_v1(&copied, model, host);
 }
 
@@ -45896,6 +45910,156 @@ fn flat_v9_round19bf_eternal_iceberg_sacrifice_cannot_pay_for_swords() {
 #[test]
 fn flat_v9_round19bg_eternal_beseech_payment_cannot_defer_swords_from_hand() {
     iceberg_before_swords_v1(true);
+}
+
+#[derive(Clone, Copy)]
+enum EarlierEquipmentV1 {
+    Greaves,
+    Servo,
+    SolitudeCopy,
+    AegisCopy,
+}
+
+fn later_equipment_v1(form: EarlierEquipmentV1) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let (host, full) = earlier_full_golem_copy_v1(&mut game);
+    let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let saheeli = cast_artificer_v1(&mut game, actor);
+    let equipment = match form {
+        EarlierEquipmentV1::Greaves | EarlierEquipmentV1::Servo => {
+            let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Hand);
+            let solitude = put(&mut game, other, "Solitude", Zone::Hand);
+            let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
+            let servo =
+                crate::card_def::card_id_by_name(crate::eternal_cube_c8b_v1::SERVO_TOKEN).unwrap();
+            let before = token_copies_v1(&game, actor, servo);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+            cast_v1(&mut game, show, &[]);
+            run_until_v1(&mut game, idle_v1, |_, choice| match choice {
+                Decision::ChooseEffectTargets { source, player, .. } if *source == show => {
+                    let chosen = if *player == actor { greaves } else { solitude };
+                    Some(Action::ChooseEffectTarget(Target::Object(chosen)))
+                }
+                Decision::ChooseTargets { spell, .. } if *spell == solitude => {
+                    Some(Action::ChooseTarget(Target::Object(card)))
+                }
+                _ => None,
+            });
+            let mut servos = token_copies_v1(&game, actor, servo)
+                .into_iter()
+                .filter(|id| !before.contains(id));
+            let new = servos.next().expect("the Show and Tell Servo");
+            assert_eq!(servos.next(), None);
+            assert_eq!(game.objects.get(greaves).zone, Zone::Battlefield);
+            if matches!(form, EarlierEquipmentV1::Servo) {
+                new
+            } else {
+                greaves
+            }
+        }
+        EarlierEquipmentV1::SolitudeCopy | EarlierEquipmentV1::AegisCopy => {
+            let real = matches!(form, EarlierEquipmentV1::AegisCopy);
+            let name = if real {
+                "Assimilation Aegis"
+            } else {
+                "Solitude"
+            };
+            let original = put(&mut game, actor, name, Zone::Battlefield);
+            let copy = put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+            cast_v1(&mut game, copy, &[]);
+            run_until_v1(&mut game, idle_v1, |_, choice| match choice {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(original)) =>
+                {
+                    Some(Action::ChooseEffectTarget(Target::Object(original)))
+                }
+                Decision::ChooseTargets { spell, .. } if *spell == copy => {
+                    Some(Action::ChooseTarget(Target::Object(card)))
+                }
+                _ => None,
+            });
+            assert_eq!(game.objects.get(copy).name, name);
+            if real {
+                assert_eq!(
+                    game.objects.get(card).v4.exiled_by,
+                    Some(live_link_v1(&game, copy))
+                );
+                move_aegis_v1(&mut game, copy, host);
+                disenchant_aegis_v1(&mut game, actor, original);
+                let mut copied = reanimated_v1(&game, actor, host).unwrap();
+                golem_recipient_v1(&copied, host, false);
+                assert_relabeled_game_holds_v1("R19bh earlier model", actor, &copied);
+                disenchant_aegis_v1(&mut copied, actor, copy);
+                assert_eq!(copied.objects.get(copy).name, "Phyrexian Metamorph");
+                assert_eq!(copied.objects.get(card).zone, Zone::Battlefield);
+                assert_relabeled_game_holds_v1("R19bh departed model and copy", actor, &copied);
+                return;
+            }
+            copy
+        }
+    };
+    assert_eq!(game.objects.get(card).zone, Zone::Exile);
+    assert!(game.objects.get(card).v4.exiled_by.is_none());
+    let link = live_link_v1(&game, equipment);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let id = game.objects.get(aegis).card_def;
+    assert!(!crate::standard_cards_v1::had_card_def(
+        &game,
+        equipment,
+        link.zone_change_count,
+        id
+    ));
+    add_mana_v1(
+        &mut game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::W, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut game, aegis, &[]);
+    let declined = std::cell::Cell::new(false);
+    run_until_v1(&mut game, idle_v1, |_, choice| match choice {
+        Decision::ChooseTargets {
+            spell,
+            can_finish: true,
+            ..
+        } if *spell == aegis => {
+            assert!(!declined.replace(true));
+            Some(Action::FinishEffectSelection)
+        }
+        _ => None,
+    });
+    assert!(declined.get());
+    saheeli_copy_v1(&mut game, saheeli, equipment, aegis);
+    assert_eq!(live_link_v1(&game, equipment), link);
+    assert!(crate::standard_cards_v1::had_card_def(
+        &game,
+        equipment,
+        link.zone_change_count,
+        id
+    ));
+    empty_aegis_capture_v1(&mut game, host, full, equipment, card);
+}
+
+#[test]
+fn flat_v9_round19bh_eternal_greaves_became_an_aegis_after_solitude() {
+    later_equipment_v1(EarlierEquipmentV1::Greaves);
+}
+
+#[test]
+fn flat_v9_round19bh_eternal_servo_became_an_aegis_after_solitude() {
+    later_equipment_v1(EarlierEquipmentV1::Servo);
+}
+
+#[test]
+fn flat_v9_round19bh_eternal_cast_metamorph_had_no_earlier_aegis() {
+    later_equipment_v1(EarlierEquipmentV1::SolitudeCopy);
+}
+
+#[test]
+fn flat_v9_round19bh_eternal_cast_metamorph_had_an_earlier_aegis() {
+    later_equipment_v1(EarlierEquipmentV1::AegisCopy);
 }
 
 #[derive(Clone, Copy)]
