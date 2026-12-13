@@ -2869,6 +2869,7 @@ fn woodland_form_possible_v1(
     face: u8,
     since: usize,
     at: usize,
+    saheeli_controller: Option<PlayerId>,
 ) -> bool {
     use crate::card_def::CardType;
     let Some(def) = CARD_DEFS.get(usize::from(copied)) else {
@@ -2886,7 +2887,8 @@ fn woodland_form_possible_v1(
     {
         return false;
     }
-    let Some(start) = woodland_model_start_v1(state, host, copied, since, at) else {
+    let Some(start) = woodland_model_start_v1(state, host, copied, since, at, saheeli_controller)
+    else {
         return false;
     };
     face == 0
@@ -2920,7 +2922,7 @@ fn expired_woodland_form_v1(
         return false;
     }
     let (turn_start, _) = turn_window_containing(state, at);
-    woodland_form_possible_v1(state, host, copied, face, since.max(turn_start), at)
+    woodland_form_possible_v1(state, host, copied, face, since.max(turn_start), at, None)
 }
 
 /// A Woodland copy lives through the end step. Before cleanup only a
@@ -3007,7 +3009,15 @@ fn woodland_over_saheeli_v1(
             return false;
         }
         return woodland_lifetime_matches_v1(state, host, applied)
-            && woodland_form_possible_v1(state, host, copied, face, applied + 1, at);
+            && woodland_form_possible_v1(
+                state,
+                host,
+                copied,
+                face,
+                applied + 1,
+                at,
+                Some(source.controller),
+            );
     }
     false
 }
@@ -3186,9 +3196,60 @@ fn woodland_aegis_start_v1(
     end: usize,
 ) -> Option<usize> {
     let aegis = card_id_by_name("Assimilation Aegis")?;
-    woodland_model_start_v1(state, source, aegis, applied + 1, end)
+    woodland_model_start_v1(state, source, aegis, applied + 1, end, None)
 }
 
+fn temporary_control_of_v1(
+    installation: &crate::effect::temporary_control_v1::authority::InstallationV1,
+    host: ObjectLinkV4,
+) -> bool {
+    matches!(installation.target, crate::state::StackTargetContractV4::Object {
+        object, zone_change_count, .. } if object == host.object
+            && zone_change_count == host.zone_change_count)
+}
+
+// Saheeli had to control the artifact as her ability resolved. An undated
+// Jewel or Talisman name can itself come from the Woodland activation.
+// Keep her seat until a transfer could intervene in this window. Only
+// combat can trigger the Jewel, and the Talisman costs a tap.
+fn woodland_transfer_possible_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    start: usize,
+    end: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    history[start..end]
+        .iter()
+        .enumerate()
+        .any(|(offset, row)| match row {
+            CommittedEvent::Tap { object } => {
+                *object == host.object && link_had_name(state, host, "Wishclaw Talisman")
+            }
+            CommittedEvent::BeginningOfCombat { .. } | CommittedEvent::DeclaredAttacker { .. } => {
+                link_had_name(state, host, "Coveted Jewel")
+            }
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                ..
+            } => {
+                *target == host.object
+                    && *target_zone_change_count == host.zone_change_count
+                    && bloodletter_transfer_possible_v1(state, host, start + offset)
+            }
+            CommittedEvent::TemporaryControlInstalledV1 { installation } => {
+                temporary_control_of_v1(installation, host)
+            }
+            CommittedEvent::TemporaryControlExpiredV1 {
+                installation_history_index,
+                ..
+            } => matches!(history.get(*installation_history_index),
+                Some(CommittedEvent::TemporaryControlInstalledV1 { installation })
+                    if temporary_control_of_v1(installation, host)),
+            _ => false,
+        })
+}
 /// The Woodland target need not be published. A different physical card
 /// must have been in its owner's graveyard while that player could have
 /// activated this Woodland. A change of control after activation is fine.
@@ -3198,14 +3259,18 @@ fn woodland_model_start_v1(
     definition: u16,
     start: usize,
     end: usize,
+    saheeli_controller: Option<PlayerId>,
 ) -> Option<usize> {
     let window = state.engine.event_history.get_range_v2(start..end)?;
     let untracked = untracked_transfer_possible_v1(state, source);
+    let fixed = saheeli_controller
+        .filter(|_| untracked && !woodland_transfer_possible_v1(state, source, start, end));
     state
         .objects
         .iter()
         .filter_map(|(object, live)| {
             if object == source.object
+                || fixed.is_some_and(|player| player != live.owner)
                 || live.v4.is_token
                 || live.spell_copy_origin.is_some()
                 || !incarnation_had_card_def_v1(state, object, live.zone_change_count, definition)
@@ -3661,7 +3726,7 @@ fn aegis_model_at_entry_v1(
             return false;
         }
         let (turn_start, _) = turn_window_containing(state, entered);
-        woodland_model_start_v1(state, link, aegis, since.max(turn_start), entered).is_some()
+        woodland_model_start_v1(state, link, aegis, since.max(turn_start), entered, None).is_some()
     };
     let mut initial = noncast_entry_link(state, link, entered).map(|copy| copy.copied.card_def);
     let mut saheeli = false;
@@ -8463,16 +8528,10 @@ fn controller_before_history_v1(
     } else if bloodletter_transfer_possible_v1(state, host, before.saturating_sub(1)) {
         return None;
     }
-    use crate::effect::temporary_control_v1::authority::InstallationV1;
-    let temporary = |installation: &InstallationV1| {
-        matches!(installation.target, crate::state::StackTargetContractV4::Object {
-            object, zone_change_count, .. } if object == host.object
-                && zone_change_count == host.zone_change_count)
-    };
     for row in history.get_range_v2(before..)?.iter() {
         match row {
             CommittedEvent::TemporaryControlInstalledV1 { installation }
-                if temporary(installation) =>
+                if temporary_control_of_v1(installation, host) =>
             {
                 return Some(installation.previous_controller)
             }
@@ -8483,7 +8542,7 @@ fn controller_before_history_v1(
                 if let Some(CommittedEvent::TemporaryControlInstalledV1 { installation }) =
                     history.get(*installation_history_index)
                 {
-                    if temporary(installation) {
+                    if temporary_control_of_v1(installation, host) {
                         return Some(installation.controller);
                     }
                 }
