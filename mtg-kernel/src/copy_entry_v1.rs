@@ -7021,9 +7021,25 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
                 _ => None,
             });
         match first {
-            // A retarget or republication of a spell already published:
-            // its controller then need not be the first one.
-            Some((published, _)) if published < i => true,
+            // Control can change before a retarget. The writer logs that
+            // announcement's object targets together, followed by its crime
+            // if any. Do not borrow a later announcement's controller.
+            Some((published, _)) if published < i => {
+                for event in &history[i + 1..at] {
+                    match event {
+                        CommittedEvent::Targeted {
+                            targeting_stack_item,
+                            ..
+                        } if *targeting_stack_item == identity => continue,
+                        CommittedEvent::CrimeCommitted {
+                            player,
+                            targeting_stack_item,
+                        } if *targeting_stack_item == identity => return *player == controller,
+                        _ => break,
+                    }
+                }
+                true
+            }
             // Its initial announcement: the spell's first publication and
             // any crime of that targeting between name the row's controller.
             Some((published, caster)) => {
@@ -7048,6 +7064,9 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
             targeting_controller,
         }) if *target == spell => {
             *target_zone_change_count == generation
+                && targeting_stack_item.0 > 0
+                && targeting_stack_item.0 <= state.engine.next_stack_item_id
+                && *targeting_stack_item != receipt.stack_item_id
                 && announced(i, *targeting_stack_item, *targeting_controller)
         }
         _ => true,
