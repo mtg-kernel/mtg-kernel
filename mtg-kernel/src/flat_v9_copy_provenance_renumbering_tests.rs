@@ -49860,6 +49860,7 @@ enum WoodlandFollowV1 {
     Capture,
     EndStep,
     Renew,
+    GiveAway,
 }
 
 /// The graveyard model is never a target in the public journal. Its owner
@@ -49868,7 +49869,16 @@ fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = put(&mut game, actor, original, Zone::Battlefield);
+    let host = if follow == WoodlandFollowV1::GiveAway {
+        // Enter with actual wish counters before taking either copy effect.
+        let talisman = put(&mut game, actor, original, Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut game, talisman, &[]);
+        settle_choosing_v1(&mut game, None);
+        talisman
+    } else {
+        put(&mut game, actor, original, Zone::Battlefield)
+    };
     let link = live_link_v1(&game, host);
     let underlying = game.objects.get(host).card_def;
     let land = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
@@ -49899,9 +49909,28 @@ fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
         .woodland_copies
         .contains(&link));
 
+    if matches!(name, "Coveted Jewel" | "Wishclaw Talisman") {
+        assert!(!crate::graveyard_order_v1::enabled(&game));
+        assert_eq!(game.objects.get(host).controller, actor);
+        assert!(crate::standard_cards_v1::had_card_def(
+            &game,
+            host,
+            link.zone_change_count,
+            shown.card_def
+        ));
+    }
     let copied = reanimated_v1(&game, actor, host).and_then(|mut s| {
         match follow {
             WoodlandFollowV1::Capture => {}
+            WoodlandFollowV1::GiveAway => {
+                let find = put(&mut s, actor, "Dark Ritual", Zone::Library);
+                add_mana_v1(&mut s, actor, &[(ManaColor::C, 1)]);
+                activate_v1(&mut s, host, 0, &[]);
+                settle_choosing_v1(&mut s, Some(find));
+                assert_eq!(s.objects.get(find).zone, Zone::Hand);
+                assert_eq!(s.objects.get(host).controller, actor.opponent());
+                assert_eq!(live_link_v1(&s, host), link);
+            }
             WoodlandFollowV1::EndStep => {
                 run_until_v1(
                     &mut s,
@@ -50046,6 +50075,25 @@ fn flat_v9_round19bp_eternal_woodland_is_still_due_to_expire_at_the_end_step() {
 #[test]
 fn flat_v9_round19bp_eternal_stage_renews_woodland_after_the_capture() {
     woodland_capture_v1("Mind Stone", "Thespian's Stage", WoodlandFollowV1::Renew);
+}
+
+#[test]
+fn flat_v9_round19bt_eternal_a_jewel_cannot_supply_its_own_transfer() {
+    woodland_capture_v1("Mind Stone", "Coveted Jewel", WoodlandFollowV1::Capture);
+}
+
+#[test]
+fn flat_v9_round19bt_eternal_a_talisman_cannot_supply_its_own_transfer() {
+    woodland_capture_v1("Mind Stone", "Wishclaw Talisman", WoodlandFollowV1::Capture);
+}
+
+#[test]
+fn flat_v9_round19bt_eternal_a_later_talisman_transfer_preserves_the_choice() {
+    woodland_capture_v1(
+        "Wishclaw Talisman",
+        "Wishclaw Talisman",
+        WoodlandFollowV1::GiveAway,
+    );
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
