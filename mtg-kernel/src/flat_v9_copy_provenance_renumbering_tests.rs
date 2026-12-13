@@ -29172,36 +29172,113 @@ fn flat_v9_round16c_eternal_battlefield_metamorph_prototype() {
     metamorph_prototype_markers_v1(false);
 }
 
+fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> ObjectId {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    base.engine
+        .event_history
+        .iter()
+        .find_map(|event| {
+            let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                return None;
+            };
+            match journal.as_ref() {
+                JournalV1::MetamorphCopied { entrant, copy, .. } if copy.copied.source == first => {
+                    assert_eq!(
+                        copy.values.as_ref().is_some_and(|v| v.prototyped),
+                        prototype
+                    );
+                    Some(entrant.source)
+                }
+                _ => None,
+            }
+        })
+        .expect("the Metamorph receipt")
+}
+
+#[test]
+fn flat_v9_round17e_eternal_saheeli_saves_each_copy_layer() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, second) = r12a_golem_copies_v1(actor, prototype);
+        let base = copy.expect("Metamorph copied the first paid Golem");
+        let recipient = golem_recipient_v1(&base, first, prototype);
+        for (role, id) in [
+            ("receiver", recipient),
+            ("donor", first),
+            ("unselected", second),
+        ] {
+            let mut game = base.clone();
+            let host = live_link_v1(&game, id);
+            let original = game.objects.get(id).card_def;
+            cover_with_stone_v1(&mut game, actor, id);
+            let stone = game.objects.get(id).card_def;
+            assert_ne!(stone, original);
+            let label = format!("R17e {role} prototype={prototype}");
+            verdict_v1(&mut wrong, &label, &game, false);
+            let et = game.eternal_v1.as_ref().unwrap();
+            let slot = et
+                .c8b
+                .saheeli_copies
+                .iter()
+                .position(|s| s.host == host)
+                .unwrap();
+            let saved = &et.c8b.saheeli_copies[slot];
+            assert_eq!((saved.card_def, saved.face_index), (original, 0));
+            assert_eq!(et.pf2c.saheeli_prev_prototyped.contains(&host), prototype);
+            let mut altered = game.clone();
+            for field in ["definition", "face", "modifiers", "prototype"] {
+                let et = altered.eternal_v1.as_mut().unwrap();
+                let row = &mut et.c8b.saheeli_copies[slot];
+                match field {
+                    "definition" => row.card_def = stone,
+                    "face" => row.face_index = 1,
+                    "modifiers" => {
+                        let mods = row.prev_mods.get_or_insert_default();
+                        mods.added_vigilance = !mods.added_vigilance;
+                    }
+                    "prototype" if prototype => {
+                        et.pf2c.saheeli_prev_prototyped.retain(|&link| link != host)
+                    }
+                    "prototype" => et.pf2c.saheeli_prev_prototyped.push(host),
+                    _ => unreachable!(),
+                }
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} changed {field}"),
+                    &altered,
+                    true,
+                );
+                altered.clone_from(&game);
+            }
+            verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+            b21_verdict_v1(&mut wrong, &label, || {
+                assert_relabeled_game_holds_v1(&label, actor, &game)
+            });
+            let turn = game.turn;
+            run_until_v1(
+                &mut game,
+                |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                |_, _| None,
+            );
+            assert_eq!(live_link_v1(&game, id), host);
+            assert_eq!(game.objects.get(id).card_def, original);
+            assert_eq!(is_prototyped_permanent(&game, id), prototype);
+            verdict_v1(&mut wrong, &format!("{label} cleaned"), &game, false);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 fn metamorph_prototype_markers_v1(phase: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
     for prototype in [false, true] {
         let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
         let base = copy.expect("Metamorph copied the first paid Golem");
-        let recipient = base
-            .engine
-            .event_history
-            .iter()
-            .find_map(|event| {
-                let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
-                    return None;
-                };
-                match journal.as_ref() {
-                    JournalV1::MetamorphCopied { entrant, copy, .. }
-                        if copy.copied.source == first =>
-                    {
-                        assert_eq!(
-                            copy.values.as_ref().is_some_and(|v| v.prototyped),
-                            prototype
-                        );
-                        Some(entrant.source)
-                    }
-                    _ => None,
-                }
-            })
-            .expect("the Metamorph receipt");
+        let recipient = golem_recipient_v1(&base, first, prototype);
         let link = live_link_v1(&base, recipient);
         assert_eq!(is_prototyped_permanent(&base, recipient), prototype);
         for overlay in [false, true] {
