@@ -47861,6 +47861,131 @@ fn flat_v9_round19as_eternal_ballista_over_swords_after_show_and_tell() {
     unrelated_swords_v1(SwordsAimV1::Show);
 }
 
+fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
+    let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let elf = put(&mut game, other, "Llanowar Elves", Zone::Battlefield);
+    let vial = put(&mut game, actor, "Aether Vial", Zone::Battlefield);
+    game.objects.get_mut(vial).counters.charge = 5;
+    let solitude = put(&mut game, actor, "Solitude", Zone::Hand);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let start = game.engine.event_history.len();
+    let mystic = if stoneforge {
+        let mystic = put(&mut game, actor, "Stoneforge Mystic", Zone::Battlefield);
+        add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+        activate_v1(&mut game, mystic, 0, &[]);
+        Some(mystic)
+    } else {
+        add_mana_v1(
+            &mut game,
+            actor,
+            &[(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 1)],
+        );
+        cast_v1(&mut game, aegis, &[]);
+        None
+    };
+    let selected = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut game,
+        |s, d| {
+            selected.get()
+                && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && if chose {
+                    s.stack.last().is_some_and(|item| item.source == aegis)
+                } else {
+                    s.stack.is_empty()
+                }
+        },
+        |_, d| match d {
+            Decision::ChooseEffectTargets { source, .. } if Some(*source) == mystic => {
+                Some(Action::ChooseEffectTarget(Target::Object(aegis)))
+            }
+            Decision::ChooseTargets {
+                spell,
+                can_finish: true,
+                ..
+            } if *spell == aegis => {
+                assert!(!selected.replace(true));
+                Some(if chose {
+                    Action::ChooseTarget(Target::Object(golem))
+                } else {
+                    Action::FinishEffectSelection
+                })
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(golem).zone, Zone::Battlefield);
+    let taken = if chose { elf } else { golem };
+    activate_v1(&mut game, vial, 0, &[]);
+    run_until_v1(&mut game, idle_v1, |_, d| match d {
+        Decision::ChooseEffectTargets { source, .. } if *source == vial => {
+            Some(Action::ChooseEffectTarget(Target::Object(solitude)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == solitude => {
+            Some(Action::ChooseTarget(Target::Object(taken)))
+        }
+        _ => None,
+    });
+    let mut rows = game.engine.event_history[start..].iter();
+    let origin = if stoneforge { Zone::Hand } else { Zone::Stack };
+    assert!(rows.any(|row| matches!(row,
+        CommittedEvent::ZoneChange { object, from, to: Zone::Battlefield, .. }
+            if *object == aegis && *from == origin
+    )));
+    if chose {
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::Targeted { target, .. } if *target == golem
+        )));
+    }
+    assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+    assert!(rows.any(|row| matches!(row,
+        CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Battlefield, .. }
+            if *object == solitude
+    )));
+    assert!(rows.any(|row| matches!(row,
+        CommittedEvent::Targeted { target, .. } if *target == taken
+    )));
+    assert_eq!(game.objects.get(taken).zone, Zone::Exile);
+    assert!(game.objects.get(taken).v4.exiled_by.is_none());
+    if !chose {
+        empty_aegis_capture_v1(&mut game, host, model, aegis, golem);
+        return;
+    }
+    assert_eq!(
+        game.objects.get(golem).v4.exiled_by,
+        Some(live_link_v1(&game, aegis))
+    );
+    move_aegis_v1(&mut game, aegis, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    golem_recipient_v1(&copied, host, false);
+    assert_relabeled_game_holds_v1("R19cj Aegis below Vial", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_eq!(copied.objects.get(golem).zone, Zone::Battlefield);
+    assert_eq!(copied.objects.get(elf).zone, Zone::Exile);
+    let restored = r12a_round_trip_v1(&copied);
+    assert_eq!(copied.state_hash(), restored.state_hash());
+    assert_relabeled_game_holds_v1("R19cj returned", actor, &restored);
+}
+
+#[test]
+fn flat_v9_round19cj_eternal_cast_aegis_cannot_claim_the_later_vial_aim() {
+    vial_after_aegis_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round19cj_eternal_stoneforge_aegis_cannot_claim_the_later_vial_aim() {
+    vial_after_aegis_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round19cj_eternal_real_aim_survives_vial_delivery_above_it() {
+    vial_after_aegis_v1(false, true);
+}
+
 /// Solitude is already waiting when Stoneforge puts the Aegis into play.
 /// Its target is chosen after the Aegis trigger has finished.
 fn solitude_below_stoneforge_v1(borrow_golem: bool) {
