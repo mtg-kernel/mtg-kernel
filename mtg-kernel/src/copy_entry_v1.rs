@@ -2889,21 +2889,32 @@ fn matching_exile_record_v1(
         }
 }
 
-/// A nonattachment form ends the borrow. Cleanup can restore the
-/// Equipment, but only a later attachment can establish another borrow.
-/// Read the direct applications on the Equipment, never the model proof
-/// that could lead back through this same borrow.
-fn aegis_attachment_start_v1(
+/// Search disjoint intervals for a possible attachment. Greaves can keep
+/// an earlier borrow, but equipping while showing Greaves cannot start
+/// one. A nonattachment form ends all earlier borrows. Read only direct
+/// applications here, since the model proof could revisit the borrow.
+fn aegis_attachment_possible_v1(
     state: &GameState,
     link: ObjectLinkV4,
     start: usize,
     before: usize,
-) -> Option<usize> {
+    aimed: impl Fn(usize, usize) -> bool,
+) -> bool {
+    let history = &state.engine.event_history;
+    if start > before || before > history.len() {
+        return false;
+    }
     let mut current = true;
+    let mut found = false;
+    let mut upper = before;
     for at in (start..before).rev() {
-        let event = state.engine.event_history.get(at)?;
+        let event = &history[at];
         if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
+            // Cleanup has ended the preceding turn's temporary copy.
+            found = found || aimed(at + 1, upper);
+            upper = at;
             current = false;
+            continue;
         }
         let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
             continue;
@@ -2922,10 +2933,12 @@ fn aegis_attachment_start_v1(
             continue;
         }
         if !saheeli_application_direct_v1(state, at, *source, *stack_item, *host, *model, values) {
-            return None;
+            return false;
         }
         // Lion Sash can stay attached despite being printed as a creature.
-        let def = CARD_DEFS.get(usize::from(values.card_def))?;
+        let Some(def) = CARD_DEFS.get(usize::from(values.card_def)) else {
+            return false;
+        };
         let can_stay = |face| {
             let subtypes = def.subtypes_for_face(face);
             def.equipment.is_some()
@@ -2936,23 +2949,29 @@ fn aegis_attachment_start_v1(
                 || crate::standard_cards_v1::is_aura(def)
         };
         if current {
-            let face = face_after_transforms_between(
+            let Some(face) = face_after_transforms_between(
                 state,
                 link.object,
                 values.face_index,
                 at + 1,
                 before,
-            )?;
+            ) else {
+                return false;
+            };
             if !can_stay(face) {
-                return None;
+                return false;
             }
             current = false;
         }
         if !can_stay(values.face_index) {
-            return Some(at + 1);
+            return found;
         }
+        if def.name == "Assimilation Aegis" {
+            found = found || aimed(at + 1, upper);
+        }
+        upper = at;
     }
-    Some(start)
+    found || aimed(start, upper)
 }
 
 /// A surviving attachment elsewhere can rule out a borrow only if its
@@ -3496,20 +3515,28 @@ fn aegis_borrow_at_v1(
                         return false;
                     }
                 }
-                let Some(earliest) = aegis_attachment_start_v1(state, link, start, at) else {
-                    return false;
-                };
-                if equipped.is_some_and(|offset| start + offset >= earliest) {
-                    return true;
-                }
-                // A kicked Skydiver attaches the targeted Equipment to
-                // itself. This choice never targets the host.
-                skydiver()
-                    && aegis_target_in_v1(state, window, link).is_some_and(|offset| {
-                        start + offset >= earliest
-                            && zone_and_zcc_before(state, donor.object, start + offset)
+                aegis_attachment_possible_v1(state, link, start, at, |lo, hi| {
+                    let hi = hi.min(end);
+                    if lo >= hi {
+                        return false;
+                    }
+                    // Reuse the last equip candidate when it lies in this
+                    // interval. An anonymous later aim cannot mask an older one.
+                    if let Some(last) = equipped.map(|offset| start + offset) {
+                        if last >= lo
+                            && (last < hi
+                                || aegis_target_in_v1(state, &history[lo..hi], donor).is_some())
+                        {
+                            return true;
+                        }
+                    }
+                    // A kicked Skydiver targets the Equipment, not the host.
+                    skydiver()
+                        && aegis_target_in_v1(state, &history[lo..hi], link).is_some_and(|offset| {
+                            zone_and_zcc_before(state, donor.object, lo + offset)
                                 == Some((Zone::Battlefield, donor.zone_change_count))
-                    })
+                        })
+                })
             })
         };
         // The return link can outlast the card's stay in exile. While
