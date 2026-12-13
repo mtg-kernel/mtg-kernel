@@ -10640,6 +10640,15 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
 /// (rulings 2365-2376, review of bc55c9bc2, findings 5 and 6): read for a
 /// departure aimed at an unread target (`spell_takers_v1`), which adds a
 /// possible controller only when such a spell could have resolved.
+///
+/// Round 32a (rulings 3212-3227, review of 973fa2c76, finding 1): a
+/// concealed publication (`PublicIdentityV1::Concealed`) is affirmative
+/// evidence, not absent evidence: it is published exactly when the cast
+/// spell is face down (`cast_identity_v1::publish`), and a face-down spell
+/// is no Commandeer, which has no face-down cast, so it takes nothing. Only
+/// a missing object or a publication that fails its check leaves the
+/// printing unread, as round 31a reads a retarget's writer
+/// (`uncollected_writer_exit_v1`).
 fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at: usize) -> bool {
     let commandeer = card_id_by_name("Commandeer");
     state
@@ -10654,17 +10663,20 @@ fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at
             CommittedEvent::PublishedCastIdentityV1 { receipt }
                 if receipt.stack_item_id == identity =>
             {
-                state
+                let printing = state
                     .objects
                     .try_get(receipt.spell)
+                    .ok_or(())
                     .and_then(|card| {
                         crate::cast_identity_v1::checked_printing(
                             state, position, receipt, card.owner,
                         )
-                        .ok()
-                        .flatten()
-                    })
-                    .is_none_or(|printing| Some(printing) == commandeer)
+                    });
+                match printing {
+                    Ok(Some(printing)) => Some(printing) == commandeer,
+                    Ok(None) => false,
+                    Err(()) => true,
+                }
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 stack_item_id,
@@ -12969,14 +12981,20 @@ struct TakenSpellV1 {
 /// that row names the parent itself or its run's crime is another player's
 /// or a copy's. Round 31c (rulings 3062-3075, review of 06fad1f02, finding
 /// 3): or when that row, not the parent's announcement, breaks the retarget
-/// contract (`retarget_bound_v1`) before the creation.
+/// contract (`retarget_bound_v1`) before the creation. Round 32f (rulings
+/// 3212-3227, review of 973fa2c76, finding 6): or when that row is a
+/// physical parent's announcement that is not the run just before its
+/// publication under its caster, naming a spell alive on the stack where it
+/// was written.
 fn copy_parent_aim_v1(
     state: &GameState,
     origin: crate::state::SpellCopyOriginV4,
     created: usize,
 ) -> Option<(ObjectId, u32)> {
     let history = &state.engine.event_history;
-    let (made, parent) = history
+    // The parent's publication or creation, its identity, and a physical
+    // parent's caster as its receipt records it.
+    let (made, parent, caster) = history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
             EventKindV1::SpellCopyCreatedV1,
@@ -12988,7 +13006,7 @@ fn copy_parent_aim_v1(
                     && receipt.spell == origin.parent
                     && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
             {
-                Some((position, receipt.stack_item_id))
+                Some((position, receipt.stack_item_id, Some(receipt.controller)))
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
@@ -12999,7 +13017,7 @@ fn copy_parent_aim_v1(
                 && zone_and_zcc_before(state, *copy, position + 1)
                     == Some((Zone::Stack, origin.parent_stack_zone_change_count)) =>
             {
-                Some((position, *stack_item_id))
+                Some((position, *stack_item_id, None))
             }
             _ => None,
         })
@@ -13061,6 +13079,25 @@ fn copy_parent_aim_v1(
         }) if *targeting_stack_item == parent => Some(*player),
         _ => None,
     };
+    // Round 32f (rulings 3212-3227, review of 973fa2c76, finding 6): a
+    // physical parent's announcement, however early, before the window
+    // where the copy is read included, is checked against its own receipt:
+    // the run just before its publication (`engine::log_final_targeting_events`,
+    // then `cast_identity_v1::publish`), under its caster, naming a spell
+    // alive on the stack where it was written (`stack_incarnation_live_v1`),
+    // as a collected cast's is. An aim impossible when it was chosen is no
+    // contract to keep. One that became illegal later still is, and its
+    // liveness at the copy's creation is not required. Only that one row is
+    // read: a later retarget is bound above, and a copied parent's first run
+    // as before.
+    if !origin.parent_was_copy
+        && announced
+        && (row + 1 + usize::from(crime.is_some()) != made
+            || caster != Some(controller)
+            || !stack_incarnation_live_v1(state, aim, row))
+    {
+        return None;
+    }
     (aim.0 != origin.parent
         && crime.is_none_or(|player| !origin.parent_was_copy && player == controller))
     .then_some(aim)
@@ -13720,6 +13757,26 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   before anything else is cast, copied or leaves the stack, under its
 ///   copier, as a collected copy has; only a copy with no such row before
 ///   `before`, its writer stopped, may lack it.
+/// - Round 32a (rulings 3212-3227, review of 973fa2c76, finding 1): a
+///   concealed publication is affirmative evidence of a face-down spell,
+///   never a Commandeer, in an unread target's pass too
+///   (`control_taker_identity_before_v1`).
+/// - Round 32b-d (findings 2 to 4): no row of such a copy names the copy
+///   itself, its announcement included, and no crime names it, as no copy
+///   commits one. Each copy's own incarnation, a collected copy's and such
+///   a copy's, is followed to its own move or cessation (`observed`), under
+///   a player that could control it there, and each spell alive on the
+///   stack such a copy's row names is read as a collected copy's is. A
+///   copy's row imputes no crime, and a cessation with no retained arena
+///   object no controller.
+/// - Round 32e (finding 5): one resolving writer, one actual retarget: no
+///   two retarget rows read here, a collected spell's, a spell observer's,
+///   such a copy's or a read taker's, share one writer's departure, nor both
+///   lie inside a resolution the history ends in (`exits`).
+/// - Round 32f (finding 6): a physical parent's announcement, however
+///   early, gives a copy a kept contract only when it was possible as
+///   written: the run just before its publication, under its caster,
+///   naming a spell alive there (`copy_parent_aim_v1`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -14115,8 +14172,12 @@ fn spell_takers_v1(
     // a row that no writer's departure follows, is refused here. A row whose
     // writer leaves at a collected spell's departure is bound to that writer
     // below (`later`): the retargeted incarnation, the row, that departure
-    // and the row's player.
-    let mut later: Vec<((ObjectId, u32), usize, usize, PlayerId)> = Vec::new();
+    // and the row's player. Round 32e (rulings 3212-3227, review of
+    // 973fa2c76, finding 5): every bound row, its departure None when the
+    // history ends inside its writer's resolution, so that no two rows share
+    // one (`exits`, below).
+    #[allow(clippy::type_complexity)]
+    let mut later: Vec<((ObjectId, u32), usize, Option<usize>, PlayerId)> = Vec::new();
     for i in cast_at + 2..before {
         match history.get(i) {
             // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6):
@@ -14144,6 +14205,16 @@ fn spell_takers_v1(
                     if identity != *targeting_stack_item {
                         continue;
                     }
+                    // Round 32b (rulings 3212-3227, review of 973fa2c76,
+                    // finding 2): no row names its own copy, its
+                    // announcement included: the copy's writer chooses its
+                    // targets before the copy is on the stack, and a
+                    // retarget never names the spell it changes
+                    // (`engine::retarget_spell_targets_v1`), as no collected
+                    // spell's row does (round 25c).
+                    if aim.0 == incarnation.0 {
+                        return None;
+                    }
                     let announcement = created < i
                         && !(created + 1..i).any(|at| {
                             stack_changing_v1(history.get(at))
@@ -14159,12 +14230,35 @@ fn spell_takers_v1(
                         if !(parent_aim == Some(aim) || stack_incarnation_live_v1(state, aim, i)) {
                             return None;
                         }
-                    } else if let Some(exit) =
-                        retarget_bound_v1(state, incarnation, identity, i, before)?
-                    {
+                    } else {
+                        let exit = retarget_bound_v1(state, incarnation, identity, i, before)?;
                         later.push((incarnation, i, exit, *targeting_controller));
                     }
                 }
+                // Round 32d (finding 4): each spell alive on the stack such a
+                // row names is read as a collected copy's is (`observed`,
+                // round 29b); a kept contract naming one gone is not read
+                // so. The copy logs no crime, so its row is no evidence of
+                // that spell's controller (`unread_controllers` reads only
+                // `writers`' runs so).
+                if stack_incarnation_live_v1(state, aim, i) && !observed.contains(&aim) {
+                    observed.push(aim);
+                }
+            }
+            // Round 32c (finding 3): no copy commits a crime: the writer
+            // logs one only for a cast (`engine::log_final_targeting_events`,
+            // `!item.is_copy`, the one caller of `event::log_crime`). A crime
+            // naming the identity of a copy of such a printing is no
+            // writer's, wherever it stands, as a collected copy's is not
+            // (round 25c).
+            Some(CommittedEvent::CrimeCommitted {
+                targeting_stack_item,
+                ..
+            }) if spell_copies
+                .iter()
+                .any(|(_, identity, ..)| identity == targeting_stack_item) =>
+            {
+                return None;
             }
             Some(CommittedEvent::Targeted {
                 target,
@@ -14203,11 +14297,14 @@ fn spell_takers_v1(
                     }
                     // Round 31b,c: a run after its publication, a retarget.
                     if published < i {
-                        if let Some(exit) =
-                            retarget_bound_v1(state, incarnation, *targeting_stack_item, i, before)?
-                        {
-                            later.push((incarnation, i, exit, *targeting_controller));
-                        }
+                        let exit = retarget_bound_v1(
+                            state,
+                            incarnation,
+                            *targeting_stack_item,
+                            i,
+                            before,
+                        )?;
+                        later.push((incarnation, i, exit, *targeting_controller));
                     }
                 }
                 let aim = (*target, *target_zone_change_count);
@@ -14767,15 +14864,27 @@ fn spell_takers_v1(
     // each collected cast's own incarnation, and each spell observer's, so
     // that one nothing reads or names is followed to its own departure as
     // well, under a player that could control it then: its caster, unless a
-    // Commandeer's resolution passed it, which a row naming it shows. A
-    // copy's cessation records no controller; the aimed spell is read below.
+    // Commandeer's resolution passed it, which a row naming it shows. The
+    // aimed spell is read below.
+    //
+    // Round 32d (rulings 3212-3227, review of 973fa2c76, finding 4): and
+    // each copy's own incarnation, a collected copy's and each copy of a
+    // printing whose every cast names one spell (`spell_copies`), followed
+    // from its creation under its copier to its own move or cessation. Its
+    // cessation is under its arena object's controller when that object is
+    // still the ceased copy, which must be possible there; with no such
+    // object it imputes none, and the copy's own rows impute no crime.
     for incarnation in (1..spells.len())
-        .filter(|&k| !spells[k].copy)
         .map(|k| (spells[k].spell, spells[k].generation))
         .chain(
             spell_observers
                 .iter()
                 .map(|&(_, _, incarnation, _)| incarnation),
+        )
+        .chain(
+            spell_copies
+                .iter()
+                .map(|&(_, _, incarnation, _, _)| incarnation),
         )
     {
         if !observed.contains(&incarnation) {
@@ -14890,19 +14999,42 @@ fn spell_takers_v1(
                 unread_controllers(own, at)?.is_none_or(|possible| possible.contains(&player))
             })
         };
+    // Round 32e (rulings 3212-3227, review of 973fa2c76, finding 5): one
+    // resolving writer, one actual retarget. A Commandeer or a Misdirection
+    // changes the target of the one spell it names once as it resolves
+    // (`engine::retarget_spell_targets_v1`), and every spell whose retarget
+    // is read here has one target, so its run is one row; then it leaves.
+    // So each departure explains at most one retarget row read here, this
+    // loop's, `later`'s or a read taker's below, whatever lies between them
+    // (`exits`). Two rows inside a resolution the history ends in share that
+    // one writer too. A genuine repeat has its own writer and departure
+    // each.
+    let mut exits: Vec<Option<usize>> = Vec::new();
     for &(k, at, player) in &retargets {
         if spells[k].relevant {
             continue;
         }
         let own = (spells[k].spell, spells[k].generation);
-        let Some(next) = retarget_bound_v1(state, own, spells[k].identity, at, before)? else {
+        let exit = retarget_bound_v1(state, own, spells[k].identity, at, before)?;
+        if exits.contains(&exit) {
+            return None;
+        }
+        exits.push(exit);
+        let Some(next) = exit else {
             continue;
         };
         if !written(own, at, next, player)? {
             return None;
         }
     }
-    for &(own, at, next, player) in &later {
+    for &(own, at, exit, player) in &later {
+        if exits.contains(&exit) {
+            return None;
+        }
+        exits.push(exit);
+        let Some(next) = exit else {
+            continue;
+        };
         if !written(own, at, next, player)? {
             return None;
         }
@@ -15043,6 +15175,12 @@ fn spell_takers_v1(
                 // A retarget, inside the resolution of the next spell to
                 // leave, a relevant taker aimed at it that could resolve.
                 let next = (end..before).find(|&at| stack_changing_v1(history.get(at)))?;
+                // Round 32e (finding 5): a departure no other retarget row
+                // read here has used (`exits`).
+                if exits.contains(&Some(next)) {
+                    return None;
+                }
+                exits.push(Some(next));
                 // Round 22b: a physical writer leaves by its move, under
                 // the player it resolved for; a copy by its cessation,
                 // naming the copy and its identity, which records no
