@@ -5903,7 +5903,10 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// the entry and that move, nothing else enters the battlefield, leaves the
 /// stack, is cast or is published (`return_interval_crossed_v1`), and there
 /// is exactly one life loss of the caster, of the card's printed mana value
-/// (Reanimate's own, `ReanimateV1`), when that value is positive. A spell
+/// (Reanimate's own, `ReanimateV1`), when that value is positive. Round 19d
+/// of PR #1173 (rulings 1938-1947): as the writer replaces that value at
+/// the loss (`replaced_loss_v1`, Bloodletter of Aclazotz), and no other
+/// amount. A spell
 /// merely waiting on the stack (another resolution first), a fizzle (no
 /// loss) or an unrelated loss shows nothing, and the entry row's own
 /// controller stands.
@@ -5953,16 +5956,22 @@ fn spell_resolved_return_v1(
     }
     let definition = CARD_DEFS.get(usize::from(physical_printing_v1(state, card.0)?))?;
     let value = i32::from(definition.mana_value);
-    let losses: Vec<i32> = (entry + 1..resolved)
+    let losses: Vec<(usize, i32)> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
             Some(CommittedEvent::LifeLoss { player, amount }) if *player == receipt.controller => {
-                Some(*amount)
+                Some((i, *amount))
             }
             _ => None,
         })
         .collect();
     if value > 0 {
-        return (losses == [value]).then_some(());
+        // Round 19d of PR #1173 (rulings 1938-1947): that loss as the
+        // writer replaces it (`replaced_loss_v1`).
+        let &[(at, amount)] = losses.as_slice() else {
+            return None;
+        };
+        return (replaced_loss_v1(state, receipt.controller, value, at) == Some(amount))
+            .then_some(());
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -5986,6 +5995,68 @@ fn spell_resolved_return_v1(
         copies,
     )
     .map(|_| ())
+}
+
+/// The life `player` loses at the row `at` when it would lose `amount`, as
+/// the writer replaces it (round 19d of PR #1173, rulings 1938-1947, review
+/// of 80d283b77, finding 3): doubled once per Bloodletter of Aclazotz the
+/// active player then controls, unless `player` is the active player
+/// (`standard_statics_v1::modified_life_loss`, applied to `LifeLoss`). Read
+/// from positive evidence only:
+/// - Each Bloodletter: an object that was Bloodletter of Aclazotz on the
+///   battlefield at `at` (`object_was_named_on_battlefield_at`), under the
+///   controller of that incarnation: the controller before its next move
+///   after `at` or, still there as that incarnation, its live controller.
+/// - With one, the active player at `at`: the player of the latest
+///   `UpkeepBegan` row before it or, with none before and none since, the
+///   live active player. Otherwise it is not shown, and None.
+///
+/// With no Bloodletter on the battlefield at `at`, `amount`. A Bloodletter
+/// whose presence or control is not shown this way is not counted, so a
+/// loss it doubled refuses; no other amount is accepted.
+fn replaced_loss_v1(state: &GameState, player: PlayerId, amount: i32, at: usize) -> Option<i32> {
+    let history = &state.engine.event_history;
+    let controllers: Vec<Option<PlayerId>> = state
+        .objects
+        .iter()
+        .filter(|&(object, _)| {
+            object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at)
+        })
+        .map(|(object, live)| {
+            let generation = zone_and_zcc_at(state, object, at)?.1;
+            let next = (at + 1..history.len()).find_map(|i| match history.get(i) {
+                Some(CommittedEvent::ZoneChange {
+                    object: moved,
+                    controller_before,
+                    ..
+                }) if *moved == object => Some(*controller_before),
+                _ => None,
+            });
+            next.or_else(|| {
+                (live.zone == Zone::Battlefield && live.zone_change_count == generation)
+                    .then_some(live.controller)
+            })
+        })
+        .collect();
+    if controllers.is_empty() {
+        return Some(amount);
+    }
+    let begun = |i: usize| match history.get(i) {
+        Some(CommittedEvent::UpkeepBegan { player }) => Some(*player),
+        _ => None,
+    };
+    let active = match (0..at).rev().find_map(begun) {
+        Some(active) => active,
+        None if (at + 1..history.len()).all(|i| begun(i).is_none()) => state.active_player,
+        None => return None,
+    };
+    if player == active {
+        return Some(amount);
+    }
+    controllers
+        .iter()
+        .filter(|controller| **controller == Some(active))
+        .try_fold(amount, |lost, _| lost.checked_mul(2))
 }
 
 /// The same entry and controller evidence supplies the global pool
