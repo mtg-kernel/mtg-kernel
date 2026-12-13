@@ -41997,6 +41997,100 @@ fn aegis_exile_evidence_v1(printing: &str) {
 }
 
 #[test]
+fn flat_v9_round19ad_eternal_returned_enforcer_under_aegis_then_saheeli() {
+    later_copies_of_returned_card_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round19ad_eternal_returned_golem_under_saheeli_then_aegis() {
+    later_copies_of_returned_card_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round19ad_eternal_returned_enforcer_under_aegis_then_curie() {
+    later_copies_of_returned_card_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round19ad_eternal_returned_golem_under_curie_then_aegis() {
+    later_copies_of_returned_card_v1(true, false);
+}
+
+/// The first Equipment exiles a card we own, so after its return we
+/// can equip that card or use it as the host of a second copy effect.
+fn later_copies_of_returned_card_v1(curie: bool, aegis_first: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let printing = if aegis_first {
+        "Myr Enforcer"
+    } else {
+        "Boulderbranch Golem"
+    };
+    let card = put(&mut game, actor, printing, Zone::Battlefield);
+    let initial = live_link_v1(&game, card);
+    let definition = game.objects.get(card).card_def;
+    let first = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let before = game.engine.event_history.len();
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    cast_v1(&mut game, first, &[]);
+    settle_choosing_v1(&mut game, Some(card));
+    let chosen = targeted_after_v1(&game, before, card);
+    assert_eq!(game.objects.get(card).zone, Zone::Exile);
+    move_aegis_v1(&mut game, first, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    let receiver = golem_recipient_v1(&copied, host, false);
+    assert_eq!(copied.objects.get(receiver).card_def, definition);
+    disenchant_aegis_v1(&mut copied, actor, first);
+    let returned = live_link_v1(&copied, card);
+    assert_eq!(returned.zone_change_count, initial.zone_change_count + 2);
+    assert_eq!(copied.objects.get(card).card_def, definition);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "returned without copies", &copied, false);
+    let layered = continued_v1(&copied, |s| {
+        let model = put(s, actor, "Wurmcoil Engine", Zone::Battlefield);
+        if curie {
+            let equipment = equip_borrowed_v1(s, actor, card, "Curie, Emergent Intelligence");
+            curie_payment_v1(s, card, model);
+            if !aegis_first {
+                disenchant_aegis_v1(s, actor, equipment);
+                equip_borrowed_v1(s, actor, card, "Baleful Strix");
+            }
+        } else {
+            if aegis_first {
+                equip_borrowed_v1(s, actor, card, "Baleful Strix");
+            }
+            cover_with_model_v1(s, actor, card, model);
+            if !aegis_first {
+                equip_borrowed_v1(s, actor, card, "Baleful Strix");
+            }
+        }
+        assert_eq!(live_link_v1(s, card), returned);
+        assert_ne!(s.objects.get(card).card_def, definition);
+        assert!(crate::standard_cards_v1::active_aegis_copy(s, card));
+        assert_eq!(
+            crate::standard_cards_v1::aegis_copy_on_top(s, returned),
+            !aegis_first
+        );
+        Ok(())
+    });
+    finished_verdicts_v1(&mut wrong, "two later copies", &layered, &[]);
+    if let Ok(s) = &layered {
+        let row = serde_json::to_value(s.engine.event_history.get(chosen).unwrap()).unwrap();
+        let changed = with_history_row_v1(s, chosen, |event| {
+            let count = &mut event["Targeted"]["target_zone_change_count"];
+            assert_eq!(count.as_u64(), Some(u64::from(initial.zone_change_count)));
+            *count = returned.zone_change_count.into();
+        });
+        verdict_v1(&mut wrong, "target of later generation", &changed, true);
+        let restored = with_history_row_v1(&changed, chosen, |event| *event = row);
+        verdict_v1(&mut wrong, "first target restored", &restored, false);
+    }
+    finished_relabeled_verdict_v1(&mut wrong, "two later copies", actor, &layered);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round19z_eternal_aegis_hides_a_prototype_of_the_same_printing() {
     checked_aegis_targets_v1("Boulderbranch Golem", false, false);
 }
