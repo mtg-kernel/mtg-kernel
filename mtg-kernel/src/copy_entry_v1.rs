@@ -6274,6 +6274,41 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
+/// A spell copy announces targets after its own creation. Its object
+/// retains the source snapshot even after it ceases to exist.
+fn ended_spell_copy_v1(state: &GameState, created: usize, before: usize) -> Option<(u16, usize)> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::SpellCopyCreatedV1 {
+        copy,
+        stack_item_id,
+        origin,
+    } = history.get(created)?
+    else {
+        return None;
+    };
+    let spell = state.objects.try_get(*copy)?;
+    if stack_item_id.0 == 0
+        || stack_item_id.0 > state.engine.next_stack_item_id
+        || spell.spell_copy_origin != Some(*origin)
+        || spell.card_def != origin.parent_card_def
+    {
+        return None;
+    }
+    for i in created + 1..before {
+        let Some(CommittedEvent::SpellCopyCeasedV1 {
+            copy: object,
+            stack_item_id: id,
+        }) = history.get(i)
+        else {
+            continue;
+        };
+        if object == copy || id == stack_item_id {
+            return (object == copy && id == stack_item_id).then_some((spell.card_def, i));
+        }
+    }
+    None
+}
+
 /// The zone rewind preserves incarnations through phasing. Presence
 /// during the loss is a separate question. A target can identify a
 /// possible phase-out, but the history has no row for its resolution.
@@ -6337,6 +6372,25 @@ fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -
                     == Some((Zone::Stack, receipt.stack_zone_change_count))
                 && last_target_before_v1(state, *targeting_stack_item, left)
                     == Some((link.object, link.zone_change_count))
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some((created, _)) = history
+            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+            .find(|(_, row)| {
+                matches!(row, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                    if stack_item_id == targeting_stack_item)
+            })
+        {
+            if created < i
+                && ended_spell_copy_v1(state, created, at).is_some_and(|(def, left)| {
+                    Some(def) == card_id_by_name("Vision Charm")
+                        && i < left
+                        && last_target_before_v1(state, *targeting_stack_item, left)
+                            == Some((link.object, link.zone_change_count))
+                })
             {
                 return true;
             }
