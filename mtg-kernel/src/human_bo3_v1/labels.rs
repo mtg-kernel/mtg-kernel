@@ -892,6 +892,116 @@ fn monolith_untap_cost(
     .then_some(cost)
 }
 
+/// The ten fetchlands of the eternal catalog, each with the two land types
+/// its printed ability searches for: "{T}, Pay 1 life, Sacrifice this land:
+/// Search your library for a <first> or <second> card, put it onto the
+/// battlefield, then shuffle." Any card with either land type qualifies,
+/// basic or not.
+const FETCHLAND_LAND_TYPES: [(&str, card_def::Subtype, card_def::Subtype); 10] = [
+    (
+        "Arid Mesa",
+        card_def::Subtype::Mountain,
+        card_def::Subtype::Plains,
+    ),
+    (
+        "Bloodstained Mire",
+        card_def::Subtype::Swamp,
+        card_def::Subtype::Mountain,
+    ),
+    (
+        "Flooded Strand",
+        card_def::Subtype::Plains,
+        card_def::Subtype::Island,
+    ),
+    (
+        "Marsh Flats",
+        card_def::Subtype::Plains,
+        card_def::Subtype::Swamp,
+    ),
+    (
+        "Misty Rainforest",
+        card_def::Subtype::Forest,
+        card_def::Subtype::Island,
+    ),
+    (
+        "Polluted Delta",
+        card_def::Subtype::Island,
+        card_def::Subtype::Swamp,
+    ),
+    (
+        "Scalding Tarn",
+        card_def::Subtype::Island,
+        card_def::Subtype::Mountain,
+    ),
+    (
+        "Verdant Catacombs",
+        card_def::Subtype::Swamp,
+        card_def::Subtype::Forest,
+    ),
+    (
+        "Windswept Heath",
+        card_def::Subtype::Forest,
+        card_def::Subtype::Plains,
+    ),
+    (
+        "Wooded Foothills",
+        card_def::Subtype::Mountain,
+        card_def::Subtype::Forest,
+    ),
+];
+
+/// The two land type names of the human's own fetchland activation, when
+/// the row is that card's only printed ability on its visible battlefield
+/// incarnation with exactly the printed costs, timing and search. The same
+/// program on any other card, or any other shape, has no label here.
+fn fetchland_land_types(
+    def: &card_def::CardDef,
+    source: &CardStableRefV1,
+    ability_index: u8,
+    ability: &card_def::ActivatedAbilityDef,
+    human: PlayerSeatV1,
+) -> Option<(&'static str, &'static str)> {
+    let land_type = |subtype| {
+        PASSAGE_BASIC_LAND_TYPES
+            .iter()
+            .find(|(basic, _, _)| *basic == subtype)
+            .map(|(_, name, _)| *name)
+    };
+    let &(_, first, second) = FETCHLAND_LAND_TYPES
+        .iter()
+        .find(|(name, _, _)| *name == def.name)?;
+    let search = EffectOp::SearchLibraryCardsToDestination {
+        player: PlayerRef::Controller,
+        filter: crate::effect::LibraryCardFilter::CardWithAnySubtypeV1([first, second]),
+        max_targets: 1,
+        destination: crate::effect::LibrarySearchDestinationV1::Battlefield { tapped: false },
+    };
+    if !(cfg!(feature = "eternal-fixtures")
+        && card_def::card_id_by_name(def.name) == Some(source.card_db_id)
+        && def.capability == card_def::CardCapability::Full
+        && def.activated_abilities.len() == 1
+        && ability_index == 0
+        && source.zone == Zone::Battlefield
+        && source.controller == human
+        && ability.activation_zone == Zone::Battlefield
+        && ability.cost
+            == [
+                CostComponent::Tap,
+                CostComponent::PayLife(1),
+                CostComponent::SacrificeSelf,
+            ]
+        && ability.target_spec == card_def::TargetSpec::None
+        && ability.activation_target_filter == card_def::ActivationTargetFilter::TargetSpecOnly
+        && !ability.sorcery_speed_only
+        && ability.face.is_none()
+        && ability.max_activations_per_turn.is_none()
+        && (ability.effect)() == search)
+    {
+        return None;
+    }
+    Some((land_type(first)?, land_type(second)?))
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -4222,6 +4332,13 @@ fn label_common(
             if granted_ability.is_none() {
                 if let Some(cost) = monolith_untap_cost(def, &ability) {
                     return Ok(format!("Activate {name}: pay {}: untap {name}", mana(cost)));
+                }
+                if let Some((first, second)) =
+                    fetchland_land_types(def, source, *ability_index, &ability, human)
+                {
+                    return Ok(format!(
+                        "Activate {name}: tap {name}, pay 1 life, sacrifice {name}: search your library for a card with land type {first} or {second}, put it onto the battlefield, then shuffle"
+                    ));
                 }
             }
             format!(
