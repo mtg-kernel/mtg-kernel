@@ -2665,9 +2665,15 @@ fn donor_def_and_face_match(
         ) {
             return false;
         }
-        return *abs_def == card_def
-            && face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
-                == Some(face_index);
+        // The upkeep receipt binds the underlying artifact. A later
+        // Aegis equip can replace the exposed definition while Absorbing
+        // Man keeps its copy exceptions and battlefield incarnation.
+        return if *abs_def == card_def {
+            face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
+                == Some(face_index)
+        } else {
+            aegis_definition_at_v1(state, donor, *abs_def, card_def, face_index, abs_at + 1, at)
+        };
     }
     // A receiver that captured prototype status also witnesses this
     // entry copy after its donor leaves. The intervening Saheeli and
