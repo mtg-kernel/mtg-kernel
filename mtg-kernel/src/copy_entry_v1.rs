@@ -1865,9 +1865,9 @@ fn abort_origin_v1(
 /// Whether retained copy evidence that rewinds `object`'s movement history
 /// names it (rulings 1017-1028 on PR #1173): a Phyrexian Metamorph copy's
 /// copied source (every producer), an entry, Absorbing Man or token copy's
-/// donor, or either permanent in a Saheeli application. Both links
-/// need their recorded generations. The host can itself be the donor
-/// of a later spell or ability that writes only a target row.
+/// donor, either permanent in a Saheeli application, or the host named
+/// by a countered Springheart landfall. The counter's Bestow check needs
+/// the host's generation even after it has left the battlefield.
 pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     state
@@ -1885,6 +1885,12 @@ pub(crate) fn names_retained_copy_donor_v1(state: &GameState, object: ObjectId) 
                 ProvenanceV1::SaheeliApplied { host, model, .. } => {
                     host.object == object || model.object == object
                 }
+                ProvenanceV1::AbilityCountered {
+                    kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                    ..
+                } => producer
+                    .attached_to
+                    .is_some_and(|host| host.object == object),
                 _ => false,
             },
             CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
