@@ -52392,6 +52392,15 @@ fn check_pre_expiration_v1(base: &GameState, host: ObjectId, woodland: bool) {
 
 #[test]
 fn flat_v9_round19cb_eternal_finished_cleanup_cannot_precede_its_end_decision() {
+    end_before_finished_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ci_eternal_a_different_turn_cannot_finish_this_end() {
+    end_before_finished_v1(true);
+}
+
+fn end_before_finished_v1(other_turn: bool) {
     use crate::engine::ordinary_cleanup_v1;
     let actor = PlayerId::P0;
     let (s, [stone, _]) = r10d_saheeli_stone_v1(actor);
@@ -52431,6 +52440,27 @@ fn flat_v9_round19cb_eternal_finished_cleanup_cannot_precede_its_end_decision() 
         }
     }
     assert!(priority);
+    if other_turn {
+        let changed = end.turn_key_v1().checked_add(1).unwrap();
+        for at in start..early.engine.event_history.len() {
+            early = with_history_row_v1(&early, at, |row| {
+                let turn = &mut row["OrdinaryCleanupStageV1"]["stage"]["turn"];
+                assert_eq!(turn.as_u64(), Some(u64::from(end.turn_key_v1())));
+                *turn = changed.into();
+            });
+        }
+        // A direct step setup may omit a fresh native End marker. The
+        // previous receipt remains historical beyond the recorded upkeep.
+        let mut setup = next.clone();
+        setup.step = Step::End;
+        setup.active_player = actor;
+        setup.turn = changed;
+        assert_ne!(setup.turn_key_v1(), end.turn_key_v1());
+        assert!(setup.engine.event_history[start..]
+            .iter()
+            .any(|row| matches!(row, CommittedEvent::UpkeepBegan { .. })));
+        ordinary_cleanup_v1::validate(&setup).unwrap();
+    }
     assert!(next.engine.ordinary_cleanup_v1.is_empty());
     let mut missing = early.clone();
     missing
