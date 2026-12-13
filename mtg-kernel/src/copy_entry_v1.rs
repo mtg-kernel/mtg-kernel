@@ -11000,6 +11000,10 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   stack such a copy's row names is read as a collected copy's is. A
 ///   copy's row imputes no crime, and a cessation with no retained arena
 ///   object no controller.
+/// - Round 32e (finding 5): one resolving writer, one actual retarget: no
+///   two retarget rows read here, a collected spell's, a spell observer's,
+///   such a copy's or a read taker's, share one writer's departure, nor both
+///   lie inside a resolution the history ends in (`exits`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -11395,8 +11399,12 @@ fn spell_takers_v1(
     // a row that no writer's departure follows, is refused here. A row whose
     // writer leaves at a collected spell's departure is bound to that writer
     // below (`later`): the retargeted incarnation, the row, that departure
-    // and the row's player.
-    let mut later: Vec<((ObjectId, u32), usize, usize, PlayerId)> = Vec::new();
+    // and the row's player. Round 32e (rulings 3212-3227, review of
+    // 973fa2c76, finding 5): every bound row, its departure None when the
+    // history ends inside its writer's resolution, so that no two rows share
+    // one (`exits`, below).
+    #[allow(clippy::type_complexity)]
+    let mut later: Vec<((ObjectId, u32), usize, Option<usize>, PlayerId)> = Vec::new();
     for i in cast_at + 2..before {
         match history.get(i) {
             // Round 30f (rulings 2973-2986, review of 2c7b76e25, finding 6):
@@ -11449,9 +11457,8 @@ fn spell_takers_v1(
                         if !(parent_aim == Some(aim) || stack_incarnation_live_v1(state, aim, i)) {
                             return None;
                         }
-                    } else if let Some(exit) =
-                        retarget_bound_v1(state, incarnation, identity, i, before)?
-                    {
+                    } else {
+                        let exit = retarget_bound_v1(state, incarnation, identity, i, before)?;
                         later.push((incarnation, i, exit, *targeting_controller));
                     }
                 }
@@ -11517,11 +11524,14 @@ fn spell_takers_v1(
                     }
                     // Round 31b,c: a run after its publication, a retarget.
                     if published < i {
-                        if let Some(exit) =
-                            retarget_bound_v1(state, incarnation, *targeting_stack_item, i, before)?
-                        {
-                            later.push((incarnation, i, exit, *targeting_controller));
-                        }
+                        let exit = retarget_bound_v1(
+                            state,
+                            incarnation,
+                            *targeting_stack_item,
+                            i,
+                            before,
+                        )?;
+                        later.push((incarnation, i, exit, *targeting_controller));
                     }
                 }
                 let aim = (*target, *target_zone_change_count);
@@ -12241,19 +12251,42 @@ fn spell_takers_v1(
                 unread_controllers(own, at)?.is_none_or(|possible| possible.contains(&player))
             })
         };
+    // Round 32e (rulings 3212-3227, review of 973fa2c76, finding 5): one
+    // resolving writer, one actual retarget. A Commandeer or a Misdirection
+    // changes the target of the one spell it names once as it resolves
+    // (`engine::retarget_spell_targets_v1`), and every spell whose retarget
+    // is read here has one target, so its run is one row; then it leaves.
+    // So each departure explains at most one retarget row read here, this
+    // loop's, `later`'s or a read taker's below, whatever lies between them
+    // (`exits`). Two rows inside a resolution the history ends in share that
+    // one writer too. A genuine repeat has its own writer and departure
+    // each.
+    let mut exits: Vec<Option<usize>> = Vec::new();
     for &(k, at, player) in &retargets {
         if spells[k].relevant {
             continue;
         }
         let own = (spells[k].spell, spells[k].generation);
-        let Some(next) = retarget_bound_v1(state, own, spells[k].identity, at, before)? else {
+        let exit = retarget_bound_v1(state, own, spells[k].identity, at, before)?;
+        if exits.contains(&exit) {
+            return None;
+        }
+        exits.push(exit);
+        let Some(next) = exit else {
             continue;
         };
         if !written(own, at, next, player)? {
             return None;
         }
     }
-    for &(own, at, next, player) in &later {
+    for &(own, at, exit, player) in &later {
+        if exits.contains(&exit) {
+            return None;
+        }
+        exits.push(exit);
+        let Some(next) = exit else {
+            continue;
+        };
         if !written(own, at, next, player)? {
             return None;
         }
@@ -12394,6 +12427,12 @@ fn spell_takers_v1(
                 // A retarget, inside the resolution of the next spell to
                 // leave, a relevant taker aimed at it that could resolve.
                 let next = (end..before).find(|&at| stack_changing_v1(history.get(at)))?;
+                // Round 32e (finding 5): a departure no other retarget row
+                // read here has used (`exits`).
+                if exits.contains(&Some(next)) {
+                    return None;
+                }
+                exits.push(Some(next));
                 // Round 22b: a physical writer leaves by its move, under
                 // the player it resolved for; a copy by its cessation,
                 // naming the copy and its identity, which records no
