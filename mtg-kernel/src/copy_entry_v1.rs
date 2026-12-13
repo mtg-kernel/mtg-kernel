@@ -5898,8 +5898,10 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// incarnation) at the entry row `entry` (rulings 1229-1241). An ordinary
 /// graveyard target writes no `Targeted` row, so the target is unrecorded;
 /// the resolution is shown instead. The card is in that graveyard
-/// incarnation from the cast to the entry (no move between) and the spell
-/// on the stack at its cast generation at the entry. The spell's own next
+/// incarnation from the cast to the entry (no move between) or, round 19d
+/// of PR #1173 (rulings 1938-1947), from the latest completed Misdirection
+/// aimed at the spell (`retargeted_to_v1`), and the spell on the stack at
+/// its cast generation at the entry. The spell's own next
 /// move off the stack ends that resolution. Flashback and replacement
 /// effects can send the spell to exile instead of the graveyard. Between
 /// the entry and that move, nothing else enters the battlefield, leaves the
@@ -5936,7 +5938,11 @@ fn spell_resolved_return_v1(
     responses: Option<&EntryCopiesV1>,
 ) -> Option<()> {
     let history = &state.engine.event_history;
-    if zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
+    // Round 19d of PR #1173 (rulings 1938-1947): or in that incarnation when
+    // a completed Misdirection chose it as the new target
+    // (`retargeted_to_v1`).
+    if (zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
+        && !retargeted_to_v1(state, (cast_at, receipt), card, entry))
         || zone_and_zcc_before(state, receipt.spell, entry)
             != Some((Zone::Stack, receipt.stack_zone_change_count))
     {
@@ -7521,10 +7527,12 @@ fn inner_sprite_returns_v1(
 ///   `controller` too.
 /// - Reanimate, cast as though it had flash
 ///   (`targeted_spell_response_v1`): the checked printing, the Sprite in
-///   that graveyard incarnation from the cast to the return, the spell on
-///   the stack at its cast generation, its caster's one loss of the
-///   Sprite's mana value and then that departure, with nothing crossing
-///   between. Its unrecorded target can be in either graveyard.
+///   that graveyard incarnation from the cast (round 19d, rulings
+///   1938-1947: or from a completed Misdirection's new choice) to the
+///   return, the spell on the stack at its cast generation, its caster's
+///   one loss of the Sprite's mana value, as the writer replaces it, and
+///   then that departure, with nothing crossing between. Its unrecorded
+///   target can be in either graveyard.
 ///
 /// Neither reads a response or another return, so nothing recurses and the
 /// work is bounded by the rows read. Any other spell, an unresolved or
@@ -8895,43 +8903,80 @@ fn graveyard_spell_response_v1(
 /// PR #1173, rulings 1938-1947, review of 80d283b77, finding 3): its
 /// caster, or the caster of the latest Commandeer aimed at it that
 /// completed before `at` (`engine::gain_control_of_spell_v1`), read from
-/// positive evidence only:
-/// - The Commandeer's published cast after `cast_at`, of its checked
-///   printing (`checked_printing`).
-/// - Its `Targeted` row naming exactly that spell's stack incarnation, by
-///   the Commandeer's own cast identity and under its caster.
-/// - Its next move, off the stack and not onto the battlefield, at its
-///   cast's stack generation, before `at`.
-///
-/// A Commandeer aimed at another spell or incarnation, still on the stack at
-/// `at`, or never published changes nothing, and the caster stands. The
-/// caller still requires the spell on the stack at its cast's generation at
-/// the return.
+/// positive evidence only (`completed_spell_aimed_at_v1`). A Commandeer
+/// aimed at another spell or incarnation, still on the stack at `at`, or
+/// never published changes nothing, and the caster stands. The caller
+/// still requires the spell on the stack at its cast's generation at the
+/// return.
 fn resolving_controller_v1(
     state: &GameState,
     cast_at: usize,
     receipt: &crate::cast_identity_v1::ReceiptV1,
     at: usize,
 ) -> PlayerId {
+    completed_spell_aimed_at_v1(state, (cast_at, receipt), "Commandeer", at)
+        .map_or(receipt.controller, |(_, controller)| controller)
+}
+
+/// Whether the latest Misdirection aimed at the spell of the published cast
+/// `receipt` (at `cast_at`) that completed before its return at the row
+/// `entry` changed its target while `card`, that graveyard incarnation, was
+/// in its graveyard (round 19d of PR #1173, rulings 1938-1947, review of
+/// 80d283b77, finding 3; `eternal_cards_v1::e3`,
+/// `engine::retarget_spell_targets_v1`): read from positive evidence only
+/// (`completed_spell_aimed_at_v1`), with the card in that incarnation just
+/// before Misdirection's move off the stack, when it chose the new target.
+/// That new graveyard target writes no `Targeted` row, so it is not read;
+/// the caller's resolution (the return, its identifying loss and the
+/// spell's departure) shows it. A Misdirection aimed elsewhere, unfinished,
+/// or completed before the card reached its graveyard shows nothing.
+fn retargeted_to_v1(
+    state: &GameState,
+    (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
+    card: (ObjectId, u32),
+    entry: usize,
+) -> bool {
+    completed_spell_aimed_at_v1(state, (cast_at, receipt), "Misdirection", entry).is_some_and(
+        |(left, _)| zone_and_zcc_before(state, card.0, left) == Some((Zone::Graveyard, card.1)),
+    )
+}
+
+/// The latest spell named `name` aimed at the spell of the published cast
+/// `receipt` (at `cast_at`) that completed before the row `before` (round
+/// 19d of PR #1173, rulings 1938-1947), read from positive evidence only:
+/// - Its published cast after `cast_at`, of that checked printing
+///   (`checked_printing`).
+/// - Its `Targeted` row naming exactly that spell's stack incarnation, by
+///   its own cast identity and under its caster.
+/// - Its next move, off the stack and not onto the battlefield, at its
+///   cast's stack generation, before `before`.
+///
+/// Returns that move's row and its caster. Shared by
+/// `resolving_controller_v1` (Commandeer) and `retargeted_to_v1`
+/// (Misdirection).
+fn completed_spell_aimed_at_v1(
+    state: &GameState,
+    (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
+    name: &str,
+    before: usize,
+) -> Option<(usize, PlayerId)> {
     let history = &state.engine.event_history;
-    let Some(commandeer) = card_id_by_name("Commandeer") else {
-        return receipt.controller;
-    };
+    let printing = card_id_by_name(name)?;
     history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
         .skip_while(|(position, _)| *position <= cast_at)
-        .take_while(|(position, _)| *position < at)
+        .take_while(|(position, _)| *position < before)
         .filter_map(|(position, event)| {
             let CommittedEvent::PublishedCastIdentityV1 { receipt: taker } = event else {
                 return None;
             };
             let owner = state.objects.try_get(taker.spell)?.owner;
             if crate::cast_identity_v1::checked_printing(state, position, taker, owner)
-                != Ok(Some(commandeer))
+                != Ok(Some(printing))
             {
                 return None;
             }
-            let aimed = (position + 1..at).any(|i| {
+            let aimed = (position + 1..before).any(|i| {
                 matches!(
                     history.get(i),
                     Some(CommittedEvent::Targeted {
@@ -8945,7 +8990,7 @@ fn resolving_controller_v1(
                         && *targeting_controller == taker.controller
                 )
             });
-            let left = (position + 1..at).find(|&i| {
+            let left = (position + 1..before).find(|&i| {
                 matches!(
                     history.get(i),
                     Some(CommittedEvent::ZoneChange { object, .. }) if *object == taker.spell
@@ -8963,7 +9008,6 @@ fn resolving_controller_v1(
             (aimed && completed).then_some((left, taker.controller))
         })
         .max_by_key(|&(left, _)| left)
-        .map_or(receipt.controller, |(_, controller)| controller)
 }
 
 /// A targeted graveyard return spell cast above the waiting trigger
