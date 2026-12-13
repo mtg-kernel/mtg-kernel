@@ -3857,6 +3857,62 @@ fn an_aegis_already_moved_off_the_prototype_cannot_supply_the_model() {
 }
 
 #[test]
+fn an_aegis_detached_by_saheeli_before_entry_cannot_supply_either_model() {
+    for (printing, form) in [
+        ("Boulderbranch Golem", "Llanowar Elves"),
+        ("Myr Enforcer", "Sol Ring"),
+    ] {
+        let (mut state, host) = prototyped_golem();
+        let donor = put(&mut state, P1, printing, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, donor);
+        equip(&mut state, aegis, host);
+        assert_form(&state, host, printing, true, "before Saheeli");
+        let saheeli = cast_saheeli(&mut state);
+        let other = put(&mut state, P0, form, Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, aegis, other);
+        assert_eq!(equipped_creature(&state, aegis), None);
+        assert_prototyped_golem(&state, host, "detached before entry");
+        let model = put(&mut state, P0, printing, Zone::Battlefield);
+        let copy = reanimated_metamorph_copying(&mut state, model);
+        assert_form(&state, copy, printing, true, "the real model");
+        refuse_substituted_model(&state, host);
+        through_cleanup(&mut state);
+        to_next_main(&mut state, P0);
+        assert_eq!(equipped_creature(&state, aegis), None);
+        refuse_substituted_model(&state, host);
+        disenchant(&mut state, aegis);
+        refuse_substituted_model(&state, host);
+    }
+}
+
+#[test]
+fn saheeli_can_leave_the_aegis_attached_or_change_it_after_the_borrow() {
+    // Lion Sash is a creature in print but ceases to be one while attached.
+    for form in ["Lion Sash", "Lightning Greaves", "Llanowar Elves"] {
+        let (mut state, host) = prototyped_golem();
+        let donor = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, donor);
+        equip(&mut state, aegis, host);
+        let saheeli = cast_saheeli(&mut state);
+        let other = put(&mut state, P0, form, Zone::Battlefield);
+        let copy = if form == "Llanowar Elves" {
+            let copy = reanimated_metamorph_copying(&mut state, host);
+            saheeli_copies(&mut state, saheeli, aegis, other);
+            assert_eq!(equipped_creature(&state, aegis), None);
+            copy
+        } else {
+            saheeli_copies(&mut state, saheeli, aegis, other);
+            assert_eq!(equipped_creature(&state, aegis), Some(host));
+            reanimated_metamorph_copying(&mut state, host)
+        };
+        disenchant(&mut state, aegis);
+        assert_prototyped_golem(&state, host, form);
+        let restored = resume_copy_game(&state);
+        assert_form(&restored, copy, "Boulderbranch Golem", true, form);
+    }
+}
+
+#[test]
 fn an_earlier_spell_does_not_obscure_the_actual_equip() {
     let (mut state, host) = prototyped_golem();
     let donor = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
