@@ -2526,6 +2526,76 @@ fn validate_absorbing_provenance(
     })
 }
 
+/// Entry already proved the receiver's capture. A later application or
+/// expiry can change all of the donor's modifiers without changing its
+/// printing. Check the new form against its own evidence.
+fn absorbing_change_after_entry_v1(
+    state: &GameState,
+    link: ObjectLinkV4,
+    entry: usize,
+    visible: &CopiableValuesV1,
+) -> bool {
+    let history = &state.engine.event_history;
+    for (at, row) in history.iter().enumerate().rev() {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+            continue;
+        };
+        let ProvenanceV1::AbsorbingCopyApplied {
+            host,
+            donor,
+            until_turn_of,
+            card_def,
+            face_index,
+            added_artifact,
+            stack_item,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *host != link {
+            continue;
+        }
+        let expired = has_player_upkeep_between(state, *until_turn_of, at + 1, history.len());
+        if let Some(live) = state.eternal_v1.as_ref().and_then(|eternal| {
+            eternal
+                .c8c
+                .absorbing_copies
+                .iter()
+                .find(|copy| copy.host == link)
+        }) {
+            return at > entry
+                && !expired
+                && live.until_turn_of == *until_turn_of
+                && live.added_artifact == *added_artifact
+                && visible.card_def == *card_def
+                && face_after_transforms_between(
+                    state,
+                    link.object,
+                    *face_index,
+                    at + 1,
+                    history.len(),
+                ) == Some(visible.face_index)
+                && validate_absorbing_provenance(
+                    state,
+                    at,
+                    link,
+                    *donor,
+                    *until_turn_of,
+                    *card_def,
+                    *face_index,
+                    *added_artifact,
+                    *stack_item,
+                    0,
+                );
+        }
+        return expired
+            && has_unexpired_absorbing_before(state, link, entry)
+            && authenticated_mods_for_link(state, link, history.len(), 0).as_ref()
+                == Some(&visible.mods);
+    }
+    false
+}
+
 fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before: usize) -> bool {
     state.engine.event_history[..before]
         .iter()
@@ -15755,17 +15825,12 @@ pub(crate) fn validate_completed_copy(
                 let donor_was_absorbing =
                     link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 if donor_was_absorbing {
-                    #[cfg(feature = "popular-202612-fixtures")]
-                    if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {
-                        return false;
-                    }
-                    if mods.override_name != live_vals.mods.override_name
-                        || mods.base_pt != live_vals.mods.base_pt
-                        || mods.added_subtypes != live_vals.mods.added_subtypes
-                        || mods.illusion_sacrifice != live_vals.mods.illusion_sacrifice
-                        || mods.added_creature != live_vals.mods.added_creature
-                        || mods.added_legendary != live_vals.mods.added_legendary
-                        || mods.added_vigilance != live_vals.mods.added_vigilance
+                    // The receiver has its own Artifact exception. All other
+                    // modifiers must still agree unless the layer changed.
+                    let mut comparable = live_vals.mods.clone();
+                    comparable.added_artifact = mods.added_artifact;
+                    if &comparable != mods
+                        && !absorbing_change_after_entry_v1(state, donor_link, entry, &live_vals)
                     {
                         return false;
                     }
