@@ -2762,35 +2762,29 @@ fn donor_def_and_face_match(
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
         && !crate::eternal_cube_c8c_v1::active_copy(state, donor.object)
     {
-        if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, donor.object) {
-            let Some(saved) = read_state(state)
-                .and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor))
-            else {
-                return false;
+        // The host may have been covered by Saheeli only after this
+        // capture. Her saved definition and face then play exactly the
+        // same role as the uncovered values. An earlier Aegis equip can
+        // have ended before she saved them.
+        let (underlying, face) =
+            if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, donor.object) {
+                let Some(saved) = read_state(state)
+                    .and_then(|c8b| c8b.saheeli_copies.iter().find(|c| c.host == donor))
+                else {
+                    return false;
+                };
+                (saved.card_def, saved.face_index)
+            } else {
+                (live.card_def, live.v4.face_index)
             };
-            if saved.card_def != card_def
-                || reconstruct_face_at_entry(state, donor.object, saved.face_index, at)
-                    != Some(face_index)
-            {
-                return false;
-            }
-        } else if live.card_def != card_def {
-            // The same uncovered permanent can outlive the equipment.
-            // A physical donor has no entry-copy or token origin above.
+        if underlying != card_def {
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
             return origin.is_none()
                 && aegis_definition_at_v1(
-                    state,
-                    donor,
-                    live.card_def,
-                    card_def,
-                    face_index,
-                    since,
-                    at,
+                    state, donor, underlying, card_def, face_index, since, at,
                 );
-        } else if reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-            != Some(face_index)
-        {
+        }
+        if reconstruct_face_at_entry(state, donor.object, face, at) != Some(face_index) {
             return false;
         }
     }
@@ -10923,11 +10917,10 @@ pub(crate) fn validate_completed_copy(
                 return false;
             }
             if donor_saheeli_live {
-                // Donor was NOT covered by Saheeli at `entry`, so a live
-                // `saheeli_copies` record must belong to a post-entry Saheeli
-                // resolution. Compare unconditionally against its saved
-                // pre-Saheeli definition, modifications, and face unless an
-                // Absorbing Man copy covered the donor.
+                // donor_def_and_face_match has already checked the captured
+                // definition and face, including any intervening Aegis.
+                // A later Saheeli activation also preserves the prior
+                // modifications unless Absorbing Man covered the donor.
                 if !has_valid_post_entry_saheeli(state, donor_link, entry) {
                     return false;
                 }
@@ -10939,21 +10932,11 @@ pub(crate) fn validate_completed_copy(
                 if !crate::eternal_cube_c8c_v1::active_copy(state, copy.copied.source)
                     && !has_unexpired_absorbing_before(state, donor_link, entry)
                 {
-                    if saved.card_def != copy.copied.card_def {
-                        return false;
-                    }
                     let mut saved_mods = saved.prev_mods.clone().unwrap_or_default();
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if mods != &saved_mods
-                        || reconstruct_face_at_entry(
-                            state,
-                            copy.copied.source,
-                            saved.face_index,
-                            entry,
-                        ) != Some(face_index)
-                    {
+                    if mods != &saved_mods {
                         return false;
                     }
                 }
