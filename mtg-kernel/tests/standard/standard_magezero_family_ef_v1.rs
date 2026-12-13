@@ -3620,6 +3620,11 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     resolve_stack(&mut state);
     assert_eq!(battlefield_named(&state, P0, "Gnome Soldier").len(), 2);
     assert!(state.players[0].restricted_mana_pool.0.is_empty());
+
+    // The Barracks has no front-face transform trigger on the next turn.
+    to_main_of(&mut state, P0);
+    assert_eq!(state.objects.get(smithy).v4.face_index, 1);
+    assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
 }
 
 #[test]

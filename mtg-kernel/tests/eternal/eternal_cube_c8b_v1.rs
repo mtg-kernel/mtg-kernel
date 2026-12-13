@@ -3763,14 +3763,15 @@ fn an_expired_saheeli_copy_and_a_spell_cannot_stand_in_for_equip() {
 }
 
 #[test]
-fn a_golem_returned_by_banishing_light_cannot_explain_an_aegis_copy() {
+fn a_golem_taken_from_journey_to_nowhere_cannot_explain_an_aegis_copy() {
     let (mut state, host) = prototyped_golem();
-    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    // Only the Golem belongs to P1, so it is Karn's sole choice.
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
     let aegis = aegis_exiling(&mut state, enforcer);
     let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
-    let light = put(&mut state, P0, "Banishing Light", Zone::Hand);
-    pool(&mut state, P0, &[ManaColor::W], 2);
-    cast(&mut state, light, &[]);
+    let journey = put(&mut state, P0, "Journey to Nowhere", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 1);
+    cast(&mut state, journey, &[]);
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseTargets { .. })
@@ -3778,12 +3779,20 @@ fn a_golem_returned_by_banishing_light_cannot_explain_an_aegis_copy() {
     choose_target(&mut state, Target::Object(golem));
     settled(&mut state);
     assert_eq!(zone(&state, golem), Zone::Exile);
+    let generation = state.objects.get(golem).zone_change_count;
     equip_aegis(&mut state, aegis, host, enforcer);
     let model = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
     let copy = reanimated_metamorph_copying(&mut state, model);
     assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
-    disenchant(&mut state, light);
-    assert_eq!(zone(&state, golem), Zone::Battlefield);
+    // Moving the card before Journey leaves records which incarnation
+    // left linked exile. The receipt survives the loss of both sources.
+    karn_takes_the_card(&mut state, golem);
+    disenchant(&mut state, journey);
+    assert_eq!(zone(&state, golem), Zone::Hand);
+    assert!(state.engine.event_history.iter().any(|entry| matches!(
+        entry, event::CommittedEvent::LinkedExileDepartureV1 { exiled, .. }
+            if exiled.object == golem && exiled.zone_change_count == generation
+    )));
     disenchant(&mut state, aegis);
     assert_prototyped_golem(&state, host, "after both exiles ended");
     refuse_substituted_model(&state, host);
@@ -3920,14 +3929,8 @@ fn a_returned_enforcer_that_only_later_copies_a_golem_cannot_supply_that_golem()
     refuse_substituted_model(&state, host);
 }
 
-/// P1 can take the card out of exile with Karn. On P0's next turn,
-/// Shock supplies a later target of the same permanent. Two damage lets
-/// even the original 3/3 live when the Aegis leaves.
-fn karn_takes_the_card_then_shock_targets_the_host(
-    state: &mut GameState,
-    card: ObjectId,
-    host: ObjectId,
-) {
+/// P1 takes their only exiled artifact with Karn and passes back to P0.
+fn karn_takes_the_card(state: &mut GameState, card: ObjectId) {
     through_cleanup(state);
     let karn = put(state, P1, "Karn, the Great Creator", Zone::Hand);
     pool(state, P1, &[], 4);
@@ -3952,6 +3955,16 @@ fn karn_takes_the_card_then_shock_targets_the_host(
     assert!(state.players[P1.index()].hand.contains(&card));
 
     to_next_main(state, P0);
+}
+
+/// Shock supplies a target after Karn took the card. Two damage lets
+/// even the original 3/3 live when the Aegis leaves.
+fn karn_takes_the_card_then_shock_targets_the_host(
+    state: &mut GameState,
+    card: ObjectId,
+    host: ObjectId,
+) {
+    karn_takes_the_card(state, card);
     shock_host(state, host);
 }
 
@@ -5376,6 +5389,44 @@ fn curie_dying_in_combat_records_its_power_before_the_draw_reaches_the_stack() {
     assert_eq!(state.players[P0.index()].hand.len(), hand + 12);
 }
 
+/// The Aegis gives Absorbing Man a legal target, but the physical card
+/// is in exile. Only the creature wearing the Aegis can trigger.
+#[test]
+fn an_exiled_absorbing_man_does_not_trigger_alongside_its_copy() {
+    for attached in [false, true] {
+        let mut state = plains();
+        let man = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
+        let host = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, man);
+        if attached {
+            equip(&mut state, aegis, host);
+            assert_eq!(named(&state, P0, "Absorbing Man"), [host]);
+        }
+        through_cleanup(&mut state);
+        pass_until(&mut state, |s| {
+            s.active_player == P0 && s.step == Step::Main1
+        });
+        assert_eq!(zone(&state, man), Zone::Exile);
+        assert_eq!(zone(&state, aegis), Zone::Battlefield);
+        let decision = next(&mut state);
+        if attached {
+            assert!(
+                matches!(&decision,
+                    Decision::ChooseTargets { spell, legal_targets, .. }
+                        if *spell == host && legal_targets.contains(&Target::Object(aegis))
+                ),
+                "{decision:?}"
+            );
+        } else {
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+                "{decision:?}"
+            );
+            assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
+        }
+    }
+}
+
 /// Minsc's damage needs the history entry immediately after the source's move.
 /// A resolved draw from an earlier turn has no claim on that entry, even
 /// though the same permanent still has a copy record with Curie's grant.
@@ -5424,7 +5475,11 @@ fn resolved_curie_draw_leaves_the_departure_entry_for_minsc_and_boo() {
     pass_until(&mut state, |s| {
         s.active_player == P0 && s.step == Step::Main1
     });
-    assert!(matches!(next(&mut state), Decision::ChooseTargets { spell, .. } if spell == host));
+    let decision = next(&mut state);
+    assert!(
+        matches!(&decision, Decision::ChooseTargets { spell, .. } if *spell == host),
+        "{decision:?}"
+    );
     choose_target(&mut state, Target::Object(other));
     settled(&mut state);
     assert_eq!(identity(&state, host), who);
