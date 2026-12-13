@@ -388,7 +388,13 @@ fn kozilek(
 /// a donated payment (the ordinary route does nothing there), not while a
 /// linked operation is actually suspended (it owns every event until it is
 /// answered), and only while the creature is the incarnation Flash put
-/// onto the battlefield.
+/// onto the battlefield, with a direct entry trigger of its own.
+///
+/// The early match is kept to that case, which a sacrifice would otherwise
+/// lose: for any other creature (a Phyrexian Metamorph copying Kappa
+/// Cannoneer, whose only trigger observes controlled artifacts entering),
+/// every trigger keeps its existing collection at the checkpoint after
+/// Flash, as before #1207.
 ///
 /// A merely potential linked operation does not stop the match. Its
 /// predicate reads the current stack, so it holds, for example, when Flash
@@ -406,6 +412,22 @@ fn captures_flash_entry(
             .stack_item_id
             .is_some_and(|id| crate::fixed_source_damage_v3::has_donated_payment(state, id))
         && binding_live(state, creature)
+        && has_direct_entry_trigger(state, creature.object)
+}
+
+/// Whether `object`'s current definition (a copy's copied one) prints an
+/// "when this enters" trigger (`TriggerCondition::Etb`) on its current face,
+/// from the table the trigger collector reads. The collector still decides
+/// suppression, ability loss, source and placement.
+fn has_direct_entry_trigger(state: &GameState, object: crate::ids::ObjectId) -> bool {
+    let live = state.objects.get(object);
+    crate::trigger::triggers_for(live.card_def)
+        .iter()
+        .any(|def| {
+            def.condition == crate::trigger::TriggerCondition::Etb
+                && def.home_zone == Zone::Battlefield
+                && def.face_index == live.v4.face_index
+        })
 }
 
 /// Match the triggers of the resolution's events so far (Kozilek's
@@ -732,6 +754,50 @@ mod tests {
                 (origin.zone, origin.zone_change_count),
                 (Zone::Battlefield, generation),
                 "{op:?}"
+            );
+        }
+    }
+
+    /// #1207: the early match is kept to creatures with a direct entry
+    /// trigger (Karmic Guide, Spellstutter Sprite). A creature whose only
+    /// trigger observes controlled artifacts entering (Kappa Cannoneer, as
+    /// a Phyrexian Metamorph copy becomes) keeps the checkpoint collection.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn flash_entry_capture_needs_a_direct_entry_trigger() {
+        use crate::engine::{self, Action, Decision};
+        use crate::ids::PlayerId;
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state};
+
+        let mut state = ready_state();
+        let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
+        let pool = &mut state.players[0].mana_pool;
+        pool[ManaColor::U.pool_index()] += 1;
+        pool[ManaColor::C.pool_index()] += 1;
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let item = state.stack.pop().unwrap();
+        let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        for (name, direct) in [
+            ("Karmic Guide", true),
+            ("Spellstutter Sprite", true),
+            ("Kappa Cannoneer", false),
+        ] {
+            let creature = put(&mut state, PlayerId::P0, name, Zone::Battlefield);
+            assert_eq!(
+                super::has_direct_entry_trigger(&state, creature),
+                direct,
+                "{name}"
+            );
+            let binding = super::bind(&state, creature);
+            assert_eq!(
+                super::captures_flash_entry(&state, &ctx, binding),
+                direct,
+                "{name}"
             );
         }
     }
