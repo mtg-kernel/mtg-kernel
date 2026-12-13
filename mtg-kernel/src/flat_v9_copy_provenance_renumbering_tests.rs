@@ -38912,12 +38912,14 @@ fn capture_after_curie_v1(same: bool) {
                 .retain(|c| c.host != link);
             edit
         };
+        let opponent = |state: &GameState| flipped_prior_controller_v1(state, payment);
         let mut edits: Vec<GameEditV1<'_>> = Vec::new();
         if stage != "departed" {
             edits.push(("missing permanent copy", &no_record));
         }
         if stage != "departed" || !same {
             edits.push(("missing payment", &missing));
+            edits.push(("opponent paid", &opponent));
         }
         finished_verdicts_v1(&mut wrong, &label, result, &edits);
         if let Ok(done) = result {
@@ -39036,6 +39038,21 @@ fn curie_and_saheeli_order_v1(physical: bool) {
                     &format!("{label} missing payment"),
                     &r9_unrelated_row_v1(&game, payment),
                     true,
+                );
+                let other_seat = flipped_prior_controller_v1(&game, payment);
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} opponent paid"),
+                    &other_seat,
+                    true,
+                );
+                let restored = flipped_prior_controller_v1(&other_seat, payment);
+                assert_eq!(restored, game);
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} payer restored"),
+                    &restored,
+                    false,
                 );
             }
             let mut changed = game.clone();
