@@ -57267,6 +57267,10 @@ enum ShowCopySaveV1 {
     CheckBounds,
     BeforeResolution,
     AfterResolution,
+    EarlierRecords,
+    EarlierDeparture,
+    RecordedParent,
+    ResumeWithReply,
 }
 
 fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
@@ -57279,9 +57283,59 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         game
     }
 
+    // The other player's first instant supplies a dated copy record.
+    // It can precede Show, or answer the old copy after a resume.
+    fn other_ritual(game: &mut GameState, resumed: bool) {
+        let other = PlayerId::P1;
+        let chandra = put(game, other, "Chandra, Hope's Beacon", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(game, chandra, 5);
+        let spell = put(game, other, "Dark Ritual", Zone::Hand);
+        add_mana_v1(game, other, &[(ManaColor::B, 1)]);
+        act_v1(game, Action::Pass);
+        cast_v1(game, spell, &[]);
+        run_until_v1(
+            game,
+            |s, d| {
+                matches!(d, Decision::CastSpellOrPass { .. })
+                    && s.stack.last().is_some_and(|item| {
+                        item.is_copy
+                            && s.objects
+                                .get(item.source)
+                                .spell_copy_origin
+                                .is_some_and(|origin| origin.parent == spell)
+                    })
+            },
+            |_, _| None,
+        );
+        let child = game.stack.last().unwrap().source;
+        let created = game.engine.event_history.iter().position(|row| {
+            matches!(row, CommittedEvent::SpellCopyCreatedV1 { copy, .. } if *copy == child)
+        }).unwrap();
+        if resumed {
+            *game = restored(&with_rows_spliced_v1(game, created, 1, &[]));
+        }
+        run_until_v1(
+            game,
+            |s, d| {
+                matches!(d, Decision::CastSpellOrPass { player, .. } if *player == PlayerId::P0)
+                    && !s
+                        .stack
+                        .iter()
+                        .any(|item| item.source == spell || item.source == child)
+            },
+            |_, _| None,
+        );
+        assert!(game.engine.event_history.iter().any(|row| {
+            matches!(row, CommittedEvent::SpellCopyCeasedV1 { copy, .. } if *copy == child)
+        }));
+    }
+
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
+    if matches!(saved, EarlierRecords | EarlierDeparture) {
+        other_ritual(&mut game, saved == EarlierDeparture);
+    }
     let host = r12a_golem_v1(&mut game, actor, true);
     let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
     let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
@@ -57305,17 +57359,47 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         },
         |_, _| None,
     );
+    let mut parent = show;
+    if saved == RecordedParent {
+        // Copy Chandra's still-waiting Show. Both ancestors stay below
+        // the joint entry, but only the immediate parent has a creation.
+        parent = game.stack.last().unwrap().source;
+        let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+        cast_v1(&mut game, lutri, &[]);
+        run_until_v1(
+            &mut game,
+            |s, d| {
+                matches!(d, Decision::CastSpellOrPass { .. })
+                    && s.stack
+                        .last()
+                        .is_some_and(|item| item.is_copy && item.source != parent)
+            },
+            |_, d| match d {
+                Decision::ChooseTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(parent)) =>
+                {
+                    Some(Action::ChooseTarget(Target::Object(parent)))
+                }
+                _ => None,
+            },
+        );
+    }
     let copy = game.stack.last().unwrap().source;
     let origin = game.objects.get(copy).spell_copy_origin.unwrap();
-    assert_eq!(origin.parent, show);
-    assert!(!origin.parent_was_copy);
+    assert_eq!(origin.parent, parent);
+    assert_eq!(origin.parent_was_copy, saved == RecordedParent);
     let creation = game.engine.event_history.iter().position(|event| {
         matches!(event, CommittedEvent::SpellCopyCreatedV1 { copy: card, .. } if *card == copy)
     }).unwrap();
-    if saved == BeforeResolution {
+    if matches!(saved, BeforeResolution | ResumeWithReply) {
         game = with_rows_spliced_v1(&game, creation, 1, &[]);
     }
     game = restored(&game);
+    if saved == ResumeWithReply {
+        other_ritual(&mut game, false);
+        assert_eq!(game.stack.last().unwrap().source, copy);
+    }
     let start = game.engine.event_history.len();
     run_until_v1(&mut game, idle_v1, |_, decision| match decision {
         Decision::ChooseEffectTargets { source, player, .. } if *source == copy => {
@@ -57382,6 +57466,34 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
     assert_eq!(copied.objects.get(enforcer).zone, Zone::Battlefield);
     assert_eq!(copied.objects.get(golem).zone, Zone::Exile);
     assert_relabeled_game_holds_v1("copied Show with Aegis", actor, &copied);
+    if matches!(
+        saved,
+        EarlierRecords | EarlierDeparture | RecordedParent | ResumeWithReply
+    ) {
+        let mut wrong = Vec::new();
+        let no_exit = with_rows_spliced_v1(&copied, ceased, 1, &[]);
+        if saved == ResumeWithReply {
+            // The older copy had no creation. A new response was
+            // recorded before it resolved, so it must have a departure.
+            verdict_v1(&mut wrong, "missing exit after resumption", &no_exit, true);
+        } else {
+            let no_start = with_rows_spliced_v1(&copied, creation, 1, &[]);
+            let neither = with_rows_spliced_v1(&no_exit, creation, 1, &[]);
+            verdict_v1(
+                &mut wrong,
+                "creation missing after records began",
+                &no_start,
+                true,
+            );
+            verdict_v1(
+                &mut wrong,
+                "both missing after records began",
+                &neither,
+                true,
+            );
+        }
+        assert!(wrong.is_empty(), "{saved:?}: {wrong:?}");
+    }
     if saved == CheckBounds {
         // A missing creation cannot excuse contradictory surviving rows.
         // Exercise the retained reader, independently of the restore checks
@@ -57446,4 +57558,24 @@ fn flat_v9_round19cs_eternal_old_resolved_show_copy_joins_the_entries() {
 #[test]
 fn flat_v9_round19ct_eternal_old_show_copy_must_span_both_entries() {
     copied_show_joint_entries_v1(ShowCopySaveV1::CheckBounds);
+}
+
+#[test]
+fn flat_v9_round19cu_eternal_recorded_ritual_predates_the_show_cast() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::EarlierRecords);
+}
+
+#[test]
+fn flat_v9_round19cu_eternal_resumed_ritual_departure_predates_the_show_cast() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::EarlierDeparture);
+}
+
+#[test]
+fn flat_v9_round19cu_eternal_show_copy_after_a_recorded_copy_parent() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::RecordedParent);
+}
+
+#[test]
+fn flat_v9_round19cu_eternal_an_old_show_copy_can_receive_a_new_response() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::ResumeWithReply);
 }
