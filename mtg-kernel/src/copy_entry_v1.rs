@@ -2859,7 +2859,9 @@ fn stage_payment_at_v1(
 /// Stage records each host incarnation, including after it leaves. The
 /// activation has no dedicated receipt. Look for a possible land target
 /// after the installed form and before the receiver took its snapshot.
-fn stage_definition_at_v1(
+/// Return the earliest possible start of the copied form so that an
+/// activation it supplies cannot use a model that was already gone.
+fn stage_definition_start_v1(
     state: &GameState,
     host: ObjectLinkV4,
     original: u16,
@@ -2867,22 +2869,20 @@ fn stage_definition_at_v1(
     face: u8,
     since: usize,
     at: usize,
-) -> bool {
+) -> Option<usize> {
     if !state
         .eternal_v1
         .as_ref()
         .is_some_and(|et| et.e7a.stage_hosts.contains(&host))
         || !definition_is_land_v1(copied, None)
     {
-        return false;
+        return None;
     }
-    let Some(stage) = card_id_by_name("Thespian's Stage") else {
-        return false;
-    };
+    let stage = card_id_by_name("Thespian's Stage")?;
     if ![stage, original, copied].into_iter().all(|id| {
         crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
     }) {
-        return false;
+        return None;
     }
     // Only a subsequent Woodland expiration can remove the permanent
     // record without ending the host incarnation.
@@ -2890,12 +2890,10 @@ fn stage_definition_at_v1(
         && !crate::eternal_legacy_e7a_v1::active_copy(state, host.object)
         && !link_had_name(state, host, "Shifting Woodland")
     {
-        return false;
+        return None;
     }
-
-    let Some(land) = CARD_DEFS.get(usize::from(copied)) else {
-        return false;
-    };
+    let land = CARD_DEFS.get(usize::from(copied))?;
+    let mut start = None;
     let history = &state.engine.event_history;
     let mut since_expiration = true;
     for i in (since..at).rev() {
@@ -2909,7 +2907,7 @@ fn stage_definition_at_v1(
             && matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
             if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host: applied, .. } if *applied == host))
         {
-            return false;
+            break;
         }
         if !stage_payment_at_v1(state, host, i, row).is_some_and(|model| {
             incarnation_had_card_def_v1(state, model.object, model.zone_change_count, copied)
@@ -2920,10 +2918,10 @@ fn stage_definition_at_v1(
             definition_is_land_v1(copied, Some(first))
                 && face_after_transforms_between(state, host.object, first, i + 1, at) == Some(face)
         }) {
-            return stage_position_possible_v1(state, host, at);
+            start = Some(i + 1);
         }
     }
-    false
+    start.filter(|_| stage_position_possible_v1(state, host, at))
 }
 
 fn woodland_form_possible_v1(
@@ -2960,18 +2958,21 @@ fn woodland_form_possible_v1(
             && face_after_transforms_between(state, host.object, 0, start, at) == Some(face))
 }
 
-/// An uncovered Woodland may have supplied its temporary form before
-/// cleanup. Both definitions survive on the same land. The graveyard
-/// model need not have stayed there until the receiver entered.
+/// An uncovered Woodland or a Stage that copied it may have supplied
+/// the temporary form before cleanup. The graveyard model need only be
+/// available after the land could activate and before the capture.
 fn expired_woodland_form_v1(
     state: &GameState,
     host: ObjectLinkV4,
-    woodland: u16,
+    original: u16,
     copied: u16,
     face: u8,
     since: usize,
     at: usize,
 ) -> bool {
+    let Some(woodland) = card_id_by_name("Shifting Woodland") else {
+        return false;
+    };
     let history = &state.engine.event_history;
     if at >= history.len()
         || !temporary_copy_may_have_expired_v1(state, at)
@@ -2981,6 +2982,17 @@ fn expired_woodland_form_v1(
     {
         return false;
     }
+    let since = if original == woodland {
+        since
+    } else if Some(original) == card_id_by_name("Thespian's Stage") {
+        let Some(first) = stage_definition_start_v1(state, host, original, woodland, 0, since, at)
+        else {
+            return false;
+        };
+        first
+    } else {
+        return false;
+    };
     let (turn_start, _) = turn_window_containing(state, at);
     woodland_form_possible_v1(state, host, copied, face, since.max(turn_start), at, None)
 }
@@ -3136,7 +3148,7 @@ fn overwriting_definition_at_v1(
 ) -> bool {
     aegis_borrow_at_v1(state, donor, (original, borrowed, face), since, at, None)
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
-        || stage_definition_at_v1(state, donor, original, borrowed, face, since, at)
+        || stage_definition_start_v1(state, donor, original, borrowed, face, since, at).is_some()
         || woodland_over_saheeli_v1(state, donor, original, borrowed, face, since, at)
 }
 
@@ -4453,10 +4465,10 @@ fn aegis_borrow_at_v1(
     })
 }
 
-/// A Metamorph that entered as Shifting Woodland can activate the land's
-/// ability itself. The later copy hides the Vintage grant, even if it shows
-/// the same printing. A cast has no named donor, so require a possible model
-/// at that entry. A return has the earlier copy's exact receipt.
+/// A Metamorph that entered as Woodland or acquired it through Stage
+/// can activate the land itself. The later copy hides the Vintage grant,
+/// even for the same printing. A cast needs a possible model at entry.
+/// A return has the earlier copy's exact receipt.
 fn metamorph_woodland_at_v1(
     state: &GameState,
     host: ObjectLinkV4,
@@ -4481,11 +4493,8 @@ fn metamorph_woodland_at_v1(
         return false;
     }
     let history = &state.engine.event_history;
-    if let Some(prior) = noncast_entry_link(state, host, at) {
-        if prior.copied.card_def != woodland {
-            return false;
-        }
-    } else {
+    let prior = noncast_entry_link(state, host, at);
+    if prior.is_none() {
         let Some(live) = state.objects.try_get(host.object) else {
             return false;
         };
@@ -4500,17 +4509,36 @@ fn metamorph_woodland_at_v1(
                         && crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
                             == Ok(Some(metamorph)))
             })
-            || !any_permanent_named_on_battlefield_at(
-                state, "Shifting Woodland", Some(host.object), entered,
-            )
         {
             return false;
         }
     }
-    let since = history[entered + 1..at]
+    let possible = |id: u16, name: &str| {
+        prior.map_or_else(
+            || any_permanent_named_on_battlefield_at(state, name, Some(host.object), entered),
+            |receipt| receipt.copied.card_def == id,
+        )
+    };
+    let first = if possible(woodland, "Shifting Woodland") {
+        entered + 1
+    } else {
+        let Some(stage) = card_id_by_name("Thespian's Stage") else {
+            return false;
+        };
+        if !possible(stage, "Thespian's Stage") {
+            return false;
+        }
+        let Some(start) =
+            stage_definition_start_v1(state, host, stage, woodland, 0, entered + 1, at)
+        else {
+            return false;
+        };
+        start
+    };
+    let since = history[first..at]
         .iter()
         .rposition(|ev| matches!(ev, CommittedEvent::UpkeepBegan { .. }))
-        .map_or(entered + 1, |offset| entered + 2 + offset);
+        .map_or(first, |offset| first + 1 + offset);
     woodland_lifetime_matches_v1(state, host, since, at)
         && woodland_form_possible_v1(state, host, copied, face, since, at, None)
 }
@@ -4867,7 +4895,6 @@ fn donor_def_and_face_match(
                 && (overwriting_definition_at_v1(
                     state, donor, underlying, card_def, face_index, since, at,
                 ) || (prototyped != Some(true)
-                    && Some(underlying) == card_id_by_name("Shifting Woodland")
                     && expired_woodland_form_v1(
                         state, donor, underlying, card_def, face_index, since, at,
                     )));
