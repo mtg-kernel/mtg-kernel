@@ -5991,7 +5991,8 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// the resolution is shown instead. The card is in that graveyard
 /// incarnation from the cast to the entry (no move between) or, round 19d
 /// of PR #1173 (rulings 1938-1947), from the latest completed Misdirection
-/// aimed at the spell (`retargeted_to_v1`), and the spell on the stack at
+/// (round 21a, rulings 2054-2063: or Commandeer) aimed at the spell
+/// (`retargeted_to_v1`), and the spell on the stack at
 /// its cast generation at the entry. The spell's own next
 /// move off the stack ends that resolution. Flashback and replacement
 /// effects can send the spell to exile instead of the graveyard. Between
@@ -6034,6 +6035,7 @@ fn spell_resolved_return_v1(
     // Round 19d of PR #1173 (rulings 1938-1947): or in that incarnation when
     // a completed Misdirection chose it as the new target
     // (`retargeted_to_v1`). Round 20b: none when that is contradicted.
+    // Round 21a (rulings 2054-2063): or a completed Commandeer.
     if (zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
         && !retargeted_to_v1(state, (cast_at, receipt), card, entry)?)
         || zone_and_zcc_before(state, receipt.spell, entry)
@@ -8085,7 +8087,8 @@ fn inner_sprite_returns_v1(
 /// - Reanimate, cast as though it had flash
 ///   (`targeted_spell_response_v1`): the checked printing, the Sprite in
 ///   that graveyard incarnation from the cast (round 19d, rulings
-///   1938-1947: or from a completed Misdirection's new choice) to the
+///   1938-1947: or from a completed Misdirection's or, round 21a, a
+///   Commandeer's new choice) to the
 ///   return, the spell on the stack at its cast generation, its caster's
 ///   one loss of the Sprite's mana value, as the writer replaces it, and
 ///   then that departure, with nothing crossing between. Its unrecorded
@@ -9514,17 +9517,27 @@ fn resolved_under_v1(
 /// spell's departure) shows it. A Misdirection aimed elsewhere, unfinished,
 /// or completed before the card reached its graveyard shows nothing. Round
 /// 20b (rulings 2005-2017): by each Misdirection's final aim; None when a
-/// Misdirection's rows contradict the history.
+/// Misdirection's rows contradict the history. Round 21a (rulings
+/// 2054-2063, review of 11fce7756, finding 1): or a Commandeer's, which
+/// offers the taken spell's targets again as it resolves, its control
+/// changed or not (`eternal_vintage_e7b_v1::stage_retarget_slot`); the
+/// latest of either.
 fn retargeted_to_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
     card: (ObjectId, u32),
     entry: usize,
 ) -> Option<bool> {
-    let misdirections =
+    let mut retargeters =
         completed_spells_aimed_at_v1(state, (cast_at, receipt), "Misdirection", entry)?;
+    retargeters.extend(completed_spells_aimed_at_v1(
+        state,
+        (cast_at, receipt),
+        "Commandeer",
+        entry,
+    )?);
     Some(
-        misdirections
+        retargeters
             .iter()
             .max_by_key(|&&(left, _)| left)
             .is_some_and(|&(left, _)| {
@@ -9569,7 +9582,8 @@ fn retargeted_to_v1(
 /// nothing. Otherwise the departure and caster of each whose final aim is
 /// the aimed spell, in publication order. Shared by
 /// `resolved_under_v1` (Commandeer) and `retargeted_to_v1`
-/// (Misdirection), whose targets are spells and always logged.
+/// (Misdirection and, round 21a, Commandeer), whose targets are spells and
+/// always logged.
 fn completed_spells_aimed_at_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
