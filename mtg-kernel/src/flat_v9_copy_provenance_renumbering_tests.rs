@@ -41939,6 +41939,75 @@ fn grow_golem_v1(game: &mut GameState, host: ObjectId) {
 
 #[test]
 fn flat_v9_round19aa_eternal_spell_before_entry_and_equip_after_entry() {
+    check_late_equip_v1(grow_golem_v1);
+}
+
+#[test]
+fn flat_v9_round19ah_eternal_paid_damage_does_not_equip_aegis() {
+    check_late_equip_v1(|game, host| {
+        let source = put(game, PlayerId::P0, "Mogg Fanatic", Zone::Battlefield);
+        let start = game.engine.event_history.len();
+        activate_v1(game, source, 0, &[Target::Object(host)]);
+        settle_choosing_v1(game, None);
+        assert_eq!(game.objects.get(source).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(host).damage, 1);
+        assert!(game.engine.event_history[start..]
+            .iter()
+            .any(|event| matches!(event, CommittedEvent::FixedDamagePaidV3 { .. })));
+    });
+}
+
+#[test]
+fn flat_v9_round19ah_eternal_minsc_target_does_not_equip_aegis() {
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    check_late_equip_v1(|game, host| {
+        let actor = PlayerId::P0;
+        let source = put(game, actor, "Minsc & Boo, Timeless Heroes", Zone::Hand);
+        add_mana_v1(
+            game,
+            actor,
+            &[(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)],
+        );
+        cast_v1(game, source, &[]);
+        run_until_v1(game, idle_v1, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+                .then_some(Action::ChooseEffectOption(1))
+        });
+        let boo = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&id| {
+                crate::card_def::CARD_DEFS[usize::from(game.objects.get(id).card_def)].name
+                    == "Boo Token"
+            })
+            .expect("Boo entered");
+        let start = game.engine.event_history.len();
+        activate_v1(game, source, 1, &[]);
+        run_until_v1(game, idle_v1, |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(boo)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(boo)))
+            }
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(host)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(host)))
+            }
+            _ => None,
+        });
+        assert_eq!(game.objects.get(host).damage, 1);
+        assert!(game.engine.event_history[start..].iter().any(|row| {
+            matches!(row, CommittedEvent::EternalOwnedDrawV1 { journal }
+                if matches!(journal.as_ref(), JournalV1::MinscTarget(_)))
+        }));
+    });
+}
+
+/// Challenge the recorded donor with a host that was targeted before
+/// the entry but first wore the Equipment afterward.
+fn check_late_equip_v1(target: fn(&mut GameState, ObjectId)) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -41947,7 +42016,7 @@ fn flat_v9_round19aa_eternal_spell_before_entry_and_equip_after_entry() {
     cast_v1(&mut game, model, &[]);
     settle_choosing_v1(&mut game, None);
     let (aegis, _) = aegis_before_equip_v1(&mut game, "Myr Enforcer");
-    grow_golem_v1(&mut game, host);
+    target(&mut game, host);
     let mut copied = reanimated_v1(&game, actor, model).unwrap();
     move_aegis_v1(&mut copied, aegis, host);
     assert_eq!(
@@ -42122,7 +42191,6 @@ fn flat_v9_round19ag_eternal_link_to_the_enforcer_after_karn() {
 /// Removing the Equipment retires the link without returning that card.
 fn retained_aegis_return_v1(printing: &str) {
     let actor = PlayerId::P0;
-    let other = actor.opponent();
     let (mut game, aegis, card, index) = moved_aegis_after_copy_v1(printing);
     let saved = game.engine.linked_exile_records[index];
     let mut wrong = Vec::new();
@@ -42140,16 +42208,7 @@ fn retained_aegis_return_v1(printing: &str) {
     phase_token_with_charm_v1(&mut phased, actor, aegis);
     check("phased equipment", &phased);
 
-    r21k_first_main_v1(&mut game, other);
-    let karn = put(&mut game, other, "Karn, the Great Creator", Zone::Hand);
-    add_mana_v1(&mut game, other, &[(ManaColor::C, 4)]);
-    cast_v1(&mut game, karn, &[]);
-    settle_choosing_v1(&mut game, None);
-    activate_v1(&mut game, karn, 1, &[]);
-    settle_choosing_v1(&mut game, Some(card));
-    assert_eq!(game.objects.get(card).zone, Zone::Hand);
-    assert!(game.players[other.index()].hand.contains(&card));
-    r21k_first_main_v1(&mut game, actor);
+    retrieve_exile_with_karn_v1(&mut game, card);
     check("retrieved", &game);
 
     disenchant_aegis_v1(&mut game, actor, aegis);
@@ -42157,6 +42216,109 @@ fn retained_aegis_return_v1(printing: &str) {
     assert!(!game.engine.linked_exile_records.contains(&saved));
     verdict_v1(&mut wrong, "retired", &game, false);
     finished_relabeled_verdict_v1(&mut wrong, "retired", actor, &Ok(game));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn retrieve_exile_with_karn_v1(game: &mut GameState, card: ObjectId) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    r21k_first_main_v1(game, other);
+    let karn = put(game, other, "Karn, the Great Creator", Zone::Hand);
+    add_mana_v1(game, other, &[(ManaColor::C, 4)]);
+    cast_v1(game, karn, &[]);
+    settle_choosing_v1(game, None);
+    activate_v1(game, karn, 1, &[]);
+    settle_choosing_v1(game, Some(card));
+    assert_eq!(game.objects.get(card).zone, Zone::Hand);
+    assert!(game.players[other.index()].hand.contains(&card));
+    r21k_first_main_v1(game, actor);
+}
+
+#[test]
+fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let (aegis, elf) = aegis_before_equip_v1(&mut game, "Llanowar Elves");
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Battlefield,
+    );
+    let wrenn = put(&mut game, actor, "Wrenn and Six", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::R, 1), (ManaColor::G, 1)]);
+    cast_v1(&mut game, wrenn, &[]);
+    settle_choosing_v1(&mut game, None);
+    activate_v1(&mut game, wrenn, 1, &[Target::Object(card)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(card).damage, 1);
+    let swords = put(&mut game, actor, "Swords to Plowshares", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
+    cast_v1(&mut game, swords, &[Target::Object(card)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(card).zone, Zone::Exile);
+    assert!(game.objects.get(card).v4.exiled_by.is_none());
+    move_aegis_v1(&mut game, aegis, host);
+    assert_eq!(
+        game.objects.get(host).card_def,
+        game.objects.get(elf).card_def
+    );
+
+    let mut copied = reanimated_v1(&game, actor, model).unwrap();
+    let other = put(&mut copied, actor, "Myr Enforcer", Zone::Battlefield);
+    move_aegis_v1(&mut copied, aegis, other);
+    retrieve_exile_with_karn_v1(&mut copied, card);
+    check_other_donor_v1(&copied, model, host);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    check_other_donor_v1(&copied, model, host);
+}
+
+#[test]
+fn flat_v9_round19ai_eternal_a_completed_response_allows_the_earlier_exile_trigger() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Battlefield,
+    );
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    cast_v1(&mut game, aegis, &[]);
+    run_until_v1(
+        &mut game,
+        |_, decision| {
+            matches!(decision,
+                Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(card))
+            )
+        },
+        |_, _| None,
+    );
+    act_v1(&mut game, Action::ChooseTarget(Target::Object(card)));
+    let shock = put(&mut game, actor, "Shock", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut game, shock, &[Target::Object(card)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(shock).zone, Zone::Graveyard);
+    assert_eq!(
+        game.objects.get(card).v4.exiled_by,
+        Some(live_link_v1(&game, aegis))
+    );
+    move_aegis_v1(&mut game, aegis, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    let other = put(&mut copied, actor, "Myr Enforcer", Zone::Battlefield);
+    move_aegis_v1(&mut copied, aegis, other);
+    retrieve_exile_with_karn_v1(&mut copied, card);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "response completed", &copied, false);
+    finished_relabeled_verdict_v1(&mut wrong, "link", actor, &Ok(copied.clone()));
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    verdict_v1(&mut wrong, "equipment gone", &copied, false);
+    finished_relabeled_verdict_v1(&mut wrong, "after return", actor, &Ok(copied));
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
