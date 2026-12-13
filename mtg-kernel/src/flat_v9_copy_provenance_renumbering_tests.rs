@@ -44275,6 +44275,15 @@ fn unrelated_swords_v1(aim: SwordsAimV1) {
 /// The new trigger chooses its target with the spell already below it.
 #[test]
 fn flat_v9_round19an_eternal_aegis_returns_while_paying_for_beseech() {
+    bargained_borrow_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ap_eternal_counter_the_bargained_spell_under_the_aegis_trigger() {
+    bargained_borrow_v1(true);
+}
+
+fn bargained_borrow_v1(countered: bool) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -44291,20 +44300,40 @@ fn flat_v9_round19an_eternal_aegis_returns_while_paying_for_beseech() {
     add_mana_v1(&mut game, other, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
     let start = game.engine.event_history.len();
     cast_v1(&mut game, spell, &[]);
-    run_until_v1(&mut game, idle_v1, |state, decision| match decision {
-        Decision::ChooseEffectOption { source, .. }
-            if *source == spell && state.objects.get(binding).zone == Zone::Battlefield =>
-        {
-            Some(Action::ChooseEffectOption(1))
-        }
-        Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&binding) => {
-            Some(Action::ChooseCostTarget(binding))
-        }
-        Decision::ChooseTargets { spell: source, .. } if *source == aegis => {
-            Some(Action::ChooseTarget(Target::Object(card)))
-        }
-        _ => None,
-    });
+    run_until_v1(
+        &mut game,
+        |state, decision| {
+            if !countered {
+                return idle_v1(state, decision);
+            }
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state.stack.last().is_some_and(|item| item.source == aegis)
+        },
+        |state, decision| match decision {
+            Decision::ChooseEffectOption { source, .. }
+                if *source == spell && state.objects.get(binding).zone == Zone::Battlefield =>
+            {
+                Some(Action::ChooseEffectOption(1))
+            }
+            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&binding) => {
+                Some(Action::ChooseCostTarget(binding))
+            }
+            Decision::ChooseTargets { spell: source, .. } if *source == aegis => {
+                Some(Action::ChooseTarget(Target::Object(card)))
+            }
+            _ => None,
+        },
+    );
+    if countered {
+        assert_eq!(game.stack.len(), 2);
+        assert_eq!(game.stack[0].source, spell);
+        let counter = put(&mut game, actor, "Counterspell", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 2)]);
+        cast_v1(&mut game, counter, &[Target::Object(spell)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(counter).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    }
     assert_eq!(game.objects.get(binding).zone, Zone::Graveyard);
     assert_eq!(
         game.objects.get(card).v4.exiled_by,
@@ -44321,16 +44350,62 @@ fn flat_v9_round19an_eternal_aegis_returns_while_paying_for_beseech() {
     assert!(rows.any(|ev| matches!(ev,
         CommittedEvent::Targeted { target, .. } if *target == card
     )));
+    let left = |ev: &CommittedEvent| {
+        matches!(ev,
+            CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == spell
+        )
+    };
+    if countered {
+        assert!(rows.any(|ev| matches!(ev,
+            CommittedEvent::Targeted { target, .. } if *target == spell
+        )));
+        assert!(rows.any(left));
+    }
     assert!(rows.any(|ev| matches!(ev,
         CommittedEvent::ZoneChange { object, to: Zone::Exile, .. } if *object == card
     )));
-    assert!(rows.any(|ev| matches!(ev,
-        CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == spell
-    )));
+    if !countered {
+        assert!(rows.any(left));
+    }
     r21k_first_main_v1(&mut game, actor);
     move_aegis_v1(&mut game, aegis, host);
     let mut copied = reanimated_v1(&game, actor, host).unwrap();
     golem_recipient_v1(&copied, host, false);
+    if countered {
+        let (at, generation) = copied
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .find_map(|(at, ev)| match ev {
+                CommittedEvent::Targeted {
+                    target,
+                    target_zone_change_count,
+                    ..
+                } if *target == spell => Some((at, *target_zone_change_count)),
+                _ => None,
+            })
+            .expect("Counterspell aimed at Beseech");
+        let replace = |state: &GameState, value: u32| {
+            with_history_row_v1(state, at, |row| {
+                row["Targeted"]["target_zone_change_count"] = value.into();
+            })
+        };
+        let mut wrong = Vec::new();
+        let mut check = |stage: &str, state: &GameState| {
+            verdict_v1(&mut wrong, stage, state, false);
+            let edited = replace(state, generation + 1);
+            verdict_v1(&mut wrong, "other Beseech generation", &edited, true);
+            let restored = replace(&edited, generation);
+            verdict_v1(&mut wrong, "aim restored", &restored, false);
+            finished_relabeled_verdict_v1(&mut wrong, stage, actor, &Ok(restored));
+        };
+        check("countered below", &copied);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        check("returned after counter", &copied);
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        return;
+    }
     assert_relabeled_game_holds_v1("bargained", actor, &copied);
     disenchant_aegis_v1(&mut copied, actor, aegis);
     assert_relabeled_game_holds_v1("returned after bargain", actor, &copied);
