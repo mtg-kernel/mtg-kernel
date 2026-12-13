@@ -16628,6 +16628,15 @@ fn r9l_game_v1(
     returning: bool,
     route: R9lRouteV1,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_setup_v1(actor, returning, route, |_| {})
+}
+
+fn r9l_game_setup_v1(
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
@@ -16773,6 +16782,7 @@ fn r9l_game_v1(
         let card = put(&mut state, owner, returned, Zone::Graveyard);
         [teferi, card]
     });
+    setup(&mut state);
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -28828,6 +28838,142 @@ fn flat_v9_round19c_eternal_flashed_necromancy_sprite_removes_brainstorm_after_d
          by the opponent's Necromancy after the actor's Faerie Mastermind answered its trigger, \
          countered Brainstorm, below the actor's Necromancy",
     );
+}
+
+fn r20d_next_upkeep_v1(state: &mut GameState) -> Result<(), String> {
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == PlayerId::P1
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    Ok(())
+}
+
+fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    let thief = put(game, actor, "Oko, Thief of Crowns", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(game, thief, 4);
+    activate_v1(game, thief, 1, &[Target::Object(bloodletter)]);
+    settle_choosing_v1(game, None);
+    assert!(!crate::continuous_characteristics_v1::printed_abilities_active(game, bloodletter));
+    assert_eq!(
+        game.objects.get(bloodletter).name,
+        "Bloodletter of Aclazotz"
+    );
+}
+
+/// The same printed card throughout. Oko acts on either side of the Reanimate life
+/// loss. Its timing must survive both an upkeep and the creature's departure.
+fn r20d_loss_v1(counter: R16aCounterV1, early: bool) {
+    let actor = PlayerId::P0;
+    let how = if early {
+        R18aReturnV1::Reanimate
+    } else {
+        R18aReturnV1::BloodletterReanimate
+    };
+    let route = R9lRouteV1::RemovedAfterTarget(counter, R15lRemovalV1::ReturnedSprite(how), false);
+    let (settled, _) = r9l_game_setup_v1(actor, true, route, |game| {
+        if early {
+            let bloodletter = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+            r20d_elk_v1(game, actor, bloodletter);
+        }
+    });
+    let game = settled.expect("the Sprite counters Brainstorm before Ritual is countered");
+    let bloodletter = game
+        .objects
+        .iter()
+        .find_map(|(object, live)| (live.name == "Bloodletter of Aclazotz").then_some(object))
+        .unwrap();
+    let expected = if early { 2 } else { 4 };
+    let history = &game.engine.event_history;
+    let losses: Vec<_> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, row)| match row {
+            CommittedEvent::LifeLoss { player, amount } if *player == actor.opponent() => {
+                Some((at, *amount))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(loss, amount)] = losses.as_slice() else {
+        panic!("one Reanimate loss: {losses:?}")
+    };
+    assert_eq!(amount, expected);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}")
+    };
+    let mut wrong = Vec::new();
+    let check = |wrong: &mut Vec<String>, stage: &str, result: &Result<GameState, String>| {
+        let label = format!("R20d {stage}, early Elk {early}");
+        let change = |game: &GameState, value: i32| {
+            with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
+        };
+        finished_verdicts_v1(
+            wrong,
+            &label,
+            result,
+            &[
+                ("other timing", &|g| change(g, 6 - expected)),
+                ("extra doubling", &|g| change(g, 8)),
+                ("unrelated amount", &|g| change(g, 3)),
+            ],
+        );
+        if let Ok(done) = result {
+            let edited = change(done, 3);
+            verdict_v1(
+                wrong,
+                &format!("{label}: restored"),
+                &change(&edited, expected),
+                false,
+            );
+        }
+        finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
+    };
+    let copied = reanimated_v1(&game, actor, paid);
+    check(&mut wrong, "capture", &copied);
+    if !early {
+        let boundary = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, r20d_next_upkeep_v1));
+        check(&mut wrong, "active through next upkeep", &boundary);
+    }
+    let elk = if early {
+        copied
+    } else {
+        copied.and_then(|done| {
+            continued_v1(&done, |state| {
+                r20d_elk_v1(state, actor, bloodletter);
+                Ok(())
+            })
+        })
+    };
+    if !early {
+        check(&mut wrong, "later Elk", &elk);
+    }
+    let gone = elk
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| r12a_cast_down_v1(state, actor, bloodletter));
+    check(&mut wrong, "departed", &gone);
+    let later = elk.and_then(|done| continued_v1(&done, r20d_next_upkeep_v1));
+    check(&mut wrong, "next upkeep", &later);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20d_eternal_oko_removes_bloodletter_before_reanimate() {
+    r20d_loss_v1(R16aCounterV1::Sprite, true);
+}
+
+#[test]
+fn flat_v9_round20d_eternal_oko_removes_bloodletter_after_reanimate() {
+    r20d_loss_v1(R16aCounterV1::Decree, false);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
