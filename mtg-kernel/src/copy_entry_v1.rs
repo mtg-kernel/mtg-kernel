@@ -3156,9 +3156,33 @@ fn aegis_borrow_at_v1(
         // The exiled card must still be available for the attachment
         // trigger. Karn can take it to hand without ending the borrow.
         let start = i + 1;
-        let end = history[start..].iter().position(|row| {
-            matches!(row, CommittedEvent::ZoneChange { object: moved, .. } if moved == object)
-        }).map_or(at, |offset| start + offset);
+        let movement = state.engine.event_history[start..]
+            .iter()
+            .enumerate()
+            .find_map(|(offset, row)| match row {
+                CommittedEvent::ZoneChange {
+                    object: moved,
+                    from,
+                    to,
+                    ..
+                } if moved == object => Some((start + offset, *from, *to)),
+                _ => None,
+            });
+        let end = movement.map_or(at, |(when, ..)| at.min(when));
+        // Aegis returns a nonland only after its own departure. The
+        // order still distinguishes a simultaneous Journey once both
+        // links are gone. An earlier trip to hand ends this inquiry.
+        let returned = match movement {
+            Some((when, Zone::Exile, Zone::Battlefield))
+                if *from == Zone::Battlefield
+                    && !def.has_type(crate::card_def::CardType::Land)
+                    && zone_and_zcc_before(state, *object, when)
+                        == Some((Zone::Exile, generation)) =>
+            {
+                Some(when)
+            }
+            _ => None,
+        };
         let window = &history[start..end];
         let equipped = aegis_target_in_v1(state, window, donor).is_some();
         if !equipped && !link_had_name(state, donor, crate::eternal_cube_c8c_v1::THIEVING_SKYDIVER)
@@ -3172,6 +3196,7 @@ fn aegis_borrow_at_v1(
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
                 if !present(i)
+                    || returned.is_some_and(present)
                     || aegis_elsewhere_at_entry_v1(state, link, donor, at)
                     || !aegis_attachment_possible_v1(state, link, at)
                 {
