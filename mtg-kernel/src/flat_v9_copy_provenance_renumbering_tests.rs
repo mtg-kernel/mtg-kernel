@@ -32371,6 +32371,111 @@ fn flat_v9_round21j_popular_day_of_black_sun_below_bloodletters_mana_value() {
     r21j_regeneration_v1(false);
 }
 
+/// Only the copy can affect this incarnation. The physical Day has
+/// already gone to the graveyard when Shallow Grave returns the host.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r21u_copied_day_v1(early: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Bloodletter of Aclazotz", Zone::Graveyard);
+    let hollow = put(&mut game, actor, "Yavimaya Hollow", Zone::Battlefield);
+    let chandra = put(
+        &mut game,
+        actor,
+        "Chandra, Hope's Beacon",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, chandra, 5);
+    let sun = put(&mut game, actor, "Day of Black Sun", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 2), (ManaColor::C, 4)]);
+    cast_v1(&mut game, sun, &[]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::ChooseEffectOption { .. } | Decision::ChooseFullRangeCastXValueV59 { .. }
+    ));
+    act_v1(&mut game, Action::ChooseEffectOption(4));
+    let at_copy = |state: &GameState, decision: &Decision| {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+            && state.stack.last().is_some_and(|item| {
+                item.is_copy
+                    && item.v4.x_value == 4
+                    && state
+                        .objects
+                        .get(item.source)
+                        .spell_copy_origin
+                        .is_some_and(|origin| origin.parent == sun)
+            })
+    };
+    run_until_v1(&mut game, at_copy, |_, _| None);
+    let copy = game.stack.last().unwrap().source;
+    let counter = put(&mut game, actor, "Counterspell", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 2)]);
+    cast_v1(&mut game, counter, &[Target::Object(sun)]);
+    run_until_v1(&mut game, at_copy, |_, _| None);
+    assert_eq!(game.objects.get(sun).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(host).zone, Zone::Graveyard);
+    if !early {
+        settle_choosing_v1(&mut game, None);
+    }
+    let grave = put(&mut game, actor, "Shallow Grave", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    cast_v1(&mut game, grave, &[]);
+    if early {
+        run_until_v1(&mut game, at_copy, |_, _| None);
+        assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+        activate_v1(&mut game, hollow, 0, &[Target::Object(host)]);
+    }
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(
+        crate::popular_w07_v1::removal_timestamp(&game, host).is_some(),
+        early
+    );
+    let history = &game.engine.event_history;
+    let left = history
+        .iter()
+        .position(|row| {
+            matches!(row,
+                CommittedEvent::SpellCopyCeasedV1 { copy: object, .. } if *object == copy
+            )
+        })
+        .expect("the virtual Day ceased");
+    let entered = history.iter().position(|row| matches!(row,
+        CommittedEvent::ZoneChange { object, from: Zone::Graveyard, to: Zone::Battlefield, .. }
+            if *object == host
+    )).expect("the Bloodletter entered from the graveyard");
+    assert_eq!(entered < left, early);
+    let game = r21e_response_v1(game);
+    let expected = if early { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "Day copy", &copied, loss, expected, true);
+    let gone = copied.and_then(|state| r12a_cast_down_v1(&state, actor, host));
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Day copy after departure",
+        &gone,
+        loss,
+        expected,
+        !early,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21u_popular_chandras_day_suppresses_returned_bloodletter() {
+    r21u_copied_day_v1(true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21u_popular_bloodletter_returned_after_chandras_day() {
+    r21u_copied_day_v1(false);
+}
+
 /// Enter the turn through an upkeep, so an entry at the start of
 /// history cannot explain this Wasp's sting. The original Wasp leaves
 /// by the legend rule. The token alone can remove abilities here.
