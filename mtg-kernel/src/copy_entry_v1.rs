@@ -6680,6 +6680,11 @@ fn countered_below_evidence_v1(
             && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered))
         .then_some(());
     }
+    // A cast Sprite enters under its stack controller. The published
+    // cast and the counter alone cannot validate a different entry row.
+    if controller_before != targeting_controller {
+        return None;
+    }
     sprite_cast_entry_v1(state, (after, at), entered, sprite, targeting_controller)
 }
 
