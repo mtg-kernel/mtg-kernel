@@ -6,15 +6,16 @@ import argparse
 import hmac
 import json
 import os
-import re
 import secrets
 import socket
 import subprocess
 import sys
 import threading
 import webbrowser
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from functools import lru_cache
 from http import HTTPStatus
+from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -24,6 +25,34 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from bridge import InvalidChoice, Pod
+
+
+# Manabrew's MANA_CODES, with the filename overrides from src/types/scryfall.ts.
+# Requests select a fixed asset. No client-supplied URL, headers or query
+# parameters go upstream, and Pixi can read the SVG on the pod's own origin.
+SYMBOL_PATHS = {
+    f"scryfall-symbols/{code}.svg": f"/card-symbols/{code}.svg"
+    for code in (
+        "T Q E P PW CHAOS A TK X Y Z HALF 100 1000000 INFINITY "
+        "WU WB BR BG UB UR RG RW GW GU BGP BRP GUP GWP RGP RWP UBP URP WBP WUP "
+        "CW CU CB CR CG 2W 2U 2B 2R 2G H WP UP BP RP GP CP HW HR W U B R G C S L D"
+    ).split() + [str(i) for i in range(21)]
+}
+MAX_SYMBOL_BYTES = 64 * 1024
+
+
+@lru_cache(maxsize=len(SYMBOL_PATHS))
+def fetch_symbol(asset: str) -> bytes:
+    # HTTPSConnection does not follow redirects. Only cache successful fetches.
+    with closing(HTTPSConnection("svgs.scryfall.io", timeout=5)) as upstream:
+        upstream.request("GET", asset, headers={"Accept": "image/svg+xml", "User-Agent": "Manabrew-Cube/1"})
+        with closing(upstream.getresponse()) as response:
+            if response.status != HTTPStatus.OK or response.headers.get_content_type() != "image/svg+xml":
+                raise HTTPException("Unexpected symbol response")
+            body = response.read(MAX_SYMBOL_BYTES + 1)
+            if not 0 < len(body) <= MAX_SYMBOL_BYTES:
+                raise HTTPException("Invalid symbol size")
+            return body
 
 
 class ClientServer(ThreadingHTTPServer):
@@ -69,6 +98,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        if mime == "image/svg+xml":
+            # Also constrain an SVG opened directly as a document.
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
         self.send_header("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; "
                          "object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
                          "connect-src 'self' blob: data: https://api.scryfall.com https://*.scryfall.io "
@@ -108,13 +140,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(HTTPStatus.NOT_FOUND)
         if any(char in path for char in ("\\", "\0", ":")) or ".." in path.split("/"):
             return self.reply(HTTPStatus.NOT_FOUND)
-        symbol = re.fullmatch(r"scryfall-symbols/([a-zA-Z0-9]{1,16}\.svg)", path)
-        if symbol:
-            self.send_response(HTTPStatus.FOUND)
-            self.send_header("Location", "https://svgs.scryfall.io/card-symbols/" + symbol[1])
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.end_headers()
-            return
+        if path.startswith("scryfall-symbols/"):
+            if (self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                    or self.headers.get("Origin", self.server.origin) != self.server.origin):
+                return self.reply(HTTPStatus.FORBIDDEN)
+            asset = SYMBOL_PATHS.get(path)
+            if asset is None:
+                return self.reply(HTTPStatus.NOT_FOUND)
+            try:
+                body = fetch_symbol(asset)
+            except (HTTPException, OSError):
+                return self.reply(HTTPStatus.BAD_GATEWAY)
+            return self.reply(HTTPStatus.OK, body, "image/svg+xml")
         if path == "config.js":
             return self.reply(HTTPStatus.OK, b"", "text/javascript")
         mime = {

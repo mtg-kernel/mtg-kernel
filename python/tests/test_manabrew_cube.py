@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from manabrew_cube import bridge
 from manabrew_cube.bridge import DRAFT, PLAY, POD, InvalidChoice, Pod, command, public_view
-from manabrew_cube.serve import ClientServer, launch, read_pod
+from manabrew_cube.serve import MAX_SYMBOL_BYTES, ClientServer, fetch_symbol, launch, read_pod
 from manabrew_cube.tests.fixture import BASICS, START, card, decision, frame, opening, transcript
 sys.path.pop(0)
 
@@ -217,11 +217,14 @@ class ServerTest(unittest.TestCase):
         self.headers = {"X-Pod-Token": self.server.token, "Origin": self.server.origin,
                         "Content-Type": "application/json"}
 
-    def request(self, path="/api/pod", body=None, **headers):
+    def request_with_headers(self, path="/api/pod", body=None, **headers):
         with contextlib.closing(HTTPConnection(*self.server.server_address, timeout=3)) as client:
             client.request("GET" if body is None else "POST", path, body=body, headers={**self.headers, **headers})
             resp = client.getresponse()
-            return resp.status, resp.read()
+            return resp.status, resp.read(), resp.headers
+
+    def request(self, path="/api/pod", body=None, **headers):
+        return self.request_with_headers(path, body, **headers)[:2]
 
     def test_occupied_port_does_not_start_the_engine(self):
         (self.root / ".cube-client").touch()
@@ -258,6 +261,53 @@ class ServerTest(unittest.TestCase):
         except OSError:
             return  # Windows can restrict creation of symbolic links.
         self.assertEqual(self.request("/link.js")[0], 404)
+
+    @patch("manabrew_cube.serve.HTTPSConnection")
+    def test_unknown_symbol_paths_never_redirect(self, connect):
+        for name in ("UNKNOWN.svg", "W%0D%0A.svg", "W.svg%0A", "W%2FU.svg", "W.svg%00"):
+            with self.subTest(name=name):
+                status, _, headers = self.request_with_headers("/scryfall-symbols/" + name)
+                self.assertEqual(status, 404)
+                self.assertNotIn("Location", headers)
+        for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Origin": "https://other.invalid"}):
+            self.assertEqual(self.request("/scryfall-symbols/W.svg", **headers)[0], 403)
+        connect.assert_not_called()
+
+    @patch("manabrew_cube.serve.HTTPSConnection")
+    def test_mana_symbol_is_local_and_cached_without_forwarding_headers(self, connect):
+        self.addCleanup(fetch_symbol.cache_clear)
+        upstream = connect.return_value
+        response = upstream.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "image/svg+xml"
+        response.read.return_value = b"<svg/>"
+        status, body, headers = self.request_with_headers("/scryfall-symbols/WU.svg?ignored=yes")
+        self.assertEqual((status, body), (200, b"<svg/>"))
+        self.assertEqual(headers.get_content_type(), "image/svg+xml")
+        self.assertNotIn("Location", headers)
+        self.assertTrue(any("sandbox" in policy for policy in headers.get_all("Content-Security-Policy")))
+        self.assertEqual(self.request("/scryfall-symbols/WU.svg"), (200, body))
+        connect.assert_called_once_with("svgs.scryfall.io", timeout=5)
+        upstream.request.assert_called_once_with(
+            "GET", "/card-symbols/WU.svg", headers={"Accept": "image/svg+xml", "User-Agent": "Manabrew-Cube/1"}
+        )
+        response.read.assert_called_once_with(MAX_SYMBOL_BYTES + 1)
+
+    @patch("manabrew_cube.serve.HTTPSConnection")
+    def test_symbol_rejects_bad_upstream_responses_and_does_not_cache_failures(self, connect):
+        self.addCleanup(fetch_symbol.cache_clear)
+        response = connect.return_value.getresponse.return_value
+        for status, mime, body in [
+            (302, "image/svg+xml", b"redirect"), (200, "text/html", b"other"),
+            (200, "image/svg+xml", b""), (200, "image/svg+xml", b"x" * (MAX_SYMBOL_BYTES + 1)),
+        ]:
+            response.status = status
+            response.headers.get_content_type.return_value = mime
+            response.read.return_value = body
+            self.assertEqual(self.request("/scryfall-symbols/W.svg"), (502, b""))
+        connect.side_effect = TimeoutError
+        self.assertEqual(self.request("/scryfall-symbols/W.svg"), (502, b""))
+        self.assertEqual(connect.call_count, 5)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ The launcher binds an ephemeral port on `127.0.0.1` and opens the private link. 
 
 Only the fixed human JSONL stream enters the adapter. The browser receives the visible seat's prompts, public results and standings. There is no endpoint for operator files, command lines, bot pools, hidden hands, seeds or the journal. The bridge binds the engine's command identifiers to a single outstanding revision. It rejects stale clicks and validates deck membership, opening indices and action indices before writing a command.
 
-Manabrew uses browser storage for local UI state. Its usual artwork, card lookup and font requests can go to Scryfall, jsDelivr and pinned GitHub asset paths. Visible card names may be sent for lookups. The launcher is for a trusted computer and browser profile. It has no remote hosting mode.
+Manabrew uses browser storage for local UI state. Its usual artwork, card lookup and font requests can go to Scryfall, jsDelivr and pinned GitHub asset paths. Visible card names may be sent for lookups. The local server fetches and caches mana symbols from `svgs.scryfall.io` so the board can read the SVGs on the same origin. It requests only the pinned client's known symbol filenames and sends no browser headers, query strings or pod data. The launcher is for a trusted computer and browser profile. It has no remote hosting mode.
 
 ## Verify without an engine
 
