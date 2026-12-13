@@ -45612,7 +45612,7 @@ fn exile_above_empty_aegis_v1(
     let mut rows = game.engine.event_history[start..].iter();
     assert!(rows.any(
         |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
-        if receipt.spell == swords)
+        if receipt.spell == swords && receipt.controller == actor)
     ));
     assert!(rows.any(|row| matches!(row, CommittedEvent::Targeted {
         target, ..
@@ -45747,7 +45747,7 @@ fn flat_v9_round19ay_eternal_aegis_can_choose_the_golem_above_a_waiting_shock() 
 
 /// An unrelated channel returns the Aegis. The first spell announced
 /// after that return cannot have used the Binding to pay its costs.
-fn channel_before_swords_v1(destroy: bool) {
+fn channel_before_swords_v1(destroy: bool, caster: PlayerId) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -45762,16 +45762,10 @@ fn channel_before_swords_v1(destroy: bool) {
     assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
     r21k_first_main_v1(&mut game, actor);
     let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
-    let (name, color, generic, destination, caster) = if destroy {
-        (
-            "Boseiju, Who Endures",
-            ManaColor::G,
-            1,
-            Zone::Graveyard,
-            other,
-        )
+    let (name, color, generic, destination) = if destroy {
+        ("Boseiju, Who Endures", ManaColor::G, 1, Zone::Graveyard)
     } else {
-        ("Otawara, Soaring City", ManaColor::U, 3, Zone::Hand, actor)
+        ("Otawara, Soaring City", ManaColor::U, 3, Zone::Hand)
     };
     let start = game.engine.event_history.len();
     let channel = put(&mut game, actor, name, Zone::Hand);
@@ -45809,12 +45803,18 @@ fn channel_before_swords_v1(destroy: bool) {
 
 #[test]
 fn flat_v9_round19az_eternal_returning_an_opposing_binding_cannot_pay_for_swords() {
-    channel_before_swords_v1(false);
+    channel_before_swords_v1(false, PlayerId::P0);
 }
 
 #[test]
 fn flat_v9_round19az_eternal_a_destroyed_binding_has_no_sacrifice_payment() {
-    channel_before_swords_v1(true);
+    channel_before_swords_v1(true, PlayerId::P1);
+}
+
+#[test]
+fn flat_v9_round19bi_eternal_returning_the_casters_binding_cannot_pay_for_swords() {
+    // The Binding's controller casts Swords after Otawara returned it.
+    channel_before_swords_v1(false, PlayerId::P1);
 }
 
 /// The same Iceberg can leave to pay its own ability or to bargain.
