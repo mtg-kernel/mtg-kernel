@@ -3654,6 +3654,15 @@ fn aegis_model_at_entry_v1(
         return false;
     }
     let history = &state.engine.event_history;
+    // A later Woodland activation can supersede even a recorded form.
+    // Its model must have been available after that form took effect.
+    let woodland_since = |since: usize| {
+        if !link_had_name(state, link, "Shifting Woodland") {
+            return false;
+        }
+        let (turn_start, _) = turn_window_containing(state, entered);
+        woodland_model_start_v1(state, link, aegis, since.max(turn_start), entered).is_some()
+    };
     let mut initial = noncast_entry_link(state, link, entered).map(|copy| copy.copied.card_def);
     let mut saheeli = false;
     let mut absorbing = false;
@@ -3681,19 +3690,20 @@ fn aegis_model_at_entry_v1(
                 values,
             } if *host == link && !saheeli => {
                 saheeli = true;
-                if values.card_def == aegis
-                    && !has_upkeep_between(state, i + 1, entered)
-                    && saheeli_application_direct_v1(
-                        state,
-                        i,
-                        *source,
-                        *stack_item,
-                        link,
-                        *model,
-                        values,
-                    )
-                {
-                    return true;
+                if !has_upkeep_between(state, i + 1, entered) {
+                    // The newest active form hides earlier copies as well as
+                    // the printed or token definition.
+                    return (values.card_def == aegis
+                        && saheeli_application_direct_v1(
+                            state,
+                            i,
+                            *source,
+                            *stack_item,
+                            link,
+                            *model,
+                            values,
+                        ))
+                        || woodland_since(i + 1);
                 }
             }
             ProvenanceV1::AbsorbingCopyApplied {
@@ -3706,20 +3716,19 @@ fn aegis_model_at_entry_v1(
                 ..
             } if *host == link && !absorbing => {
                 absorbing = true;
-                if *card_def == aegis
-                    && !has_player_upkeep_between(state, *until_turn_of, i + 1, entered)
-                    && absorbing_application_direct_v1(
-                        state,
-                        i,
-                        link,
-                        *donor,
-                        *until_turn_of,
-                        *card_def,
-                        *face_index,
-                        *stack_item,
-                    )
-                {
-                    return true;
+                if !has_player_upkeep_between(state, *until_turn_of, i + 1, entered) {
+                    return (*card_def == aegis
+                        && absorbing_application_direct_v1(
+                            state,
+                            i,
+                            link,
+                            *donor,
+                            *until_turn_of,
+                            *card_def,
+                            *face_index,
+                            *stack_item,
+                        ))
+                        || woodland_since(i + 1);
                 }
             }
             ProvenanceV1::EntryCopyApplied { host, values, .. } if *host == link => {
@@ -3752,12 +3761,7 @@ fn aegis_model_at_entry_v1(
     {
         return true;
     }
-    if !link_had_name(state, link, "Shifting Woodland") {
-        return false;
-    }
-    let (turn_start, _) = turn_window_containing(state, entered);
-    let start = latest_battlefield_entry(state, object, entered).map_or(0, |i| i + 1);
-    woodland_model_start_v1(state, link, aegis, start.max(turn_start), entered).is_some()
+    woodland_since(latest_battlefield_entry(state, object, entered).map_or(0, |i| i + 1))
 }
 
 /// A later change into an Aegis cannot supply an earlier exile trigger.
