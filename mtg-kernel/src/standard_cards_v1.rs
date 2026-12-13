@@ -6272,6 +6272,74 @@ pub(crate) fn aegis_copies_beneath_saheeli(
     })
 }
 
+/// Recover a card borrowed before its return and subsequent copy effects.
+/// Only the Aegis proof uses this fallback. A copy made as the card entered
+/// has its own saved printing, handled by archived_copy_printing.
+pub(crate) fn stacked_printing_after_exile(
+    state: &GameState,
+    object: ObjectId,
+    exile_generation: u32,
+) -> Option<u16> {
+    let live = state.objects.try_get(object)?;
+    let host = crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: live.zone_change_count,
+    };
+    let eternal = state.eternal_v1.as_ref()?;
+    if host.zone_change_count <= exile_generation
+        || !crate::state::battlefield_incarnation_holds(state, host)
+        || eternal.vintage.copies.iter().any(|copy| copy.host == host)
+        || eternal
+            .c8b
+            .permanent_copies
+            .iter()
+            .any(|copy| copy.host == host)
+    {
+        return None;
+    }
+    let mut permanent = eternal.e7a.copies.iter().filter(|copy| copy.host == host);
+    let mut temporary = eternal
+        .c8b
+        .saheeli_copies
+        .iter()
+        .filter(|copy| copy.host == host);
+    let mut absorbing = eternal
+        .c8c
+        .absorbing_copies
+        .iter()
+        .filter(|copy| copy.host == host);
+    let (kept, saheeli, man) = (permanent.next(), temporary.next(), absorbing.next());
+    let n = temporary_copy_count(state, host);
+    if permanent.next().is_some()
+        || temporary.next().is_some()
+        || absorbing.next().is_some()
+        || n + usize::from(kept.is_some()) + usize::from(man.is_some()) < 2
+        || kept.is_some_and(|copy| copy.temporaries_beneath_v1 > n)
+    {
+        return None;
+    }
+
+    // Each writer records the host's previous definition before its model.
+    // Require the oldest definition and the bottom saved form to agree.
+    let first = find_had_card_def(state, object, host.zone_change_count, Some)?;
+    let bottom = if let Some(copy) = kept.filter(|copy| copy.temporaries_beneath_v1 == 0) {
+        copy.card_def
+    } else if let Some(copy) = saheeli.filter(|_| aegis_copies_beneath_saheeli(state, host) == 0) {
+        copy.card_def
+    } else {
+        state
+            .standard_v1
+            .as_ref()?
+            .aegis_copies
+            .iter()
+            .find(|copy| copy.host == (object, host.zone_change_count))?
+            .card_def
+    };
+    // The earlier layout has no order bit for Absorbing Man. It can be
+    // underneath this stack too, but cannot change the first definition.
+    (bottom == first || man.is_some_and(|copy| copy.orig_card_def == first)).then_some(first)
+}
+
 /// The last marked Aegis on this incarnation is closest to Saheeli
 /// among the Aegises. A permanent copy can still lie between them.
 pub(crate) fn nearest_aegis_beneath_saheeli(

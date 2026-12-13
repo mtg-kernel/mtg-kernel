@@ -2882,12 +2882,16 @@ fn aegis_borrow_at_v1(
         let Some(card) = state.objects.try_get(*object) else {
             return false;
         };
-        if card.v4.is_token || physical_printing_v1(state, *object) != Some(borrowed) {
-            return false;
-        }
         let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
             return false;
         };
+        if card.v4.is_token
+            || physical_printing_v1(state, *object).or_else(|| {
+                crate::standard_cards_v1::stacked_printing_after_exile(state, *object, generation)
+            }) != Some(borrowed)
+        {
+            return false;
+        }
         let Some(prior) = generation.checked_sub(1) else {
             return false;
         };
