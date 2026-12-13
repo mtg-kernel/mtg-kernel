@@ -22335,8 +22335,25 @@ fn sage_response_verdicts_v1(counter: Option<R16aCounterV1>) {
     if counter.is_some() {
         assert!(returned < departure);
     } else {
-        let aimed = targeted_after_v1(&game, departure + 1, sprite);
-        assert!(departure < aimed && aimed < cast);
+        // sprite_delivered_v1 checks the waiting trigger and its Sprite
+        // target before casting Sage. Necromancy's graveyard target has
+        // no Targeted row. Its entry and exact Aura pair survive instead.
+        assert!(lower < departure && departure < cast);
+        assert!(matches!(
+            history.get(departure),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                controller_before,
+                ..
+            }) if *controller_before == opponent
+        ));
+        let pair = (
+            live_link_v1(&game, spell),
+            Some(live_link_v1(&game, sprite)),
+        );
+        let pairs = &game.eternal_v1.as_ref().unwrap().c5c.necromancies;
+        assert!(pairs.contains(&pair));
     }
     assert!(lower < cast && cast < made && made < entered && entered < original);
     let (_, ritual, ..) = r13d_cast_v1(&game, actor, "Dark Ritual");
