@@ -2880,6 +2880,22 @@ fn spell_copy_outstanding_v1(state: &GameState, q: usize, at: usize) -> bool {
     }
 }
 
+/// A resolving response or exile trigger cannot still have a later spell
+/// above it. Prepare can leave a stack marker after cessation. A copy can
+/// outlive the original spell or enter the battlefield as a token.
+fn later_spell_outstanding_v1(state: &GameState, after: usize, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    (after + 1..at).any(|position| match history.get(position) {
+        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+            stack_incarnation_live_v1(state, (receipt.spell, receipt.stack_zone_change_count), at)
+        }
+        Some(CommittedEvent::SpellCopyCreatedV1 { .. }) => {
+            spell_copy_outstanding_v1(state, position, at)
+        }
+        _ => false,
+    })
+}
+
 /// An old capture may have outlived its equipment. A form still saved
 /// beneath Saheeli must come from the exact surviving Aegis at that rank.
 fn aegis_borrow_at_v1(
@@ -3019,23 +3035,7 @@ fn aegis_borrow_at_v1(
                 zone_change_count: prior,
             },
         )
-        .filter(|&targeted| {
-            // A completed Prepare cast can keep its stack zone, and a
-            // later copy can outlive the original spell.
-            !(targeted + 1..i).any(|position| match history.get(position) {
-                Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
-                    stack_incarnation_live_v1(
-                        state,
-                        (receipt.spell, receipt.stack_zone_change_count),
-                        i,
-                    )
-                }
-                Some(CommittedEvent::SpellCopyCreatedV1 { .. }) => {
-                    spell_copy_outstanding_v1(state, position, i)
-                }
-                _ => false,
-            })
-        });
+        .filter(|&targeted| !later_spell_outstanding_v1(state, targeted, i));
         // The exiled card must still be available for the attachment
         // trigger. Karn can take it to hand without ending the borrow.
         let start = i + 1;
@@ -9234,6 +9234,7 @@ fn permanent_response_entry_v1(state: &GameState, at: usize) -> Option<usize> {
                 ..
             } if copy == object => {
                 if !stack_item_in_bounds(state, *stack_item_id, None)
+                    || later_spell_outstanding_v1(state, i, at)
                     || history.iter().enumerate().any(|(j, event)| {
                         i != j && event_uses_stack_item(event, *stack_item_id, false)
                     })
@@ -10175,6 +10176,7 @@ fn unrelated_creature_entry_v1(state: &GameState, copies: &EntryCopiesV1, at: us
                 return false;
             };
             if receipt.controller != *controller_before
+                || later_spell_outstanding_v1(state, cast_at, at)
                 || zone_and_zcc_before(state, *object, at)
                     != Some((Zone::Stack, receipt.stack_zone_change_count))
             {
