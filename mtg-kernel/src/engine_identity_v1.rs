@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 /// Copying a permanent takes the prototype characteristics it shows.
 /// A reanimated Metamorph keeps the borrowed form after the Aegis moves.
 /// Aegis may lend only a card its own linked entry ability exiled.
+/// Absorbing Man and Thousand Moons Smithy trigger at precombat main
+/// only while their printed ability is active on the battlefield.
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).
