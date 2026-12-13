@@ -2728,8 +2728,8 @@ fn cast_saheeli(state: &mut GameState) -> ObjectId {
     saheeli
 }
 
-/// P0 pays equip {2} to attach `aegis` to `host`. The attach trigger makes
-/// `host` a copy of the one creature card exiled with the Aegis.
+/// P0 pays equip {2} to attach `aegis` to `host`. The attach trigger
+/// resolves without a prompt when it has at most one linked card.
 fn equip(state: &mut GameState, aegis: ObjectId, host: ObjectId) {
     let who = identity(state, host);
     pool(state, P0, &[ManaColor::W; 2], 0);
@@ -3708,6 +3708,70 @@ fn metamorph_keeps_the_golem_borrowed_from_a_departed_copy_of_aegis() {
     let restored = resume_copy_game(&state);
     assert_prototyped_golem(&restored, host, "after reload");
     assert_form(&restored, copy, "Boulderbranch Golem", true, "after reload");
+}
+
+/// The Cauldron and Aegis can share an object and a battlefield
+/// incarnation. Only the exile from the Aegis's own linked ability can
+/// supply its copy (607.2a, 607.5).
+fn cauldron_exiles_a_golem(state: &mut GameState, cauldron: ObjectId) -> ObjectId {
+    let elves = put(state, P0, "Llanowar Elves", Zone::Battlefield);
+    let card = put(state, P1, "Boulderbranch Golem", Zone::Graveyard);
+    activate(state, cauldron, 0, &[Target::Object(card)]);
+    settle_choosing(state, elves);
+    assert_eq!(zone(state, card), Zone::Exile);
+    assert_eq!(state.objects.get(elves).counters.plus1_plus1, 1);
+    let link = state.objects.get(card).v4.exiled_by.unwrap();
+    assert_eq!(link.object, cauldron);
+    assert_eq!(
+        link.zone_change_count,
+        state.objects.get(cauldron).zone_change_count
+    );
+    card
+}
+
+#[test]
+fn cauldron_becoming_an_aegis_cannot_lend_the_card_it_exiled() {
+    let (mut state, host) = prototyped_golem();
+    let cauldron = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let card = cauldron_exiles_a_golem(&mut state, cauldron);
+    let model = put(&mut state, P0, "Assimilation Aegis", Zone::Battlefield);
+    let saheeli = cast_saheeli(&mut state);
+    saheeli_copies(&mut state, saheeli, cauldron, model);
+    equip(&mut state, cauldron, host);
+    assert_prototyped_golem(&state, host, "the Aegis has no linked creature card");
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    assert_prototyped_golem(&state, copy, "Metamorph sees the actual prototype");
+    disenchant(&mut state, cauldron);
+    assert_eq!(zone(&state, card), Zone::Exile);
+    let restored = resume_copy_game(&state);
+    assert_prototyped_golem(&restored, host, "after reload");
+    assert_prototyped_golem(&restored, copy, "after reload");
+}
+
+#[test]
+fn aegis_that_was_a_cauldron_can_only_lend_its_own_exiled_card() {
+    let (mut state, host) = prototyped_golem();
+    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, enforcer);
+    let model = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let saheeli = cast_saheeli(&mut state);
+    saheeli_copies(&mut state, saheeli, aegis, model);
+    let card = cauldron_exiles_a_golem(&mut state, aegis);
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    assert_eq!(state.objects.get(aegis).card_def, id("Assimilation Aegis"));
+    assert_eq!(
+        state.objects.get(card).v4.exiled_by,
+        state.objects.get(enforcer).v4.exiled_by
+    );
+    assert!(state.objects.get(card).v4.exiled_by.is_some());
+    // A single legal card resolves without a choice between the two.
+    equip(&mut state, aegis, host);
+    assert_form(&state, host, "Myr Enforcer", true, "the Aegis's own card");
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the Aegis left");
+    assert_eq!(zone(&state, enforcer), Zone::Battlefield);
+    assert_eq!(zone(&state, card), Zone::Exile);
 }
 
 const CURIE: &str = "Curie, Emergent Intelligence";
