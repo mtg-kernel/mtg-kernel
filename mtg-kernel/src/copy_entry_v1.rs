@@ -6270,6 +6270,50 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
+/// Tidebinder writes the suppression on the source of the countered
+/// ability, including an ability granted by equipment. That list lasts
+/// for the host incarnation, even when the Tidebinder has since left.
+fn tidebinder_at_loss_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    let live = state.objects.get(host.object);
+    if live.zone_change_count != host.zone_change_count {
+        // The host lost its list. The entrance trigger needed an ability
+        // from that incarnation already on the stack. Its target is not
+        // recorded as an ordinary object target.
+        let possible = state.objects.iter().any(|(object, _)| {
+            object != host.object
+                && object_was_named_on_battlefield_at(state, object, "Tishana's Tidebinder", at)
+                && latest_battlefield_entry(state, object, at).is_none_or(|entry| {
+                    zone_and_zcc_before(state, host.object, entry)
+                        == Some((Zone::Battlefield, host.zone_change_count))
+                })
+        });
+        return (!possible).then_some(false);
+    }
+    let Some(upgrade) = &live.v4.creature_upgrade else {
+        return Some(false);
+    };
+    let mut uncertain = false;
+    for effect in &upgrade.suppressed_by {
+        let source = effect.source;
+        if zone_and_zcc_at(state, source.object, at)
+            != Some((Zone::Battlefield, source.zone_change_count))
+            || entered.is_some_and(|entry| effect.timestamp >= entry.latest)
+        {
+            continue;
+        }
+        if entered.is_some_and(|entry| entry.exact) {
+            return Some(true);
+        }
+        uncertain = true;
+    }
+    (!uncertain).then_some(false)
+}
+
 /// Unable to Scream applies only while its own printed abilities work.
 /// Lattice, for example, lets Beastbinder target the Aura itself. These
 /// checks never follow an attachment back to its host.
@@ -6283,6 +6327,7 @@ fn suppression_without_auras_v1(
         bloodletter_elk_window_v1(state, host, at, entered),
         bloodletter_sting_at_v1(state, host, at, entered),
         bloodletter_binding_at_v1(state, host, at, entered),
+        tidebinder_at_loss_v1(state, host, at, entered),
     ];
     if effects.contains(&Some(true)) {
         Some(true)
