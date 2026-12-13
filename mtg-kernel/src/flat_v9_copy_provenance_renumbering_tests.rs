@@ -6947,16 +6947,16 @@ fn madness_reanimate_imp_v1(
 }
 
 /// Rulings 1053-1062: `actor` casts Assimilation Aegis, which exiles the
-/// opponent's `elves`, and equips it to `imp`, which becomes a copy of the
-/// Elves (the supported route of `standard_magezero_family_ef_v1.rs`,
+/// opponent's creature, and equips it to the host, which copies the
+/// creature (the supported route of `standard_magezero_family_ef_v1.rs`,
 /// writer `standard_cards_v1::apply_aegis_copy`). The play runs to idle
 /// under `catch_unwind`, so a driver halt after the layer leaves the state
 /// as it stood. Returns how the play ended.
 fn madness_aegis_layer_v1(
     game: &mut GameState,
     actor: PlayerId,
-    imp: ObjectId,
-    elves: ObjectId,
+    host: ObjectId,
+    borrowed: ObjectId,
 ) -> String {
     let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let aegis = put(game, actor, "Assimilation Aegis", Zone::Hand);
@@ -6964,24 +6964,24 @@ fn madness_aegis_layer_v1(
         cast_v1(game, aegis, &[]);
         run_until_v1(game, idle_v1, |_, decision| match decision {
             Decision::ChooseTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(elves)) =>
+                if legal_targets.contains(&Target::Object(borrowed)) =>
             {
-                Some(Action::ChooseTarget(Target::Object(elves)))
+                Some(Action::ChooseTarget(Target::Object(borrowed)))
             }
             Decision::ChooseEffectTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(elves)) =>
+                if legal_targets.contains(&Target::Object(borrowed)) =>
             {
-                Some(Action::ChooseEffectTarget(Target::Object(elves)))
+                Some(Action::ChooseEffectTarget(Target::Object(borrowed)))
             }
             _ => None,
         });
         assert_eq!(
-            game.objects.get(elves).zone,
+            game.objects.get(borrowed).zone,
             Zone::Exile,
-            "Assimilation Aegis exiled the opponent's Elves"
+            "Assimilation Aegis exiled the opponent's creature"
         );
         add_mana_v1(game, actor, &[(ManaColor::W, 2)]);
-        activate_v1(game, aegis, 0, &[Target::Object(imp)]);
+        activate_v1(game, aegis, 0, &[Target::Object(host)]);
         settle_choosing_v1(game, None);
     }));
     match played {
@@ -8930,13 +8930,23 @@ fn flat_v9_round9_eternal_reflection_insect() {
 /// Give a permanent a new definition after its relevant action. The host
 /// stays on the battlefield at the same generation throughout the equip.
 fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let original = game.objects.get(host).card_def;
+    equip_borrowed_v1(game, actor, host, "Llanowar Elves");
+    assert_ne!(original, game.objects.get(host).card_def);
+}
+
+fn equip_borrowed_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    host: ObjectId,
+    name: &str,
+) -> ObjectId {
     let link = live_link_v1(game, host);
     let original = game.objects.get(host).card_def;
-    let elves = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
-    let borrowed = game.objects.get(elves).card_def;
-    assert_ne!(original, borrowed);
+    let other = put(game, actor.opponent(), name, Zone::Battlefield);
+    let borrowed = game.objects.get(other).card_def;
     assert_eq!(
-        madness_aegis_layer_v1(game, actor, host, elves),
+        madness_aegis_layer_v1(game, actor, host, other),
         "played to idle"
     );
     assert_eq!(live_link_v1(game, host), link);
@@ -8948,6 +8958,16 @@ fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: Object
         link.zone_change_count,
         original
     ));
+    let aegis = game
+        .objects
+        .get(other)
+        .v4
+        .exiled_by
+        .expect("Aegis kept the exiled card");
+    assert_eq!(live_link_v1(game, aegis.object), aegis);
+    assert_eq!(game.objects.get(aegis.object).name, "Assimilation Aegis");
+    assert_eq!(game.objects.get(aegis.object).v4.attached_to, Some(link));
+    aegis.object
 }
 
 #[test]
@@ -9128,15 +9148,10 @@ fn captured_before_aegis_and_saheeli_v1(distinct_model: bool) {
     let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
     assert_eq!(game.objects.get(receiver).card_def, original);
     let before = game.engine.event_history.len();
-    r10_aegis_after_action_v1(&mut game, actor, token);
+    // Saheeli needs an artifact even when the Aegis hides the token's grant.
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Myr Enforcer");
     let borrowed = game.objects.get(token).card_def;
-    let aegis = game.players[actor.index()]
-        .battlefield
-        .iter()
-        .copied()
-        .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
-        .unwrap();
-    assert_eq!(game.objects.get(aegis).v4.attached_to, Some(host));
+    assert_ne!(original, borrowed);
     let exile = game.engine.event_history[before..]
         .iter()
         .position(|row| {
@@ -9145,7 +9160,7 @@ fn captured_before_aegis_and_saheeli_v1(distinct_model: bool) {
                 if game.objects.get(*object).card_def == borrowed
             )
         })
-        .expect("Aegis exiled Elves")
+        .expect("Aegis exiled Myr Enforcer")
         + before;
 
     let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
@@ -9223,7 +9238,7 @@ fn captured_before_aegis_and_saheeli_v1(distinct_model: bool) {
             label,
             result,
             &[
-                ("creation says Elves", &|s| {
+                ("creation says Myr Enforcer", &|s| {
                     with_receipt_part_field_v1(s, token, ("values", "card_def"), borrowed.into())
                 }),
                 ("producer in hand", &|s| {
