@@ -9334,6 +9334,67 @@ fn necromancy_returned_sprite_v1(
     .then_some(aura_entry)
 }
 
+/// A response to Sage's cast trigger must finish before the copy is
+/// created, even when that copy is countered later. An older history
+/// without a parent publication supplies no start for this check.
+fn sage_trigger_order_v1(
+    state: &GameState,
+    origin: crate::state::SpellCopyOriginV4,
+    created: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some((cast, parent)) = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .find_map(|(i, row)| match row {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == origin.parent
+                    && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
+            {
+                Some((i, receipt))
+            }
+            _ => None,
+        })
+    else {
+        return true;
+    };
+    if cast >= created {
+        return false;
+    }
+
+    // Etali, Primal Conqueror can cast one spell from each library's
+    // exile before either trigger goes on the stack. The second spell
+    // can still be waiting beneath the first spell's trigger.
+    let mut first = true;
+    for i in cast + 1..created {
+        if matches!(history.get(i), Some(CommittedEvent::ZoneChange {
+            object, from: Zone::Stack, ..
+        }) if *object == parent.spell)
+        {
+            return false;
+        }
+        let Some(waiting) = spell_waiting_v1(state, i, created) else {
+            continue;
+        };
+        if waiting {
+            let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(i) else {
+                return false;
+            };
+            if !first
+                || parent.origin_zone != Zone::Exile
+                || receipt.origin_zone != Zone::Exile
+                || receipt.controller != parent.controller
+                || receipt.owner == parent.owner
+                || zone_and_zcc_before(state, receipt.spell, cast)
+                    != Some((Zone::Exile, receipt.origin_zone_change_count))
+            {
+                return false;
+            }
+        }
+        first = false;
+    }
+    true
+}
+
 /// Round 25a. The only supported permanent spell copy comes from the
 /// spell's own cast trigger. It has no cast of its own. Check the original
 /// cast, creation order and first move even if another copy now covers it.
@@ -9380,6 +9441,7 @@ fn permanent_response_entry_v1(state: &GameState, at: usize) -> Option<usize> {
                 ..
             } if copy == object => {
                 if !stack_item_in_bounds(state, *stack_item_id, None)
+                    || !sage_trigger_order_v1(state, origin, i)
                     || later_spell_outstanding_v1(state, i, at)
                     || history.iter().enumerate().any(|(j, event)| {
                         i != j && event_uses_stack_item(event, *stack_item_id, false)
@@ -9428,6 +9490,9 @@ fn permanent_response_row_v1(
                 return None;
             }
             if !card.v4.is_token {
+                if !sage_trigger_order_v1(state, *origin, at) {
+                    return None;
+                }
                 ended_spell_copy_v1(state, at, before)?;
             } else if !state.engine.event_history[at + 1..before]
                 .iter()
