@@ -4821,9 +4821,10 @@ fn refuse_swords_after_declining_aegis(
     let _ = priority(&mut state);
     assert!(state.stack.iter().any(|row| row.source == swords));
     assert_eq!(state.stack.last().unwrap().source, ballista);
-    settled(&mut state);
+    pass_until(&mut state, |s| zone(s, swords) == Zone::Graveyard);
     assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 1);
     assert_eq!(zone(&state, golem), Zone::Exile);
+    settle_first(&mut state);
     equip(&mut state, aegis, host);
     assert_prototyped_golem(&state, host, "the Aegis exiled nothing");
     let copy = reanimated_metamorph_copying(&mut state, full);
@@ -4860,6 +4861,52 @@ fn a_shock_still_below_swords_cannot_delay_the_aegis_target() {
     pass_until(&mut state, |s| {
         s.stack.len() == 1 && s.stack[0].source == shock && s.priority_player == P0
     });
+    refuse_swords_after_declining_aegis(state, host, full, aegis, ballista, golem);
+}
+
+/// Even with a real bargain, a subsequent cast from hand is a
+/// response. Etali can cast two exiled cards before placing the trigger.
+#[test]
+fn swords_from_hand_after_a_real_bargain_is_still_a_response() {
+    let (mut state, host, full) = earlier_full_golem();
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let ballista = cast_ballista_for_two(&mut state);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = put(&mut state, P0, "Assimilation Aegis", Zone::Battlefield);
+    let iceberg = put(&mut state, P0, "Aang's Iceberg", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 2);
+    cast(&mut state, iceberg, &[]);
+    settle_choosing(&mut state, aegis);
+    assert_eq!(zone(&state, aegis), Zone::Exile);
+    let beseech = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B; 3], 1);
+    cast(&mut state, beseech, &[]);
+    loop {
+        let choice = settle(&mut state).expect("bargain must return the Aegis");
+        let action = match choice {
+            Decision::ChooseEffectOption { source, .. } if source == beseech => {
+                Action::ChooseEffectOption(1)
+            }
+            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&iceberg) => {
+                Action::ChooseCostTarget(iceberg)
+            }
+            Decision::ChooseTargets {
+                spell,
+                can_finish: true,
+                ..
+            } if spell == aegis => {
+                act(&mut state, Action::FinishEffectSelection);
+                break;
+            }
+            other => first_answer(other),
+        };
+        act(&mut state, action);
+    }
+    pass_until(&mut state, |s| {
+        s.stack.len() == 1 && s.stack[0].source == beseech && s.priority_player == P0
+    });
+    assert_eq!(zone(&state, iceberg), Zone::Graveyard);
     refuse_swords_after_declining_aegis(state, host, full, aegis, ballista, golem);
 }
 
