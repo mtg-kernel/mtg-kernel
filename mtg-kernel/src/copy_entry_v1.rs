@@ -17770,7 +17770,9 @@ fn donor_land_animated_at_entry(
                     });
             let expected_live_ts = latest_later_ts.unwrap_or(*animation_timestamp);
             if *until_end_of_turn {
-                if has_upkeep_between(state, at + 1, entry) {
+                // The same land can be animated again at cleanup priority.
+                // Only the activation after expiry can justify that capture.
+                if state.engine.event_history[at + 1..entry].iter().any(saheeli_expired_v1) {
                     return false;
                 }
                 if !can_have_expired_eot
