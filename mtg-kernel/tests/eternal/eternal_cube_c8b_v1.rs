@@ -3111,6 +3111,165 @@ fn vaultborn_token_under_both_copies_keeps_its_token_form_when_saheelis_copy_end
     assert_vaultborn_token(&state, token, "after both ended");
 }
 
+/// `object` is on the battlefield as a copy of Vaultborn Tyrant with
+/// Absorbing Man's exceptions: it has his name and is a legendary 4/4 Human
+/// Villain creature with vigilance, in addition to the Tyrant's own mana
+/// value, Dinosaur type and trample.
+fn assert_absorbing_tyrant(state: &GameState, object: ObjectId, when: &str) {
+    assert_eq!(zone(state, object), Zone::Battlefield, "{when}");
+    assert_eq!(
+        state.objects.get(object).card_def,
+        id("Vaultborn Tyrant"),
+        "{when}"
+    );
+    assert_eq!(
+        engine::effective_name(state, object),
+        "Absorbing Man",
+        "{when}"
+    );
+    assert_eq!(power_toughness(state, object), (4, 4), "{when}");
+    assert_eq!(
+        engine::object_mana_value(state, object),
+        def("Vaultborn Tyrant").mana_value,
+        "{when}"
+    );
+    assert!(has_type(state, object, CardType::Creature), "{when}");
+    assert!(
+        engine::effective_supertypes(state, object).contains(&Supertype::Legendary),
+        "{when}"
+    );
+    for subtype in [Subtype::Human, Subtype::Villain, Subtype::Dinosaur] {
+        assert!(has_subtype(state, object, subtype), "{when}");
+    }
+    assert!(keyword(state, object, Keywords::VIGILANCE), "{when}");
+    assert!(keyword(state, object, Keywords::TRAMPLE), "{when}");
+}
+
+/// The game plays on to P1's next first main phase, where the precombat main
+/// trigger of P1's Absorbing Man `man` asks P1 once for up to one target and
+/// P1 chooses `target`. The trigger has resolved when this returns.
+fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) {
+    let turn = state.turn;
+    let mut prompts = 0;
+    run_until(
+        state,
+        |s| {
+            s.active_player == P1
+                && s.step == Step::Main1
+                && s.turn > turn
+                && s.stack.is_empty()
+                && s.engine.pending_triggers.is_empty()
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                player: P1,
+                spell,
+                legal_targets,
+                can_finish: true,
+                ..
+            } if *spell == man => {
+                assert!(
+                    legal_targets.contains(&Target::Object(target)),
+                    "{legal_targets:?}"
+                );
+                prompts += 1;
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(prompts, 1, "Absorbing Man's trigger chose its target once");
+}
+
+/// P0 casts Reanimate on a Phyrexian Metamorph card in P0's graveyard and has
+/// it enter as a copy of `permanent`. Returns the Metamorph, which moved to
+/// the battlefield once, under its owner P0.
+fn reanimated_metamorph_copying(state: &mut GameState, permanent: ObjectId) -> ObjectId {
+    let metamorph = put(state, P0, "Phyrexian Metamorph", Zone::Graveyard);
+    let card = identity(state, metamorph);
+    let reanimate = put(state, P0, "Reanimate", Zone::Hand);
+    pool(state, P0, &[ManaColor::B], 0);
+    cast(state, reanimate, &[Target::Object(metamorph)]);
+    let prompt = settle(state);
+    assert!(
+        matches!(
+            &prompt,
+            Some(Decision::ChooseEffectTargets {
+                player: P0,
+                source,
+                legal_targets,
+                can_finish: true,
+                ..
+            }) if *source == metamorph && legal_targets.contains(&Target::Object(permanent))
+        ),
+        "{prompt:?}"
+    );
+    act(state, Action::ChooseEffectTarget(Target::Object(permanent)));
+    settled(state);
+    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+    assert_eq!(
+        identity(state, metamorph),
+        (card.0, P0, card.2, card.3 + 1),
+        "as Phyrexian Metamorph's copy"
+    );
+    metamorph
+}
+
+/// Phyrexian Metamorph copies an Absorbing Man that is a copy of a Vaultborn
+/// Tyrant token wearing an Aegis copy of another Vaultborn Tyrant.
+///
+/// P0's real Vaultborn Tyrant token is the copy of an Aegis that exiled P1's
+/// Vaultborn Tyrant, a card that is no artifact, so the token shows no
+/// artifact type of its own while the Aegis stays attached. P0's Mycosynth
+/// Lattice makes every permanent an artifact, which lets the precombat main
+/// trigger of P1's Absorbing Man target the token. Absorbing Man is then a
+/// copy of Vaultborn Tyrant with his own exceptions until P1's next turn. On
+/// P0's next turn Reanimate returns Phyrexian Metamorph, which enters as a
+/// copy of that still active Absorbing Man: the engine accepts the record
+/// Absorbing Man's copy left of its target, and the copy completes.
+///
+/// The Lattice stays on the battlefield throughout, so nothing here reads
+/// whether either copy would be an artifact without it. No permanent changes
+/// owner, controller or incarnation after it entered.
+#[test]
+fn metamorph_copies_absorbing_man_copying_a_vaultborn_token_under_an_aegis_copy() {
+    let (mut state, token) = vaultborn_artifact_token();
+    let token_is = identity(&state, token);
+    let tyrant = put(&mut state, P1, "Vaultborn Tyrant", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, tyrant);
+    equip(&mut state, aegis, token);
+    assert_eq!(zone(&state, tyrant), Zone::Exile);
+    let when = "as the Aegis's copy";
+    assert_form(&state, token, "Vaultborn Tyrant", false, when);
+
+    let lattice = put(&mut state, P0, "Mycosynth Lattice", Zone::Hand);
+    pool(&mut state, P0, &[], 6);
+    cast(&mut state, lattice, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, lattice), Zone::Battlefield);
+    assert!(has_type(&state, token, CardType::Artifact), "the Lattice");
+
+    let man = put(&mut state, P1, "Absorbing Man", Zone::Battlefield);
+    let man_is = identity(&state, man);
+    absorbing_man_copies(&mut state, man, token);
+    let check = |state: &GameState, when: &str| {
+        assert_absorbing_tyrant(state, man, when);
+        assert_eq!(identity(state, man), man_is, "{when}");
+        assert_eq!(identity(state, token), token_is, "{when}");
+        assert_eq!(equipped_creature(state, aegis), Some(token), "{when}");
+        assert_eq!(zone(state, tyrant), Zone::Exile, "{when}");
+        assert_eq!(zone(state, lattice), Zone::Battlefield, "{when}");
+    };
+    check(&state, "as Absorbing Man's copy");
+
+    to_next_main(&mut state, P0);
+    check(&state, "on P0's next turn");
+    let metamorph = reanimated_metamorph_copying(&mut state, man);
+    let when = "as Phyrexian Metamorph's copy";
+    assert_absorbing_tyrant(&state, metamorph, when);
+    check(&state, when);
+}
+
 /// P0 casts Boulderbranch Golem for its prototype cost {3}{G} in P0's first
 /// main phase: a green 3/3 with mana value 4, whose entry trigger gains 3
 /// life. Returns the state and the Golem.
