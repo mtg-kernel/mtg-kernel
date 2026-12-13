@@ -8549,7 +8549,10 @@ fn reanimate_controller_v1(
             // Round 19d of PR #1173 (rulings 1938-1947): under the player it
             // resolved under. Round 20c (rulings 2005-2017): as its departure
             // records it (`resolved_under_v1`).
-            spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))
+            match spell_resolved_return_v1(state, at, receipt, card, entry, Some(copies))? {
+                ReturnEvidenceV1::Resolved(player) => Some(player),
+                ReturnEvidenceV1::ConflictingLoss(_) => None,
+            }
         })
 }
 
@@ -8572,6 +8575,13 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
                 | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
         )
     )
+}
+
+/// Losing the wrong amount is positive evidence against this resolution.
+/// Keep it distinct from the absence of a matching return.
+enum ReturnEvidenceV1 {
+    Resolved(PlayerId),
+    ConflictingLoss(PlayerId),
 }
 
 /// Whether the published cast `receipt` (at `cast_at`) of a graveyard
@@ -8598,7 +8608,9 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// records it, bound to its caster or a completed Commandeer
 /// (`resolved_under_v1`; round 21b, rulings 2054-2063: one that could have
 /// resolved, under its controller as its own departure records it), and
-/// returned. A spell merely waiting on the stack
+/// returned. A single incompatible amount is distinguished only when the
+/// cast, target incarnation, resolving controller and interval all match.
+/// A spell merely waiting on the stack
 /// (another resolution first), a fizzle (no loss) or an unrelated loss
 /// shows nothing, and the entry row's own controller stands. Round 22c of
 /// PR #1173 (rulings 2190-2199, review of 51c712437, finding 3): the card's
@@ -8625,7 +8637,7 @@ fn spell_resolved_return_v1(
     card: (ObjectId, u32),
     entry: usize,
     responses: Option<&EntryCopiesV1>,
-) -> Option<PlayerId> {
+) -> Option<ReturnEvidenceV1> {
     let history = &state.engine.event_history;
     // Round 19d of PR #1173 (rulings 1938-1947): or in that incarnation when
     // a completed Misdirection chose it as the new target. Round 20b: none
@@ -8679,7 +8691,13 @@ fn spell_resolved_return_v1(
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return replaced_loss_matches_v1(state, loser, value, at, amount, card).then_some(loser);
+        return Some(
+            if replaced_loss_matches_v1(state, loser, value, at, amount, card) {
+                ReturnEvidenceV1::Resolved(loser)
+            } else {
+                ReturnEvidenceV1::ConflictingLoss(loser)
+            },
+        );
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -8692,7 +8710,7 @@ fn spell_resolved_return_v1(
         return None;
     }
     let Some(copies) = responses else {
-        return Some(loser);
+        return Some(ReturnEvidenceV1::Resolved(loser));
     };
     completed_responses_v1(
         state,
@@ -8702,7 +8720,7 @@ fn spell_resolved_return_v1(
         entry,
         copies,
     )
-    .map(|_| loser)
+    .map(|_| ReturnEvidenceV1::Resolved(loser))
 }
 
 /// Attaching a permanent gives it a new layer timestamp. Detaching does
@@ -9760,16 +9778,20 @@ fn controlled_landfalls_v1(
         // Check it before assigning any other return to a
         // response or crediting a waiting spell or Aura.
         let returned = entry_trigger_return_controllers_v1(state, land, lf_idx, &entry_copies);
-        if let Some((bound, true)) = &returned {
-            return bound.contains(&player);
+        if let Some(TriggerReturnV1::Bound(bound)) = &returned {
+            return *bound == player;
         }
         if let Some(possible) = resolving_return_controllers_v1(state, land, lf_idx, &entry_copies)
         {
             return possible.contains(&player);
         }
-        returned.map_or(controller_before == player, |(returned, _)| {
-            returned.contains(&player)
-        }) || match recorded_control {
+        match returned {
+            Some(TriggerReturnV1::ConflictingLoss) => return false,
+            Some(TriggerReturnV1::Possible(players)) if players.contains(&player) => return true,
+            None if controller_before == player => return true,
+            _ => {}
+        }
+        match recorded_control {
             Some(facts) => zone_and_zcc_at(state, land, lf_idx)
                 .is_some_and(|(_, generation)| facts.possible((land, generation), lf_idx, player)),
             None => live_entrant_controller_v1(state, land, lf_idx) == Some(player),
@@ -10179,7 +10201,7 @@ fn response_return_left_aura_v1(
     let independent = |object: ObjectId, at: usize| {
         if matches!(
             entry_trigger_return_controllers_v1(state, object, at, copies),
-            Some((_, true))
+            Some(TriggerReturnV1::Bound(_))
         ) {
             return true;
         }
@@ -11610,36 +11632,10 @@ fn spell_returned_sprite_v1(
     (sprite, graveyard): (ObjectId, PlayerId),
     controller: PlayerId,
 ) -> bool {
-    let history = &state.engine.event_history;
     let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, sprite, entered) else {
         return false;
     };
-    let Some(left) = (entered + 1..history.len()).find(|&i| {
-        history
-            .get(i)
-            .is_some_and(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
-    }) else {
-        return false;
-    };
-    let Some(CommittedEvent::ZoneChange {
-        object: spell,
-        from: Zone::Stack,
-        ..
-    }) = history.get(left)
-    else {
-        return false;
-    };
-    let Some((cast_at, receipt)) = history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-        .take_while(|(position, _)| *position < entered)
-        .filter_map(|(position, event)| match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *spell => {
-                Some((position, receipt))
-            }
-            _ => None,
-        })
-        .last()
-    else {
+    let Some((cast_at, receipt, left)) = sprite_return_spell_v1(state, entered) else {
         return false;
     };
     // Round 19d (rulings 1938-1947): the player it resolved under, its
@@ -11650,6 +11646,85 @@ fn spell_returned_sprite_v1(
         && ((graveyard == controller
             && graveyard_spell_response_v1(state, cast_at, sprite, entered))
             || targeted_spell_response_v1(state, cast_at, (sprite, generation), entered))
+}
+
+/// First spell to leave after the Sprite entered and its matching cast.
+/// Another entry, cast or step in between rules out this resolution.
+fn sprite_return_spell_v1(
+    state: &GameState,
+    entered: usize,
+) -> Option<(usize, &crate::cast_identity_v1::ReceiptV1, usize)> {
+    let history = &state.engine.event_history;
+    let left = (entered + 1..history.len()).find(|&i| {
+        history
+            .get(i)
+            .is_some_and(|row| is_step_boundary(row) || return_interval_crossed_v1(Some(row)))
+    })?;
+    let Some(CommittedEvent::ZoneChange {
+        object: spell,
+        from: Zone::Stack,
+        ..
+    }) = history.get(left)
+    else {
+        return None;
+    };
+    let (cast_at, receipt) = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < entered)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *spell => {
+                Some((position, receipt))
+            }
+            _ => None,
+        })
+        .last()?;
+    Some((cast_at, receipt, left))
+}
+
+/// A control observation can corroborate a landfall. It cannot change the
+/// life loss from the Reanimate that delivered a Sprite above the waiting Aura.
+/// Require the lower spell's exact counter, a graveyard entry, and the
+/// matching return spell leaving before that trigger chose its target.
+/// An unrelated loss or no record of the return is not a contradiction.
+fn conflicting_sprite_loss_v1(state: &GameState, after: usize, end: usize) -> bool {
+    let history = &state.engine.event_history;
+    for at in after + 1..end {
+        let Some(CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            ..
+        }) = history.get(at)
+        else {
+            continue;
+        };
+        let Some(LowerCounterV1::Sprite(counter)) =
+            lower_counter_target_v1(state, after, at, *object)
+        else {
+            continue;
+        };
+        if counter.from != Zone::Graveyard {
+            continue;
+        }
+        let Some((cast_at, _, left)) = sprite_return_spell_v1(state, counter.entered) else {
+            continue;
+        };
+        if cast_at <= after || left >= counter.targeted {
+            continue;
+        }
+        let Some((Zone::Graveyard, generation)) =
+            zone_and_zcc_before(state, counter.sprite, counter.entered)
+        else {
+            continue;
+        };
+        let card = (counter.sprite, generation);
+        if matches!(
+            targeted_spell_evidence_v1(state, cast_at, card, counter.entered),
+            Some(ReturnEvidenceV1::ConflictingLoss(player)) if player == counter.controller
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Cycling Decree of Silence discards the card as a cost and queues
@@ -12691,6 +12766,12 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
             .is_some_and(|definition| definition.name == "Necromancy")
 }
 
+enum TriggerReturnV1 {
+    Bound(PlayerId),
+    Possible(Vec<PlayerId>),
+    ConflictingLoss,
+}
+
 /// The controllers of Necromancy entry triggers (`unpublished_entry_return_v1`)
 /// that must have made the return of `object` at its entry row `entry`,
 /// with a retained pair taking precedence over any waiting spell
@@ -12708,8 +12789,8 @@ fn unpublished_entry_return_v1(printing: u16) -> bool {
 /// trigger does nothing otherwise); and its trigger was neither spent nor
 /// kept from resolving there (`unspent_entry_trigger_v1`). Each such
 /// controller is possible, and together they rule out the graveyard's
-/// controller. None when there is none; otherwise the controllers and
-/// whether the engine's own record binds the return.
+/// controller. Keep a contradictory response separate from missing
+/// evidence if only the recorded control interval would support the return.
 ///
 /// That record (`eternal_cube_c5c_v1` `necromancies`, rulings 1406-1415)
 /// comes first where it still exists. Its pair naming that Necromancy
@@ -12743,7 +12824,7 @@ fn entry_trigger_return_controllers_v1(
     object: ObjectId,
     entry: usize,
     copies: &EntryCopiesV1,
-) -> Option<(Vec<PlayerId>, bool)> {
+) -> Option<TriggerReturnV1> {
     let history = &state.engine.event_history;
     if !matches!(
         history.get(entry),
@@ -12781,6 +12862,7 @@ fn entry_trigger_return_controllers_v1(
     // that may have where nothing attributes the return.
     let mut returned = Vec::new();
     let mut unattributed = Vec::new();
+    let mut conflicting_loss = false;
     for cast_at in start..entry {
         let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
             continue;
@@ -12825,10 +12907,27 @@ fn entry_trigger_return_controllers_v1(
         let bound = entrant.is_some_and(|entrant| records.contains(&(aura, Some(entrant))));
         let Some(unspent) = unspent_entry_trigger_v1(state, entered, object, entry, bound, copies)
         else {
+            // When the Aura and its host left together, the recorded
+            // departure can supply independent control evidence. It
+            // cannot explain a contradictory loss above this trigger.
+            // Try the other supported returns before ruling this out.
+            if !conflicting_loss
+                && crate::graveyard_order_v1::enabled(state)
+                && departed_with_entry_return_v1(
+                    state,
+                    receipt.spell,
+                    object,
+                    entry,
+                    receipt.controller,
+                )
+                && conflicting_sprite_loss_v1(state, entered, entry)
+            {
+                conflicting_loss = true;
+            }
             continue;
         };
         if bound {
-            return Some((vec![receipt.controller], true));
+            return Some(TriggerReturnV1::Bound(receipt.controller));
         }
         if crate::state::battlefield_incarnation_holds(state, aura) {
             continue;
@@ -12854,7 +12953,7 @@ fn entry_trigger_return_controllers_v1(
         }
     }
     if !returned.is_empty() {
-        return Some((returned, false));
+        return Some(TriggerReturnV1::Possible(returned));
     }
     let Some(CommittedEvent::ZoneChange {
         controller_before, ..
@@ -12865,7 +12964,11 @@ fn entry_trigger_return_controllers_v1(
     if !unattributed.is_empty() && !unattributed.contains(controller_before) {
         unattributed.push(*controller_before);
     }
-    (!unattributed.is_empty()).then_some((unattributed, false))
+    if !unattributed.is_empty() {
+        Some(TriggerReturnV1::Possible(unattributed))
+    } else {
+        conflicting_loss.then_some(TriggerReturnV1::ConflictingLoss)
+    }
 }
 
 /// Whether the recorded departures right after `object`'s entry row `entry`
@@ -15809,26 +15912,37 @@ fn targeted_spell_response_v1(
     card: (ObjectId, u32),
     entry: usize,
 ) -> bool {
+    matches!(
+        targeted_spell_evidence_v1(state, cast_at, card, entry),
+        Some(ReturnEvidenceV1::Resolved(_))
+    )
+}
+
+fn targeted_spell_evidence_v1(
+    state: &GameState,
+    cast_at: usize,
+    card: (ObjectId, u32),
+    entry: usize,
+) -> Option<ReturnEvidenceV1> {
     let history = &state.engine.event_history;
     let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast_at) else {
-        return false;
+        return None;
     };
-    let Some(caster_card) = state.objects.try_get(receipt.spell) else {
-        return false;
-    };
-    let Ok(Some(printing)) =
+    let caster_card = state.objects.try_get(receipt.spell)?;
+    let printing =
         crate::cast_identity_v1::checked_printing(state, cast_at, receipt, caster_card.owner)
-    else {
-        return false;
-    };
-    matches!(
+            .ok()??;
+    if !matches!(
         registered_route(printing),
         Some(Route::ResolvingSpell {
             from: Zone::Graveyard,
             targeted: true,
             under_owner: false,
         })
-    ) && spell_resolved_return_v1(state, cast_at, receipt, card, entry, None).is_some()
+    ) {
+        return None;
+    }
+    spell_resolved_return_v1(state, cast_at, receipt, card, entry, None)
 }
 
 /// A second Necromancy can resolve above a waiting return. Retain the
