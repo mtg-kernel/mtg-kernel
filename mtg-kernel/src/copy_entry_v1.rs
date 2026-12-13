@@ -6172,15 +6172,71 @@ fn bloodletter_elk_window_v1(
     (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
 }
 
-/// A later Aura cannot erase an earlier loss. After either permanent
-/// leaves, use the final target of the spell which put that exact Aura
-/// onto the battlefield. Its original target can have changed.
-fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
-    use crate::card_def::AttachmentDef;
+/// A returning Aura enters attached, without announcing its host as
+/// a target. Once the attachment is lost it could have enchanted this
+/// incarnation only if the host already existed when the Aura arrived.
+fn bloodletter_enchanted_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    source: ObjectLinkV4,
+    at: usize,
+) -> Option<bool> {
+    let aura = state.objects.get(source.object);
+    if aura.zone_change_count == source.zone_change_count {
+        if let Some(enchanted) = aura.v4.attached_to {
+            return Some(enchanted == host);
+        }
+    }
     let history = &state.engine.event_history;
-    state.objects.iter().any(|(object, aura)| {
+    let entry = latest_battlefield_entry(state, source.object, at);
+    if let Some(entry) = entry.filter(|&i| {
+        matches!(
+            history.get(i),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                ..
+            })
+        )
+    }) {
+        // A cast Aura has a final target, even if the spell was redirected.
+        return Some(
+            history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .take_while(|(i, _)| *i < entry)
+                .any(|(i, row)| {
+                    let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                        return false;
+                    };
+                    receipt.spell == source.object
+                        && receipt.stack_zone_change_count.checked_add(1)
+                            == Some(source.zone_change_count)
+                        && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
+                            == Ok(Some(aura.card_def))
+                        && last_target_before_v1(state, receipt.stack_item_id, entry)
+                            == Some((host.object, host.zone_change_count))
+                }),
+        );
+    }
+    let appeared = entry
+        .or_else(|| {
+            history[..at].iter().rposition(|row| {
+                matches!(row, CommittedEvent::CreateToken {
+            object, ..
+        } if *object == source.object)
+            })
+        })
+        .unwrap_or(0);
+    (zone_and_zcc_before(state, host.object, appeared)
+        != Some((Zone::Battlefield, host.zone_change_count)))
+    .then_some(false)
+}
+
+fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<bool> {
+    use crate::card_def::AttachmentDef;
+    let mut uncertain = false;
+    for (object, aura) in state.objects.iter() {
         let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
-            return false;
+            continue;
         };
         if object == host.object
             || !def.is_executable()
@@ -6188,41 +6244,22 @@ fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> b
                 || matches!(def.attachment, Some(AttachmentDef::AuraCreatureOverride(effect))
                     if effect.loses_abilities))
         {
-            return false;
+            continue;
         }
         let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
-            return false;
+            continue;
         };
-        if aura.zone_change_count == generation && aura.v4.attached_to == Some(host) {
-            return true;
-        }
-        let Some(entry) = latest_battlefield_entry(state, object, at) else {
-            return false;
+        let source = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
         };
-        if !matches!(
-            history.get(entry),
-            Some(CommittedEvent::ZoneChange {
-                from: Zone::Stack,
-                ..
-            })
-        ) {
-            return false;
+        match bloodletter_enchanted_v1(state, host, source, at) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => uncertain = true,
         }
-        history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .take_while(|(i, _)| *i < entry)
-            .any(|(i, row)| {
-                let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
-                    return false;
-                };
-                receipt.spell == object
-                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
-                    && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
-                        == Ok(Some(aura.card_def))
-                    && last_target_before_v1(state, receipt.stack_item_id, entry)
-                        == Some((host.object, host.zone_change_count))
-            })
-    })
+    }
+    (!uncertain).then_some(false)
 }
 
 /// Outside owner ordering a transfer can leave only the targeting rows.
@@ -6536,13 +6573,11 @@ fn replaced_loss_matches_v1(
         if controller == Some(player) {
             continue;
         }
-        if bloodletter_aura_at_v1(state, host, at) {
-            continue;
-        }
+        let aura = bloodletter_aura_at_v1(state, host, at);
         let elk = bloodletter_elk_window_v1(state, host, at, entered);
         let sting = bloodletter_sting_at_v1(state, host, at, entered);
         let binding = bloodletter_binding_at_v1(state, host, at, entered);
-        let suppressed = [elk, sting, binding];
+        let suppressed = [aura, elk, sting, binding];
         if suppressed.contains(&Some(true)) {
             continue;
         }
