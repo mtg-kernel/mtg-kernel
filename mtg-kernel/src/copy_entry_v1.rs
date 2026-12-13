@@ -11798,9 +11798,18 @@ fn completed_counter_responses_v1(
     // completed answers to its trigger) or, round 18b (rulings 1902-1909),
     // by its controller's resolving return spell. Every response to that
     // counter is cast after the target row too, so this scan has already
-    // seen them finish; no proof or scan is re-entered.
+    // seen them finish; no proof or scan is re-entered. Round 38 of PR #1173
+    // (rulings 3594-3620): with none open, or a spell copy created after the
+    // target row, above the waiting counter, that removed exactly that
+    // incarnation and ceased before the counter's own departure at `at`
+    // (`copy_removed_v1`), not merely before a later return, its exact cast
+    // and departure still read (`lower_departure_v1`). This window only:
+    // the responding Aura's (`completed_spells_between_v1`) is unchanged.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, copies, targeted, i, spell, responding)
+            || (!responding
+                && lower_departure_v1(state, targeted, i, spell).is_some()
+                && copy_removed_v1(state, targeted, (i, at), spell))
     };
     // Every outstanding response has its own cast identity and generation.
     let mut responses = Vec::new();
@@ -12440,7 +12449,11 @@ fn take_guide_return_v1(
 ///   while it is still on the stack (a counter or a bounce); with none
 ///   there it is something below the trigger resolving first, so the
 ///   trigger is stale or spent, unless Spellstutter Sprite's entry trigger
-///   countered it there (`countered_below_v1`, rulings 1600-1609).
+///   countered it there (`countered_below_v1`, rulings 1600-1609). Round 38
+///   of PR #1173 (rulings 3594-3620): or a spell copy created after the
+///   publication removed it (`copy_removed_v1`, before `entry`), as Lutri's
+///   copy of a Counterspell from below keeping its target does. A Prepare
+///   copy's departure is read so only when its cast is known.
 /// - A copy-producer publication after it is a response ability above the
 ///   trigger. One whose registered route returns a card from a graveyard
 ///   must be targeted and never name `card`: an untargeted graveyard return
@@ -12570,6 +12583,7 @@ fn completed_responses_v1(
                         entered.push((*object, generation, i, caster));
                     }
                 } else if open.is_empty()
+                    && !copy_removed_v1(state, published, (i, entry), *object)
                     && !countered_below_v1(state, published, i, *object, copies)
                 {
                     return None;
@@ -12588,8 +12602,10 @@ fn completed_responses_v1(
                         countered.push(cast_at);
                     }
                 } else if open.is_empty()
-                    && !copy
-                        .is_some_and(|copy| countered_below_v1(state, published, i, copy, copies))
+                    && !copy.is_some_and(|copy| {
+                        copy_removed_v1(state, published, (i, entry), copy)
+                            || countered_below_v1(state, published, i, copy, copies)
+                    })
                 {
                     return None;
                 }
@@ -16469,6 +16485,30 @@ fn top_open_aim_v1(
         Some(_) => (!rows.is_empty()).then(|| rows.iter().any(names)),
         None => rows.iter().any(names).then_some(true),
     }
+}
+
+/// Round 38 of PR #1173 (rulings 3594-3620): whether a spell copy removed
+/// `spell` at the row `at`, from below a waiting return or counter whose
+/// window opened at the row `after`, with no spell cast after `after` still
+/// on the stack. The proof is the common copy evidence of
+/// `top_open_aim_v1` with nothing open:
+/// - the latest copy created after `after`, not ceased or moved off the
+///   stack before `at`;
+/// - no target row of its identity before its creation;
+/// - its own target rows naming exactly the incarnation `spell` leaves, the
+///   last one for a single-target printing;
+/// - not a Commandeer or a Misdirection;
+/// - ceased or moved off the stack before the row `until`, the end of the
+///   caller's own window.
+///
+/// No scan is entered, so nothing recurses.
+fn copy_removed_v1(
+    state: &GameState,
+    after: usize,
+    (at, until): (usize, usize),
+    spell: ObjectId,
+) -> bool {
+    top_open_aim_v1(state, &[], after, (at, until), spell) == Some(true)
 }
 
 /// The live controller of `object` when it can stand for the controller its
