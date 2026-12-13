@@ -17441,6 +17441,10 @@ fn r9l_game_from_v1(
                 state.objects.get(image).zone
             ));
         }
+        // Round 37 (rulings 3580-3586): the caster's Lutri copying its own
+        // Counterspell above the waiting trigger, when the setup put Lutri in
+        // the caster's hand.
+        r37_lutri_copies_counter_v1(state, caster, necromancy);
         if let Some(crypt) = crypt {
             activate_v1(state, crypt, 0, &[Target::Player(caster)]);
             if route == R9lRouteV1::CryptStifled {
@@ -34611,6 +34615,313 @@ fn flat_v9_round36a_eternal_lutri_trigger_stifled_above_force_after_decree_targe
         true,
         "R36a the opponent's cycled Decree aimed at Dark Ritual and its Force at Brainstorm, the \
          actor's Lutri's trigger at Brainstorm Stifled above Force",
+    );
+}
+
+/// Round 37 of PR #1173 (rulings 3580-3586, review of f8941196b): with
+/// `necromancy`'s trigger waiting on top, `caster`'s Counterspell aimed at
+/// its own Dark Ritual below Necromancy, and Lutri, the Spellchaser put in
+/// `caster`'s hand by the game's setup, plays on to `caster`'s priority with
+/// the trigger on top. `caster` casts Lutri with its flash, paid with mana.
+/// Lutri resolves and enters, its trigger aimed at the Counterspell, and of
+/// the copy's targets the engine offers (`eternal_cube_c4a_v1`,
+/// `LutriCopyStepV1`, keeping the target first) `caster` keeps Dark Ritual
+/// (`r23_copy_v1`). The copy resolves, counters Dark Ritual and ceases.
+/// Plays on until the trigger is on top again, the original Counterspell
+/// still aimed at Dark Ritual. Without Lutri in that hand and such a
+/// Counterspell on the stack, does nothing.
+fn r37_lutri_copies_counter_v1(game: &mut GameState, caster: PlayerId, necromancy: ObjectId) {
+    let Some(lutri) = game
+        .objects
+        .iter()
+        .find(|(_, card)| {
+            card.name == "Lutri, the Spellchaser" && card.zone == Zone::Hand && card.owner == caster
+        })
+        .map(|(card, _)| card)
+    else {
+        return;
+    };
+    let Some((counterspell, ritual)) = game.stack.iter().find_map(|item| {
+        let Target::Object(target) = *item.targets.first()? else {
+            return None;
+        };
+        (item.kind == crate::state::StackItemKind::Spell
+            && item.controller == caster
+            && game.objects.get(item.source).name == "Counterspell"
+            && game.objects.get(target).name == "Dark Ritual")
+            .then_some((item.source, target))
+    }) else {
+        return;
+    };
+    let trigger_on_top = |state: &GameState| {
+        state.stack.last().is_some_and(|item| {
+            item.source == necromancy && item.kind == crate::state::StackItemKind::TriggeredAbility
+        })
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == caster)
+                && trigger_on_top(state)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+    cast_v1(game, lutri, &[]);
+    r23_copy_v1(game, (lutri, counterspell, ritual), |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && trigger_on_top(state)
+            && state.objects.get(ritual).zone == Zone::Graveyard
+    });
+    assert_eq!(game.objects.get(lutri).zone, Zone::Battlefield);
+    assert!(
+        game.stack
+            .iter()
+            .any(|item| item.source == counterspell && item.targets == [Target::Object(ritual)]),
+        "the original Counterspell still waits, aimed at Dark Ritual"
+    );
+    assert!(
+        !game.stack.iter().any(|item| item.is_copy),
+        "the copy ceased"
+    );
+}
+
+/// Round 37 of PR #1173 (rulings 3580-3586, review of f8941196b): the
+/// returning direct R9l game with the actor's Dark Ritual and its
+/// Counterspell aimed at it cast before Necromancy (`before_earlier`), then,
+/// with Necromancy's trigger waiting, the actor's Lutri, the Spellchaser
+/// copying that Counterspell and the copy keeping Dark Ritual
+/// (`r37_lutri_copies_counter_v1`). The copy removes Dark Ritual and ceases,
+/// Necromancy returns the Image, and the original Counterspell, its target
+/// gone, leaves after. No spell cast after Necromancy's entry is open at
+/// Dark Ritual's departure. Asserts the rows by position: the Counterspell's
+/// target row naming Dark Ritual's incarnation before its cast, both before
+/// Necromancy's cast and entry; Lutri's cast, `SpellCast` row and entry;
+/// Lutri's trigger's row naming the Counterspell's incarnation by an
+/// identity no cast has; the copy's creation with the Counterspell as
+/// parent, its own row naming Dark Ritual's incarnation, Dark Ritual's
+/// departure and the copy's cessation, all before the Image's entry, and
+/// the Counterspell's departure after it; and the exact rows crossing from
+/// Necromancy's entry to the Image's. Held. Refused with the copy's
+/// cessation moved before Dark Ritual's departure (a copy already gone) or
+/// after the Image's entry, its target row naming the original
+/// Counterspell, or its creation moved before Necromancy's entry (no copy
+/// above the trigger); each undone again, held. Then the B21 rebuild.
+fn r37_copied_counter_verdicts_v1(label: &str) {
+    let actor = PlayerId::P0;
+    let (settled, [image, necro]) = r9l_game_responding_v1(
+        actor,
+        true,
+        R9lRouteV1::Direct,
+        |state| {
+            put(state, actor, "Lutri, the Spellchaser", Zone::Hand);
+        },
+        |state| {
+            let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+            cast_v1(state, ritual, &[]);
+            let counterspell = put(state, actor, "Counterspell", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 2)]);
+            cast_v1(state, counterspell, &[Target::Object(ritual)]);
+        },
+    );
+    let game = settled.expect("Lutri's copied Counterspell removed Dark Ritual, then the return");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    let gone = |spell: ObjectId, name: &str| {
+        let [departure] = moves(spell)[..] else {
+            panic!("{name} left the stack once")
+        };
+        assert!(matches!(
+            history.get(departure),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        departure
+    };
+    // The target row at `row`, naming the incarnation `generation` under the
+    // actor: its identity.
+    let aim = |row: usize, generation: u32| match history.get(row) {
+        Some(CommittedEvent::Targeted {
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+            ..
+        }) if *target_zone_change_count == generation && *targeting_controller == actor => {
+            *targeting_stack_item
+        }
+        event => panic!("the target row at {row}: {event:?}"),
+    };
+    let (ritual_cast, ritual, _, ritual_generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (counter_cast, counterspell, counter_identity, counter_generation) =
+        r13d_cast_v1(&game, actor, "Counterspell");
+    let (necro_cast, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (lutri_cast, lutri, lutri_identity, _) =
+        r13d_cast_v1(&game, actor, "Lutri, the Spellchaser");
+    let counter_aimed = targeted_row_v1(&game, ritual, counter_identity);
+    aim(counter_aimed, ritual_generation);
+    assert!(ritual_cast < counter_aimed && counter_aimed < counter_cast);
+    assert!(counter_cast < necro_cast && necro_cast < entered && entered < lutri_cast);
+    assert!(matches!(
+        history.get(lutri_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == lutri
+    ));
+    let [lutri_entry] = moves(lutri)[..] else {
+        panic!("Lutri entered once")
+    };
+    assert!(matches!(
+        history.get(lutri_entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    // Lutri's trigger's target row: an ability's identity, no cast's.
+    let lutri_aimed = targeted_after_v1(&game, lutri_entry + 1, counterspell);
+    let trigger = aim(lutri_aimed, counter_generation);
+    assert!(
+        trigger != lutri_identity
+            && trigger != counter_identity
+            && !(0..history.len()).any(|at| matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.stack_item_id == trigger
+            )),
+        "Lutri's trigger's identity {trigger:?}"
+    );
+    // The copy: its creation, its own target row and its cessation, by its
+    // identity, with no published cast.
+    let made = (lutri_aimed + 1..history.len())
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCreatedV1 { origin, .. })
+                    if origin.parent == counterspell
+            )
+        })
+        .expect("Lutri's copy of the Counterspell");
+    let Some(CommittedEvent::SpellCopyCreatedV1 {
+        copy,
+        stack_item_id,
+        ..
+    }) = history.get(made)
+    else {
+        panic!("the copy's creation")
+    };
+    let (copy, copy_identity) = (*copy, *stack_item_id);
+    let copy_aimed = targeted_row_v1(&game, ritual, copy_identity);
+    aim(copy_aimed, ritual_generation);
+    let ceased = (made + 1..history.len())
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: ceased, stack_item_id })
+                    if *ceased == copy && *stack_item_id == copy_identity
+            )
+        })
+        .expect("the copy ceased");
+    let countered = gone(ritual, "Dark Ritual");
+    let counter_left = gone(counterspell, "Counterspell");
+    assert!(lutri_aimed < made && made < copy_aimed && copy_aimed < countered);
+    assert!(countered < ceased && ceased < entry && entry < counter_left);
+    let crossing: Vec<usize> = (entered + 1..entry)
+        .filter(|&at| r9e_interferes_v1(history.get(at)))
+        .collect();
+    assert_eq!(
+        crossing,
+        [lutri_cast, lutri_cast + 1, lutri_entry, countered],
+        "the rows crossing the trigger's wait"
+    );
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    let early_end: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, ceased, countered);
+    let early_end_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&early_end(state), countered, ceased);
+    let late_end: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, ceased, entry);
+    let late_end_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_end(state), entry, ceased);
+    let other_aim: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(state, copy_aimed, |row| {
+            row["Targeted"]["target"] = counterspell.0.into();
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(counter_generation);
+        })
+    };
+    let other_aim_back: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(&other_aim(state), copy_aimed, |row| {
+            row["Targeted"]["target"] = ritual.0.into();
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(ritual_generation);
+        })
+    };
+    let early_copy: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, made, entered);
+    let early_copy_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&early_copy(state), entered, made);
+    let gone_label = "the copy's cessation moved before Dark Ritual's departure";
+    let late_label = "the copy's cessation moved after the Image's entry";
+    let aim_label = "the copy's target row naming the original Counterspell";
+    let below_label = "the copy's creation moved before Necromancy's entry";
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (gone_label, early_end),
+            (late_label, late_end),
+            (aim_label, other_aim),
+            (below_label, early_copy),
+        ],
+    );
+    for (row, restore) in [
+        (gone_label, early_end_back),
+        (late_label, late_end_back),
+        (aim_label, other_aim_back),
+        (below_label, early_copy_back),
+    ] {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 37 of PR #1173 (rulings 3580-3586, review of f8941196b): Lutri's
+/// copy of the actor's Counterspell removes the actor's Dark Ritual from
+/// below the waiting Necromancy trigger with no later physical cast open
+/// (`r37_copied_counter_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round37_eternal_lutri_copied_counterspell_removes_ritual_below_waiting_necromancy() {
+    r37_copied_counter_verdicts_v1(
+        "R37 the actor's Lutri copied its Counterspell at its Dark Ritual above Necromancy's \
+         waiting trigger",
     );
 }
 
