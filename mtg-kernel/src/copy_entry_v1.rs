@@ -2983,48 +2983,65 @@ fn matching_exile_record_v1(
         }
 }
 
-/// Woodland can copy a permanent card from the graveyard. Its activation
-/// need not log that target. Bound the first possible new equip by the
-/// presence of a different physical Aegis, even if it has since moved.
+/// The Woodland target need not be published. A different physical Aegis
+/// must have been in its owner's graveyard while that player could have
+/// activated this Woodland. A change of control after activation is fine.
 fn woodland_aegis_start_v1(
     state: &GameState,
-    source: ObjectId,
+    source: ObjectLinkV4,
     applied: usize,
     end: usize,
 ) -> Option<usize> {
     let aegis = card_id_by_name("Assimilation Aegis")?;
     let start = applied + 1;
     let window = state.engine.event_history.get_range_v2(start..end)?;
+    // These two transfers need not target the permanent or leave a
+    // control record in a game without graveyard order.
+    let untracked = !crate::graveyard_order_v1::enabled(state)
+        && ["Coveted Jewel", "Wishclaw Talisman"]
+            .iter()
+            .any(|name| link_had_name(state, source, name));
     state
         .objects
         .iter()
         .filter_map(|(object, live)| {
-            if object == source
+            if object == source.object
                 || live.v4.is_token
                 || !incarnation_had_card_def_v1(state, object, live.zone_change_count, aegis)
                 || physical_printing_v1(state, object).is_some_and(|printed| printed != aegis)
             {
                 return None;
             }
-            if matches!(
-                zone_and_zcc_at(state, object, applied),
-                Some((Zone::Graveyard, _))
-            ) {
+            let available = |at| {
+                matches!(
+                    zone_and_zcc_at(state, object, at),
+                    Some((Zone::Graveyard, _))
+                ) && (untracked
+                    || controller_at_history_v1(state, source, at)
+                        .is_none_or(|controller| controller == live.owner))
+            };
+            if available(applied) {
                 return Some(start);
             }
-            window
-                .iter()
-                .position(|row| {
-                    matches!(
-                        row,
-                        CommittedEvent::ZoneChange {
-                            object: moved,
-                            to: Zone::Graveyard,
-                            ..
-                        } if *moved == object
-                    )
-                })
-                .map(|offset| start + offset + 1)
+            // Check again when this model enters the graveyard or a
+            // control record can change the seat allowed to use it.
+            window.iter().enumerate().find_map(|(offset, row)| {
+                let changed = match row {
+                    CommittedEvent::ZoneChange {
+                        object: moved,
+                        to: Zone::Graveyard,
+                        ..
+                    } => *moved == object,
+                    CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. } => {
+                        *permanent == source
+                    }
+                    CommittedEvent::TemporaryControlInstalledV1 { .. }
+                    | CommittedEvent::TemporaryControlExpiredV1 { .. } => true,
+                    _ => false,
+                };
+                let at = start + offset;
+                (changed && available(at)).then_some(at + 1)
+            })
         })
         .min()
 }
@@ -3095,7 +3112,7 @@ fn aegis_attachment_possible_v1(
             // The land detaches. A fresh aim after Woodland can start a
             // different borrow if its ability could have restored the Aegis.
             return found
-                || woodland_aegis_start_v1(state, link.object, at, upper)
+                || woodland_aegis_start_v1(state, link, at, upper)
                     .is_some_and(|lo| aimed(lo, upper));
         }
         let can_stay = |face| {
