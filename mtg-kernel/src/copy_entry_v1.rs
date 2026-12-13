@@ -6910,17 +6910,21 @@ fn removed_from_below_v1(
 /// `spell`, from below, departing at the row `at` (`removed_from_below_v1`;
 /// rounds 16j and 17a of PR #1173, rulings 1780-1787 and 1829-1838):
 /// - Its entry (`sprite_entry_row_v1`), on the battlefield there, with no
-///   step boundary from it to the target row, and under the target row's
-///   controller before the move.
+///   step boundary from it to the target row.
 /// - Delivered from the stack by its own checked cast after `start`, by
 ///   that controller, at the generation it entered from
 ///   (`sprite_cast_entry_v1`); or from that controller's own hand with no
 ///   cast (Aether Vial, Flash, Show and Tell), not a token, an incarnation
-///   named Spellstutter Sprite there. Both settle its controller: a spell
+///   named Spellstutter Sprite there. Either way under the target row's
+///   controller before the move. Both settle its controller: a spell
 ///   resolves under its caster, and a card put from a hand enters under
-///   that hand's player. A return from a graveyard or any other origin
-///   refuses: its controller needs the return inference
-///   (`sprite_returned_under_v1`), which is never invoked here.
+///   that hand's player.
+/// - Round 18a (rulings 1894-1901): or returned from a graveyard, an
+///   incarnation named Spellstutter Sprite, by a responding Necromancy of
+///   that controller cast after `start`, read from the Aura's own rows
+///   (`necromancy_returned_sprite_v1`). Any other origin or return refuses:
+///   its controller needs the return inference (`sprite_returned_under_v1`),
+///   which is never invoked here.
 /// - Every target row naming that Sprite from its target row to `at`
 ///   names the incarnation it then had, as `completed_counter_responses_v1`
 ///   reads the outer Sprite.
@@ -6945,24 +6949,31 @@ fn removing_sprite_entry_v1(
         return false;
     };
     let sprite = *object;
-    if *controller_before != controller
-        || !matches!(
-            zone_and_zcc_at(state, sprite, entered),
-            Some((Zone::Battlefield, _))
-        )
-        || history[entered..targeted].iter().any(is_step_boundary)
+    if !matches!(
+        zone_and_zcc_at(state, sprite, entered),
+        Some((Zone::Battlefield, _))
+    ) || history[entered..targeted].iter().any(is_step_boundary)
     {
         return false;
     }
     let delivered = match from {
         Zone::Stack => {
-            sprite_cast_entry_v1(state, (start, at), entered, sprite, controller).is_some()
+            *controller_before == controller
+                && sprite_cast_entry_v1(state, (start, at), entered, sprite, controller).is_some()
         }
         Zone::Hand => {
-            state
-                .objects
-                .try_get(sprite)
-                .is_some_and(|card| !card.v4.is_token && card.owner == controller)
+            *controller_before == controller
+                && state
+                    .objects
+                    .try_get(sprite)
+                    .is_some_and(|card| !card.v4.is_token && card.owner == controller)
+                && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered)
+        }
+        // Round 18a (rulings 1894-1901): a return from a graveyard, whose
+        // `controller_before` is that graveyard's, by a responding
+        // Necromancy of the target row's controller.
+        Zone::Graveyard => {
+            necromancy_returned_sprite_v1(state, start, entered, sprite, controller)
                 && object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered)
         }
         _ => false,
@@ -6976,6 +6987,76 @@ fn removing_sprite_entry_v1(
             }) if *target == sprite => zone_and_zcc_before(state, sprite, i)
                 .is_some_and(|(_, generation)| generation == *target_zone_change_count),
             _ => true,
+        })
+}
+
+/// Whether the Spellstutter Sprite `sprite`, entering from a graveyard at
+/// the row `entered` after the row `start`, was returned under
+/// `controller` by a responding Necromancy's trigger (round 18a of PR
+/// #1173, rulings 1894-1901; `removing_sprite_entry_v1`). Read from that
+/// Aura's own rows, never through the return inference
+/// (`sprite_returned_under_v1`), so nothing recurses:
+/// - The latest row before the return that could stand for another
+///   return, cast or resolution (`return_interval_crossed_v1`) is the
+///   Aura's own entry from the stack, after `start`, with no step boundary
+///   from it to the return: its trigger, the top item, resolved next.
+/// - Its latest published cast before that entry, after `start`, by
+///   `controller`, checked as Necromancy at the generation it entered from,
+///   under that caster (`necromancy_response_v1`).
+/// - That Aura explains the return (`necromancy_can_explain_v1`): on the
+///   battlefield at that incarnation at the return, the card in that
+///   graveyard incarnation at its entry, and its retained pair naming the
+///   Sprite's entering incarnation or, the pair gone with it, a later
+///   departure.
+///
+/// The entry row's `controller_before` is the graveyard's controller, which
+/// need not be the entering player, so it is not read. An answered Aura
+/// trigger, a Sprite returned by any other route, or one returned before
+/// the window refuses.
+fn necromancy_returned_sprite_v1(
+    state: &GameState,
+    start: usize,
+    entered: usize,
+    sprite: ObjectId,
+    controller: PlayerId,
+) -> bool {
+    let history = &state.engine.event_history;
+    let Some((Zone::Graveyard, generation)) = zone_and_zcc_before(state, sprite, entered) else {
+        return false;
+    };
+    let Some(aura_entry) = (start + 1..entered)
+        .rev()
+        .find(|&i| return_interval_crossed_v1(history.get(i)))
+    else {
+        return false;
+    };
+    let Some(CommittedEvent::ZoneChange {
+        object: aura,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        ..
+    }) = history.get(aura_entry)
+    else {
+        return false;
+    };
+    let Some((cast_at, receipt)) = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(position, _)| *position < aura_entry)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *aura => {
+                Some((position, receipt))
+            }
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    cast_at > start
+        && receipt.controller == controller
+        && !history[aura_entry..entered].iter().any(is_step_boundary)
+        && necromancy_response_v1(state, cast_at, aura_entry).is_some_and(|link| {
+            necromancy_can_explain_v1(state, link, aura_entry, (sprite, generation), entered)
         })
 }
 
@@ -7036,9 +7117,10 @@ fn completed_counter_responses_v1(
     // With none open it needs its own counter aimed at exactly that
     // incarnation after the target row: a cycled Decree of Silence's
     // trigger or, round 17a (rulings 1829-1838), a Spellstutter Sprite's,
-    // cast or put from a hand. Every response to that counter is cast after
-    // the target row too, so this scan has already seen them finish; no
-    // proof or scan is re-entered.
+    // cast or put from a hand, or, round 18a (rulings 1894-1901), returned
+    // by a responding Necromancy. Every response to that counter is cast
+    // after the target row too, so this scan has already seen them finish;
+    // no proof or scan is re-entered.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, targeted, i, spell, responding)
     };
