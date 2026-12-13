@@ -2817,6 +2817,59 @@ fn matching_exile_record_v1(
         }
 }
 
+/// Saheeli can change the Equipment itself. A source that could no
+/// longer stay attached lost its borrow before the next copy choice.
+/// Only read the direct application here: proving the model again would
+/// lead back through this same borrow check.
+fn aegis_attachment_possible_v1(state: &GameState, link: ObjectLinkV4, before: usize) -> bool {
+    for (at, event) in state.engine.event_history[..before]
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
+            break;
+        }
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        let ProvenanceV1::SaheeliApplied {
+            source,
+            stack_item,
+            host,
+            model,
+            values,
+        } = journal.as_ref()
+        else {
+            continue;
+        };
+        if *host != link {
+            continue;
+        }
+        if !saheeli_application_direct_v1(state, at, *source, *stack_item, *host, *model, values) {
+            return false;
+        }
+        let Some(face) =
+            face_after_transforms_between(state, link.object, values.face_index, at + 1, before)
+        else {
+            return false;
+        };
+        // Lion Sash can stay attached despite being printed as a creature.
+        return CARD_DEFS
+            .get(usize::from(values.card_def))
+            .is_some_and(|def| {
+                let subtypes = def.subtypes_for_face(face);
+                def.equipment.is_some()
+                    || subtypes.contains(&Subtype::Equipment)
+                    || def.attachment.is_some()
+                    || def.bestow.is_some()
+                    || subtypes.contains(&Subtype::Aura)
+                    || crate::standard_cards_v1::is_aura(def)
+            });
+    }
+    true
+}
+
 /// A surviving attachment elsewhere can rule out a borrow only if its
 /// last change of host predates the capture. Reconfiguring the receiver
 /// can raise its timestamp even after it has become unattached again.
@@ -3067,7 +3120,10 @@ fn aegis_borrow_at_v1(
                     zone_and_zcc_before(state, aegis, when)
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
-                if !present(i) || aegis_elsewhere_at_entry_v1(state, link, donor, at) {
+                if !present(i)
+                    || aegis_elsewhere_at_entry_v1(state, link, donor, at)
+                    || !aegis_attachment_possible_v1(state, link, at)
+                {
                     return false;
                 }
                 // The linked card may have moved again, including to hand
