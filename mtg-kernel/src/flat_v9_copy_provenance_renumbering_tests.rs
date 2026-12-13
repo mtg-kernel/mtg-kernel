@@ -31267,6 +31267,47 @@ fn r21l_manifest_v1(reveal_first: bool) {
     r20k_loss_checks_v1(&mut wrong, "at capture", &copied, loss, expected, true);
     let destroy = |done: &GameState| r12a_cast_down_v1(done, actor, host);
     if !reveal_first {
+        if let Ok(done) = &copied {
+            // Replace one row in place so every later cast index stays valid.
+            let history = &done.engine.event_history;
+            let at = history[..loss]
+                .iter()
+                .rposition(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::BeginningPrecombatMainV1 { active_player }
+                            if *active_player == actor
+                    )
+                })
+                .expect("main phase after manifest dread");
+            let source = done.objects.get(host);
+            assert!(source.v4.face_down_v1.is_some());
+            verdict_v1(
+                &mut wrong,
+                "no reveal",
+                &r9_unrelated_row_v1(done, at),
+                false,
+            );
+            let reveal = CommittedEvent::TurnedFaceUp {
+                object: host,
+                zone_change_count: source.zone_change_count,
+            };
+            let shown = with_history_row_v1(done, at, |row| {
+                *row = serde_json::to_value(reveal).unwrap();
+            });
+            verdict_v1(&mut wrong, "revealed but still face down", &shown, true);
+            let doubled = with_history_row_v1(&shown, loss, |row| {
+                row["LifeLoss"]["amount"] = 4.into();
+            });
+            verdict_v1(&mut wrong, "hidden with claimed doubling", &doubled, true);
+            let restored = with_history_row_v1(&doubled, loss, |row| {
+                *row = serde_json::to_value(&history[loss]).unwrap();
+            });
+            let restored = with_history_row_v1(&restored, at, |row| {
+                *row = serde_json::to_value(&history[at]).unwrap();
+            });
+            verdict_v1(&mut wrong, "hidden again", &restored, false);
+        }
         let hidden = copied.as_ref().map_err(Clone::clone).and_then(destroy);
         r20k_loss_checks_v1(&mut wrong, "left face down", &hidden, loss, expected, false);
     }
