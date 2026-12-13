@@ -16399,6 +16399,12 @@ enum R18aReturnV1 {
     /// Mastermind cast with its own flash, which resolves onto the
     /// battlefield under its caster, stays and returns nothing.
     FlashedNecromancy,
+    /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77,
+    /// finding 3): in round 16a's counter window only. As `Reanimate`, with
+    /// the other player's Bloodletter of Aclazotz on its battlefield during
+    /// its own turn: the remover's loss of the Sprite's mana value, 2, is
+    /// doubled to 4 (`standard_statics_v1::modified_life_loss`).
+    BloodletterReanimate,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -16613,10 +16619,24 @@ fn r9l_game_v1(
         // last turn, Teferi gone since: until the owner's next turn it may
         // cast sorcery spells as though they had flash. With no Teferi on
         // the battlefield the caster's spells keep their own timing.
-        if how == R18aReturnV1::Reanimate {
+        if matches!(
+            how,
+            R18aReturnV1::Reanimate | R18aReturnV1::BloodletterReanimate
+        ) {
             crate::eternal_legacy_e8a_v1::e8a_state(&mut state)
                 .sorcery_flash
                 .push(owner);
+        }
+        // Round 19d (rulings 1938-1947): the caster's Bloodletter of
+        // Aclazotz, which doubles the owner's life loss during the caster's
+        // turn.
+        if how == R18aReturnV1::BloodletterReanimate {
+            put(
+                &mut state,
+                owner.opponent(),
+                "Bloodletter of Aclazotz",
+                Zone::Battlefield,
+            );
         }
     }
     // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
@@ -21527,9 +21547,11 @@ fn r15l_removal_v1(
         R15lRemovalV1::ReturnedSprite(how) => {
             if matches!(
                 how,
-                R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy
+                R18aReturnV1::AnsweredNecromancy(_)
+                    | R18aReturnV1::FlashedNecromancy
+                    | R18aReturnV1::BloodletterReanimate
             ) {
-                unreachable!("round 19c: in round 16a's counter window only")
+                unreachable!("rounds 19c and 19d: in round 16a's counter window only")
             }
             if how == R18aReturnV1::BoltedNecromancy {
                 r19a_bolt_v1(game, player, &trigger_waits);
@@ -21709,7 +21731,8 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
-        | R18aReturnV1::FlashedNecromancy => {}
+        | R18aReturnV1::FlashedNecromancy
+        | R18aReturnV1::BloodletterReanimate => {}
     }
 }
 
@@ -21844,7 +21867,8 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         R18aReturnV1::Necromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
-        | R18aReturnV1::FlashedNecromancy => remover.opponent(),
+        | R18aReturnV1::FlashedNecromancy
+        | R18aReturnV1::BloodletterReanimate => remover.opponent(),
         R18aReturnV1::ShallowGrave | R18aReturnV1::CorpseDance | R18aReturnV1::BoltedNecromancy => {
             remover
         }
@@ -21907,7 +21931,7 @@ fn r18a_returner_v1(
             cast_v1(game, dance, &[]);
             dance
         }
-        R18aReturnV1::Reanimate => {
+        R18aReturnV1::Reanimate | R18aReturnV1::BloodletterReanimate => {
             let faerie = r18a_graveyard_sprite_v1(game, graveyard);
             let reanimate = put(game, remover, "Reanimate", Zone::Hand);
             add_mana_v1(game, remover, &[(ManaColor::B, 1)]);
@@ -22109,6 +22133,7 @@ fn r19c_cleaned_up_v1(mut state: GameState, removal: R15lRemovalV1) -> GameState
 ///   with no other crossing row between, the spell's one move, off the
 ///   stack into its owner's graveyard. Between those two rows, the
 ///   remover's one loss of life, 2, for Reanimate, and none for the others.
+///   Round 19d (rulings 1938-1947): 4 with the other player's Bloodletter.
 /// - Round 19a (rulings 1922-1931): Bolted, as Necromancy, with the
 ///   Sprite's one earlier move in the window, its death from the
 ///   battlefield under `remover` into its graveyard, before that cast.
@@ -22137,7 +22162,7 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::FlashedNecromancy => "Necromancy",
         R18aReturnV1::ShallowGrave => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
-        R18aReturnV1::Reanimate => "Reanimate",
+        R18aReturnV1::Reanimate | R18aReturnV1::BloodletterReanimate => "Reanimate",
     };
     let (cast, spell) = (from + 1..to)
         .rev()
@@ -22222,7 +22247,10 @@ fn r18a_returned_sprite_rows_v1(
             entered
         }
         // Round 18b: the spell's own resolution returns the Sprite.
-        R18aReturnV1::ShallowGrave | R18aReturnV1::CorpseDance | R18aReturnV1::Reanimate => {
+        R18aReturnV1::ShallowGrave
+        | R18aReturnV1::CorpseDance
+        | R18aReturnV1::Reanimate
+        | R18aReturnV1::BloodletterReanimate => {
             let [departed] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning {name} left the stack once")
             };
@@ -22253,13 +22281,22 @@ fn r18a_returned_sprite_rows_v1(
                     )
                 })
                 .collect();
-            if how == R18aReturnV1::Reanimate {
+            if matches!(
+                how,
+                R18aReturnV1::Reanimate | R18aReturnV1::BloodletterReanimate
+            ) {
                 let &[loss] = losses.as_slice() else {
                     panic!("Reanimate's one loss: {losses:?}")
                 };
+                // Round 19d: doubled by the other player's Bloodletter.
+                let lost = if how == R18aReturnV1::BloodletterReanimate {
+                    4
+                } else {
+                    2
+                };
                 assert!(matches!(
                     history.get(loss),
-                    Some(CommittedEvent::LifeLoss { amount: 2, .. })
+                    Some(CommittedEvent::LifeLoss { amount, .. }) if *amount == lost
                 ));
             } else {
                 assert!(losses.is_empty(), "no loss: {losses:?}");
@@ -22467,8 +22504,10 @@ fn r15l_removal_rows_v1(
                     returner_row,
                     removed,
                 ],
-                R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
-                    unreachable!("round 19c: in round 16a's counter window only")
+                R18aReturnV1::AnsweredNecromancy(_)
+                | R18aReturnV1::FlashedNecromancy
+                | R18aReturnV1::BloodletterReanimate => {
+                    unreachable!("rounds 19c and 19d: in round 16a's counter window only")
                 }
             };
             let expected: Vec<usize> = if how == R18aReturnV1::BoltedNecromancy {
@@ -22807,7 +22846,8 @@ fn r16a_counter_and_removal_v1(
             R18aReturnV1::Necromancy
             | R18aReturnV1::Reanimate
             | R18aReturnV1::AnsweredNecromancy(_)
-            | R18aReturnV1::FlashedNecromancy => {}
+            | R18aReturnV1::FlashedNecromancy
+            | R18aReturnV1::BloodletterReanimate => {}
             R18aReturnV1::BoltedNecromancy => {
                 unreachable!("round 19a: in the round 15l Aura window only")
             }
@@ -25709,8 +25749,10 @@ fn r19a_returned_edits_v1(
                 ));
             }
         }
-        R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
-            unreachable!("round 19c: in round 16a's counter window only")
+        R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::FlashedNecromancy
+        | R18aReturnV1::BloodletterReanimate => {
+            unreachable!("rounds 19c and 19d: in round 16a's counter window only")
         }
     }
     edits
@@ -26621,6 +26663,10 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   naming its next stack generation, its resolution moved after the
 ///   Sprite's entry or replaced by an unrelated row, and the Mastermind's
 ///   entry from a graveyard.
+/// - Round 19d (rulings 1938-1947, finding 3): or Reanimate with the actor's
+///   Bloodletter of Aclazotz on its battlefield, the opponent's loss
+///   doubled to 4. Refused too, as for Reanimate, and with that loss naming
+///   2 or 8, or the Bloodletter under the opponent.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -26823,7 +26869,8 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                 // Round 18b: the spell's departure after the Sprite's entry.
                 R18aReturnV1::ShallowGrave
                 | R18aReturnV1::CorpseDance
-                | R18aReturnV1::Reanimate => {
+                | R18aReturnV1::Reanimate
+                | R18aReturnV1::BloodletterReanimate => {
                     vec![
                         returner_cast,
                         returner_cast + 1,
@@ -26977,6 +27024,37 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             .expect("Reanimate's loss");
         r9_unrelated_row_v1(state, loss)
     };
+    // Round 19d (rulings 1938-1947): the doubled loss's amount, and the
+    // Bloodletter's controller.
+    let returner_lost = |state: &GameState, amount: i32| {
+        let loss = (first + 1..returner_rows()[1])
+            .find(|&at| {
+                matches!(
+                    state.engine.event_history.get(at),
+                    Some(CommittedEvent::LifeLoss { player, .. }) if *player == opponent
+                )
+            })
+            .expect("Reanimate's loss");
+        with_history_row_v1(state, loss, |row| {
+            row["LifeLoss"]["amount"] = amount.into();
+        })
+    };
+    let loss_undoubled: EditFnV1<'_> = &|state| returner_lost(state, 2);
+    let loss_redoubled: EditFnV1<'_> = &|state| returner_lost(state, 8);
+    let bloodletter_other: EditFnV1<'_> = &|state| {
+        let mut changed = state.clone();
+        let bloodletters: Vec<ObjectId> = changed
+            .objects
+            .iter()
+            .filter(|(_, live)| live.name == "Bloodletter of Aclazotz")
+            .map(|(object, _)| object)
+            .collect();
+        let &[bloodletter] = bloodletters.as_slice() else {
+            panic!("one Bloodletter: {bloodletters:?}")
+        };
+        changed.objects.get_mut(bloodletter).controller = opponent;
+        changed
+    };
     // Round 19c (rulings 1938-1947): the answer's cast and its resolution,
     // and the answered Aura's cleanup departure.
     let answer = match removal {
@@ -27129,6 +27207,7 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                         | R18aReturnV1::Reanimate
                         | R18aReturnV1::AnsweredNecromancy(_)
                         | R18aReturnV1::FlashedNecromancy
+                        | R18aReturnV1::BloodletterReanimate
                 )
             ) {
                 edits.push((
@@ -27208,7 +27287,8 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                     // Round 18b: the returning spell's own evidence.
                     R18aReturnV1::ShallowGrave
                     | R18aReturnV1::CorpseDance
-                    | R18aReturnV1::Reanimate => {
+                    | R18aReturnV1::Reanimate
+                    | R18aReturnV1::BloodletterReanimate => {
                         edits.extend([
                             (
                                 "the returning spell's published cast replaced by an unrelated row",
@@ -27229,11 +27309,32 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                                 returner_early,
                             ),
                         ]);
-                        if how == R18aReturnV1::Reanimate {
+                        if matches!(
+                            how,
+                            R18aReturnV1::Reanimate | R18aReturnV1::BloodletterReanimate
+                        ) {
                             edits.push((
                                 "Reanimate's loss replaced by an unrelated row",
                                 returner_lossless,
                             ));
+                        }
+                        // Round 19d: the doubled loss is exactly the
+                        // Bloodletter's, under the active player.
+                        if how == R18aReturnV1::BloodletterReanimate {
+                            edits.extend([
+                                (
+                                    "Reanimate's doubled loss naming the undoubled amount",
+                                    loss_undoubled,
+                                ),
+                                (
+                                    "Reanimate's doubled loss naming twice the doubled amount",
+                                    loss_redoubled,
+                                ),
+                                (
+                                    "the Bloodletter under the player losing the life",
+                                    bloodletter_other,
+                                ),
+                            ]);
                         }
                     }
                 }
@@ -27712,6 +27813,46 @@ fn flat_v9_round19c_eternal_flashed_necromancy_sprite_removes_brainstorm_after_d
         "R19c the opponent's cycled Decree aimed at Dark Ritual, then the actor's Sprite, returned \
          by the opponent's Necromancy after the actor's Faerie Mastermind answered its trigger, \
          countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
+/// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
+/// Ritual and its Reanimate, cast as though it had flash, returning the
+/// actor's Sprite, with the actor's Bloodletter of Aclazotz on its
+/// battlefield during its own turn: the opponent loses 4, not 2.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19d_eternal_bloodletter_reanimate_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::BloodletterReanimate),
+        ),
+        "R19d the opponent's Sprite aimed at Dark Ritual, then the actor's Sprite, returned by the \
+         opponent's Reanimate, its loss doubled by the actor's Bloodletter, countered Brainstorm, \
+         below the actor's Necromancy",
+    );
+}
+
+/// Round 19d: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round19d_eternal_bloodletter_reanimate_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::BloodletterReanimate),
+        ),
+        "R19d the opponent's cycled Decree aimed at Dark Ritual, then the actor's Sprite, returned \
+         by the opponent's Reanimate, its loss doubled by the actor's Bloodletter, countered \
+         Brainstorm, below the actor's Necromancy",
     );
 }
 
