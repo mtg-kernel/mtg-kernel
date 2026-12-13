@@ -511,32 +511,8 @@ fn flat_v9_rebuild_keeps_a_renumbered_saheeli_copy_entry() {
 #[test]
 fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
     let actor = PlayerId::P0;
-    let other = actor.opponent();
-    let mut state = ready_v1(actor);
-    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
-    let donor = put(&mut state, other, "Absorbing Man", Zone::Battlefield);
-    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
-    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    cast_v1(&mut state, bolt, &[Target::Player(other)]);
-    settle_choosing_v1(&mut state, None);
+    let (mut state, donor, stone_def) = absorbing_stone_v1(actor);
     let turn = state.turn;
-    let stone_def = state.objects.get(stone).card_def;
-    run_until_v1(
-        &mut state,
-        |state, decision| {
-            state.active_player == other
-                && idle_v1(state, decision)
-                && state.objects.get(donor).card_def == stone_def
-        },
-        |_, decision| match decision {
-            Decision::ChooseTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(stone)) =>
-            {
-                Some(Action::ChooseTarget(Target::Object(stone)))
-            }
-            _ => None,
-        },
-    );
     run_until_v1(
         &mut state,
         |state, decision| {
@@ -560,6 +536,34 @@ fn flat_v9_rebuild_keeps_a_renumbered_absorbing_man_copy_entry() {
         true,
         &[],
     );
+}
+fn absorbing_stone_v1(actor: PlayerId) -> (GameState, ObjectId, u16) {
+    let other = actor.opponent();
+    let mut state = ready_v1(actor);
+    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let donor = put(&mut state, other, "Absorbing Man", Zone::Battlefield);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut state, bolt, &[Target::Player(other)]);
+    settle_choosing_v1(&mut state, None);
+    let stone_def = state.objects.get(stone).card_def;
+    run_until_v1(
+        &mut state,
+        |state, decision| {
+            state.active_player == other
+                && idle_v1(state, decision)
+                && state.objects.get(donor).card_def == stone_def
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(stone)) =>
+            {
+                Some(Action::ChooseTarget(Target::Object(stone)))
+            }
+            _ => None,
+        },
+    );
+    (state, donor, stone_def)
 }
 
 /// Wrath of God destroys the actor's Vaultborn Tyrant, whose death trigger
@@ -9387,6 +9391,94 @@ fn flat_v9_round16h_eternal_aegis_over_saheelis_stone() {
             }
             finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
         }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round17c_eternal_aegis_over_absorbing_man() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let (mut game, donor, stone) = absorbing_stone_v1(actor);
+    let main = |state: &GameState, decision: &Decision, player: PlayerId| {
+        state.active_player == player
+            && state.step == Step::Main1
+            && idle_v1(state, decision)
+            && matches!(decision, Decision::CastSpellOrPass { player: p, .. } if *p == player)
+    };
+    run_until_v1(&mut game, |s, d| main(s, d, other), |_, _| None);
+    let host = live_link_v1(&game, donor);
+    let imp = put(&mut game, actor, "Kitchen Imp", Zone::Battlefield);
+    let borrowed = game.objects.get(imp).card_def;
+    assert_eq!(
+        madness_aegis_layer_v1(&mut game, other, donor, imp),
+        "played to idle"
+    );
+    let aegis = game.players[other.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
+        .unwrap();
+    let exile = game.engine.event_history.iter().position(|row| matches!(row,
+        CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..} if *object == imp
+    )).expect("Aegis exiled Kitchen Imp");
+    run_until_v1(&mut game, |s, d| main(s, d, actor), |_, _| None);
+    assert_eq!(live_link_v1(&game, donor), host);
+    assert_eq!(game.objects.get(donor).card_def, borrowed);
+    assert!(crate::eternal_cube_c8c_v1::is_absorbing_copy(&game, donor));
+    let equipped = reanimated_v1(&game, actor, donor);
+    let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+        continued_v1(g, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aegis)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(live_link_v1(state, donor), host);
+            assert_eq!(state.objects.get(donor).card_def, stone);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (label, result) in [
+        ("R17c equipped", &equipped),
+        ("R17c disenchanted", &removed),
+    ] {
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            result,
+            &[("no exile", &|s| r9_unrelated_row_v1(s, exile))],
+        );
+        if let Ok(state) = result {
+            let recipient = state
+                .engine
+                .event_history
+                .iter()
+                .find_map(|row| {
+                    let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                        return None;
+                    };
+                    match journal.as_ref() {
+                        JournalV1::MetamorphCopied { entrant, copy, .. }
+                            if copy.copied.source == donor =>
+                        {
+                            assert_eq!(copy.copied.card_def, borrowed);
+                            Some(entrant.source)
+                        }
+                        _ => None,
+                    }
+                })
+                .expect("Metamorph copied the equipped Absorbing Man");
+            assert_eq!(state.objects.get(recipient).card_def, borrowed);
+            assert_eq!(engine::effective_name(state, recipient), "Absorbing Man");
+            let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
+            let restored =
+                with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| *x = row);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, label, actor, result);
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
