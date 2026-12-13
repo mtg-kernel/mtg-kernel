@@ -10672,7 +10672,14 @@ fn single_target_printing_v1(printing: u16) -> bool {
 ///   chain's later link keeps the origin of the copy it continues, so its
 ///   record is no evidence even while its physical root is still on the
 ///   stack, taken since (`copy_creation_v1`); an equal record of an
-///   independent copy still is.
+///   independent copy still is. Round 28b (finding 2): an unread target's
+///   own target row on the stack, a copy's announcement or a retarget, is
+///   under its controller then, which becomes the only one; a Commandeer's
+///   retarget of the spell it takes is under the player it takes it for,
+///   its departure next. Round 28c,d (findings 3 and 4): an observer's
+///   crime directly after its target row is under that row's player, and
+///   each spell on the stack an observer names is read as a collected
+///   cast's targets are (`observed`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10979,6 +10986,40 @@ fn spell_takers_v1(
         .collect();
     // Round 27e: a Prepare copy is cast as a virtual copy.
     observers.retain(|identity| !prepared.contains(identity));
+    // Round 28c,d (rulings 2765-2776, review of 545140d5c, findings 3 and
+    // 4): an observer's crime directly after its target row is under that
+    // row's player, the item's controller, as the writer logs both
+    // (`engine::log_final_targeting_events`). A crime with no target row
+    // before it, at a player or at a target that logs no row, is left as it
+    // is. And each incarnation an observer's row names on the stack is read
+    // as a collected cast's is (`observed`, below), its whole pass to
+    // `before`, so the crime its runs require or forbid there is checked
+    // though no taker names it.
+    for i in cast_at + 2..before {
+        let Some(CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+        }) = history.get(i)
+        else {
+            continue;
+        };
+        if !observers.contains(targeting_stack_item) {
+            continue;
+        }
+        if matches!(
+            history.get(i + 1),
+            Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item: id })
+                if id == targeting_stack_item && player != targeting_controller
+        ) {
+            return None;
+        }
+        let aim = (*target, *target_zone_change_count);
+        if !observed.contains(&aim) && stack_incarnation_live_v1(state, aim, i) {
+            observed.push(aim);
+        }
+    }
     // Whether the copy created at the row `q` is still on the stack at the
     // row `at`: no cessation naming the copy and its identity between, and,
     // round 24d (rulings 2291-2304, review of 9d93f1059, finding 4), no move
@@ -11108,6 +11149,11 @@ fn spell_takers_v1(
     //   none. Round 27e (rulings 2572-2583, review of 1ae4efc98, finding
     //   5): a run of an observer, a checked cast of another printing with
     //   one target in every form (`single_target_printing_v1`), alike;
+    // - round 28b (rulings 2765-2776, review of 545140d5c, finding 2): its
+    //   own target row on the stack, under its controller then, which is
+    //   then the only one; a Commandeer's retarget of it, written before
+    //   that Commandeer's departure adds its resolver, is read against that
+    //   departure;
     // - round 26e (finding 5): its own departure ends it, under the player
     //   it records, which must be possible: a physical spell's move off that
     //   incarnation, or a copy's move or its cessation, under its arena
@@ -11146,7 +11192,12 @@ fn spell_takers_v1(
                         )
                         .is_ok()
                     });
-                    origin = Some((position, None, proved.then_some(receipt.controller)));
+                    origin = Some((
+                        position,
+                        None,
+                        receipt.stack_item_id,
+                        proved.then_some(receipt.controller),
+                    ));
                 }
                 CommittedEvent::SpellCopyCreatedV1 {
                     copy,
@@ -11166,12 +11217,14 @@ fn spell_takers_v1(
                     } else {
                         None
                     };
-                    origin = Some((position, Some(*stack_item_id), copier));
+                    origin = Some((position, Some(*stack_item_id), *stack_item_id, copier));
                 }
                 _ => {}
             }
         }
-        let Some((start, identity, Some(first))) = origin else {
+        // Round 28b (rulings 2765-2776, review of 545140d5c, finding 2): its
+        // own identity too, its cast's or its creation's.
+        let Some((start, identity, own, Some(first))) = origin else {
             return Some(None);
         };
         // A copy's identity, its creation's.
@@ -11209,6 +11262,72 @@ fn spell_takers_v1(
                         if possible.is_empty() {
                             return None;
                         }
+                    }
+                    // Round 28b (rulings 2765-2776, review of 545140d5c,
+                    // finding 2): its own target row on the stack, a copy's
+                    // announcement or a retarget, is logged under its
+                    // controller then (`engine::log_final_targeting_events`),
+                    // which is then the only one. A Commandeer's resolution
+                    // writes the retarget of the spell it takes under the
+                    // player it takes it for, before its departure adds that
+                    // player: the next row to cast, copy or remove a spell is
+                    // then that Commandeer's departure or cessation, aimed at
+                    // this spell, under that player. Any other row under a
+                    // player who cannot control it contradicts the history; a
+                    // history ending before that row leaves it unread.
+                    if *targeting_stack_item == own
+                        && zone_and_zcc_before(state, object, m) == Some((Zone::Stack, generation))
+                    {
+                        if !possible.contains(targeting_controller) {
+                            let Some(next) =
+                                (m + 1..history.len()).find(|&w| stack_changing_v1(history.get(w)))
+                            else {
+                                return Some(None);
+                            };
+                            let taker = match history.get(next) {
+                                Some(CommittedEvent::ZoneChange {
+                                    object: moved,
+                                    from: Zone::Stack,
+                                    to,
+                                    controller_before,
+                                }) if *to != Zone::Stack => history
+                                    .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                                    .take_while(|(position, _)| *position < next)
+                                    .filter_map(|(_, event)| match event {
+                                        CommittedEvent::PublishedCastIdentityV1 { receipt }
+                                            if receipt.spell == *moved =>
+                                        {
+                                            Some((
+                                                receipt.stack_item_id,
+                                                receipt.stack_zone_change_count,
+                                            ))
+                                        }
+                                        _ => None,
+                                    })
+                                    .last()
+                                    .filter(|&(_, stacked)| {
+                                        zone_and_zcc_before(state, *moved, next)
+                                            == Some((Zone::Stack, stacked))
+                                    })
+                                    .map(|(taker, _)| (taker, Some(*controller_before))),
+                                Some(CommittedEvent::SpellCopyCeasedV1 {
+                                    copy,
+                                    stack_item_id,
+                                }) => Some((
+                                    *stack_item_id,
+                                    state.objects.try_get(*copy).map(|card| card.controller),
+                                )),
+                                _ => None,
+                            };
+                            if !taker.is_some_and(|(taker, resolver)| {
+                                resolver == Some(*targeting_controller)
+                                    && aims.contains(&(taker, target))
+                                    && control_taker_identity_before_v1(state, taker, next)
+                            }) {
+                                return None;
+                            }
+                        }
+                        possible = vec![*targeting_controller];
                     }
                 }
                 Some(CommittedEvent::SpellCopyCreatedV1 { origin: made, .. })
