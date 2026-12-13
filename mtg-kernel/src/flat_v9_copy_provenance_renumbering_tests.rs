@@ -16973,8 +16973,16 @@ fn r9l_game_responding_v1(
         route,
         setup,
         before_earlier,
-        false,
+        CreatureAnswerV1::Usual,
     )
+}
+
+#[derive(Clone, Copy)]
+enum CreatureAnswerV1 {
+    Usual,
+    Sage,
+    RitualOverSage,
+    RitualOverMastermind,
 }
 
 /// Also accept a real earlier combat. Install the remaining fixture cards
@@ -16986,7 +16994,7 @@ fn r9l_game_from_v1(
     route: R9lRouteV1,
     setup: impl FnOnce(&mut GameState),
     before_earlier: impl FnOnce(&mut GameState),
-    sage_response: bool,
+    answer_order: CreatureAnswerV1,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
@@ -17478,14 +17486,9 @@ fn r9l_game_from_v1(
                         r13e_answer_v1(state, caster, answer, bolt_target)
                     })
                 }
-                R9lRouteV1::SpriteDelivered(delivery) => sprite_delivered_v1(
-                    state,
-                    owner,
-                    trigger_on_top,
-                    spell,
-                    delivery,
-                    sage_response,
-                ),
+                R9lRouteV1::SpriteDelivered(delivery) => {
+                    sprite_delivered_v1(state, owner, trigger_on_top, spell, delivery, answer_order)
+                }
                 R9lRouteV1::TeferiReanimate => {
                     let [_, sprite] = teferi.expect("round 14l's setup");
                     r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
@@ -17501,7 +17504,7 @@ fn r9l_game_from_v1(
                         ),
                         (counter, removal),
                         redirect,
-                        sage_response,
+                        matches!(answer_order, CreatureAnswerV1::Sage),
                     )
                 }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
@@ -22137,8 +22140,15 @@ fn sage_response_verdicts_v1(counter: Option<R16aCounterV1>) {
             "Shallow Grave",
         ),
     };
-    let (settled, [image, _]) =
-        r9l_game_from_v1(ready_v1(actor), actor, true, route, |_| {}, |_| {}, true);
+    let (settled, [image, _]) = r9l_game_from_v1(
+        ready_v1(actor),
+        actor,
+        true,
+        route,
+        |_| {},
+        |_| {},
+        CreatureAnswerV1::Sage,
+    );
     let game = settled.expect("the Image returned after the counter");
     let history = &game.engine.event_history;
     let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
@@ -22255,6 +22265,102 @@ fn flat_v9_round25a_eternal_sage_above_shallow_grave_over_decree() {
 #[test]
 fn flat_v9_round25a_eternal_sage_above_answered_necromancy() {
     sage_response_verdicts_v1(None);
+}
+
+/// A later answer must leave before the creature spell beneath it
+/// resolves. Only the later Ritual's exit is moved across that entry.
+fn creature_response_order_v1(cover_copy: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (delivery, order, name) = if cover_copy {
+        (
+            R14aSpriteV1::AnsweredNecromancy(false),
+            CreatureAnswerV1::RitualOverSage,
+            "Sage of the Skies",
+        )
+    } else {
+        (
+            R14aSpriteV1::FlashedNecromancy(false),
+            CreatureAnswerV1::RitualOverMastermind,
+            "Faerie Mastermind",
+        )
+    };
+    let (settled, _) = r9l_game_from_v1(
+        ready_v1(actor),
+        actor,
+        true,
+        R9lRouteV1::SpriteDelivered(delivery),
+        |_| {},
+        |_| {},
+        order,
+    );
+    let game = settled.expect("the Image returned after both answers");
+    let history = &game.engine.event_history;
+    let (cast, creature, ..) = r13d_cast_v1(&game, actor, name);
+    let (start, entrant) = if cover_copy {
+        (cast + 1..history.len())
+            .find_map(|i| match history.get(i) {
+                Some(CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. })
+                    if origin.parent == creature =>
+                {
+                    Some((i, *copy))
+                }
+                _ => None,
+            })
+            .expect("Sage's copy")
+    } else {
+        (cast, creature)
+    };
+    let (later, ritual, ..) = r13d_cast_v1(&game, opponent, "Dark Ritual");
+    let left = r9e_moves_v1(&game, ritual, later + 1..history.len())[0];
+    let entered = r9e_moves_v1(&game, entrant, start + 1..history.len())[0];
+    assert!(start < later && later < left && left < entered);
+    assert!(matches!(
+        history.get(left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(matches!(
+        history.get(entered),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            ..
+        })
+    ));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let label = format!("R26f Ritual above {name}");
+    let mut wrong = Vec::new();
+    let late = |s: &GameState| with_history_row_moved_v1(s, left, entered);
+    finished_verdicts_v1(
+        &mut wrong,
+        &label,
+        &finished,
+        &[("Ritual still above entry", &late)],
+    );
+    if let Ok(genuine) = &finished {
+        let restored = with_history_row_moved_v1(&late(genuine), entered, left);
+        verdict_v1(&mut wrong, &format!("{label}: restored"), &restored, false);
+    }
+    finished_b21_verdict_v1(&mut wrong, &label, actor, &finished);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round26f_eternal_ritual_above_waiting_sage_copy() {
+    creature_response_order_v1(true);
+}
+
+#[test]
+fn flat_v9_round26f_eternal_ritual_above_waiting_mastermind() {
+    creature_response_order_v1(false);
 }
 
 /// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
@@ -22418,7 +22524,7 @@ fn sprite_delivered_v1(
     waiting: impl Fn(&GameState) -> bool,
     spell: ObjectId,
     delivery: R14aSpriteV1,
-    sage_response: bool,
+    answer_order: CreatureAnswerV1,
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
         |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
@@ -22529,6 +22635,10 @@ fn sprite_delivered_v1(
                 _ => None,
             },
         );
+        let sage_response = matches!(
+            answer_order,
+            CreatureAnswerV1::Sage | CreatureAnswerV1::RitualOverSage
+        );
         let answer = if sage_response {
             assert_eq!(delivery, R14aSpriteV1::AnsweredNecromancy(false));
             put(game, responder, "Aluren", Zone::Battlefield);
@@ -22578,6 +22688,33 @@ fn sprite_delivered_v1(
                 add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
             }
             cast_v1(game, card, &[]);
+            if matches!(
+                answer_order,
+                CreatureAnswerV1::RitualOverSage | CreatureAnswerV1::RitualOverMastermind
+            ) {
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                            && state.stack.last().is_some_and(|item| {
+                                item.kind == crate::state::StackItemKind::Spell
+                                    && if sage_response {
+                                        state
+                                            .objects
+                                            .get(item.source)
+                                            .spell_copy_origin
+                                            .is_some_and(|origin| origin.parent == card)
+                                    } else {
+                                        item.source == card
+                                    }
+                            })
+                    },
+                    |_, _| None,
+                );
+                let response = put(game, player, "Dark Ritual", Zone::Hand);
+                add_mana_v1(game, player, &[(ManaColor::B, 1)]);
+                cast_v1(game, response, &[]);
+            }
         }
     }
     // Round 15l: the deliverer removes the second earlier spell while the
@@ -27623,9 +27760,14 @@ fn reanimate_above_counter_v1(
                         r13e_answer_v1(state, actor, answer, bolt_target)
                     })
                 }
-                (None, Some(delivery)) => {
-                    sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery, false)
-                }
+                (None, Some(delivery)) => sprite_delivered_v1(
+                    state,
+                    actor,
+                    reanimate_on_top,
+                    spell,
+                    delivery,
+                    CreatureAnswerV1::Usual,
+                ),
                 (None, None) => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
             }
         };
@@ -34169,7 +34311,15 @@ fn r21e_response_v1(game: GameState) -> GameState {
         R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
         false,
     );
-    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {}, false);
+    let (result, _) = r9l_game_from_v1(
+        game,
+        actor,
+        true,
+        route,
+        |_| {},
+        |_| {},
+        CreatureAnswerV1::Usual,
+    );
     result.expect("the response and paid landfall after the attack")
 }
 
