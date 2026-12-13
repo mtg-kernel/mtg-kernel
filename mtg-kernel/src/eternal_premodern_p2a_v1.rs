@@ -877,7 +877,10 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .copied()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                 .collect::<Vec<_>>();
-            event::propose_and_commit_batch(state, cards);
+            // A crossing in the batch ends the trigger before the shuffle.
+            if event::try_propose_and_commit_batch(state, cards).is_err() {
+                return;
+            }
             if shuffle(state, owner).is_err() {
                 halt(state, ctx.source);
             }
@@ -997,7 +1000,11 @@ pub(crate) fn shuffle_target_cards(ctx: &ExecCtx, state: &mut GameState, spec: T
         .into_iter()
         .map(|card| ProposedEvent::zone_change(card, Zone::Library))
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(state, moves);
+    // A crossing in the batch ends the spell before the shuffle (and before
+    // Gaea's Blessing's draw, a later frame).
+    if event::try_propose_and_commit_batch(state, moves).is_err() {
+        return;
+    }
     if shuffle(state, player).is_err() {
         halt(state, ctx.source);
     }
