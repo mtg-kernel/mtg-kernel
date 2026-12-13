@@ -27621,6 +27621,12 @@ fn r16a_counter_and_removal_v1(
                     Action::ChooseCastMode(crate::engine::CastMode::Normal),
                 );
             }
+            // Round 36a (rulings 3548-3554, review of 6c8138344, finding 1):
+            // the actor's Lutri above Force, when the setup put it in the
+            // actor's hand.
+            if !redirect {
+                r36a_lutri_above_force_v1(game, player, force, second);
+            }
             if redirect {
                 // Leave the original counter's trigger waiting below both
                 // responses. Resolve only Misdirection here.
@@ -33211,6 +33217,52 @@ fn counter_response_verdicts_v1(
             row["CrimeCommitted"]["player"] = serde_json::json!(actor);
         })
     };
+    // Round 36b (rulings 3548-3554, review of 6c8138344, finding 2): Force
+    // of Will's departure moved to just after Dark Ritual's, still before the
+    // Image's entry, so Force stays on the stack through both departures. It
+    // aims at Brainstorm alone, after any redirect, and the counter's trigger
+    // waits below it. The departures from Brainstorm's on are checked in that
+    // order in the edited history.
+    let force_through_both: EditFnV1<'_> = &|state: &GameState| {
+        let force = match state.engine.event_history.get(second) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            }) => *object,
+            row => panic!("Force of Will's departure: {row:?}"),
+        };
+        let moved = with_history_row_moved_v1(state, second, countered);
+        let departures: Vec<ObjectId> = (removed..entry)
+            .filter_map(|at| match moved.engine.event_history.get(at) {
+                Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    ..
+                }) => Some(*object),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            departures,
+            [lower, ritual, force],
+            "Force left after Brainstorm and Dark Ritual, before the Image entered"
+        );
+        moved
+    };
+    let force_through_both_back: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_moved_v1(&force_through_both(state), countered, second)
+    };
+    if removal == R15lRemovalV1::Force {
+        edits.push((
+            "Force of Will's departure moved after Dark Ritual's departure",
+            force_through_both,
+        ));
+        restorations.push((
+            "Force of Will's departure moved after Dark Ritual's departure",
+            force_through_both_back,
+        ));
+    }
     match removal {
         R15lRemovalV1::Force => edits.extend([
             (
@@ -34113,6 +34165,452 @@ fn flat_v9_round16a_eternal_force_removes_brainstorm_after_decree_targets_ritual
         (R16aCounterV1::Decree, R15lRemovalV1::Force),
         "R16a the opponent's cycled Decree aimed at Dark Ritual, then its Force of Will removed \
          Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 36a of PR #1173 (rulings 3548-3554, review of 6c8138344, finding
+/// 1): with `player`'s Force of Will `force` just cast at Brainstorm
+/// (`second`) above the counter's trigger, and Lutri, the Spellchaser put in
+/// the other player's hand by the game's setup, plays on to that player's
+/// priority with Force on top. That player, Brainstorm's controller, casts
+/// Lutri with its flash, paid with mana. Lutri resolves and enters, and its
+/// trigger is aimed at Brainstorm. With Stifle in `player`'s hand, at
+/// `player`'s priority with the trigger on top, `player` casts it at the
+/// trigger, paid with mana, and it counters the trigger. Otherwise the
+/// trigger copies Brainstorm and the copy resolves. Plays on until Force is
+/// on top again, still aimed at Brainstorm. Without Lutri in that hand, does
+/// nothing.
+fn r36a_lutri_above_force_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    force: ObjectId,
+    second: ObjectId,
+) {
+    let other = player.opponent();
+    let Some(lutri) = game
+        .objects
+        .iter()
+        .find(|(_, card)| {
+            card.name == "Lutri, the Spellchaser" && card.zone == Zone::Hand && card.owner == other
+        })
+        .map(|(card, _)| card)
+    else {
+        return;
+    };
+    let stifle = game
+        .objects
+        .iter()
+        .find(|(_, card)| card.name == "Stifle" && card.zone == Zone::Hand && card.owner == player)
+        .map(|(card, _)| card);
+    let force_on_top = |state: &GameState| {
+        state
+            .stack
+            .last()
+            .is_some_and(|item| item.source == force && item.targets == [Target::Object(second)])
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == other)
+                && force_on_top(state)
+        },
+        |_, _| None,
+    );
+    add_mana_v1(game, other, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+    cast_v1(game, lutri, &[]);
+    let aimed = std::cell::Cell::new(false);
+    run_until_v1(
+        game,
+        |state, decision| {
+            let Decision::CastSpellOrPass {
+                player: priority, ..
+            } = decision
+            else {
+                return false;
+            };
+            aimed.get()
+                && match stifle {
+                    Some(_) => {
+                        *priority == player
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == lutri
+                                    && item.kind == crate::state::StackItemKind::TriggeredAbility
+                                    && item.targets == [Target::Object(second)]
+                            })
+                    }
+                    None => force_on_top(state),
+                }
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: chooser,
+                legal_targets,
+                ..
+            } if *chooser == lutri => {
+                assert!(
+                    legal_targets.contains(&Target::Object(second)),
+                    "Brainstorm is a legal target of Lutri's trigger: {legal_targets:?}"
+                );
+                aimed.set(true);
+                Some(Action::ChooseTarget(Target::Object(second)))
+            }
+            _ => None,
+        },
+    );
+    if let Some(stifle) = stifle {
+        let trigger = game.stack.last().expect("Lutri's trigger").v4.stack_item_id;
+        add_mana_v1(game, player, &[(ManaColor::U, 1)]);
+        cast_stifle_v1(game, stifle, trigger);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. }) && force_on_top(state)
+            },
+            |_, _| None,
+        );
+        assert_eq!(game.objects.get(stifle).zone, Zone::Graveyard);
+        assert!(
+            !game
+                .stack
+                .iter()
+                .any(|item| item.v4.stack_item_id == trigger),
+            "Stifle countered Lutri's trigger"
+        );
+    }
+    assert_eq!(game.objects.get(lutri).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(second).zone, Zone::Stack);
+    assert!(
+        !game.stack.iter().any(|item| item.is_copy),
+        "no copy is left on the stack"
+    );
+}
+
+/// Round 36a of PR #1173 (rulings 3548-3554, review of 6c8138344, finding
+/// 1): the round 16a Force of Will game, the opponent's counter aimed at
+/// Dark Ritual and its Force at Brainstorm below the actor's waiting
+/// Necromancy, with the actor's Lutri, the Spellchaser flashed in above
+/// Force (`r36a_lutri_above_force_v1`). Lutri's trigger, aimed at
+/// Brainstorm, copies it and the copy resolves, or with `stopped` the
+/// opponent's Stifle counters the trigger. Force then removes Brainstorm and
+/// leaves, the counter removes Dark Ritual, and Necromancy returns the
+/// Image. Asserts the rows by position: Force's target row naming
+/// Brainstorm's incarnation before Force's cast; Lutri's cast, `SpellCast`
+/// row and entry after it; Lutri's trigger's target row naming that
+/// incarnation under the actor, with an ability's identity; the one copy's
+/// creation and cessation, or Stifle's cast and departure and no copy;
+/// Brainstorm's, Force's and Dark Ritual's departures in that order before
+/// the Image's entry; and the exact rows crossing from the counter's target
+/// row to Dark Ritual's departure. Held. Refused with Force's departure
+/// moved after Dark Ritual's (round 36b in this game) and with Force's
+/// target row naming Dark Ritual's incarnation; each undone again, held.
+/// Then the B21 rebuild.
+fn r36a_lutri_verdicts_v1(counter: R16aCounterV1, stopped: bool, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_setup_v1(
+        actor,
+        true,
+        R9lRouteV1::RemovedAfterTarget(counter, R15lRemovalV1::Force, false),
+        |state| {
+            put(state, actor, "Lutri, the Spellchaser", Zone::Hand);
+            if stopped {
+                put(state, opponent, "Stifle", Zone::Hand);
+            }
+        },
+    );
+    let game = settled.expect("Lutri above Force, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    let (ritual_cast, ritual, ritual_identity, ritual_generation) =
+        r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (lower_cast, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+    assert!(ritual_cast < lower_cast && lower_cast < entered);
+    let gone = |spell: ObjectId, name: &str| {
+        let [departure] = moves(spell)[..] else {
+            panic!("{name} left the stack once")
+        };
+        assert!(matches!(
+            history.get(departure),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        departure
+    };
+    let countered = gone(ritual, "Dark Ritual");
+    let removed = gone(lower, R15L_SECOND_BELOW_V1);
+    // The target row at `row`, naming the incarnation `generation` under
+    // `controller`: its identity.
+    let aim = |row: usize, generation: u32, controller: PlayerId| match history.get(row) {
+        Some(CommittedEvent::Targeted {
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+            ..
+        }) if *target_zone_change_count == generation && *targeting_controller == controller => {
+            *targeting_stack_item
+        }
+        event => panic!("the target row at {row}: {event:?}"),
+    };
+    // The counter's target row, after the Sprite's entry or the cycling
+    // discard.
+    let targeted = match counter {
+        R16aCounterV1::Sprite => {
+            let (_, sprite, ..) = r13d_cast_v1(&game, opponent, "Spellstutter Sprite");
+            let (sprite_entry, targeted, at) = sprite_counter_rows_v1(
+                &game,
+                opponent,
+                sprite,
+                (ritual, ritual_identity, ritual_generation),
+                false,
+            );
+            assert_eq!(at, countered);
+            assert!(entered < sprite_entry && sprite_entry < targeted);
+            targeted
+        }
+        R16aCounterV1::Decree => {
+            let decree = game
+                .objects
+                .iter()
+                .find(|(_, card)| card.name == "Decree of Silence")
+                .map(|(card, _)| card)
+                .expect("the cycled Decree");
+            let [discard] = moves(decree)[..] else {
+                panic!("the Decree moved once, its cycling discard")
+            };
+            assert!(entered < discard);
+            targeted_after_v1(&game, discard + 1, ritual)
+        }
+    };
+    aim(targeted, ritual_generation, opponent);
+    let (force_cast, force, force_identity, _) = r13d_cast_v1(&game, opponent, "Force of Will");
+    let (lutri_cast, lutri, lutri_identity, _) =
+        r13d_cast_v1(&game, actor, "Lutri, the Spellchaser");
+    for (cast, spell) in [(force_cast, force), (lutri_cast, lutri)] {
+        assert!(matches!(
+            history.get(cast + 1),
+            Some(CommittedEvent::SpellCast { spell: cast_spell, .. }) if *cast_spell == spell
+        ));
+    }
+    let aimed = targeted_row_v1(&game, lower, force_identity);
+    aim(aimed, lower_generation, opponent);
+    let [lutri_entry] = moves(lutri)[..] else {
+        panic!("Lutri entered once")
+    };
+    assert!(matches!(
+        history.get(lutri_entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    // Lutri's trigger's target row: an ability's identity, no cast's.
+    let lutri_aimed = targeted_after_v1(&game, lutri_entry + 1, lower);
+    let trigger = aim(lutri_aimed, lower_generation, actor);
+    assert!(
+        trigger != force_identity
+            && trigger != lutri_identity
+            && !(0..history.len()).any(|at| matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.stack_item_id == trigger
+            )),
+        "Lutri's trigger's identity {trigger:?}"
+    );
+    assert!(targeted < aimed && aimed < force_cast && force_cast + 1 < lutri_cast);
+    assert!(lutri_cast + 1 < lutri_entry && lutri_entry < lutri_aimed && lutri_aimed < removed);
+    let force_left = gone(force, "Force of Will");
+    assert!(removed < force_left && force_left < countered && countered < entry);
+    // The one copy of Brainstorm, made and ceased before Brainstorm left; or
+    // Stifle cast and gone before then, and no copy.
+    let copies: Vec<usize> = (0..history.len())
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCreatedV1 { origin, .. }) if origin.parent == lower
+            )
+        })
+        .collect();
+    let stifled = if stopped {
+        assert!(copies.is_empty(), "no copy of Brainstorm: {copies:?}");
+        let (stifle_cast, stifle, ..) = r13d_cast_v1(&game, opponent, "Stifle");
+        assert!(matches!(
+            history.get(stifle_cast + 1),
+            Some(CommittedEvent::SpellCast { spell, .. }) if *spell == stifle
+        ));
+        let stifle_left = gone(stifle, "Stifle");
+        assert!(lutri_aimed < stifle_cast && stifle_left < removed);
+        vec![stifle_cast, stifle_cast + 1, stifle_left]
+    } else {
+        let &[made] = copies.as_slice() else {
+            panic!("one copy of Brainstorm: {copies:?}")
+        };
+        let Some(CommittedEvent::SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            ..
+        }) = history.get(made)
+        else {
+            panic!("the copy's creation")
+        };
+        assert!(
+            (made + 1..removed).any(|at| matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: ceased, stack_item_id: identity })
+                    if ceased == copy && identity == stack_item_id
+            )),
+            "the copy ceased before Brainstorm left"
+        );
+        assert!(lutri_aimed < made);
+        Vec::new()
+    };
+    let crossing: Vec<usize> = (targeted + 1..countered)
+        .filter(|&at| r9e_interferes_v1(history.get(at)))
+        .collect();
+    let mut expected = vec![
+        force_cast,
+        force_cast + 1,
+        lutri_cast,
+        lutri_cast + 1,
+        lutri_entry,
+    ];
+    expected.extend(stifled);
+    expected.extend([removed, force_left]);
+    assert_eq!(crossing, expected, "the rows crossing the counter's wait");
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    // Round 36b in this game: Force on the stack through both departures,
+    // still before the Image's entry.
+    let late_force: EditFnV1<'_> = &|state: &GameState| {
+        let moved = with_history_row_moved_v1(state, force_left, countered);
+        let departures: Vec<ObjectId> = (removed..entry)
+            .filter_map(|at| match moved.engine.event_history.get(at) {
+                Some(CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    ..
+                }) => Some(*object),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            departures,
+            [lower, ritual, force],
+            "Force left after Brainstorm and Dark Ritual, before the Image entered"
+        );
+        moved
+    };
+    let late_force_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_force(state), countered, force_left);
+    let ritual_aimed: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["target"] = ritual.0.into();
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(ritual_generation);
+        })
+    };
+    let ritual_aimed_back: EditFnV1<'_> = &|state: &GameState| {
+        with_history_row_v1(&ritual_aimed(state), aimed, |row| {
+            row["Targeted"]["target"] = lower.0.into();
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(lower_generation);
+        })
+    };
+    let late = "Force of Will's departure moved after Dark Ritual's departure";
+    let misaimed = "Force of Will's target row naming Dark Ritual";
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[(late, late_force), (misaimed, ritual_aimed)],
+    );
+    for (row, restore) in [(late, late_force_back), (misaimed, ritual_aimed_back)] {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 36a of PR #1173 (rulings 3548-3554, review of 6c8138344, finding
+/// 1): the round 16a Sprite game, Force of Will aimed at Brainstorm, with
+/// the actor's Lutri, the Spellchaser copying Brainstorm above Force and the
+/// copy resolved (`r36a_lutri_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round36a_eternal_lutri_copies_brainstorm_above_force_after_sprite_targets_ritual() {
+    r36a_lutri_verdicts_v1(
+        R16aCounterV1::Sprite,
+        false,
+        "R36a the opponent's Sprite aimed at Dark Ritual and its Force at Brainstorm, the \
+         actor's Lutri copied Brainstorm above Force",
+    );
+}
+
+/// Round 36a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round36a_eternal_lutri_copies_brainstorm_above_force_after_decree_targets_ritual() {
+    r36a_lutri_verdicts_v1(
+        R16aCounterV1::Decree,
+        false,
+        "R36a the opponent's cycled Decree aimed at Dark Ritual and its Force at Brainstorm, the \
+         actor's Lutri copied Brainstorm above Force",
+    );
+}
+
+/// Round 36a: the Sprite game with Lutri's trigger, aimed at Brainstorm,
+/// countered by the opponent's Stifle, its target row left in the history.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round36a_eternal_lutri_trigger_stifled_above_force_after_sprite_targets_ritual() {
+    r36a_lutri_verdicts_v1(
+        R16aCounterV1::Sprite,
+        true,
+        "R36a the opponent's Sprite aimed at Dark Ritual and its Force at Brainstorm, the \
+         actor's Lutri's trigger at Brainstorm Stifled above Force",
+    );
+}
+
+/// Round 36a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round36a_eternal_lutri_trigger_stifled_above_force_after_decree_targets_ritual() {
+    r36a_lutri_verdicts_v1(
+        R16aCounterV1::Decree,
+        true,
+        "R36a the opponent's cycled Decree aimed at Dark Ritual and its Force at Brainstorm, the \
+         actor's Lutri's trigger at Brainstorm Stifled above Force",
     );
 }
 
