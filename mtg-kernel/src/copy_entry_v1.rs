@@ -5169,7 +5169,6 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
     };
     let ProvenanceV1::TokenCopyCreated {
         create_at,
-        producer,
         donor,
         values,
         ..
@@ -5178,8 +5177,7 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
         return None;
     };
     let authenticated = springheart_receipt_direct_v1(state, at)
-        && link_could_have_card_def(state, *donor, values.card_def)
-        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true);
+        && link_could_have_card_def(state, *donor, values.card_def);
     authenticated.then_some(*create_at)
 }
 
@@ -5198,8 +5196,10 @@ fn springheart_paid_insect_claim_v1(state: &GameState, at: usize) -> Option<usiz
 /// (`installed_values_since_v1`), its modifications are the recorded ones:
 /// evidence independent of the token that survives its departure (round
 /// 11a of PR #1173, finding 5 of the review at dec9bec72, rulings
-/// 1455-1462). The same holds for prototype status. Nothing is authenticated
-/// recursively, and no attachment today and no later receipt is required.
+/// 1455-1462). The same holds for prototype status. Every counted payment
+/// also needs its own live attachment or exact historical Bestow target,
+/// even when a different copy was selected. No recursive authentication
+/// or later receipt is required.
 fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
     let Some(event::CommittedEvent::CopyEntryProvenanceV1 { journal }) =
         state.engine.event_history.get(at)
@@ -5237,6 +5237,7 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         )
         && zone_and_zcc_at(state, donor.object, *create_at)
             == Some((battlefield, donor.zone_change_count))
+        && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
         && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
             // This is the donor, not a check of the token's own marker.
             // Aegis preserves the former marker for reversion. Only a
