@@ -2758,6 +2758,7 @@ pub(crate) enum OrderedJson {
 }
 
 pub(crate) struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2765,6 +2766,7 @@ pub(crate) struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
         JsonParser {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         }
@@ -2890,8 +2892,11 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                // Both views share valid UTF-8, so only the suffix boundary needs checking.
+                let rest = self
+                    .text
+                    .get(self.pos..)
+                    .ok_or("invalid UTF-8 in JSON string")?;
                 let ch = rest.chars().next().ok_or("unexpected end of string")?;
                 if (ch as u32) < 0x20 {
                     return Err(format!(
