@@ -43907,7 +43907,7 @@ fn flat_v9_round19ab_eternal_reconfiguring_the_receiver_keeps_the_earlier_borrow
 
 /// There really was an equip. Saheeli subsequently changed the Equipment
 /// itself, so a record of that equip cannot establish a later borrow.
-fn detached_aegis_source_v1(equal: bool) {
+fn detached_aegis_source_v1(equal: bool, after_cleanup: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -43932,16 +43932,35 @@ fn detached_aegis_source_v1(equal: bool) {
     assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
         &game, host
     ));
+    let next_main = |state: &mut GameState| {
+        let turn = state.turn;
+        run_until_v1(
+            state,
+            |s, d| {
+                s.turn > turn && s.active_player == actor && s.step == Step::Main1 && idle_v1(s, d)
+            },
+            |_, _| None,
+        );
+    };
+    if after_cleanup {
+        next_main(&mut game);
+        assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
+        assert!(game.objects.get(aegis).v4.attached_to.is_none());
+        // A new equip can still use the original exile.
+        let mut again = game.clone();
+        move_aegis_v1(&mut again, aegis, host);
+        let mut genuine = reanimated_v1(&again, actor, host).unwrap();
+        golem_recipient_v1(&genuine, host, false);
+        assert_relabeled_game_holds_v1("re-equipped", actor, &genuine);
+        disenchant_aegis_v1(&mut genuine, actor, aegis);
+        assert_relabeled_game_holds_v1("re-equipped and removed", actor, &genuine);
+    }
     let mut copied = reanimated_v1(&game, actor, model).unwrap();
     golem_recipient_v1(&copied, model, false);
-    check_other_donor_v1(&copied, model, host);
-
-    let turn = copied.turn;
-    run_until_v1(
-        &mut copied,
-        |s, d| s.turn > turn && s.active_player == actor && s.step == Step::Main1 && idle_v1(s, d),
-        |_, _| None,
-    );
+    if !after_cleanup {
+        check_other_donor_v1(&copied, model, host);
+        next_main(&mut copied);
+    }
     assert!(copied.objects.get(aegis).v4.attached_to.is_none());
     check_other_donor_v1(&copied, model, host);
     disenchant_aegis_v1(&mut copied, actor, aegis);
@@ -43950,12 +43969,22 @@ fn detached_aegis_source_v1(equal: bool) {
 
 #[test]
 fn flat_v9_round19am_eternal_saheeli_detaches_the_source_of_a_full_golem() {
-    detached_aegis_source_v1(true);
+    detached_aegis_source_v1(true, false);
 }
 
 #[test]
 fn flat_v9_round19am_eternal_saheeli_detaches_the_source_of_an_enforcer() {
-    detached_aegis_source_v1(false);
+    detached_aegis_source_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round19ar_eternal_old_equip_cannot_restore_a_full_golem_after_cleanup() {
+    detached_aegis_source_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round19ar_eternal_old_equip_cannot_restore_an_enforcer_after_cleanup() {
+    detached_aegis_source_v1(false, true);
 }
 
 #[test]
