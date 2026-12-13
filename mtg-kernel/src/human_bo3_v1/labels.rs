@@ -2170,6 +2170,484 @@ fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
     }
 }
 
+/// The printed taps of the public cube's fast mana and the Monoliths'
+/// untaps, on the human's real priority for either seat. Each failure group
+/// has its own test, so a first run shows every group: fixed yields of
+/// simple taps, both Monoliths with their untap rows, a counted simple
+/// yield, counted rich amounts, and the two spending restrictions a runtime
+/// hook adds.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod printed_tap_mana_tests {
+    use super::*;
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::GameState;
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const MOUNTAIN: &str = "Mountain";
+    const C: ManaColor = ManaColor::C;
+    const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+    /// The human's next actual priority: the engine's semantic rows, the
+    /// engine action each row issues, and the human's observation.
+    fn issue(
+        state: &mut GameState,
+        actor: PlayerId,
+    ) -> (Vec<A>, Vec<Option<Action>>, ObservationV6) {
+        let decision = engine::advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+            "{decision:?}"
+        );
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows.iter().map(|row| row.record.semantic.clone()).collect();
+        let engine_actions = rows
+            .iter()
+            .map(|row| match &row.surface_action {
+                SurfaceAction::Action(action) => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        (actions, engine_actions, observation)
+    }
+
+    /// Projects the human's complete issued prompt and checks it exactly:
+    /// "Pass priority" and one label per expected row, where `SELF` in the
+    /// template is the named permanent's visible name and handle. Each
+    /// sorted label binds to the engine's own row of that permanent, and the
+    /// other seat cannot answer the prompt. Returns each label's row.
+    fn assert_prompt(
+        actions: &[A],
+        observation: &ObservationV6,
+        actor: PlayerId,
+        expected: &[(&str, &str)],
+    ) -> Vec<(String, usize)> {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let (prompt, indices) =
+            super::super::visible::project_decision(observation, actions, human, 1).unwrap();
+        let shown = |name: &str| {
+            let card = prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == name)
+                .unwrap_or_else(|| panic!("visible {name}"));
+            format!("{name} [{}]", card.stable.handle)
+        };
+        let mut wanted = vec!["Pass priority".to_string()];
+        for &(name, template) in expected {
+            wanted.push(template.replace("SELF", &shown(name)));
+        }
+        wanted.sort();
+        let labels = prompt
+            .actions
+            .iter()
+            .map(|action| action.label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, wanted);
+        let mut rows = Vec::new();
+        for (action, &index) in prompt.actions.iter().zip(&indices) {
+            let index = index as usize;
+            let named = |source: &CardStableRefV1| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.stable == *source)
+                    .unwrap()
+                    .card_name
+                    .clone()
+            };
+            match &actions[index] {
+                A::Pass { .. } => assert_eq!(action.label, "Pass priority"),
+                A::ActivateManaAbility {
+                    actor: owner,
+                    source,
+                    cost_target: None,
+                    ..
+                } => {
+                    assert_eq!(*owner, human);
+                    let prefix = format!("Tap {} [", named(source));
+                    assert!(action.label.starts_with(&prefix), "{}", action.label);
+                }
+                A::ActivateAbility {
+                    actor: owner,
+                    source,
+                    ability_index: 0,
+                    granted_ability,
+                    ..
+                } => {
+                    assert_eq!(*owner, human);
+                    assert!(granted_ability.is_none());
+                    let prefix = format!("Activate {} [", named(source));
+                    assert!(action.label.starts_with(&prefix), "{}", action.label);
+                }
+                other => panic!("{other:?}"),
+            }
+            rows.push((action.label.clone(), index));
+        }
+        assert!(matches!(
+            super::super::visible::project_decision(
+                observation,
+                actions,
+                actor.opponent().into(),
+                1
+            ),
+            Err(Error::NotHumanTurn)
+        ));
+        rows
+    }
+
+    /// Submits the human's real row of its permanent `name` (`object`)
+    /// adding `mana`, from a fresh copy of `base`. The permanent is tapped
+    /// and the human's life unchanged.
+    fn submit(
+        base: &GameState,
+        actor: PlayerId,
+        name: &str,
+        object: ObjectId,
+        mana: ManaColor,
+    ) -> GameState {
+        let seat = actor.index();
+        let mut state = base.clone();
+        let (actions, engine_actions, observation) = issue(&mut state, actor);
+        let visible = observation.projection.surface.battlefield[seat]
+            .iter()
+            .find(|card| card.card_name == name)
+            .unwrap()
+            .stable
+            .clone();
+        // A row naming this color, else the source's one unnamed row.
+        let rows_for = |named: Option<ManaColor>| {
+            actions
+                .iter()
+                .enumerate()
+                .filter(|(_, action)| {
+                    matches!(action, A::ActivateManaAbility { source, mana_choice, cost_target: None, .. }
+                        if *source == visible && *mana_choice == named)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        let mut rows = rows_for(Some(mana));
+        if rows.is_empty() {
+            rows = rows_for(None);
+        }
+        assert_eq!(rows.len(), 1, "{name} {mana:?}: {actions:?}");
+        let life = state.players[seat].life;
+        engine::issue_and_step_for_test(&mut state, engine_actions[rows[0]].clone().unwrap())
+            .unwrap();
+        assert!(state.objects.get(object).tapped);
+        assert_eq!(state.players[seat].life, life);
+        state
+    }
+
+    /// The human's ordinary pool holds exactly `ordinary`, and its
+    /// restricted pool exactly that many {C} units with that rule.
+    fn assert_pool(
+        state: &GameState,
+        actor: PlayerId,
+        ordinary: Option<(ManaColor, u32)>,
+        restricted: Option<(usize, card_def::ManaSpendRestrictionDef)>,
+    ) {
+        let player = &state.players[actor.index()];
+        let pool = player.mana_pool;
+        let total = pool.iter().map(|&amount| u32::from(amount)).sum::<u32>();
+        match ordinary {
+            Some((mana, amount)) => {
+                assert_eq!(u32::from(pool[mana.pool_index()]), amount, "{pool:?}");
+                assert_eq!(total, amount, "{pool:?}");
+            }
+            None => assert_eq!(total, 0, "{pool:?}"),
+        }
+        let units = &player.restricted_mana_pool.0;
+        match restricted {
+            Some((amount, restriction)) => {
+                assert_eq!(units.len(), amount, "{units:?}");
+                assert!(
+                    units
+                        .iter()
+                        .all(|unit| unit.color == C && unit.restriction == restriction),
+                    "{units:?}"
+                );
+            }
+            None => assert!(units.is_empty(), "{units:?}"),
+        }
+    }
+
+    /// Passes priority until the stack is empty, checking each pass is a
+    /// real priority decision.
+    fn resolve_stack(state: &mut GameState) {
+        for _ in 0..8 {
+            if state.stack.is_empty() {
+                return;
+            }
+            let decision = engine::advance_until_decision(state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+        }
+        assert!(state.stack.is_empty());
+    }
+
+    // Sol Ring and Mana Crypt: "{T}: Add {C}{C}." Mana Vault: "{T}: Add
+    // {C}{C}{C}." Mountain is the ordinary control.
+    #[test]
+    fn fixed_yield_rocks_label_their_printed_amounts_for_both_seats() {
+        for actor in SEATS {
+            for (name, amount) in [("Sol Ring", 2), ("Mana Crypt", 2), ("Mana Vault", 3)] {
+                let mut state = ready_state_for(actor);
+                let rock = put(&mut state, actor, name, Zone::Battlefield);
+                let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                let template = format!("Tap SELF: add {amount} {{C}}");
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(name, template.as_str()), (MOUNTAIN, "Tap SELF: add 1 {R}")],
+                );
+                let after = submit(&base, actor, name, rock, C);
+                assert_pool(&after, actor, Some((C, amount)), None);
+                let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+                assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+            }
+        }
+    }
+
+    // Basalt Monolith: "{T}: Add {C}{C}{C}." and "{3}: Untap this artifact."
+    // Grim Monolith: "{T}: Add {C}{C}{C}." and "{4}: Untap this artifact."
+    // Four floating {C} make each untap affordable from the pool, so the
+    // untapped Monolith's complete prompt offers both rows. The tap adds
+    // three; each untap spends its own cost from the pool, and resolving it
+    // untaps that Monolith after its tap.
+    #[test]
+    fn monoliths_label_their_tap_and_untap_rows_for_both_seats() {
+        for actor in SEATS {
+            let seat = actor.index();
+            for (name, untap) in [("Basalt Monolith", 3), ("Grim Monolith", 4)] {
+                let floating = 4;
+                let mut state = ready_state_for(actor);
+                let monolith = put(&mut state, actor, name, Zone::Battlefield);
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                state.players[seat].mana_pool[C.pool_index()] = floating;
+                let base = state.clone();
+                let floating = u32::from(floating);
+                let untap_template = format!("Activate SELF: pay {{{untap}}}: untap SELF");
+                let untap_label = |rows: &[(String, usize)]| {
+                    rows.iter()
+                        .find(|(label, _)| label.starts_with("Activate "))
+                        .unwrap()
+                        .1
+                };
+                // Activates the untap row of this exact prompt and checks
+                // the engine action is the Monolith's own ability, paid from
+                // the pool, then resolves it.
+                let activate = |state: &mut GameState,
+                                engine_actions: &[Option<Action>],
+                                row: usize,
+                                pool_before: u32| {
+                    assert!(matches!(
+                        engine_actions[row],
+                        Some(Action::ActivateAbility(source, 0)) if source == monolith
+                    ));
+                    let tapped = state.objects.get(monolith).tapped;
+                    let life = state.players[seat].life;
+                    engine::issue_and_step_for_test(state, engine_actions[row].clone().unwrap())
+                        .unwrap();
+                    assert_eq!(state.stack.len(), 1);
+                    assert_eq!(state.stack[0].source, monolith);
+                    assert_eq!(state.objects.get(monolith).tapped, tapped);
+                    assert_eq!(state.players[seat].life, life);
+                    assert_pool(state, actor, Some((C, pool_before - untap)), None);
+                    resolve_stack(state);
+                    assert!(!state.objects.get(monolith).tapped);
+                    assert_pool(state, actor, Some((C, pool_before - untap)), None);
+                };
+
+                // Untapped: the complete prompt has the tap and the untap.
+                let mut state = base.clone();
+                let (actions, engine_actions, observation) = issue(&mut state, actor);
+                let rows = assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[
+                        (name, "Tap SELF: add 3 {C}"),
+                        (name, untap_template.as_str()),
+                    ],
+                );
+                let row = untap_label(&rows);
+                activate(&mut state, &engine_actions, row, floating);
+
+                // The tap adds three to the floating four.
+                let tapped = submit(&base, actor, name, monolith, C);
+                assert_pool(&tapped, actor, Some((C, floating + 3)), None);
+
+                // Tapped: the complete prompt has only the untap, which
+                // untaps it.
+                let mut state = tapped;
+                let (actions, engine_actions, observation) = issue(&mut state, actor);
+                let rows = assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(name, untap_template.as_str())],
+                );
+                let row = untap_label(&rows);
+                activate(&mut state, &engine_actions, row, floating + 3);
+            }
+        }
+    }
+
+    // Tolarian Academy: "{T}: Add {U} for each artifact you control." The
+    // opponent's artifact is not counted; zero artifacts add nothing.
+    #[test]
+    fn tolarian_academy_labels_blue_for_each_artifact_you_control_for_both_seats() {
+        const ACADEMY: &str = "Tolarian Academy";
+        const ARTIFACT: &str = "Myr Enforcer";
+        for actor in SEATS {
+            for artifacts in [0, 1, 3] {
+                let mut state = ready_state_for(actor);
+                let academy = put(&mut state, actor, ACADEMY, Zone::Battlefield);
+                for _ in 0..artifacts {
+                    put(&mut state, actor, ARTIFACT, Zone::Battlefield);
+                }
+                put(&mut state, actor.opponent(), ARTIFACT, Zone::Battlefield);
+                let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[
+                        (ACADEMY, "Tap SELF: add {U} for each artifact you control"),
+                        (MOUNTAIN, "Tap SELF: add 1 {R}"),
+                    ],
+                );
+                let after = submit(&base, actor, ACADEMY, academy, ManaColor::U);
+                assert_pool(&after, actor, Some((ManaColor::U, artifacts)), None);
+                let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+                assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+            }
+        }
+    }
+
+    // Gaea's Cradle: "{T}: Add {G} for each creature you control." Everflowing
+    // Chalice: "{T}: Add {C} for each charge counter on this artifact." Both
+    // are offered, and add nothing, at zero.
+    #[test]
+    fn cradle_and_chalice_label_their_counting_rules_for_both_seats() {
+        const CRADLE: &str = "Gaea's Cradle";
+        const CREATURE: &str = "Guardian of the Guildpact";
+        const CHALICE: &str = "Everflowing Chalice";
+        for actor in SEATS {
+            for count in [0, 1, 3] {
+                let mut state = ready_state_for(actor);
+                let cradle = put(&mut state, actor, CRADLE, Zone::Battlefield);
+                for _ in 0..count {
+                    put(&mut state, actor, CREATURE, Zone::Battlefield);
+                }
+                put(&mut state, actor.opponent(), CREATURE, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(CRADLE, "Tap SELF: add {G} for each creature you control")],
+                );
+                let after = submit(&base, actor, CRADLE, cradle, ManaColor::G);
+                assert_pool(&after, actor, Some((ManaColor::G, count)), None);
+
+                let mut state = ready_state_for(actor);
+                let chalice = put(&mut state, actor, CHALICE, Zone::Battlefield);
+                state.objects.get_mut(chalice).counters.charge = i32::try_from(count).unwrap();
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(CHALICE, "Tap SELF: add {C} for each charge counter on SELF")],
+                );
+                let after = submit(&base, actor, CHALICE, chalice, C);
+                assert_pool(&after, actor, Some((C, count)), None);
+            }
+        }
+    }
+
+    // Mishra's Workshop: "{T}: Add {C}{C}{C}. Spend this mana only to cast
+    // artifact spells." Under the opponent's Urborg, Tomb of Yawgmoth it is
+    // also a Swamp, whose granted {B} is one unrestricted mana. The Mightstone
+    // and Weakstone: "{T}: Add {C}{C}. This mana can't be spent to cast
+    // nonartifact spells." Its mana still pays for abilities.
+    #[test]
+    fn workshop_and_mightstone_labels_carry_their_spending_rules_for_both_seats() {
+        use card_def::ManaSpendRestrictionDef as R;
+        const WORKSHOP: &str = "Mishra's Workshop";
+        const MIGHTSTONE: &str = "The Mightstone and Weakstone";
+        for actor in SEATS {
+            let mut state = ready_state_for(actor);
+            let workshop = put(&mut state, actor, WORKSHOP, Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Urborg, Tomb of Yawgmoth",
+                Zone::Battlefield,
+            );
+            let base = state.clone();
+            let (actions, _, observation) = issue(&mut state, actor);
+            assert_prompt(
+                &actions,
+                &observation,
+                actor,
+                &[
+                    (
+                        WORKSHOP,
+                        "Tap SELF: add 3 {C}, spend only to cast artifact spells",
+                    ),
+                    (WORKSHOP, "Tap SELF: add 1 {B}"),
+                ],
+            );
+            let after = submit(&base, actor, WORKSHOP, workshop, C);
+            assert_pool(&after, actor, None, Some((3, R::ArtifactSpellV1)));
+            let after = submit(&base, actor, WORKSHOP, workshop, ManaColor::B);
+            assert_pool(&after, actor, Some((ManaColor::B, 1)), None);
+
+            let mut state = ready_state_for(actor);
+            let stone = put(&mut state, actor, MIGHTSTONE, Zone::Battlefield);
+            let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+            let base = state.clone();
+            let (actions, _, observation) = issue(&mut state, actor);
+            assert_prompt(
+                &actions,
+                &observation,
+                actor,
+                &[
+                    (
+                        MIGHTSTONE,
+                        "Tap SELF: add 2 {C}, can't be spent to cast nonartifact spells but can pay for abilities",
+                    ),
+                    (MOUNTAIN, "Tap SELF: add 1 {R}"),
+                ],
+            );
+            let after = submit(&base, actor, MIGHTSTONE, stone, C);
+            assert_pool(&after, actor, None, Some((2, R::PowerstoneV1)));
+            let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+            assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+        }
+    }
+}
+
 pub(super) fn label_v8(
     action: &A,
     observation: &crate::policy_observation_v8::ObservationV8,
