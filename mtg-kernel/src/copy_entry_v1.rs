@@ -2752,32 +2752,152 @@ fn empty_stack_step(event: &CommittedEvent) -> bool {
     )
 }
 
-/// A linked return can happen during a payment (Beseech sacrificing
-/// Leyline Binding). This includes a child cast by a resolving ability:
-/// Etali can cast a second spell before the triggers are placed. A spell
-/// already resolving at entry can also cast a child before finishing.
-fn may_defer_aegis_placement(state: &GameState, entered: usize, origin: Option<Zone>) -> bool {
+/// A return from linked exile can interrupt the payment of a spell.
+/// Check the departing permanent and the printed cost together. The
+/// optional-cost marker used by trigger collection is transient.
+fn returned_during_cast_payment(
+    state: &GameState,
+    entered: usize,
+    published: usize,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+) -> bool {
+    use crate::card_def::{CostComponent as Cost, OptionalAdditionalCostDef as Optional};
+
+    let history = &state.engine.event_history;
+    // Multiple linked cards may have returned from the same departure.
+    let Some((left, object, Zone::Battlefield, to)) = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .take_while(|(at, _)| *at < entered)
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                from: Zone::Exile,
+                to: Zone::Battlefield,
+                ..
+            } => None,
+            CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } => Some((at, *object, *from, *to)),
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    // A previous sacrifice of this card stops counting once it changes
+    // zones. A replacement may have changed the destination of this one.
+    let sacrificed = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::Sacrificed])
+        .take_while(|(at, _)| *at < left)
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::Sacrificed {
+                object: paid,
+                controller_before,
+                ..
+            } if *paid == object => Some(*controller_before == receipt.controller),
+            CommittedEvent::ZoneChange { object: moved, .. } if *moved == object => Some(false),
+            _ => None,
+        })
+        .last()
+        == Some(true);
+    if !sacrificed && to != Zone::Hand {
+        return false;
+    }
+    let Some(spell) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, published, receipt, spell.owner);
+    let def = match printing {
+        Ok(Some(id)) => &CARD_DEFS[usize::from(id)],
+        Ok(None) => return true,
+        Err(()) => return false,
+    };
+    if sacrificed
+        && (matches!(
+            def.optional_additional_cost,
+            Some(Optional::Bargain | Optional::Casualty(_))
+        ) || crate::eternal_cost_choice_v1::applies(def))
+    {
+        return true;
+    }
+    let costs = [
+        def.additional_cost,
+        def.alt_cost.as_ref().map(|alt| alt.components),
+        def.flashback.as_ref().map(|flashback| flashback.cost),
+        def.escape.as_ref().map(|escape| escape.cost),
+    ];
+    costs
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|cost| match cost {
+            Cost::SacrificeControlled { .. }
+            | Cost::SacrificeLands(_)
+            | Cost::SacrificeOtherControlledCreatures(_)
+            | Cost::SacrificeCreatureOrPayMana(_) => sacrificed,
+            Cost::ReturnControlledPermanentToOwnersHand(_)
+            | Cost::ReturnControlledPermanentsToOwnersHandV1 { .. } => {
+                !sacrificed && to == Zone::Hand
+            }
+            _ => false,
+        })
+}
+
+/// A permanent spell that entered the battlefield from *below* the
+/// Aegis has already waited out its trigger. Require the same cast or
+/// copy. A later response can itself enter before the trigger resolves.
+fn permanent_spell_below_aegis(
+    state: &GameState,
+    spell: ObjectId,
+    entered: usize,
+    resolved: usize,
+) -> bool {
+    let Some((Zone::Stack, generation)) = zone_and_zcc_before(state, spell, resolved) else {
+        return false;
+    };
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .take_while(|(at, _)| *at < entered)
+        .any(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                receipt.spell == spell && receipt.stack_zone_change_count == generation
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => {
+                *copy == spell
+                    && spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, entered)
+            }
+            _ => false,
+        })
+}
+
+/// Etali can cast a second child while the Aegis that returned during
+/// Beseech's payment still awaits placement. Alternatively, a resolving
+/// spell can cast a child, but it must finish before the Aegis can exile.
+fn may_defer_aegis_placement(
+    state: &GameState,
+    entered: usize,
+    origin: Option<Zone>,
+    published: usize,
+    exile: usize,
+) -> bool {
     if origin == Some(Zone::Stack) {
         return false;
     }
     let history = &state.engine.event_history;
-    if origin == Some(Zone::Exile) {
-        let previous = history
-            .of_kinds_v2(&[EventKindV1::ZoneChange])
-            .take_while(|(at, _)| *at < entered)
-            .filter_map(|(_, event)| match event {
-                CommittedEvent::ZoneChange {
-                    from: Zone::Exile,
-                    to: Zone::Battlefield,
-                    ..
-                } => None,
-                CommittedEvent::ZoneChange { from, .. } => Some(*from),
-                _ => None,
-            })
-            .last();
-        if previous == Some(Zone::Battlefield) {
-            return true;
-        }
+    if origin == Some(Zone::Exile)
+        && matches!(history.get(published), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+            if returned_during_cast_payment(state, entered, published, receipt))
+    {
+        return true;
     }
     history
         .of_kinds_v2(&[
@@ -2787,15 +2907,35 @@ fn may_defer_aegis_placement(state: &GameState, entered: usize, origin: Option<Z
         .take_while(|(at, _)| *at < entered)
         .any(|(at, event)| match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                cast_still_on_stack_before(state, receipt, at, entered)
+                cast_still_on_stack_before(state, receipt, at, published)
+                    && !cast_still_on_stack_before(state, receipt, at, exile)
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
                 ..
-            } => spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, entered),
+            } => {
+                spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, published)
+                    && !spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile)
+            }
             _ => false,
         })
+}
+
+/// The supported batch (Etali) casts a card from each player's exile
+/// under one controller. A later spell from hand cannot be its second
+/// child, even if the first spell really did pay with a permanent.
+fn second_exiled_cast(state: &GameState, first: usize, event: &CommittedEvent) -> bool {
+    matches!(
+        (state.engine.event_history.get(first), event),
+        (
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt: a }),
+            CommittedEvent::PublishedCastIdentityV1 { receipt: b }
+        ) if a.origin_zone == Zone::Exile
+            && b.origin_zone == Zone::Exile
+            && a.controller == b.controller
+            && a.owner != b.owner
+    )
 }
 
 /// An Aegis trigger targets during placement, before priority. Bound
@@ -2834,7 +2974,14 @@ fn aegis_target_in_entry_window(
     }
     let mut after = entered;
     let mut before = exile;
-    let mut deferred = None;
+    // Placement can be deferred through the cast being paid for and,
+    // for an exile batch, one more cast by the same player.
+    enum Placement {
+        Open,
+        PossibleSecondCast,
+        Closed,
+    }
+    let mut placement = Placement::Open;
     let mut aim = None;
     for (at, event) in history
         .of_kinds_v2(AEGIS_WINDOW_EVENTS)
@@ -2844,11 +2991,22 @@ fn aegis_target_in_entry_window(
         let (item, waiting) = match event {
             event if empty_stack_step(event) => return false,
             CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } if permanent_spell_below_aegis(state, *object, entered, at) => return false,
+            CommittedEvent::ZoneChange {
                 from: Zone::Stack, ..
             }
             | CommittedEvent::SpellCopyCeasedV1 { .. }
             | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
-                deferred = Some(false);
+                // A resolving parent (Show and Tell) can leave before
+                // placement. After placement, a later aim is too late.
+                if matches!(placement, Placement::Closed) || aim.is_some() {
+                    before = before.min(at);
+                }
+                placement = Placement::Closed;
                 continue;
             }
             CommittedEvent::Targeted {
@@ -2861,7 +3019,7 @@ fn aegis_target_in_entry_window(
                     .replace(*targeting_stack_item)
                     .is_some_and(|item| item != *targeting_stack_item)
                 {
-                    deferred = Some(false);
+                    placement = Placement::Closed;
                 }
                 continue;
             }
@@ -2880,10 +3038,18 @@ fn aegis_target_in_entry_window(
             _ => continue,
         };
         if aim.take().is_none_or(|targeting| targeting == item)
-            && *deferred.get_or_insert_with(|| may_defer_aegis_placement(state, entered, origin))
+            && match placement {
+                Placement::Open => may_defer_aegis_placement(state, entered, origin, at, exile),
+                Placement::PossibleSecondCast => second_exiled_cast(state, after, event),
+                Placement::Closed => false,
+            }
         {
             // A counter can remove a spell *below* the trigger after
             // placement. A later exit does not date the original choice.
+            placement = match placement {
+                Placement::Open => Placement::PossibleSecondCast,
+                _ => Placement::Closed,
+            };
             after = at;
         } else {
             // A response above the trigger must finish before it can exile
@@ -2891,7 +3057,7 @@ fn aegis_target_in_entry_window(
             if waiting {
                 return false;
             }
-            deferred = Some(false);
+            placement = Placement::Closed;
             before = before.min(at);
         }
     }
