@@ -2558,6 +2558,22 @@ fn absorbing_change_after_entry_v1(
             continue;
         }
         let expired = has_player_upkeep_between(state, *until_turn_of, at + 1, history.len());
+        // Entry checked the original application. A newer receipt must
+        // establish its own controller and donor even after expiry.
+        let authenticated = || {
+            validate_absorbing_provenance(
+                state,
+                at,
+                link,
+                *donor,
+                *until_turn_of,
+                *card_def,
+                *face_index,
+                *added_artifact,
+                *stack_item,
+                0,
+            )
+        };
         if let Some(live) = state.eternal_v1.as_ref().and_then(|eternal| {
             eternal
                 .c8c
@@ -2577,21 +2593,11 @@ fn absorbing_change_after_entry_v1(
                     at + 1,
                     history.len(),
                 ) == Some(visible.face_index)
-                && validate_absorbing_provenance(
-                    state,
-                    at,
-                    link,
-                    *donor,
-                    *until_turn_of,
-                    *card_def,
-                    *face_index,
-                    *added_artifact,
-                    *stack_item,
-                    0,
-                );
+                && authenticated();
         }
         return expired
             && has_unexpired_absorbing_before(state, link, entry)
+            && (at <= entry || authenticated())
             && authenticated_mods_for_link(state, link, history.len(), 0).as_ref()
                 == Some(&visible.mods);
     }
