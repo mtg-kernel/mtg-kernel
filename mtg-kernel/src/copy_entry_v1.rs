@@ -3192,6 +3192,18 @@ fn aegis_entry_aim_v1(
                 }
                 continue;
             }
+            // A permanent spell can have been below the effect that
+            // put the Aegis into play. Its own entry trigger chooses a
+            // target too late, even without a new cast in this window.
+            CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } => {
+                end = end.min(at);
+                deferred = Some(false);
+                continue;
+            }
             CommittedEvent::ZoneChange {
                 from: Zone::Stack, ..
             }
