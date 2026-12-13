@@ -44449,6 +44449,150 @@ fn ballista_for_response_v1(game: &mut GameState) -> ObjectId {
     ballista
 }
 
+/// The target of Ballista's ability is recorded after Swords was published.
+/// It cannot supply the target of an earlier Aegis trigger.
+fn exile_above_empty_aegis_v1(
+    game: &mut GameState,
+    card: ObjectId,
+    ballista: ObjectId,
+    below: Option<ObjectId>,
+) {
+    let actor = PlayerId::P0;
+    let swords = put(game, actor, "Swords to Plowshares", Zone::Hand);
+    let start = game.engine.event_history.len();
+    add_mana_v1(game, actor, &[(ManaColor::W, 1)]);
+    cast_v1(game, swords, &[Target::Object(card)]);
+    activate_v1(game, ballista, 1, &[Target::Object(card)]);
+    assert!(matches!(next_v1(game), Decision::CastSpellOrPass { .. }));
+    assert_eq!(game.stack.len(), 2 + usize::from(below.is_some()));
+    assert_eq!(game.stack[game.stack.len() - 2].source, swords);
+    if let Some(lower) = below {
+        assert_eq!(game.stack[0].source, lower);
+    }
+    settle_choosing_v1(game, None);
+    let mut rows = game.engine.event_history[start..].iter();
+    assert!(rows.any(
+        |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+        if receipt.spell == swords)
+    ));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::Targeted {
+        target, ..
+    } if *target == card)));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, to: Zone::Exile, ..
+    } if *object == card)));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, from: Zone::Stack, ..
+    } if *object == swords)));
+    if let Some(lower) = below {
+        assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Stack, ..
+        } if *object == lower)));
+    }
+    assert!(game.objects.get(card).v4.exiled_by.is_none());
+}
+
+fn empty_aegis_capture_v1(
+    game: &mut GameState,
+    host: ObjectId,
+    model: ObjectId,
+    aegis: ObjectId,
+    card: ObjectId,
+) {
+    let actor = PlayerId::P0;
+    add_mana_v1(game, actor, &[(ManaColor::W, 2)]);
+    activate_v1(game, aegis, 0, &[Target::Object(host)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(
+        game.objects.get(aegis).v4.attached_to,
+        Some(live_link_v1(game, host))
+    );
+    assert!(!crate::standard_cards_v1::active_aegis_copy(game, host));
+    let mut copied = reanimated_v1(game, actor, model).unwrap();
+    golem_recipient_v1(&copied, model, false);
+    retrieve_exile_with_karn_v1(&mut copied, card);
+    check_other_donor_v1(&copied, model, host);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    check_other_donor_v1(&copied, model, host);
+}
+
+fn shock_below_stoneforge_v1(real: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let ballista = ballista_for_response_v1(&mut game);
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Battlefield,
+    );
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    let mystic = put(&mut game, actor, "Stoneforge Mystic", Zone::Battlefield);
+    let shock = put(&mut game, actor, "Shock", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+    cast_v1(&mut game, shock, &[Target::Object(model)]);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    activate_v1(&mut game, mystic, 0, &[]);
+    let chose = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut game,
+        |s, d| {
+            chose.get()
+                && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && s.stack.len() == 1
+                && s.stack[0].source == shock
+        },
+        |_, d| match d {
+            Decision::ChooseEffectTargets { source, .. } if *source == mystic => {
+                Some(Action::ChooseEffectTarget(Target::Object(aegis)))
+            }
+            Decision::ChooseTargets {
+                spell,
+                can_finish: true,
+                ..
+            } if *spell == aegis => {
+                assert!(!chose.replace(true));
+                Some(if real {
+                    Action::ChooseTarget(Target::Object(card))
+                } else {
+                    Action::FinishEffectSelection
+                })
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(aegis).zone, Zone::Battlefield);
+    if real {
+        assert_eq!(
+            game.objects.get(card).v4.exiled_by,
+            Some(live_link_v1(&game, aegis))
+        );
+        settle_choosing_v1(&mut game, None);
+        move_aegis_v1(&mut game, aegis, host);
+        let mut copied = reanimated_v1(&game, actor, host).unwrap();
+        golem_recipient_v1(&copied, host, false);
+        assert_relabeled_game_holds_v1("R19ay waiting Shock", actor, &copied);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        assert_relabeled_game_holds_v1("R19ay after removal", actor, &copied);
+    } else {
+        assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+        exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock));
+        empty_aegis_capture_v1(&mut game, host, model, aegis, card);
+    }
+}
+
+#[test]
+fn flat_v9_round19ay_eternal_a_waiting_shock_cannot_defer_the_aegis_aim() {
+    shock_below_stoneforge_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ay_eternal_aegis_can_choose_the_golem_above_a_waiting_shock() {
+    shock_below_stoneforge_v1(true);
+}
+
 #[derive(Clone, Copy)]
 enum SwordsAimV1 {
     Wrenn,
