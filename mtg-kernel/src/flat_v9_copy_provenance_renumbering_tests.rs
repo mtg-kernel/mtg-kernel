@@ -16685,6 +16685,16 @@ enum R23PlayV1 {
     /// the remover's Misdirection changes its target to Shallow Grave
     /// (`r20b_commandeer_v1`).
     RitualRedirected,
+    /// Round 24b of PR #1173 (rulings 2291-2304, review of 9d93f1059,
+    /// finding 2): the other player Commandeers its own Brainstorm. The
+    /// remover Commandeers Brainstorm too, and its Misdirection changes that
+    /// Commandeer's target to the other player's. With its Commandeer on top
+    /// again, the remover counters the other player's with Counterspell and
+    /// flashes in Lutri, whose copy of its Commandeer keeps the countered one
+    /// as its target, the aim its parent took by that change. The other
+    /// player's Misdirection then changes the copy's target to Shallow Grave.
+    /// The copy resolves there; the remover's Commandeer does nothing.
+    KeptRedirected,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -23071,6 +23081,17 @@ fn r23_copy_v1(
 /// - Ritual redirected (finding 7): `grave` the other player's;
 ///   `r20b_commandeer_v1`, `remover`'s Commandeer first aimed at Dark
 ///   Ritual.
+/// - Kept redirected (round 24b, rulings 2291-2304, review of 9d93f1059,
+///   finding 2): at the other player's priority, its Commandeer aimed at
+///   Brainstorm; at `remover`'s, `remover`'s Commandeer aimed at Brainstorm
+///   too and, holding priority, `remover`'s Misdirection, which changes that
+///   Commandeer's target to the other player's (`misdirect` below). At
+///   `remover`'s priority with its Commandeer on top, Counterspell aimed at
+///   the other player's, which counters it, then Lutri, whose trigger copies
+///   `remover`'s Commandeer keeping its target, the countered one. At the
+///   other player's priority with the copy on top, its Misdirection changes
+///   the copy's target to Shallow Grave. The copy resolves there and the
+///   original finds its target gone.
 fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), grave: ObjectId) {
     let other = remover.opponent();
     let named = |state: &GameState, name: &str| {
@@ -23110,6 +23131,52 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
         add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
         cast_v1(game, lutri, &[]);
         lutri
+    };
+    // Round 24 (rulings 2291-2304, review of 9d93f1059): at `caster`'s
+    // priority with `spell` on top, `caster`'s Misdirection, paid with mana,
+    // aimed at it; once it has resolved, choosing `to` as that spell's new
+    // target, the spell is on top again aimed at `to` alone.
+    let misdirect = |game: &mut GameState, caster: PlayerId, (spell, to): (ObjectId, ObjectId)| {
+        run_until_v1(
+            game,
+            |state, decision| priority_on(state, decision, caster, spell),
+            |_, _| None,
+        );
+        let misdirection = put(game, caster, "Misdirection", Zone::Hand);
+        add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+        cast_v1(game, misdirection, &[Target::Object(spell)]);
+        // Paid with mana, not by exiling a blue card.
+        if let Decision::ChooseCastMode { .. } = next_v1(game) {
+            act_v1(
+                game,
+                Action::ChooseCastMode(crate::engine::CastMode::Normal),
+            );
+        }
+        let offered = std::cell::Cell::new(false);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && state.objects.get(misdirection).zone == Zone::Graveyard
+                    && on_top(state, spell)
+            },
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(to)) =>
+                {
+                    offered.set(true);
+                    Some(Action::ChooseEffectTarget(Target::Object(to)))
+                }
+                _ => None,
+            },
+        );
+        assert!(offered.get(), "Misdirection offered the new target, chosen");
+        assert!(
+            game.stack
+                .last()
+                .is_some_and(|item| item.targets == [Target::Object(to)]),
+            "Misdirection changed the spell's target"
+        );
     };
     let lutri = match play {
         R23PlayV1::KeptCountered => {
@@ -23326,6 +23393,59 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
         R23PlayV1::RitualRedirected => {
             r20b_commandeer_v1(game, (remover, R18aReturnV1::Round23(play)), grave);
             return;
+        }
+        R23PlayV1::KeptRedirected => {
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, other, grave),
+                |_, _| None,
+            );
+            let taken = commandeer_at(game, other, lower);
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, remover, taken),
+                |_, _| None,
+            );
+            let taker = commandeer_at(game, remover, lower);
+            misdirect(game, remover, (taker, taken));
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, remover, taker),
+                |_, _| None,
+            );
+            let counterspell = put(game, remover, "Counterspell", Zone::Hand);
+            add_mana_v1(game, remover, &[(ManaColor::U, 2)]);
+            cast_v1(game, counterspell, &[Target::Object(taken)]);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    priority_on(state, decision, remover, taker)
+                        && state.objects.get(counterspell).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+            assert_eq!(
+                game.objects.get(taken).zone,
+                Zone::Graveyard,
+                "Counterspell countered the other player's Commandeer"
+            );
+            let lutri = lutri_by(game, remover);
+            r23_copy_v1(game, (lutri, taker, taken), |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == other)
+                    && r23_copy_aimed_v1(state, taken)
+            });
+            let copy = game.stack.last().expect("the copy on top").source;
+            misdirect(game, other, (copy, grave));
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && on_top(state, grave)
+                        && state.objects.get(taker).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+            lutri
         }
     };
     assert_eq!(game.objects.get(lutri).zone, Zone::Battlefield);
@@ -34955,6 +35075,17 @@ fn flat_v9_round22c_eternal_recommandeered_reanimate_sprite_removes_brainstorm_a
 ///   the copy is made, its card's stack marker kept. Refused with the actor's
 ///   Commandeer's retarget row naming the Recall's stack incarnation, a
 ///   fresh choice of a spell gone; undone again, held.
+/// - Kept redirected (round 24b, rulings 2291-2304, review of 9d93f1059,
+///   finding 2): the copy's announcement names the actor's countered
+///   Commandeer, the aim its parent, the opponent's Commandeer, took by its
+///   retarget before the copy was made, its announcement having named
+///   Brainstorm; its retarget then names Shallow Grave. Refused with the
+///   announcement naming the countered Commandeer's next incarnation, or
+///   Counterspell's stack incarnation; with the retarget naming
+///   Counterspell's, which leaves nothing reading the copy (round 24a,
+///   finding 1); or with the parent's retarget and its crime replaced by
+///   unrelated rows, its aim then Brainstorm. The first and the third undone
+///   again, held.
 ///
 /// Ritual redirected (finding 7) is read by `r23g_verdicts_v1`.
 fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
@@ -35127,6 +35258,43 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             (*target, *target_zone_change_count),
         )
     };
+    // Round 24b: the copy's announcement and retarget, each undone again
+    // where stated, and the opponent's Commandeer's rows after its
+    // publication and before the copy: its retarget and that run's crime.
+    let copy_restacked_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &copy_restacked(state),
+            copy_aims[0],
+            (taken, taken_generation),
+        )
+    };
+    let copy_retarget_gone: EditFnV1<'_> = &|state| {
+        let (_, counterspell, _, generation) = r13d_cast_v1(&game, opponent, "Counterspell");
+        aimed_at(state, copy_aims[1], (counterspell, generation))
+    };
+    let copy_retarget_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &copy_retarget_gone(state),
+            copy_aims[1],
+            (grave, grave_generation),
+        )
+    };
+    let parent_unchanged: EditFnV1<'_> = &|state| {
+        let (parent_cast, _, parent_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+        (parent_cast + 1..created)
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(
+                        CommittedEvent::Targeted { targeting_stack_item, .. }
+                            | CommittedEvent::CrimeCommitted { targeting_stack_item, .. }
+                    ) if *targeting_stack_item == parent_identity
+                )
+            })
+            .fold(state.clone(), |altered, at| {
+                r9_unrelated_row_v1(&altered, at)
+            })
+    };
     let mut edits: Vec<GameEditV1<'_>> = Vec::new();
     let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
     match play {
@@ -35255,6 +35423,58 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             restorations.push((renamed, retarget_recall_back));
         }
         R23PlayV1::RitualRedirected => unreachable!("round 23g: read by r23g_verdicts_v1"),
+        R23PlayV1::KeptRedirected => {
+            let (lower_cast, lower, _, lower_generation) =
+                r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+            let (parent_cast, _, parent_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+            let parent_aims: Vec<usize> = (lower_cast + 1..created)
+                .filter(|&at| {
+                    matches!(
+                        history.get(at),
+                        Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+                            if *targeting_stack_item == parent_identity
+                    )
+                })
+                .collect();
+            assert!(
+                matches!(parent_aims[..], [announced, retargeted]
+                    if announced < parent_cast
+                        && parent_cast < retargeted
+                        && names(announced, (lower, lower_generation))
+                        && names(retargeted, (taken, taken_generation))),
+                "the opponent's Commandeer announced at Brainstorm, then retargeted to the actor's \
+                 before the copy: {parent_aims:?}"
+            );
+            assert!(
+                copy_aims.len() == 2
+                    && names(copy_aims[0], (taken, taken_generation))
+                    && names(copy_aims[1], (grave, grave_generation)),
+                "the copy kept the countered Commandeer, then aimed at Shallow Grave"
+            );
+            assert!(
+                !r9e_moves_v1(&game, taken, parent_aims[1]..created).is_empty(),
+                "the countered Commandeer left before the copy was made"
+            );
+            let kept_next = "the copy's announcement naming the countered Commandeer's next \
+                             incarnation";
+            let retarget_gone = "the copy's retarget row naming Counterspell's stack incarnation";
+            edits.extend([
+                (kept_next, copy_restacked),
+                (
+                    "the copy's announcement naming Counterspell's stack incarnation",
+                    copy_aimed_gone,
+                ),
+                (retarget_gone, copy_retarget_gone),
+                (
+                    "the opponent's Commandeer's retarget and its crime replaced by unrelated rows",
+                    parent_unchanged,
+                ),
+            ]);
+            restorations.extend([
+                (kept_next, copy_restacked_back),
+                (retarget_gone, copy_retarget_back),
+            ]);
+        }
     }
     let mut wrong = Vec::new();
     finished_verdicts_v1(&mut wrong, label, &finished, &edits);
@@ -35515,6 +35735,40 @@ fn flat_v9_round23g_eternal_commandeer_at_ritual_redirected_after_decree_targets
         R16aCounterV1::Decree,
         "R23g the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer aimed at \
          Dark Ritual with its crime, redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 24b of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
+/// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::KeptRedirected` (`r23_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24b_eternal_copy_keeps_retargeted_parent_aim_then_misdirected_after_sprite_targets_ritual(
+) {
+    r23_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::KeptRedirected,
+        "R24b the opponent's Sprite aimed at Dark Ritual, then its copy of its Commandeer kept \
+         the actor's countered Commandeer, its parent's changed aim, and the actor's \
+         Misdirection changed the copy's target to Shallow Grave",
+    );
+}
+
+/// Round 24b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24b_eternal_copy_keeps_retargeted_parent_aim_then_misdirected_after_decree_targets_ritual(
+) {
+    r23_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::KeptRedirected,
+        "R24b the opponent's cycled Decree aimed at Dark Ritual, then its copy of its Commandeer \
+         kept the actor's countered Commandeer, its parent's changed aim, and the actor's \
+         Misdirection changed the copy's target to Shallow Grave",
     );
 }
 
