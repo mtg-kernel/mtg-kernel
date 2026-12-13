@@ -2185,6 +2185,10 @@ pub(crate) fn absorbing_form_at_payment(
 /// surviving stack item, a spell or a recorded *other* ability cannot be
 /// that resolved ability. A different unrecorded ability may be ambiguous.
 fn possible_aegis_target(state: &GameState, item: StackItemId) -> bool {
+    use crate::drakuseth_damage_source_v76::JournalV76;
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent as Event;
+
     stack_item_in_bounds(state, item)
         && !state
             .engine
@@ -2192,20 +2196,66 @@ fn possible_aegis_target(state: &GameState, item: StackItemId) -> bool {
             .of_kinds_v2(&[
                 EventKindV1::PublishedCastIdentityV1,
                 EventKindV1::SpellCopyCreatedV1,
+                EventKindV1::StormCopiesCreatedV1,
+                EventKindV1::StormTriggerPlacedV1,
+                EventKindV1::StormCopyTargetsFinalizedV1,
                 EventKindV1::CopyEntryProvenanceV1,
                 EventKindV1::CopyProducerAbilityPublishedV1,
                 EventKindV1::BanishingPublishedV1,
+                EventKindV1::SourcePowerActivationCommittedV1,
+                EventKindV1::TemporaryControlResolutionV1,
+                EventKindV1::SowerRestrictionResolutionV1,
+                EventKindV1::FixedDamagePaidV3,
+                EventKindV1::EquipmentDamagePublishedV4,
+                EventKindV1::GorehornPublishedV1,
+                EventKindV1::RaidEntryPublishedV1,
+                EventKindV1::FrenziedGoblinPublishedV1,
+                EventKindV1::ZulAshurPublishedV1,
+                EventKindV1::DrakusethDamageSourceV76,
+                EventKindV1::EternalOwnedDrawV1,
             ])
             .any(|(_, event)| match event {
-                CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => *stack_item_id == item,
-                CommittedEvent::BanishingPublishedV1 { item: published } => {
-                    published.v4.stack_item_id == item
+                Event::PublishedCastIdentityV1 { .. }
+                | Event::StormCopiesCreatedV1 { .. }
+                | Event::StormTriggerPlacedV1 { .. }
+                | Event::StormCopyTargetsFinalizedV1 { .. }
+                | Event::CopyProducerAbilityPublishedV1 { .. }
+                | Event::CopyEntryProvenanceV1 { .. } => event_uses_stack_item(event, item, true),
+                Event::SpellCopyCreatedV1 { stack_item_id, .. } => *stack_item_id == item,
+                Event::BanishingPublishedV1 { item: published }
+                | Event::SourcePowerActivationCommittedV1 {
+                    item: published, ..
                 }
-                CommittedEvent::PublishedCastIdentityV1 { .. }
-                | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
-                | CommittedEvent::CopyEntryProvenanceV1 { .. } => {
-                    event_uses_stack_item(event, item, true)
+                | Event::TemporaryControlResolutionV1 {
+                    item: published, ..
                 }
+                | Event::SowerRestrictionResolutionV1 {
+                    item: published, ..
+                } => published.v4.stack_item_id == item,
+                Event::FixedDamagePaidV3 { payment } => payment.item.v4.stack_item_id == item,
+                Event::EquipmentDamagePublishedV4 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::GorehornPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::RaidEntryPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::FrenziedGoblinPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::ZulAshurPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::DrakusethDamageSourceV76 { journal } => matches!(
+                    journal.as_ref(), JournalV76::Published { item: published }
+                        if published.v4.stack_item_id == item
+                ),
+                Event::EternalOwnedDrawV1 { journal } => matches!(
+                    journal.as_ref(), JournalV1::MinscTarget(publication)
+                        if publication.stack_item_id() == item
+                ),
                 _ => false,
             })
 }
