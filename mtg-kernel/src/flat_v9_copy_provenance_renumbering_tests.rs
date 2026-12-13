@@ -42833,6 +42833,87 @@ fn flat_v9_round19ab_eternal_reconfiguring_the_receiver_keeps_the_earlier_borrow
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// There really was an equip. Saheeli subsequently changed the Equipment
+/// itself, so a record of that equip cannot establish a later borrow.
+fn detached_aegis_source_v1(equal: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let (model, printing) = if equal {
+        (
+            r12a_golem_v1(&mut game, actor, false),
+            "Boulderbranch Golem",
+        )
+    } else {
+        let model = put(&mut game, actor, "Myr Enforcer", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::C, 7)]);
+        cast_v1(&mut game, model, &[]);
+        settle_choosing_v1(&mut game, None);
+        (model, "Myr Enforcer")
+    };
+    let aegis = equip_borrowed_v1(&mut game, actor, host, printing);
+    let form = if equal { "Llanowar Elves" } else { "Sol Ring" };
+    let replacement = put(&mut game, actor, form, Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, aegis, replacement);
+    assert!(game.objects.get(aegis).v4.attached_to.is_none());
+    assert!(!crate::standard_cards_v1::active_aegis_copy(&game, host));
+    assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+        &game, host
+    ));
+    let mut copied = reanimated_v1(&game, actor, model).unwrap();
+    golem_recipient_v1(&copied, model, false);
+    check_other_donor_v1(&copied, model, host);
+
+    let turn = copied.turn;
+    run_until_v1(
+        &mut copied,
+        |s, d| s.turn > turn && s.active_player == actor && s.step == Step::Main1 && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert!(copied.objects.get(aegis).v4.attached_to.is_none());
+    check_other_donor_v1(&copied, model, host);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    check_other_donor_v1(&copied, model, host);
+}
+
+#[test]
+fn flat_v9_round19am_eternal_saheeli_detaches_the_source_of_a_full_golem() {
+    detached_aegis_source_v1(true);
+}
+
+#[test]
+fn flat_v9_round19am_eternal_saheeli_detaches_the_source_of_an_enforcer() {
+    detached_aegis_source_v1(false);
+}
+
+#[test]
+fn flat_v9_round19am_eternal_an_attachment_or_later_change_keeps_the_borrow() {
+    let actor = PlayerId::P0;
+    for form in ["Lion Sash", "Lightning Greaves", "Llanowar Elves"] {
+        let mut game = ready_v1(actor);
+        let host = r12a_golem_v1(&mut game, actor, true);
+        let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+        let replacement = put(&mut game, actor, form, Zone::Battlefield);
+        let mut copied = if form == "Llanowar Elves" {
+            let mut state = reanimated_v1(&game, actor, host).unwrap();
+            cover_with_model_v1(&mut state, actor, aegis, replacement);
+            assert!(state.objects.get(aegis).v4.attached_to.is_none());
+            state
+        } else {
+            cover_with_model_v1(&mut game, actor, aegis, replacement);
+            assert_eq!(
+                game.objects.get(aegis).v4.attached_to,
+                Some(live_link_v1(&game, host))
+            );
+            reanimated_v1(&game, actor, host).unwrap()
+        };
+        golem_recipient_v1(&copied, host, false);
+        assert_relabeled_game_holds_v1(form, actor, &copied);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        assert_relabeled_game_holds_v1(form, actor, &copied);
+    }
+}
+
 #[test]
 fn flat_v9_round19ac_eternal_aegis_record_for_the_full_size_golem() {
     aegis_exile_evidence_v1("Boulderbranch Golem");
