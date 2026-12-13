@@ -3561,6 +3561,119 @@ fn an_aegis_with_a_golem_in_exile_needs_an_earlier_equip_target() {
     refuse_substituted_model(&state, host);
 }
 
+fn shock_host(state: &mut GameState, host: ObjectId) {
+    let shock = put(state, P0, "Shock", Zone::Hand);
+    pool(state, P0, &[ManaColor::R], 0);
+    cast(state, shock, &[Target::Object(host)]);
+    settled(state);
+    assert_eq!(state.objects.get(host).damage, 2);
+}
+
+#[test]
+fn a_spell_targeting_the_prototype_cannot_date_a_later_equip_before_entry() {
+    for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
+        let (mut state, host) = prototyped_golem();
+        let model = put(&mut state, P0, printing, Zone::Battlefield);
+        let donor = put(&mut state, P1, printing, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, donor);
+        shock_host(&mut state, host);
+        let copy = reanimated_metamorph_copying(&mut state, model);
+        assert_form(&state, copy, printing, true, "at entry");
+        equip(&mut state, aegis, host);
+        disenchant(&mut state, aegis);
+        assert_prototyped_golem(&state, host, "after the late equip");
+        refuse_substituted_model(&state, host);
+    }
+}
+
+#[test]
+fn an_expired_saheeli_copy_and_a_spell_cannot_stand_in_for_equip() {
+    let (mut state, host) = prototyped_golem();
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let saheeli = cast_saheeli(&mut state);
+    let donor = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, donor);
+    // This target has a matching Saheeli application. The Golem's
+    // printing is now in its copy history even though it never wore Aegis.
+    copy_angler(&mut state, saheeli, host, angler);
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    assert_prototyped_golem(&state, host, "after Saheeli");
+    shock_host(&mut state, host);
+    let model = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let copy = reanimated_metamorph_copying(&mut state, model);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
+    assert_eq!(equipped_creature(&state, aegis), None);
+    refuse_substituted_model(&state, host);
+    disenchant(&mut state, aegis);
+    refuse_substituted_model(&state, host);
+}
+
+#[test]
+fn a_golem_returned_by_banishing_light_cannot_explain_an_aegis_copy() {
+    let (mut state, host) = prototyped_golem();
+    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, enforcer);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let light = put(&mut state, P0, "Banishing Light", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 2);
+    cast(&mut state, light, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(&mut state, Target::Object(golem));
+    settled(&mut state);
+    assert_eq!(zone(&state, golem), Zone::Exile);
+    equip_aegis(&mut state, aegis, host, enforcer);
+    let model = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let copy = reanimated_metamorph_copying(&mut state, model);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
+    disenchant(&mut state, light);
+    assert_eq!(zone(&state, golem), Zone::Battlefield);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after both exiles ended");
+    refuse_substituted_model(&state, host);
+}
+
+#[test]
+fn an_aegis_already_moved_off_the_prototype_cannot_supply_the_model() {
+    let (mut state, host) = prototyped_golem();
+    let donor = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let other = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, donor);
+    equip(&mut state, aegis, host);
+    equip(&mut state, aegis, other);
+    assert_prototyped_golem(&state, host, "before entry");
+    let model = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let copy = reanimated_metamorph_copying(&mut state, model);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
+    assert!(
+        state.objects.get(aegis).v4.layer_timestamp.unwrap()
+            < state.objects.get(copy).v4.layer_timestamp.unwrap()
+    );
+    refuse_substituted_model(&state, host);
+}
+
+#[test]
+fn an_earlier_spell_does_not_obscure_the_actual_equip() {
+    let (mut state, host) = prototyped_golem();
+    let donor = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, donor);
+    shock_host(&mut state, host);
+    equip_aegis(&mut state, aegis, host, donor);
+    let copy = reanimated_metamorph_copying(&mut state, host);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the Aegis left");
+    assert_form(
+        &resume_copy_game(&state),
+        copy,
+        "Myr Enforcer",
+        true,
+        "after reload",
+    );
+}
+
 #[test]
 fn reanimated_metamorph_copies_an_uncovered_prototype_only_from_the_prototyped_golem() {
     let (mut state, host) = prototyped_golem();
@@ -3602,11 +3715,7 @@ fn karn_takes_the_card_then_shock_targets_the_host(
     assert!(state.players[P1.index()].hand.contains(&card));
 
     to_next_main(state, P0);
-    let shock = put(state, P0, "Shock", Zone::Hand);
-    pool(state, P0, &[ManaColor::R], 0);
-    cast(state, shock, &[Target::Object(host)]);
-    settled(state);
-    assert_eq!(state.objects.get(host).damage, 2);
+    shock_host(state, host);
 }
 
 #[test]
