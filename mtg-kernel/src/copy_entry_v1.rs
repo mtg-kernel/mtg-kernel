@@ -6222,6 +6222,138 @@ fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> b
     })
 }
 
+/// Outside owner ordering a transfer can leave only the targeting rows.
+/// Require the right incarnation, a possible source and, for the exchange,
+/// the other target on the same ability. A single Oko target is not -5.
+fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::cast_identity_v1::PublicIdentityV1;
+    let history = &state.engine.event_history;
+    let start = history[..at]
+        .iter()
+        .rposition(is_step_boundary)
+        .map_or(0, |i| i + 1);
+    history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .any(|(i, row)| {
+            let CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item: id,
+                targeting_controller,
+            } = row
+            else {
+                return false;
+            };
+            if i < start
+                || *target != host.object
+                || *target_zone_change_count != host.zone_change_count
+            {
+                return false;
+            }
+            if let Some(receipt) = history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .find_map(|(_, row)| match row {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == *id =>
+                    {
+                        Some(receipt)
+                    }
+                    _ => None,
+                })
+            {
+                if crate::eternal_vintage_e7b_v1::read_state(state).is_some_and(|data| {
+                    data.dack_emblems
+                        .iter()
+                        .any(|(owner, _)| owner == targeting_controller)
+                }) {
+                    return true;
+                }
+                return matches!(receipt.public_identity, PublicIdentityV1::Known { card_def }
+                if CARD_DEFS.get(usize::from(card_def)).is_some_and(|def|
+                    matches!(def.name, "Dominate" | "Blue Sun's Twilight")));
+            }
+            let paired = history.of_kinds_v2(&[EventKindV1::Targeted]).any(|(_, row)| {
+            matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
+                if *targeting_stack_item == *id && *other != host.object)
+        });
+            (paired
+                && any_permanent_named_on_battlefield_at(
+                    state,
+                    "Oko, Thief of Crowns",
+                    Some(host.object),
+                    i,
+                ))
+                || ["Dack Fayden", "Thieving Skydiver", "Legacy's Allure"]
+                    .iter()
+                    .any(|name| any_object_named_on_battlefield_prior_to(state, name, i))
+        })
+}
+
+/// Under owner ordering, control gains are exhaustive and never redundant.
+/// In a two-player game the next gain therefore also binds the earlier seat.
+/// Otherwise use a later observation only across an interval without a
+/// possible transfer. Temporary control has its own exact installation.
+fn bloodletter_controller_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<PlayerId> {
+    let history = &state.engine.event_history;
+    if crate::graveyard_order_v1::enabled(state) {
+        let mut previous = None;
+        for (i, row) in history.of_kinds_v2(&[EventKindV1::OrderedGraveyardControlGainedV1]) {
+            if let CommittedEvent::OrderedGraveyardControlGainedV1 {
+                permanent,
+                controller,
+            } = row
+            {
+                if *permanent == host {
+                    if i > at {
+                        return previous.or(Some(controller.opponent()));
+                    }
+                    previous = Some(*controller);
+                }
+            }
+        }
+        if previous.is_some() {
+            return previous;
+        }
+    } else if bloodletter_transfer_possible_v1(state, host, at) {
+        return None;
+    }
+    use crate::effect::temporary_control_v1::authority::InstallationV1;
+    let temporary = |installation: &InstallationV1| {
+        matches!(installation.target, crate::state::StackTargetContractV4::Object {
+            object, zone_change_count, .. } if object == host.object
+                && zone_change_count == host.zone_change_count)
+    };
+    for row in &history[at + 1..] {
+        match row {
+            CommittedEvent::TemporaryControlInstalledV1 { installation }
+                if temporary(installation) =>
+            {
+                return Some(installation.previous_controller)
+            }
+            CommittedEvent::TemporaryControlExpiredV1 {
+                installation_history_index,
+                ..
+            } => {
+                if let Some(CommittedEvent::TemporaryControlInstalledV1 { installation }) =
+                    history.get(*installation_history_index)
+                {
+                    if temporary(installation) {
+                        return Some(installation.controller);
+                    }
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                controller_before,
+                ..
+            } if *object == host.object => return Some(*controller_before),
+            _ => {}
+        }
+    }
+    let live = state.objects.get(host.object);
+    (live.zone_change_count == host.zone_change_count).then_some(live.controller)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6252,41 +6384,28 @@ fn replaced_loss_matches_v1(
     });
     let mut required = amount;
     let mut ambiguous = 0;
-    for (object, live) in state.objects.iter() {
+    for (object, _) in state.objects.iter() {
         if !object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at) {
             continue;
         }
         let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
             return false;
         };
-        let controller = history[at + 1..]
-            .iter()
-            .find_map(|row| match row {
-                CommittedEvent::ZoneChange {
-                    object: moved,
-                    controller_before,
-                    ..
-                } if *moved == object => Some(*controller_before),
-                _ => None,
-            })
-            .or_else(|| {
-                (live.zone == Zone::Battlefield && live.zone_change_count == generation)
-                    .then_some(live.controller)
-            });
-        if controller != Some(active) {
-            continue;
-        }
         let host = ObjectLinkV4 {
             object,
             zone_change_count: generation,
         };
+        let controller = bloodletter_controller_v1(state, host, at);
+        if controller == Some(player) {
+            continue;
+        }
         if bloodletter_aura_at_v1(state, host, at) {
             continue;
         }
         match bloodletter_elk_window_v1(state, host, at, entered) {
             Some(true) => {}
-            None => ambiguous += 1,
-            Some(false) => required = required.saturating_mul(2),
+            Some(false) if controller == Some(active) => required = required.saturating_mul(2),
+            _ => ambiguous += 1,
         }
     }
     (0..=ambiguous).any(|_| {
