@@ -16808,8 +16808,9 @@ enum R23PlayV1 {
     /// resolving copy (`engine::copy_resolving_spell_for_v1`), the new copy
     /// aimed at its second Mind Stone with the first copy's origin, which
     /// records the other player while Chain of Vapor, still on the stack, is
-    /// the remover's. That copy resolves, the chain ending with no land left,
-    /// and then Chain of Vapor under the remover.
+    /// the remover's. That copy resolves, and then Chain of Vapor under the
+    /// remover, the other player declining each further sacrifice by the
+    /// first answer, though it still has Creeping Tar Pit.
     ChainContinuedTakenRoot,
     /// Round 28b (finding 2): the remover's Commandeer aimed at the other
     /// player's Dark Ritual, with its crime. The other player's Commandeer
@@ -23335,8 +23336,9 @@ fn r23_copy_v1(
 ///   offered its target again keeping the first Mind Stone. Then the other
 ///   player's Forest; the copy resolves, returning Lutri, and the other
 ///   player sacrifices the Forest and aims the chain's copy at the second
-///   Mind Stone. That copy and then Chain of Vapor resolve, the chain
-///   declined with no land left.
+///   Mind Stone. That copy and then Chain of Vapor resolve, each further
+///   sacrifice declined by the first answer, though the other player still
+///   has Creeping Tar Pit.
 /// - Ritual Commandeer retaken (round 28b, finding 2): at `remover`'s
 ///   priority with `grave` on top, its Commandeer aimed at Dark Ritual; at
 ///   the other player's, its Commandeer aimed at that one, which resolves
