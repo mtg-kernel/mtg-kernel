@@ -8843,9 +8843,18 @@ fn completed_counter_responses_v1(
     // completed answers to its trigger) or, round 18b (rulings 1902-1909),
     // by its controller's resolving return spell. Every response to that
     // counter is cast after the target row too, so this scan has already
-    // seen them finish; no proof or scan is re-entered.
+    // seen them finish; no proof or scan is re-entered. Round 38 of PR #1173
+    // (rulings 3594-3620): with none open, or a spell copy created after the
+    // target row, above the waiting counter, that removed exactly that
+    // incarnation and ceased before the counter's own departure at `at`
+    // (`copy_removed_v1`), not merely before a later return, its exact cast
+    // and departure still read (`lower_departure_v1`). This window only:
+    // the responding Aura's (`completed_spells_between_v1`) is unchanged.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, copies, targeted, i, spell, responding)
+            || (!responding
+                && lower_departure_v1(state, targeted, i, spell).is_some()
+                && copy_removed_v1(state, targeted, (i, at), spell))
     };
     // Every outstanding response has its own cast identity and generation.
     let mut responses = Vec::new();
