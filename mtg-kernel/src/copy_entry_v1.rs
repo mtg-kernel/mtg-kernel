@@ -13422,18 +13422,21 @@ fn top_open_aim_v1(
         // above the trigger then, and cannot be what resolved here.
         Some((_, copy, identity, _)) if !gone(at + 1..entry, copy, identity) => return Some(false),
         Some((_, _, identity, printing)) => (identity, Some(printing)),
-        None => match history.get(cast_at?)? {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => (
+        None => {
+            let cast_at = cast_at?;
+            // A bare cast has no identity to read.
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast_at)? else {
+                return None;
+            };
+            (
                 receipt.stack_item_id,
                 state.objects.try_get(receipt.spell).and_then(|live| {
                     crate::cast_identity_v1::checked_printing(state, cast_at, receipt, live.owner)
                         .ok()
                         .flatten()
                 }),
-            ),
-            // A bare cast has no identity to read.
-            _ => return None,
-        },
+            )
+        }
     };
     let rows: Vec<(ObjectId, u32)> = history[entered + 1..at]
         .iter()
