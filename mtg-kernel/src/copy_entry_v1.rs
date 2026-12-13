@@ -6973,10 +6973,10 @@ fn sprite_cast_entry_v1(
 /// engine logs the target rows and the crime under the item's controller,
 /// then the publication. That first publication's controller, and the
 /// player of any crime naming that identity between, must be the row's
-/// controller. A row after a publication of its identity is a retarget or
-/// republication, whose controller can lawfully differ from the first, and
-/// one with no publication is an ability's (`counter_trigger_identity_v1`);
-/// neither is read here. Identities are compared for equality only.
+/// controller. After publication, a retarget can have another controller,
+/// but only while that spell remains on the stack. The announcement's
+/// own crime still names the targeting player. An ability can have no
+/// cast publication. Identities are compared for equality only.
 fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> Option<u32> {
     let history = &state.engine.event_history;
     let (cast_at, receipt) = history
@@ -7016,7 +7016,7 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
                 CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.stack_item_id == identity =>
                 {
-                    Some((position, receipt.controller))
+                    Some((position, receipt))
                 }
                 _ => None,
             });
@@ -7024,7 +7024,20 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
             // Control can change before a retarget. The writer logs that
             // announcement's object targets together, followed by its crime
             // if any. Do not borrow a later announcement's controller.
-            Some((published, _)) if published < i => {
+            Some((published, cast)) if published < i => {
+                if history[published + 1..i].iter().any(|row| match row {
+                    CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        ..
+                    } => *object == cast.spell,
+                    CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                        *stack_item_id == identity
+                    }
+                    _ => false,
+                }) {
+                    return false;
+                }
                 for event in &history[i + 1..at] {
                     match event {
                         CommittedEvent::Targeted {
@@ -7042,8 +7055,8 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
             }
             // Its initial announcement: the spell's first publication and
             // any crime of that targeting between name the row's controller.
-            Some((published, caster)) => {
-                caster == controller
+            Some((published, cast)) => {
+                cast.controller == controller
                     && history[i + 1..published].iter().all(|event| match event {
                         CommittedEvent::CrimeCommitted {
                             player,
