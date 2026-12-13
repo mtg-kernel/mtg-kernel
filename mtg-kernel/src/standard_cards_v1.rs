@@ -3506,7 +3506,17 @@ pub(crate) fn trigger_matches(
         }
         StandardTriggerV1::AegisAttached => false, // captured by attach_object_exact
         StandardTriggerV1::ControllerPrecombatMain => {
-            matches!(events[index],CommittedEvent::BeginningPrecombatMainV1{active_player} if active_player == state.objects.get(source).controller)
+            // StandardV1 also handles departures, so its caller skips the
+            // usual zone, face and ability checks. Both precombat triggers
+            // belong to a permanent's front face on the battlefield.
+            let live = state.objects.get(source);
+            matches!(
+                events[index],
+                CommittedEvent::BeginningPrecombatMainV1 { active_player }
+                    if active_player == live.controller
+            ) && live.zone == Zone::Battlefield
+                && live.v4.face_index == 0
+                && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
         }
         StandardTriggerV1::CastArtifactOrCreatureUsingSourceMana => {
             let CommittedEvent::SpellCast { spell, controller } = events[index] else {
@@ -6338,19 +6348,16 @@ pub(crate) fn aegis_copies_beneath_saheeli(
     })
 }
 
-/// Recover a card borrowed before its return and subsequent copy effects.
-/// Only the Aegis proof uses this fallback. A copy made as the card entered
-/// has its own saved printing, handled by archived_copy_printing.
+/// A card lent by an Aegis can return and acquire several more copies.
+/// For that earlier loan alone, recover its printing when the oldest saved
+/// form agrees with the first definition recorded on the new incarnation.
+/// Copies made as the card entered have their own physical printing and
+/// must pass `archived_copy_printing` instead.
 pub(crate) fn stacked_printing_after_exile(
     state: &GameState,
-    object: ObjectId,
+    host: crate::state::ObjectLinkV4,
     exile_generation: u32,
 ) -> Option<u16> {
-    let live = state.objects.try_get(object)?;
-    let host = crate::state::ObjectLinkV4 {
-        object,
-        zone_change_count: live.zone_change_count,
-    };
     let eternal = state.eternal_v1.as_ref()?;
     if host.zone_change_count <= exile_generation
         || !crate::state::battlefield_incarnation_holds(state, host)
@@ -6363,8 +6370,9 @@ pub(crate) fn stacked_printing_after_exile(
     {
         return None;
     }
-    let mut permanent = eternal.e7a.copies.iter().filter(|copy| copy.host == host);
-    let mut temporary = eternal
+
+    let mut kept = eternal.e7a.copies.iter().filter(|copy| copy.host == host);
+    let mut saheeli = eternal
         .c8b
         .saheeli_copies
         .iter()
@@ -6374,23 +6382,22 @@ pub(crate) fn stacked_printing_after_exile(
         .absorbing_copies
         .iter()
         .filter(|copy| copy.host == host);
-    let (kept, saheeli, man) = (permanent.next(), temporary.next(), absorbing.next());
-    let n = temporary_copy_count(state, host);
-    if permanent.next().is_some()
-        || temporary.next().is_some()
+    let (ability, temporary, man) = (kept.next(), saheeli.next(), absorbing.next());
+    let count = temporary_copy_count(state, host);
+    if kept.next().is_some()
+        || saheeli.next().is_some()
         || absorbing.next().is_some()
-        || n + usize::from(kept.is_some()) + usize::from(man.is_some()) < 2
-        || kept.is_some_and(|copy| copy.temporaries_beneath_v1 > n)
+        || count + usize::from(ability.is_some()) + usize::from(man.is_some()) < 2
+        || ability.is_some_and(|copy| copy.temporaries_beneath_v1 > count)
     {
         return None;
     }
 
-    // Each writer records the host's previous definition before its model.
-    // Require the oldest definition and the bottom saved form to agree.
-    let first = find_had_card_def(state, object, host.zone_change_count, Some)?;
-    let bottom = if let Some(copy) = kept.filter(|copy| copy.temporaries_beneath_v1 == 0) {
+    let first = find_had_card_def(state, host.object, host.zone_change_count, Some)?;
+    let bottom = if let Some(copy) = ability.filter(|copy| copy.temporaries_beneath_v1 == 0) {
         copy.card_def
-    } else if let Some(copy) = saheeli.filter(|_| aegis_copies_beneath_saheeli(state, host) == 0) {
+    } else if let Some(copy) = temporary.filter(|_| aegis_copies_beneath_saheeli(state, host) == 0)
+    {
         copy.card_def
     } else {
         state
@@ -6398,12 +6405,12 @@ pub(crate) fn stacked_printing_after_exile(
             .as_ref()?
             .aegis_copies
             .iter()
-            .find(|copy| copy.host == (object, host.zone_change_count))?
+            .find(|copy| copy.host == (host.object, host.zone_change_count))?
             .card_def
     };
-    // The earlier layout has no order bit for Absorbing Man. It can be
-    // underneath this stack too, but cannot change the first definition.
-    (bottom == first || man.is_some_and(|copy| copy.orig_card_def == first)).then_some(first)
+    // This layout has no order flag for Absorbing Man. If his copy came
+    // first, its original definition must still match the first one recorded.
+    (first == bottom || man.is_some_and(|copy| copy.orig_card_def == first)).then_some(first)
 }
 
 /// The last marked Aegis on this incarnation is closest to Saheeli

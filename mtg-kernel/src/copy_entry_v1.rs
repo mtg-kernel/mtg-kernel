@@ -2924,7 +2924,14 @@ fn aegis_borrow_at_v1(
         };
         if card.v4.is_token
             || physical_printing_v1(state, *object).or_else(|| {
-                crate::standard_cards_v1::stacked_printing_after_exile(state, *object, generation)
+                crate::standard_cards_v1::stacked_printing_after_exile(
+                    state,
+                    ObjectLinkV4 {
+                        object: *object,
+                        zone_change_count: card.zone_change_count,
+                    },
+                    generation,
+                )
             }) != Some(borrowed)
         {
             return false;
