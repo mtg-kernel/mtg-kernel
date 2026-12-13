@@ -29941,6 +29941,15 @@ fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> Obj
 
 #[test]
 fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
+    physical_donor_prototype_v1(false);
+}
+
+#[test]
+fn flat_v9_round18f_eternal_phased_physical_donor_keeps_prototype() {
+    physical_donor_prototype_v1(true);
+}
+
+fn physical_donor_prototype_v1(phase: bool) {
     let actor = PlayerId::P0;
     let mut wrong = Vec::new();
     for prototype in [false, true] {
@@ -29950,7 +29959,13 @@ fn flat_v9_round17f_eternal_saheeli_saves_a_physical_donors_prototype() {
         let mut game = reanimated_v1(&base, actor, donor).expect("copy the physical Golem");
         golem_recipient_v1(&game, donor, prototype);
         cover_with_stone_v1(&mut game, actor, donor);
-        let label = format!("R17f covered physical donor prototype={prototype}");
+        let round = if phase {
+            phase_token_with_charm_v1(&mut game, actor, donor);
+            "R18f"
+        } else {
+            "R17f"
+        };
+        let label = format!("{round} covered physical donor prototype={prototype}");
         verdict_v1(&mut wrong, &label, &game, false);
         let pf = &mut game.eternal_v1.as_mut().unwrap().pf2c;
         let saved = pf.saheeli_prev_prototyped.clone();
