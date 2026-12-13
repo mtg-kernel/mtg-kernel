@@ -45803,6 +45803,101 @@ fn flat_v9_round19az_eternal_a_destroyed_binding_has_no_sacrifice_payment() {
     channel_before_swords_v1(true);
 }
 
+/// The same Iceberg can leave to pay its own ability or to bargain.
+fn iceberg_before_swords_v1(bargain: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
+    let ballista = ballista_for_response_v1(&mut game);
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Battlefield,
+    );
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
+    let iceberg = put(&mut game, actor, "Aang's Iceberg", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+    cast_v1(&mut game, iceberg, &[]);
+    settle_choosing_v1(&mut game, Some(aegis));
+    assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
+    let start = game.engine.event_history.len();
+    let lower = if bargain {
+        let spell = put(&mut game, actor, "Beseech the Mirror", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        cast_v1(&mut game, spell, &[]);
+        Some(spell)
+    } else {
+        add_mana_v1(&mut game, actor, &[(ManaColor::C, 3)]);
+        activate_v1(&mut game, iceberg, 0, &[]);
+        None
+    };
+    let declined = std::cell::Cell::new(false);
+    run_until_v1(
+        &mut game,
+        |s, d| {
+            declined.get()
+                && match lower {
+                    None => idle_v1(s, d),
+                    Some(spell) => {
+                        matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                            && s.stack.len() == 1
+                            && s.stack[0].source == spell
+                    }
+                }
+        },
+        |s, d| match d {
+            Decision::ChooseEffectOption { source, .. }
+                if Some(*source) == lower && s.objects.get(iceberg).zone == Zone::Battlefield =>
+            {
+                Some(Action::ChooseEffectOption(1))
+            }
+            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&iceberg) => {
+                Some(Action::ChooseCostTarget(iceberg))
+            }
+            Decision::ChooseTargets {
+                spell,
+                can_finish: true,
+                ..
+            } if *spell == aegis => {
+                assert!(!declined.replace(true));
+                Some(Action::FinishEffectSelection)
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(iceberg).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(aegis).zone, Zone::Battlefield);
+    assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+    let mut rows = game.engine.event_history[start..].iter();
+    assert!(rows.any(|row| matches!(row, CommittedEvent::Sacrificed {
+        object, controller_before, .. } if *object == iceberg && *controller_before == actor)));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, from: Zone::Battlefield, to: Zone::Graveyard, .. } if *object == iceberg)));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, from: Zone::Exile, to: Zone::Battlefield, .. } if *object == aegis)));
+    if let Some(spell) = lower {
+        assert!(rows.any(
+            |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+            if receipt.spell == spell && receipt.origin_zone == Zone::Hand)
+        ));
+    } else {
+        assert!(!rows.any(|row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. })));
+    }
+    exile_above_empty_aegis_v1(&mut game, card, ballista, lower, actor);
+    empty_aegis_capture_v1(&mut game, host, model, aegis, card);
+}
+
+#[test]
+fn flat_v9_round19bf_eternal_iceberg_sacrifice_cannot_pay_for_swords() {
+    iceberg_before_swords_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bg_eternal_beseech_payment_cannot_defer_swords_from_hand() {
+    iceberg_before_swords_v1(true);
+}
+
 #[derive(Clone, Copy)]
 enum SwordsAimV1 {
     Wrenn,
