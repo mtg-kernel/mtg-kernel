@@ -11354,7 +11354,6 @@ fn flat_v9_round9b_eternal_reflection_after_giver() {
 
 /// Lightning Bolt from `actor` at `target`, resolved; `target` must have
 /// left the battlefield.
-#[cfg(feature = "popular-202612-fixtures")]
 fn r9b_bolted_v1(state: &mut GameState, actor: PlayerId, target: ObjectId) -> Result<(), String> {
     let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
     add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
