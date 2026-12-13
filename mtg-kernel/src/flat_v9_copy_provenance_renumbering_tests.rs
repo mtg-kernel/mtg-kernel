@@ -27615,6 +27615,16 @@ fn flat_v9_round14c_eternal_parked_token_prototype() {
 /// it installed on entry, including under a temporary Saheeli copy.
 #[test]
 fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
+    metamorph_prototype_markers_v1(true);
+}
+
+/// The same saved marker controls cleanup even if the recipient never phases.
+#[test]
+fn flat_v9_round16c_eternal_battlefield_metamorph_prototype() {
+    metamorph_prototype_markers_v1(false);
+}
+
+fn metamorph_prototype_markers_v1(phase: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
@@ -27661,10 +27671,19 @@ fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
                 saheeli_copy_v1(&mut game, saheeli, recipient, model);
                 assert!(!is_prototyped_permanent(&game, recipient));
             }
-            phase_token_with_charm_v1(&mut game, actor, recipient);
+            let label = if phase {
+                phase_token_with_charm_v1(&mut game, actor, recipient);
+                assert!(!is_prototyped_permanent(&game, recipient));
+                format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}")
+            } else {
+                assert_eq!(game.objects.get(recipient).zone, Zone::Battlefield);
+                assert_eq!(
+                    is_prototyped_permanent(&game, recipient),
+                    prototype && !overlay
+                );
+                format!("R16c battlefield Metamorph prototype={prototype}, Saheeli={overlay}")
+            };
             assert!(crate::state::battlefield_incarnation_holds(&game, link));
-            assert!(!is_prototyped_permanent(&game, recipient));
-            let label = format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}");
             verdict_v1(&mut wrong, &label, &game, false);
             let mut altered = game.clone();
             let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
