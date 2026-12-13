@@ -185,8 +185,8 @@ impl std::hash::Hash for CopyRecordV1 {
         self.color_mask.hash(h);
         self.subtype_ids.hash(h);
         self.face_index.hash(h);
-        // Neither adds input while unset, so a copy that never shared its
-        // host with an Aegis or Saheeli copy hashes as before.
+        // Preserve the original hash when no temporary copy lies beneath
+        // this copy and the saved printing already implies its ability.
         if self.temporaries_beneath_v1 != 0 {
             "temporaries-beneath/v1".hash(h);
             self.temporaries_beneath_v1.hash(h);
