@@ -34934,6 +34934,540 @@ fn flat_v9_round37_eternal_lutri_copied_counterspell_removes_ritual_below_waitin
     );
 }
 
+/// Round 38 of PR #1173 (rulings 3594-3620): the round 13d Reanimate game
+/// (`reanimate_above_sprite_v1`) with the earlier spell removed by a copy of
+/// `actor`'s own Counterspell. Teferi, Time Raveler's +1 lets `actor` cast
+/// Reanimate as though it had flash.
+/// - Round 38a (`nested` false): `actor` casts the earlier spell (the
+///   prepared Ancestral Recall when `prepared`, otherwise Dark Ritual), then
+///   Counterspell aimed at it, then Reanimate aimed at the other player's
+///   Dryad Arbor. With Reanimate waiting on top, `actor` casts Lutri, the
+///   Spellchaser, paid with mana. Lutri's trigger aims at the Counterspell
+///   and the copy keeps the earlier spell (`r23_copy_v1`); the copy removes
+///   it and ceases. No Spellstutter Sprite or Decree of Silence is involved.
+/// - Round 38b (`nested`): `actor` casts Brainstorm, then Counterspell aimed
+///   at it, then Dark Ritual, then Reanimate. `actor`'s own Spellstutter
+///   Sprite's trigger aims at Dark Ritual (`sprite_answered_v1`). While it
+///   waits on top, the Lutri copy keeps Brainstorm, removes it and ceases,
+///   and only then does the trigger counter Dark Ritual.
+///
+/// Either way Reanimate then returns the Arbor under `actor`, whose landfall
+/// makes the paid copy of the Elves, and the original Counterspell finds its
+/// target gone. `actor`'s Lightning Bolt kills the Arbor, which goes to its
+/// owner's graveyard. Returns the game, or why there is none, the Arbor and
+/// Reanimate.
+fn r38_reanimate_copied_counter_v1(
+    actor: PlayerId,
+    prepared: bool,
+    nested: bool,
+) -> (Result<GameState, String>, [ObjectId; 2]) {
+    assert!(!(prepared && nested), "round 38b keeps Dark Ritual");
+    let opponent = actor.opponent();
+    let mut state = ready_v1(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+    let arbor = put(&mut state, opponent, "Dryad Arbor", Zone::Graveyard);
+    let teferi = put(&mut state, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, teferi, 4);
+    let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+    let lutri = put(&mut state, actor, "Lutri, the Spellchaser", Zone::Hand);
+    let emeritus = prepared.then(|| put(&mut state, actor, "Emeritus of Ideation", Zone::Hand));
+    let played = continued_v1(&state, |state| {
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+        act_v1(state, Action::CastSpell(nantuko));
+        assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+        act_v1(state, Action::ChooseSpellMode(1));
+        settle_choosing_v1(state, Some(elves));
+        // Teferi's +1: sorceries as though they had flash until the next turn.
+        activate_v1(state, teferi, 0, &[]);
+        settle_choosing_v1(state, None);
+        if !crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(state, actor) {
+            return Err("setup: Teferi's +1 gave no sorcery flash".into());
+        }
+        // `actor`'s Counterspell, paid with mana, aimed at `victim`.
+        let counter = |state: &mut GameState, victim: ObjectId| {
+            let counterspell = put(state, actor, "Counterspell", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 2)]);
+            cast_v1(state, counterspell, &[Target::Object(victim)]);
+            counterspell
+        };
+        // Round 38b: Brainstorm, and the Counterspell aimed at it, below.
+        let lower = nested.then(|| {
+            let brainstorm = put(state, actor, "Brainstorm", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+            cast_v1(state, brainstorm, &[]);
+            (brainstorm, counter(state, brainstorm))
+        });
+        let below = match emeritus {
+            Some(emeritus) => {
+                add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+                cast_v1(state, emeritus, &[]);
+                settle_choosing_v1(state, None);
+                let Some(copy) = state
+                    .exile
+                    .iter()
+                    .copied()
+                    .find(|&id| state.objects.get(id).name == "Ancestral Recall")
+                else {
+                    return Err("setup: Emeritus of Ideation entered unprepared".into());
+                };
+                add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+                cast_v1(state, copy, &[Target::Player(actor)]);
+                copy
+            }
+            None => {
+                let ritual = put(state, actor, "Dark Ritual", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+                cast_v1(state, ritual, &[]);
+                ritual
+            }
+        };
+        let (victim, counterspell) = match lower {
+            Some(pair) => pair,
+            None => (below, counter(state, below)),
+        };
+        let on_top = |state: &GameState, source: ObjectId| {
+            state.stack.last().is_some_and(|item| item.source == source)
+        };
+        let top = if nested { below } else { counterspell };
+        run_until_v1(
+            state,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && on_top(state, top)
+            },
+            |_, _| None,
+        );
+        add_mana_v1(state, actor, &[(ManaColor::B, 1)]);
+        cast_v1(state, reanimate, &[Target::Object(arbor)]);
+        // Lutri, cast with its flash and paid with mana, copies the
+        // Counterspell keeping `victim`; plays on until `waits` holds again
+        // with `victim` gone from the stack.
+        let copied = |state: &mut GameState, waits: &dyn Fn(&GameState) -> bool| {
+            add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 1)]);
+            cast_v1(state, lutri, &[]);
+            r23_copy_v1(state, (lutri, counterspell, victim), |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && waits(state)
+                    && !state.stack.iter().any(|item| item.source == victim)
+            });
+        };
+        let reanimate_on_top = |state: &GameState| on_top(state, reanimate);
+        if nested {
+            let (_, offered) =
+                sprite_answered_v1(state, (actor, actor), reanimate_on_top, below, |state| {
+                    let trigger = state
+                        .stack
+                        .last()
+                        .expect("the Sprite's trigger")
+                        .v4
+                        .stack_item_id;
+                    copied(state, &|state: &GameState| {
+                        state
+                            .stack
+                            .last()
+                            .is_some_and(|item| item.v4.stack_item_id == trigger)
+                    });
+                });
+            if !offered.contains(&Target::Object(below)) {
+                return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
+            }
+        } else {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && reanimate_on_top(state)
+                },
+                |_, _| None,
+            );
+            copied(state, &reanimate_on_top);
+        }
+        add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Battlefield || live.controller != actor {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Reanimate",
+                live.zone, live.controller
+            ));
+        }
+        let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+        cast_v1(state, bolt, &[Target::Object(arbor)]);
+        settle_choosing_v1(state, None);
+        let live = state.objects.get(arbor);
+        if live.zone != Zone::Graveyard || live.controller != opponent {
+            return Err(format!(
+                "setup: the Arbor {:?} under {:?} after Lightning Bolt",
+                live.zone, live.controller
+            ));
+        }
+        Ok(())
+    });
+    (played, [arbor, reanimate])
+}
+
+/// Round 38: the return's rows in `game` (`r38_reanimate_copied_counter_v1`),
+/// by position:
+/// - Reanimate's published cast, then its `SpellCast` marker.
+/// - The Arbor's return from its owner's graveyard, its controller before
+///   the move the other player's.
+/// - Reanimate's one move, to the graveyard, after the return.
+/// - The Arbor's death under `actor`.
+///
+/// No life is lost. At the end the Arbor is in its owner's graveyard under
+/// that owner again, so the controller after its departure is not the one
+/// that returned it. Returns Reanimate's cast, the return, Reanimate's move
+/// and the death.
+fn r38_arbor_rows_v1(
+    game: &GameState,
+    actor: PlayerId,
+    [arbor, reanimate]: [ObjectId; 2],
+) -> [usize; 4] {
+    let opponent = actor.opponent();
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(game, id, 0..history.len());
+    let [entry, killed] = moves(arbor)[..] else {
+        panic!("the Arbor entered and died")
+    };
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    assert!(matches!(
+        history.get(killed),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Battlefield,
+            to: Zone::Graveyard,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let live = game.objects.get(arbor);
+    assert_eq!(
+        (live.zone, live.owner, live.controller),
+        (Zone::Graveyard, opponent, opponent)
+    );
+    let (cast, spell, ..) = r13d_cast_v1(game, actor, "Reanimate");
+    assert_eq!(spell, reanimate);
+    assert!(matches!(
+        history.get(cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == reanimate
+    ));
+    let [resolved] = moves(reanimate)[..] else {
+        panic!("Reanimate left the stack once")
+    };
+    assert!(matches!(
+        history.get(resolved),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    assert!(cast + 1 < entry && entry < resolved && resolved < killed);
+    assert!(!history
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::LifeLoss { .. })));
+    [cast, entry, resolved, killed]
+}
+
+/// Round 38: the rows of `actor`'s Lutri, the Spellchaser copying
+/// `counterspell` (aimed at in its stack incarnation `counter_generation`)
+/// with the copy keeping `victim` (its incarnation `generation`), by
+/// position:
+/// - Lutri's published cast after the row `after`, then its `SpellCast`
+///   marker, then its entry from the stack under `actor`.
+/// - Lutri's trigger's target row naming that Counterspell, by an identity
+///   that no cast has.
+/// - The copy's creation with the Counterspell as its parent.
+/// - The copy's own target row naming `victim`.
+/// - The copy's cessation, by its object and identity.
+///
+/// Returns Lutri's cast, its entry, the creation, the copy's target row and
+/// its cessation.
+fn r38_lutri_copy_rows_v1(
+    game: &GameState,
+    actor: PlayerId,
+    after: usize,
+    (counterspell, counter_generation): (ObjectId, u32),
+    (victim, generation): (ObjectId, u32),
+) -> [usize; 5] {
+    let history = &game.engine.event_history;
+    // The target row at `row`, naming the incarnation `generation` under
+    // `actor`: its identity.
+    let aim = |row: usize, generation: u32| match history.get(row) {
+        Some(CommittedEvent::Targeted {
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+            ..
+        }) if *target_zone_change_count == generation && *targeting_controller == actor => {
+            *targeting_stack_item
+        }
+        event => panic!("the target row at {row}: {event:?}"),
+    };
+    let (lutri_cast, lutri, lutri_identity, _) =
+        r13d_cast_v1(game, actor, "Lutri, the Spellchaser");
+    assert!(after < lutri_cast);
+    assert!(matches!(
+        history.get(lutri_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == lutri
+    ));
+    let [lutri_entry] = r9e_moves_v1(game, lutri, 0..history.len())[..] else {
+        panic!("Lutri entered once")
+    };
+    assert!(matches!(
+        history.get(lutri_entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == actor
+    ));
+    let lutri_aimed = targeted_after_v1(game, lutri_entry + 1, counterspell);
+    let trigger = aim(lutri_aimed, counter_generation);
+    assert!(
+        trigger != lutri_identity
+            && !(0..history.len()).any(|at| matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.stack_item_id == trigger
+            )),
+        "Lutri's trigger's identity {trigger:?}"
+    );
+    let made = (lutri_aimed + 1..history.len())
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCreatedV1 { origin, .. })
+                    if origin.parent == counterspell
+            )
+        })
+        .expect("Lutri's copy of the Counterspell");
+    let Some(CommittedEvent::SpellCopyCreatedV1 {
+        copy,
+        stack_item_id,
+        ..
+    }) = history.get(made)
+    else {
+        panic!("the copy's creation")
+    };
+    let (copy, identity) = (*copy, *stack_item_id);
+    let copy_aimed = targeted_row_v1(game, victim, identity);
+    assert_eq!(aim(copy_aimed, generation), identity);
+    let ceased = (made + 1..history.len())
+        .find(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: ceased, stack_item_id })
+                    if *ceased == copy && *stack_item_id == identity
+            )
+        })
+        .expect("the copy ceased");
+    assert!(lutri_cast + 1 < lutri_entry && lutri_entry < lutri_aimed && lutri_aimed < made);
+    assert!(made < copy_aimed && copy_aimed < ceased);
+    [lutri_cast, lutri_entry, made, copy_aimed, ceased]
+}
+
+/// Round 38a of PR #1173 (rulings 3594-3620): the facts and verdicts of
+/// `r38_reanimate_copied_counter_v1` without `nested`. Here
+/// `completed_responses_v1` reads the responses to the zero-value return,
+/// and no spell cast after Reanimate is still on the stack when the earlier
+/// spell leaves.
+///
+/// Facts, by history position: the earlier spell's cast; the Counterspell's
+/// target row naming its incarnation, before the Counterspell's own cast;
+/// Reanimate's cast; the Lutri copy's rows (`r38_lutri_copy_rows_v1`), with
+/// the earlier spell's departure (its card's one move to the graveyard, or
+/// the prepared copy's cessation by its cast identity) between the copy's
+/// target row and its cessation; then the return
+/// (`r38_arbor_rows_v1`), the Counterspell's departure after it, and one
+/// paid copy before the Arbor's death. The rows from Reanimate's marker to
+/// the return that cross are exactly Lutri's cast, marker and entry, and
+/// Ritual's departure.
+///
+/// Held: the genuine game. Refused, each undone again and then held:
+/// - the copy's target row moved after the earlier spell's departure;
+/// - that departure moved after the copy's cessation (a copy already gone);
+/// - the copy's cessation moved after the Arbor's entry (the copy still
+///   above Reanimate when it resolved).
+///
+/// Then the B21 rebuild.
+fn r38a_verdicts_v1(prepared: bool, label: &str) {
+    let actor = PlayerId::P0;
+    let (result, [arbor, reanimate]) = r38_reanimate_copied_counter_v1(actor, prepared, false);
+    let game =
+        result.expect("Lutri's copy removed the earlier spell, then Reanimate returned the Arbor");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [reanimate_cast, entry, _, killed] = r38_arbor_rows_v1(&game, actor, [arbor, reanimate]);
+    let below_name = if prepared {
+        "Ancestral Recall"
+    } else {
+        "Dark Ritual"
+    };
+    let (below_cast, below, below_identity, below_generation) =
+        r13d_cast_v1(&game, actor, below_name);
+    let (counter_cast, counterspell, counter_identity, counter_generation) =
+        r13d_cast_v1(&game, actor, "Counterspell");
+    let counter_aimed = targeted_row_v1(&game, below, counter_identity);
+    assert!(matches!(
+        history.get(counter_aimed),
+        Some(CommittedEvent::Targeted {
+            target_zone_change_count,
+            targeting_controller,
+            ..
+        }) if *target_zone_change_count == below_generation && *targeting_controller == actor
+    ));
+    assert!(below_cast < counter_aimed && counter_aimed < counter_cast);
+    assert!(counter_cast < reanimate_cast);
+    let [lutri_cast, lutri_entry, made, copy_aimed, ceased] = r38_lutri_copy_rows_v1(
+        &game,
+        actor,
+        reanimate_cast + 1,
+        (counterspell, counter_generation),
+        (below, below_generation),
+    );
+    let left_stack: Vec<usize> = moves(below)
+        .into_iter()
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    ..
+                })
+            )
+        })
+        .collect();
+    let departed = if prepared {
+        assert!(
+            left_stack.is_empty(),
+            "the copy's card moved: {left_stack:?}"
+        );
+        (0..history.len())
+            .find(|&at| {
+                matches!(history.get(at),
+                    Some(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id })
+                        if *stack_item_id == below_identity)
+            })
+            .expect("the prepared copy ceased by its cast identity")
+    } else {
+        let &[gone] = left_stack.as_slice() else {
+            panic!("one move off the stack: {left_stack:?}")
+        };
+        assert!(matches!(
+            history.get(gone),
+            Some(CommittedEvent::ZoneChange {
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        gone
+    };
+    let [counter_left] = moves(counterspell)[..] else {
+        panic!("the Counterspell left the stack once")
+    };
+    assert!(copy_aimed < departed && departed < ceased && ceased < entry);
+    assert!(entry < counter_left && counter_left < killed);
+    let crossing: Vec<usize> = (reanimate_cast + 2..entry)
+        .filter(|&at| r9e_interferes_v1(history.get(at)))
+        .collect();
+    let mut expected = vec![lutri_cast, lutri_cast + 1, lutri_entry];
+    if !prepared {
+        expected.push(departed);
+    }
+    assert_eq!(crossing, expected, "the rows crossing Reanimate's wait");
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created && created < killed);
+    assert!(made < copy_aimed);
+    let finished = reanimated_v1(&game, actor, paid);
+    type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    let late_aim: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, copy_aimed, departed);
+    let late_aim_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_aim(state), departed, copy_aimed);
+    let late_departure: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, departed, ceased);
+    let late_departure_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_departure(state), ceased, departed);
+    let late_end: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, ceased, entry);
+    let late_end_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&late_end(state), entry, ceased);
+    let aim_label = format!("the copy's target row moved after {below_name}'s departure");
+    let departure_label = format!("{below_name}'s departure moved after the copy's cessation");
+    let end_label = "the copy's cessation moved after the Arbor's entry";
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        &finished,
+        &[
+            (aim_label.as_str(), late_aim),
+            (departure_label.as_str(), late_departure),
+            (end_label, late_end),
+        ],
+    );
+    for (row, restore) in [
+        (aim_label.as_str(), late_aim_back),
+        (departure_label.as_str(), late_departure_back),
+        (end_label, late_end_back),
+    ] {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 38a of PR #1173 (rulings 3594-3620): Lutri's copy of the actor's
+/// Counterspell removes its Dark Ritual below Reanimate, with no spell cast
+/// after Reanimate still on the stack (`r38a_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round38a_eternal_lutri_copied_counterspell_removes_ritual_below_reanimate() {
+    r38a_verdicts_v1(
+        false,
+        "R38a the actor's Lutri copied its Counterspell at its Dark Ritual above Reanimate",
+    );
+}
+
+/// Round 38a: as above, the earlier spell the prepared Ancestral Recall,
+/// which ceases by its known cast identity.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round38a_eternal_lutri_copied_counterspell_removes_prepared_recall_below_reanimate() {
+    r38a_verdicts_v1(
+        true,
+        "R38a the actor's Lutri copied its Counterspell at its prepared Ancestral Recall above \
+         Reanimate",
+    );
+}
+
 /// Round 16a: as the Sprite game, Brainstorm removed instead by a cycled
 /// Decree of Silence's trigger, with no spell above it.
 ///
