@@ -5880,7 +5880,6 @@ fn fractured_identity_grant_v1(
 /// target resolves with, after any retarget. Only battlefield targets (and
 /// Zul Ashur's graveyard ones) write that row (`engine.rs`), so the
 /// graveyard returns below never use it (rulings 1229-1241).
-#[cfg(feature = "popular-202612-fixtures")]
 fn last_target_before_v1(
     state: &GameState,
     identity: StackItemId,
@@ -6001,7 +6000,7 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// is exactly one life loss of the caster, of the card's printed mana value
 /// (Reanimate's own, `ReanimateV1`), when that value is positive. Round 19d
 /// of PR #1173 (rulings 1938-1947): as the writer replaces that value at
-/// the loss (`replaced_loss_v1`, Bloodletter of Aclazotz), and no other
+/// the loss (`replaced_loss_matches_v1`, Bloodletter of Aclazotz), and no other
 /// amount; the caster there is the player the spell resolved under (a
 /// completed Commandeer). Round 20c of PR #1173 (rulings 2005-2017, review
 /// of 504207bea, finding 3): that player as the spell's move off the stack
@@ -6073,11 +6072,11 @@ fn spell_resolved_return_v1(
         .collect();
     if value > 0 {
         // Round 19d: that loss as the writer replaces it
-        // (`replaced_loss_v1`).
+        // (`replaced_loss_matches_v1`).
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return (replaced_loss_v1(state, loser, value, at) == Some(amount)).then_some(loser);
+        return replaced_loss_matches_v1(state, loser, value, at, amount, card).then_some(loser);
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -6103,66 +6102,461 @@ fn spell_resolved_return_v1(
     .map(|_| loser)
 }
 
-/// The life `player` loses at the row `at` when it would lose `amount`, as
-/// the writer replaces it (round 19d of PR #1173, rulings 1938-1947, review
-/// of 80d283b77, finding 3): doubled once per Bloodletter of Aclazotz the
-/// active player then controls, unless `player` is the active player
-/// (`standard_statics_v1::modified_life_loss`, applied to `LifeLoss`). Read
-/// from positive evidence only:
-/// - Each Bloodletter: an object that was Bloodletter of Aclazotz on the
-///   battlefield at `at` (`object_was_named_on_battlefield_at`), under the
-///   controller of that incarnation: the controller before its next move
-///   after `at` or, still there as that incarnation, its live controller.
-/// - With one, the active player at `at`: the player of the latest
-///   `UpkeepBegan` row before it or, with none before and none since, the
-///   live active player. Otherwise it is not shown, and None.
+/// The target is announced before resolution. Oko can still be waiting
+/// underneath the entire return. Both the Elk effect and an unattached
+/// creature entering use next_timestamp, and nobody receives priority
+/// between Reanimate's entry and loss. The exact Elk record survives even
+/// when the host leaves. A later +1 on that link replaces its timestamp.
 ///
-/// With no Bloodletter on the battlefield at `at`, `amount`. A Bloodletter
-/// whose presence or control is not shown this way is not counted, so a
-/// loss it doubled refuses; no other amount is accepted.
-fn replaced_loss_v1(state: &GameState, player: PlayerId, amount: i32, at: usize) -> Option<i32> {
+/// Some(true) proves suppression. With the entrant gone, an intervening
+/// step boundary clears the stack. Same-step timing can remain unknown.
+fn bloodletter_elk_window_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    let Some(&(_, elk)) = crate::eternal_e5a_v1::read_state(state)
+        .and_then(|data| data.elks.iter().find(|(link, _)| *link == host))
+    else {
+        return Some(false);
+    };
     let history = &state.engine.event_history;
-    let controllers: Vec<Option<PlayerId>> = state
-        .objects
-        .iter()
-        .filter(|&(object, _)| {
-            object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at)
-        })
-        .map(|(object, live)| {
-            let generation = zone_and_zcc_at(state, object, at)?.1;
-            let next = (at + 1..history.len()).find_map(|i| match history.get(i) {
-                Some(CommittedEvent::ZoneChange {
-                    object: moved,
-                    controller_before,
-                    ..
-                }) if *moved == object => Some(*controller_before),
-                _ => None,
-            });
-            next.or_else(|| {
-                (live.zone == Zone::Battlefield && live.zone_change_count == generation)
-                    .then_some(live.controller)
+    let mut earlier = None;
+    let mut candidates = 0_usize;
+    let mut later = false;
+    for (i, row) in history.of_kinds_v2(&[EventKindV1::Targeted]) {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = row
+        else {
+            continue;
+        };
+        if *target != host.object
+            || *target_zone_change_count != host.zone_change_count
+            || history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .any(|(_, row)| {
+                    matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *targeting_stack_item)
+                })
+            || !any_permanent_named_on_battlefield_at(
+                state,
+                "Oko, Thief of Crowns",
+                Some(host.object),
+                i,
+            )
+        {
+            continue;
+        }
+        candidates += 1;
+        if i < at {
+            earlier = Some(i);
+        } else {
+            later = true;
+        }
+    }
+    let Some(last) = earlier else {
+        return Some(false);
+    };
+    if let Some(entry) = entered {
+        if elk < entry {
+            return Some(true);
+        }
+        // More than one possible activation may hide a previous +1.
+        return (candidates == 1).then_some(false);
+    }
+    (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
+}
+
+/// A later Aura cannot erase an earlier loss. After either permanent
+/// leaves, use the final target of the spell which put that exact Aura
+/// onto the battlefield. Its original target can have changed.
+fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::card_def::AttachmentDef;
+    let history = &state.engine.event_history;
+    state.objects.iter().any(|(object, aura)| {
+        let Some(def) = CARD_DEFS.get(usize::from(aura.card_def)) else {
+            return false;
+        };
+        if object == host.object
+            || !def.is_executable()
+            || !(def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
+                || matches!(def.attachment, Some(AttachmentDef::AuraCreatureOverride(effect))
+                    if effect.loses_abilities))
+        {
+            return false;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            return false;
+        };
+        if aura.zone_change_count == generation && aura.v4.attached_to == Some(host) {
+            return true;
+        }
+        let Some(entry) = latest_battlefield_entry(state, object, at) else {
+            return false;
+        };
+        if !matches!(
+            history.get(entry),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                ..
             })
-        })
-        .collect();
-    if controllers.is_empty() {
-        return Some(amount);
-    }
-    let begun = |i: usize| match history.get(i) {
-        Some(CommittedEvent::UpkeepBegan { player }) => Some(*player),
-        _ => None,
-    };
-    let active = match (0..at).rev().find_map(begun) {
-        Some(active) => active,
-        None if (at + 1..history.len()).all(|i| begun(i).is_none()) => state.active_player,
-        None => return None,
-    };
-    if player == active {
-        return Some(amount);
-    }
-    controllers
+        ) {
+            return false;
+        }
+        history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(i, _)| *i < entry)
+            .any(|(i, row)| {
+                let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                    return false;
+                };
+                receipt.spell == object
+                    && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
+                    && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
+                        == Ok(Some(aura.card_def))
+                    && last_target_before_v1(state, receipt.stack_item_id, entry)
+                        == Some((host.object, host.zone_change_count))
+            })
+    })
+}
+
+/// Outside owner ordering a transfer can leave only the targeting rows.
+/// Require the right incarnation, a possible source and, for the exchange,
+/// the other target on the same ability. A single Oko target is not -5.
+fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::cast_identity_v1::PublicIdentityV1;
+    let history = &state.engine.event_history;
+    let start = history[..at]
         .iter()
-        .filter(|controller| **controller == Some(active))
-        .try_fold(amount, |lost, _| lost.checked_mul(2))
+        .rposition(is_step_boundary)
+        .map_or(0, |i| i + 1);
+    history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .any(|(i, row)| {
+            let CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item: id,
+                targeting_controller,
+            } = row
+            else {
+                return false;
+            };
+            if i < start
+                || *target != host.object
+                || *target_zone_change_count != host.zone_change_count
+            {
+                return false;
+            }
+            if let Some(receipt) = history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .find_map(|(_, row)| match row {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == *id =>
+                    {
+                        Some(receipt)
+                    }
+                    _ => None,
+                })
+            {
+                if crate::eternal_vintage_e7b_v1::read_state(state).is_some_and(|data| {
+                    data.dack_emblems
+                        .iter()
+                        .any(|(owner, _)| owner == targeting_controller)
+                }) {
+                    return true;
+                }
+                return matches!(receipt.public_identity, PublicIdentityV1::Known { card_def }
+                if CARD_DEFS.get(usize::from(card_def)).is_some_and(|def|
+                    matches!(def.name, "Dominate" | "Blue Sun's Twilight")));
+            }
+            let paired = history.of_kinds_v2(&[EventKindV1::Targeted]).any(|(_, row)| {
+            matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
+                if *targeting_stack_item == *id && *other != host.object)
+        });
+            (paired
+                && any_permanent_named_on_battlefield_at(
+                    state,
+                    "Oko, Thief of Crowns",
+                    Some(host.object),
+                    i,
+                ))
+                || ["Dack Fayden", "Thieving Skydiver", "Legacy's Allure"]
+                    .iter()
+                    .any(|name| any_object_named_on_battlefield_prior_to(state, name, i))
+        })
+}
+
+/// Under owner ordering, control gains are exhaustive and never redundant.
+/// In a two-player game the next gain therefore also binds the earlier seat.
+/// Otherwise use a later observation only across an interval without a
+/// possible transfer. Temporary control has its own exact installation.
+fn bloodletter_controller_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<PlayerId> {
+    let history = &state.engine.event_history;
+    if crate::graveyard_order_v1::enabled(state) {
+        let mut previous = None;
+        for (i, row) in history.of_kinds_v2(&[EventKindV1::OrderedGraveyardControlGainedV1]) {
+            if let CommittedEvent::OrderedGraveyardControlGainedV1 {
+                permanent,
+                controller,
+            } = row
+            {
+                if *permanent == host {
+                    if i > at {
+                        return previous.or(Some(controller.opponent()));
+                    }
+                    previous = Some(*controller);
+                }
+            }
+        }
+        if previous.is_some() {
+            return previous;
+        }
+    } else if bloodletter_transfer_possible_v1(state, host, at) {
+        return None;
+    }
+    use crate::effect::temporary_control_v1::authority::InstallationV1;
+    let temporary = |installation: &InstallationV1| {
+        matches!(installation.target, crate::state::StackTargetContractV4::Object {
+            object, zone_change_count, .. } if object == host.object
+                && zone_change_count == host.zone_change_count)
+    };
+    for row in &history[at + 1..] {
+        match row {
+            CommittedEvent::TemporaryControlInstalledV1 { installation }
+                if temporary(installation) =>
+            {
+                return Some(installation.previous_controller)
+            }
+            CommittedEvent::TemporaryControlExpiredV1 {
+                installation_history_index,
+                ..
+            } => {
+                if let Some(CommittedEvent::TemporaryControlInstalledV1 { installation }) =
+                    history.get(*installation_history_index)
+                {
+                    if temporary(installation) {
+                        return Some(installation.controller);
+                    }
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                controller_before,
+                ..
+            } if *object == host.object => return Some(*controller_before),
+            _ => {}
+        }
+    }
+    let live = state.objects.get(host.object);
+    (live.zone_change_count == host.zone_change_count).then_some(live.controller)
+}
+
+/// The Wasp's ETB suppresses only its target, only while the source
+/// remains. A retained sting timestamps its resolution. Pruning after
+/// either permanent leaves can lose that record. An earlier target and
+/// the same Wasp present both then and at the loss still allow the sting,
+/// but the targeting row names no source and cannot prove resolution.
+fn bloodletter_sting_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    use crate::eternal_cube_c7c_v1::THE_WONDROUS_WASP;
+    let Some(wasp) = card_id_by_name(THE_WONDROUS_WASP) else {
+        return Some(false);
+    };
+    let history = &state.engine.event_history;
+    let mut uncertain = false;
+    for (object, _) in state.objects.iter() {
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            continue;
+        };
+        let link = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        if object == host.object || !link_could_have_card_def(state, link, wasp) {
+            continue;
+        }
+        let sting = state.eternal_v1.as_ref().and_then(|data| {
+            data.c7c
+                .wasp_stings
+                .iter()
+                .find(|record| record.wasp == link && record.target == host)
+        });
+        if let (Some(record), Some(entry)) = (sting, entered) {
+            if record.timestamp < entry {
+                return Some(true);
+            }
+            continue;
+        }
+        // Even an unchanged source link may have phased out and back,
+        // pruning its stings. Its ETB cannot wait across a step boundary.
+        let entry = latest_battlefield_entry(state, object, at).unwrap_or(0);
+        uncertain |= history
+            .of_kinds_v2(&[EventKindV1::Targeted])
+            .take_while(|(i, _)| *i < at)
+            .any(|(i, row)| {
+                i >= entry
+                    && !history[entry..i].iter().any(is_step_boundary)
+                    && matches!(row, CommittedEvent::Targeted {
+                    target, target_zone_change_count, targeting_stack_item, ..
+                } if *target == host.object && *target_zone_change_count == host.zone_change_count
+                    && zone_and_zcc_at(state, object, i) == Some((Zone::Battlefield, generation))
+                    && !history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1]).any(|(_, ev)|
+                        matches!(ev, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                            if receipt.stack_item_id == *targeting_stack_item)))
+            });
+    }
+    (!uncertain).then_some(false)
+}
+
+/// Beastbinder's effect outlasts the attacker, but not the start of its
+/// controller's next turn. An active record timestamps the resolution.
+/// After expiry the attack and the ability's targeting survive, but the
+/// targeting row does not identify its source or guarantee resolution.
+fn bloodletter_binding_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    use crate::eternal_sideboard_s1e_v1::{read_state, AZURE_BEASTBINDER};
+    let Some(binder) = card_id_by_name(AZURE_BEASTBINDER) else {
+        return Some(false);
+    };
+    if entered.is_some_and(|entry| {
+        read_state(state).is_some_and(|data| {
+            data.bound
+                .iter()
+                .any(|effect| effect.host == host && effect.timestamp < entry)
+        })
+    }) {
+        return Some(true);
+    }
+    let history = &state.engine.event_history;
+    if entered.is_some()
+        && state.step != crate::state::Step::Untap
+        && !history[at + 1..]
+            .iter()
+            .any(|row| matches!(row, CommittedEvent::UpkeepBegan { .. }))
+    {
+        return Some(false);
+    }
+    for (attack, row) in history
+        .of_kinds_v2(&[EventKindV1::DeclaredAttacker])
+        .take_while(|(i, _)| *i < at)
+    {
+        let CommittedEvent::DeclaredAttacker {
+            source,
+            source_zone_change_count,
+            controller,
+        } = row
+        else {
+            continue;
+        };
+        if !incarnation_had_card_def_v1(state, *source, *source_zone_change_count, binder) {
+            continue;
+        }
+        let window = &history[attack + 1..at];
+        if window.iter().any(|row| {
+            matches!(row, CommittedEvent::UpkeepBegan { player }
+            if player == controller)
+        }) {
+            continue;
+        }
+        if window
+            .iter()
+            .take_while(|row| !is_step_boundary(row))
+            .any(|row| {
+                matches!(row, CommittedEvent::Targeted {
+                target, target_zone_change_count, targeting_stack_item, targeting_controller
+            } if *target == host.object && *target_zone_change_count == host.zone_change_count
+                && targeting_controller == controller
+                && !history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1]).any(|(_, ev)|
+                    matches!(ev, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == *targeting_stack_item)))
+            })
+        {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+/// Reanimate records one loss. Each active Bloodletter controlled by the
+/// opponent on their turn doubles it once. Keep only those discrete amounts.
+/// A fixture can start in the first main phase, before any recorded upkeep.
+fn replaced_loss_matches_v1(
+    state: &GameState,
+    player: PlayerId,
+    amount: i32,
+    at: usize,
+    recorded: i32,
+    returned: (ObjectId, u32),
+) -> bool {
+    let history = &state.engine.event_history;
+    let active = history[..at]
+        .iter()
+        .rev()
+        .find_map(|row| match row {
+            CommittedEvent::UpkeepBegan { player } => Some(*player),
+            _ => None,
+        })
+        .unwrap_or(state.starting_player);
+    if active == player {
+        return amount == recorded;
+    }
+    let live_return = state.objects.get(returned.0);
+    let entered = live_return.v4.layer_timestamp.filter(|_| {
+        returned.1.checked_add(1) == Some(live_return.zone_change_count)
+            && live_return.v4.attached_to.is_none()
+    });
+    let mut required = amount;
+    let mut ambiguous = 0;
+    for (object, _) in state.objects.iter() {
+        if !object_was_named_on_battlefield_at(state, object, "Bloodletter of Aclazotz", at) {
+            continue;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            return false;
+        };
+        let host = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        let controller = bloodletter_controller_v1(state, host, at);
+        if controller == Some(player) {
+            continue;
+        }
+        if bloodletter_aura_at_v1(state, host, at) {
+            continue;
+        }
+        let elk = bloodletter_elk_window_v1(state, host, at, entered);
+        let sting = bloodletter_sting_at_v1(state, host, at, entered);
+        let binding = bloodletter_binding_at_v1(state, host, at, entered);
+        let suppressed = [elk, sting, binding];
+        if suppressed.contains(&Some(true)) {
+            continue;
+        }
+        if controller == Some(active) && !suppressed.contains(&None) {
+            required = required.saturating_mul(2);
+        } else {
+            ambiguous += 1;
+        }
+    }
+    (0..=ambiguous).any(|_| {
+        let matches = required == recorded;
+        required = required.saturating_mul(2);
+        matches
+    })
 }
 
 /// The same entry and controller evidence supplies the global pool
@@ -7465,6 +7859,43 @@ fn necromancy_returned_sprite_v1(
     .then_some(aura_entry)
 }
 
+/// All three response windows read the same physical cast record. A
+/// retarget adds target rows to the same cast. A concealed printing
+/// still has an owner, one stack incarnation and an adjacent cast marker.
+fn response_cast_row_v1(
+    state: &GameState,
+    at: usize,
+    row: &CommittedEvent,
+    open: &mut Vec<(ObjectId, StackItemId, u32)>,
+) -> bool {
+    match row {
+        CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+            let Some(card) = state.objects.try_get(receipt.spell) else {
+                return false;
+            };
+            if open.iter().any(|(spell, ..)| *spell == receipt.spell)
+                || crate::cast_identity_v1::checked_printing(state, at, receipt, card.owner)
+                    .is_err()
+            {
+                return false;
+            }
+            open.push((
+                receipt.spell,
+                receipt.stack_item_id,
+                receipt.stack_zone_change_count,
+            ));
+            true
+        }
+        CommittedEvent::SpellCast { spell, controller } => {
+            matches!(at.checked_sub(1).and_then(|prev| state.engine.event_history.get(prev)),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.spell == *spell && receipt.controller == *controller
+                    && open.contains(&(*spell, receipt.stack_item_id, receipt.stack_zone_change_count)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether every row after a responding Necromancy's entry `from` and
 /// before its trigger's return at `to` that could stand for another return,
 /// cast or resolution (`return_interval_crossed_v1`) belongs to a spell
@@ -7473,22 +7904,18 @@ fn necromancy_returned_sprite_v1(
 /// `necromancy_returned_sprite_v1`): an answer to the waiting trigger, such
 /// as a second Dark Ritual, which resolves first. The checks of
 /// `completed_spells_between_v1`, by cast identity and stack generation:
-/// - Its published cast after `from`. The same identity published again
-///   while it is on the stack adds nothing; another identity for it
-///   refuses. Its bare `SpellCast` follows the publication; a bare cast
-///   with none refuses.
+/// - One checked publication followed immediately by its SpellCast marker.
+///   Retargets keep the original cast and identity.
 /// - Its departure before `to`: its move off the stack at its cast's stack
 ///   generation, not onto the battlefield unless it is an unrelated
 ///   creature's checked entry (`unrelated_creature_entry_v1`, Faerie
 ///   Mastermind), or a Prepare copy's cessation naming its cast identity.
 /// - An unrelated creature from hand contributes no cast or return.
 ///
-/// Unlike that scan, nothing else is exempt: a spell from below leaving
-/// the stack, a Sprite's return and any other crossing refuse, as does an
-/// answer still open at `to`. No return is inferred and no scan is
-/// re-entered (`sprite_returned_under_v1`, `completed_spells_between_v1`,
-/// `inner_sprite_returns_v1` and `removed_from_below_v1` are never called),
-/// so nothing recurses and the work is bounded by the window.
+/// An open answer can remove a spell already below the waiting trigger.
+/// Only its checked departure counts. Every answer still has to close by
+/// the return. Requiring an open answer here keeps the inner check out of
+/// Sprite return inference and prevents another pass through this scan.
 fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, to: usize) -> bool {
     let history = &state.engine.event_history;
     // Answers cast after `from` still on the stack: the spell, its cast
@@ -7499,20 +7926,9 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
             return false;
         };
         match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                let cast = (
-                    receipt.spell,
-                    receipt.stack_item_id,
-                    receipt.stack_zone_change_count,
-                );
-                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
-                    Some(&open_cast) if open_cast != cast => return false,
-                    Some(_) => {}
-                    None => open.push(cast),
-                }
-            }
-            CommittedEvent::SpellCast { spell, .. } => {
-                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut open) {
                     return false;
                 }
             }
@@ -7523,7 +7939,13 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
                 ..
             } => {
                 let Some(at) = open.iter().position(|&(spell, ..)| spell == *object) else {
-                    return false;
+                    if *left_for == Zone::Battlefield
+                        || open.is_empty()
+                        || lower_departure_v1(state, from, i, *object).is_none()
+                    {
+                        return false;
+                    }
+                    continue;
                 };
                 if (*left_for == Zone::Battlefield
                     && !unrelated_creature_entry_v1(state, copies, i))
@@ -7538,7 +7960,14 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
                     .iter()
                     .position(|&(_, identity, _)| identity == *stack_item_id)
                 else {
-                    return false;
+                    if open.is_empty()
+                        || !prepare_copy_cast_v1(state, i, *stack_item_id).is_some_and(|spell| {
+                            lower_departure_v1(state, from, i, spell).is_some()
+                        })
+                    {
+                        return false;
+                    }
+                    continue;
                 };
                 open.remove(at);
             }
@@ -7781,25 +8210,14 @@ fn completed_counter_responses_v1(
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
         removed_from_below_v1(state, copies, targeted, i, spell, responding)
     };
-    // Responses to the trigger: spells cast after its target row, each
-    // with its cast identity and stack generation once published, still on
-    // the stack.
-    let mut responses: Vec<(ObjectId, Option<(StackItemId, u32)>)> = Vec::new();
+    // Every outstanding response has its own cast identity and generation.
+    let mut responses = Vec::new();
     for i in targeted + 1..at {
         match history.get(i)? {
-            CommittedEvent::PublishedCastIdentityV1 { receipt: cast } => {
-                let identity = Some((cast.stack_item_id, cast.stack_zone_change_count));
-                match responses
-                    .iter_mut()
-                    .find(|(response, _)| *response == cast.spell)
-                {
-                    Some(response) => response.1 = identity,
-                    None => responses.push((cast.spell, identity)),
-                }
-            }
-            CommittedEvent::SpellCast { spell: cast, .. } => {
-                if !responses.iter().any(|(response, _)| response == cast) {
-                    responses.push((*cast, None));
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut responses) {
+                    return None;
                 }
             }
             // A response leaves the stack at its own cast generation. Round
@@ -7812,7 +8230,7 @@ fn completed_counter_responses_v1(
             } => {
                 let Some(index) = responses
                     .iter()
-                    .position(|(response, _)| response == object)
+                    .position(|(response, ..)| response == object)
                 else {
                     if *left_for == Zone::Battlefield
                         || !removed_below(i, *object, !responses.is_empty())
@@ -7821,17 +8239,17 @@ fn completed_counter_responses_v1(
                     }
                     continue;
                 };
-                if responses[index].1.is_some_and(|(_, generation)| {
-                    zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, generation))
-                }) {
+                if zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, responses[index].2))
+                {
                     return None;
                 }
                 responses.remove(index);
             }
             CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
-                let Some(index) = responses.iter().position(|(_, cast)| {
-                    cast.is_some_and(|(identity, _)| identity == *stack_item_id)
-                }) else {
+                let Some(index) = responses
+                    .iter()
+                    .position(|(_, identity, _)| identity == stack_item_id)
+                else {
                     // Round 16a: a Prepare copy from below, by its own cast
                     // identity.
                     let responding = !responses.is_empty();
@@ -8126,10 +8544,8 @@ fn sprite_returned_under_v1(
 /// 1689-1696): a response to the entering Aura's trigger, which resolves
 /// first. Each is read by its own cast identity and stack generation, never
 /// by proximity, identity number or a live name:
-/// - Its published cast (`PublishedCastIdentityV1`) after `from`. The same
-///   identity published again while it is on the stack (a retarget) adds
-///   nothing; another identity for it refuses. Its bare `SpellCast` follows
-///   the publication; a bare cast with none refuses.
+/// - One checked publication followed immediately by its SpellCast marker.
+///   Retargets keep the original cast and identity.
 /// - Its departure before `to`: its move off the stack, not onto the
 ///   battlefield, at its cast's stack generation, or a Prepare copy's
 ///   cessation naming its cast identity (`PrepareCopyCeasedV1`). Round 15j
@@ -8173,20 +8589,9 @@ fn completed_spells_between_v1(
             return false;
         };
         match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                let cast = (
-                    receipt.spell,
-                    receipt.stack_item_id,
-                    receipt.stack_zone_change_count,
-                );
-                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
-                    Some(&open_cast) if open_cast != cast => return false,
-                    Some(_) => {}
-                    None => open.push(cast),
-                }
-            }
-            CommittedEvent::SpellCast { spell, .. } => {
-                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+            row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCast { .. }) => {
+                if !response_cast_row_v1(state, i, row, &mut open) {
                     return false;
                 }
             }

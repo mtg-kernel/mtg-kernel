@@ -16480,6 +16480,9 @@ enum R18aReturnV1 {
     /// Mastermind cast with its own flash, which resolves onto the
     /// battlefield under its caster, stays and returns nothing.
     FlashedNecromancy,
+    /// Another Ritual is already on the stack when the Aura is cast.
+    /// The opponent counters it while the Aura trigger waits.
+    RitualBelowNecromancy,
     /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77,
     /// finding 3): in round 16a's counter window only. As `Reanimate`, with
     /// the other player's Bloodletter of Aclazotz on its battlefield during
@@ -16651,6 +16654,46 @@ fn r9l_game_v1(
     returning: bool,
     route: R9lRouteV1,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_setup_v1(actor, returning, route, |_| {})
+}
+
+fn r9l_game_setup_v1(
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_responding_v1(actor, returning, route, setup, |_| {})
+}
+
+/// The earlier spell and both responses may themselves answer an activated ability.
+fn r9l_game_responding_v1(
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+    before_earlier: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
+    r9l_game_from_v1(
+        ready_v1(actor),
+        actor,
+        returning,
+        route,
+        setup,
+        before_earlier,
+    )
+}
+
+/// Also accept a real earlier combat. Install the remaining fixture cards
+/// and the prior Teferi permission in the same main phase as the base game.
+fn r9l_game_from_v1(
+    mut state: GameState,
+    actor: PlayerId,
+    returning: bool,
+    route: R9lRouteV1,
+    setup: impl FnOnce(&mut GameState),
+    before_earlier: impl FnOnce(&mut GameState),
+) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
     let owner = caster.opponent();
@@ -16672,7 +16715,6 @@ fn r9l_game_v1(
             | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
-    let mut state = ready_v1(actor);
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     let tar_pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
     let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
@@ -16804,6 +16846,7 @@ fn r9l_game_v1(
         let card = put(&mut state, owner, returned, Zone::Graveyard);
         [teferi, card]
     });
+    setup(&mut state);
     let settled = continued_v1(&state, |state| {
         let waiting = |state: &GameState, source: ObjectId| {
             state.stack.iter().any(|item| {
@@ -16907,6 +16950,7 @@ fn r9l_game_v1(
             }
             None => None,
         };
+        before_earlier(state);
         // Round 13d: the caster's earlier spell, still on the stack at its
         // own priority when Necromancy is cast above it.
         let below_prepared = match route {
@@ -21956,6 +22000,7 @@ fn r15l_removal_v1(
             if matches!(
                 how,
                 R18aReturnV1::AnsweredNecromancy(_)
+                    | R18aReturnV1::RitualBelowNecromancy
                     | R18aReturnV1::FlashedNecromancy
                     | R18aReturnV1::BloodletterReanimate
                     | R18aReturnV1::CommandeeredGrave
@@ -22144,6 +22189,7 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
@@ -22285,6 +22331,7 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         R18aReturnV1::Necromancy
         | R18aReturnV1::Reanimate
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate => remover.opponent(),
         R18aReturnV1::ShallowGrave
@@ -22337,12 +22384,25 @@ fn r18a_returner_v1(
             cast_v1(game, necromancy, &[]);
             necromancy
         }
-        R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
+        R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
+        | R18aReturnV1::FlashedNecromancy => {
             let faerie = r18a_graveyard_sprite_v1(game, graveyard);
+            let below = (how == R18aReturnV1::RitualBelowNecromancy).then(|| {
+                let ritual = put(game, remover, "Dark Ritual", Zone::Hand);
+                add_mana_v1(game, remover, &[(ManaColor::B, 1)]);
+                cast_v1(game, ritual, &[]);
+                assert!(
+                    matches!(next_v1(game), Decision::CastSpellOrPass { player, .. }
+                    if player == remover)
+                );
+                assert_eq!(game.stack.last().unwrap().source, ritual);
+                ritual
+            });
             let necromancy = put(game, remover, "Necromancy", Zone::Hand);
             add_mana_v1(game, remover, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
             cast_v1(game, necromancy, &[]);
-            r19c_answer_v1(game, (remover, necromancy), faerie, how);
+            r19c_answer_v1(game, (remover, necromancy), faerie, how, below);
             necromancy
         }
         R18aReturnV1::ShallowGrave => {
@@ -23029,6 +23089,7 @@ fn r19c_answer_v1(
     (remover, necromancy): (PlayerId, ObjectId),
     faerie: ObjectId,
     how: R18aReturnV1,
+    below: Option<ObjectId>,
 ) {
     let answerer = remover.opponent();
     let trigger_waits = |state: &GameState| {
@@ -23064,18 +23125,23 @@ fn r19c_answer_v1(
         game.active_player, answerer,
         "the answering player is the active player, with priority first"
     );
-    let (name, resolved) = if how == R18aReturnV1::FlashedNecromancy {
-        ("Faerie Mastermind", Zone::Battlefield)
-    } else {
-        ("Dark Ritual", Zone::Graveyard)
+    let (name, resolved) = match how {
+        R18aReturnV1::FlashedNecromancy => ("Faerie Mastermind", Zone::Battlefield),
+        R18aReturnV1::RitualBelowNecromancy => ("Counterspell", Zone::Graveyard),
+        _ => ("Dark Ritual", Zone::Graveyard),
     };
     let answer = put(game, answerer, name, Zone::Hand);
-    if how == R18aReturnV1::FlashedNecromancy {
-        add_mana_v1(game, answerer, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    if let Some(ritual) = below {
+        add_mana_v1(game, answerer, &[(ManaColor::U, 2)]);
+        cast_v1(game, answer, &[Target::Object(ritual)]);
     } else {
-        add_mana_v1(game, answerer, &[(ManaColor::B, 1)]);
+        if how == R18aReturnV1::FlashedNecromancy {
+            add_mana_v1(game, answerer, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        } else {
+            add_mana_v1(game, answerer, &[(ManaColor::B, 1)]);
+        }
+        cast_v1(game, answer, &[]);
     }
-    cast_v1(game, answer, &[]);
     run_until_v1(
         game,
         |state, decision| {
@@ -23085,6 +23151,9 @@ fn r19c_answer_v1(
         },
         |_, _| None,
     );
+    if let Some(ritual) = below {
+        assert_eq!(game.objects.get(ritual).zone, Zone::Graveyard);
+    }
     assert_eq!(game.objects.get(answer).controller, answerer);
     assert_eq!(
         game.objects.get(faerie).zone,
@@ -23105,10 +23174,10 @@ fn r19c_answer_rows_v1(
     [from, to]: [usize; 2],
 ) -> [usize; 2] {
     let history = &game.engine.event_history;
-    let name = if how == R18aReturnV1::FlashedNecromancy {
-        "Faerie Mastermind"
-    } else {
-        "Dark Ritual"
+    let name = match how {
+        R18aReturnV1::FlashedNecromancy => "Faerie Mastermind",
+        R18aReturnV1::RitualBelowNecromancy => "Counterspell",
+        _ => "Dark Ritual",
     };
     let casts: Vec<(usize, ObjectId)> = (from + 1..to)
         .filter_map(|at| match history.get(at) {
@@ -23245,6 +23314,7 @@ fn r18a_returned_sprite_rows_v1(
         R18aReturnV1::Necromancy
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy => "Necromancy",
         R18aReturnV1::ShallowGrave
         | R18aReturnV1::CommandeeredGrave
@@ -23338,6 +23408,7 @@ fn r18a_returned_sprite_rows_v1(
         R18aReturnV1::Necromancy
         | R18aReturnV1::BoltedNecromancy
         | R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy => {
             let [entered] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning Necromancy entered once")
@@ -23653,6 +23724,7 @@ fn r15l_removal_rows_v1(
                     removed,
                 ],
                 R18aReturnV1::AnsweredNecromancy(_)
+                | R18aReturnV1::RitualBelowNecromancy
                 | R18aReturnV1::FlashedNecromancy
                 | R18aReturnV1::BloodletterReanimate
                 | R18aReturnV1::CommandeeredGrave
@@ -24029,6 +24101,7 @@ fn r16a_counter_and_removal_v1(
         | R15lRemovalV1::ReturnedSprite(
             R18aReturnV1::Necromancy
             | R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
             | R18aReturnV1::FlashedNecromancy,
         ) => Zone::Battlefield,
         R15lRemovalV1::Force | R15lRemovalV1::Decree | R15lRemovalV1::ReturnedSprite(_) => {
@@ -24065,6 +24138,7 @@ fn r16a_counter_and_removal_v1(
             R18aReturnV1::Necromancy
             | R18aReturnV1::Reanimate
             | R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
             | R18aReturnV1::FlashedNecromancy
             | R18aReturnV1::BloodletterReanimate
             | R18aReturnV1::RetargetedReanimate
@@ -26875,6 +26949,32 @@ fn r19a_returned_edits_v1(
                     "the Bolted Sprite's death moved after the returning Necromancy's entry",
                     move |state| with_history_row_moved_v1(state, died, returner_row),
                 ));
+                edits.push(r14j_edit_v1(
+                    "the death after the Aura entered, with its cast index repaired",
+                    move |state| {
+                        assert!(died < returner_cast && returner_cast + 1 < returner_row);
+                        let moved = with_history_row_moved_v1(state, died, returner_row);
+                        let cast = returner_cast - 1;
+                        let adjusted = with_history_row_v1(&moved, cast, |row| {
+                            row["PublishedCastIdentityV1"]["receipt"]["spell_cast_history_index"] =
+                                serde_json::json!(cast + 1);
+                        });
+                        let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+                            adjusted.engine.event_history.get(cast)
+                        else {
+                            panic!("the returning Aura's publication moved one row earlier")
+                        };
+                        assert_eq!(receipt.spell, returning);
+                        assert!(crate::cast_identity_v1::checked_printing(
+                            &adjusted,
+                            cast,
+                            receipt,
+                            adjusted.objects.get(returning).owner,
+                        )
+                        .is_ok_and(|printing| printing.is_some()));
+                        adjusted
+                    },
+                ));
             }
             if cleaned {
                 edits.push(r14j_edit_v1(
@@ -26988,6 +27088,7 @@ fn r19a_returned_edits_v1(
             }
         }
         R18aReturnV1::AnsweredNecromancy(_)
+        | R18aReturnV1::RitualBelowNecromancy
         | R18aReturnV1::FlashedNecromancy
         | R18aReturnV1::BloodletterReanimate
         | R18aReturnV1::CommandeeredGrave
@@ -28185,6 +28286,29 @@ fn counter_response_verdicts_v1(
                 }
                 // Round 19c: the answer's cast, `SpellCast` and resolution
                 // between the Aura's entry and the Sprite's.
+                R18aReturnV1::RitualBelowNecromancy => {
+                    let [ritual, left] = r19d_spell_rows_v1(
+                        &game,
+                        (opponent, "Dark Ritual"),
+                        [targeted, faerie_entry],
+                    );
+                    let [answer, resolved] =
+                        r19c_answer_rows_v1(&game, (how, actor), [returner_row, faerie_entry]);
+                    assert!(ritual + 1 < returner_cast && answer + 1 < left && left < resolved);
+                    vec![
+                        ritual,
+                        ritual + 1,
+                        returner_cast,
+                        returner_cast + 1,
+                        returner_row,
+                        answer,
+                        answer + 1,
+                        left,
+                        resolved,
+                        faerie_entry,
+                        removed,
+                    ]
+                }
                 R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy => {
                     let [answer_cast, answered] =
                         r19c_answer_rows_v1(&game, (how, actor), [returner_row, faerie_entry]);
@@ -28677,7 +28801,9 @@ fn counter_response_verdicts_v1(
     // and the answered Aura's cleanup departure.
     let answer = match removal {
         R15lRemovalV1::ReturnedSprite(
-            how @ (R18aReturnV1::AnsweredNecromancy(_) | R18aReturnV1::FlashedNecromancy),
+            how @ (R18aReturnV1::AnsweredNecromancy(_)
+            | R18aReturnV1::RitualBelowNecromancy
+            | R18aReturnV1::FlashedNecromancy),
         ) => Some(r19c_answer_rows_v1(
             &game,
             (how, actor),
@@ -28869,6 +28995,7 @@ fn counter_response_verdicts_v1(
                     R18aReturnV1::Necromancy
                     | R18aReturnV1::BoltedNecromancy
                     | R18aReturnV1::AnsweredNecromancy(_)
+                    | R18aReturnV1::RitualBelowNecromancy
                     | R18aReturnV1::FlashedNecromancy => {
                         edits.extend([
                             (
@@ -29187,6 +29314,81 @@ fn counter_response_verdicts_v1(
     }
     let mut wrong = Vec::new();
     finished_verdicts_v1(&mut wrong, label, &finished, &edits);
+
+    if removal == R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy) {
+        let [cast, departed] =
+            r19d_spell_rows_v1(&game, (opponent, "Dark Ritual"), [targeted, first]);
+        let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = history.get(cast) else {
+            unreachable!("the answering player's lower Ritual")
+        };
+        let chose = targeted_after_v1(&game, returner_rows()[1], receipt.spell);
+        assert!(chose < answer_rows()[0]);
+        assert!(matches!(
+            history.get(chose),
+            Some(CommittedEvent::Targeted { targeting_controller, target_zone_change_count, .. })
+                if *targeting_controller == actor && *target_zone_change_count == receipt.stack_zone_change_count
+        ));
+        if let Ok(done) = &finished {
+            for (kind, edited) in [
+                ("another lower incarnation", next_incarnation(done, chose)),
+                (
+                    "the lower spell never left",
+                    r9_unrelated_row_v1(done, departed),
+                ),
+                ("the lower cast is missing", r9_unrelated_row_v1(done, cast)),
+            ] {
+                verdict_v1(&mut wrong, &format!("{label}: {kind}"), &edited, true);
+            }
+            let edited = next_incarnation(done, chose);
+            let restored = with_history_row_v1(&edited, chose, |row| {
+                *row = serde_json::to_value(&done.engine.event_history[chose]).unwrap();
+            });
+            verdict_v1(
+                &mut wrong,
+                &format!("{label}: lower target restored"),
+                &restored,
+                false,
+            );
+        }
+    }
+
+    // R20e. Check the separate bare cast on an answer to Necromancy and
+    // on a response directly above the counter. Leave its publication intact.
+    let publication = answer
+        .map(|[cast, _]| cast)
+        .or_else(|| (removal == R15lRemovalV1::Force).then_some(first));
+    if let (Some(cast), Ok(done)) = (publication, &finished) {
+        let marker = cast + 1;
+        let original = &done.engine.event_history[marker];
+        let CommittedEvent::SpellCast { controller, .. } = original else {
+            panic!("the response's adjacent cast marker")
+        };
+        let missing = r9_unrelated_row_v1(done, marker);
+        let other = with_history_row_v1(done, marker, |row| {
+            row["SpellCast"]["controller"] = serde_json::to_value(controller.opponent()).unwrap();
+        });
+        let restored = with_history_row_v1(&missing, marker, |row| {
+            *row = serde_json::to_value(original).unwrap();
+        });
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: missing cast marker"),
+            &missing,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: other casting player"),
+            &other,
+            true,
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label}: restored cast marker"),
+            &restored,
+            false,
+        );
+    }
     // Restored: each row moved and moved back to its place.
     let (moved, from, after) = match removal {
         R15lRemovalV1::Force => ("Force of Will's departure", second, entry),
@@ -29670,6 +29872,543 @@ fn flat_v9_round19c_eternal_flashed_necromancy_sprite_removes_brainstorm_after_d
          by the opponent's Necromancy after the actor's Faerie Mastermind answered its trigger, \
          countered Brainstorm, below the actor's Necromancy",
     );
+}
+
+#[test]
+fn flat_v9_round20f_eternal_ritual_countered_below_necromancy_after_sprite_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy),
+        ),
+        "R20f a Ritual between the countering Sprite and the answering Aura is countered",
+    );
+}
+
+#[test]
+fn flat_v9_round20f_eternal_ritual_countered_below_necromancy_after_decree_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RitualBelowNecromancy),
+        ),
+        "R20f a Ritual between the cycled Decree and the answering Aura is countered",
+    );
+}
+
+fn r20d_next_upkeep_v1(state: &mut GameState) -> Result<(), String> {
+    run_until_v1(
+        state,
+        |state, decision| {
+            state.active_player == PlayerId::P1
+                && state.step == Step::Main1
+                && idle_v1(state, decision)
+        },
+        |_, _| None,
+    );
+    Ok(())
+}
+
+fn r20i_activate_oko_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    let thief = put(game, actor, "Oko, Thief of Crowns", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(game, thief, 4);
+    activate_v1(game, thief, 1, &[Target::Object(bloodletter)]);
+}
+
+fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    r20i_activate_oko_v1(game, actor, bloodletter);
+    settle_choosing_v1(game, None);
+    assert!(!crate::continuous_characteristics_v1::printed_abilities_active(game, bloodletter));
+    assert_eq!(
+        game.objects.get(bloodletter).name,
+        "Bloodletter of Aclazotz"
+    );
+}
+
+fn r20j_scream_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    let aura = put(game, actor, "Unable to Scream", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+    cast_v1(game, aura, &[Target::Object(bloodletter)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(game, bloodletter))
+    );
+    assert!(!crate::continuous_characteristics_v1::printed_abilities_active(game, bloodletter));
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R20RemovalV1 {
+    Before,
+    Waiting,
+    After,
+    ScreamBefore,
+    ScreamAfter,
+}
+
+/// The same printed card throughout. In the middle case, activate before
+/// Ritual and leave the ability waiting until after Reanimate. The loss
+/// differs from the first game despite the earlier target in both histories.
+fn r20d_loss_v1(counter: R16aCounterV1, removal: R20RemovalV1) {
+    use R20RemovalV1::{After, Before, ScreamAfter, ScreamBefore, Waiting};
+    let early = matches!(removal, Before | ScreamBefore);
+    let waiting = removal == Waiting;
+    let after = matches!(removal, After | ScreamAfter);
+    let scream = matches!(removal, ScreamBefore | ScreamAfter);
+    let suppress = if scream { r20j_scream_v1 } else { r20d_elk_v1 };
+    let actor = PlayerId::P0;
+    let how = if early {
+        R18aReturnV1::Reanimate
+    } else {
+        R18aReturnV1::BloodletterReanimate
+    };
+    let route = R9lRouteV1::RemovedAfterTarget(counter, R15lRemovalV1::ReturnedSprite(how), false);
+    let (settled, _) = r9l_game_responding_v1(
+        actor,
+        true,
+        route,
+        |game| {
+            if early {
+                let bloodletter = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+                suppress(game, actor, bloodletter);
+            }
+        },
+        |game| {
+            if waiting {
+                let bloodletter = game
+                    .objects
+                    .iter()
+                    .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+                    .unwrap();
+                r20i_activate_oko_v1(game, actor, bloodletter);
+                assert!(
+                    matches!(next_v1(game), Decision::CastSpellOrPass { player, .. }
+                if player == actor)
+                );
+                assert_eq!(game.stack.len(), 1);
+                assert!(
+                    crate::continuous_characteristics_v1::printed_abilities_active(
+                        game,
+                        bloodletter
+                    )
+                );
+            }
+        },
+    );
+    let game = settled.expect("the Sprite counters Brainstorm before Ritual is countered");
+    let bloodletter = game
+        .objects
+        .iter()
+        .find_map(|(object, live)| (live.name == "Bloodletter of Aclazotz").then_some(object))
+        .unwrap();
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, bloodletter),
+        after
+    );
+    let expected = if early { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let check = |wrong: &mut Vec<String>, stage: &str, result: &Result<GameState, String>| {
+        let label = format!("Bloodletter {stage}, {removal:?}");
+        r20k_loss_checks_v1(wrong, &label, result, loss, expected, true);
+    };
+    let copied = reanimated_v1(&game, actor, paid);
+    check(&mut wrong, "capture", &copied);
+    if after {
+        let boundary = copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, r20d_next_upkeep_v1));
+        check(&mut wrong, "active through next upkeep", &boundary);
+    }
+    let suppressed = if early || waiting {
+        copied
+    } else {
+        copied.and_then(|done| {
+            continued_v1(&done, |state| {
+                suppress(state, actor, bloodletter);
+                Ok(())
+            })
+        })
+    };
+    if after {
+        check(&mut wrong, "later suppression", &suppressed);
+    }
+    if scream {
+        let ended = suppressed.as_ref().map_err(Clone::clone).and_then(|game| {
+            continued_v1(game, |state| {
+                let aura = state
+                    .objects
+                    .iter()
+                    .find_map(|(id, object)| (object.name == "Unable to Scream").then_some(id))
+                    .unwrap();
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aura)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(aura).zone, Zone::Graveyard);
+                assert!(
+                    crate::continuous_characteristics_v1::printed_abilities_active(
+                        state,
+                        bloodletter
+                    )
+                );
+                Ok(())
+            })
+        });
+        check(&mut wrong, "Aura removed", &ended);
+    }
+    let gone = suppressed
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|state| r12a_cast_down_v1(state, actor, bloodletter));
+    check(&mut wrong, "departed", &gone);
+    let later = suppressed.and_then(|done| continued_v1(&done, r20d_next_upkeep_v1));
+    check(&mut wrong, "next upkeep", &later);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20d_eternal_oko_removes_bloodletter_before_reanimate() {
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::Before);
+}
+
+#[test]
+fn flat_v9_round20d_eternal_oko_removes_bloodletter_after_reanimate() {
+    r20d_loss_v1(R16aCounterV1::Decree, R20RemovalV1::After);
+}
+
+#[test]
+fn flat_v9_round20i_eternal_oko_waits_below_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::Waiting);
+}
+
+#[test]
+fn flat_v9_round20j_eternal_unable_to_scream_before_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::ScreamBefore);
+}
+
+#[test]
+fn flat_v9_round20j_eternal_unable_to_scream_after_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Decree, R20RemovalV1::ScreamAfter);
+}
+
+/// P1 returns the second Sprite over the waiting counter. The paid
+/// landfall is verified again when Metamorph copies its token.
+fn r20k_loss_and_token_v1(game: &GameState, expected: i32) -> (usize, ObjectId) {
+    let actor = PlayerId::P0;
+    let history = &game.engine.event_history;
+    let losses: Vec<_> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, row)| match row {
+            CommittedEvent::LifeLoss { player, amount } if *player == actor.opponent() => {
+                Some((at, *amount))
+            }
+            _ => None,
+        })
+        .collect();
+    let &[(loss, amount)] = losses.as_slice() else {
+        panic!("one Reanimate loss: {losses:?}")
+    };
+    assert_eq!(amount, expected);
+    let receipts = token_receipts_v1(game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy: {receipts:?}")
+    };
+    (loss, paid)
+}
+
+fn r20k_loss_checks_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    result: &Result<GameState, String>,
+    loss: usize,
+    expected: i32,
+    definite: bool,
+) {
+    let actor = PlayerId::P0;
+    let change = |game: &GameState, value: i32| {
+        with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
+    };
+    let edits: &[GameEditV1<'_>] = &[
+        ("other timing", &|g| change(g, 6 - expected)),
+        ("extra doubling", &|g| change(g, 8)),
+        ("unrelated amount", &|g| change(g, 3)),
+    ];
+    finished_verdicts_v1(wrong, label, result, &edits[usize::from(!definite)..]);
+    if let Ok(done) = result {
+        let edited = change(done, 3);
+        verdict_v1(
+            wrong,
+            &format!("{label}: restored"),
+            &change(&edited, expected),
+            false,
+        );
+    }
+    finished_b21_verdict_v1(wrong, &format!("{label}: B21"), actor, result);
+}
+
+/// Oko exchanges the same incarnation after the paid copy was captured.
+/// Under owner ordering the records prove the original controller. In the
+/// other mode the two targets remain but the exchange has no receipt.
+fn r20k_controllers_v1(give_away: bool, ordered: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let original = if give_away { actor } else { opponent };
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (game, _) = r9l_game_setup_v1(actor, true, route, |state| {
+        if ordered {
+            state.engine.runtime_rules = crate::engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+        }
+        assert_eq!(crate::graveyard_order_v1::enabled(state), ordered);
+        put(
+            state,
+            original,
+            "Bloodletter of Aclazotz",
+            Zone::Battlefield,
+        );
+    });
+    let game = game.expect("the response and paid landfall");
+    let expected = if give_away { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let bloodletter = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+        .unwrap();
+    let link = live_link_v1(&game, bloodletter);
+    let mut wrong = Vec::new();
+    let check =
+        |wrong: &mut Vec<String>, stage: &str, game: &Result<GameState, String>, definite| {
+            r20k_loss_checks_v1(
+                wrong,
+                &format!("{stage}, from {original:?}, ordered {ordered}"),
+                game,
+                loss,
+                expected,
+                definite,
+            );
+        };
+    let copied = reanimated_v1(&game, actor, paid);
+    check(&mut wrong, "captured", &copied, true);
+    let exchanged = copied.and_then(|game| {
+        continued_v1(&game, |state| {
+            let oko = put(state, actor, "Oko, Thief of Crowns", Zone::Battlefield);
+            crate::planeswalker_v1::add_loyalty_counters(state, oko, 5);
+            let giver = put(
+                state,
+                original.opponent(),
+                "Giver of Runes",
+                Zone::Battlefield,
+            );
+            let (own, other) = if give_away {
+                (bloodletter, giver)
+            } else {
+                (giver, bloodletter)
+            };
+            activate_v1(state, oko, 2, &[Target::Object(own), Target::Object(other)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(live_link_v1(state, bloodletter), link);
+            assert_eq!(
+                state.objects.get(bloodletter).controller,
+                original.opponent()
+            );
+            assert_eq!(state.objects.get(giver).controller, original);
+            assert_eq!(state.engine.event_history.iter().any(|row|
+            matches!(row, CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
+                if *permanent == link && *controller == original.opponent())), ordered);
+            Ok(())
+        })
+    });
+    check(&mut wrong, "exchange", &exchanged, ordered);
+    let gone = exchanged.and_then(|game| r12a_cast_down_v1(&game, actor, bloodletter));
+    check(&mut wrong, "exchange then departure", &gone, ordered);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20k_eternal_bloodletter_exchanged_after_reanimate() {
+    r20k_controllers_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_acquire_bloodletter_after_reanimate() {
+    r20k_controllers_v1(false, false);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_bloodletter_ordered_exchange_after_reanimate() {
+    r20k_controllers_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round20k_eternal_ordered_acquisition_of_bloodletter_after_reanimate() {
+    r20k_controllers_v1(false, true);
+}
+
+fn r20l_sting_v1(game: &mut GameState, host: ObjectId) {
+    let actor = PlayerId::P0;
+    let wasp = put(game, actor, "The Wondrous Wasp", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, wasp, &[]);
+    settle_choosing_v1(game, Some(host));
+    assert!(game.objects.get(host).tapped);
+    assert!(crate::eternal_cube_c7c_v1::removal_timestamp(game, host).is_some());
+}
+
+/// A sting removes the printed ability while the Wasp stays. After Bolt
+/// only its presence and a candidate target at the time can survive.
+fn r20l_wasp_v1(early: bool) {
+    let actor = PlayerId::P0;
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (game, _) = r9l_game_setup_v1(actor, true, route, |game| {
+        let host = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        if early {
+            r20l_sting_v1(game, host);
+        }
+    });
+    let game = game.expect("the response and paid landfall");
+    let expected = if early { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "before any later sting",
+        &copied,
+        loss,
+        expected,
+        true,
+    );
+    let host = game
+        .objects
+        .iter()
+        .find_map(|(object, live)| (live.name == "Bloodletter of Aclazotz").then_some(object))
+        .unwrap();
+    let stung = if early {
+        copied
+    } else {
+        let result = copied.and_then(|game| {
+            continued_v1(&game, |state| {
+                r20l_sting_v1(state, host);
+                Ok(())
+            })
+        });
+        r20k_loss_checks_v1(&mut wrong, "later sting", &result, loss, expected, true);
+        result
+    };
+    let gone = stung.and_then(|game| {
+        continued_v1(&game, |state| {
+            let wasp = state
+                .objects
+                .iter()
+                .find_map(|(object, live)| (live.name == "The Wondrous Wasp").then_some(object))
+                .unwrap();
+            let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+            cast_v1(state, bolt, &[Target::Object(wasp)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(wasp).zone, Zone::Graveyard);
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "Wasp gone", &gone, loss, expected, !early);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20l_eternal_wasp_stings_bloodletter_before_reanimate() {
+    r20l_wasp_v1(true);
+}
+
+#[test]
+fn flat_v9_round20l_eternal_wasp_stings_bloodletter_after_reanimate() {
+    r20l_wasp_v1(false);
+}
+
+/// The opponent's attack can suppress the doubling through the actor's
+/// whole turn. At the next upkeep the game drops even a resolved binding.
+fn r20m_binding_v1(bind: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(opponent);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
+    let target = if bind { host } else { other };
+    run_until_v1(
+        &mut game,
+        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(&mut game, Action::DeclareAttackers(vec![binder]));
+    run_until_v1(
+        &mut game,
+        |game, choice| {
+            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, choice)
+        },
+        |_, choice| match choice {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == binder => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            _ => None,
+        },
+    );
+    let bound = |game: &GameState, object| {
+        crate::eternal_sideboard_s1e_v1::removal_timestamp(game, object).is_some()
+    };
+    assert!(bound(&game, target));
+    assert_eq!(bound(&game, host), bind);
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
+    let state = result.expect("the response and paid landfall after the attack");
+    let expected = if bind { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&state, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&state, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "before expiry", &copied, loss, expected, true);
+    let expired = copied.and_then(|state| {
+        continued_v1(&state, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(!bound(state, target));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "after expiry", &expired, loss, expected, !bind);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20m_eternal_beastbinder_suppresses_bloodletter_through_reanimate() {
+    r20m_binding_v1(true);
+}
+
+#[test]
+fn flat_v9_round20m_eternal_beastbinder_targeted_another_creature() {
+    r20m_binding_v1(false);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
