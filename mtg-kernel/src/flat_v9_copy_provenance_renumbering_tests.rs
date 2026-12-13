@@ -28729,6 +28729,24 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   opponent; undone again, held. And in the round 20b games, the last
 ///   Misdirection's departure moved after the Commandeer's departure;
 ///   undone again, held.
+/// - Round 21d (finding 4): refused too with each crime a provably opposing
+///   target requires replaced by an unrelated row (moved before its target
+///   row when announced): the Commandeer's in round 19d and 20c, the
+///   transferring one's in round 21a, the retarget to Shallow Grave's in
+///   round 20b, the taken Commandeer's announced one in round 21b's kept
+///   game and round 21c, its retarget's in round 21b's retargeting game,
+///   and the taker's in round 21b; with a redirector's or taker's target
+///   row naming the Commandeer's next stack generation; with a
+///   retarget repeating its aim, the Commandeer or the taken one announced
+///   on Shallow Grave; and with a crime on a provably own target, the
+///   redirected Commandeer's announced crime moved onto Misdirection's
+///   announcement and identity. Isolated controls keep every cast marker
+///   aligned and move a crime with its aim: the Commandeer's target row and
+///   crime after its `SpellCast`, Misdirection's target row after its
+///   `SpellCast` or before the Bolt's announcement, and the redirected
+///   Commandeer's last retarget row with its crime after its departure. Each
+///   move or field undone again, held. The earlier moves are relabeled by
+///   the cast marker each shifts.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -29630,6 +29648,163 @@ fn counter_response_verdicts_v1(
             row["CrimeCommitted"]["player"] = serde_json::json!(actor);
         })
     };
+    // Round 21d (rulings 2054-2063, review of 11fce7756, finding 4): each
+    // taker's and redirector's target identity and generation, each retarget
+    // a change of aim, and each crime as its writer requires it on a
+    // provably opposing target or forbids it on a provably own one, each
+    // broken alone with every cast marker kept aligned.
+    // An announced crime replaced by an unrelated row moved before its
+    // target row, which stays just before its publication.
+    let crime_dropped = |state: &GameState, aim: usize| {
+        with_history_row_raised_v1(&r9_unrelated_row_v1(state, aim + 1), aim + 1, aim)
+    };
+    let previous_incarnation = |state: &GameState, at: usize| {
+        with_history_row_v1(state, at, |row| {
+            let named = &mut row["Targeted"]["target_zone_change_count"];
+            if let Some(generation) = named.as_u64() {
+                *named = (generation - 1).into();
+            }
+        })
+    };
+    let aimed_at = |state: &GameState, at: usize, (target, generation): (ObjectId, u32)| {
+        with_history_row_v1(state, at, |row| {
+            row["Targeted"]["target"] = target.0.into();
+            row["Targeted"]["target_zone_change_count"] = serde_json::json!(generation);
+        })
+    };
+    let published = |cast: usize| match game.engine.event_history.get(cast) {
+        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+            (receipt.spell, receipt.stack_item_id)
+        }
+        _ => unreachable!("a published cast at {cast}"),
+    };
+    // The Commandeer of round 19d: its crime dropped; its target row and
+    // then its crime moved after its `SpellCast`, out of its announcement.
+    let commandeer_crime_dropped: EditFnV1<'_> =
+        &|state| crime_dropped(state, commandeer_rows()[1]);
+    let commandeer_announced_late: EditFnV1<'_> = &|state| {
+        let [cast, aim, ..] = commandeer_rows();
+        let moved = with_history_row_moved_v1(state, aim, cast + 1);
+        with_cast_indices_aligned_v1(&with_history_row_moved_v1(&moved, aim, cast + 1))
+    };
+    let commandeer_announced_late_back: EditFnV1<'_> = &|state| {
+        let [cast, aim, ..] = commandeer_rows();
+        let raised = with_history_row_raised_v1(&commandeer_announced_late(state), cast, aim);
+        with_cast_indices_aligned_v1(&with_history_row_raised_v1(&raised, cast + 1, aim + 1))
+    };
+    // Round 20b's games: the last Misdirection's target row naming the
+    // Commandeer's next stack generation; the retarget to Shallow Grave
+    // without its crime. Redirected: the Commandeer announced on Shallow
+    // Grave, its retarget then repeating it; its announced crime moved to
+    // Misdirection's announcement, on the remover's own Commandeer; its last
+    // retarget row and crime both moved after its departure.
+    let misdirection_aim = || {
+        let (commandeer, _) = published(redirected_rows().0[0]);
+        let [cast, ..] = *redirected_rows().1.last().expect("a Misdirection");
+        targeted_row_v1(&game, commandeer, published(cast).1)
+    };
+    let misdirection_restacked: EditFnV1<'_> = &|state| next_incarnation(state, misdirection_aim());
+    let misdirection_restacked_back: EditFnV1<'_> =
+        &|state| previous_incarnation(&misdirection_restacked(state), misdirection_aim());
+    let to_grave_crimeless: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, to_grave() + 1);
+    let commandeer_announced_grave: EditFnV1<'_> = &|state| {
+        aimed_at(
+            state,
+            redirected_rows().0[0] - 2,
+            r19d_grave_v1(&game, returner_rows()[0]),
+        )
+    };
+    let commandeer_announced_grave_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &commandeer_announced_grave(state),
+            redirected_rows().0[0] - 2,
+            (lower, lower_generation),
+        )
+    };
+    let misdirection_crime: EditFnV1<'_> = &|state| {
+        let (cast, misdirection) = (redirected_rows().0[0], redirected_rows().1[0][0]);
+        let moved = with_history_row_moved_v1(state, cast - 1, misdirection - 1);
+        let named = with_history_row_v1(&moved, misdirection - 1, |row| {
+            row["CrimeCommitted"]["targeting_stack_item"] =
+                serde_json::json!(published(misdirection).1);
+        });
+        with_cast_indices_aligned_v1(&named)
+    };
+    let misdirection_crime_back: EditFnV1<'_> = &|state| {
+        let (cast, misdirection) = (redirected_rows().0[0], redirected_rows().1[0][0]);
+        let named = with_history_row_v1(&misdirection_crime(state), misdirection - 1, |row| {
+            row["CrimeCommitted"]["targeting_stack_item"] = serde_json::json!(published(cast).1);
+        });
+        with_cast_indices_aligned_v1(&with_history_row_raised_v1(
+            &named,
+            misdirection - 1,
+            cast - 1,
+        ))
+    };
+    let final_aim_crime_late: EditFnV1<'_> = &|state| {
+        let (retarget, left) = (last_retarget(), redirected_left());
+        let moved = with_history_row_moved_v1(state, retarget, left);
+        with_history_row_moved_v1(&moved, retarget, left)
+    };
+    let final_aim_crime_late_back: EditFnV1<'_> = &|state| {
+        let (retarget, left) = (last_retarget(), redirected_left());
+        let raised = with_history_row_raised_v1(&final_aim_crime_late(state), left - 1, retarget);
+        with_history_row_raised_v1(&raised, left, retarget + 1)
+    };
+    // Round 19d's Misdirection: its target row moved after its `SpellCast`,
+    // or before the Bolt's announcement, every cast marker kept aligned.
+    let retarget_aim_late_aligned: EditFnV1<'_> =
+        &|state| with_cast_indices_aligned_v1(&retarget_aim_late(state));
+    let retarget_aim_late_aligned_back: EditFnV1<'_> = &|state| {
+        let [cast, aim, ..] = retarget_rows();
+        with_cast_indices_aligned_v1(&with_history_row_raised_v1(
+            &retarget_aim_late_aligned(state),
+            cast + 1,
+            aim,
+        ))
+    };
+    let retarget_aim_early_aligned: EditFnV1<'_> =
+        &|state| with_cast_indices_aligned_v1(&retarget_aim_early(state));
+    let retarget_aim_early_aligned_back: EditFnV1<'_> = &|state| {
+        let [_, aim, _, _, bolt_cast] = retarget_rows();
+        with_cast_indices_aligned_v1(&with_history_row_moved_v1(
+            &retarget_aim_early_aligned(state),
+            bolt_cast - 1,
+            aim,
+        ))
+    };
+    // Round 21a's transferring Commandeer: its crime dropped.
+    let retaker_crime_dropped: EditFnV1<'_> = &|state| crime_dropped(state, retaker_rows()[1]);
+    // Round 21b's and 21c's: the taker's target row naming the taken
+    // Commandeer's next stack generation; each announced crime dropped; the
+    // retargeted one announced on Shallow Grave, its retarget then repeating
+    // it, or that retarget without its crime.
+    let taker_restacked: EditFnV1<'_> = &|state| next_incarnation(state, retaken_rows()[4]);
+    let taker_restacked_back: EditFnV1<'_> =
+        &|state| previous_incarnation(&taker_restacked(state), retaken_rows()[4]);
+    let taken_crime_dropped: EditFnV1<'_> = &|state| crime_dropped(state, retaken_rows()[1]);
+    let taker_crime_dropped: EditFnV1<'_> = &|state| crime_dropped(state, retaken_rows()[4]);
+    let taken_announced_grave: EditFnV1<'_> = &|state| {
+        aimed_at(
+            state,
+            retaken_rows()[1],
+            r19d_grave_v1(&game, returner_rows()[0]),
+        )
+    };
+    let taken_announced_grave_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &taken_announced_grave(state),
+            retaken_rows()[1],
+            (lower, lower_generation),
+        )
+    };
+    let retaken_crimeless: EditFnV1<'_> = &|state| {
+        let retarget = retaken
+            .expect("the taken Commandeer's rows")
+            .1
+            .expect("the taken Commandeer's retarget");
+        r9_unrelated_row_v1(state, retarget + 1)
+    };
     // Round 19c (rulings 1938-1947): the answer's cast and its resolution,
     // and the answered Aura's cleanup departure.
     let answer = match removal {
@@ -29991,7 +30166,8 @@ fn counter_response_verdicts_v1(
                                 // Round 20a (rulings 2005-2017): out of its
                                 // announcement, or a conflicting crime.
                                 (
-                                    "the Commandeer's target row moved after its publication",
+                                    "the Commandeer's target row moved after its publication, \
+                                     shifting its cast marker",
                                     commandeer_aim_late,
                                 ),
                                 (
@@ -30001,7 +30177,8 @@ fn counter_response_verdicts_v1(
                             ]);
                             restorations.extend([
                                 (
-                                    "the Commandeer's target row moved after its publication",
+                                    "the Commandeer's target row moved after its publication, \
+                                     shifting its cast marker",
                                     commandeer_aim_back,
                                 ),
                                 (
@@ -30009,6 +30186,20 @@ fn counter_response_verdicts_v1(
                                     commandeer_crime_back,
                                 ),
                             ]);
+                            // Round 21d (rulings 2054-2063, review of
+                            // 11fce7756, finding 4): its crime on the other
+                            // player's spell dropped; its target row and crime
+                            // moved together after its `SpellCast`, cast
+                            // markers aligned. Each undone again.
+                            let crimeless = "the Commandeer's crime replaced by an unrelated row \
+                                             moved before its target row";
+                            let late = "the Commandeer's target row and crime moved after its \
+                                        `SpellCast`, cast markers aligned";
+                            edits.extend([
+                                (crimeless, commandeer_crime_dropped),
+                                (late, commandeer_announced_late),
+                            ]);
+                            restorations.push((late, commandeer_announced_late_back));
                         }
                         // Round 20b (rulings 2005-2017, review of 504207bea,
                         // finding 2): each retarget's evidence broken alone,
@@ -30032,7 +30223,8 @@ fn counter_response_verdicts_v1(
                                     to_grave_other,
                                 ),
                                 (
-                                    "the Commandeer's last retarget row moved after its departure",
+                                    "the Commandeer's last retarget row alone moved after its \
+                                     departure",
                                     final_aim_late,
                                 ),
                                 (
@@ -30057,6 +30249,45 @@ fn counter_response_verdicts_v1(
                                         Commandeer's departure";
                             edits.push((late, redirector_late));
                             restorations.push((late, redirector_late_back));
+                            // Round 21d (rulings 2054-2063, review of
+                            // 11fce7756, finding 4): the redirector's target
+                            // generation, and the crime the retarget to the
+                            // other player's Shallow Grave requires.
+                            let restacked = "the last Misdirection's target row naming the \
+                                             Commandeer's next stack generation";
+                            let crimeless = "the Commandeer's crime on its retarget to Shallow \
+                                             Grave replaced by an unrelated row";
+                            edits.extend([
+                                (restacked, misdirection_restacked),
+                                (crimeless, to_grave_crimeless),
+                            ]);
+                            restorations.push((restacked, misdirection_restacked_back));
+                        }
+                        // Round 21d: the Commandeer's own announcement on
+                        // Shallow Grave, its retarget then repeating its aim;
+                        // its announced crime moved with the identity onto
+                        // Misdirection's announcement, aimed at the remover's
+                        // own Commandeer, cast markers aligned; its one
+                        // retarget, with its crime, moved after its
+                        // departure. Each undone again.
+                        if how == R18aReturnV1::RedirectedCommandeer {
+                            let repeated = "the Commandeer's announced target row naming Shallow \
+                                            Grave";
+                            let misplaced = "the Commandeer's announced crime moved to \
+                                             Misdirection's announcement and identity, cast \
+                                             markers aligned";
+                            let late = "the Commandeer's last retarget row and its crime moved \
+                                        after its departure";
+                            edits.extend([
+                                (repeated, commandeer_announced_grave),
+                                (misplaced, misdirection_crime),
+                                (late, final_aim_crime_late),
+                            ]);
+                            restorations.extend([
+                                (repeated, commandeer_announced_grave_back),
+                                (misplaced, misdirection_crime_back),
+                                (late, final_aim_crime_late_back),
+                            ]);
                         }
                         if matches!(
                             how,
@@ -30107,6 +30338,16 @@ fn counter_response_verdicts_v1(
                                 (retakes[3].0, retaker_late_death_back),
                                 (retakes[4].0, retaker_unfinished_back),
                             ]);
+                            // Round 21d (rulings 2054-2063, review of
+                            // 11fce7756, finding 4): the crime its aim at the
+                            // other player's Reanimate requires.
+                            if how == R18aReturnV1::CommandeerTransferredReanimate {
+                                edits.push((
+                                    "the retargeting Commandeer's crime replaced by an unrelated \
+                                     row moved before its target row",
+                                    retaker_crime_dropped,
+                                ));
+                            }
                         }
                         // Round 21b (rulings 2054-2063, review of 11fce7756,
                         // finding 2): a taken Commandeer resolves under its
@@ -30152,6 +30393,44 @@ fn counter_response_verdicts_v1(
                                     retaken_retarget_old,
                                 ));
                             }
+                            // Round 21d (rulings 2054-2063, review of
+                            // 11fce7756, finding 4): the taker's target
+                            // generation; each crime its aim at the other
+                            // player's spell requires; the retarget a change
+                            // of aim. Each undone again where it changes a
+                            // row.
+                            if how != R18aReturnV1::CounteredCommandeer {
+                                let restacked = "the taker's target row naming the taken \
+                                                 Commandeer's next stack generation";
+                                edits.extend([
+                                    (restacked, taker_restacked),
+                                    (
+                                        "the taker's crime replaced by an unrelated row moved \
+                                         before its target row",
+                                        taker_crime_dropped,
+                                    ),
+                                ]);
+                                restorations.push((restacked, taker_restacked_back));
+                            }
+                            if retarget.is_some() {
+                                let repeated = "the taken Commandeer's announced target row \
+                                                naming Shallow Grave";
+                                edits.extend([
+                                    (repeated, taken_announced_grave),
+                                    (
+                                        "the taken Commandeer's crime on its retarget replaced by \
+                                         an unrelated row",
+                                        retaken_crimeless,
+                                    ),
+                                ]);
+                                restorations.push((repeated, taken_announced_grave_back));
+                            } else {
+                                edits.push((
+                                    "the taken Commandeer's crime replaced by an unrelated row \
+                                     moved before its target row",
+                                    taken_crime_dropped,
+                                ));
+                            }
                         }
                         // Round 19d: the retarget is Misdirection's own,
                         // completed while the Sprite was in its graveyard.
@@ -30178,25 +30457,43 @@ fn counter_response_verdicts_v1(
                                 // Round 20a (rulings 2005-2017): out of its
                                 // announcement, either way.
                                 (
-                                    "Misdirection's target row moved after its publication",
+                                    "Misdirection's target row moved after its publication, \
+                                     shifting its cast marker",
                                     retarget_aim_late,
                                 ),
                                 (
                                     "Misdirection's target row moved before the Bolt's \
-                                     announcement",
+                                     announcement, shifting the Bolt's cast marker",
                                     retarget_aim_early,
                                 ),
                             ]);
                             restorations.extend([
                                 (
-                                    "Misdirection's target row moved after its publication",
+                                    "Misdirection's target row moved after its publication, \
+                                     shifting its cast marker",
                                     retarget_aim_late_back,
                                 ),
                                 (
                                     "Misdirection's target row moved before the Bolt's \
-                                     announcement",
+                                     announcement, shifting the Bolt's cast marker",
                                     retarget_aim_early_back,
                                 ),
+                            ]);
+                            // Round 21d (rulings 2054-2063, review of
+                            // 11fce7756, finding 4): the same moves with every
+                            // cast marker kept aligned, each isolating the
+                            // target row alone. Each undone again.
+                            let late = "Misdirection's target row moved after its `SpellCast`, \
+                                        cast markers aligned";
+                            let early = "Misdirection's target row moved before the Bolt's \
+                                         announcement, cast markers aligned";
+                            edits.extend([
+                                (late, retarget_aim_late_aligned),
+                                (early, retarget_aim_early_aligned),
+                            ]);
+                            restorations.extend([
+                                (late, retarget_aim_late_aligned_back),
+                                (early, retarget_aim_early_aligned_back),
                             ]);
                         }
                         // Round 19d: the doubled loss is exactly the
