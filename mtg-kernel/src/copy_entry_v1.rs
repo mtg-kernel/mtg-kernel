@@ -6274,6 +6274,21 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
+fn spell_copy_creation_v1(state: &GameState, identity: StackItemId) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .find_map(|(created, row)| match row {
+            CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
+                if *stack_item_id == identity =>
+            {
+                Some(created)
+            }
+            _ => None,
+        })
+}
+
 /// A spell copy announces targets after its own creation. Its object
 /// retains the source snapshot even after it ceases to exist.
 fn ended_spell_copy_v1(state: &GameState, created: usize, before: usize) -> Option<(u16, usize)> {
@@ -6377,13 +6392,7 @@ fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -
             }
             continue;
         }
-        if let Some((created, _)) = history
-            .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-            .find(|(_, row)| {
-                matches!(row, CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. }
-                    if stack_item_id == targeting_stack_item)
-            })
-        {
+        if let Some(created) = spell_copy_creation_v1(state, *targeting_stack_item) {
             if created < i
                 && ended_spell_copy_v1(state, created, at).is_some_and(|(def, left)| {
                     Some(def) == card_id_by_name("Vision Charm")
@@ -6546,6 +6555,11 @@ fn bloodletter_aura_at_v1(
 fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
     use crate::cast_identity_v1::PublicIdentityV1;
     let history = &state.engine.event_history;
+    let transfers = |def: u16| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|card| matches!(card.name, "Dominate" | "Blue Sun's Twilight"))
+    };
     let start = history[..at]
         .iter()
         .rposition(is_step_boundary)
@@ -6587,8 +6601,19 @@ fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: u
                     return true;
                 }
                 return matches!(receipt.public_identity, PublicIdentityV1::Known { card_def }
-                if CARD_DEFS.get(usize::from(card_def)).is_some_and(|def|
-                    matches!(def.name, "Dominate" | "Blue Sun's Twilight")));
+                    if transfers(card_def));
+            }
+            if let Some(created) = spell_copy_creation_v1(state, *id) {
+                return created < i
+                    && ended_spell_copy_v1(state, created, history.len()).is_some_and(
+                        |(def, left)| {
+                            transfers(def)
+                                && left > at
+                                && left > i
+                                && last_target_before_v1(state, *id, left)
+                                    == Some((host.object, host.zone_change_count))
+                        },
+                    );
             }
             let paired = history.of_kinds_v2(&[EventKindV1::Targeted]).any(|(_, row)| {
             matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
