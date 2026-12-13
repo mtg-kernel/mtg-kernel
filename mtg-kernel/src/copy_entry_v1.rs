@@ -2278,11 +2278,66 @@ fn targets_before(
         })
 }
 
+/// An entry copy or a paid token can itself be the prototyped Golem.
+/// The caller has already checked the donor's definition and modifiers.
+/// For this same-printing mismatch require the earlier receipt on this
+/// incarnation, in addition to the live prototype and the Aegis evidence.
+fn copied_prototype_origin(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    entry: usize,
+    printing: u16,
+) -> bool {
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    let is_prototype = |values: &CopiableValuesV1| {
+        values.card_def == printing && values.face_index == 0 && values.prototyped
+    };
+    let history = &state.engine.event_history;
+    if crate::eternal_vintage_v1::active_copy(state, donor.object) {
+        if let Some(copy) = noncast_entry_link(state, donor, entry) {
+            return copy.values.as_ref().is_some_and(is_prototype);
+        }
+        // A cast Metamorph retains its physical copy record and the
+        // prototype mark, but no separate noncast values.
+        let Some(metamorph) = card_id_by_name("Phyrexian Metamorph") else {
+            return false;
+        };
+        return crate::standard_cards_v1::archived_copy_printing(state, donor, printing)
+            == Some(metamorph)
+            && history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .take_while(|(at, _)| *at < entry)
+                .any(|(at, event)| matches!(event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == donor.object
+                        && receipt.stack_zone_change_count.checked_add(1) == Some(donor.zone_change_count)
+                        && crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+                            == Ok(Some(metamorph))));
+    }
+    history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < entry)
+        .any(|(_, event)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return false;
+            };
+            match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { token, values, .. } => {
+                    live.v4.is_token && *token == donor && is_prototype(values)
+                }
+                ProvenanceV1::EntryCopyApplied { host, values, .. } => {
+                    !live.v4.is_token && *host == donor && is_prototype(values)
+                }
+                _ => false,
+            }
+        })
+}
+
 /// A returned card loses its exile link, and moving the Aegis removes the
 /// active copy. Check the evidence that survives both moves. Only a physical
-/// prototype now showing its own face can explain this discrepancy. The
-/// copied definitions alone have no timestamps, so require a matching exile
-/// and a target of this exact host during that exile, before entry.
+/// prototype can explain a different printing here. For the same printing
+/// also check whether the host entered as a copy of that prototype.
 fn aegis_over_prototype_at_entry(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2296,12 +2351,10 @@ fn aegis_over_prototype_at_entry(
     };
     if face != 0
         || live.v4.face_index != 0
-        || live.v4.is_token
         || live.zone_change_count != donor.zone_change_count
         || !crate::eternal_pauper_pf2c_v1::shows_prototype(state, donor.object)
         || !had_card_def(state, donor.object, donor.zone_change_count, live.card_def)
         || !had_card_def(state, donor.object, donor.zone_change_count, borrowed)
-        || archived_copy_printing(state, donor, live.card_def) != Some(live.card_def)
         || CARD_DEFS
             .get(usize::from(live.card_def))
             .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
@@ -2312,6 +2365,13 @@ fn aegis_over_prototype_at_entry(
         || zone_and_zcc_before(state, donor.object, entry)
             != Some((Zone::Battlefield, donor.zone_change_count))
     {
+        return false;
+    }
+    let physical = !live.v4.is_token
+        && archived_copy_printing(state, donor, live.card_def) == Some(live.card_def);
+    let same_printing_copy =
+        || live.card_def == borrowed && copied_prototype_origin(state, donor, entry, borrowed);
+    if !physical && !same_printing_copy() {
         return false;
     }
     state
