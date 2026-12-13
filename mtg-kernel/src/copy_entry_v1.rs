@@ -3528,10 +3528,9 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
-/// Saheeli saves a host once even if she copies over it repeatedly.
-/// Cleanup installs that saved definition, face, modifiers and prototype.
-/// Compare the layer immediately below her first application. An entry
-/// copy can supersede a token's creation values before she ever sees it.
+/// Saheeli saves the raw modifiers and prototype on first use. Renewing
+/// over an intervening Aegis can replace the definition she will uncover.
+/// An entry copy can supersede a token's creation before either effect.
 fn saved_saheeli_values_match_v1(
     state: &GameState,
     host: ObjectLinkV4,
@@ -3558,9 +3557,13 @@ fn saved_saheeli_values_match_v1(
         .or_else(|| latest_battlefield_entry(state, host.object, history.len()))
         .map_or(0, |at| at + 1);
     let mut overlay = history.len();
+    let mut renewal = None;
     for (offset, event) in history[start..].iter().enumerate() {
         match event {
-            CommittedEvent::UpkeepBegan { .. } => overlay = history.len(),
+            CommittedEvent::UpkeepBegan { .. } => {
+                overlay = history.len();
+                renewal = None;
+            }
             CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
                 ProvenanceV1::EntryCopyApplied { host: later, .. }
                     if installed_at.is_some() && *later == host =>
@@ -3568,7 +3571,11 @@ fn saved_saheeli_values_match_v1(
                     return true
                 }
                 ProvenanceV1::SaheeliApplied { host: target, .. } if *target == host => {
-                    overlay = overlay.min(start + offset);
+                    if overlay == history.len() {
+                        overlay = start + offset;
+                    } else {
+                        renewal = Some((start + offset, journal.as_ref()));
+                    }
                 }
                 _ => {}
             },
@@ -3602,15 +3609,47 @@ fn saved_saheeli_values_match_v1(
         return true;
     }
     if saved.card_def != definition {
-        return aegis_definition_at_v1(
-            state,
-            host,
-            definition,
-            saved.card_def,
-            saved.face_index,
-            start,
-            overlay,
-        );
+        let borrowed_at = |at| {
+            aegis_definition_at_v1(
+                state,
+                host,
+                definition,
+                saved.card_def,
+                saved.face_index,
+                start,
+                at,
+            )
+        };
+        if borrowed_at(overlay) {
+            return true;
+        }
+        // A later equip can supply the saved form only through another
+        // activation on this host. Keep the first overlay as the boundary
+        // for transforms and for unrelated replacement effects.
+        let Some((
+            at,
+            ProvenanceV1::SaheeliApplied {
+                source,
+                stack_item,
+                model,
+                values: applied,
+                ..
+            },
+        )) = renewal
+        else {
+            return false;
+        };
+        return crate::standard_cards_v1::active_aegis_copy(state, host.object)
+            && borrowed_at(at)
+            && saheeli_application_direct_v1(
+                state,
+                at,
+                *source,
+                *stack_item,
+                host,
+                *model,
+                applied,
+            );
     }
     face_after_transforms_between(
         state,
