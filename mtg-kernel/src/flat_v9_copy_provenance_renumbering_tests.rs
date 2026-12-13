@@ -26430,6 +26430,32 @@ fn r19a_returned_edits_v1(
                     "the Bolted Sprite's death moved after the returning Necromancy's entry",
                     move |state| with_history_row_moved_v1(state, died, returner_row),
                 ));
+                edits.push(r14j_edit_v1(
+                    "the death after the Aura entered, with its cast index repaired",
+                    move |state| {
+                        assert!(died < returner_cast && returner_cast + 1 < returner_row);
+                        let moved = with_history_row_moved_v1(state, died, returner_row);
+                        let cast = returner_cast - 1;
+                        let adjusted = with_history_row_v1(&moved, cast, |row| {
+                            row["PublishedCastIdentityV1"]["receipt"]["spell_cast_history_index"] =
+                                serde_json::json!(cast + 1);
+                        });
+                        let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+                            adjusted.engine.event_history.get(cast)
+                        else {
+                            panic!("the returning Aura's publication moved one row earlier")
+                        };
+                        assert_eq!(receipt.spell, returning);
+                        assert!(crate::cast_identity_v1::checked_printing(
+                            &adjusted,
+                            cast,
+                            receipt,
+                            adjusted.objects.get(returning).owner,
+                        )
+                        .is_ok_and(|printing| printing.is_some()));
+                        adjusted
+                    },
+                ));
             }
             if cleaned {
                 edits.push(r14j_edit_v1(
