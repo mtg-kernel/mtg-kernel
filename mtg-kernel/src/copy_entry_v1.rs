@@ -6762,10 +6762,16 @@ fn countered_below_evidence_v1(
     // (`removed_from_below_v1`).
     let (targeted, targeting_controller) = lower_counter_target_v1(state, after, at, spell)?;
     if cycled_decree_before_v1(state, after, targeted, targeting_controller) {
-        return completed_counter_responses_v1(state, targeted, at, None);
+        return completed_counter_responses_v1(state, copies, targeted, at, None);
     }
-    let (entered, sprite, from, controller_before) =
-        sprite_counter_entry_v1(state, after, (targeted, targeting_controller), at, spell)?;
+    let (entered, sprite, from, controller_before) = sprite_counter_entry_v1(
+        state,
+        copies,
+        after,
+        (targeted, targeting_controller),
+        at,
+        spell,
+    )?;
     // An entry no cast made (Aether Vial, Flash): its incarnation's
     // printing, under the target row's controller. A return from a
     // graveyard is under the player its own evidence names (round 14j).
@@ -6797,6 +6803,7 @@ fn countered_below_evidence_v1(
 /// round 17a of PR #1173, rulings 1829-1838).
 fn sprite_counter_entry_v1(
     state: &GameState,
+    copies: &EntryCopiesV1,
     after: usize,
     (targeted, targeting_controller): (usize, PlayerId),
     at: usize,
@@ -6820,7 +6827,7 @@ fn sprite_counter_entry_v1(
     if history[entered..targeted].iter().any(is_step_boundary) {
         return None;
     }
-    completed_counter_responses_v1(state, targeted, at, Some(*sprite))?;
+    completed_counter_responses_v1(state, copies, targeted, at, Some(*sprite))?;
     Some((entered, *sprite, *from, *controller_before))
 }
 
@@ -7036,6 +7043,7 @@ fn lower_counter_target_v1(
 /// the work per departure is bounded by the window.
 fn removed_from_below_v1(
     state: &GameState,
+    copies: &EntryCopiesV1,
     start: usize,
     at: usize,
     spell: ObjectId,
@@ -7048,7 +7056,8 @@ fn removed_from_below_v1(
         return false;
     };
     cycled_decree_before_v1(state, start, targeted, controller)
-        || removing_sprite_entry_v1(state, start, (targeted, controller), at, spell).is_some()
+        || removing_sprite_entry_v1(state, copies, start, (targeted, controller), at, spell)
+            .is_some()
 }
 
 /// Whether a Spellstutter Sprite's entry after the row `start` supplies the
@@ -7067,7 +7076,8 @@ fn removed_from_below_v1(
 ///   that hand's player.
 /// - Round 18a (rulings 1894-1901): or returned from a graveyard, an
 ///   incarnation named Spellstutter Sprite, by a responding Necromancy of
-///   that controller cast after `start`, read from the Aura's own rows
+///   that controller cast after `start`, read from the Aura's own rows and,
+///   round 19c (rulings 1938-1947), the completed answers to its trigger
 ///   (`necromancy_returned_sprite_v1`). Round 18b (rulings 1902-1909): or
 ///   by the resolution of that controller's Shallow Grave, Corpse Dance or
 ///   Reanimate cast after `start`, read from the spell's own rows
@@ -7083,6 +7093,7 @@ fn removed_from_below_v1(
 /// 1922-1931; `inner_sprite_returns_v1` binds both to this counter).
 fn removing_sprite_entry_v1(
     state: &GameState,
+    copies: &EntryCopiesV1,
     start: usize,
     (targeted, controller): (usize, PlayerId),
     at: usize,
@@ -7127,7 +7138,7 @@ fn removing_sprite_entry_v1(
             if !object_was_named_on_battlefield_at(state, sprite, "Spellstutter Sprite", entered) {
                 None
             } else if let Some(aura_entry) =
-                necromancy_returned_sprite_v1(state, start, entered, sprite, controller)
+                necromancy_returned_sprite_v1(state, copies, start, entered, sprite, controller)
             {
                 Some(Some(aura_entry))
             } else {
@@ -7163,10 +7174,18 @@ fn removing_sprite_entry_v1(
 /// #1173, rulings 1894-1901; `removing_sprite_entry_v1`). Read from that
 /// Aura's own rows, never through the return inference
 /// (`sprite_returned_under_v1`), so nothing recurses:
-/// - The latest row before the return that could stand for another
-///   return, cast or resolution (`return_interval_crossed_v1`) is the
-///   Aura's own entry from the stack, after `start`, with no step boundary
-///   from it to the return: its trigger, the top item, resolved next.
+/// - The latest entry onto the battlefield after `start` and before the
+///   return, other than an unrelated creature's
+///   (`unrelated_creature_entry_v1`), is the Aura's own entry from the
+///   stack, with no step boundary from it to the return.
+/// - Round 19c of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
+///   2): every row from that entry to the return that could stand for
+///   another return, cast or resolution (`return_interval_crossed_v1`)
+///   belongs to a spell cast after the entry that completed before the
+///   return, at its cast's stack generation (`completed_answers_v1`): an
+///   answer to the waiting trigger, which resolves first. Then the trigger,
+///   the top item again, resolved next. With none, as before, it resolved
+///   right after the entry.
 /// - Its latest published cast before that entry, after `start`, by
 ///   `controller`, checked as Necromancy at the generation it entered from,
 ///   under that caster (`necromancy_response_v1`).
@@ -7177,12 +7196,14 @@ fn removing_sprite_entry_v1(
 ///   departure.
 ///
 /// The entry row's `controller_before` is the graveyard's controller, which
-/// need not be the entering player, so it is not read. An answered Aura
-/// trigger, a Sprite returned by any other route, or one returned before
-/// the window refuses. Returns that Aura's entry row (round 19a of PR #1173,
-/// rulings 1922-1931).
+/// need not be the entering player, so it is not read. An unfinished
+/// answer, any other crossing there (a spell removed from below, another
+/// return or entry, a published activation), a Sprite returned by any other
+/// route, or one returned before the window refuses. Returns that Aura's
+/// entry row (round 19a of PR #1173, rulings 1922-1931).
 fn necromancy_returned_sprite_v1(
     state: &GameState,
+    copies: &EntryCopiesV1,
     start: usize,
     entered: usize,
     sprite: ObjectId,
@@ -7192,9 +7213,18 @@ fn necromancy_returned_sprite_v1(
     let (Zone::Graveyard, generation) = zone_and_zcc_before(state, sprite, entered)? else {
         return None;
     };
-    let aura_entry = (start + 1..entered)
-        .rev()
-        .find(|&i| return_interval_crossed_v1(history.get(i)))?;
+    // Round 19c (rulings 1938-1947): look through completed answers and
+    // unrelated creatures, as `sprite_returned_under_v1` does, read by
+    // `completed_answers_v1`, which re-enters no scan.
+    let aura_entry = (start + 1..entered).rev().find(|&i| {
+        matches!(
+            history.get(i),
+            Some(CommittedEvent::ZoneChange {
+                to: Zone::Battlefield,
+                ..
+            })
+        ) && !unrelated_creature_entry_v1(state, copies, i)
+    })?;
     let Some(CommittedEvent::ZoneChange {
         object: aura,
         from: Zone::Stack,
@@ -7204,6 +7234,9 @@ fn necromancy_returned_sprite_v1(
     else {
         return None;
     };
+    if !completed_answers_v1(state, copies, aura_entry, entered) {
+        return None;
+    }
     let (cast_at, receipt) = history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
         .take_while(|(position, _)| *position < aura_entry)
@@ -7223,6 +7256,97 @@ fn necromancy_returned_sprite_v1(
     .then_some(aura_entry)
 }
 
+/// Whether every row after a responding Necromancy's entry `from` and
+/// before its trigger's return at `to` that could stand for another return,
+/// cast or resolution (`return_interval_crossed_v1`) belongs to a spell
+/// cast after `from` that completed before `to` (round 19c of PR #1173,
+/// rulings 1938-1947, review of 80d283b77, finding 2;
+/// `necromancy_returned_sprite_v1`): an answer to the waiting trigger, such
+/// as a second Dark Ritual, which resolves first. The checks of
+/// `completed_spells_between_v1`, by cast identity and stack generation:
+/// - Its published cast after `from`. The same identity published again
+///   while it is on the stack adds nothing; another identity for it
+///   refuses. Its bare `SpellCast` follows the publication; a bare cast
+///   with none refuses.
+/// - Its departure before `to`: its move off the stack at its cast's stack
+///   generation, not onto the battlefield unless it is an unrelated
+///   creature's checked entry (`unrelated_creature_entry_v1`, Faerie
+///   Mastermind), or a Prepare copy's cessation naming its cast identity.
+/// - An unrelated creature from hand contributes no cast or return.
+///
+/// Unlike that scan, nothing else is exempt: a spell from below leaving
+/// the stack, a Sprite's return and any other crossing refuse, as does an
+/// answer still open at `to`. No return is inferred and no scan is
+/// re-entered (`sprite_returned_under_v1`, `completed_spells_between_v1`,
+/// `inner_sprite_returns_v1` and `removed_from_below_v1` are never called),
+/// so nothing recurses and the work is bounded by the window.
+fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, to: usize) -> bool {
+    let history = &state.engine.event_history;
+    // Answers cast after `from` still on the stack: the spell, its cast
+    // identity and its stack generation.
+    let mut open: Vec<(ObjectId, StackItemId, u32)> = Vec::new();
+    for i in from + 1..to {
+        let Some(event) = history.get(i) else {
+            return false;
+        };
+        match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                let cast = (
+                    receipt.spell,
+                    receipt.stack_item_id,
+                    receipt.stack_zone_change_count,
+                );
+                match open.iter().find(|&&(spell, ..)| spell == receipt.spell) {
+                    Some(&open_cast) if open_cast != cast => return false,
+                    Some(_) => {}
+                    None => open.push(cast),
+                }
+            }
+            CommittedEvent::SpellCast { spell, .. } => {
+                if !open.iter().any(|&(open_spell, ..)| open_spell == *spell) {
+                    return false;
+                }
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: left_for,
+                ..
+            } => {
+                let Some(at) = open.iter().position(|&(spell, ..)| spell == *object) else {
+                    return false;
+                };
+                if (*left_for == Zone::Battlefield
+                    && !unrelated_creature_entry_v1(state, copies, i))
+                    || zone_and_zcc_before(state, *object, i) != Some((Zone::Stack, open[at].2))
+                {
+                    return false;
+                }
+                open.remove(at);
+            }
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let Some(at) = open
+                    .iter()
+                    .position(|&(_, identity, _)| identity == *stack_item_id)
+                else {
+                    return false;
+                };
+                open.remove(at);
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Hand,
+                to: Zone::Battlefield,
+                ..
+            } if !open.iter().any(|&(spell, ..)| spell == *object)
+                && unrelated_creature_entry_v1(state, copies, i) => {}
+            event if return_interval_crossed_v1(Some(event)) => return false,
+            _ => {}
+        }
+    }
+    open.is_empty()
+}
+
 /// The rows that completed counters by Spellstutter Sprites returned from a
 /// graveyard account for between the rows `start` and `end` (round 19a of
 /// PR #1173, rulings 1922-1931, review of 80d283b77, finding 1): a Sprite
@@ -7236,8 +7360,10 @@ fn necromancy_returned_sprite_v1(
 ///   (`cycled_decree_before_v1`).
 /// - The Sprite's checked entry for that counter (`removing_sprite_entry_v1`),
 ///   from a graveyard: by a responding Necromancy of the target row's
-///   controller cast after `start`, the latest crossing before the return
-///   (`necromancy_returned_sprite_v1`), or by that controller's resolving
+///   controller cast after `start`, the latest entry before the return but
+///   unrelated creatures', with only completed answers to its trigger
+///   between (`necromancy_returned_sprite_v1`, round 19c of PR #1173,
+///   rulings 1938-1947), or by that controller's resolving
 ///   Shallow Grave, Corpse Dance or Reanimate cast after `start`
 ///   (`spell_returned_sprite_v1`).
 ///
@@ -7248,7 +7374,12 @@ fn necromancy_returned_sprite_v1(
 /// inferred and no scan is re-entered (`sprite_returned_under_v1` and
 /// `completed_spells_between_v1` are never called), so nothing recurses and
 /// the work is bounded by the rows of the window read per departure.
-fn inner_sprite_returns_v1(state: &GameState, start: usize, end: usize) -> Vec<usize> {
+fn inner_sprite_returns_v1(
+    state: &GameState,
+    copies: &EntryCopiesV1,
+    start: usize,
+    end: usize,
+) -> Vec<usize> {
     let history = &state.engine.event_history;
     let mut rows = Vec::new();
     for i in start + 1..end {
@@ -7271,7 +7402,7 @@ fn inner_sprite_returns_v1(state: &GameState, start: usize, end: usize) -> Vec<u
             continue;
         }
         let Some((entered, aura_entry)) =
-            removing_sprite_entry_v1(state, start, (targeted, controller), i, *object)
+            removing_sprite_entry_v1(state, copies, start, (targeted, controller), i, *object)
         else {
             continue;
         };
@@ -7405,6 +7536,7 @@ fn cycled_decree_before_v1(
 
 fn completed_counter_responses_v1(
     state: &GameState,
+    copies: &EntryCopiesV1,
     targeted: usize,
     at: usize,
     sprite: Option<ObjectId>,
@@ -7419,12 +7551,13 @@ fn completed_counter_responses_v1(
     // incarnation after the target row: a cycled Decree of Silence's
     // trigger or, round 17a (rulings 1829-1838), a Spellstutter Sprite's,
     // cast or put from a hand, or, round 18a (rulings 1894-1901), returned
-    // by a responding Necromancy or, round 18b (rulings 1902-1909), by its
-    // controller's resolving return spell. Every response to that counter
-    // is cast after the target row too, so this scan has already seen them
-    // finish; no proof or scan is re-entered.
+    // by a responding Necromancy (round 19c, rulings 1938-1947: after any
+    // completed answers to its trigger) or, round 18b (rulings 1902-1909),
+    // by its controller's resolving return spell. Every response to that
+    // counter is cast after the target row too, so this scan has already
+    // seen them finish; no proof or scan is re-entered.
     let removed_below = |i: usize, spell: ObjectId, responding: bool| {
-        removed_from_below_v1(state, targeted, i, spell, responding)
+        removed_from_below_v1(state, copies, targeted, i, spell, responding)
     };
     // Responses to the trigger: spells cast after its target row, each
     // with its cast identity and stack generation once published, still on
@@ -7697,7 +7830,7 @@ fn sprite_returned_under_v1(
     let card = (sprite, generation);
     // Round 19a (rulings 1922-1931): the entries that completed counters by
     // Sprites returned from a graveyard account for, never this Aura's.
-    let inner = inner_sprite_returns_v1(state, after, entered);
+    let inner = inner_sprite_returns_v1(state, copies, after, entered);
     // Look through completed responses and unrelated creatures, whether
     // cast or put straight onto the battlefield from hand.
     let aura = (after + 1..entered)
@@ -7798,7 +7931,7 @@ fn completed_spells_between_v1(
     let history = &state.engine.event_history;
     // Round 19a (rulings 1922-1931): the entries that completed counters by
     // Sprites returned from a graveyard account for.
-    let inner = inner_sprite_returns_v1(state, from, to);
+    let inner = inner_sprite_returns_v1(state, copies, from, to);
     // Spells cast after `from` still on the stack: the spell, its cast
     // identity and its stack generation.
     let mut open: Vec<(ObjectId, StackItemId, u32)> = Vec::new();
@@ -7834,7 +7967,7 @@ fn completed_spells_between_v1(
                     // Round 15l: a spell from below, removed while the
                     // trigger waits.
                     if *left_for == Zone::Battlefield
-                        || !removed_from_below_v1(state, from, i, *object, !open.is_empty())
+                        || !removed_from_below_v1(state, copies, from, i, *object, !open.is_empty())
                     {
                         return false;
                     }
@@ -7859,9 +7992,9 @@ fn completed_spells_between_v1(
                     // Round 15l: a Prepare copy from below, by its own cast
                     // identity.
                     let responding = !open.is_empty();
-                    if !prepare_copy_cast_v1(state, i, *stack_item_id)
-                        .is_some_and(|copy| removed_from_below_v1(state, from, i, copy, responding))
-                    {
+                    if !prepare_copy_cast_v1(state, i, *stack_item_id).is_some_and(|copy| {
+                        removed_from_below_v1(state, copies, from, i, copy, responding)
+                    }) {
                         return false;
                     }
                     continue;
