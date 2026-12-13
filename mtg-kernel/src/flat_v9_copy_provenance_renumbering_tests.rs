@@ -16262,8 +16262,11 @@ enum R9lRouteV1 {
     /// owner's Walking Ballista, in the owner's graveyard from setup, of mana
     /// value zero: it enters under the caster with no +1/+1 counter and no
     /// life loss, and the state-based check puts it into its owner's
-    /// graveyard before the trigger resolves (`r15h_reanimated_ballista_v1`).
+    /// graveyard before the trigger resolves.
     TeferiBallista,
+    /// The opponent reanimates its own Lion Sash while the actor's Oko
+    /// activation and Necromancy trigger wait below it.
+    Reconfigure,
     /// Round 16a of PR #1173 (rulings 1770-1779): as `SpriteBelow(false)`,
     /// with the caster's Brainstorm (`R15L_SECOND_BELOW_V1`) cast above Dark
     /// Ritual before Necromancy. With Necromancy's trigger waiting, the owner
@@ -16712,6 +16715,7 @@ fn r9l_game_from_v1(
             | R9lRouteV1::SpriteDelivered(..)
             | R9lRouteV1::TeferiReanimate
             | R9lRouteV1::TeferiBallista
+            | R9lRouteV1::Reconfigure
             | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
@@ -16826,6 +16830,14 @@ fn r9l_game_from_v1(
     }
     // Round 14l: the caster's Teferi and the owner's Sprite in its graveyard.
     // Round 15h: the owner's Walking Ballista there instead.
+    let sash = (route == R9lRouteV1::Reconfigure).then(|| {
+        // As in the Reanimate response above the counter, the opponent's
+        // Teferi permission lasts through the actor's turn.
+        crate::eternal_legacy_e8a_v1::e8a_state(&mut state)
+            .sorcery_flash
+            .push(owner);
+        put(&mut state, owner, "Lion Sash", Zone::Graveyard)
+    });
     let teferi = matches!(
         route,
         R9lRouteV1::TeferiReanimate | R9lRouteV1::TeferiBallista
@@ -17181,10 +17193,13 @@ fn r9l_game_from_v1(
         // Round 15h: the caster's Reanimate at the owner's Walking Ballista
         // above the waiting trigger, with no spell below it.
         if let (R9lRouteV1::TeferiBallista, Some([_, ballista])) = (route, teferi) {
-            r15h_reanimated_ballista_v1(state, caster, necromancy, ballista)?;
+            reanimate_above_necromancy_v1(state, caster, necromancy, ballista, Zone::Graveyard)?;
             if state.objects.get(image).zone != Zone::Graveyard {
                 return Err("setup: the Image left its graveyard before the return".into());
             }
+        }
+        if let Some(sash) = sash {
+            reanimate_above_necromancy_v1(state, owner, necromancy, sash, Zone::Battlefield)?;
         }
         if route == R9lRouteV1::Countered {
             let Some(trigger) = state
@@ -17284,19 +17299,15 @@ fn r14l_reanimated_sprite_v1(
     (sprite, offered.into_inner())
 }
 
-/// Round 15h of PR #1173 (rulings 1705-1712): at `player`'s priority with
-/// `necromancy`'s trigger waiting on top of the stack, `player`'s Reanimate,
-/// cast as though it had flash (Teferi's +1), at the other player's Walking
-/// Ballista `ballista` in that player's graveyard. Plays on to a priority
-/// with the trigger on top again and Reanimate gone: the Ballista, of mana
-/// value zero, entered with no +1/+1 counter and no life loss, and, a 0/0,
-/// went to its owner's graveyard by the state-based check. Why not,
-/// otherwise.
-fn r15h_reanimated_ballista_v1(
+/// Return a creature above Necromancy's trigger, checking the target and
+/// the destination before the trigger resolves. Walking Ballista dies as
+/// a 0/0 at the state-based check. Lion Sash remains on the battlefield.
+fn reanimate_above_necromancy_v1(
     game: &mut GameState,
     player: PlayerId,
     necromancy: ObjectId,
-    ballista: ObjectId,
+    card: ObjectId,
+    expected: Zone,
 ) -> Result<(), String> {
     let trigger_on_top = |state: &GameState| {
         state.stack.last().is_some_and(|item| {
@@ -17313,7 +17324,7 @@ fn r15h_reanimated_ballista_v1(
     );
     let reanimate = put(game, player, "Reanimate", Zone::Hand);
     add_mana_v1(game, player, &[(ManaColor::B, 1)]);
-    cast_v1(game, reanimate, &[Target::Object(ballista)]);
+    cast_v1(game, reanimate, &[Target::Object(card)]);
     // Choosing a target only updates the pending cast. Advance to priority
     // without passing so we inspect the finalized spell and its target.
     if !matches!(next_v1(game), Decision::CastSpellOrPass { .. }) {
@@ -17322,9 +17333,9 @@ fn r15h_reanimated_ballista_v1(
     if !game
         .stack
         .last()
-        .is_some_and(|item| item.source == reanimate && item.targets == [Target::Object(ballista)])
+        .is_some_and(|item| item.source == reanimate && item.targets == [Target::Object(card)])
     {
-        return Err("setup: Reanimate does not target the Ballista on top".into());
+        return Err("setup: Reanimate does not target the creature on top".into());
     }
     run_until_v1(
         game,
@@ -17335,9 +17346,9 @@ fn r15h_reanimated_ballista_v1(
         },
         |_, _| None,
     );
-    let zone = game.objects.get(ballista).zone;
-    if zone != Zone::Graveyard || game.objects.get(reanimate).zone != Zone::Graveyard {
-        return Err(format!("setup: the Ballista {zone:?} after Reanimate"));
+    let zone = game.objects.get(card).zone;
+    if zone != expected || game.objects.get(reanimate).zone != Zone::Graveyard {
+        return Err(format!("setup: the creature {zone:?} after Reanimate"));
     }
     Ok(())
 }
@@ -30591,6 +30602,88 @@ fn flat_v9_round21f_eternal_beastbinder_suppresses_scream_on_bloodletter() {
 #[test]
 fn flat_v9_round21f_eternal_beastbinder_leaves_scream_on_bloodletter_active() {
     r21f_bind_scream_v1(false);
+}
+
+/// Oko resolves after the four-life loss. Reconfiguring the Sash on its
+/// controller's next turn overwrites only its layer timestamp. Its
+/// battlefield incarnation, and the earlier Reanimate, do not change.
+#[test]
+fn flat_v9_round21g_eternal_reconfigure_does_not_redate_a_reanimated_lion_sash() {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (game, [image, necro]) = r9l_game_responding_v1(
+        actor,
+        true,
+        R9lRouteV1::Reconfigure,
+        |game| {
+            put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        },
+        |game| {
+            let bloodletter = game
+                .objects
+                .iter()
+                .find_map(|(id, live)| (live.name == "Bloodletter of Aclazotz").then_some(id))
+                .unwrap();
+            r20i_activate_oko_v1(game, actor, bloodletter);
+            assert!(matches!(
+                next_v1(game), Decision::CastSpellOrPass { player, .. } if player == actor
+            ));
+        },
+    );
+    let game = game.expect("the Sash returned above the waiting Necromancy");
+    assert_eq!(game.objects.get(image).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(necro).zone, Zone::Graveyard);
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c5c
+        .necromancies
+        .is_empty());
+    let (loss, paid) = r20k_loss_and_token_v1(&game, 4);
+    let sash = game
+        .objects
+        .iter()
+        .find_map(|(id, live)| (live.name == "Lion Sash").then_some(id))
+        .unwrap();
+    let link = live_link_v1(&game, sash);
+    let timestamp = |state: &GameState| state.objects.get(sash).v4.layer_timestamp.unwrap();
+    let original = timestamp(&game);
+    let elk = crate::eternal_e5a_v1::read_state(&game).unwrap().elks[0].1;
+    assert!(original < elk);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "before reconfigure", &copied, loss, 4, true);
+    let attached = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            let host = put(state, opponent, "Gurmag Angler", Zone::Battlefield);
+            add_mana_v1(state, opponent, &[(ManaColor::C, 2)]);
+            activate_v1(state, sash, 1, &[Target::Object(host)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(
+                state.objects.get(sash).v4.attached_to,
+                Some(live_link_v1(state, host))
+            );
+            assert!(elk < timestamp(state));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "reconfigured", &attached, loss, 4, false);
+    let detached = attached.and_then(|done| {
+        continued_v1(&done, |state| {
+            let changed = timestamp(state);
+            add_mana_v1(state, opponent, &[(ManaColor::C, 2)]);
+            activate_v1(state, sash, 2, &[]);
+            settle_choosing_v1(state, None);
+            assert!(state.objects.get(sash).v4.attached_to.is_none());
+            assert_eq!(timestamp(state), changed);
+            assert_eq!(live_link_v1(state, sash), link);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "unattached again", &detached, loss, 4, false);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
