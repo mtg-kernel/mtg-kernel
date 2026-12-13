@@ -512,14 +512,14 @@ pub(crate) fn answer_discard(state: &mut GameState, chosen: Vec<ObjectId>) -> Re
     run(state, OperationV1::Discard { chosen })
 }
 
-/// The first discard prompt and its answer both precede expiration.
+/// An end-turn effect can also replace an open cleanup priority window.
 pub(crate) fn awaiting_expiration(state: &GameState) -> bool {
-    state
-        .engine
-        .time_stop_v1
-        .0
-        .as_ref()
-        .is_some_and(|owner| matches!(owner.phase, PhaseV1::Discard | PhaseV1::Expiration))
+    state.engine.time_stop_v1.0.as_ref().is_some_and(|owner| {
+        matches!(
+            owner.phase,
+            PhaseV1::BeforeCleanup | PhaseV1::Discard | PhaseV1::Expiration
+        )
+    })
 }
 
 pub(crate) fn at_priority(state: &GameState) -> bool {

@@ -2067,16 +2067,19 @@ fn saheeli_expired_v1(row: &CommittedEvent) -> bool {
             if journal.expires_effects())
 }
 
-// A first discard on either path still owes expiration after its answer.
-// Priority in an earlier cleanup already establishes a completed pass.
+// During cleanup priority the preceding expiration only covers earlier
+// effects. A fresh activation must survive until cleanup repeats.
 // A stopped drive can have expired the effect before updating the phase.
 fn temporary_copy_may_have_expired_v1(state: &GameState, at: usize) -> bool {
+    use crate::engine::{ordinary_cleanup_v1, time_stop_v1};
     let history = &state.engine.event_history;
     (at < history.len() && history[at + 1..].iter().any(saheeli_expired_v1))
         || state.step == crate::state::Step::Untap
         || (state.step == crate::state::Step::Cleanup
-            && ((!crate::engine::ordinary_cleanup_v1::awaiting_expiration(state)
-                && !crate::engine::time_stop_v1::awaiting_expiration(state))
+            && ((!ordinary_cleanup_v1::awaiting_expiration(state)
+                && !ordinary_cleanup_v1::at_priority(state)
+                && !time_stop_v1::awaiting_expiration(state)
+                && !time_stop_v1::at_priority(state))
                 || state.engine.halted.is_some()
                 || crate::step_bound_v1::work_exceeded_v1(state)))
 }
