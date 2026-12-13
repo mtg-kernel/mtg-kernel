@@ -53931,6 +53931,17 @@ fn equal_man_receipt_v1(
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A resolved cast gives Reanimate a second recorded spell identity to
+/// exchange with under B21, even before the donor's later copy or when
+/// the Woodland model stays in the graveyard.
+fn earlier_ritual_v1(game: &mut GameState, actor: PlayerId) {
+    let ritual = put(game, actor, "Dark Ritual", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::B, 1)]);
+    cast_v1(game, ritual, &[]);
+    settle_choosing_v1(game, None);
+    assert_eq!(game.objects.get(ritual).zone, Zone::Graveyard);
+}
+
 #[test]
 fn flat_v9_round19au_eternal_absorbing_man_later_copies_its_receiver() {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
@@ -53942,6 +53953,7 @@ fn flat_v9_round19au_eternal_absorbing_man_later_copies_its_receiver() {
         "Absorbing Man",
         Zone::Battlefield,
     );
+    earlier_ritual_v1(&mut game, actor);
     let earlier = reanimate_metamorph_copying_v1(&mut game, actor, man);
     let born = capture(&game, man).unwrap();
     let receiver = capture(&game, earlier).unwrap();
@@ -56206,10 +56218,12 @@ fn expired_woodland_donor_v1(move_model: bool) {
     let land = game.objects.get(host).card_def;
     let model = put(&mut game, actor, "Myr Enforcer", Zone::Graveyard);
     let enforcer = game.objects.get(model).card_def;
-    for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
+    for filler in ["Island", "Llanowar Elves", "Mind Stone"] {
         put(&mut game, actor, filler, Zone::Graveyard);
     }
-    add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
+    // Ritual supplies the instant in the graveyard and the generic mana.
+    earlier_ritual_v1(&mut game, actor);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 2)]);
     activate_v1(&mut game, host, 0, &[Target::Object(model)]);
     settle_choosing_v1(&mut game, None);
     assert_eq!(game.objects.get(host).card_def, enforcer);
