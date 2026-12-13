@@ -6338,6 +6338,71 @@ pub(crate) fn aegis_copies_beneath_saheeli(
     })
 }
 
+/// A card lent by an Aegis can return and acquire several more copies.
+/// For that earlier loan alone, recover its printing when the oldest saved
+/// form agrees with the first definition recorded on the new incarnation.
+/// Copies made as the card entered have their own physical printing and
+/// must pass `archived_copy_printing` instead.
+pub(crate) fn stacked_printing_after_exile(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+    exile_generation: u32,
+) -> Option<u16> {
+    let eternal = state.eternal_v1.as_ref()?;
+    if host.zone_change_count <= exile_generation
+        || !crate::state::battlefield_incarnation_holds(state, host)
+        || eternal.vintage.copies.iter().any(|copy| copy.host == host)
+        || eternal
+            .c8b
+            .permanent_copies
+            .iter()
+            .any(|copy| copy.host == host)
+    {
+        return None;
+    }
+
+    let mut kept = eternal.e7a.copies.iter().filter(|copy| copy.host == host);
+    let mut saheeli = eternal
+        .c8b
+        .saheeli_copies
+        .iter()
+        .filter(|copy| copy.host == host);
+    let mut absorbing = eternal
+        .c8c
+        .absorbing_copies
+        .iter()
+        .filter(|copy| copy.host == host);
+    let (ability, temporary, man) = (kept.next(), saheeli.next(), absorbing.next());
+    let count = temporary_copy_count(state, host);
+    if kept.next().is_some()
+        || saheeli.next().is_some()
+        || absorbing.next().is_some()
+        || count + usize::from(ability.is_some()) + usize::from(man.is_some()) < 2
+        || ability.is_some_and(|copy| copy.temporaries_beneath_v1 > count)
+    {
+        return None;
+    }
+
+    let first = find_had_card_def(state, host.object, host.zone_change_count, Some)?;
+    let bottom = if let Some(copy) = ability.filter(|copy| copy.temporaries_beneath_v1 == 0) {
+        copy.card_def
+    } else if let Some(copy) = temporary.filter(|_| aegis_copies_beneath_saheeli(state, host) == 0)
+    {
+        copy.card_def
+    } else {
+        state
+            .standard_v1
+            .as_ref()?
+            .aegis_copies
+            .iter()
+            .find(|copy| copy.host == (host.object, host.zone_change_count))?
+            .card_def
+    };
+    // This layout has no order flag for Absorbing Man. If his copy came
+    // first, its original definition must still match the first one recorded.
+    (first == bottom || man.is_some_and(|copy| copy.orig_card_def == first)).then_some(first)
+}
+
 /// How many Assimilation Aegis and Saheeli -2 copies are on `host`: the copy
 /// effects on it that end on their own.
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]

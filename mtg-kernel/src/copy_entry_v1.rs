@@ -2465,13 +2465,16 @@ fn aegis_exile_at_choice(
         object,
         zone_change_count: card.zone_change_count,
     };
-    if card.v4.is_token || archived_copy_printing(state, current, card.card_def) != Some(borrowed) {
+    if card.v4.is_token {
         return false;
     }
     let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, object, exile) else {
         return false;
     };
-    if foreign_exile(state, exile, object, generation) {
+    let printing = archived_copy_printing(state, current, card.card_def).or_else(|| {
+        crate::standard_cards_v1::stacked_printing_after_exile(state, current, generation)
+    });
+    if printing != Some(borrowed) || foreign_exile(state, exile, object, generation) {
         return false;
     }
     // The card must be available for the Aegis choice. Karn can take it
