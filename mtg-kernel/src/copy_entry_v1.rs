@@ -6561,7 +6561,12 @@ fn bloodletter_sting_at_v1(
         }
         // Even an unchanged source link may have phased out and back,
         // pruning its stings. Its ETB cannot wait across a step boundary.
-        let entry = latest_battlefield_entry(state, object, at).unwrap_or(0);
+        // Use the same entry as the ETB trigger. A token starts at
+        // CreateToken, even after the live sting has been pruned.
+        let entry = history[..at]
+            .iter()
+            .rposition(|row| crate::trigger::battlefield_entry_object(row) == Some(object))
+            .unwrap_or(0);
         uncertain |= history
             .of_kinds_v2(&[EventKindV1::Targeted])
             .take_while(|(i, _)| *i < at)
