@@ -2675,6 +2675,38 @@ fn overwriting_definition_at_v1(
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
 }
 
+/// An announcement bounds the possible timing. Use the last one in the
+/// window because an unrelated earlier target can predate the equipment.
+fn aegis_target_in_v1(history: &[CommittedEvent], link: ObjectLinkV4) -> Option<usize> {
+    history.iter().rposition(|event| {
+        matches!(event, CommittedEvent::Targeted {
+            target, target_zone_change_count, ..
+        } if *target == link.object && *target_zone_change_count == link.zone_change_count)
+    })
+}
+
+/// Older choices could offer an exile linked by a different ability of
+/// this same permanent before it became Aegis. Neither a later incarnation
+/// nor an unrelated object with that ability can supply that history.
+fn previous_exile_ability_v1(state: &GameState, source: ObjectLinkV4, from: Zone) -> bool {
+    crate::standard_cards_v1::had_card_def_matching(
+        state,
+        source.object,
+        source.zone_change_count,
+        |id| {
+            let Some(def) = CARD_DEFS.get(usize::from(id)) else {
+                return false;
+            };
+            match from {
+                Zone::Battlefield => matches!(def.name, "Temporary Lockdown" | "Pinnacle Starcage"),
+                Zone::Graveyard => def.name == "Agatha's Soul Cauldron",
+                Zone::Hand => crate::effect::linked_hand_exile_kind(id).is_some(),
+                _ => false,
+            }
+        },
+    )
+}
+
 /// An old capture may have outlived its equipment. A form still saved
 /// beneath Saheeli must come from the exact surviving Aegis at that rank.
 fn aegis_borrow_at_v1(
@@ -2730,6 +2762,7 @@ fn aegis_borrow_at_v1(
     history.iter().enumerate().any(|(i, event)| {
         let CommittedEvent::ZoneChange {
             object,
+            from,
             to: Zone::Exile,
             ..
         } = event
@@ -2745,19 +2778,71 @@ fn aegis_borrow_at_v1(
         let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
             return false;
         };
+        let Some(prior) = generation.checked_sub(1) else {
+            return false;
+        };
+        let chosen = aegis_target_in_v1(
+            &history[..i],
+            ObjectLinkV4 {
+                object: *object,
+                zone_change_count: prior,
+            },
+        );
+        // The exiled card must still be available for the attachment
+        // trigger. Karn can take it to hand without ending the borrow.
+        let start = i + 1;
+        let end = history[start..].iter().position(|row| {
+            matches!(row, CommittedEvent::ZoneChange { object: moved, .. } if moved == object)
+        }).map_or(at, |offset| start + offset);
+        let window = &history[start..end];
+        let equipped = aegis_target_in_v1(window, donor).is_some();
+        if !equipped && !link_had_name(state, donor, crate::eternal_cube_c8c_v1::THIEVING_SKYDIVER)
+        {
+            return false;
+        }
         let eligible = |aegis: ObjectId| {
-            source(aegis).filter(|link| {
-                zone_and_zcc_before(state, aegis, i)
-                    == Some((Zone::Battlefield, link.zone_change_count))
+            source(aegis).filter(|&link| {
+                let present = |when| {
+                    zone_and_zcc_before(state, aegis, when)
+                        == Some((Zone::Battlefield, link.zone_change_count))
+                };
+                if !present(i) {
+                    return false;
+                }
+                let targeted = *from == Zone::Battlefield && chosen.is_some_and(present);
+                if !targeted && !previous_exile_ability_v1(state, link, *from) {
+                    return false;
+                }
+                // A kicked Skydiver attaches the targeted Equipment to
+                // itself. This choice never targets the host.
+                equipped
+                    || aegis_target_in_v1(window, link).is_some_and(|offset| {
+                        zone_and_zcc_before(state, donor.object, start + offset)
+                            == Some((Zone::Battlefield, donor.zone_change_count))
+                    })
             })
         };
+        // The return link can outlast the card's stay in exile. While
+        // both links survive they must name the same Equipment.
+        let retained = state
+            .engine
+            .linked_exile_records
+            .iter()
+            .find(|record| {
+                record.exiled == *object && record.exiled_zone_change_count == generation
+            })
+            .map(|record| ObjectLinkV4 {
+                object: record.source.source,
+                zone_change_count: record.source.zone_change_count,
+            });
         if card.zone == Zone::Exile && card.zone_change_count == generation {
-            return card
-                .v4
-                .exiled_by
-                .is_some_and(|link| eligible(link.object) == Some(link));
+            return card.v4.exiled_by.is_some_and(|link| {
+                retained.is_none_or(|other| other == link) && eligible(link.object) == Some(link)
+            });
         }
-        // Leaving exile clears exiled_by, so only the interval survives.
+        if let Some(link) = retained {
+            return eligible(link.object) == Some(link);
+        }
         state.objects.iter().any(|(id, _)| eligible(id).is_some())
     })
 }
