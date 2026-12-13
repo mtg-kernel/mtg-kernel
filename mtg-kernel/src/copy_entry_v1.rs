@@ -1316,7 +1316,7 @@ pub(crate) fn capture_battlefield_copiable_values(
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
         crate::effect::harvester_v1::copiable_nightmare(state, object).unwrap_or(false);
-    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object);
+    let prototyped = crate::eternal_pauper_pf2c_v1::shows_prototype(state, object);
     Some(CopiableValuesV1 {
         card_def: live.card_def,
         face_index: live.v4.face_index,
@@ -2181,6 +2181,159 @@ pub(crate) fn absorbing_form_at_payment(
         && donor_def_and_face_match(state, host, before, card_def, 0, 0)
 }
 
+/// Targeted records name the exact target but do not preserve the source
+/// of an ordinary equip activation. Use them only to constrain the window.
+fn last_target_before(state: &GameState, link: ObjectLinkV4, before: usize) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(at, _)| *at < before)
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                ..
+            } if *target == link.object && *target_zone_change_count == link.zone_change_count => {
+                Some(at)
+            }
+            _ => None,
+        })
+        .last()
+}
+
+/// A returned card loses its exile link, and moving the Aegis removes the
+/// active copy. Check the evidence that survives both moves. Only a physical
+/// prototype now showing its own face can explain this discrepancy. The
+/// copied definitions alone have no timestamps, so require a matching exile
+/// and a target of this exact host between that exile and Metamorph's entry.
+fn aegis_over_prototype_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    entry: usize,
+    borrowed: u16,
+    face: u8,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if face != 0
+        || live.v4.face_index != 0
+        || live.v4.is_token
+        || live.zone_change_count != donor.zone_change_count
+        || !crate::eternal_pauper_pf2c_v1::shows_prototype(state, donor.object)
+        || !had_card_def(state, donor.object, donor.zone_change_count, live.card_def)
+        || !had_card_def(state, donor.object, donor.zone_change_count, borrowed)
+        || archived_copy_printing(state, donor, live.card_def) != Some(live.card_def)
+        || CARD_DEFS
+            .get(usize::from(live.card_def))
+            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
+            .is_none()
+        || !CARD_DEFS
+            .get(usize::from(borrowed))
+            .is_some_and(crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def)
+        || zone_and_zcc_before(state, donor.object, entry)
+            != Some((Zone::Battlefield, donor.zone_change_count))
+    {
+        return false;
+    }
+    let Some(targeted) = last_target_before(state, donor, entry) else {
+        return false;
+    };
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .take_while(|(at, _)| *at < targeted)
+        .any(|(at, event)| {
+            let CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Exile,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            *object != donor.object
+                && aegis_exile_through_entry(state, donor.object, *object, at, entry, borrowed)
+        })
+}
+
+fn aegis_exile_through_entry(
+    state: &GameState,
+    host: ObjectId,
+    object: ObjectId,
+    exile: usize,
+    entry: usize,
+    borrowed: u16,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    let Some(card) = state.objects.try_get(object) else {
+        return false;
+    };
+    let current = ObjectLinkV4 {
+        object,
+        zone_change_count: card.zone_change_count,
+    };
+    if card.v4.is_token || archived_copy_printing(state, current, card.card_def) != Some(borrowed) {
+        return false;
+    }
+    let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, object, exile) else {
+        return false;
+    };
+    if zone_and_zcc_before(state, object, entry) != Some((Zone::Exile, generation)) {
+        return false;
+    }
+    // This battlefield-to-exile move advances the incarnation once.
+    let Some(prior) = generation.checked_sub(1) else {
+        return false;
+    };
+    let creature = ObjectLinkV4 {
+        object,
+        zone_change_count: prior,
+    };
+    let Some(chosen) = last_target_before(state, creature, exile) else {
+        return false;
+    };
+    let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
+        return false;
+    };
+    // The same Aegis must have been present from targeting through entry.
+    // A later copy can obscure its printing or the returned card's.
+    let source_matches = |id: ObjectId, pinned: Option<u32>| {
+        let Some(equipment) = state.objects.try_get(id) else {
+            return false;
+        };
+        if id == host
+            || id == object
+            || (equipment.card_def != aegis
+                && !had_card_def(state, id, equipment.zone_change_count, aegis))
+        {
+            return false;
+        }
+        let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, chosen) else {
+            return false;
+        };
+        let current = ObjectLinkV4 {
+            object: id,
+            zone_change_count: equipment.zone_change_count,
+        };
+        pinned.is_none_or(|generation| generation == zcc)
+            && (archived_copy_printing(state, current, equipment.card_def) == Some(aegis)
+                || had_card_def(state, id, zcc, aegis))
+            && zone_and_zcc_before(state, id, entry) == Some((Zone::Battlefield, zcc))
+    };
+    if card.zone_change_count == generation {
+        return card
+            .v4
+            .exiled_by
+            .is_some_and(|link| source_matches(link.object, Some(link.zone_change_count)));
+    }
+    state.objects.iter().any(|(id, _)| source_matches(id, None))
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2188,6 +2341,18 @@ fn donor_def_and_face_match(
     card_def: u16,
     face_index: u8,
     depth: u8,
+) -> bool {
+    donor_matches_at_entry(state, donor, at, card_def, face_index, depth, false)
+}
+
+fn donor_matches_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    card_def: u16,
+    face_index: u8,
+    depth: u8,
+    nonprototype_metamorph: bool,
 ) -> bool {
     if depth > 8 || face_index > 1 {
         return false;
@@ -2334,7 +2499,9 @@ fn donor_def_and_face_match(
             {
                 return false;
             }
-        } else if live.card_def != card_def
+        } else if (live.card_def != card_def
+            && !(nonprototype_metamorph
+                && aegis_over_prototype_at_entry(state, donor, at, card_def, face_index)))
             || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
                 != Some(face_index)
         {
@@ -4071,13 +4238,14 @@ pub(crate) fn validate_completed_copy(
             return false;
         }
     } else {
-        if !donor_def_and_face_match(
+        if !donor_matches_at_entry(
             state,
             donor_link,
             entry,
             copy.copied.card_def,
             face_index,
             0,
+            !prototyped,
         ) {
             return false;
         }
@@ -4136,7 +4304,16 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
-                if prototyped != live_vals.prototyped {
+                if prototyped != live_vals.prototyped
+                    && (prototyped
+                        || !aegis_over_prototype_at_entry(
+                            state,
+                            donor_link,
+                            entry,
+                            copy.copied.card_def,
+                            face_index,
+                        ))
+                {
                     return false;
                 }
                 let donor_was_absorbing =

@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 /// the source has changed form since activation (#1213). Curie records
 /// departing power only for a draw still waiting to count its cards,
 /// including one awaiting placement during lethal combat.
+/// Copying a permanent takes the prototype characteristics it shows.
+/// A reanimated Metamorph keeps the borrowed form after the Aegis moves.
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).
