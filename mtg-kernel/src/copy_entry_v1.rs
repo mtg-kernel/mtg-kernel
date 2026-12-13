@@ -10410,6 +10410,50 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
     )
 }
 
+/// Round 27e of PR #1173 (rulings 2572-2583, review of 1ae4efc98, finding
+/// 5): whether a cast of this printing names exactly one target in all the
+/// forms it may take together, its base, kicked, modal, adventure, omen and
+/// bestow forms (as `engine::printing_target_specs_v1` lists them), none a
+/// distribution or a variable count. Its target row naming a spell is then
+/// its only target, and the crime directly after it is logged exactly when
+/// that spell's controller is not the row's player
+/// (`standard_keywords_v1::targets_commit_crime`). A form with more targets,
+/// or two forms with one each that a modal cast might combine, is not.
+fn single_target_printing_v1(printing: u16) -> bool {
+    use crate::card_def::TargetSpec;
+    let Some(definition) = CARD_DEFS.get(usize::from(printing)) else {
+        return false;
+    };
+    let forms = [
+        Some(definition.target_spec),
+        definition.kicked_target_spec,
+        definition.mode2.as_ref().map(|mode| mode.target_spec),
+        definition.mode3.as_ref().map(|mode| mode.target_spec),
+        definition
+            .adventure
+            .as_ref()
+            .map(|adventure| adventure.target_spec),
+        definition.omen.as_ref().map(|omen| omen.target_spec),
+        definition.bestow.as_ref().map(|bestow| bestow.target_spec),
+    ];
+    let mut targets = 0u32;
+    for spec in forms.into_iter().flatten().chain(
+        definition
+            .additional_modes
+            .iter()
+            .map(|mode| mode.target_spec),
+    ) {
+        if matches!(
+            spec,
+            TargetSpec::KickerControlledCreatures | TargetSpec::CounterDistribution
+        ) {
+            return false;
+        }
+        targets += u32::from(crate::engine::target_count(spec));
+    }
+    targets == 1
+}
+
 /// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, findings
 /// 2 and 3): what the Commandeers and Misdirections cast after the spell of
 /// the published cast `receipt` (at `cast_at`) and before the row `before`
@@ -10569,6 +10613,15 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   names the parent's caster or copier or repeats an earlier creation's;
 ///   one made after a physical parent left, a chain's later link's or a
 ///   late snapshot copy's, is none.
+/// - Round 27d (finding 4): a retarget of a collected spell nothing reads is
+///   checked against its writer, the next spell to leave when collected: a
+///   Commandeer's resolver, or a Misdirection's retargeted spell's possible
+///   controllers. Round 27e (finding 5): a checked cast of another printing
+///   with one target in every form (`single_target_printing_v1`), never a
+///   copy or a Prepare copy, is an observer: its run naming a spell on the
+///   stack, read or not, keeps only the possible controllers its crime or
+///   its absence fits, as a taker's does. Round 27f (finding 6): a collected
+///   copy has its announcement, its first run, as a cast does.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10597,6 +10650,10 @@ fn spell_takers_v1(
         announced: true,
         left: false,
     }];
+    // Round 27e (rulings 2572-2583, review of 1ae4efc98, finding 5): the
+    // checked casts of other printings with one target
+    // (`single_target_printing_v1`), never a copy, which logs no crime.
+    let mut observers: Vec<StackItemId> = Vec::new();
     for (position, event) in history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
@@ -10672,6 +10729,9 @@ fn spell_takers_v1(
         } else if Some(printing) == misdirection {
             false
         } else {
+            if copied.is_none() && single_target_printing_v1(printing) {
+                observers.push(identity);
+            }
             continue;
         };
         let parent = copied.and_then(|origin| {
@@ -10726,6 +10786,10 @@ fn spell_takers_v1(
     let mut kept_contract = vec![false; spells.len()];
     let mut cast_announced = vec![false; spells.len()];
     let mut observed: Vec<(ObjectId, u32)> = Vec::new();
+    // Round 27d (rulings 2572-2583, review of 1ae4efc98, finding 4): each
+    // collected spell's runs after its announcement, its retargets: the
+    // spell, the row, the row after the run and the run's player.
+    let mut retargets: Vec<(usize, usize, usize, PlayerId)> = Vec::new();
     let taker_identity =
         |identity: &StackItemId| (1..spells.len()).find(|&k| spells[k].identity == *identity);
     for i in cast_at + 2..before {
@@ -10775,11 +10839,14 @@ fn spell_takers_v1(
                 }
                 kept_contract[k] |= kept;
                 named[k].push(*target);
-                if !taker.copy {
-                    cast_announced[k] |= i < taker.cast;
-                    if !observed.contains(&aim) {
-                        observed.push(aim);
-                    }
+                // Round 27f (rulings 2572-2583, review of 1ae4efc98, finding
+                // 6): a copy's announcement too.
+                cast_announced[k] |= announcement;
+                if !announcement {
+                    retargets.push((k, i, end, *targeting_controller));
+                }
+                if !taker.copy && !observed.contains(&aim) {
+                    observed.push(aim);
                 }
             }
             Some(CommittedEvent::CrimeCommitted {
@@ -10804,7 +10871,17 @@ fn spell_takers_v1(
     // Round 26c (rulings 2439-2450, review of e76f918e4, finding 3): every
     // collected cast has its announcement, read below or not: each has a
     // target, whose row the writer logs (`engine::log_final_targeting_events`).
-    if (1..spells.len()).any(|k| !spells[k].copy && !cast_announced[k]) {
+    // Round 27f (rulings 2572-2583, review of 1ae4efc98, finding 6): every
+    // collected copy too, whatever its later runs name: its writer logs its
+    // first run as the copy is made (`standard_spell_copy`), before anything
+    // else is cast, copied or leaves the stack. Only a copy with no such row
+    // after it before `before` may lack it, as when its writer stopped at a
+    // crossed meter, which logs no row.
+    if (1..spells.len()).any(|k| {
+        !cast_announced[k]
+            && (!spells[k].copy
+                || (spells[k].cast + 1..before).any(|at| stack_changing_v1(history.get(at))))
+    }) {
         return None;
     }
     // Relevance, to a fixpoint: each round marks at least one more spell.
@@ -10849,6 +10926,8 @@ fn spell_takers_v1(
             _ => None,
         })
         .collect();
+    // Round 27e: a Prepare copy is cast as a virtual copy.
+    observers.retain(|identity| !prepared.contains(identity));
     // Whether the copy created at the row `q` is still on the stack at the
     // row `at`: no cessation naming the copy and its identity between, and,
     // round 24d (rulings 2291-2304, review of 9d93f1059, finding 4), no move
@@ -10975,7 +11054,9 @@ fn spell_takers_v1(
     //   each having one target. Only the players that fit stay, so each
     //   later run is read against every earlier one, a possible transfer
     //   alone adding a player back; a retarget that transfers nothing adds
-    //   none;
+    //   none. Round 27e (rulings 2572-2583, review of 1ae4efc98, finding
+    //   5): a run of an observer, a checked cast of another printing with
+    //   one target in every form (`single_target_printing_v1`), alike;
     // - round 26e (finding 5): its own departure ends it, under the player
     //   it records, which must be possible: a physical spell's move off that
     //   incarnation, or a copy's move or its cessation, under its arena
@@ -10986,10 +11067,11 @@ fn spell_takers_v1(
     // contradicts itself.
     //
     // Round 26d: the collected casts, read or not, but Prepare copies, which
-    // are cast as virtual copies.
+    // are cast as virtual copies. Round 27e: and the observers.
     let writers: Vec<StackItemId> = (1..spells.len())
         .filter(|&k| !spells[k].copy && !prepared.contains(&spells[k].identity))
         .map(|k| spells[k].identity)
+        .chain(observers.iter().copied())
         .collect();
     let unread_controllers = |target: (ObjectId, u32),
                               at: usize|
@@ -11215,6 +11297,63 @@ fn spell_takers_v1(
             unread_controllers(target, before)?;
         }
     }
+    // Round 27d (rulings 2572-2583, review of 1ae4efc98, finding 4): each
+    // retarget of a collected spell that nothing reads is written by the next
+    // spell to leave (`stack_changing_v1`), under the player it writes it
+    // for, as a read taker's is below: a Commandeer, resolving, writes it
+    // under the player it resolved for (its departure's, or its arena
+    // copy's), a Misdirection under the retargeted spell's controller, which
+    // must be possible there (`unread_controllers`). A writer that is not
+    // collected, the spell itself, or none before `before`, leaves it as it
+    // is.
+    for &(k, at, end, player) in &retargets {
+        if spells[k].relevant {
+            continue;
+        }
+        let Some(next) = (end..before).find(|&m| stack_changing_v1(history.get(m))) else {
+            continue;
+        };
+        let writer = match history.get(next) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                controller_before,
+                ..
+            }) => (1..spells.len())
+                .find(|&r| {
+                    !spells[r].copy
+                        && spells[r].spell == *object
+                        && spells[r].cast < at
+                        && zone_and_zcc_before(state, *object, next)
+                            == Some((Zone::Stack, spells[r].generation))
+                })
+                .map(|r| (r, Some(*controller_before))),
+            Some(CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            }) => (1..spells.len())
+                .find(|&r| {
+                    spells[r].copy
+                        && spells[r].spell == *copy
+                        && spells[r].identity == *stack_item_id
+                        && spells[r].cast < at
+                })
+                .map(|r| (r, state.objects.try_get(*copy).map(|card| card.controller))),
+            _ => None,
+        };
+        let Some((r, resolver)) = writer.filter(|&(r, _)| r != k) else {
+            continue;
+        };
+        let written = if spells[r].commandeer == Some(true) {
+            resolver.is_none_or(|resolver| resolver == player)
+        } else {
+            unread_controllers((spells[k].spell, spells[k].generation), at)?
+                .is_none_or(|possible| possible.contains(&player))
+        };
+        if !written {
+            return None;
+        }
+    }
     // Round 22c: the aimed spell's possible histories, at first its caster
     // and its cast's own target.
     let mut outcomes: Vec<(PlayerId, Option<usize>)> = vec![(receipt.controller, None)];
@@ -11415,6 +11554,51 @@ fn spell_takers_v1(
             spells[k].aim = Some(aim);
             i = end;
             continue;
+        }
+        // Round 27e (rulings 2572-2583, review of 1ae4efc98, finding 5): an
+        // observer's target row naming a read spell on the stack, cast
+        // before it, is its only target; its crime, directly after it, is
+        // logged exactly when that spell's controller is not the row's player
+        // (`engine::targets_commit_crime`), so only the possible controllers
+        // that fit stay, its possible histories with them, as for a taker's
+        // run above. A crime of a copy, or of a spell with more targets, or
+        // at a player, is never read so.
+        if let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            targeting_controller,
+        } = row
+        {
+            if observers.contains(targeting_stack_item) {
+                let crime = matches!(
+                    history.get(i + 1),
+                    Some(CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. })
+                        if id == targeting_stack_item
+                );
+                let read = (0..spells.len()).find(|&y| {
+                    spells[y].relevant
+                        && !spells[y].left
+                        && spells[y].cast < i
+                        && (spells[y].spell, spells[y].generation)
+                            == (*target, *target_zone_change_count)
+                });
+                if let Some(y) = read {
+                    let consistent: Vec<PlayerId> = spells[y]
+                        .controllers
+                        .iter()
+                        .copied()
+                        .filter(|player| (*player != *targeting_controller) == crime)
+                        .collect();
+                    if consistent.is_empty() {
+                        return None;
+                    }
+                    if y == 0 {
+                        outcomes.retain(|(player, _)| consistent.contains(player));
+                    }
+                    spells[y].controllers = consistent;
+                }
+            }
         }
         // Round 25d (rulings 2365-2376, review of bc55c9bc2, finding 4): a
         // copy's creation records its parent's controller as the copy was
