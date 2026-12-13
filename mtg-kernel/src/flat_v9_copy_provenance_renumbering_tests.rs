@@ -2265,6 +2265,14 @@ fn retargeted_nantuko_v1(
     actor: PlayerId,
     first_name: &str,
 ) -> (GameState, [ObjectId; 2], ObjectId, ObjectId) {
+    retargeted_nantuko_observing_spell_v1(actor, first_name, |_, _| {})
+}
+
+fn retargeted_nantuko_observing_spell_v1(
+    actor: PlayerId,
+    first_name: &str,
+    observe: impl FnOnce(&GameState, ObjectId),
+) -> (GameState, [ObjectId; 2], ObjectId, ObjectId) {
     let mut state = ready_v1(actor);
     let first = put(&mut state, actor, first_name, Zone::Battlefield);
     let second = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -2311,6 +2319,7 @@ fn retargeted_nantuko_v1(
         "the Bestow spell is on the stack targeting the original host: {:#?}",
         state.stack
     );
+    observe(&state, first);
     let offered = next_v1(&mut state);
     assert!(
         matches!(
@@ -19460,6 +19469,81 @@ fn flat_v9_round19e_eternal_madness_while_landfall_waits() {
             },
         );
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19i_eternal_bestow_target_movement_windows() {
+    fn check(
+        wrong: &mut Vec<String>,
+        label: &str,
+        game: &GameState,
+        imp: ObjectId,
+        expected: bool,
+    ) {
+        let eligible = crate::copy_entry_v1::names_retained_copy_donor_v1(game, imp);
+        let read = format!("movement needed={eligible}");
+        madness_reading_verdict_v1(
+            wrong,
+            label,
+            &format!("movement needed={expected}"),
+            if eligible == expected {
+                Ok(read)
+            } else {
+                Err(read)
+            },
+        );
+    }
+
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let (mut game, [imp, elves], giver, nantuko) =
+        retargeted_nantuko_observing_spell_v1(actor, "Kitchen Imp", |state, first| {
+            check(&mut wrong, "Bestow on the stack", state, first, true);
+        });
+    check(&mut wrong, "attached after Misdirection", &game, imp, true);
+
+    // With no landfall, the former target has no remaining consumer.
+    let mut detached = game.clone();
+    giver_protection_v1(&mut detached, giver, elves, GIVER_GREEN_V1);
+    assert!(detached.objects.get(nantuko).v4.attached_to.is_none());
+    let label = "detached before any landfall";
+    check(&mut wrong, label, &detached, imp, false);
+    let (outcome, aborted) = unfunded_madness_attempt_v1(&detached, actor, imp, None, label);
+    madness_verdict_v1(&mut wrong, label, &outcome);
+    r19e_rollback_v1(
+        &mut wrong,
+        label,
+        imp,
+        None,
+        aborted.expect("the former target reached its abort"),
+        |_| {},
+    );
+
+    // After landfall, the captured producer still needs the original
+    // target even though Giver has detached the Aura from the Elves.
+    let host = live_link_v1(&game, elves);
+    stifle_arbor_landfall_v1(&mut game, Some(host), |state| {
+        let trigger = state.stack.last().unwrap().v4.stack_item_id;
+        activate_v1(state, giver, 0, &[Target::Object(elves)]);
+        run_until_v1(
+            state,
+            |s, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && s.stack
+                        .last()
+                        .is_some_and(|item| item.v4.stack_item_id == trigger)
+            },
+            |_, decision| {
+                matches!(decision, Decision::ChooseEffectOption { .. })
+                    .then_some(Action::ChooseEffectOption(GIVER_GREEN_V1))
+            },
+        );
+        assert!(state.objects.get(nantuko).v4.attached_to.is_none());
+        check(&mut wrong, "pending after detachment", state, imp, true);
+    });
+    check(&mut wrong, "countered after detachment", &game, imp, true);
+    madness_b21_verdict_v1(&mut wrong, "detached producer B21", actor, &Ok(game));
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
