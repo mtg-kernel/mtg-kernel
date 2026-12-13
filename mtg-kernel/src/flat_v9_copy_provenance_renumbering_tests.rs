@@ -52703,6 +52703,114 @@ fn flat_v9_round19cc_popular_ultima_expires_a_copied_animation_before_end() {
     capture_before_ultima_v1(true);
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+fn until_ultima_expiration_v1(land: bool) {
+    use crate::engine::time_stop_v1;
+    let actor = PlayerId::P0;
+    let (mut game, host, inti, ultima) = earlier_ultima_copy_v1(land);
+    let teferi = put(&mut game, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, teferi, 4);
+    activate_v1(&mut game, teferi, 0, &[]);
+    settle_choosing_v1(&mut game, None);
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert!(crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(
+        &game, actor
+    ));
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    ultima_prefixes_v1(game, host, inti, ultima, |mut s, h, i, u| {
+        let link = live_link_v1(&s, h);
+        let receiver = golem_recipient_v1(&s, h, false);
+        let captured = s.objects.get(receiver).card_def;
+        let end = s.clone();
+        cast_v1(&mut s, u, &[]);
+        run_until_v1(
+            &mut s,
+            |g, d| g.step == Step::Cleanup && matches!(d, Decision::Discard { count: 1, .. }),
+            |_, _| None,
+        );
+        assert_eq!(s.objects.get(u).zone, Zone::Exile);
+        assert_eq!(s.objects.get(i).zone, Zone::Battlefield);
+        let prompt = s.clone();
+        let mut resumed = r12a_round_trip_v1(&prompt);
+        let discard = first_answer_v1(&next_v1(&mut s));
+        for g in [&mut s, &mut resumed] {
+            act_v1(g, discard.clone());
+            assert!(g.engine.pending_discard.is_none());
+            assert!(!time_stop_v1::at_priority(g));
+            assert_eq!(g.step, Step::Cleanup);
+        }
+        assert_eq!(s.state_hash(), resumed.state_hash());
+        let mut wrong = Vec::new();
+        for (label, state) in [("end", &end), ("discard", &prompt), ("answered", &s)] {
+            time_stop_v1::validate(state).unwrap();
+            assert_eq!(live_link_v1(state, h), link);
+            assert_eq!(state.objects.get(h).card_def, captured);
+            let mut edited = state.clone();
+            if land {
+                edited.objects.get_mut(h).v4.animation_timestamp = None;
+            } else {
+                edited
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .c8b
+                    .saheeli_copies
+                    .retain(|r| r.host != link);
+            }
+            assert_ne!(&edited, state);
+            let label = format!("R19cd {label} land={land}");
+            verdict_v1(
+                &mut wrong,
+                &format!("{label} premature expiry"),
+                &edited,
+                true,
+            );
+            let restored = r12a_round_trip_v1(state);
+            assert_eq!(state.state_hash(), restored.state_hash());
+            verdict_v1(&mut wrong, &label, &restored, false);
+        }
+        let mut answered = r12a_round_trip_v1(&s);
+        for g in [&mut s, &mut resumed, &mut answered] {
+            run_until_v1(
+                g,
+                |s, d| time_stop_v1::at_priority(s) && idle_v1(s, d),
+                |_, _| None,
+            );
+            assert_eq!(live_link_v1(g, h), link);
+            assert!(g.objects.get(h).v4.animation_timestamp.is_none());
+            assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(g, link));
+            assert_eq!(g.objects.get(receiver).card_def, captured);
+            verdict_v1(&mut wrong, "R19cd after expiration", g, false);
+        }
+        assert_eq!(s.state_hash(), resumed.state_hash());
+        assert_eq!(s.state_hash(), answered.state_hash());
+        let priority = s.clone();
+        for g in [&mut s, &mut answered] {
+            r21k_first_main_v1(g, actor.opponent());
+            verdict_v1(&mut wrong, "R19cd next turn", g, false);
+        }
+        assert_eq!(s.state_hash(), answered.state_hash());
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        priority
+    });
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cd_popular_ultima_discard_still_needs_saheelis_copy() {
+    until_ultima_expiration_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cd_popular_ultima_discard_still_needs_land_animation() {
+    until_ultima_expiration_v1(true);
+}
+
 /// The copy can outlast both the graveyard model's stay and the land's
 /// temporary form. Nothing here uses another copy effect on the land.
 fn expired_woodland_donor_v1(move_model: bool) {
