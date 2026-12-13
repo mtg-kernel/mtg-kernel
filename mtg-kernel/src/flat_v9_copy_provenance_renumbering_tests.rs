@@ -50860,10 +50860,28 @@ enum WoodlandFollowV1 {
 /// The graveyard model is never a target in the public journal. Its owner
 /// and the two live copy records are still known.
 fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
+    woodland_capture_from_v1(original, name, follow, None);
+}
+
+fn woodland_capture_from_v1(
+    original: &str,
+    name: &str,
+    follow: WoodlandFollowV1,
+    metamorph: Option<bool>,
+) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = if follow == WoodlandFollowV1::GiveAway {
+    let cast_lattice = |game: &mut GameState| {
+        let lattice = put(game, actor, "Mycosynth Lattice", Zone::Hand);
+        add_mana_v1(game, actor, &[(ManaColor::C, 6)]);
+        cast_v1(game, lattice, &[]);
+        settle_choosing_v1(game, None);
+    };
+    let host = if let Some(cast) = metamorph {
+        cast_lattice(&mut game);
+        vintage_artifact_host_v1(&mut game, actor, original, cast)
+    } else if follow == WoodlandFollowV1::GiveAway {
         // Enter with actual wish counters before taking either copy effect.
         let talisman = put(&mut game, actor, original, Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
@@ -50875,18 +50893,24 @@ fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
     };
     let link = live_link_v1(&game, host);
     let underlying = game.objects.get(host).card_def;
-    let land = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
+    let land = metamorph
+        .is_none()
+        .then(|| put(&mut game, actor, "Shifting Woodland", Zone::Battlefield));
     let later = (follow == WoodlandFollowV1::Renew)
         .then(|| put(&mut game, actor, "Ancient Den", Zone::Battlefield));
     let model = put(&mut game, actor, name, Zone::Graveyard);
     for filler in ["Island", "Lightning Bolt", "Llanowar Elves", "Mind Stone"] {
         put(&mut game, actor, filler, Zone::Graveyard);
     }
-    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
-    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
-    cast_v1(&mut game, lattice, &[]);
-    settle_choosing_v1(&mut game, None);
-    cover_with_model_v1(&mut game, actor, host, land);
+    if let Some(land) = land {
+        cast_lattice(&mut game);
+        cover_with_model_v1(&mut game, actor, host, land);
+    } else {
+        assert_eq!(game.objects.get(host).name, "Shifting Woodland");
+        assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+            &game, link
+        ));
+    }
     assert!(capture(&game, host).unwrap().mods.added_artifact);
     add_mana_v1(&mut game, actor, &[(ManaColor::G, 2), (ManaColor::C, 2)]);
     activate_v1(&mut game, host, 0, &[Target::Object(model)]);
@@ -50970,7 +50994,7 @@ fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
         ("cleaned", &cleaned),
         ("departed", &departed),
     ] {
-        let label = format!("Woodland {original} as {name} {follow:?} {when}");
+        let label = format!("Woodland {original} as {name} {follow:?} cast={metamorph:?} {when}");
         let opposing = |s: &GameState| r12a_owned_by_v1(s, model, actor.opponent());
         let no_expiry = |s: &GameState| {
             let mut edit = s.clone();
@@ -51033,6 +51057,9 @@ fn woodland_capture_v1(original: &str, name: &str, follow: WoodlandFollowV1) {
                     .woodland_copies
                     .contains(&link));
             }
+            if metamorph.is_some() && when == "cleaned" {
+                assert!(capture(done, host).unwrap().mods.added_artifact);
+            }
             let restored = r12a_owned_by_v1(&opposing(done), model, actor);
             assert_eq!(&restored, done);
             verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
@@ -51088,6 +51115,35 @@ fn flat_v9_round19bt_eternal_a_later_talisman_transfer_preserves_the_choice() {
         "Wishclaw Talisman",
         WoodlandFollowV1::GiveAway,
     );
+}
+
+fn woodland_on_metamorph_v1(cast: bool, model: &str) {
+    woodland_capture_from_v1(
+        "Shifting Woodland",
+        model,
+        WoodlandFollowV1::Capture,
+        Some(cast),
+    );
+}
+
+#[test]
+fn flat_v9_round19bu_eternal_cast_metamorph_activates_woodland() {
+    woodland_on_metamorph_v1(true, "Myr Enforcer");
+}
+
+#[test]
+fn flat_v9_round19bu_eternal_cast_metamorph_copies_another_woodland() {
+    woodland_on_metamorph_v1(true, "Shifting Woodland");
+}
+
+#[test]
+fn flat_v9_round19bu_eternal_returned_metamorph_activates_woodland() {
+    woodland_on_metamorph_v1(false, "Myr Enforcer");
+}
+
+#[test]
+fn flat_v9_round19bu_eternal_returned_metamorph_copies_another_woodland() {
+    woodland_on_metamorph_v1(false, "Shifting Woodland");
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
