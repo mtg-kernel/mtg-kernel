@@ -49186,14 +49186,22 @@ fn library_hit_v1(game: &mut GameState, owner: PlayerId, name: &str) -> ObjectId
     card
 }
 
-fn separate_permissions_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
+fn separate_permissions_v1(game: &mut GameState, in_response: bool) -> (ObjectId, ObjectId) {
     let actor = PlayerId::P0;
     let spell = library_hit_v1(game, actor, "Beseech the Mirror");
     let desk = put(game, actor, "Mishra's Research Desk", Zone::Battlefield);
-    add_mana_v1(game, actor, &[(ManaColor::C, 1)]);
-    activate_v1(game, desk, 0, &[]);
-    settle_choosing_v1(game, Some(spell));
-    assert_eq!(game.objects.get(spell).zone, Zone::Exile);
+    let use_desk = |game: &mut GameState| {
+        add_mana_v1(game, actor, &[(ManaColor::C, 1)]);
+        activate_v1(game, desk, 0, &[]);
+        settle_choosing_v1(game, Some(spell));
+        assert_eq!(game.objects.get(spell).zone, Zone::Exile);
+    };
+    let forest = if in_response {
+        Some(library_hit_v1(game, actor, "Forest"))
+    } else {
+        use_desk(game);
+        None
+    };
     let swords = library_hit_v1(game, actor.opponent(), "Swords to Plowshares");
     let ragavan = put(game, actor, "Ragavan, Nimble Pilferer", Zone::Battlefield);
     run_until_v1(
@@ -49202,6 +49210,34 @@ fn separate_permissions_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
         |_, _| None,
     );
     act_v1(game, Action::DeclareAttackers(vec![ragavan]));
+    if let Some(forest) = forest {
+        run_until_v1(
+            game,
+            |s, d| {
+                s.step == Step::CombatDamage
+                    && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && s.stack.last().is_some_and(|item| item.source == ragavan)
+            },
+            |_, _| None,
+        );
+        assert_eq!(game.objects.get(swords).zone, Zone::Library);
+        let start = game.engine.event_history.len();
+        use_desk(game);
+        let mut rows = game.engine.event_history[start..].iter();
+        for hit in [forest, spell] {
+            assert!(rows.any(|row| matches!(row,
+                CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Exile, .. }
+                if *object == hit
+            )));
+        }
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::CreateToken { controller, .. } if *controller == actor
+        )));
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Exile, .. }
+                if *object == swords
+        )));
+    }
     run_until_v1(
         game,
         |s, d| s.step == Step::Main2 && idle_v1(s, d),
@@ -49211,11 +49247,19 @@ fn separate_permissions_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
     (spell, swords)
 }
 
-fn iceberg_before_swords_v1(bargain: bool, separate: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeskTimingV1 {
+    NoDesk,
+    BeforeCombat,
+    DuringDamage,
+}
+
+fn iceberg_before_swords_v1(bargain: bool, desk: DeskTimingV1) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
-    let exiled = separate.then(|| separate_permissions_v1(&mut game));
+    let exiled =
+        (desk == DeskTimingV1::BeforeCombat).then(|| separate_permissions_v1(&mut game, false));
     let ballista = ballista_for_response_v1(&mut game);
     let card = put(
         &mut game,
@@ -49229,6 +49273,11 @@ fn iceberg_before_swords_v1(bargain: bool, separate: bool) {
     cast_v1(&mut game, iceberg, &[]);
     settle_choosing_v1(&mut game, Some(aegis));
     assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
+    let exiled = if desk == DeskTimingV1::DuringDamage {
+        Some(separate_permissions_v1(&mut game, true))
+    } else {
+        exiled
+    };
     let start = game.engine.event_history.len();
     let lower = if bargain {
         let spell = exiled
@@ -49287,7 +49336,11 @@ fn iceberg_before_swords_v1(bargain: bool, separate: bool) {
     assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
         object, from: Zone::Exile, to: Zone::Battlefield, .. } if *object == aegis)));
     if let Some(spell) = lower {
-        let origin = if separate { Zone::Exile } else { Zone::Hand };
+        let origin = if exiled.is_some() {
+            Zone::Exile
+        } else {
+            Zone::Hand
+        };
         assert!(rows.any(
             |row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
                 if receipt.spell == spell && receipt.origin_zone == origin)
@@ -49308,22 +49361,27 @@ fn iceberg_before_swords_v1(bargain: bool, separate: bool) {
 
 #[test]
 fn flat_v9_round19bf_eternal_iceberg_sacrifice_cannot_pay_for_swords() {
-    iceberg_before_swords_v1(false, false);
+    iceberg_before_swords_v1(false, DeskTimingV1::NoDesk);
 }
 
 #[test]
 fn flat_v9_round19bg_eternal_beseech_payment_cannot_defer_swords_from_hand() {
-    iceberg_before_swords_v1(true, false);
+    iceberg_before_swords_v1(true, DeskTimingV1::NoDesk);
 }
 
 #[test]
 fn flat_v9_round19ch_eternal_desk_and_ragavan_do_not_defer_the_second_cast() {
-    iceberg_before_swords_v1(true, true);
+    iceberg_before_swords_v1(true, DeskTimingV1::BeforeCombat);
 }
 
 #[test]
 fn flat_v9_round19ch_eternal_two_etali_children_below_the_aegis_aim() {
     bargained_borrow_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round19cn_eternal_treasure_between_exiles_rules_out_one_etali_scan() {
+    iceberg_before_swords_v1(true, DeskTimingV1::DuringDamage);
 }
 
 #[derive(Clone, Copy)]
