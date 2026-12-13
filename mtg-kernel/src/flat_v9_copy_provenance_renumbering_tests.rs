@@ -48107,7 +48107,24 @@ fn empty_aegis_capture_v1(
     check_other_donor_v1(&copied, model, host);
 }
 
-fn shock_below_stoneforge_v1(real: bool) {
+fn counter_lower_shock_v1(game: &mut GameState, shock: ObjectId) {
+    let actor = PlayerId::P0;
+    let counter = put(game, actor, "Counterspell", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 2)]);
+    cast_v1(game, counter, &[Target::Object(shock)]);
+    run_until_v1(
+        game,
+        |s, d| {
+            s.objects.get(shock).zone == Zone::Graveyard
+                && s.objects.get(counter).zone == Zone::Graveyard
+                && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+        },
+        |_, _| None,
+    );
+    assert!(!game.stack.is_empty());
+}
+
+fn shock_below_stoneforge_v1(real: bool, countered: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
@@ -48131,7 +48148,7 @@ fn shock_below_stoneforge_v1(real: bool) {
         |s, d| {
             chose.get()
                 && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
-                && s.stack.len() == 1
+                && s.stack.len() == 1 + usize::from(real && countered)
                 && s.stack[0].source == shock
         },
         |_, d| match d {
@@ -48155,6 +48172,13 @@ fn shock_below_stoneforge_v1(real: bool) {
     );
     assert_eq!(game.objects.get(aegis).zone, Zone::Battlefield);
     if real {
+        if countered {
+            assert_eq!(game.stack[1].source, aegis);
+            counter_lower_shock_v1(&mut game, shock);
+            assert_eq!(game.stack.last().unwrap().source, aegis);
+            assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+            settle_choosing_v1(&mut game, None);
+        }
         assert_eq!(
             game.objects.get(card).v4.exiled_by,
             Some(live_link_v1(&game, aegis))
@@ -48168,19 +48192,49 @@ fn shock_below_stoneforge_v1(real: bool) {
         assert_relabeled_game_holds_v1("R19ay after removal", actor, &copied);
     } else {
         assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
-        exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock), actor);
+        if countered {
+            let swords = put(&mut game, actor, "Swords to Plowshares", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
+            cast_v1(&mut game, swords, &[Target::Object(card)]);
+            activate_v1(&mut game, ballista, 1, &[Target::Object(card)]);
+            assert!(
+                matches!(next_v1(&mut game), Decision::CastSpellOrPass { player, .. } if player == actor)
+            );
+            assert_eq!(game.stack.len(), 3);
+            assert_eq!(game.stack[0].source, shock);
+            counter_lower_shock_v1(&mut game, shock);
+            assert_eq!(game.stack.len(), 2);
+            assert_eq!(game.stack[0].source, swords);
+            assert_eq!(game.stack[1].source, ballista);
+            assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+            settle_choosing_v1(&mut game, None);
+            assert_eq!(game.objects.get(card).zone, Zone::Exile);
+            assert!(game.objects.get(card).v4.exiled_by.is_none());
+        } else {
+            exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock), actor);
+        }
         empty_aegis_capture_v1(&mut game, host, model, aegis, card);
     }
 }
 
 #[test]
 fn flat_v9_round19ay_eternal_a_waiting_shock_cannot_defer_the_aegis_aim() {
-    shock_below_stoneforge_v1(false);
+    shock_below_stoneforge_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19ay_eternal_aegis_can_choose_the_golem_above_a_waiting_shock() {
-    shock_below_stoneforge_v1(true);
+    shock_below_stoneforge_v1(true, false);
+}
+
+#[test]
+fn flat_v9_round19cg_eternal_countering_shock_cannot_make_swords_a_child() {
+    shock_below_stoneforge_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round19cg_eternal_countering_shock_keeps_the_real_aegis_aim() {
+    shock_below_stoneforge_v1(true, true);
 }
 
 /// An unrelated channel returns the Aegis. The first spell announced
