@@ -46356,6 +46356,153 @@ fn flat_v9_round19ak_eternal_another_man_copies_the_visible_forest() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The model can have left by the time we check the receiver.
+fn equal_man_receipt_v1(
+    label: &str,
+    result: &Result<GameState, String>,
+    man: ObjectId,
+    model: crate::state::ObjectLinkV4,
+) {
+    use crate::copy_entry_v1::ProvenanceV1;
+    let application = |s: &GameState| {
+        let rows: Vec<_> = s
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    ProvenanceV1::AbsorbingCopyApplied {
+                        host,
+                        donor,
+                        added_artifact,
+                        ..
+                    } if *host == live_link_v1(s, man) && *donor == model => {
+                        Some((i, *added_artifact))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(rows.len(), 1);
+        rows[0]
+    };
+    let flip = |s: &GameState| {
+        let (at, bit) = application(s);
+        with_history_row_v1(s, at, |row| {
+            row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["added_artifact"] =
+                (!bit).into();
+        })
+    };
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(
+        &mut wrong,
+        label,
+        result,
+        &[
+            ("other generation", &|s| {
+                with_history_row_v1(s, application(s).0, |row| {
+                    row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"]["donor"]
+                        ["zone_change_count"] = (model.zone_change_count + 1).into();
+                })
+            }),
+            ("wrong grant", &flip),
+            ("missing application", &|s| {
+                r9_unrelated_row_v1(s, application(s).0)
+            }),
+        ],
+    );
+    if let Ok(s) = result {
+        let restored = flip(&flip(s));
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        b21_verdict_v1(&mut wrong, label, || {
+            assert_relabeled_game_holds_v1(label, s.active_player, s)
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19au_eternal_absorbing_man_later_copies_its_receiver() {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let man = put(
+        &mut game,
+        actor.opponent(),
+        "Absorbing Man",
+        Zone::Battlefield,
+    );
+    let earlier = reanimate_metamorph_copying_v1(&mut game, actor, man);
+    let born = capture(&game, man).unwrap();
+    let receiver = capture(&game, earlier).unwrap();
+    assert_eq!(born.card_def, receiver.card_def);
+    assert!(born.mods.is_empty());
+    assert!(receiver.mods.added_artifact);
+    assert_relabeled_game_holds_v1("R19au before application", actor, &game);
+    let after = continued_v1(&game, |s| {
+        absorbing_main_v1(s, man, Some(earlier));
+        let now = capture(s, man).unwrap();
+        assert_eq!(now.card_def, born.card_def);
+        assert!(now.mods.added_vigilance && now.mods.added_artifact);
+        assert_eq!(capture(s, earlier).unwrap(), receiver);
+        Ok(())
+    });
+    equal_man_receipt_v1(
+        "R19au later copy",
+        &after,
+        man,
+        live_link_v1(&game, earlier),
+    );
+}
+
+fn lattice_man_v1() -> (GameState, ObjectId) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let man = put(
+        &mut game,
+        actor.opponent(),
+        "Absorbing Man",
+        Zone::Battlefield,
+    );
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(lattice).zone, Zone::Battlefield);
+    (game, man)
+}
+
+#[test]
+fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let (mut game, man) = lattice_man_v1();
+    let target = put(&mut game, actor, "Absorbing Man", Zone::Battlefield);
+    let model = live_link_v1(&game, target);
+    let born = capture(&game, man).unwrap();
+    absorbing_main_v1(&mut game, man, Some(target));
+    absorbing_main_v1(&mut game, target, None);
+    disenchant_aegis_v1(&mut game, actor, target);
+    let now = capture(&game, man).unwrap();
+    assert_eq!(now.card_def, born.card_def);
+    assert!(now.mods.added_vigilance && !now.mods.added_artifact);
+    let earlier = reanimate_metamorph_copying_v1(&mut game, actor, man);
+    let receiver = capture(&game, earlier).unwrap();
+    assert!(receiver.mods.added_vigilance && receiver.mods.added_artifact);
+    assert_relabeled_game_holds_v1("R19au before expiry", actor, &game);
+    let after = continued_v1(&game, |s| {
+        absorbing_main_v1(s, man, None);
+        assert_eq!(capture(s, man).unwrap(), born);
+        assert_eq!(capture(s, earlier).unwrap(), receiver);
+        Ok(())
+    });
+    equal_man_receipt_v1("R19au expired copy", &after, man, model);
+}
+
 #[cfg(feature = "popular-202612-fixtures")]
 fn three_steps_grant_model_v1(actor: PlayerId, bird: bool) -> (GameState, ObjectId) {
     if bird {
