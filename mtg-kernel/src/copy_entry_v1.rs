@@ -2638,14 +2638,19 @@ fn curie_definition_at_v1(
             {
                 return false;
             }
-            zone_and_zcc_before(state, host.object, i)
-                == Some((Zone::Battlefield, host.zone_change_count))
-                // Curie's controller exiles a permanent they control. An
-                // unrecorded transfer can make that seat unknowable. Jewel
-                // and Talisman can also hand themselves to another player.
-                && (controller_at_history_v1(state, host, i).is_none_or(|seat| seat == *controller_before)
-                    || (!crate::graveyard_order_v1::enabled(state)
-                        && ["Coveted Jewel", "Wishclaw Talisman"].iter().any(|name|link_had_name(state,host,name))))
+            if zone_and_zcc_before(state, host.object, i)
+                != Some((Zone::Battlefield, host.zone_change_count))
+            {
+                return false;
+            }
+            // Curie's controller exiles a permanent they control. Jewel
+            // and Talisman can also hand themselves to another player.
+            let untracked = !crate::graveyard_order_v1::enabled(state)
+                && ["Coveted Jewel", "Wishclaw Talisman"]
+                    .iter()
+                    .any(|name| link_had_name(state, host, name));
+            let payer = controller_at_history_v1(state, host, i);
+            (untracked || payer.is_none_or(|seat| seat == *controller_before))
                 && generation
                     .checked_sub(1)
                     .is_some_and(|prior| incarnation_had_card_def_v1(state, *object, prior, copied))
