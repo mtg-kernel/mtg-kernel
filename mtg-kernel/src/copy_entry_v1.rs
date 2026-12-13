@@ -6778,6 +6778,17 @@ fn sprite_cast_entry_v1(
 /// `spell` names that generation, an open response's included (Force of
 /// Will's). Any other contradicts the history. Only rows naming `spell`
 /// are read.
+///
+/// Round 18c (rulings 1902-1909): each such row is also bound to its own
+/// announcement. With no publication of its item's identity before it and
+/// one after it before `at`, it is a spell's initial announcement: the
+/// engine logs the target rows and the crime under the item's controller,
+/// then the publication. That first publication's controller, and the
+/// player of any crime naming that identity between, must be the row's
+/// controller. A row after a publication of its identity is a retarget or
+/// republication, whose controller can lawfully differ from the first, and
+/// one with no publication is an ability's (`counter_trigger_identity_v1`);
+/// neither is read here. Identities are compared for equality only.
 fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectId) -> Option<u32> {
     let history = &state.engine.event_history;
     let (cast_at, receipt) = history
@@ -6806,12 +6817,51 @@ fn lower_departure_v1(state: &GameState, after: usize, at: usize, spell: ObjectI
         _ => false,
     };
     let generation = receipt.stack_zone_change_count;
+    // Round 18c (rulings 1902-1909): the target row `i` of the item
+    // `identity` under `controller`, against that item's own published
+    // cast identity before `at`.
+    let announced = |i: usize, identity: StackItemId, controller: PlayerId| {
+        let first = history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < at)
+            .find_map(|(position, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == identity =>
+                {
+                    Some((position, receipt.controller))
+                }
+                _ => None,
+            });
+        match first {
+            // A retarget or republication of a spell already published:
+            // its controller then need not be the first one.
+            Some((published, _)) if published < i => true,
+            // Its initial announcement: the spell's first publication and
+            // any crime of that targeting between name the row's controller.
+            Some((published, caster)) => {
+                caster == controller
+                    && history[i + 1..published].iter().all(|event| match event {
+                        CommittedEvent::CrimeCommitted {
+                            player,
+                            targeting_stack_item,
+                        } if *targeting_stack_item == identity => *player == controller,
+                        _ => true,
+                    })
+            }
+            // No published cast: an ability's, read elsewhere.
+            None => true,
+        }
+    };
     let bound = (after + 1..at).all(|i| match history.get(i) {
         Some(CommittedEvent::Targeted {
             target,
             target_zone_change_count,
-            ..
-        }) if *target == spell => *target_zone_change_count == generation,
+            targeting_stack_item,
+            targeting_controller,
+        }) if *target == spell => {
+            *target_zone_change_count == generation
+                && announced(i, *targeting_stack_item, *targeting_controller)
+        }
         _ => true,
     });
     (cast_at < after && departs && bound).then_some(generation)
