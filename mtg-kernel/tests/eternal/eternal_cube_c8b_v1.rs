@@ -4035,3 +4035,68 @@ fn vaultborn_token_under_a_newer_aegis_copy_of_a_nonartifact_is_no_artifact_whil
     assert_eq!(identity(&state, token), who, "{when}");
     assert_vaultborn_token(&state, token, when);
 }
+
+/// P0 casts Phantasmal Image and has it enter as a copy of `creature`. The
+/// Image's choice numbers the creatures on the battlefield from 1, P0's
+/// first and each side's in battlefield order, after option 0, which
+/// declines the copy. Returns the Image.
+fn image_copying(state: &mut GameState, creature: ObjectId) -> ObjectId {
+    let image = put(state, P0, "Phantasmal Image", Zone::Hand);
+    pool(state, P0, &[ManaColor::U], 1);
+    cast(state, image, &[]);
+    let mut choices = 0;
+    settle_with(state, |state, decision| match decision {
+        Decision::ChooseEffectOption {
+            source,
+            option_count,
+            ..
+        } if source == image => {
+            let creatures: Vec<ObjectId> = [P0, P1]
+                .into_iter()
+                .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
+                .filter(|&object| object != image && has_type(state, object, CardType::Creature))
+                .collect();
+            assert_eq!(usize::from(option_count), creatures.len() + 1);
+            let place = creatures.iter().position(|&object| object == creature);
+            let place = place.expect("the creature to copy is on the battlefield");
+            choices += 1;
+            Action::ChooseEffectOption(u16::try_from(place + 1).unwrap())
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert_eq!(choices, 1);
+    assert_eq!(zone(state, image), Zone::Battlefield);
+    image
+}
+
+/// A copy made of the Strix while the Aegis's copy shows has the values of
+/// that copy alone (707.2). Phantasmal Image entering as a copy of the Strix
+/// is a Llanowar Elves and an Illusion, and no artifact: Saheeli's "an
+/// artifact in addition" lies beneath the Aegis's copy. The Image stays that
+/// when the Aegis leaves and the Strix is Saheeli's artifact Gurmag Angler
+/// again. Neither permanent changes owner, controller or incarnation.
+#[test]
+fn phantasmal_image_copying_an_aegis_copy_above_saheelis_copy_is_no_artifact() {
+    let (mut state, strix, aegis, elves, _, as_angler) = strix_as_elves_above_saheelis_copy();
+    let strix_is = identity(&state, strix);
+    let image = image_copying(&mut state, strix);
+    let image_is = identity(&state, image);
+    assert_eq!((image_is.0, image_is.1, image_is.2), (P0, P0, false));
+    let check_image = |state: &GameState, when: &str| {
+        assert_form(state, image, "Llanowar Elves", false, when);
+        assert!(has_subtype(state, image, Subtype::Elf), "{when}");
+        assert!(has_subtype(state, image, Subtype::Illusion), "{when}");
+        assert_eq!(identity(state, image), image_is, "{when}");
+        assert_eq!(identity(state, strix), strix_is, "{when}");
+    };
+    let when = "as Phantasmal Image's copy";
+    check_image(&state, when);
+    assert_eq!(equipped_creature(&state, aegis), Some(strix), "{when}");
+    assert_form(&state, strix, "Llanowar Elves", false, when);
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, "Llanowar Elves"), vec![elves], "{when}");
+    assert_form(&state, strix, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, strix), as_angler, "{when}");
+    check_image(&state, when);
+}
