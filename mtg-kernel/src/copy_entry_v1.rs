@@ -1329,12 +1329,9 @@ pub(crate) fn capture_battlefield_copiable_values(
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
         crate::effect::harvester_v1::copiable_nightmare(state, object).unwrap_or(false);
-    // Aegis keeps the host's PF2c marker for when the equipment leaves.
-    // Only copy a prototype the borrowed definition can actually install.
-    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object)
-        && (!crate::standard_cards_v1::active_aegis_copy(state, object)
-            || crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value(state, object)
-                .is_some());
+    // The borrowed card supplies its normal form, even when both cards
+    // have the same printing. The raw PF2c link belongs to the lower layer.
+    let prototyped = crate::eternal_pauper_pf2c_v1::shows_prototype(state, object);
     Some(CopiableValuesV1 {
         card_def: live.card_def,
         face_index: live.v4.face_index,
@@ -2661,9 +2658,27 @@ fn aegis_definition_at_v1(
     })
 }
 
+/// For the same printing, only a recorded normal borrow can hide a
+/// prototype. A borrow can never supply a missing prototype. Check the
+/// borrow at capture, since the equipment can enter or leave afterward.
+fn prototype_capture_matches_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    card_def: u16,
+    face: u8,
+    installed: bool,
+    captured: bool,
+) -> bool {
+    installed == captured
+        || (installed
+            && !captured
+            && aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at))
+}
+
 /// Compare a later receiver with the values installed on this donor. Aegis
-/// can replace the definition in place, retaining the underlying prototype
-/// marker for reversion. Only a prototype printing can expose that marker.
+/// exposes the exiled printing at its normal cost and size, while the host
+/// keeps its own prototype marker for reversion.
 fn installed_donor_matches_v1(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2675,21 +2690,25 @@ fn installed_donor_matches_v1(
 ) -> bool {
     let (start, values) = installed;
     if values.card_def == card_def {
-        return prototyped.is_none_or(|p| p == values.prototyped)
-            && face_after_transforms_between(
+        return prototyped.is_none_or(|p| {
+            prototype_capture_matches_v1(
                 state,
-                donor.object,
-                values.face_index,
-                start + 1,
+                donor,
                 at,
-            ) == Some(face_index);
+                card_def,
+                face_index,
+                values.prototyped,
+                p,
+            )
+        }) && face_after_transforms_between(
+            state,
+            donor.object,
+            values.face_index,
+            start + 1,
+            at,
+        ) == Some(face_index);
     }
-    let exposed = values.prototyped
-        && CARD_DEFS
-            .get(usize::from(card_def))
-            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
-            .is_some();
-    prototyped.is_none_or(|p| p == exposed)
+    prototyped != Some(true)
         && aegis_definition_at_v1(
             state,
             donor,
@@ -2878,7 +2897,9 @@ fn donor_def_and_face_match(
                 et.pf2c.prototyped_permanents.contains(&donor)
             }
         });
-        if prototyped.is_some_and(|p| p != marker) {
+        if prototyped.is_some_and(|p| {
+            !prototype_capture_matches_v1(state, donor, at, card_def, face_index, marker, p)
+        }) {
             return false;
         }
     }
@@ -5501,18 +5522,19 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
         && installed_values_since_v1(state, *donor, *create_at, CopyRoleV1::Donor).is_none_or(
             |installed| {
-                // This is the donor, not a check of the token's own marker.
-                // Aegis preserves the former marker for reversion. Only a
-                // prototype printing exposes it to a new copy, even if the
-                // donor has since phased out.
-                let visible = installed.prototyped
-                    && (!crate::standard_cards_v1::active_aegis_copy(state, donor.object)
-                        || CARD_DEFS
-                            .get(usize::from(installed.card_def))
-                            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
-                            .is_some());
+                // The link still has its raw marker even if a normal copy
+                // of the same printing was on top at the landfall.
                 (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                    || (installed.mods == values.mods && visible == values.prototyped)
+                    || (installed.mods == values.mods
+                        && prototype_capture_matches_v1(
+                            state,
+                            *donor,
+                            *create_at,
+                            values.card_def,
+                            values.face_index,
+                            installed.prototyped,
+                            values.prototyped,
+                        ))
             },
         )
 }
@@ -12008,7 +12030,15 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
-                if prototyped != live_vals.prototyped {
+                if !prototype_capture_matches_v1(
+                    state,
+                    donor_link,
+                    entry,
+                    copy.copied.card_def,
+                    face_index,
+                    live_vals.prototyped,
+                    prototyped,
+                ) {
                     return false;
                 }
                 let donor_was_absorbing =
