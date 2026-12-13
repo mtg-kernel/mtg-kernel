@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 15 keeps entry triggers when Flash sacrifices the creature it put
-/// onto the battlefield, with targets chosen after resolution (#1207).
+/// 15 keeps a creature's direct entry triggers when Flash sacrifices it.
+/// Players choose targets after Flash finishes resolving (#1207).
 ///
 /// 14 stops six Pauper effects when a tap, zone change, mana addition,
 /// discard or sacrifice exceeds the step limit (#1133).
