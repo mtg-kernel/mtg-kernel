@@ -598,6 +598,86 @@ fn shockland_entry_life_fee(
     .then_some(fee)
 }
 
+/// #1223: the basic land types of Multiversal Passage's as-enters menu ("As
+/// this land enters, choose a basic land type."), in the order the eternal
+/// C2a entry hook offers them.
+const PASSAGE_BASIC_LAND_TYPES: [(card_def::Subtype, &str); 5] = [
+    (card_def::Subtype::Plains, "Plains"),
+    (card_def::Subtype::Island, "Island"),
+    (card_def::Subtype::Swamp, "Swamp"),
+    (card_def::Subtype::Mountain, "Mountain"),
+    (card_def::Subtype::Forest, "Forest"),
+];
+
+/// #1223: the human's visible Multiversal Passage whose as-enters menus the
+/// eternal C2a entry hook issues with its controller choosing: first one
+/// option per basic land type, then, while that player has the life, the
+/// shockland life fee. `None` unless the source is that exact battlefield
+/// incarnation and no pending cast, activation, discard, optional cost,
+/// spell copy or effect could own the menu instead.
+fn passage_entry_card<'a>(
+    source: &CardStableRefV1,
+    observation: &LabelInput<'a>,
+    human: PlayerSeatV1,
+) -> Option<&'a crate::rl::CardPublicV2> {
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || def.name != crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+    {
+        return None;
+    }
+    let projection: &'a crate::rl::PublicObservationProjectionV5 = observation.projection;
+    let surface = &projection.surface;
+    let context = &surface.engine_context;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    if source.zone != Zone::Battlefield
+        || source.controller != human
+        || context.pending_cast.is_some()
+        || context.pending_activation.is_some()
+        || context.pending_discard.is_some()
+        || context.pending_optional_cost.is_some()
+        || context.pending_optional_cost_sacrifice.is_some()
+        || context.pending_spell_copy.is_some()
+        || context.pending_effect.is_some()
+    {
+        return None;
+    }
+    surface.battlefield[seat]
+        .iter()
+        .find(|card| card.stable == *source)
+}
+
+/// #1223: Multiversal Passage's life fee, offered only after its type
+/// choice. Its visible incarnation must already be one of the five basic
+/// land types, so a menu on a Passage still without one is never read as a
+/// payment.
+fn passage_entry_life_fee(
+    source: &CardStableRefV1,
+    option_count: u16,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<i32> {
+    let card = passage_entry_card(source, observation, human)?;
+    let fee = crate::eternal_cube_c2a_v1::as_enters_life_cost(
+        crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE,
+    )?;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    (option_count == 2
+        && observation.projection.surface.life_totals[seat] >= fee
+        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _)| {
+            card.characteristics
+                .effective_subtype_ids
+                .contains(&subtype.stable_id())
+        }))
+    .then_some(fee)
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -2840,7 +2920,9 @@ fn label_common(
                     handles.name(source)?
                 ));
             }
-            if let Some(fee) = shockland_entry_life_fee(source, *option_count, observation, human) {
+            if let Some(fee) = shockland_entry_life_fee(source, *option_count, observation, human)
+                .or_else(|| passage_entry_life_fee(source, *option_count, observation, human))
+            {
                 return match *option_index {
                     0 => Ok(format!(
                         "Do not pay {fee} life for {} (enters tapped)",
@@ -2852,6 +2934,17 @@ fn label_common(
                     )),
                     _ => Err(Error::UnsupportedPrompt),
                 };
+            }
+            if usize::from(*option_count) == PASSAGE_BASIC_LAND_TYPES.len()
+                && passage_entry_card(source, observation, human).is_some()
+            {
+                let (_, land_type) = PASSAGE_BASIC_LAND_TYPES
+                    .get(usize::from(*option_index))
+                    .ok_or(Error::UnsupportedPrompt)?;
+                return Ok(format!(
+                    "Choose {land_type} as the basic land type of {}",
+                    handles.name(source)?
+                ));
             }
             let pending = context
                 .pending_effect
