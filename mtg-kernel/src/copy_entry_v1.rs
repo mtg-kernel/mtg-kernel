@@ -2260,6 +2260,23 @@ fn possible_aegis_target(state: &GameState, item: StackItemId) -> bool {
             })
 }
 
+/// Phasing preserves the attachment timestamp. A directly phased
+/// attachment stores its host in the phasing record until it phases in.
+/// An indirectly phased attachment keeps the ordinary link.
+fn attachment_for_timestamp(state: &GameState, link: ObjectLinkV4) -> Option<ObjectLinkV4> {
+    let live = state.objects.try_get(link.object)?;
+    live.v4.attached_to.or_else(|| {
+        if live.zone != Zone::Command {
+            return None;
+        }
+        crate::eternal_e5a_v1::read_state(state)?
+            .phased_out
+            .iter()
+            .find(|row| row.object == link)?
+            .attached_to
+    })
+}
+
 /// Changing hosts updates the attachment's timestamp, even after a later
 /// detach. Use the recipient as a clock only while this is its original
 /// battlefield incarnation and none of its forms could have attached.
@@ -2283,8 +2300,12 @@ fn unchanged_entry_timestamp(state: &GameState, entry: usize) -> Option<u64> {
                 })
         })
     };
-    if live.zone != Zone::Battlefield
-        || live.v4.attached_to.is_some()
+    let recipient = ObjectLinkV4 {
+        object: *object,
+        zone_change_count: live.zone_change_count,
+    };
+    if !crate::state::battlefield_incarnation_holds(state, recipient)
+        || attachment_for_timestamp(state, recipient).is_some()
         || can_attach(live.card_def)
         || crate::standard_cards_v1::had_card_def_matching(
             state,
@@ -2484,9 +2505,8 @@ fn aegis_source_at_entry(
         object: source.object,
         zone_change_count: equipment.zone_change_count,
     };
-    if equipment.zone == Zone::Battlefield
-        && current == source
-        && equipment.v4.attached_to.is_some_and(|other| other != host)
+    if crate::state::battlefield_incarnation_holds(state, source)
+        && attachment_for_timestamp(state, source).is_some_and(|other| other != host)
         && equipment
             .v4
             .layer_timestamp
