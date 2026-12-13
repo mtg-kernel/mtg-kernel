@@ -50160,7 +50160,7 @@ fn lattice_man_v1() -> (GameState, ObjectId) {
     (game, man)
 }
 
-fn same_man_expiry_v1(renew: bool) {
+fn same_man_expiry_v1(renew: bool, orb: bool) {
     use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
     let actor = PlayerId::P0;
     let (mut game, man) = lattice_man_v1();
@@ -50177,6 +50177,10 @@ fn same_man_expiry_v1(renew: bool) {
     let receiver = capture(&game, earlier).unwrap();
     assert!(receiver.mods.added_vigilance && receiver.mods.added_artifact);
     assert_relabeled_game_holds_v1("R19au before expiry", actor, &game);
+    if orb {
+        man_at_untap_v1(game, man, earlier, model, renew);
+        return;
+    }
     if renew {
         let after = game.engine.event_history.len();
         absorbing_main_v1(&mut game, man, Some(earlier));
@@ -50308,12 +50312,130 @@ fn check_later_man_expiry_v1(
 
 #[test]
 fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
-    same_man_expiry_v1(false);
+    same_man_expiry_v1(false, false);
 }
 
 #[test]
 fn flat_v9_round19be_eternal_later_absorbing_application_requires_its_own_expiry() {
-    same_man_expiry_v1(true);
+    same_man_expiry_v1(true, false);
+}
+
+fn orb_untap_choice_v1(game: &mut GameState, orb: ObjectId, player: PlayerId) {
+    let start = game.engine.event_history.len();
+    for _ in 0..2 {
+        let land = put(game, player, "Forest", Zone::Battlefield);
+        game.objects.get_mut(land).tapped = true;
+    }
+    run_until_v1(
+        game,
+        |_, d| match d {
+            Decision::ChooseEffectOption {
+                player: p,
+                source,
+                option_count,
+            } if *source == orb => {
+                assert_eq!((*p, *option_count), (player, 2));
+                true
+            }
+            _ => false,
+        },
+        |_, _| None,
+    );
+    assert_eq!((game.active_player, game.step), (player, Step::Untap));
+    assert!(!game.engine.event_history[start..]
+        .iter()
+        .any(|event| matches!(event, CommittedEvent::UpkeepBegan { .. })));
+}
+
+fn man_at_untap_v1(
+    mut game: GameState,
+    man: ObjectId,
+    earlier: ObjectId,
+    first: crate::state::ObjectLinkV4,
+    renew: bool,
+) {
+    use crate::copy_entry_v1::ProvenanceV1;
+    let actor = PlayerId::P0;
+    let orb = put(&mut game, actor, "Winter Orb", Zone::Battlefield);
+    let mut wrong = Vec::new();
+    let model = if renew {
+        let after = game.engine.event_history.len();
+        absorbing_main_v1(&mut game, man, Some(earlier));
+        let mut other = game.clone();
+        orb_untap_choice_v1(&mut other, orb, actor);
+        assert!(crate::eternal_cube_c8c_v1::active_copy(&other, man));
+        check_later_man_expiry_v1(&mut wrong, &other, after, man, earlier);
+        absorbing_main_v1(&mut game, earlier, None);
+        live_link_v1(&game, earlier)
+    } else {
+        first
+    };
+    let host = live_link_v1(&game, man);
+    let at = game.engine.event_history.iter().rposition(|row| {
+        matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(journal.as_ref(), ProvenanceV1::AbsorbingCopyApplied {
+                host: h, donor, added_artifact, until_turn_of, ..
+            } if *h == host && *donor == model && *added_artifact == renew && *until_turn_of == actor.opponent()))
+    }).unwrap();
+    let prompt = continued_v1(&game, |s| {
+        orb_untap_choice_v1(s, orb, actor.opponent());
+        assert!(!crate::eternal_cube_c8c_v1::active_copy(s, man));
+        Ok(())
+    });
+    finished_verdicts_v1(&mut wrong, "R19bv untap prompt", &prompt, &[]);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+    let prompt = prompt.unwrap();
+    let mut restored = r12a_round_trip_v1(&prompt);
+    assert_eq!(restored.state_hash(), prompt.state_hash());
+    let mut answered = restored.clone();
+    act_v1(&mut answered, Action::ChooseEffectOption(1));
+    assert_eq!(answered.step, Step::Untap);
+    let mut resumed = r12a_round_trip_v1(&answered);
+    for (label, state) in [
+        ("live prompt", &prompt),
+        ("restored prompt", &restored),
+        ("land chosen", &answered),
+        ("restored answer", &resumed),
+    ] {
+        let label = format!("R19bv {label} renewed={renew}");
+        verdict_v1(&mut wrong, &label, state, false);
+        assert_relabeled_game_holds_v1(&label, actor.opponent(), state);
+        for change_grant in [false, true] {
+            let edited = with_history_row_v1(state, at, |row| {
+                let receipt = &mut row["CopyEntryProvenanceV1"]["journal"]["AbsorbingCopyApplied"];
+                if change_grant {
+                    receipt["added_artifact"] = (!renew).into();
+                } else {
+                    receipt["donor"]["zone_change_count"] = (model.zone_change_count + 1).into();
+                }
+            });
+            let field = if change_grant { "grant" } else { "generation" };
+            verdict_v1(&mut wrong, &format!("{label} wrong {field}"), &edited, true);
+        }
+    }
+    act_v1(&mut restored, Action::ChooseEffectOption(1));
+    assert_eq!(restored.state_hash(), answered.state_hash());
+    for state in [&mut restored, &mut resumed] {
+        run_until_v1(
+            state,
+            |s, d| s.step == Step::Upkeep && idle_v1(s, d),
+            |_, _| None,
+        );
+        assert_eq!(state.active_player, actor.opponent());
+        verdict_v1(&mut wrong, "R19bv continued", state, false);
+    }
+    assert_eq!(restored.state_hash(), resumed.state_hash());
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bv_eternal_winter_orb_after_absorbing_expiry() {
+    same_man_expiry_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round19bv_eternal_winter_orb_after_later_absorbing_expiry() {
+    same_man_expiry_v1(true, true);
 }
 
 /// X can be an artifact through Lattice or its own Metamorph exception.
