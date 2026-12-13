@@ -40318,6 +40318,69 @@ fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 32e of PR #1173 (rulings 3212-3227, review of 973fa2c76, finding
+/// 5): `state` with the `removed` history rows at `at` replaced by `rows`
+/// (as JSON), every later row moved by the difference, and every record of
+/// a later row's place moved with that row: each field named `*_at` or
+/// `*history_index` in any other row naming a row past those replaced, such
+/// as a cast receipt's marker (`spell_cast_history_index`) or a token
+/// copy's creation (`create_at`). So downstream receipts keep their rows.
+/// Records kept outside the history are not moved.
+fn with_rows_spliced_v1(
+    state: &GameState,
+    at: usize,
+    removed: usize,
+    rows: &[serde_json::Value],
+) -> GameState {
+    // Moves each such field of `value` naming a row from `from` on by
+    // `added - removed` places; whether any moved.
+    fn moved(value: &mut serde_json::Value, from: usize, added: usize, removed: usize) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => {
+                let mut any = false;
+                for (key, field) in fields.iter_mut() {
+                    let place = (key.ends_with("_at") || key.ends_with("history_index"))
+                        .then(|| field.as_u64())
+                        .flatten()
+                        .and_then(|row| usize::try_from(row).ok())
+                        .filter(|&row| row >= from);
+                    if let Some(row) = place {
+                        *field = serde_json::json!(row + added - removed);
+                        any = true;
+                    } else {
+                        any |= moved(field, from, added, removed);
+                    }
+                }
+                any
+            }
+            serde_json::Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |any, item| moved(item, from, added, removed) || any),
+            _ => false,
+        }
+    }
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    for _ in 0..removed {
+        history.remove(at);
+    }
+    for (offset, row) in rows.iter().enumerate() {
+        history
+            .insert(at + offset, serde_json::from_value(row.clone()).unwrap())
+            .unwrap();
+    }
+    for place in (0..history.len()).filter(|place| !(at..at + rows.len()).contains(place)) {
+        let mut row = serde_json::to_value(history.get(place).unwrap()).unwrap();
+        if moved(&mut row, at + removed, rows.len(), removed) {
+            history.remove(place);
+            history
+                .insert(place, serde_json::from_value(row).unwrap())
+                .unwrap();
+        }
+    }
+    altered
+}
+
 /// Round 32 of PR #1173 (rulings 3212-3227, review of 973fa2c76):
 /// `counter`'s outer trigger aimed at the actor's Dark Ritual, then `play`
 /// (`r23_play_v1`) above the opponent's Shallow Grave. Each genuine game
@@ -40339,6 +40402,13 @@ fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   ceased arena object under the opponent, who never controlled it, so
 ///   that following the copy to its cessation finds a controller its
 ///   transfers do not explain (finding 4).
+/// - `CounterspellMisdirected` (finding 5): round 31b,c's legal game, the
+///   opponent's Misdirection writing the one retarget of its Counterspell,
+///   to its second Dark Ritual, and leaving next. Refused with a retarget of
+///   that Counterspell to the opponent's live Shallow Grave and an unrelated
+///   row inserted just before it, every later record of a row's place kept
+///   (`with_rows_spliced_v1`): two changes by one resolving writer, both
+///   before its one departure.
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -40611,6 +40681,65 @@ fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                     let mut altered = flipped(state);
                     altered.objects.get_mut(first).controller = actor;
                     altered
+                }),
+            ));
+        }
+        // Round 32e (finding 5): round 31b,c's legal game, the opponent's
+        // Misdirection writing the one retarget of its Counterspell, to its
+        // second Ritual, and leaving next.
+        R23PlayV1::CounterspellMisdirected => {
+            let (grave_cast, grave, _, grave_generation) =
+                r13d_cast_v1(&game, opponent, "Shallow Grave");
+            let (_, below, _, below_generation) = r13d_cast_v1(&game, opponent, "Dark Ritual");
+            let (aimed_cast, _, aimed_identity, _) = r13d_cast_v1(&game, opponent, "Counterspell");
+            let (misdirection_cast, misdirection, _, _) =
+                r13d_cast_v1(&game, opponent, "Misdirection");
+            let retargets = rows_of(aimed_identity, aimed_cast);
+            let &[retargeted] = retargets.as_slice() else {
+                panic!("one retarget of the opponent's Counterspell: {retargets:?}")
+            };
+            let grave_left = (grave_cast..retargeted).any(|at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, .. })
+                        if *object == grave
+                )
+            });
+            assert!(
+                grave_cast < aimed_cast
+                    && misdirection_cast < retargeted
+                    && names(retargeted, (below, below_generation), opponent)
+                    && !grave_left
+                    && next_changing(retargeted).is_some_and(|left| {
+                        matches!(
+                            history.get(left),
+                            Some(CommittedEvent::ZoneChange { object, from: Zone::Stack, .. })
+                                if *object == misdirection
+                        )
+                    }),
+                "the opponent's Shallow Grave on the stack below its Counterspell, whose one \
+                 retarget, to its second Ritual, its Misdirection writes, then leaving next"
+            );
+            let retarget = serde_json::to_value(CommittedEvent::Targeted {
+                target: grave,
+                target_zone_change_count: grave_generation,
+                targeting_stack_item: aimed_identity,
+                targeting_controller: opponent,
+            })
+            .unwrap();
+            let spacer = serde_json::json!({"LifeGain": {"player": 1, "amount": 0}});
+            let rows = vec![retarget, spacer];
+            let inserted =
+                move |state: &GameState| with_rows_spliced_v1(state, retargeted, 0, &rows);
+            let again = inserted.clone();
+            let row = "a retarget of the opponent's Counterspell to its live Shallow Grave and an \
+                       unrelated row inserted before its genuine retarget, both before the \
+                       Misdirection's one departure";
+            edits.push((row, Box::new(inserted)));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    with_rows_spliced_v1(&again(state), retargeted, 2, &[])
                 }),
             ));
         }
@@ -41775,6 +41904,36 @@ fn flat_v9_round32_eternal_lutri_copies_and_transfers_bound_after_decree_targets
         "R32 the opponent's cycled Decree aimed at Dark Ritual, then the actor's Counterspell \
          copied by its Lutri, taken and taken back, copied again, the second copy countering the \
          first",
+    );
+}
+
+/// Round 32e of PR #1173 (rulings 3212-3227, review of 973fa2c76, finding
+/// 5): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::CounterspellMisdirected` (`r32_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round32e_eternal_misdirection_writes_one_retarget_after_sprite_targets_ritual() {
+    r32_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::CounterspellMisdirected,
+        "R32e the opponent's Sprite aimed at Dark Ritual, then its Counterspell at the Ritual \
+         changed once by its Misdirection to its second Ritual, which it counters",
+    );
+}
+
+/// Round 32e: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round32e_eternal_misdirection_writes_one_retarget_after_decree_targets_ritual() {
+    r32_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::CounterspellMisdirected,
+        "R32e the opponent's cycled Decree aimed at Dark Ritual, then its Counterspell at the \
+         Ritual changed once by its Misdirection to its second Ritual, which it counters",
     );
 }
 
