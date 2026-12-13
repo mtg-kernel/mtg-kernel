@@ -2049,13 +2049,11 @@ fn any_permanent_named_on_battlefield_at(
 }
 
 fn has_cleanup_boundary_after(state: &GameState, entry: usize) -> bool {
-    state.engine.event_history[entry + 1..].iter().any(|ev| {
-        matches!(
-            ev,
-            event::CommittedEvent::BeginningEndStep { .. }
-                | event::CommittedEvent::UpkeepBegan { .. }
-        )
-    })
+    // An effect can take the turn straight from a main phase through
+    // expiration to cleanup priority, skipping the entire end step.
+    state.engine.event_history[entry + 1..]
+        .iter()
+        .any(|ev| matches!(ev, CommittedEvent::BeginningEndStep { .. }) || saheeli_expired_v1(ev))
 }
 
 /// Ordinary cleanup and an effect ending the turn can both open priority
