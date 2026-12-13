@@ -44555,9 +44555,15 @@ fn completed_aegis_response_v1(response: AegisResponseV1) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+enum LinkedRemovalV1 {
+    JourneyFirst,
+    AegisFirst,
+    AegisInResponse,
+}
+
 /// Both entry triggers have a target, and both cards come straight
-/// back. Journey returns its card before the Equipment leaves.
-fn simultaneous_aegis_and_journey_v1(borrow_golem: bool) {
+/// back. Aegis returns its own card during the Equipment's departure.
+fn simultaneous_aegis_and_journey_v1(borrow_golem: bool, order: LinkedRemovalV1) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -44599,15 +44605,55 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool) {
     let donor = if borrow_golem { host } else { model };
     let mut copied = reanimated_v1(&game, actor, donor).unwrap();
     golem_recipient_v1(&copied, donor, false);
-    disenchant_aegis_v1(&mut copied, actor, journey);
+    match order {
+        LinkedRemovalV1::JourneyFirst => {
+            disenchant_aegis_v1(&mut copied, actor, journey);
+            assert_eq!(copied.objects.get(taken).zone, Zone::Battlefield);
+            assert_eq!(copied.objects.get(borrow).zone, Zone::Exile);
+            assert_eq!(
+                copied.objects.get(aegis).v4.attached_to,
+                Some(live_link_v1(&copied, host))
+            );
+            assert_relabeled_game_holds_v1("Journey left first", actor, &copied);
+            disenchant_aegis_v1(&mut copied, actor, aegis);
+        }
+        LinkedRemovalV1::AegisFirst => {
+            disenchant_aegis_v1(&mut copied, actor, aegis);
+            assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
+            assert_eq!(copied.objects.get(taken).zone, Zone::Exile);
+            assert_relabeled_game_holds_v1("Aegis left first", actor, &copied);
+            disenchant_aegis_v1(&mut copied, actor, journey);
+        }
+        LinkedRemovalV1::AegisInResponse => {
+            let first = put(&mut copied, actor, "Disenchant", Zone::Hand);
+            let second = put(&mut copied, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(&mut copied, actor, &[(ManaColor::W, 4)]);
+            cast_v1(&mut copied, first, &[Target::Object(journey)]);
+            run_until_v1(
+                &mut copied,
+                |s, d| {
+                    matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                        && s.stack.last().is_some_and(|row| row.source == first)
+                },
+                |_, _| None,
+            );
+            cast_v1(&mut copied, second, &[Target::Object(aegis)]);
+            run_until_v1(
+                &mut copied,
+                |s, d| {
+                    matches!(d, Decision::CastSpellOrPass { .. })
+                        && s.stack.len() == 1
+                        && s.stack[0].source == first
+                },
+                |_, _| None,
+            );
+            assert_eq!(copied.objects.get(second).zone, Zone::Graveyard);
+            assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
+            assert_eq!(copied.objects.get(taken).zone, Zone::Exile);
+            settle_choosing_v1(&mut copied, None);
+        }
+    }
     assert_eq!(copied.objects.get(taken).zone, Zone::Battlefield);
-    assert_eq!(copied.objects.get(borrow).zone, Zone::Exile);
-    assert_eq!(
-        copied.objects.get(aegis).v4.attached_to,
-        Some(live_link_v1(&copied, host))
-    );
-    assert_relabeled_game_holds_v1("Journey left first", actor, &copied);
-    disenchant_aegis_v1(&mut copied, actor, aegis);
     assert_eq!(copied.objects.get(borrow).zone, Zone::Battlefield);
     assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
         &copied, host
@@ -44621,12 +44667,27 @@ fn simultaneous_aegis_and_journey_v1(borrow_golem: bool) {
 
 #[test]
 fn flat_v9_round19ao_eternal_journey_return_precedes_the_aegis_departure() {
-    simultaneous_aegis_and_journey_v1(false);
+    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::JourneyFirst);
 }
 
 #[test]
 fn flat_v9_round19ao_eternal_aegis_return_follows_its_own_departure() {
-    simultaneous_aegis_and_journey_v1(true);
+    simultaneous_aegis_and_journey_v1(true, LinkedRemovalV1::JourneyFirst);
+}
+
+#[test]
+fn flat_v9_round19aq_eternal_journey_returns_its_golem_after_a_later_disenchant() {
+    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::AegisFirst);
+}
+
+#[test]
+fn flat_v9_round19aq_eternal_journey_returns_its_golem_after_an_earlier_disenchant() {
+    simultaneous_aegis_and_journey_v1(false, LinkedRemovalV1::AegisInResponse);
+}
+
+#[test]
+fn flat_v9_round19aq_eternal_the_aegis_returns_its_golem_with_a_spell_waiting() {
+    simultaneous_aegis_and_journey_v1(true, LinkedRemovalV1::AegisInResponse);
 }
 
 fn aegis_exile_evidence_v1(printing: &str) {
