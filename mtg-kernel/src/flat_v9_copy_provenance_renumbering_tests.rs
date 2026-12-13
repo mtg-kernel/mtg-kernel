@@ -31171,6 +31171,88 @@ fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
     r21l_manifest_v1(false);
 }
 
+/// The land Aura removes abilities without changing the printed name.
+/// Check retained values and the B21 action menu, without exporting the
+/// land-only characteristics through the legacy observation contract.
+fn r21m_moon_v1(early: bool, on_host: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let target = if on_host {
+        host
+    } else {
+        put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+    };
+    let moon = put(&mut game, actor, "Imprisoned in the Moon", Zone::Hand);
+    let imprison = |state: &mut GameState| {
+        add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        cast_v1(state, moon, &[Target::Object(target)]);
+        settle_choosing_v1(state, None);
+        assert_eq!(
+            state.objects.get(moon).v4.attached_to,
+            Some(live_link_v1(state, target))
+        );
+        assert!(
+            crate::continuous_characteristics_v1::land_override_timestamp(state, target).is_some()
+        );
+        assert_eq!(
+            crate::continuous_characteristics_v1::printed_abilities_active(state, host),
+            !on_host
+        );
+        Ok(())
+    };
+    if early {
+        imprison(&mut game).unwrap();
+    }
+    let game = r21e_response_v1(game);
+    let expected = if early && on_host { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    let enchanted = if early {
+        copied
+    } else {
+        copied
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|done| continued_v1(done, imprison))
+    };
+    r20k_loss_checks_v1(&mut wrong, "land Aura", &enchanted, loss, expected, true);
+    let gone = enchanted.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let removal = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, removal, &[Target::Object(moon)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(moon).zone, Zone::Graveyard);
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "land Aura gone", &gone, loss, expected, true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_bloodletter_at_reanimate() {
+    r21m_moon_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_bloodletter_after_reanimate() {
+    r21m_moon_v1(false, true);
+}
+
+#[test]
+fn flat_v9_round21m_eternal_imprisoned_another_creature_at_reanimate() {
+    r21m_moon_v1(true, false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
