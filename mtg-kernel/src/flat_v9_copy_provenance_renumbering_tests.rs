@@ -48546,13 +48546,20 @@ enum VialOrderV1 {
     BelowStoneforge,
     OpponentAboveShock,
     OpponentBelowStoneforge,
+    OpponentAboveShow,
+    DestroyedBelowStoneforge,
+    SneakBelowStoneforge,
 }
 
 fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
     let stoneforge = order != VialOrderV1::Cast;
     let below = matches!(
         order,
-        VialOrderV1::BelowStoneforge | VialOrderV1::OpponentBelowStoneforge
+        VialOrderV1::BelowStoneforge
+            | VialOrderV1::OpponentBelowStoneforge
+            | VialOrderV1::OpponentAboveShow
+            | VialOrderV1::DestroyedBelowStoneforge
+            | VialOrderV1::SneakBelowStoneforge
     );
     let actor = PlayerId::P0;
     let other = actor.opponent();
@@ -48562,38 +48569,60 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
     let elf = put(&mut game, other, "Llanowar Elves", Zone::Battlefield);
     let owner = if matches!(
         order,
-        VialOrderV1::OpponentAboveShock | VialOrderV1::OpponentBelowStoneforge
+        VialOrderV1::OpponentAboveShock
+            | VialOrderV1::OpponentBelowStoneforge
+            | VialOrderV1::OpponentAboveShow
     ) {
         other
     } else {
         actor
     };
-    let vial = put(&mut game, owner, "Aether Vial", Zone::Battlefield);
-    game.objects.get_mut(vial).counters.charge = 5;
+    let sneak = order == VialOrderV1::SneakBelowStoneforge;
+    let delivery = if sneak {
+        put(&mut game, owner, "Sneak Attack", Zone::Battlefield)
+    } else {
+        let vial = put(&mut game, owner, "Aether Vial", Zone::Battlefield);
+        game.objects.get_mut(vial).counters.charge = 5;
+        vial
+    };
     let solitude = put(&mut game, owner, "Solitude", Zone::Hand);
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
     let start = game.engine.event_history.len();
-    let shock = (owner == other).then(|| {
-        let spell = put(&mut game, actor, "Shock", Zone::Hand);
+    let lower = (owner == other).then(|| {
+        if order == VialOrderV1::OpponentAboveShow {
+            let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+            cast_v1(&mut game, show, &[]);
+            return show;
+        }
+        let shock = put(&mut game, actor, "Shock", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
-        cast_v1(&mut game, spell, &[Target::Object(model)]);
-        spell
+        cast_v1(&mut game, shock, &[Target::Object(model)]);
+        shock
     });
     if below {
-        if shock.is_some() {
+        if lower.is_some() {
             act_v1(&mut game, Action::Pass);
         }
-        activate_v1(&mut game, vial, 0, &[]);
+        if sneak {
+            add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        }
+        activate_v1(&mut game, delivery, 0, &[]);
+        if order == VialOrderV1::DestroyedBelowStoneforge {
+            let destroy = put(&mut game, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(&mut game, destroy, &[Target::Object(delivery)]);
+        }
         run_until_v1(
             &mut game,
             |s, d| {
                 matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
-                    && s.stack.last().is_some_and(|item| item.source == vial)
+                    && s.stack.last().is_some_and(|item| item.source == delivery)
             },
             |_, _| None,
         );
     }
-    let waiting = if below { Some(vial) } else { shock };
+    let waiting = if below { Some(delivery) } else { lower };
     let mystic = if stoneforge {
         let mystic = put(&mut game, actor, "Stoneforge Mystic", Zone::Battlefield);
         add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
@@ -48617,7 +48646,7 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
                 && if chose {
                     s.stack.last().is_some_and(|item| item.source == aegis)
                 } else if let Some(source) = waiting {
-                    s.stack.len() == usize::from(below) + usize::from(shock.is_some())
+                    s.stack.len() == usize::from(below) + usize::from(lower.is_some())
                         && s.stack.last().is_some_and(|item| item.source == source)
                 } else {
                     s.stack.is_empty()
@@ -48649,13 +48678,13 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
         assert!(
             matches!(next_v1(&mut game), Decision::CastSpellOrPass { player, .. } if player == other)
         );
-        assert_eq!(Some(game.stack[0].source), shock);
+        assert_eq!(Some(game.stack[0].source), lower);
     }
     if !below {
-        activate_v1(&mut game, vial, 0, &[]);
+        activate_v1(&mut game, delivery, 0, &[]);
     }
     run_until_v1(&mut game, idle_v1, |_, d| match d {
-        Decision::ChooseEffectTargets { source, .. } if *source == vial => {
+        Decision::ChooseEffectTargets { source, .. } if *source == delivery => {
             Some(Action::ChooseEffectTarget(Target::Object(solitude)))
         }
         Decision::ChooseTargets { spell, .. } if *spell == solitude => {
@@ -48665,8 +48694,16 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
     });
     let mut rows = game.engine.event_history[start..].iter();
     let origin = if stoneforge { Zone::Hand } else { Zone::Stack };
-    if below {
-        assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+    if below && !sneak {
+        assert!(
+            rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == delivery))
+        );
+    }
+    if order == VialOrderV1::DestroyedBelowStoneforge {
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. }
+                if *object == delivery
+        )));
     }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::ZoneChange { object, from, to: Zone::Battlefield, .. }
@@ -48678,7 +48715,9 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
         )));
     }
     if !below {
-        assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+        assert!(
+            rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == delivery))
+        );
     }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Battlefield, .. }
@@ -48687,6 +48726,14 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::Targeted { target, .. } if *target == taken
     )));
+    if order == VialOrderV1::OpponentAboveShow {
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, to: Zone::Exile, .. } if *object == taken
+        )));
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if Some(*object) == lower
+        )));
+    }
     assert_eq!(game.objects.get(taken).zone, Zone::Exile);
     assert!(game.objects.get(taken).v4.exiled_by.is_none());
     if !chose {
@@ -48742,6 +48789,21 @@ fn flat_v9_round19co_eternal_opposing_vial_while_shock_waits_is_a_separate_deliv
 #[test]
 fn flat_v9_round19co_eternal_shock_cannot_join_two_hand_entries_above_it() {
     vial_after_aegis_v1(VialOrderV1::OpponentBelowStoneforge, false);
+}
+
+#[test]
+fn flat_v9_round19cq_eternal_show_still_waiting_at_exile_cannot_join_the_entries() {
+    vial_after_aegis_v1(VialOrderV1::OpponentAboveShow, false);
+}
+
+#[test]
+fn flat_v9_round19cq_eternal_destroyed_vial_still_delivers_after_stoneforge() {
+    vial_after_aegis_v1(VialOrderV1::DestroyedBelowStoneforge, false);
+}
+
+#[test]
+fn flat_v9_round19cq_eternal_sneak_attack_below_stoneforge_has_a_separate_aim() {
+    vial_after_aegis_v1(VialOrderV1::SneakBelowStoneforge, false);
 }
 
 /// Solitude is already waiting when Stoneforge puts the Aegis into play.
