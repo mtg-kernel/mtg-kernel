@@ -8074,6 +8074,51 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
         })
 }
 
+/// Round 24h of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
+/// 8): whether `identity`, which wrote a target row before the row `at`,
+/// is a spell's that could take control of the spell that row names. Only a
+/// Commandeer's resolution does (`E7bOpV1::CommandeerV1`, the one caller of
+/// `engine::gain_control_of_spell_v1`, which passes control first and then
+/// offers new targets): a published cast whose checked printing is
+/// Commandeer or cannot be read, or a copy whose creation records a
+/// Commandeer parent (`SpellCopyCreatedV1`), whoever has controlled it
+/// since. Any other spell, such as a Counterspell or a Misdirection, is a
+/// known nontaker; an ability's identity has neither record.
+fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at: usize) -> bool {
+    let commandeer = card_id_by_name("Commandeer");
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .take_while(|(position, _)| *position < at)
+        .any(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == identity =>
+            {
+                state
+                    .objects
+                    .try_get(receipt.spell)
+                    .and_then(|card| {
+                        crate::cast_identity_v1::checked_printing(
+                            state, position, receipt, card.owner,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .is_none_or(|printing| Some(printing) == commandeer)
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                stack_item_id,
+                origin,
+                ..
+            } if *stack_item_id == identity => Some(origin.parent_card_def) == commandeer,
+            _ => false,
+        })
+}
+
 /// Round 23f of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
 /// 6): whether `object` is on the stack at the incarnation `generation`
 /// just before the row `at`, alive there: its zone as the history rebuilds
@@ -10340,6 +10385,13 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 ///   taker's removal: a physical spell's move, a Prepare copy's cessation, a
 ///   copy's cessation or move. That binds the return alone; a taker may
 ///   leave under a later spell.
+/// - Round 24g (finding 7): a crime, logged or not, keeps only the possible
+///   controllers of a read target that fit it, its possible histories with
+///   them, so a later row written under one player is checked against that
+///   evidence. Round 24h (finding 8): only a spell that could take control
+///   breaks an unread target's proof, a Commandeer cast or copied
+///   (`control_taker_identity_before_v1`); a known nontaker's target row,
+///   such as a Counterspell's, leaves it standing.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10675,6 +10727,9 @@ fn spell_takers_v1(
             if spells[k].copy && crime {
                 return None;
             }
+            // Round 24g: a read target's possible controllers this run's
+            // crime leaves, applied once its own checks below are done.
+            let mut narrowed: Option<(usize, Vec<PlayerId>)> = None;
             if !spells[k].copy {
                 // The target's possible controllers: a read spell's, or,
                 // round 22e (finding 5), an unread spell's caster, proved by
@@ -10684,7 +10739,10 @@ fn spell_takers_v1(
                 // unread. Round 23g (finding 7): an ability's row, such as
                 // the counter's trigger's, takes no spell
                 // (`engine::gain_control_of_spell_v1` has a spell's
-                // resolution alone), so it leaves the proof standing.
+                // resolution alone), so it leaves the proof standing. Round
+                // 24h (rulings 2291-2304, review of 9d93f1059, finding 8): so
+                // does any spell's but a Commandeer's, cast or copied
+                // (`control_taker_identity_before_v1`).
                 let tracked = (0..spells.len()).find(|&y| {
                     spells[y].relevant
                         && !spells[y].left
@@ -10720,7 +10778,7 @@ fn spell_takers_v1(
                                         ..
                                     }) if (*target, *target_zone_change_count) == aim
                                         && *targeting_stack_item != spells[k].identity
-                                        && spell_identity_before_v1(
+                                        && control_taker_identity_before_v1(
                                             state,
                                             *targeting_stack_item,
                                             i,
@@ -10730,12 +10788,22 @@ fn spell_takers_v1(
                         })
                         .map(|(_, cast)| vec![cast.controller]),
                 };
+                // Round 24g (rulings 2291-2304, review of 9d93f1059, finding
+                // 7): the writer logs the crime exactly when the target's
+                // controller is not this player (`engine::targets_commit_crime`),
+                // so only the possible controllers that fit this run remain,
+                // none refusing. A read target keeps them from here on, its
+                // possible histories with them, until a possible transfer
+                // adds a player again.
                 if let Some(possible) = possible {
-                    let others = !possible.contains(controller);
-                    let own = possible == [*controller];
-                    if (others && !crime) || (own && crime) {
+                    let consistent: Vec<PlayerId> = possible
+                        .into_iter()
+                        .filter(|player| (*player != *controller) == crime)
+                        .collect();
+                    if consistent.is_empty() {
                         return None;
                     }
+                    narrowed = tracked.map(|y| (y, consistent));
                 }
             }
             if announcement {
@@ -10802,6 +10870,12 @@ fn spell_takers_v1(
                 spells[k].controllers = vec![*controller];
             } else {
                 return None;
+            }
+            if let Some((y, consistent)) = narrowed {
+                if y == 0 {
+                    outcomes.retain(|(player, _)| consistent.contains(player));
+                }
+                spells[y].controllers = consistent;
             }
             spells[k].aim = Some(aim);
             i = end;
