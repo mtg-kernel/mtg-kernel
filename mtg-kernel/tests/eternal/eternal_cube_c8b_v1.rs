@@ -3551,6 +3551,20 @@ fn a_later_aegis_cannot_explain_an_earlier_full_size_golem_copy() {
 }
 
 #[test]
+fn an_aegis_with_a_golem_in_exile_needs_an_earlier_equip_target() {
+    let (mut state, host) = prototyped_golem();
+    let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
+    let donor = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, donor);
+    let copy = reanimated_metamorph_copying(&mut state, full);
+    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
+    equip(&mut state, aegis, host);
+    disenchant(&mut state, aegis);
+    assert_prototyped_golem(&state, host, "after the later equip");
+    refuse_other_golem(&state, host);
+}
+
+#[test]
 fn reanimated_metamorph_copies_an_uncovered_prototype_only_from_the_prototyped_golem() {
     let (mut state, host) = prototyped_golem();
     let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
