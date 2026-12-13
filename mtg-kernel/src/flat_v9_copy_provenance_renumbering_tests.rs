@@ -44094,8 +44094,7 @@ fn flat_v9_round19bc_eternal_aegis_after_cauldron_can_lend_its_own_card() {
 fn greaves_only_equip_v1(after_cleanup: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = r12a_golem_v1(&mut game, actor, true);
-    let model = r12a_golem_v1(&mut game, actor, false);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
     let (aegis, _) = aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
     let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Battlefield);
     cover_with_model_v1(&mut game, actor, aegis, greaves);
@@ -44172,8 +44171,7 @@ enum WoodlandModelV1 {
 fn woodland_equipment_v1(when: WoodlandModelV1) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = r12a_golem_v1(&mut game, actor, true);
-    let full = r12a_golem_v1(&mut game, actor, false);
+    let (host, full) = earlier_full_golem_copy_v1(&mut game);
     let ballista = ballista_for_response_v1(&mut game);
     let (aegis, exiled) = aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
     let woodland = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
@@ -44729,8 +44727,7 @@ fn empty_aegis_capture_v1(
 fn shock_below_stoneforge_v1(real: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
-    let host = r12a_golem_v1(&mut game, actor, true);
-    let model = r12a_golem_v1(&mut game, actor, false);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
     let ballista = ballista_for_response_v1(&mut game);
     let card = put(
         &mut game,
@@ -44809,8 +44806,7 @@ fn channel_before_swords_v1(destroy: bool) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
-    let host = r12a_golem_v1(&mut game, actor, true);
-    let model = r12a_golem_v1(&mut game, actor, false);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
     let ballista = ballista_for_response_v1(&mut game);
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
     r21k_first_main_v1(&mut game, other);
