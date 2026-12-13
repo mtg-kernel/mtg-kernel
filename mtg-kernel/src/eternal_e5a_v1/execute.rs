@@ -81,35 +81,48 @@ pub(super) fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerI
     state.objects.get(object).zone != Zone::Battlefield
 }
 
-/// Flash's payment: "its mana cost reduced by {2}". The reduction applies
-/// to the generic part (601.2f).
-fn flash_cost(state: &GameState, creature: ObjectId) -> Option<crate::mana::Cost> {
-    let def = definition(state, creature)?;
-    Some(crate::mana::Cost {
-        pips: def.cost.pips,
-        generic: def.cost.generic.saturating_sub(2),
-        x_count: 0,
-    })
-}
-
-/// Whether Flash's payment or sacrifice leaf, run now, sacrifices the
-/// creature it put onto the battlefield: the same incarnation is still on
-/// the battlefield under Flash's controller, and either the sacrifice was
-/// chosen or the reduced cost can't be paid. Mirrors `execute`.
-pub(super) fn flash_sacrifices(op: &E5aOpV1, ctx: &ExecCtx, state: &GameState) -> bool {
+/// Flash's payment or sacrifice leaf, the one implementation of both the
+/// atomic and the resumable route. The payment is the creature's mana cost
+/// reduced by {2}, the reduction applying to the generic part (601.2f),
+/// solved once. The creature is sacrificed when the sacrifice was chosen or
+/// that cost can't be paid; `before_sacrifice` runs just before an actual
+/// sacrifice, and returning `false` stops the leaf there.
+pub(super) fn flash_payment(
+    op: &E5aOpV1,
+    ctx: &ExecCtx,
+    state: &mut GameState,
+    before_sacrifice: impl FnOnce(&mut GameState) -> bool,
+) {
     let (creature, pays) = match op {
-        E5aOpV1::FlashPayV1 { creature } => (creature, true),
-        E5aOpV1::FlashSacrificeV1 { creature } => (creature, false),
-        _ => return false,
+        E5aOpV1::FlashPayV1 { creature } => (*creature, true),
+        E5aOpV1::FlashSacrificeV1 { creature } => (*creature, false),
+        _ => return,
     };
-    if !binding_live(state, *creature)
-        || state.objects.get(creature.object).controller != ctx.controller
-    {
-        return false;
+    if !binding_live(state, creature) {
+        return;
     }
-    !pays
-        || flash_cost(state, creature.object)
-            .is_some_and(|cost| crate::mana::can_pay(&cost, 0, ctx.controller, state).is_none())
+    if pays {
+        let Some(def) = definition(state, creature.object) else {
+            return;
+        };
+        let cost = crate::mana::Cost {
+            pips: def.cost.pips,
+            generic: def.cost.generic.saturating_sub(2),
+            x_count: 0,
+        };
+        if let Some(plan) = crate::mana::can_pay(&cost, 0, ctx.controller, state) {
+            crate::engine::pay_plan(state, ctx.controller, &plan);
+            return;
+        }
+    }
+    // `sacrifice` refuses a creature Flash's controller no longer controls;
+    // nothing departs, so there is nothing to capture before it.
+    if state.objects.get(creature.object).controller != ctx.controller {
+        return;
+    }
+    if before_sacrifice(state) {
+        sacrifice(state, creature.object, ctx.controller);
+    }
 }
 
 fn draw(ctx: &ExecCtx, state: &mut GameState, player: PlayerRef, count: u32) {
@@ -313,26 +326,8 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 state,
             );
         }
-        E5aOpV1::FlashPayV1 { creature } => {
-            if !binding_live(state, *creature) {
-                return;
-            }
-            let Some(cost) = flash_cost(state, creature.object) else {
-                return;
-            };
-            match crate::mana::can_pay(&cost, 0, ctx.controller, state) {
-                Some(plan) => {
-                    crate::engine::pay_plan(state, ctx.controller, &plan);
-                }
-                None => {
-                    sacrifice(state, creature.object, ctx.controller);
-                }
-            }
-        }
-        E5aOpV1::FlashSacrificeV1 { creature } => {
-            if binding_live(state, *creature) {
-                sacrifice(state, creature.object, ctx.controller);
-            }
+        E5aOpV1::FlashPayV1 { .. } | E5aOpV1::FlashSacrificeV1 { .. } => {
+            flash_payment(op, ctx, state, |_| true);
         }
         E5aOpV1::OkoElkV1 => {
             let Some(object) =

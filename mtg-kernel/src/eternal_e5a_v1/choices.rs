@@ -134,7 +134,7 @@ pub(crate) fn drive(
         }
         E5aOpV1::ExileGraveyardTargetsAfterDrawV1 { first, spec } => {
             let exiled = super::execute::graveyard_targets(&continuation.ctx, state, *first, *spec);
-            if !exiled.is_empty() && capture_before_exile(state, continuation) {
+            if !exiled.is_empty() && capture_before_departure(state, continuation) {
                 super::execute::exile_graveyard_targets(state, exiled);
             }
             Ok(false)
@@ -145,7 +145,7 @@ pub(crate) fn drive(
             else {
                 return Ok(false);
             };
-            if capture_before_exile(state, continuation) {
+            if capture_before_departure(state, continuation) {
                 event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
             }
             Ok(false)
@@ -291,16 +291,26 @@ pub(crate) fn drive(
             Ok(false)
         }
         E5aOpV1::FlashPayV1 { .. } | E5aOpV1::FlashSacrificeV1 { .. } => {
-            // The creature's entry triggered as it entered (CR 603.2), and
-            // Flash's sacrifice must not lose those abilities before the
-            // resolution's checkpoint puts them on the stack. A paid
-            // creature stays, so the ordinary checkpoint still sees it.
-            if super::execute::flash_sacrifices(op, &continuation.ctx, state)
-                && !capture_before_exile(state, continuation)
-            {
+            // The resumable interpreter dispatches these leaves here (they
+            // stage no decision) so the creature's entry triggers, which
+            // triggered as it entered (CR 603.2), are matched before Flash
+            // sacrifices it, instead of being lost at the checkpoint after.
+            let ctx = continuation.ctx.clone();
+            if atomic_route_owns(state, &ctx) {
+                // Exactly the route these leaves took before: no-op when
+                // halted, or the event owner and payment checks.
+                crate::effect::try_execute_v1(&e5a(op.clone()), &ctx, state).map_err(
+                    |crossed| {
+                        crossed.settle_at(state, ctx.source);
+                        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+                    },
+                )?;
                 return Ok(false);
             }
-            execute(op, &continuation.ctx, state);
+            let held: &EffectContinuation = continuation;
+            super::execute::flash_payment(op, &ctx, state, |state| {
+                capture_before_departure(state, held)
+            });
             Ok(false)
         }
         other => {
@@ -373,13 +383,25 @@ fn kozilek(
     }
 }
 
+/// Whether the atomic interpreter's own checks own a Flash payment leaf: a
+/// halted game (the leaf does nothing), a linked operation that must run
+/// the effect as its event, or a resolution with a donated payment (which
+/// halts). These keep the generic route unchanged.
+fn atomic_route_owns(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
+    state.engine.halted.is_some()
+        || crate::linked_aura_operation_v1::needs_event_owner(state)
+        || ctx
+            .stack_item_id
+            .is_some_and(|id| crate::fixed_source_damage_v3::has_donated_payment(state, id))
+}
+
 /// Match the triggers of the resolution's events so far (Kozilek's
 /// Command's draw, the entry of Flash's creature) while the objects the next
 /// departure moves are in their original zones (CR 603.2). Hold them until
 /// the resolution's checkpoint so they are ordered under APNAP with the
 /// departure's triggers (CR 603.3b). Returns whether the departure can
 /// proceed.
-fn capture_before_exile(state: &mut GameState, continuation: &EffectContinuation) -> bool {
+fn capture_before_departure(state: &mut GameState, continuation: &EffectContinuation) -> bool {
     if !state.engine.event_log.is_empty() {
         let captures = crate::trigger::capture_triggers_without_sba_owning(
             state,
@@ -591,4 +613,34 @@ pub(crate) fn resolution_cast_card(
         .iter()
         .copied()
         .find(|binding| Target::Object(binding.object) == target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::E5aOpV1;
+    use crate::effect::EffectObjectBinding;
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::ids::ObjectId;
+    use crate::state::Zone;
+
+    /// #1207: the resumable interpreter sends Flash's payment and sacrifice
+    /// leaves to `drive`, which matches the creature's entry triggers
+    /// before it departs. They stage no decision of their own.
+    #[test]
+    fn flash_payment_leaves_dispatch_to_the_resumable_driver() {
+        let creature = EffectObjectBinding {
+            object: ObjectId(1),
+            expected_zone: Zone::Battlefield,
+            expected_zone_change_count: 1,
+        };
+        for op in [
+            E5aOpV1::FlashPayV1 { creature },
+            E5aOpV1::FlashSacrificeV1 { creature },
+        ] {
+            assert!(!op.contains_player_choice(), "{op:?}");
+            let leaf = EternalOpV1::E5aV1(op.clone());
+            assert!(leaf.drives_in_resumable(), "{op:?}");
+            assert!(!leaf.contains_player_choice(), "{op:?}");
+        }
+    }
 }
