@@ -7567,12 +7567,10 @@ fn response_cast_row_v1(
 ///   Mastermind), or a Prepare copy's cessation naming its cast identity.
 /// - An unrelated creature from hand contributes no cast or return.
 ///
-/// Unlike that scan, nothing else is exempt: a spell from below leaving
-/// the stack, a Sprite's return and any other crossing refuse, as does an
-/// answer still open at `to`. No return is inferred and no scan is
-/// re-entered (`sprite_returned_under_v1`, `completed_spells_between_v1`,
-/// `inner_sprite_returns_v1` and `removed_from_below_v1` are never called),
-/// so nothing recurses and the work is bounded by the window.
+/// An open answer can remove a spell already below the waiting trigger.
+/// Only its checked departure counts. Every answer still has to close by
+/// the return. Requiring an open answer here keeps the inner check out of
+/// Sprite return inference and prevents another pass through this scan.
 fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, to: usize) -> bool {
     let history = &state.engine.event_history;
     // Answers cast after `from` still on the stack: the spell, its cast
@@ -7596,7 +7594,13 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
                 ..
             } => {
                 let Some(at) = open.iter().position(|&(spell, ..)| spell == *object) else {
-                    return false;
+                    if *left_for == Zone::Battlefield
+                        || open.is_empty()
+                        || lower_departure_v1(state, from, i, *object).is_none()
+                    {
+                        return false;
+                    }
+                    continue;
                 };
                 if (*left_for == Zone::Battlefield
                     && !unrelated_creature_entry_v1(state, copies, i))
@@ -7611,7 +7615,14 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
                     .iter()
                     .position(|&(_, identity, _)| identity == *stack_item_id)
                 else {
-                    return false;
+                    if open.is_empty()
+                        || !prepare_copy_cast_v1(state, i, *stack_item_id).is_some_and(|spell| {
+                            lower_departure_v1(state, from, i, spell).is_some()
+                        })
+                    {
+                        return false;
+                    }
+                    continue;
                 };
                 open.remove(at);
             }
