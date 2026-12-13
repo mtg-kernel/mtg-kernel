@@ -2616,6 +2616,123 @@ fn spell_copy_still_on_stack_before(
     })
 }
 
+/// An Aegis trigger targets during placement, before priority. Bound
+/// that choice by the source's last battlefield entry and the spells
+/// which were above or below the trigger. Test every aim in the window:
+/// a later response may have targeted the very same creature.
+fn aegis_target_in_entry_window(
+    state: &GameState,
+    source: ObjectId,
+    entry: usize,
+    creature: ObjectLinkV4,
+    exile: usize,
+) -> bool {
+    // The caller knows the source is on the battlefield at the receiver's
+    // entry. Its most recent entry identifies that exact incarnation.
+    let history = &state.engine.event_history;
+    let Some((entered, resolved_spell)) = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::CreateToken])
+        .take_while(|(at, _)| *at < entry)
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source => Some((at, *from == Zone::Stack)),
+            CommittedEvent::CreateToken { object, .. } if *object == source => Some((at, false)),
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    if entered >= exile {
+        return false;
+    }
+    let mut after = entered;
+    let mut before = exile;
+    for (at, event) in history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+            EventKindV1::UpkeepBegan,
+            EventKindV1::BeginningOfCombat,
+            EventKindV1::DeclaredAttacker,
+            EventKindV1::BeginningEndStep,
+        ])
+        .skip_while(|(at, _)| *at <= entered)
+        .take_while(|(at, _)| *at < exile)
+    {
+        let waiting = match event {
+            CommittedEvent::UpkeepBegan { .. }
+            | CommittedEvent::BeginningOfCombat { .. }
+            | CommittedEvent::DeclaredAttacker { .. }
+            | CommittedEvent::BeginningEndStep { .. } => return false,
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                cast_still_on_stack_before(state, receipt, at, exile)
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile),
+            _ => continue,
+        };
+        if waiting {
+            // A spell still below the trigger can have been published
+            // after a noncast entry during payment or a parent resolution
+            // (e.g. bargaining away Leyline Binding). A permanent spell
+            // resolving as Aegis has already finished its own cast.
+            if resolved_spell || at >= before {
+                return false;
+            }
+            after = at;
+        } else {
+            // A response which has already left the stack must have
+            // been announced above the trigger, after the choice.
+            before = before.min(at);
+        }
+    }
+    targets_before(state, creature, before).any(|at| at > after)
+}
+
+/// An Aegis returns its card immediately *after* the source move. A
+/// nonland returning straight from this exile while the source is still
+/// present belongs to a different effect. Do not date a later exile of
+/// the same object, or a card taken into hand and subsequently replayed.
+fn direct_nonland_return(
+    state: &GameState,
+    object: ObjectId,
+    generation: u32,
+    exile: usize,
+    printing: u16,
+) -> Option<usize> {
+    if CARD_DEFS
+        .get(usize::from(printing))?
+        .has_type(crate::card_def::CardType::Land)
+    {
+        return None;
+    }
+    let (at, to) = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .skip_while(|(at, _)| *at <= exile)
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Exile,
+                to,
+                ..
+            } if *moved == object => Some((at, *to)),
+            _ => None,
+        })?;
+    (to == Zone::Battlefield
+        && zone_and_zcc_before(state, object, at) == Some((Zone::Exile, generation)))
+    .then_some(at)
+}
+
 fn aegis_exile_at_choice(
     state: &GameState,
     host: ObjectLinkV4,
@@ -2661,37 +2778,10 @@ fn aegis_exile_at_choice(
         object,
         zone_change_count: prior,
     };
-    let Some(chosen) = targets_before(state, creature, exile).last() else {
-        return false;
-    };
     let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
         return false;
     };
-    // The earlier trigger cannot resolve while a later spell or copy
-    // still sits above it. A response that finished first is harmless.
-    if state
-        .engine
-        .event_history
-        .of_kinds_v2(&[
-            EventKindV1::PublishedCastIdentityV1,
-            EventKindV1::SpellCopyCreatedV1,
-        ])
-        .skip_while(|(at, _)| *at <= chosen)
-        .take_while(|(at, _)| *at < exile)
-        .any(|(at, event)| match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                cast_still_on_stack_before(state, receipt, at, exile)
-            }
-            CommittedEvent::SpellCopyCreatedV1 {
-                copy,
-                stack_item_id,
-                ..
-            } => spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile),
-            _ => false,
-        })
-    {
-        return false;
-    }
+    let returned = direct_nonland_return(state, object, generation, exile, borrowed);
 
     // A nontoken's link survives Karn taking the card out of exile.
     // Only the departure of this incarnation of the equipment removes it.
@@ -2706,7 +2796,7 @@ fn aegis_exile_at_choice(
         if id == host.object || id == object {
             return false;
         }
-        let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, chosen) else {
+        let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, entry) else {
             return false;
         };
         let source = ObjectLinkV4 {
@@ -2715,7 +2805,10 @@ fn aegis_exile_at_choice(
         };
         pinned.is_none_or(|generation| generation == zcc)
             && (link.is_some() || !crate::state::battlefield_incarnation_holds(state, source))
-            && zone_and_zcc_before(state, id, entry) == Some((Zone::Battlefield, zcc))
+            && returned.is_none_or(|at| {
+                zone_and_zcc_before(state, id, at) != Some((Zone::Battlefield, zcc))
+            })
+            && aegis_target_in_entry_window(state, id, entry, creature, exile)
             && aegis_source_at_entry(state, source, host, entry, aegis)
     };
     if let Some(record) = link {
