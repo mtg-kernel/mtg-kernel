@@ -1316,7 +1316,8 @@ pub(crate) fn capture_battlefield_copiable_values(
         absorbing.merge_subtypes(&[Subtype::Human, Subtype::Villain]);
         absorbing
     } else {
-        let mut current = current_copy_mods(state, link).unwrap_or_default();
+        let mut current =
+            crate::eternal_cube_c8b_v1::active_copy_mods(state, object).unwrap_or_default();
         if crate::eternal_vintage_v1::active_copy(state, object) {
             current.added_artifact = true;
         }
@@ -1329,12 +1330,9 @@ pub(crate) fn capture_battlefield_copiable_values(
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
         crate::effect::harvester_v1::copiable_nightmare(state, object).unwrap_or(false);
-    // Aegis keeps the host's PF2c marker for when the equipment leaves.
-    // Only copy a prototype the borrowed definition can actually install.
-    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object)
-        && (!crate::standard_cards_v1::active_aegis_copy(state, object)
-            || crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value(state, object)
-                .is_some());
+    // The borrowed card supplies its normal form, even when both cards
+    // have the same printing. The raw PF2c link belongs to the lower layer.
+    let prototyped = crate::eternal_pauper_pf2c_v1::shows_prototype(state, object);
     Some(CopiableValuesV1 {
         card_def: live.card_def,
         face_index: live.v4.face_index,
@@ -2516,8 +2514,19 @@ fn validate_absorbing_provenance(
     if !donor_def_and_face_match(state, donor, at, card_def, face_index, None, depth + 1) {
         return false;
     }
-    authenticated_mods_for_link(state, donor, at, depth + 1)
-        .is_some_and(|donor_mods| donor_mods.added_artifact == added_artifact)
+    authenticated_mods_for_link(state, donor, at, depth + 1).is_some_and(|donor_mods| {
+        // The receiver records only the copied Artifact exception. Being
+        // an artifact by printing or through Lattice made the target legal
+        // but does not supply this bit.
+        captured_mods_match_v1(
+            state,
+            donor,
+            at,
+            (card_def, face_index, false),
+            &donor_mods,
+            |visible| visible.added_artifact == added_artifact,
+        )
+    })
 }
 
 fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before: usize) -> bool {
@@ -2661,9 +2670,107 @@ fn aegis_definition_at_v1(
     })
 }
 
+/// Check the modifiers inherited by a receiver. Installation, including a
+/// covered token's own receipt, always uses the original modifiers. A later
+/// receiver can instead see the normal exiled printing. The equip itself
+/// has no history row, so require the borrow's evidence at this capture.
+/// In either case the receiver applies its own exceptions to what it saw.
+fn captured_mods_match_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    printing: (u16, u8, bool),
+    installed: &C8bCopyModsV1,
+    accepts: impl Fn(&C8bCopyModsV1) -> bool,
+) -> bool {
+    if accepts(installed) {
+        return true;
+    }
+    let (card_def, face, prototype) = printing;
+    if prototype
+        || installed.is_empty()
+        || !aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
+    {
+        return false;
+    }
+    // Absorbing Man's own exception is supplied by C8c. It is only
+    // replaced on this path if Saheeli has taken over that host.
+    if has_unexpired_absorbing_before(state, donor, at)
+        && !state.engine.event_history[..at]
+            .iter()
+            .rev()
+            .take_while(|ev| !matches!(ev, CommittedEvent::UpkeepBegan { .. }))
+            .any(|ev| {
+                matches!(ev,
+                    CommittedEvent::CopyEntryProvenanceV1 { journal }
+                        if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host, .. }
+                            if *host == donor)
+                )
+            })
+    {
+        return false;
+    }
+    // Vintage also supplies its own Artifact exception. It belongs to
+    // the copying Metamorph, independently of any C8b modifiers.
+    let vintage = if crate::state::battlefield_incarnation_holds(state, donor) {
+        crate::eternal_vintage_v1::active_copy(state, donor.object)
+    } else {
+        noncast_entry_link(state, donor, at).is_some()
+            || state.objects.try_get(donor.object).is_some_and(|live| {
+                !live.v4.is_token
+                    && physical_printing_v1(state, donor.object)
+                        .is_some_and(|id| Some(id) == card_id_by_name("Phyrexian Metamorph"))
+            })
+    };
+    accepts(&C8bCopyModsV1 {
+        added_artifact: vintage,
+        ..Default::default()
+    })
+}
+
+/// Saheeli and Vaultborn each add Artifact after taking the donor's form.
+fn artifact_capture_matches_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    installed: &C8bCopyModsV1,
+    values: &CopiableValuesV1,
+) -> bool {
+    captured_mods_match_v1(
+        state,
+        donor,
+        at,
+        (values.card_def, values.face_index, values.prototyped),
+        installed,
+        |visible| {
+            let mut expected = visible.clone();
+            expected.added_artifact = true;
+            values.mods == expected
+        },
+    )
+}
+
+/// For the same printing, only a recorded normal borrow can hide a
+/// prototype. A borrow can never supply a missing prototype. Check the
+/// borrow at capture, since the equipment can enter or leave afterward.
+fn prototype_capture_matches_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    card_def: u16,
+    face: u8,
+    installed: bool,
+    captured: bool,
+) -> bool {
+    installed == captured
+        || (installed
+            && !captured
+            && aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at))
+}
+
 /// Compare a later receiver with the values installed on this donor. Aegis
-/// can replace the definition in place, retaining the underlying prototype
-/// marker for reversion. Only a prototype printing can expose that marker.
+/// exposes the exiled printing at its normal cost and size, while the host
+/// keeps its own prototype marker for reversion.
 fn installed_donor_matches_v1(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2675,21 +2782,25 @@ fn installed_donor_matches_v1(
 ) -> bool {
     let (start, values) = installed;
     if values.card_def == card_def {
-        return prototyped.is_none_or(|p| p == values.prototyped)
-            && face_after_transforms_between(
+        return prototyped.is_none_or(|p| {
+            prototype_capture_matches_v1(
                 state,
-                donor.object,
-                values.face_index,
-                start + 1,
+                donor,
                 at,
-            ) == Some(face_index);
+                card_def,
+                face_index,
+                values.prototyped,
+                p,
+            )
+        }) && face_after_transforms_between(
+            state,
+            donor.object,
+            values.face_index,
+            start + 1,
+            at,
+        ) == Some(face_index);
     }
-    let exposed = values.prototyped
-        && CARD_DEFS
-            .get(usize::from(card_def))
-            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
-            .is_some();
-    prototyped.is_none_or(|p| p == exposed)
+    prototyped != Some(true)
         && aegis_definition_at_v1(
             state,
             donor,
@@ -2699,54 +2810,6 @@ fn installed_donor_matches_v1(
             start + 1,
             at,
         )
-}
-
-/// A later Saheeli activation can save the Aegis printing over the
-/// donor's own installed values. Check the first save of that turn, not
-/// the last model copied. The same printing can be present just after
-/// cleanup if the equipment left before the saved layer was restored.
-fn aegis_saved_after_capture_v1(
-    state: &GameState,
-    donor: ObjectLinkV4,
-    capture: usize,
-    original: u16,
-    borrowed: u16,
-    face: u8,
-    covered: bool,
-) -> bool {
-    let history = &state.engine.event_history;
-    let Some(later) = history.get_range_v2(capture + 1..) else {
-        return false;
-    };
-    let mut first = None;
-    for (offset, event) in later.iter().enumerate().rev() {
-        if matches!(event, CommittedEvent::UpkeepBegan { .. }) && (first.is_some() || covered) {
-            break;
-        }
-        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
-            continue;
-        };
-        let ProvenanceV1::SaheeliApplied {
-            source,
-            stack_item,
-            host,
-            model,
-            values,
-        } = journal.as_ref()
-        else {
-            continue;
-        };
-        if *host == donor {
-            first = Some((capture + 1 + offset, *source, *stack_item, *model, values));
-        }
-    }
-    let Some((at, source, item, model, values)) = first else {
-        return false;
-    };
-    (covered || has_cleanup_boundary_after(state, at))
-        && saheeli_application_direct_v1(state, at, source, item, donor, model, values)
-        && link_could_have_card_def(state, model, values.card_def)
-        && aegis_definition_at_v1(state, donor, original, borrowed, face, capture + 1, at)
 }
 
 fn donor_def_and_face_match(
@@ -2926,7 +2989,9 @@ fn donor_def_and_face_match(
                 et.pf2c.prototyped_permanents.contains(&donor)
             }
         });
-        if prototyped.is_some_and(|p| p != marker) {
+        if prototyped.is_some_and(|p| {
+            !prototype_capture_matches_v1(state, donor, at, card_def, face_index, marker, p)
+        }) {
             return false;
         }
     }
@@ -2943,24 +3008,11 @@ fn donor_def_and_face_match(
             .map(|c| (c.card_def, c.face_index))
             .unwrap_or((live.card_def, live.v4.face_index));
         if underlying != card_def {
-            // An independent installation already proved the captured
-            // printing and face. The saved one can instead be a later
-            // Aegis printing, which must have its own exile and source.
-            if origin.is_some() {
-                return aegis_saved_after_capture_v1(
-                    state,
-                    donor,
-                    at,
-                    card_def,
-                    underlying,
-                    face,
-                    saved.is_some(),
-                );
-            }
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
-            return aegis_definition_at_v1(
-                state, donor, underlying, card_def, face_index, since, at,
-            );
+            return origin.is_none()
+                && aegis_definition_at_v1(
+                    state, donor, underlying, card_def, face_index, since, at,
+                );
         }
         if reconstruct_face_at_entry(state, donor.object, face, at) != Some(face_index) {
             return false;
@@ -3194,12 +3246,11 @@ fn validate_saheeli_provenance(
     ) {
         return false;
     }
-    let Some(mut expected_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1)
+    let Some(expected_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1)
     else {
         return false;
     };
-    expected_mods.added_artifact = true;
-    if values.mods != expected_mods {
+    if !artifact_capture_matches_v1(state, model, saheeli_at, &expected_mods, values) {
         return false;
     }
     let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
@@ -3681,10 +3732,9 @@ fn token_copy_receipt_admissible_v1(
     admissible.then_some(batch)
 }
 
-/// Saheeli saves a host once even if she copies over it repeatedly.
-/// Cleanup installs that saved definition, face, modifiers and prototype.
-/// Compare the layer immediately below her first application. An entry
-/// copy can supersede a token's creation values before she ever sees it.
+/// Saheeli saves the raw modifiers and prototype on first use. Renewing
+/// over an intervening Aegis can replace the definition she will uncover.
+/// An entry copy can supersede a token's creation before either effect.
 fn saved_saheeli_values_match_v1(
     state: &GameState,
     host: ObjectLinkV4,
@@ -3711,9 +3761,13 @@ fn saved_saheeli_values_match_v1(
         .or_else(|| latest_battlefield_entry(state, host.object, history.len()))
         .map_or(0, |at| at + 1);
     let mut overlay = history.len();
+    let mut renewal = None;
     for (offset, event) in history[start..].iter().enumerate() {
         match event {
-            CommittedEvent::UpkeepBegan { .. } => overlay = history.len(),
+            CommittedEvent::UpkeepBegan { .. } => {
+                overlay = history.len();
+                renewal = None;
+            }
             CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
                 ProvenanceV1::EntryCopyApplied { host: later, .. }
                     if installed_at.is_some() && *later == host =>
@@ -3721,7 +3775,11 @@ fn saved_saheeli_values_match_v1(
                     return true
                 }
                 ProvenanceV1::SaheeliApplied { host: target, .. } if *target == host => {
-                    overlay = overlay.min(start + offset);
+                    if overlay == history.len() {
+                        overlay = start + offset;
+                    } else {
+                        renewal = Some((start + offset, journal.as_ref()));
+                    }
                 }
                 _ => {}
             },
@@ -3755,15 +3813,47 @@ fn saved_saheeli_values_match_v1(
         return true;
     }
     if saved.card_def != definition {
-        return aegis_definition_at_v1(
-            state,
-            host,
-            definition,
-            saved.card_def,
-            saved.face_index,
-            start,
-            overlay,
-        );
+        let borrowed_at = |at| {
+            aegis_definition_at_v1(
+                state,
+                host,
+                definition,
+                saved.card_def,
+                saved.face_index,
+                start,
+                at,
+            )
+        };
+        if borrowed_at(overlay) {
+            return true;
+        }
+        // A later equip can supply the saved form only through another
+        // activation on this host. Keep the first overlay as the boundary
+        // for transforms and for unrelated replacement effects.
+        let Some((
+            at,
+            ProvenanceV1::SaheeliApplied {
+                source,
+                stack_item,
+                model,
+                values: applied,
+                ..
+            },
+        )) = renewal
+        else {
+            return false;
+        };
+        return crate::standard_cards_v1::active_aegis_copy(state, host.object)
+            && borrowed_at(at)
+            && saheeli_application_direct_v1(
+                state,
+                at,
+                *source,
+                *stack_item,
+                host,
+                *model,
+                applied,
+            );
     }
     face_after_transforms_between(
         state,
@@ -3829,10 +3919,16 @@ fn installed_values_since_v1(
         return None;
     }
     let mut installed = capture_battlefield_copiable_values(state, link.object)?;
-    // Phasing and an Aegis overlay can hide the installed marker from a
-    // fresh copy. The underlying receipt still binds the actual marker.
-    if live.zone == Zone::Command || crate::standard_cards_v1::active_aegis_copy(state, link.object)
+    // Recover the stored values even while the host is phased out or
+    // another printing is visible. A later capture is checked separately.
+    if live.zone == Zone::Command
+        || crate::standard_cards_v1::active_aegis_copy(state, link.object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, link.object)
     {
+        installed.mods = current_copy_mods(state, link).unwrap_or_default();
+        if crate::eternal_vintage_v1::active_copy(state, link.object) {
+            installed.mods.added_artifact = true;
+        }
         installed.prototyped = state
             .eternal_v1
             .as_ref()
@@ -5523,18 +5619,25 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
         && installed_values_since_v1(state, *donor, *create_at, CopyRoleV1::Donor).is_none_or(
             |installed| {
-                // This is the donor, not a check of the token's own marker.
-                // Aegis preserves the former marker for reversion. Only a
-                // prototype printing exposes it to a new copy, even if the
-                // donor has since phased out.
-                let visible = installed.prototyped
-                    && (!crate::standard_cards_v1::active_aegis_copy(state, donor.object)
-                        || CARD_DEFS
-                            .get(usize::from(installed.card_def))
-                            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
-                            .is_some());
+                // The link still has its raw marker even if a normal copy
+                // of the same printing was on top at the landfall.
                 (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                    || (installed.mods == values.mods && visible == values.prototyped)
+                    || (captured_mods_match_v1(
+                        state,
+                        *donor,
+                        *create_at,
+                        (values.card_def, values.face_index, values.prototyped),
+                        &installed.mods,
+                        |visible| *visible == values.mods,
+                    ) && prototype_capture_matches_v1(
+                        state,
+                        *donor,
+                        *create_at,
+                        values.card_def,
+                        values.face_index,
+                        installed.prototyped,
+                        values.prototyped,
+                    ))
             },
         )
 }
@@ -11323,6 +11426,22 @@ fn grant_origin_recorded_v1(
         })
 }
 
+/// Aegis changes the visible printing and leaves the token's own
+/// modifier record in place. Read it on the same link, independently
+/// of what its receivers saw. Saheeli has a separate saved record.
+#[cfg(feature = "popular-202612-fixtures")]
+fn token_mods_under_aegis_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
+    let live = state.objects.try_get(token.object)?;
+    (live.zone == Zone::Battlefield
+        && live.zone_change_count == token.zone_change_count
+        && live.v4.face_down_v1.is_none()
+        && crate::standard_cards_v1::active_aegis_copy(state, token.object)
+        && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, token.object)
+        && !crate::eternal_cube_c8c_v1::active_copy(state, token.object)
+        && !crate::eternal_legacy_e7a_v1::active_copy(state, token.object))
+    .then(|| current_copy_mods(state, token).unwrap_or_default())
+}
+
 /// The creature grant observed on the receipt-free token `token`, created
 /// at `created` with `definition` (rulings 918-945 on PR #1173):
 /// `Ok(Some(grant))` while that incarnation is on the battlefield with no
@@ -11340,10 +11459,10 @@ fn grant_origin_recorded_v1(
 /// latest on it, no upkeep since) observes that application's values and
 /// must record its grant, else it contradicts the effect it was taken
 /// under, and so does an application failing its direct checks
-/// (`saheeli_application_direct_v1`); the others observe the token's own
-/// grant and must agree. `Ok(None)` when nothing observes the token's own
-/// grant (the absence of an observation is no empty grant), `Err(())` on a
-/// contradiction.
+/// (`saheeli_application_direct_v1`). A matching Aegis can instead
+/// expose a normal printing. A receiver seeing just that form observes
+/// no underlying grant. All other observations of the token agree, or
+/// the function reports a contradiction.
 #[cfg(feature = "popular-202612-fixtures")]
 fn observed_token_grant_v1(
     state: &GameState,
@@ -11357,6 +11476,9 @@ fn observed_token_grant_v1(
     }) && !copy_layer_over_v1(state, token.object)
     {
         return Ok(Some(creature_grant(state, token.object)));
+    }
+    if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+        return Ok(Some(installed.creature_grant_v1));
     }
     let history = &state.engine.event_history;
     let preserved = |values: &CopiableValuesV1| {
@@ -11439,7 +11561,13 @@ fn observed_token_grant_v1(
         let Some(observed) = observed else {
             continue;
         };
-        match layer_at(at)? {
+        let layer = layer_at(at)?;
+        if observed.is_empty()
+            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+        {
+            continue;
+        }
+        match layer {
             Some(layer) => {
                 if observed != layer {
                     return Err(());
@@ -11800,36 +11928,42 @@ fn authenticated_mods_for_link(
         }
         // Only battlefield copies inherit the donor's modifications.
         let kind = entry_application_direct_v1(state, at, *host, *donor, values)?;
-        let donor_mods = || {
-            if !donor_def_and_face_match(
-                state,
-                *donor,
-                at,
-                values.card_def,
-                values.face_index,
-                Some(values.prototyped),
-                depth + 1,
-            ) {
-                return None;
-            }
-            authenticated_mods_for_link(state, *donor, at, depth + 1)
-        };
-        let expected = match kind {
-            #[cfg(feature = "popular-202612-fixtures")]
-            EntryCopyKindV1::Creature(rule) => {
-                let mut mods = donor_mods()?;
-                rule.grant().apply(&mut mods);
-                mods
-            }
-            EntryCopyKindV1::PhantasmalImage => {
-                let mut mods = donor_mods()?;
-                mods.merge_subtypes(&[Subtype::Illusion]);
-                mods.illusion_sacrifice = true;
-                mods
-            }
-            EntryCopyKindV1::SuperiorSpiderMan => spider_man_mods(),
-        };
-        return (values.mods == expected).then_some(expected);
+        if kind == EntryCopyKindV1::SuperiorSpiderMan {
+            return (values.mods == spider_man_mods()).then(|| values.mods.clone());
+        }
+        if !donor_def_and_face_match(
+            state,
+            *donor,
+            at,
+            values.card_def,
+            values.face_index,
+            Some(values.prototyped),
+            depth + 1,
+        ) {
+            return None;
+        }
+        let installed = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+        return captured_mods_match_v1(
+            state,
+            *donor,
+            at,
+            (values.card_def, values.face_index, values.prototyped),
+            &installed,
+            |visible| {
+                let mut expected = visible.clone();
+                match kind {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    EntryCopyKindV1::Creature(rule) => rule.grant().apply(&mut expected),
+                    EntryCopyKindV1::PhantasmalImage => {
+                        expected.merge_subtypes(&[Subtype::Illusion]);
+                        expected.illusion_sacrifice = true;
+                    }
+                    EntryCopyKindV1::SuperiorSpiderMan => return false,
+                }
+                values.mods == expected
+            },
+        )
+        .then(|| values.mods.clone());
     }
 
     // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
@@ -11942,9 +12076,9 @@ fn authenticated_mods_for_link(
                 ) {
                     return None;
                 }
-                let mut expected = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
-                expected.added_artifact = true;
-                return (values.mods == expected).then_some(expected);
+                let expected = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
+                return artifact_capture_matches_v1(state, *donor, died_at, &expected, values)
+                    .then(|| values.mods.clone());
             }
             if card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO)
                 == Some(producer.card_def)
@@ -12132,7 +12266,15 @@ fn authenticated_mods_for_link(
                     return None;
                 }
                 let expected = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
-                return (values.mods == expected).then_some(expected);
+                return captured_mods_match_v1(
+                    state,
+                    *donor,
+                    *create_at,
+                    (values.card_def, values.face_index, values.prototyped),
+                    &expected,
+                    |visible| *visible == values.mods,
+                )
+                .then(|| values.mods.clone());
             }
             return None;
         }
@@ -12320,6 +12462,8 @@ fn token_mods_seen_v1(
         seen.push(TokenModsSeenV1::Exact(
             crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
         ));
+    } else if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+        seen.push(TokenModsSeenV1::Exact(installed));
     }
     let history = &state.engine.event_history;
     let covered_at = |at: usize| -> Result<bool, ()> {
@@ -12358,6 +12502,12 @@ fn token_mods_seen_v1(
         Ok(false)
     };
     let vaultborn = card_id_by_name(crate::eternal_cube_c8b_v1::VAULTBORN_TYRANT);
+    // An equal-printing borrow is visible only in a receiver that saw
+    // the normal form, including its own independently added exceptions.
+    let plain_borrow = |at, receiver: &TokenModsSeenV1| {
+        receiver.admits(&C8bCopyModsV1::default())
+            && aegis_definition_at_v1(state, token, definition, definition, 0, created + 1, at)
+    };
     for (at, event) in history
         .of_kinds_v2(&[
             EventKindV1::CopyEntryProvenanceV1,
@@ -12392,15 +12542,20 @@ fn token_mods_seen_v1(
                     values,
                 } if *donor == token && values.card_def == definition => {
                     if !covered_at(at)? {
-                        match entry_application_direct_v1(state, at, *host, *donor, values)
-                            .ok_or(())?
-                        {
-                            EntryCopyKindV1::Creature(rule) => seen
-                                .push(TokenModsSeenV1::Granted(rule.grant(), values.mods.clone())),
-                            EntryCopyKindV1::PhantasmalImage => {
-                                seen.push(TokenModsSeenV1::Image(values.mods.clone()))
-                            }
-                            EntryCopyKindV1::SuperiorSpiderMan => {}
+                        let receiver =
+                            match entry_application_direct_v1(state, at, *host, *donor, values)
+                                .ok_or(())?
+                            {
+                                EntryCopyKindV1::Creature(rule) => {
+                                    TokenModsSeenV1::Granted(rule.grant(), values.mods.clone())
+                                }
+                                EntryCopyKindV1::PhantasmalImage => {
+                                    TokenModsSeenV1::Image(values.mods.clone())
+                                }
+                                EntryCopyKindV1::SuperiorSpiderMan => continue,
+                            };
+                        if !plain_borrow(at, &receiver) {
+                            seen.push(receiver);
                         }
                     }
                     continue;
@@ -12434,7 +12589,7 @@ fn token_mods_seen_v1(
         let Some(receiver) = receiver else {
             continue;
         };
-        if covered_at(at)? {
+        if covered_at(at)? || plain_borrow(at, &receiver) {
             continue;
         }
         seen.push(receiver);
@@ -13179,13 +13334,22 @@ pub(crate) fn validate_completed_copy(
         && crate::eternal_cube_c8b_v1::has_saheeli_copy(state, copy.copied.source);
     let saheeli_at_entry = saheeli_applied_at_entry(state, donor_link, entry, 0);
     let saheeli_covered = saheeli_at_entry.is_some();
-
+    let captured = |installed: &C8bCopyModsV1| {
+        captured_mods_match_v1(
+            state,
+            donor_link,
+            entry,
+            (copy.copied.card_def, face_index, prototyped),
+            installed,
+            |visible| visible == mods,
+        )
+    };
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
         if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
             return false;
         }
-        // Aegis keeps Saheeli's copy modifiers but clears copied Nightmare
-        // while its borrowed definition is in effect (apply_aegis_copy).
+        // An independently evidenced borrow can hide the applied modifiers.
+        // The copied abilities have their own contracts below.
         let expected_nightmare =
             copy.copied.card_def == applied.card_def && applied.copied_nightmare_v1;
         if !installed_donor_matches_v1(
@@ -13196,7 +13360,7 @@ pub(crate) fn validate_completed_copy(
             copy.copied.card_def,
             face_index,
             Some(prototyped),
-        ) || mods != &applied.mods
+        ) || !captured(&applied.mods)
             || sacrifices != applied.copied_end_step_sacrifices_v1
             || nightmare != expected_nightmare
         {
@@ -13217,7 +13381,7 @@ pub(crate) fn validate_completed_copy(
         let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
             return false;
         };
-        if mods != &expected_mods {
+        if !captured(&expected_mods) {
             return false;
         }
 
@@ -13248,7 +13412,7 @@ pub(crate) fn validate_completed_copy(
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if mods != &saved_mods {
+                    if !captured(&saved_mods) {
                         return false;
                     }
                 }
@@ -13258,7 +13422,15 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
-                if prototyped != live_vals.prototyped {
+                if !prototype_capture_matches_v1(
+                    state,
+                    donor_link,
+                    entry,
+                    copy.copied.card_def,
+                    face_index,
+                    live_vals.prototyped,
+                    prototyped,
+                ) {
                     return false;
                 }
                 let donor_was_absorbing =
@@ -13278,7 +13450,7 @@ pub(crate) fn validate_completed_copy(
                     {
                         return false;
                     }
-                } else if mods != &live_vals.mods {
+                } else if !captured(&live_vals.mods) {
                     return false;
                 }
                 if !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, copy.copied.source)

@@ -143,6 +143,12 @@ struct AegisCopyV1 {
     copied_nightmare_v1: bool,
     #[serde(default)]
     attachment_timestamp: u64,
+    /// Order against a Saheeli -2 copy of the same creature: set while such a
+    /// copy, applied after this one, is still in effect, so this copy sits
+    /// beneath it. An Aegis copy applied after Saheeli's is never marked, and
+    /// the marks clear when Saheeli's copy ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    beneath_saheeli_v1: bool,
 }
 
 fn nightmare_false_v1(value: &bool) -> bool {
@@ -162,6 +168,10 @@ impl std::hash::Hash for AegisCopyV1 {
         if self.copied_nightmare_v1 {
             "copied-nightmare/v1".hash(h);
             self.copied_nightmare_v1.hash(h);
+        }
+        if self.beneath_saheeli_v1 {
+            "beneath-saheeli/v1".hash(h);
+            self.beneath_saheeli_v1.hash(h);
         }
     }
 }
@@ -6106,6 +6116,8 @@ pub(crate) fn apply_aegis_copy(
         subtype_ids: std::mem::take(&mut live.v4.effective_subtype_ids),
         ward_generic: live.v4.ward_generic,
         copied_nightmare_v1: live.v4.copied_nightmare_v1,
+        // Applied now, so above any Saheeli copy already on the creature.
+        beneath_saheeli_v1: false,
     };
     let record_nightmare = record.copied_nightmare_v1;
     let had = [record.card_def, copied].map(|def| (host.object, host.zone_change_count, def));
@@ -6195,8 +6207,174 @@ pub(crate) fn find_had_card_def<T>(
     })
 }
 
-/// Ends the copy at `index`: a later copy of the same creature inherits the
-/// values it saved; otherwise the creature gets them back.
+/// The values a copy effect saves from the creature beneath it. When the
+/// copy ends, the copy directly above it takes them over, or the creature
+/// gets them back. An Assimilation Aegis copy and a Saheeli -2 copy of one
+/// creature hand these to each other in the order they were applied.
+pub(crate) struct SavedCopyFormV1 {
+    pub(crate) card_def: u16,
+    pub(crate) name: String,
+    pub(crate) face_index: u8,
+    pub(crate) color_mask: u8,
+    pub(crate) subtype_ids: Vec<u16>,
+}
+
+/// Whether an Assimilation Aegis copy of `host` was applied after any
+/// Saheeli -2 copy still in effect on it, so it lies above that copy.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn aegis_copy_above_saheeli(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard.aegis_copies.iter().any(|copy| {
+            copy.host == (host.object, host.zone_change_count) && !copy.beneath_saheeli_v1
+        })
+    })
+}
+
+/// Whether an Assimilation Aegis copy is the newest copy effect on `host`,
+/// so the creature shows that copy: one applied after any Saheeli -2 copy
+/// still in effect on it, and after any copy the creature became on the
+/// battlefield through `eternal_legacy_e7a_v1` (Curie's ability).
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn aegis_copy_on_top(state: &GameState, host: crate::state::ObjectLinkV4) -> bool {
+    aegis_copy_above_saheeli(state, host) && !crate::eternal_legacy_e7a_v1::copy_on_top(state, host)
+}
+
+/// Whether the copy `host` shows has only the copied card's own values: an
+/// Assimilation Aegis copy, or a copy it became on the battlefield through
+/// `eternal_legacy_e7a_v1` (Curie's ability, Thespian's Stage, Shifting
+/// Woodland). The copy modifications and the prototype mark stored for
+/// `host` belong to what lies beneath that copy, so they do not show while
+/// it is the newest (707.2, 707.9b, 613.7).
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn overwriting_copy_on_top(state: &GameState, host: crate::state::ObjectLinkV4) -> bool {
+    aegis_copy_on_top(state, host) || crate::eternal_legacy_e7a_v1::copy_on_top(state, host)
+}
+
+/// How many Assimilation Aegis copies of `host` lie beneath its Saheeli -2
+/// copy. Counting the copies of those two kinds on `host` in the order they
+/// were applied, this is also the place of Saheeli's copy.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn aegis_copies_beneath_saheeli(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> usize {
+    state.standard_v1.as_ref().map_or(0, |standard| {
+        standard
+            .aegis_copies
+            .iter()
+            .filter(|copy| {
+                copy.host == (host.object, host.zone_change_count) && copy.beneath_saheeli_v1
+            })
+            .count()
+    })
+}
+
+/// How many Assimilation Aegis and Saheeli -2 copies are on `host`: the copy
+/// effects on it that end on their own.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn temporary_copy_count(state: &GameState, host: crate::state::ObjectLinkV4) -> usize {
+    let aegis = state.standard_v1.as_ref().map_or(0, |standard| {
+        standard
+            .aegis_copies
+            .iter()
+            .filter(|copy| copy.host == (host.object, host.zone_change_count))
+            .count()
+    });
+    let saheeli = crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, host);
+    aegis + usize::from(saheeli)
+}
+
+/// Hands `form` to the copy at `place` among the Assimilation Aegis and
+/// Saheeli -2 copies on `host`, counted in the order they were applied: the
+/// Aegis copies beneath Saheeli's copy, that copy, then the Aegis copies
+/// above it. The copy saves `form` from now on, in place of the values of a
+/// copy that lay directly beneath it and has ended or moved. Hands `form`
+/// back when `host` has no copy at `place`.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn temporary_copy_takes(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    place: usize,
+    form: SavedCopyFormV1,
+) -> Result<(), SavedCopyFormV1> {
+    let beneath_saheeli = aegis_copies_beneath_saheeli(state, host);
+    let saheeli = crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, host);
+    if saheeli && place == beneath_saheeli {
+        return crate::eternal_cube_c8b_v1::saheeli_copy_takes(state, host, form).map(drop);
+    }
+    let nth = if saheeli && place > beneath_saheeli {
+        place - 1
+    } else {
+        place
+    };
+    let key = (host.object, host.zone_change_count);
+    let Some(copy) = state.standard_v1.as_mut().and_then(|standard| {
+        standard
+            .aegis_copies
+            .iter_mut()
+            .filter(|copy| copy.host == key)
+            .nth(nth)
+    }) else {
+        return Err(form);
+    };
+    copy.card_def = form.card_def;
+    copy.name = form.name;
+    copy.face_index = form.face_index;
+    copy.color_mask = form.color_mask;
+    copy.subtype_ids = form.subtype_ids;
+    Ok(())
+}
+
+/// Marks every Aegis copy on `host` as beneath the Saheeli -2 copy that was
+/// just applied to it, or clears the marks when that copy ends.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn set_aegis_copies_beneath_saheeli(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    beneath: bool,
+) {
+    let Some(standard) = state.standard_v1.as_mut() else {
+        return;
+    };
+    for copy in &mut standard.aegis_copies {
+        if copy.host == (host.object, host.zone_change_count) {
+            copy.beneath_saheeli_v1 = beneath;
+        }
+    }
+}
+
+/// Hands `form` to the oldest Aegis copy on `host` applied after its Saheeli
+/// -2 copy, the copy directly above that one, as the values it now saves.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn aegis_copy_above_saheeli_takes(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    form: SavedCopyFormV1,
+) {
+    let Some(standard) = state.standard_v1.as_mut() else {
+        return;
+    };
+    if let Some(above) = standard
+        .aegis_copies
+        .iter_mut()
+        .find(|copy| copy.host == (host.object, host.zone_change_count) && !copy.beneath_saheeli_v1)
+    {
+        above.card_def = form.card_def;
+        above.name = form.name;
+        above.face_index = form.face_index;
+        above.color_mask = form.color_mask;
+        above.subtype_ids = form.subtype_ids;
+    }
+}
+
+/// Ends the copy at `index`. The copy directly above it on the same creature
+/// takes over the values it saved: a copy the creature became on the
+/// battlefield (Curie's ability), the next Aegis copy, or the Saheeli -2
+/// copy when this copy sat beneath that one and no later Aegis copy did.
+/// With no copy above it, the creature gets them back.
 fn end_aegis_copy(state: &mut GameState, index: usize) {
     end_aegis_copy_inner(state, index, true);
 }
@@ -6205,17 +6383,57 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
         return;
     };
     let record = standard.aegis_copies.remove(index);
-    if let Some(later) = standard.aegis_copies[index..]
-        .iter_mut()
-        .find(|copy| copy.host == record.host)
-    {
-        later.card_def = record.card_def;
-        later.name = record.name;
-        later.face_index = record.face_index;
-        later.color_mask = record.color_mask;
-        later.subtype_ids = record.subtype_ids;
-        later.ward_generic = record.ward_generic;
-        later.copied_nightmare_v1 = record.copied_nightmare_v1;
+    let later = standard.aegis_copies[index..]
+        .iter()
+        .position(|copy| copy.host == record.host)
+        .map(|offset| index + offset);
+    let later_beneath = later.is_some_and(|at| standard.aegis_copies[at].beneath_saheeli_v1);
+    let earlier = standard.aegis_copies[..index]
+        .iter()
+        .filter(|copy| copy.host == record.host)
+        .count();
+    let form = SavedCopyFormV1 {
+        card_def: record.card_def,
+        name: record.name,
+        face_index: record.face_index,
+        color_mask: record.color_mask,
+        subtype_ids: record.subtype_ids,
+    };
+    let host = crate::state::ObjectLinkV4 {
+        object: record.host.0,
+        zone_change_count: record.host.1,
+    };
+    // Only application order decides which copy is directly above, never the
+    // saved printings, which can be equal. This copy's place in that order
+    // counts the Aegis copies applied before it and, when it lies above
+    // Saheeli's copy, that copy too. A copy the creature became on the
+    // battlefield directly above this one takes the values first. A mark
+    // without a Saheeli copy to take them falls back to the Aegis copies and
+    // the creature.
+    let above_saheeli = !record.beneath_saheeli_v1
+        && crate::eternal_cube_c8b_v1::has_saheeli_copy_link(state, host);
+    let place = earlier + usize::from(above_saheeli);
+    let form = match crate::eternal_legacy_e7a_v1::temporary_copy_ends(state, host, place, form) {
+        Some(form) if record.beneath_saheeli_v1 && !later_beneath => {
+            crate::eternal_cube_c8b_v1::saheeli_copy_takes(state, host, form).err()
+        }
+        form => form,
+    };
+    // Ward and the copied Nightmare component are saved by Aegis copies
+    // only, so they pass between Aegis copies and the creature as before.
+    if let Some(at) = later {
+        if let Some(standard) = state.standard_v1.as_mut() {
+            let later = &mut standard.aegis_copies[at];
+            if let Some(form) = form {
+                later.card_def = form.card_def;
+                later.name = form.name;
+                later.face_index = form.face_index;
+                later.color_mask = form.color_mask;
+                later.subtype_ids = form.subtype_ids;
+            }
+            later.ward_generic = record.ward_generic;
+            later.copied_nightmare_v1 = record.copied_nightmare_v1;
+        }
         return;
     }
     if state
@@ -6226,11 +6444,13 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
         return;
     }
     let live = state.objects.get_mut(record.host.0);
-    live.card_def = record.card_def;
-    live.name = record.name;
-    live.v4.face_index = record.face_index;
-    live.v4.effective_color_mask = record.color_mask;
-    live.v4.effective_subtype_ids = record.subtype_ids;
+    if let Some(form) = form {
+        live.card_def = form.card_def;
+        live.name = form.name;
+        live.v4.face_index = form.face_index;
+        live.v4.effective_color_mask = form.color_mask;
+        live.v4.effective_subtype_ids = form.subtype_ids;
+    }
     let prior_nightmare = live.v4.copied_nightmare_v1;
     live.v4.ward_generic = record.ward_generic;
     live.v4.copied_nightmare_v1 = record.copied_nightmare_v1;
