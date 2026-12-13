@@ -2690,6 +2690,52 @@ fn untracked_transfer_possible_v1(state: &GameState, host: ObjectLinkV4) -> bool
             .any(|name| link_had_name(state, host, name))
 }
 
+fn curie_payment_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    i: usize,
+    row: &CommittedEvent,
+) -> Option<ObjectLinkV4> {
+    let CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Battlefield,
+        to: Zone::Exile,
+        controller_before,
+        ..
+    } = row
+    else {
+        return None;
+    };
+    let card = state.objects.try_get(*object)?;
+    if *object == host.object || card.v4.is_token {
+        return None;
+    }
+    let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
+        return None;
+    };
+    if card.zone == Zone::Exile
+        && card.zone_change_count == generation
+        && card.v4.exiled_by.is_some()
+    {
+        return None;
+    }
+    if zone_and_zcc_before(state, host.object, i)
+        != Some((Zone::Battlefield, host.zone_change_count))
+    {
+        return None;
+    }
+    // Curie's controller exiles a permanent they control.
+    let untracked = untracked_transfer_possible_v1(state, host);
+    let payer = controller_at_history_v1(state, host, i);
+    if !untracked && payer.is_some_and(|seat| seat != *controller_before) {
+        return None;
+    }
+    Some(ObjectLinkV4 {
+        object: *object,
+        zone_change_count: generation.checked_sub(1)?,
+    })
+}
+
 /// Curie can copy the creature exiled for its activation even if another
 /// copy ends in response. The host records its definitions by incarnation.
 /// The payment is a plain move to exile, unlike an Aegis-linked card.
@@ -2721,46 +2767,10 @@ fn curie_definition_at_v1(
         .of_kinds_v2(&[EventKindV1::ZoneChange])
         .take_while(|(i, _)| *i < at)
         .any(|(i, row)| {
-            let CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Battlefield,
-                to: Zone::Exile,
-                controller_before,
-                ..
-            } = row
-            else {
-                return false;
-            };
-            let Some(card) = state.objects.try_get(*object) else {
-                return false;
-            };
-            if *object == host.object || card.v4.is_token {
-                return false;
-            }
-            let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, *object, i) else {
-                return false;
-            };
-            if card.zone == Zone::Exile
-                && card.zone_change_count == generation
-                && card.v4.exiled_by.is_some()
-            {
-                return false;
-            }
-            if zone_and_zcc_before(state, host.object, i)
-                != Some((Zone::Battlefield, host.zone_change_count))
-            {
-                return false;
-            }
-            // Curie's controller exiles a permanent they control.
-            let untracked = untracked_transfer_possible_v1(state, host);
-            let payer = controller_at_history_v1(state, host, i);
-            (untracked || payer.is_none_or(|seat| seat == *controller_before))
-                && generation
-                    .checked_sub(1)
-                    .is_some_and(|prior| incarnation_had_card_def_v1(state, *object, prior, copied))
-                && (face == 0
-                    || face_after_transforms_between(state, host.object, 0, i + 1, at)
-                        == Some(face))
+            curie_payment_at_v1(state, host, i, row).is_some_and(|model| {
+                incarnation_had_card_def_v1(state, model.object, model.zone_change_count, copied)
+            }) && (face == 0
+                || face_after_transforms_between(state, host.object, 0, i + 1, at) == Some(face))
         })
 }
 
@@ -2794,6 +2804,43 @@ fn stage_position_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) 
         }
     }
     true
+}
+
+fn stage_payment_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    i: usize,
+    row: &CommittedEvent,
+) -> Option<ObjectLinkV4> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::Targeted {
+        target,
+        target_zone_change_count,
+        targeting_stack_item,
+        targeting_controller,
+    } = row
+    else {
+        return None;
+    };
+    // The last cost after mana is tapping this Stage. The activation
+    // publishes the land target immediately after the tap.
+    if !matches!(i.checked_sub(1).and_then(|tap| history.get(tap)),
+            Some(CommittedEvent::Tap { object }) if *object == host.object)
+        || zone_and_zcc_before(state, *target, i)
+            != Some((Zone::Battlefield, *target_zone_change_count))
+        || zone_and_zcc_before(state, host.object, i)
+            != Some((Zone::Battlefield, host.zone_change_count))
+        || !unclaimed_ability_target_v1(state, *targeting_stack_item)
+        || (!untracked_transfer_possible_v1(state, host)
+            && controller_at_history_v1(state, host, i)
+                .is_some_and(|controller| controller != *targeting_controller))
+    {
+        return None;
+    }
+    Some(ObjectLinkV4 {
+        object: *target,
+        zone_change_count: *target_zone_change_count,
+    })
 }
 
 /// Stage records each host incarnation, including after it leaves. The
@@ -2851,29 +2898,9 @@ fn stage_definition_at_v1(
         {
             return false;
         }
-        let CommittedEvent::Targeted {
-            target,
-            target_zone_change_count,
-            targeting_stack_item,
-            targeting_controller,
-        } = row
-        else {
-            continue;
-        };
-        // The last cost after mana is tapping this Stage. The activation
-        // publishes the land target immediately after the tap.
-        if !matches!(i.checked_sub(1).and_then(|tap| history.get(tap)),
-            Some(CommittedEvent::Tap { object }) if *object == host.object)
-            || !incarnation_had_card_def_v1(state, *target, *target_zone_change_count, copied)
-            || zone_and_zcc_before(state, *target, i)
-                != Some((Zone::Battlefield, *target_zone_change_count))
-            || zone_and_zcc_before(state, host.object, i)
-                != Some((Zone::Battlefield, host.zone_change_count))
-            || !unclaimed_ability_target_v1(state, *targeting_stack_item)
-            || (!untracked_transfer_possible_v1(state, host)
-                && controller_at_history_v1(state, host, i)
-                    .is_some_and(|controller| controller != *targeting_controller))
-        {
+        if !stage_payment_at_v1(state, host, i, row).is_some_and(|model| {
+            incarnation_had_card_def_v1(state, model.object, model.zone_change_count, copied)
+        }) {
             continue;
         }
         if (0..=u8::from(land.transform_face.is_some())).any(|first| {
@@ -2951,7 +2978,12 @@ fn expired_woodland_form_v1(
 
 /// A Woodland copy lives through the end step. Before cleanup only a
 /// lasting renewal on this incarnation can retire its pending expiry.
-fn woodland_lifetime_matches_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+fn woodland_lifetime_matches_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    since: usize,
+    at: usize,
+) -> bool {
     use crate::eternal_legacy_e7a_v1::{kept_ability, RetainedAbilityV1};
     if !crate::state::battlefield_incarnation_holds(state, host)
         || has_upkeep_between(state, at + 1, state.engine.event_history.len())
@@ -2968,12 +3000,52 @@ fn woodland_lifetime_matches_v1(state: &GameState, host: ObjectLinkV4, at: usize
     let Some(record) = et.e7a.copies.iter().find(|record| record.host == host) else {
         return false;
     };
-    et.c5c.woodland_copies.contains(&host)
-        || match kept_ability(record) {
-            RetainedAbilityV1::ThespiansStage => et.e7a.stage_hosts.contains(&host),
-            RetainedAbilityV1::Curie => link_had_name(state, host, "Curie, Emergent Intelligence"),
-            RetainedAbilityV1::NoAbility => false,
+    if et.c5c.woodland_copies.contains(&host) {
+        return true;
+    }
+
+    // A lasting activation can be waiting underneath the receiver. Check
+    // from the start of the possible Woodland form through the present.
+    // A later cover can hide the new definition, but cannot erase the cost.
+    let shown = state.objects.try_get(host.object).filter(|card| {
+        crate::eternal_legacy_e7a_v1::copy_on_top(state, host)
+            && !crate::eternal_cube_c8c_v1::active_copy(state, host.object)
+            && card.v4.face_down_v1.is_none()
+    });
+    let compatible = |model: ObjectLinkV4| {
+        shown.is_none_or(|card| {
+            incarnation_had_card_def_v1(state, model.object, model.zone_change_count, card.card_def)
+                || physical_printing_v1(state, model.object).is_none()
+        })
+    };
+    let history = &state.engine.event_history;
+    match kept_ability(record) {
+        RetainedAbilityV1::ThespiansStage => {
+            et.e7a.stage_hosts.contains(&host)
+                && shown.is_none_or(|card| definition_is_land_v1(card.card_def, None))
+                && history
+                    .of_kinds_v2(&[EventKindV1::Targeted])
+                    .any(|(i, row)| {
+                        i >= since
+                            && stage_payment_at_v1(state, host, i, row).is_some_and(compatible)
+                    })
         }
+        RetainedAbilityV1::Curie => {
+            link_had_name(state, host, "Curie, Emergent Intelligence")
+                && shown.is_none_or(|card| {
+                    CARD_DEFS
+                        .get(usize::from(card.card_def))
+                        .is_some_and(crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def)
+                })
+                && history
+                    .of_kinds_v2(&[EventKindV1::ZoneChange])
+                    .any(|(i, row)| {
+                        i >= since
+                            && curie_payment_at_v1(state, host, i, row).is_some_and(compatible)
+                    })
+        }
+        RetainedAbilityV1::NoAbility => false,
+    }
 }
 
 /// The latest Saheeli form can activate Woodland. A receiver keeps the
@@ -3032,7 +3104,7 @@ fn woodland_over_saheeli_v1(
         {
             return false;
         }
-        return woodland_lifetime_matches_v1(state, host, applied)
+        return woodland_lifetime_matches_v1(state, host, applied + 1, applied)
             && woodland_form_possible_v1(
                 state,
                 host,
@@ -4434,7 +4506,7 @@ fn metamorph_woodland_at_v1(
         .iter()
         .rposition(|ev| matches!(ev, CommittedEvent::UpkeepBegan { .. }))
         .map_or(entered + 1, |offset| entered + 2 + offset);
-    woodland_lifetime_matches_v1(state, host, at)
+    woodland_lifetime_matches_v1(state, host, since, at)
         && woodland_form_possible_v1(state, host, copied, face, since, at, None)
 }
 
