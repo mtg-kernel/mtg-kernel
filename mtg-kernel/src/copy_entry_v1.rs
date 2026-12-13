@@ -2183,13 +2183,17 @@ pub(crate) fn absorbing_form_at_payment(
 
 /// Targeted records name the exact target but do not preserve the source
 /// of an ordinary equip activation. Use them only to constrain the window.
-fn last_target_before(state: &GameState, link: ObjectLinkV4, before: usize) -> Option<usize> {
+fn targets_before(
+    state: &GameState,
+    link: ObjectLinkV4,
+    before: usize,
+) -> impl Iterator<Item = usize> + '_ {
     state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::Targeted])
-        .take_while(|(at, _)| *at < before)
-        .filter_map(|(at, event)| match event {
+        .take_while(move |(at, _)| *at < before)
+        .filter_map(move |(at, event)| match event {
             CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
@@ -2199,14 +2203,13 @@ fn last_target_before(state: &GameState, link: ObjectLinkV4, before: usize) -> O
             }
             _ => None,
         })
-        .last()
 }
 
 /// A returned card loses its exile link, and moving the Aegis removes the
 /// active copy. Check the evidence that survives both moves. Only a physical
 /// prototype now showing its own face can explain this discrepancy. The
 /// copied definitions alone have no timestamps, so require a matching exile
-/// and a target of this exact host between that exile and Metamorph's entry.
+/// and a target of this exact host during that exile, before entry.
 fn aegis_over_prototype_at_entry(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2238,14 +2241,11 @@ fn aegis_over_prototype_at_entry(
     {
         return false;
     }
-    let Some(targeted) = last_target_before(state, donor, entry) else {
-        return false;
-    };
     state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::ZoneChange])
-        .take_while(|(at, _)| *at < targeted)
+        .take_while(|(at, _)| *at < entry)
         .any(|(at, event)| {
             let CommittedEvent::ZoneChange {
                 object,
@@ -2257,13 +2257,13 @@ fn aegis_over_prototype_at_entry(
                 return false;
             };
             *object != donor.object
-                && aegis_exile_through_entry(state, donor.object, *object, at, entry, borrowed)
+                && aegis_exile_at_choice(state, donor, *object, at, entry, borrowed)
         })
 }
 
-fn aegis_exile_through_entry(
+fn aegis_exile_at_choice(
     state: &GameState,
-    host: ObjectId,
+    host: ObjectLinkV4,
     object: ObjectId,
     exile: usize,
     entry: usize,
@@ -2283,7 +2283,13 @@ fn aegis_exile_through_entry(
     let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, object, exile) else {
         return false;
     };
-    if zone_and_zcc_before(state, object, entry) != Some((Zone::Exile, generation)) {
+    // The card must be available for the Aegis choice. Karn can take it
+    // afterward without ending the attached copy. Check the first target
+    // after exile so a later spell on the host cannot hide that window.
+    let Some(targeted) = targets_before(state, host, entry).find(|&at| at > exile) else {
+        return false;
+    };
+    if zone_and_zcc_before(state, object, targeted) != Some((Zone::Exile, generation)) {
         return false;
     }
     // This battlefield-to-exile move advances the incarnation once.
@@ -2294,7 +2300,7 @@ fn aegis_exile_through_entry(
         object,
         zone_change_count: prior,
     };
-    let Some(chosen) = last_target_before(state, creature, exile) else {
+    let Some(chosen) = targets_before(state, creature, exile).last() else {
         return false;
     };
     let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
@@ -2306,11 +2312,7 @@ fn aegis_exile_through_entry(
         let Some(equipment) = state.objects.try_get(id) else {
             return false;
         };
-        if id == host
-            || id == object
-            || (equipment.card_def != aegis
-                && !had_card_def(state, id, equipment.zone_change_count, aegis))
-        {
+        if id == host.object || id == object {
             return false;
         }
         let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, chosen) else {
@@ -2331,7 +2333,18 @@ fn aegis_exile_through_entry(
             .exiled_by
             .is_some_and(|link| source_matches(link.object, Some(link.zone_change_count)));
     }
-    state.objects.iter().any(|(id, _)| source_matches(id, None))
+    // A Metamorph that entered as the Aegis can already be in a new
+    // zone. Use saved printings to find candidates, then check the exact
+    // battlefield incarnation above, never the graveyard incarnation.
+    state
+        .objects
+        .iter()
+        .any(|(id, live)| live.card_def == aegis && source_matches(id, None))
+        || state.standard_v1.as_ref().is_some_and(|standard| {
+            standard
+                .saved_copy_printings_v1()
+                .any(|(id, _, printing)| printing == aegis && source_matches(id, None))
+        })
 }
 
 fn donor_def_and_face_match(
