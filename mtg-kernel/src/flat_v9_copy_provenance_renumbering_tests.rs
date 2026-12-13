@@ -38014,6 +38014,151 @@ fn flat_v9_round19l_eternal_cast_metamorph_copies_the_borrowed_normal_golem() {
     }
 }
 
+/// Move an existing Aegis without creating another exile or a new host.
+fn move_aegis_v1(game: &mut GameState, aegis: ObjectId, target: ObjectId) {
+    add_mana_v1(game, PlayerId::P0, &[(ManaColor::W, 2)]);
+    activate_v1(game, aegis, 0, &[Target::Object(target)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(
+        game.objects.get(aegis).v4.attached_to,
+        Some(live_link_v1(game, target))
+    );
+    assert!(crate::standard_cards_v1::active_aegis_copy(game, target));
+}
+
+/// Challenge only the definition cleanup would restore or pass up the chain.
+fn check_saved_form_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &GameState,
+    host: ObjectId,
+    expected: u16,
+    other: u16,
+) {
+    let link = live_link_v1(game, host);
+    let mut edited = game.clone();
+    let replace = |state: &mut GameState, definition| {
+        let row = state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .c8b
+            .saheeli_copies
+            .iter_mut()
+            .find(|row| row.host == link)
+            .expect("saved form on exact host");
+        std::mem::replace(&mut row.card_def, definition)
+    };
+    assert_ne!(expected, other);
+    verdict_v1(wrong, label, game, false);
+    assert_eq!(replace(&mut edited, other), expected);
+    verdict_v1(wrong, &format!("{label} wrong saved form"), &edited, true);
+    assert_eq!(replace(&mut edited, expected), other);
+    assert_eq!(edited, *game);
+    verdict_v1(wrong, &format!("{label} restored"), &edited, false);
+    b21_verdict_v1(wrong, label, || {
+        assert_relabeled_game_holds_v1(label, PlayerId::P0, game)
+    });
+}
+
+/// The Metamorph selected the first token. Only the second token's own
+/// receipt can protect its saved form through these changes of equipment.
+fn unselected_golem_v1() -> (GameState, ObjectId) {
+    let (game, _, first, second) = r12a_golem_copies_v1(PlayerId::P0, false);
+    let game = game.expect("copy the first paid Golem");
+    golem_recipient_v1(&game, first, false);
+    assert_ne!(first, second);
+    (game, second)
+}
+
+#[test]
+fn flat_v9_round19q_eternal_saved_token_after_removal_and_reequip() {
+    let actor = PlayerId::P0;
+    let (mut game, host) = unselected_golem_v1();
+    let link = live_link_v1(&game, host);
+    let original = game.objects.get(host).card_def;
+    let other = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let model = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Myr Enforcer");
+    let enforcer = game.objects.get(host).card_def;
+    let mut moved = game.clone();
+    let mut wrong = Vec::new();
+    cover_with_model_v1(&mut game, actor, host, model);
+    assert_eq!(
+        crate::standard_cards_v1::aegis_copies_beneath_saheeli(&game, link),
+        1
+    );
+    check_saved_form_v1(&mut wrong, "lower Aegis", &game, host, enforcer, original);
+    disenchant_aegis_v1(&mut game, actor, aegis);
+    assert!(!crate::standard_cards_v1::active_aegis_copy(&game, host));
+    check_saved_form_v1(&mut wrong, "removed Aegis", &game, host, original, enforcer);
+
+    move_aegis_v1(&mut moved, aegis, other);
+    cover_with_model_v1(&mut moved, actor, host, model);
+    move_aegis_v1(&mut moved, aegis, host);
+    assert!(crate::standard_cards_v1::aegis_copy_on_top(&moved, link));
+    assert_eq!(moved.objects.get(host).card_def, enforcer);
+    check_saved_form_v1(
+        &mut wrong,
+        "reequipped above",
+        &moved,
+        host,
+        original,
+        enforcer,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19q_eternal_saved_token_after_renewal_and_reequip() {
+    let actor = PlayerId::P0;
+    let (mut game, host) = unselected_golem_v1();
+    let original = game.objects.get(host).card_def;
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, angler);
+    let first = game.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Saheeli, Sublime Artificer")
+        .unwrap();
+    r9b_bolted_v1(&mut game, actor, first).expect("remove the first Saheeli");
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Myr Enforcer");
+    let enforcer = game.objects.get(host).card_def;
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, elves);
+    let mut wrong = Vec::new();
+    check_saved_form_v1(&mut wrong, "renewed", &game, host, enforcer, original);
+    move_aegis_v1(&mut game, aegis, angler);
+    move_aegis_v1(&mut game, aegis, host);
+    assert!(crate::standard_cards_v1::aegis_copy_on_top(
+        &game,
+        live_link_v1(&game, host)
+    ));
+    check_saved_form_v1(&mut wrong, "above renewal", &game, host, original, enforcer);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19q_eternal_saved_token_above_two_distinct_aegises() {
+    let actor = PlayerId::P0;
+    let (mut game, host) = unselected_golem_v1();
+    let link = live_link_v1(&game, host);
+    equip_borrowed_v1(&mut game, actor, host, "Myr Enforcer");
+    let lower = game.objects.get(host).card_def;
+    equip_borrowed_v1(&mut game, actor, host, "Wurmcoil Engine");
+    let upper = game.objects.get(host).card_def;
+    let model = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, model);
+    assert_eq!(
+        crate::standard_cards_v1::aegis_copies_beneath_saheeli(&game, link),
+        2
+    );
+    let mut wrong = Vec::new();
+    check_saved_form_v1(&mut wrong, "two Aegises", &game, host, upper, lower);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round19m_eternal_saheeli_renewed_above_aegis_on_paid_golem() {
     renewed_saheeli_v1(true);
