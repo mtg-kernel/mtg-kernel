@@ -30335,6 +30335,55 @@ fn flat_v9_round20l_eternal_wasp_stings_bloodletter_after_reanimate() {
     r20l_wasp_v1(false);
 }
 
+/// Attack on the previous turn and let a returning Aura's controller
+/// choose the creature it enchants separately from the attack target.
+fn r21e_attack_v1(
+    game: &mut GameState,
+    attacker: ObjectId,
+    target: ObjectId,
+    attach: Option<ObjectId>,
+) {
+    run_until_v1(
+        game,
+        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
+        |_, _| None,
+    );
+    act_v1(game, Action::DeclareAttackers(vec![attacker]));
+    run_until_v1(
+        game,
+        |game, choice| {
+            game.active_player == PlayerId::P0 && game.step == Step::Main1 && idle_v1(game, choice)
+        },
+        |_, choice| match choice {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if *spell == attacker => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                Some(Action::ChooseTarget(Target::Object(target)))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if attach.is_some_and(|host| legal_targets.contains(&Target::Object(host))) =>
+            {
+                attach.map(|host| Action::ChooseEffectTarget(Target::Object(host)))
+            }
+            _ => None,
+        },
+    );
+}
+
+fn r21e_response_v1(game: GameState) -> GameState {
+    let actor = PlayerId::P0;
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
+    result.expect("the response and paid landfall after the attack")
+}
+
 /// The opponent's attack can suppress the doubling through the actor's
 /// whole turn. At the next upkeep the game drops even a resolved binding.
 fn r20m_binding_v1(bind: bool) {
@@ -30350,41 +30399,13 @@ fn r20m_binding_v1(bind: bool) {
     let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
     let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
     let target = if bind { host } else { other };
-    run_until_v1(
-        &mut game,
-        |_, choice| matches!(choice, Decision::DeclareAttackers { .. }),
-        |_, _| None,
-    );
-    act_v1(&mut game, Action::DeclareAttackers(vec![binder]));
-    run_until_v1(
-        &mut game,
-        |game, choice| {
-            game.active_player == actor && game.step == Step::Main1 && idle_v1(game, choice)
-        },
-        |_, choice| match choice {
-            Decision::ChooseTargets {
-                spell,
-                legal_targets,
-                ..
-            } if *spell == binder => {
-                assert!(legal_targets.contains(&Target::Object(target)));
-                Some(Action::ChooseTarget(Target::Object(target)))
-            }
-            _ => None,
-        },
-    );
+    r21e_attack_v1(&mut game, binder, target, None);
     let bound = |game: &GameState, object| {
         crate::eternal_sideboard_s1e_v1::removal_timestamp(game, object).is_some()
     };
     assert!(bound(&game, target));
     assert_eq!(bound(&game, host), bind);
-    let route = R9lRouteV1::RemovedAfterTarget(
-        R16aCounterV1::Sprite,
-        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
-        false,
-    );
-    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
-    let state = result.expect("the response and paid landfall after the attack");
+    let state = r21e_response_v1(game);
     let expected = if bind { 2 } else { 4 };
     let (loss, paid) = r20k_loss_and_token_v1(&state, expected);
     let mut wrong = Vec::new();
@@ -30409,6 +30430,97 @@ fn flat_v9_round20m_eternal_beastbinder_suppresses_bloodletter_through_reanimate
 #[test]
 fn flat_v9_round20m_eternal_beastbinder_targeted_another_creature() {
     r20m_binding_v1(false);
+}
+
+/// The returning Aura was never a spell. Its graveyard selection survives
+/// in neither a cast nor a record of the host chosen on the battlefield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R21eHostV1 {
+    Bloodletter,
+    Another,
+    LaterBloodletter,
+}
+
+fn r21e_returned_aura_v1(order: R21eHostV1) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(opponent);
+    let late = order == R21eHostV1::LaterBloodletter;
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        if late { Zone::Hand } else { Zone::Battlefield },
+    );
+    let other = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let guardian = put(&mut game, opponent, "Guardian Scalelord", Zone::Battlefield);
+    let aura = put(&mut game, opponent, "Unable to Scream", Zone::Graveyard);
+    let enchanted = order == R21eHostV1::Bloodletter;
+    let host = if enchanted { bloodletter } else { other };
+    r21e_attack_v1(&mut game, guardian, aura, Some(host));
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(&game, host))
+    );
+    if late {
+        add_mana_v1(&mut game, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+        cast_v1(&mut game, bloodletter, &[]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(bloodletter).zone, Zone::Battlefield);
+    }
+    assert_eq!(
+        crate::continuous_characteristics_v1::printed_abilities_active(&game, bloodletter),
+        !enchanted,
+    );
+    let game = r21e_response_v1(game);
+    let expected = if enchanted { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "returned Aura attached",
+        &copied,
+        loss,
+        expected,
+        true,
+    );
+    let absent = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+            cast_v1(state, disenchant, &[Target::Object(aura)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(aura).zone, Zone::Graveyard);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "returned Aura gone",
+        &absent,
+        loss,
+        expected,
+        late,
+    );
+    let gone = copied.and_then(|done| r12a_cast_down_v1(&done, actor, host));
+    r20k_loss_checks_v1(&mut wrong, "host gone", &gone, loss, expected, late);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_onto_bloodletter() {
+    r21e_returned_aura_v1(R21eHostV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_onto_another_creature() {
+    r21e_returned_aura_v1(R21eHostV1::Another);
+}
+
+#[test]
+fn flat_v9_round21e_eternal_scalelord_returns_scream_before_bloodletter_enters() {
+    r21e_returned_aura_v1(R21eHostV1::LaterBloodletter);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
