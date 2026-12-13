@@ -29990,6 +29990,87 @@ fn physical_donor_prototype_v1(phase: bool) {
 }
 
 #[test]
+fn flat_v9_round18g_eternal_unselected_token_after_saheeli_cleanup() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (copy, _, first, token) = r12a_golem_copies_v1(actor, prototype);
+        let mut game = copy.expect("Metamorph copied the first paid Golem");
+        golem_recipient_v1(&game, first, prototype);
+        let host = live_link_v1(&game, token);
+        let original = game.objects.get(token).card_def;
+        cover_with_stone_v1(&mut game, actor, token);
+        assert_ne!(game.objects.get(token).card_def, original);
+        let turn = game.turn;
+        run_until_v1(
+            &mut game,
+            |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+            |_, _| None,
+        );
+        assert_eq!(live_link_v1(&game, token), host);
+        assert_eq!(game.objects.get(token).card_def, original);
+        let et = game.eternal_v1.as_ref().unwrap();
+        assert!(!et.c8b.saheeli_copies.iter().any(|s| s.host == host));
+        assert!(!et.pf2c.saheeli_prev_prototyped.contains(&host));
+        assert_eq!(et.pf2c.prototyped_permanents.contains(&host), prototype);
+        let label = format!("R18g unselected Golem after cleanup prototype={prototype}");
+        verdict_v1(&mut wrong, &label, &game, false);
+
+        let mut edited = game.clone();
+        let markers = &mut edited
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .pf2c
+            .prototyped_permanents;
+        if prototype {
+            markers.retain(|&link| link != host);
+        } else {
+            markers.push(host);
+        }
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} changed marker"),
+            &edited,
+            true,
+        );
+        edited
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .pf2c
+            .prototyped_permanents = et.pf2c.prototyped_permanents.clone();
+        verdict_v1(&mut wrong, &format!("{label} restored"), &edited, false);
+        let mods = &mut edited.eternal_v1.as_mut().unwrap().c8b.copy_mods;
+        assert!(!mods.iter().any(|(link, _)| *link == host));
+        mods.push((
+            host,
+            crate::eternal_cube_c8b_v1::C8bCopyModsV1 {
+                added_vigilance: true,
+                ..Default::default()
+            },
+        ));
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} changed modifiers"),
+            &edited,
+            true,
+        );
+        edited.eternal_v1.as_mut().unwrap().c8b.copy_mods = et.c8b.copy_mods.clone();
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} restored both"),
+            &edited,
+            false,
+        );
+        b21_verdict_v1(&mut wrong, &label, || {
+            assert_relabeled_game_holds_v1(&label, actor, &edited)
+        });
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round17e_eternal_saheeli_saves_each_copy_layer() {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     let actor = PlayerId::P0;
