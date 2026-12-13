@@ -1316,7 +1316,8 @@ pub(crate) fn capture_battlefield_copiable_values(
         absorbing.merge_subtypes(&[Subtype::Human, Subtype::Villain]);
         absorbing
     } else {
-        let mut current = current_copy_mods(state, link).unwrap_or_default();
+        let mut current =
+            crate::eternal_cube_c8b_v1::active_copy_mods(state, object).unwrap_or_default();
         if crate::eternal_vintage_v1::active_copy(state, object) {
             current.added_artifact = true;
         }
@@ -2658,6 +2659,86 @@ fn aegis_definition_at_v1(
     })
 }
 
+/// Check the modifiers inherited by a receiver. Installation, including a
+/// covered token's own receipt, always uses the original modifiers. A later
+/// receiver can instead see the normal exiled printing. The equip itself
+/// has no history row, so require the borrow's evidence at this capture.
+/// In either case the receiver applies its own exceptions to what it saw.
+fn captured_mods_match_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    printing: (u16, u8, bool),
+    installed: &C8bCopyModsV1,
+    accepts: impl Fn(&C8bCopyModsV1) -> bool,
+) -> bool {
+    if accepts(installed) {
+        return true;
+    }
+    let (card_def, face, prototype) = printing;
+    if prototype
+        || installed.is_empty()
+        || !aegis_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
+    {
+        return false;
+    }
+    // Absorbing Man's own exception is supplied by C8c. It is only
+    // replaced on this path if Saheeli has taken over that host.
+    if has_unexpired_absorbing_before(state, donor, at)
+        && !state.engine.event_history[..at]
+            .iter()
+            .rev()
+            .take_while(|ev| !matches!(ev, CommittedEvent::UpkeepBegan { .. }))
+            .any(|ev| {
+                matches!(ev,
+                    CommittedEvent::CopyEntryProvenanceV1 { journal }
+                        if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host, .. }
+                            if *host == donor)
+                )
+            })
+    {
+        return false;
+    }
+    // Vintage also supplies its own Artifact exception. It belongs to
+    // the copying Metamorph, independently of any C8b modifiers.
+    let vintage = if crate::state::battlefield_incarnation_holds(state, donor) {
+        crate::eternal_vintage_v1::active_copy(state, donor.object)
+    } else {
+        noncast_entry_link(state, donor, at).is_some()
+            || state.objects.try_get(donor.object).is_some_and(|live| {
+                !live.v4.is_token
+                    && physical_printing_v1(state, donor.object)
+                        .is_some_and(|id| Some(id) == card_id_by_name("Phyrexian Metamorph"))
+            })
+    };
+    accepts(&C8bCopyModsV1 {
+        added_artifact: vintage,
+        ..Default::default()
+    })
+}
+
+/// Saheeli and Vaultborn each add Artifact after taking the donor's form.
+fn artifact_capture_matches_v1(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    installed: &C8bCopyModsV1,
+    values: &CopiableValuesV1,
+) -> bool {
+    captured_mods_match_v1(
+        state,
+        donor,
+        at,
+        (values.card_def, values.face_index, values.prototyped),
+        installed,
+        |visible| {
+            let mut expected = visible.clone();
+            expected.added_artifact = true;
+            values.mods == expected
+        },
+    )
+}
+
 /// For the same printing, only a recorded normal borrow can hide a
 /// prototype. A borrow can never supply a missing prototype. Check the
 /// borrow at capture, since the equipment can enter or leave afterward.
@@ -3154,12 +3235,11 @@ fn validate_saheeli_provenance(
     ) {
         return false;
     }
-    let Some(mut expected_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1)
+    let Some(expected_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1)
     else {
         return false;
     };
-    expected_mods.added_artifact = true;
-    if values.mods != expected_mods {
+    if !artifact_capture_matches_v1(state, model, saheeli_at, &expected_mods, values) {
         return false;
     }
     let host_still_same = state.objects.try_get(host.object).is_some_and(|live| {
@@ -3828,10 +3908,16 @@ fn installed_values_since_v1(
         return None;
     }
     let mut installed = capture_battlefield_copiable_values(state, link.object)?;
-    // Phasing and an Aegis overlay can hide the installed marker from a
-    // fresh copy. The underlying receipt still binds the actual marker.
-    if live.zone == Zone::Command || crate::standard_cards_v1::active_aegis_copy(state, link.object)
+    // Recover the stored values even while the host is phased out or
+    // another printing is visible. A later capture is checked separately.
+    if live.zone == Zone::Command
+        || crate::standard_cards_v1::active_aegis_copy(state, link.object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, link.object)
     {
+        installed.mods = current_copy_mods(state, link).unwrap_or_default();
+        if crate::eternal_vintage_v1::active_copy(state, link.object) {
+            installed.mods.added_artifact = true;
+        }
         installed.prototyped = state
             .eternal_v1
             .as_ref()
@@ -5525,16 +5611,22 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
                 // The link still has its raw marker even if a normal copy
                 // of the same printing was on top at the landfall.
                 (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                    || (installed.mods == values.mods
-                        && prototype_capture_matches_v1(
-                            state,
-                            *donor,
-                            *create_at,
-                            values.card_def,
-                            values.face_index,
-                            installed.prototyped,
-                            values.prototyped,
-                        ))
+                    || (captured_mods_match_v1(
+                        state,
+                        *donor,
+                        *create_at,
+                        (values.card_def, values.face_index, values.prototyped),
+                        &installed.mods,
+                        |visible| *visible == values.mods,
+                    ) && prototype_capture_matches_v1(
+                        state,
+                        *donor,
+                        *create_at,
+                        values.card_def,
+                        values.face_index,
+                        installed.prototyped,
+                        values.prototyped,
+                    ))
             },
         )
 }
@@ -10572,36 +10664,42 @@ fn authenticated_mods_for_link(
         }
         // Only battlefield copies inherit the donor's modifications.
         let kind = entry_application_direct_v1(state, at, *host, *donor, values)?;
-        let donor_mods = || {
-            if !donor_def_and_face_match(
-                state,
-                *donor,
-                at,
-                values.card_def,
-                values.face_index,
-                Some(values.prototyped),
-                depth + 1,
-            ) {
-                return None;
-            }
-            authenticated_mods_for_link(state, *donor, at, depth + 1)
-        };
-        let expected = match kind {
-            #[cfg(feature = "popular-202612-fixtures")]
-            EntryCopyKindV1::Creature(rule) => {
-                let mut mods = donor_mods()?;
-                rule.grant().apply(&mut mods);
-                mods
-            }
-            EntryCopyKindV1::PhantasmalImage => {
-                let mut mods = donor_mods()?;
-                mods.merge_subtypes(&[Subtype::Illusion]);
-                mods.illusion_sacrifice = true;
-                mods
-            }
-            EntryCopyKindV1::SuperiorSpiderMan => spider_man_mods(),
-        };
-        return (values.mods == expected).then_some(expected);
+        if kind == EntryCopyKindV1::SuperiorSpiderMan {
+            return (values.mods == spider_man_mods()).then(|| values.mods.clone());
+        }
+        if !donor_def_and_face_match(
+            state,
+            *donor,
+            at,
+            values.card_def,
+            values.face_index,
+            Some(values.prototyped),
+            depth + 1,
+        ) {
+            return None;
+        }
+        let installed = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+        return captured_mods_match_v1(
+            state,
+            *donor,
+            at,
+            (values.card_def, values.face_index, values.prototyped),
+            &installed,
+            |visible| {
+                let mut expected = visible.clone();
+                match kind {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    EntryCopyKindV1::Creature(rule) => rule.grant().apply(&mut expected),
+                    EntryCopyKindV1::PhantasmalImage => {
+                        expected.merge_subtypes(&[Subtype::Illusion]);
+                        expected.illusion_sacrifice = true;
+                    }
+                    EntryCopyKindV1::SuperiorSpiderMan => return false,
+                }
+                values.mods == expected
+            },
+        )
+        .then(|| values.mods.clone());
     }
 
     // Token copy created by Vaultborn Tyrant or Springheart Nantuko. Its
@@ -10714,9 +10812,9 @@ fn authenticated_mods_for_link(
                 ) {
                     return None;
                 }
-                let mut expected = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
-                expected.added_artifact = true;
-                return (values.mods == expected).then_some(expected);
+                let expected = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
+                return artifact_capture_matches_v1(state, *donor, died_at, &expected, values)
+                    .then(|| values.mods.clone());
             }
             if card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO)
                 == Some(producer.card_def)
@@ -10904,7 +11002,15 @@ fn authenticated_mods_for_link(
                     return None;
                 }
                 let expected = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
-                return (values.mods == expected).then_some(expected);
+                return captured_mods_match_v1(
+                    state,
+                    *donor,
+                    *create_at,
+                    (values.card_def, values.face_index, values.prototyped),
+                    &expected,
+                    |visible| *visible == values.mods,
+                )
+                .then(|| values.mods.clone());
             }
             return None;
         }
@@ -11951,13 +12057,22 @@ pub(crate) fn validate_completed_copy(
         && crate::eternal_cube_c8b_v1::has_saheeli_copy(state, copy.copied.source);
     let saheeli_at_entry = saheeli_applied_at_entry(state, donor_link, entry, 0);
     let saheeli_covered = saheeli_at_entry.is_some();
-
+    let captured = |installed: &C8bCopyModsV1| {
+        captured_mods_match_v1(
+            state,
+            donor_link,
+            entry,
+            (copy.copied.card_def, face_index, prototyped),
+            installed,
+            |visible| visible == mods,
+        )
+    };
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
         if !donor_live.v4.is_token && has_token_origin_v1(state, donor_link.object) {
             return false;
         }
-        // Aegis keeps Saheeli's copy modifiers but clears copied Nightmare
-        // while its borrowed definition is in effect (apply_aegis_copy).
+        // An independently evidenced borrow can hide the applied modifiers.
+        // The copied abilities have their own contracts below.
         let expected_nightmare =
             copy.copied.card_def == applied.card_def && applied.copied_nightmare_v1;
         if !installed_donor_matches_v1(
@@ -11968,7 +12083,7 @@ pub(crate) fn validate_completed_copy(
             copy.copied.card_def,
             face_index,
             Some(prototyped),
-        ) || mods != &applied.mods
+        ) || !captured(&applied.mods)
             || sacrifices != applied.copied_end_step_sacrifices_v1
             || nightmare != expected_nightmare
         {
@@ -11989,7 +12104,7 @@ pub(crate) fn validate_completed_copy(
         let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
             return false;
         };
-        if mods != &expected_mods {
+        if !captured(&expected_mods) {
             return false;
         }
 
@@ -12020,7 +12135,7 @@ pub(crate) fn validate_completed_copy(
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if mods != &saved_mods {
+                    if !captured(&saved_mods) {
                         return false;
                     }
                 }
@@ -12058,7 +12173,7 @@ pub(crate) fn validate_completed_copy(
                     {
                         return false;
                     }
-                } else if mods != &live_vals.mods {
+                } else if !captured(&live_vals.mods) {
                     return false;
                 }
                 if !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, copy.copied.source)
