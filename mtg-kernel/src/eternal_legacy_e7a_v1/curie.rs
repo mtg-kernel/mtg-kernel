@@ -10,6 +10,7 @@ use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::trigger::PendingTrigger;
 
 fn base_power(state: &GameState, object: ObjectId) -> u32 {
     crate::engine::effective_base_power(state, object)
@@ -108,33 +109,46 @@ pub(crate) struct DepartureV1 {
     pub(crate) power: u32,
 }
 
-/// Whether the draw that the combat damage at `combat_at` set off for
-/// `source` has yet to count its cards: it is on the stack, or was captured
-/// and waits to be put there. A draw that was countered is in neither place,
-/// nor is one that left the stack to resolve, which counts its cards before
-/// anything else moves. The captures a checkpoint holds while it checks
-/// state-based actions are its caller's alone and are not seen here.
-fn draw_waits(state: &GameState, combat_at: usize, source: AbilitySourceContractV4) -> bool {
-    let draw = e7a(E7aOpV1::CurieDrawBoundV1 { combat_at });
+/// A draw counts its cards as it starts resolving. Only a draw still on
+/// the stack or waiting for placement can need the source's last power.
+/// During lethal combat the checkpoint holds the new trigger locally
+/// while it moves creatures that died from the damage.
+fn draw_waits(
+    state: &GameState,
+    combat_at: usize,
+    source: AbilitySourceContractV4,
+    checkpoint_triggers: &[PendingTrigger],
+) -> bool {
+    let op = E7aOpV1::CurieDrawBoundV1 { combat_at };
+    if super::read_state(state).is_some_and(|e7a| {
+        e7a.queued_triggers
+            .iter()
+            .any(|queued| queued.source == source && queued.op == op)
+    }) {
+        return true;
+    }
+    let draw = e7a(op);
+    let matches_draw = |pending: &PendingTrigger| {
+        pending.source_contract == Some(source) && pending.effect == draw
+    };
     state.stack.iter().any(|item| {
         item.v4.ability_source_contract == Some(source)
             && item.inline_effect.as_ref() == Some(&draw)
-    }) || crate::optional_trigger_public_v1::held(state)
-        .into_iter()
-        .any(|pending| pending.source_contract == Some(source) && pending.effect == draw)
+    }) || checkpoint_triggers.iter().any(matches_draw)
+        || crate::optional_trigger_public_v1::held(state)
+            .into_iter()
+            .any(matches_draw)
 }
 
-/// What a Curie draw needs of `object` once it has left the battlefield: its
-/// source and base power as it leaves. Only an incarnation that dealt combat
-/// damage as an authenticated Curie has such a draw.
-///
-/// While it still has Curie's trigger it records this whether or not a draw
-/// is left to read it. Once it has lost the trigger (its own copy lies
-/// beneath a newer one, or the copy that made it Curie has ended) it records
-/// this only while such a draw still waits. With none waiting nothing reads
-/// the record, and the place right after the move in the history is where
-/// Minsc & Boo and the full-text cards look for theirs.
-pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<DepartureV1> {
+/// A covered Curie can still owe a draw, and a visible Curie can already
+/// have finished drawing. Check the exact combat and incarnation before
+/// reserving the history entry immediately after the move. Minsc & Boo
+/// and the full-text cards also look there for their departure records.
+pub(crate) fn departure(
+    state: &GameState,
+    object: ObjectId,
+    checkpoint_triggers: &[PendingTrigger],
+) -> Option<DepartureV1> {
     if !cfg!(feature = "eternal-fixtures") {
         return None;
     }
@@ -156,7 +170,7 @@ pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<Departure
             source.source == object
                 && source.zone_change_count == live.zone_change_count
                 && combat_source(state, combat_at) == Some(source)
-                && (curie(state, object) || draw_waits(state, combat_at, source))
+                && draw_waits(state, combat_at, source, checkpoint_triggers)
         });
     owed.then(|| DepartureV1 {
         source: AbilitySourceContractV4::capture(state, object),
@@ -164,11 +178,17 @@ pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<Departure
     })
 }
 
-pub(crate) fn capture_batch(state: &GameState, events: &[ProposedEvent]) -> Vec<DepartureV1> {
+pub(crate) fn capture_batch(
+    state: &GameState,
+    events: &[ProposedEvent],
+    checkpoint_triggers: &[PendingTrigger],
+) -> Vec<DepartureV1> {
     events
         .iter()
         .filter_map(|event| match event {
-            ProposedEvent::ZoneChange(change) => departure(state, change.object),
+            ProposedEvent::ZoneChange(change) => {
+                departure(state, change.object, checkpoint_triggers)
+            }
             _ => None,
         })
         .collect()

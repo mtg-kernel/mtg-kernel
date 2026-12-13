@@ -1392,7 +1392,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
-            let kept = Some(RetainedAbilityV1::ThespiansStage);
+            let kept = RetainedAbilityV1::ThespiansStage;
             become_copy_keeping(state, stage, copied, face, kept);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
@@ -1650,7 +1650,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            become_copy_keeping(state, curie, copied, 0, Some(RetainedAbilityV1::Curie));
+            become_copy_keeping(state, curie, copied, 0, RetainedAbilityV1::Curie);
         }
         E7aOpV1::CurieDrawV1 { fallback } => {
             let count = curie::legacy_draw_count(state, ctx, *fallback);
@@ -1893,27 +1893,21 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-/// `host` becomes a copy of `copied` (shown with `face`), keeping its own
-/// identity and any copy record for when it leaves. The effect names no
-/// ability for the copy to keep (Shifting Woodland, Echoing Deeps), so what
-/// the record keeps is read as before: from the definition a first copy
-/// saves, unchanged for a copy renewed as the newest, and from what `host`
-/// shows for a copy renewed over a newer Aegis or Saheeli copy.
+/// Shifting Woodland and Echoing Deeps grant no extra ability. A new
+/// copy from either also overwrites any grant from an earlier copy.
 pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, face: u8) {
-    become_copy_keeping(state, host, copied, face, None);
+    become_copy_keeping(state, host, copied, face, RetainedAbilityV1::NoAbility);
 }
 
-/// `become_copy` for an ability that names what its copy keeps ("except it
-/// has this ability"): `kept`, on a first copy and on every renewal, also of
-/// a copy that already was the newest. What `host` shows as the ability
-/// resolves does not decide it (707.9a): an ability borrowed through an
-/// Assimilation Aegis copy can resolve after that copy ended.
+/// The resolving effect specifies what the new copy keeps (707.9a), even
+/// when a copy that lent the ability has ended in response. This applies
+/// both to the first copy and to every renewal.
 fn become_copy_keeping(
     state: &mut GameState,
     host: ObjectId,
     copied: u16,
     face: u8,
-    kept: Option<RetainedAbilityV1>,
+    kept: RetainedAbilityV1,
 ) {
     let link = live_link(state, host);
     // This copy is the newest copy effect on `host`: every Assimilation
@@ -1944,9 +1938,7 @@ fn become_copy_keeping(
             index
         }
     };
-    if let Some(kept) = kept {
-        note_kept(&mut e7a_state(state).copies[index], kept);
-    }
+    note_kept(&mut e7a_state(state).copies[index], kept);
     let base = crate::state::ObjectStateV4::from_card_def(copied);
     let live = state.objects.get_mut(host);
     live.card_def = copied;
@@ -2009,14 +2001,10 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.face_index = form.face_index;
 }
 
-/// Renews the copy recorded at `index` as the newest copy effect on `host`,
-/// which has `temporaries` Assimilation Aegis and Saheeli -2 copies. With
-/// one of those applied after the earlier copy, that copy leaves its place:
-/// the one directly above it takes over the values it saved, and the record
-/// starts over as for a first copy. It saves what `host` shows now and notes
-/// no ability, whatever the earlier copy kept: `become_copy_keeping` notes
-/// the one a renewing ability names. With none of those applied after it,
-/// the record already saves what lies beneath the copy and stays as it is.
+/// Move the existing copy above any newer Aegis or Saheeli copies.
+/// The copy directly above its old position takes its saved form and
+/// the renewing copy saves the form now showing. A copy already on top
+/// still has the right underlying form. The caller sets the grant either way.
 fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: usize) {
     let Some(record) = read_state(state).and_then(|e7a| e7a.copies.get(index)) else {
         return;
@@ -2045,7 +2033,6 @@ fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: 
         subtype_ids: live.v4.effective_subtype_ids.clone(),
     };
     let record = &mut e7a_state(state).copies[index];
-    record.retained_v1 = None;
     save_form(record, shown);
     record.temporaries_beneath_v1 = temporaries;
 }
