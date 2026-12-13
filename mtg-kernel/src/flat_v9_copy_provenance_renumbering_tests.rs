@@ -51012,7 +51012,7 @@ fn man_at_untap_v1(
     let prompt = prompt.unwrap();
     let mut restored = r12a_round_trip_v1(&prompt);
     assert_eq!(restored.state_hash(), prompt.state_hash());
-    let mut answered = restored.clone();
+    let mut answered = prompt.clone();
     act_v1(&mut answered, Action::ChooseEffectOption(1));
     assert_eq!(answered.step, Step::Untap);
     let mut resumed = r12a_round_trip_v1(&answered);
