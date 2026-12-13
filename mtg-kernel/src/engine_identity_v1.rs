@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 /// Copying a permanent takes the prototype characteristics it shows.
 /// A reanimated Metamorph keeps the borrowed form after the Aegis moves.
 /// Aegis may lend only a card its own linked entry ability exiled.
+/// Woodland's expiration does not end a later Curie or Stage copy.
 /// Absorbing Man and Thousand Moons Smithy trigger at precombat main
 /// only while their printed ability is active on the battlefield.
 ///

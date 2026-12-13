@@ -1939,6 +1939,11 @@ fn become_copy_keeping(
         }
     };
     note_kept(&mut e7a_state(state).copies[index], kept);
+    if kept != RetainedAbilityV1::NoAbility {
+        // A direct renewal can keep its place in the order. In either
+        // order the new copy has no end-of-turn expiration.
+        crate::eternal_cube_c5c_v1::retire_woodland_copy(state, link);
+    }
     let base = crate::state::ObjectStateV4::from_card_def(copied);
     let live = state.objects.get_mut(host);
     live.card_def = copied;
