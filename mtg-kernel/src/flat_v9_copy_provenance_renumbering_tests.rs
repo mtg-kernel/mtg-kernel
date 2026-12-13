@@ -16542,6 +16542,26 @@ enum R18aReturnV1 {
     /// target to the Bolted Sprite, so it resolves under the remover, who
     /// loses the life, and returns that Sprite under the remover.
     CommandeerTransferredReanimate,
+    /// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756,
+    /// finding 2): in round 16a's counter window only. As `ShallowGrave`,
+    /// the remover's Shallow Grave cast above the trigger; the other player
+    /// Commandeers it, and the remover Commandeers that Commandeer and keeps
+    /// its target (`r21b_recommandeer_v1`). The remover's Commandeer resolves
+    /// first, so the other player's resolves under the remover, Shallow Grave
+    /// stays the remover's and returns the Sprite.
+    RecommandeeredKeeping,
+    /// Round 21b: as `RedirectedCommandeer`, the other player's Shallow Grave
+    /// cast first, with that player's own Commandeer aimed at its own
+    /// Brainstorm; the remover Commandeers that Commandeer and changes its
+    /// target to Shallow Grave. It then resolves under the remover, and
+    /// Shallow Grave returns the Sprite under the remover.
+    RecommandeeredRetargeting,
+    /// Round 21c of PR #1173 (rulings 2054-2063, review of 11fce7756,
+    /// finding 3): as `RecommandeeredKeeping`, but the remover answers the
+    /// other player's Commandeer with Counterspell, which counters it; the
+    /// Commandeer leaves the stack with Counterspell still above it, and
+    /// Shallow Grave stays the remover's.
+    CounteredCommandeer,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -22035,8 +22055,11 @@ fn r15l_removal_v1(
                     | R18aReturnV1::CommandeeredReanimate
                     | R18aReturnV1::CommandeerRetargetedReanimate
                     | R18aReturnV1::CommandeerTransferredReanimate
+                    | R18aReturnV1::RecommandeeredKeeping
+                    | R18aReturnV1::RecommandeeredRetargeting
+                    | R18aReturnV1::CounteredCommandeer
             ) {
-                unreachable!("rounds 19c to 21a: in round 16a's counter window only")
+                unreachable!("rounds 19c to 21c: in round 16a's counter window only")
             }
             if how == R18aReturnV1::BoltedNecromancy {
                 r19a_bolt_v1(game, player, &trigger_waits);
@@ -22225,7 +22248,10 @@ fn r19a_returned_stays_v1(
         | R18aReturnV1::RedirectedCommandeer
         | R18aReturnV1::CommandeeredReanimate
         | R18aReturnV1::CommandeerRetargetedReanimate
-        | R18aReturnV1::CommandeerTransferredReanimate => {}
+        | R18aReturnV1::CommandeerTransferredReanimate
+        | R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => {}
     }
 }
 
@@ -22354,7 +22380,8 @@ fn r17a_second_sprite_rows_v1(
 /// round 18b, the remover's own, for its Shallow Grave or Corpse Dance, or
 /// the other player's, for its Reanimate. In round 16a's counter window; in
 /// the round 15l Aura window (round 19a) it is always the remover's own.
-/// Round 19c: the other player's for an answered Necromancy.
+/// Round 19c: the other player's for an answered Necromancy. Round 21b: the
+/// remover's own for every Commandeer's Shallow Grave.
 fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
     match how {
         R18aReturnV1::Necromancy
@@ -22372,7 +22399,10 @@ fn r18a_graveyard_owner_v1(how: R18aReturnV1, remover: PlayerId) -> PlayerId {
         | R18aReturnV1::RedirectedCommandeer
         | R18aReturnV1::CommandeeredReanimate
         | R18aReturnV1::CommandeerRetargetedReanimate
-        | R18aReturnV1::CommandeerTransferredReanimate => remover,
+        | R18aReturnV1::CommandeerTransferredReanimate
+        | R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => remover,
     }
 }
 
@@ -22518,6 +22548,24 @@ fn r18a_returner_v1(
             cast_v1(game, reanimate, &[Target::Object(spare)]);
             r21a_commandeer_retarget_v1(game, (remover, how), (reanimate, spare));
             reanimate
+        }
+        // Round 21b (rulings 2054-2063): the remover's Shallow Grave, or for
+        // the retargeting game the other player's, at its own priority, which
+        // then comes first (`r16a_counter_and_removal_v1`); round 21c: the
+        // remover's, the other player's Commandeer of it countered.
+        R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => {
+            let caster = if how == R18aReturnV1::RecommandeeredRetargeting {
+                remover.opponent()
+            } else {
+                remover
+            };
+            let grave = put(game, caster, "Shallow Grave", Zone::Hand);
+            add_mana_v1(game, caster, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            cast_v1(game, grave, &[]);
+            r21b_recommandeer_v1(game, (remover, how), grave);
+            grave
         }
     }
 }
@@ -22719,6 +22767,154 @@ fn r21a_commandeer_retarget_v1(
         "Commandeer changed Reanimate's target to the second Sprite, under the remover"
     );
     assert_eq!(game.objects.get(spare).zone, Zone::Graveyard);
+}
+
+/// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, finding
+/// 2): with Shallow Grave `grave` just cast above the counter's trigger and
+/// its caster holding priority, the remover's, or for
+/// `RecommandeeredRetargeting` the other player's. Each Commandeer is paid
+/// with mana, each spell cast at its caster's own priority:
+/// - Keeping: at the other player's priority with Shallow Grave on top, that
+///   player casts Commandeer aimed at it; at `remover`'s with that Commandeer
+///   on top, `remover` casts a second Commandeer aimed at the first. The
+///   second resolves first: `remover` gains control of the first and,
+///   offered its target again (`stage_retarget_slot`), keeps Shallow Grave,
+///   so no target row is written. The first then resolves under `remover`,
+///   Shallow Grave already the remover's.
+/// - Retargeting: Shallow Grave's caster, the other player, at once casts its
+///   Commandeer aimed at its own Brainstorm (`R15L_SECOND_BELOW_V1`);
+///   `remover` Commandeers it as above and changes its target to Shallow
+///   Grave. The first Commandeer then resolves under `remover`, who gains
+///   control of Shallow Grave.
+/// - Round 21c (finding 3), countered: as Keeping, but `remover` answers the
+///   other player's Commandeer with Counterspell, which counters it, so the
+///   Commandeer leaves the stack while Counterspell is still above it.
+///
+/// Plays on until each of them has left the stack, Shallow Grave on top
+/// again under `remover` and Brainstorm still the actor's.
+fn r21b_recommandeer_v1(
+    game: &mut GameState,
+    (remover, how): (PlayerId, R18aReturnV1),
+    grave: ObjectId,
+) {
+    let other = remover.opponent();
+    let lower = game
+        .stack
+        .iter()
+        .map(|item| item.source)
+        .find(|&source| game.objects.get(source).name == R15L_SECOND_BELOW_V1)
+        .expect("Brainstorm on the stack");
+    let retargeting = how == R18aReturnV1::RecommandeeredRetargeting;
+    let on_top = |state: &GameState, source: ObjectId| {
+        state.stack.last().is_some_and(|item| {
+            item.source == source && item.kind == crate::state::StackItemKind::Spell
+        })
+    };
+    let commandeer_at = |game: &mut GameState, caster: PlayerId, aim: ObjectId| {
+        let commandeer = put(game, caster, "Commandeer", Zone::Hand);
+        add_mana_v1(game, caster, &[(ManaColor::U, 2), (ManaColor::C, 5)]);
+        cast_v1(game, commandeer, &[Target::Object(aim)]);
+        // Paid with mana, not by exiling two blue cards.
+        if let Decision::ChooseCastMode { .. } = next_v1(game) {
+            act_v1(
+                game,
+                Action::ChooseCastMode(crate::engine::CastMode::Normal),
+            );
+        }
+        commandeer
+    };
+    if !retargeting {
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == other)
+                    && on_top(state, grave)
+            },
+            |_, _| None,
+        );
+    }
+    let taken = commandeer_at(game, other, if retargeting { lower } else { grave });
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                && on_top(state, taken)
+        },
+        |_, _| None,
+    );
+    if how == R18aReturnV1::CounteredCommandeer {
+        let counterspell = put(game, remover, "Counterspell", Zone::Hand);
+        add_mana_v1(game, remover, &[(ManaColor::U, 2)]);
+        cast_v1(game, counterspell, &[Target::Object(taken)]);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && on_top(state, grave)
+                    && state.objects.get(counterspell).zone == Zone::Graveyard
+            },
+            |_, _| None,
+        );
+        assert_eq!(
+            game.objects.get(taken).zone,
+            Zone::Graveyard,
+            "Counterspell countered the other player's Commandeer"
+        );
+    } else {
+        let taker = commandeer_at(game, remover, taken);
+        let offered = std::cell::Cell::new(false);
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && on_top(state, taken)
+                    && state.objects.get(taker).zone == Zone::Graveyard
+            },
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(grave)) =>
+                {
+                    offered.set(true);
+                    Some(Action::ChooseEffectTarget(Target::Object(grave)))
+                }
+                _ => None,
+            },
+        );
+        assert!(
+            offered.get(),
+            "the remover's Commandeer offered the taken one's target again, Shallow Grave chosen"
+        );
+        assert!(
+            game.stack.last().is_some_and(|item| {
+                item.controller == remover && item.targets == [Target::Object(grave)]
+            }),
+            "the taken Commandeer is the remover's, aimed at Shallow Grave"
+        );
+        run_until_v1(
+            game,
+            |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { .. })
+                    && on_top(state, grave)
+                    && state.objects.get(taken).zone == Zone::Graveyard
+            },
+            |_, _| None,
+        );
+    }
+    assert_eq!(
+        game.stack.last().map(|item| item.controller),
+        Some(remover),
+        "Shallow Grave is the remover's"
+    );
+    assert_eq!(
+        game.stack
+            .iter()
+            .find(|item| item.source == lower)
+            .map(|item| item.controller),
+        Some(other),
+        "Brainstorm is still the actor's"
+    );
+    let caster = if retargeting { other } else { remover };
+    assert_eq!(game.objects.get(grave).owner, caster);
 }
 
 /// Round 19d: the rows of `caster`'s one spell named `name` between `from`
@@ -23300,6 +23496,164 @@ fn r21a_commandeer_rows_v1(
     [cast, aimed, left, died, bolt_cast, bolt_left]
 }
 
+/// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, finding
+/// 2): the rows `how` plays (`r21b_recommandeer_v1`) between Shallow
+/// Grave's published cast at `from` and the second Sprite's return at `to`,
+/// by position:
+/// - The other player's Commandeer, the taken one: its one published cast
+///   by that player there, its `SpellCast` next, and its announcement just
+///   before its publication (`r20_marks_v1`) under that player, its one
+///   target row naming Shallow Grave `grave` at its stack generation with
+///   its crime (the remover's spell), or for the retargeting game Brainstorm
+///   `lower` at its own with none; then its one move, off the stack into its
+///   owner's graveyard, under the player it resolved under, the remover, or
+///   for the countered game its caster.
+/// - The remover's Commandeer, the taker (`r19d_spell_rows_v1`), or round
+///   21c its Counterspell: its announcement naming the taken Commandeer's
+///   stack incarnation under the remover, with its crime, and no other row
+///   naming it.
+/// - For the retargeting game the taken Commandeer's one retarget, written
+///   inside the taker's resolution under the remover, its new controller:
+///   Shallow Grave at its stack generation with its crime. Otherwise none
+///   (a kept target writes no row).
+/// - The taker leaves before the taken Commandeer; round 21c: the countered
+///   Commandeer leaves first, inside Counterspell's resolution.
+///
+/// Returns the taken Commandeer's cast, announced target row and departure,
+/// and the taker's (or Counterspell's) cast, target row and departure; and
+/// the retarget row, if any.
+fn r21b_recommandeer_rows_v1(
+    game: &GameState,
+    (how, remover): (R18aReturnV1, PlayerId),
+    [(grave, grave_generation), (lower, lower_generation)]: [(ObjectId, u32); 2],
+    [from, to]: [usize; 2],
+) -> ([usize; 6], Option<usize>) {
+    let history = &game.engine.event_history;
+    let other = remover.opponent();
+    let countered = how == R18aReturnV1::CounteredCommandeer;
+    let retargeting = how == R18aReturnV1::RecommandeeredRetargeting;
+    let published = |cast: usize| match history.get(cast) {
+        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => (
+            receipt.spell,
+            receipt.stack_item_id,
+            receipt.stack_zone_change_count,
+        ),
+        _ => unreachable!("a published cast at {cast}"),
+    };
+    let casts: Vec<usize> = (from + 1..to)
+        .filter(|&at| {
+            matches!(
+                history.get(at),
+                Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                    if receipt.controller == other
+                        && game.objects.get(receipt.spell).name == "Commandeer"
+            )
+        })
+        .collect();
+    let &[taken_cast] = casts.as_slice() else {
+        panic!("the other player's one published Commandeer: {casts:?}")
+    };
+    let (taken, taken_identity, taken_generation) = published(taken_cast);
+    assert!(matches!(
+        history.get(taken_cast + 1),
+        Some(CommittedEvent::SpellCast { spell, .. }) if *spell == taken
+    ));
+    let [taken_left] = r9e_moves_v1(game, taken, from + 1..to)[..] else {
+        panic!("the taken Commandeer left the stack once")
+    };
+    let resolver = if countered { other } else { remover };
+    assert!(
+        matches!(
+            history.get(taken_left),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                controller_before,
+                ..
+            }) if *controller_before == resolver
+        ),
+        "the taken Commandeer's departure under {resolver:?}: {:?}",
+        history.get(taken_left)
+    );
+    let name = if countered {
+        "Counterspell"
+    } else {
+        "Commandeer"
+    };
+    let [taker_cast, taker_left] = r19d_spell_rows_v1(game, (remover, name), [from, to]);
+    let (_, taker_identity, _) = published(taker_cast);
+    assert_eq!(
+        r20_marks_v1(game, taker_identity, from + 1..to),
+        [
+            (
+                taker_cast - 2,
+                R20MarkV1::Aim(taken, taken_generation, remover)
+            ),
+            (taker_cast - 1, R20MarkV1::Crime(remover)),
+        ],
+        "the taker's announcement just before its publication, and no retarget of it"
+    );
+    let marks = r20_marks_v1(game, taken_identity, from + 1..to);
+    let (taken_aim, retarget, expected) = if retargeting {
+        let retarget = marks
+            .iter()
+            .find(|&&(at, _)| at > taken_cast)
+            .map(|&(at, _)| at)
+            .expect("the taken Commandeer's retarget");
+        (
+            taken_cast - 1,
+            Some(retarget),
+            vec![
+                (
+                    taken_cast - 1,
+                    R20MarkV1::Aim(lower, lower_generation, other),
+                ),
+                (retarget, R20MarkV1::Aim(grave, grave_generation, remover)),
+                (retarget + 1, R20MarkV1::Crime(remover)),
+            ],
+        )
+    } else {
+        (
+            taken_cast - 2,
+            None,
+            vec![
+                (
+                    taken_cast - 2,
+                    R20MarkV1::Aim(grave, grave_generation, other),
+                ),
+                (taken_cast - 1, R20MarkV1::Crime(other)),
+            ],
+        )
+    };
+    assert_eq!(
+        marks, expected,
+        "the taken Commandeer's announcement and its one retarget, if any"
+    );
+    assert!(taken_cast + 1 < taker_cast);
+    if countered {
+        assert!(taker_cast + 1 < taken_left && taken_left < taker_left);
+    } else {
+        assert!(taker_cast + 1 < taker_left && taker_left < taken_left);
+    }
+    if let Some(retarget) = retarget {
+        assert!(
+            taker_cast + 1 < retarget && retarget + 1 < taker_left,
+            "the retarget inside the taker's resolution"
+        );
+    }
+    (
+        [
+            taken_cast,
+            taken_aim,
+            taken_left,
+            taker_cast,
+            taker_cast - 2,
+            taker_left,
+        ],
+        retarget,
+    )
+}
+
 /// Round 21a of PR #1173 (rulings 2054-2063, review of 11fce7756): `state`
 /// with each published cast's recorded cast marker
 /// (`spell_cast_history_index`) naming the row just after it again, as the
@@ -23567,7 +23921,10 @@ fn r18a_returned_sprite_rows_v1(
         R18aReturnV1::ShallowGrave
         | R18aReturnV1::CommandeeredGrave
         | R18aReturnV1::SupersededCommandeer
-        | R18aReturnV1::RedirectedCommandeer => "Shallow Grave",
+        | R18aReturnV1::RedirectedCommandeer
+        | R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => "Shallow Grave",
         R18aReturnV1::CorpseDance => "Corpse Dance",
         R18aReturnV1::Reanimate
         | R18aReturnV1::BloodletterReanimate
@@ -23578,13 +23935,15 @@ fn r18a_returned_sprite_rows_v1(
     };
     // Round 19d: a Commandeered Shallow Grave is the other player's cast.
     // Round 20b: a Redirected Commandeer's too. Round 20c: and a
-    // Commandeered Reanimate. Round 21a: and a transferred one.
+    // Commandeered Reanimate. Round 21a: and a transferred one. Round 21b:
+    // and the Shallow Grave of a retargeting taken Commandeer.
     let caster = if matches!(
         how,
         R18aReturnV1::CommandeeredGrave
             | R18aReturnV1::RedirectedCommandeer
             | R18aReturnV1::CommandeeredReanimate
             | R18aReturnV1::CommandeerTransferredReanimate
+            | R18aReturnV1::RecommandeeredRetargeting
     ) {
         remover.opponent()
     } else {
@@ -23711,7 +24070,10 @@ fn r18a_returned_sprite_rows_v1(
         | R18aReturnV1::RedirectedCommandeer
         | R18aReturnV1::CommandeeredReanimate
         | R18aReturnV1::CommandeerRetargetedReanimate
-        | R18aReturnV1::CommandeerTransferredReanimate => {
+        | R18aReturnV1::CommandeerTransferredReanimate
+        | R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => {
             let [departed] = r9e_moves_v1(game, spell, from + 1..to)[..] else {
                 panic!("the returning {name} left the stack once")
             };
@@ -23997,8 +24359,11 @@ fn r15l_removal_rows_v1(
                 | R18aReturnV1::RedirectedCommandeer
                 | R18aReturnV1::CommandeeredReanimate
                 | R18aReturnV1::CommandeerRetargetedReanimate
-                | R18aReturnV1::CommandeerTransferredReanimate => {
-                    unreachable!("rounds 19c to 21a: in round 16a's counter window only")
+                | R18aReturnV1::CommandeerTransferredReanimate
+                | R18aReturnV1::RecommandeeredKeeping
+                | R18aReturnV1::RecommandeeredRetargeting
+                | R18aReturnV1::CounteredCommandeer => {
+                    unreachable!("rounds 19c to 21c: in round 16a's counter window only")
                 }
             };
             let expected: Vec<usize> = if how == R18aReturnV1::BoltedNecromancy {
@@ -24170,7 +24535,8 @@ fn r16a_counter_and_removal_v1(
     // acts first for a Commandeered Shallow Grave.
     // Round 20b (rulings 2005-2017): and for a Redirected Commandeer's.
     // Round 20c: and for a Commandeered Reanimate. Round 21a: and for a
-    // transferred one.
+    // transferred one. Round 21b: and for a retargeting taken Commandeer's
+    // Shallow Grave.
     let first = if matches!(
         removal,
         R15lRemovalV1::ReturnedSprite(
@@ -24178,6 +24544,7 @@ fn r16a_counter_and_removal_v1(
                 | R18aReturnV1::RedirectedCommandeer
                 | R18aReturnV1::CommandeeredReanimate
                 | R18aReturnV1::CommandeerTransferredReanimate
+                | R18aReturnV1::RecommandeeredRetargeting
         )
     ) {
         player.opponent()
@@ -24389,11 +24756,15 @@ fn r16a_counter_and_removal_v1(
         let eternal = game.eternal_v1.as_ref().expect("the Eternal state");
         match how {
             // Round 19d: a Commandeered one records the resolving
-            // controller, the remover. Round 20b: likewise either way.
+            // controller, the remover. Round 20b: likewise either way. Round
+            // 21b: and with a Commandeer taken or countered.
             R18aReturnV1::ShallowGrave
             | R18aReturnV1::CommandeeredGrave
             | R18aReturnV1::SupersededCommandeer
-            | R18aReturnV1::RedirectedCommandeer => {
+            | R18aReturnV1::RedirectedCommandeer
+            | R18aReturnV1::RecommandeeredKeeping
+            | R18aReturnV1::RecommandeeredRetargeting
+            | R18aReturnV1::CounteredCommandeer => {
                 assert!(eternal.e7a.shallow_graves.iter().any(|record| {
                     record.source.source == remover
                         && record.controller == player
@@ -27367,8 +27738,11 @@ fn r19a_returned_edits_v1(
         | R18aReturnV1::RedirectedCommandeer
         | R18aReturnV1::CommandeeredReanimate
         | R18aReturnV1::CommandeerRetargetedReanimate
-        | R18aReturnV1::CommandeerTransferredReanimate => {
-            unreachable!("rounds 19c to 21a: in round 16a's counter window only")
+        | R18aReturnV1::CommandeerTransferredReanimate
+        | R18aReturnV1::RecommandeeredKeeping
+        | R18aReturnV1::RecommandeeredRetargeting
+        | R18aReturnV1::CounteredCommandeer => {
+            unreachable!("rounds 19c to 21c: in round 16a's counter window only")
         }
     }
     edits
@@ -28335,6 +28709,26 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   or Brainstorm, the Sprite's death moved after its departure (every cast
 ///   marker kept aligned, `with_cast_indices_aligned_v1`) or its departure
 ///   moved after the Sprite's entry; each move undone again, held.
+/// - Round 21b (rulings 2054-2063, review of 11fce7756, finding 2): or a
+///   taker taken: the actor's Commandeer of the opponent's Shallow Grave
+///   Commandeered by the opponent, its target kept; or the actor's Shallow
+///   Grave, cast first, and its Commandeer aimed at its own Brainstorm, which
+///   the opponent Commandeers and aims at Shallow Grave
+///   (`r21b_recommandeer_v1`, `r21b_recommandeer_rows_v1`): the crossing
+///   rows add both Commandeers'. Refused as for Shallow Grave (but the cast
+///   under the other player for the actor's), and with the taker's
+///   departure moved after the taken Commandeer's or its published cast
+///   replaced by an unrelated row; the retargeted taken Commandeer's
+///   departure, or its retarget row and crime, under its own caster; each
+///   move or field undone again, held. The kept one's departure under its
+///   own caster is held: its taker may have been countered.
+/// - Round 21c (finding 3): or the actor's Commandeer of the opponent's
+///   Shallow Grave countered by the opponent's Counterspell, leaving with
+///   Counterspell above it: the crossing rows add both. Refused as for
+///   Shallow Grave, and with the countered Commandeer's departure under the
+///   opponent; undone again, held. And in the round 20b games, the last
+///   Misdirection's departure moved after the Commandeer's departure;
+///   undone again, held.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -28725,6 +29119,37 @@ fn counter_response_verdicts_v1(
                         removed,
                     ]
                 }
+                // Round 21b (rulings 2054-2063): the taken Commandeer's and
+                // its taker's casts, `SpellCast` rows and departures, the
+                // taker's first; round 21c: or the countered Commandeer's and
+                // Counterspell's, the countered one's departure first.
+                R18aReturnV1::RecommandeeredKeeping
+                | R18aReturnV1::RecommandeeredRetargeting
+                | R18aReturnV1::CounteredCommandeer => {
+                    let ([taken_cast, _, taken_left, taker_cast, _, taker_left], _) =
+                        r21b_recommandeer_rows_v1(
+                            &game,
+                            (how, opponent),
+                            [
+                                r19d_grave_v1(&game, returner_cast),
+                                (lower, lower_generation),
+                            ],
+                            [returner_cast, faerie_entry],
+                        );
+                    let mut departures = [taken_left, taker_left];
+                    departures.sort_unstable();
+                    let mut expected = vec![
+                        returner_cast,
+                        returner_cast + 1,
+                        taken_cast,
+                        taken_cast + 1,
+                        taker_cast,
+                        taker_cast + 1,
+                    ];
+                    expected.extend(departures);
+                    expected.extend([faerie_entry, returner_row, removed]);
+                    expected
+                }
             };
             assert_eq!(
                 crossing, expected,
@@ -29012,6 +29437,22 @@ fn counter_response_verdicts_v1(
     let redirected_unfinished_back: EditFnV1<'_> = &|state| {
         with_history_row_raised_v1(&redirected_unfinished(state), first, redirected_left())
     };
+    // Round 21c (rulings 2054-2063, review of 11fce7756, finding 3): the
+    // last Misdirection's departure alone moved to just after the
+    // Commandeer's, which then leaves with that Misdirection still above it;
+    // no cast marker moves. Undone again.
+    let redirector_late: EditFnV1<'_> = &|state| {
+        let [_, _, misdirection_left] = *redirected_rows().1.last().expect("a Misdirection");
+        with_history_row_moved_v1(state, misdirection_left, redirected_left())
+    };
+    let redirector_late_back: EditFnV1<'_> = &|state| {
+        let [_, _, misdirection_left] = *redirected_rows().1.last().expect("a Misdirection");
+        with_history_row_raised_v1(
+            &redirector_late(state),
+            redirected_left(),
+            misdirection_left,
+        )
+    };
     // Round 19d: Misdirection's cast, its target row and its departure, and
     // the retargeted Sprite's death. Round 20a: and the Bolt's cast.
     let retarget = match removal {
@@ -29140,6 +29581,55 @@ fn counter_response_verdicts_v1(
         &|state| with_history_row_moved_v1(state, retaker_rows()[2], first);
     let retaker_unfinished_back: EditFnV1<'_> =
         &|state| with_history_row_raised_v1(&retaker_unfinished(state), first, retaker_rows()[2]);
+    // Round 21b (rulings 2054-2063, review of 11fce7756, finding 2): the
+    // taken Commandeer's and its taker's rows, with the retarget the taker
+    // wrote; round 21c (finding 3): or the countered Commandeer's and
+    // Counterspell's.
+    let retaken = match removal {
+        R15lRemovalV1::ReturnedSprite(
+            how @ (R18aReturnV1::RecommandeeredKeeping
+            | R18aReturnV1::RecommandeeredRetargeting
+            | R18aReturnV1::CounteredCommandeer),
+        ) => Some(r21b_recommandeer_rows_v1(
+            &game,
+            (how, opponent),
+            [
+                r19d_grave_v1(&game, returner_rows()[0]),
+                (lower, lower_generation),
+            ],
+            [returner_rows()[0], first],
+        )),
+        _ => None,
+    };
+    let retaken_rows = || retaken.expect("the taken Commandeer's rows").0;
+    // The taken Commandeer's departure under the other player, and back.
+    let taken_left_other: EditFnV1<'_> =
+        &|state| flipped_prior_controller_v1(state, retaken_rows()[2]);
+    let taken_left_back: EditFnV1<'_> = &|state| taken_left_other(&taken_left_other(state));
+    // The taker's departure moved to just after the taken Commandeer's,
+    // which then leaves with its taker still above it; no cast marker
+    // moves. Undone again.
+    let taker_late: EditFnV1<'_> =
+        &|state| with_history_row_moved_v1(state, retaken_rows()[5], retaken_rows()[2]);
+    let taker_late_back: EditFnV1<'_> = &|state| {
+        let [_, _, taken_left, _, _, taker_left] = retaken_rows();
+        with_history_row_raised_v1(&taker_late(state), taken_left, taker_left)
+    };
+    let taker_uncast: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, retaken_rows()[3]);
+    // The retarget row and its crime under the taken Commandeer's caster,
+    // its old controller.
+    let retaken_retarget_old: EditFnV1<'_> = &|state| {
+        let retarget = retaken
+            .expect("the taken Commandeer's rows")
+            .1
+            .expect("the taken Commandeer's retarget");
+        let edited = with_history_row_v1(state, retarget, |row| {
+            row["Targeted"]["targeting_controller"] = serde_json::json!(actor);
+        });
+        with_history_row_v1(&edited, retarget + 1, |row| {
+            row["CrimeCommitted"]["player"] = serde_json::json!(actor);
+        })
+    };
     // Round 19c (rulings 1938-1947): the answer's cast and its resolution,
     // and the answered Aura's cleanup departure.
     let answer = match removal {
@@ -29194,6 +29684,9 @@ fn counter_response_verdicts_v1(
     ];
     // Round 20a (rulings 2005-2017): each new edit and its undoing, held.
     let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
+    // Round 21b (rulings 2054-2063): an edit the evidence leaves possible,
+    // held.
+    let mut possible: Vec<GameEditV1<'_>> = Vec::new();
     let other_cast_controller: EditFnV1<'_> = &|state| {
         with_history_row_v1(state, bind, |row| {
             row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
@@ -29414,7 +29907,10 @@ fn counter_response_verdicts_v1(
                     | R18aReturnV1::RedirectedCommandeer
                     | R18aReturnV1::CommandeeredReanimate
                     | R18aReturnV1::CommandeerRetargetedReanimate
-                    | R18aReturnV1::CommandeerTransferredReanimate => {
+                    | R18aReturnV1::CommandeerTransferredReanimate
+                    | R18aReturnV1::RecommandeeredKeeping
+                    | R18aReturnV1::RecommandeeredRetargeting
+                    | R18aReturnV1::CounteredCommandeer => {
                         edits.extend([
                             (
                                 "the returning spell's published cast replaced by an unrelated row",
@@ -29430,13 +29926,15 @@ fn counter_response_verdicts_v1(
                         // the actor's cast; its Commandeer is edited below.
                         // Round 20b: a Redirected Commandeer's too. Round
                         // 20c: and a Commandeered Reanimate. Round 21a: and a
-                        // transferred one.
+                        // transferred one. Round 21b: and the Shallow Grave
+                        // of a retargeting taken Commandeer.
                         if !matches!(
                             how,
                             R18aReturnV1::CommandeeredGrave
                                 | R18aReturnV1::RedirectedCommandeer
                                 | R18aReturnV1::CommandeeredReanimate
                                 | R18aReturnV1::CommandeerTransferredReanimate
+                                | R18aReturnV1::RecommandeeredRetargeting
                         ) {
                             edits.push((
                                 "the returning spell's published cast under the other player",
@@ -29551,6 +30049,14 @@ fn counter_response_verdicts_v1(
                                 (retargets[3].0, final_aim_late_back),
                                 (retargets[4].0, redirected_unfinished_back),
                             ]);
+                            // Round 21c (rulings 2054-2063, review of
+                            // 11fce7756, finding 3): the Commandeer leaves with
+                            // a later response still above it, so it cannot
+                            // have resolved: no control and no retarget.
+                            let late = "the last Misdirection's departure moved after the \
+                                        Commandeer's departure";
+                            edits.push((late, redirector_late));
+                            restorations.push((late, redirector_late_back));
                         }
                         if matches!(
                             how,
@@ -29601,6 +30107,51 @@ fn counter_response_verdicts_v1(
                                 (retakes[3].0, retaker_late_death_back),
                                 (retakes[4].0, retaker_unfinished_back),
                             ]);
+                        }
+                        // Round 21b (rulings 2054-2063, review of 11fce7756,
+                        // finding 2): a taken Commandeer resolves under its
+                        // taker's controller once the taker has left; its own
+                        // caster stays possible, the taker perhaps countered,
+                        // unless a retarget under the new controller shows
+                        // the taking. Round 21c (finding 3): a Commandeer that
+                        // leaves with a later response still above it, the
+                        // countered one, takes nothing, and its departure
+                        // stays its caster's.
+                        if let Some((_, retarget)) = retaken {
+                            let left_other = if how == R18aReturnV1::CounteredCommandeer {
+                                "the countered Commandeer's departure under the remover"
+                            } else {
+                                "the taken Commandeer's departure under its own caster"
+                            };
+                            if how == R18aReturnV1::RecommandeeredKeeping {
+                                possible.push((
+                                    "the taken Commandeer's departure under its own caster, \
+                                     possible with its taker countered",
+                                    taken_left_other,
+                                ));
+                            } else {
+                                edits.push((left_other, taken_left_other));
+                                restorations.push((left_other, taken_left_back));
+                            }
+                            if how != R18aReturnV1::CounteredCommandeer {
+                                let late = "the taker's departure moved after the taken \
+                                            Commandeer's departure";
+                                edits.extend([
+                                    (late, taker_late),
+                                    (
+                                        "the taker's published cast replaced by an unrelated row",
+                                        taker_uncast,
+                                    ),
+                                ]);
+                                restorations.push((late, taker_late_back));
+                            }
+                            if retarget.is_some() {
+                                edits.push((
+                                    "the taken Commandeer's retarget row and its crime under its \
+                                     own caster",
+                                    retaken_retarget_old,
+                                ));
+                            }
                         }
                         // Round 19d: the retarget is Misdirection's own,
                         // completed while the Sprite was in its graveyard.
@@ -29815,6 +30366,17 @@ fn counter_response_verdicts_v1(
             Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
             Err(reason) => {
                 let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    for (row, edit) in possible {
+        let possible_label = format!("{label}: {row}");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &possible_label, &edit(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {possible_label}: not reached: {reason}");
                 println!("{line}");
                 wrong.push(line);
             }
@@ -31117,6 +31679,127 @@ fn flat_v9_round21a_eternal_commandeer_transferred_reanimate_sprite_removes_brai
         "R21a the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, Bolted and \
          returned by the actor's Reanimate that its Commandeer took and retargeted, countered \
          Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, finding
+/// 2, a taker taken, keeping its target): as the round 18b Shallow Grave
+/// game, but the actor Commandeers the opponent's Shallow Grave and the
+/// opponent Commandeers that Commandeer, keeping its target. The actor's
+/// Commandeer then resolves under the opponent, Shallow Grave stays the
+/// opponent's and returns its Sprite, which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21b_eternal_recommandeered_keeping_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RecommandeeredKeeping),
+        ),
+        "R21b the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by its \
+         Shallow Grave after it Commandeered the actor's Commandeer of it, countered Brainstorm, \
+         below the actor's Necromancy",
+    );
+}
+
+/// Round 21b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21b_eternal_recommandeered_keeping_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RecommandeeredKeeping),
+        ),
+        "R21b the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         its Shallow Grave after it Commandeered the actor's Commandeer of it, countered \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 21b (a taker taken, its aim changed): the actor casts Shallow
+/// Grave first and its own Commandeer aimed at its own Brainstorm; the
+/// opponent Commandeers that Commandeer and changes its target to Shallow
+/// Grave, so it resolves under the opponent, who gains control of Shallow
+/// Grave; that returns the opponent's Sprite, which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21b_eternal_recommandeered_retargeting_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RecommandeeredRetargeting),
+        ),
+        "R21b the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by the \
+         actor's Shallow Grave after it Commandeered the actor's Commandeer and aimed it there, \
+         countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 21b: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21b_eternal_recommandeered_retargeting_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::RecommandeeredRetargeting),
+        ),
+        "R21b the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         the actor's Shallow Grave after it Commandeered the actor's Commandeer and aimed it \
+         there, countered Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 21c of PR #1173 (rulings 2054-2063, review of 11fce7756, finding
+/// 3, a countered taker): as the round 21b keeping game, but the opponent
+/// counters the actor's Commandeer with Counterspell; the Commandeer leaves
+/// the stack with Counterspell still above it, and Shallow Grave, still the
+/// opponent's, returns its Sprite, which counters Brainstorm.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21c_eternal_countered_commandeer_sprite_removes_brainstorm_after_sprite_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Sprite,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::CounteredCommandeer),
+        ),
+        "R21c the opponent's Sprite aimed at Dark Ritual, then its own Sprite, returned by its \
+         Shallow Grave after it countered the actor's Commandeer of it, countered Brainstorm, \
+         below the actor's Necromancy",
+    );
+}
+
+/// Round 21c: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round21c_eternal_countered_commandeer_sprite_removes_brainstorm_after_decree_targets_ritual(
+) {
+    r16a_removed_after_target_v1(
+        (
+            R16aCounterV1::Decree,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::CounteredCommandeer),
+        ),
+        "R21c the opponent's cycled Decree aimed at Dark Ritual, then its own Sprite, returned by \
+         its Shallow Grave after it countered the actor's Commandeer of it, countered Brainstorm, \
+         below the actor's Necromancy",
     );
 }
 
