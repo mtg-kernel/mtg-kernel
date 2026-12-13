@@ -40318,6 +40318,155 @@ fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 32 of PR #1173 (rulings 3212-3227, review of 973fa2c76):
+/// `counter`'s outer trigger aimed at the actor's Dark Ritual, then `play`
+/// (`r23_play_v1`) above the opponent's Shallow Grave. Each genuine game
+/// holds; each edit is refused and, undone again, held. Then B21.
+/// - `CounterspellCopiesExchanged` (finding 1): round 29a's game, the
+///   opponent's Commandeer taking the actor's Counterspell, with its crime,
+///   and the actor's Commandeer taking it back, with its own. Refused with
+///   the opponent's Commandeer's publication concealed
+///   (`PublicIdentityV1::Concealed`): affirmative evidence of a face-down
+///   spell, which is no Commandeer and passes no control, so that nothing
+///   explains the actor's crime.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, _) = r9l_game_v1(
+        actor,
+        true,
+        R9lRouteV1::RemovedAfterTarget(
+            counter,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Round23(play)),
+            false,
+        ),
+    );
+    let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    // Whether `identity`'s announcement, the run just before its published
+    // cast at `cast`, names `aim` under `player`, with its crime.
+    let announced_with_crime = |cast: usize,
+                                (identity, player): (crate::ids::StackItemId, PlayerId),
+                                aim: (ObjectId, u32)| {
+        matches!(
+            history.get(cast - 2),
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if (*target, *target_zone_change_count) == aim
+                && *targeting_stack_item == identity
+                && *targeting_controller == player
+        ) && matches!(
+            history.get(cast - 1),
+            Some(CommittedEvent::CrimeCommitted { player: criminal, targeting_stack_item })
+                if *criminal == player && *targeting_stack_item == identity
+        )
+    };
+    // The history row at `at`, as JSON.
+    let saved = |at: usize| serde_json::to_value(history.get(at).expect("a history row")).unwrap();
+    // `state` with each row at its place replaced by its JSON.
+    let rewritten = |state: &GameState, rows: &[(usize, serde_json::Value)]| {
+        rows.iter().fold(state.clone(), |state, (at, value)| {
+            with_history_row_v1(&state, *at, |row| *row = value.clone())
+        })
+    };
+    type OwnedEditV1 = (&'static str, Box<dyn Fn(&GameState) -> GameState>);
+    let mut edits: Vec<OwnedEditV1> = Vec::new();
+    let mut restorations: Vec<OwnedEditV1> = Vec::new();
+    // Each edit that replaces rows by `changes`, undone by their saved JSON.
+    let mut replace = |row: &'static str, changes: Vec<(usize, serde_json::Value)>| {
+        let back: Vec<(usize, serde_json::Value)> =
+            changes.iter().map(|(at, _)| (*at, saved(*at))).collect();
+        let again = changes.clone();
+        edits.push((
+            row,
+            Box::new(move |state: &GameState| rewritten(state, &changes)),
+        ));
+        restorations.push((
+            row,
+            Box::new(move |state: &GameState| rewritten(&rewritten(state, &again), &back)),
+        ));
+    };
+    match play {
+        // Round 32a (finding 1): round 29a's game, the actor's Counterspell
+        // taken by the opponent's Commandeer and taken back by the actor's,
+        // each announced with its crime.
+        R23PlayV1::CounterspellCopiesExchanged => {
+            let (_, counterspell, _, counter_generation) =
+                r13d_cast_v1(&game, actor, "Counterspell");
+            let (taken_cast, _, taken_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+            let (retaken_cast, _, retaken_identity, _) = r13d_cast_v1(&game, actor, "Commandeer");
+            assert!(
+                matches!(
+                    history.get(taken_cast),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                        if matches!(
+                            receipt.public_identity,
+                            crate::cast_identity_v1::PublicIdentityV1::Known { .. }
+                        )
+                ) && taken_cast < retaken_cast
+                    && announced_with_crime(
+                        taken_cast,
+                        (taken_identity, opponent),
+                        (counterspell, counter_generation)
+                    )
+                    && announced_with_crime(
+                        retaken_cast,
+                        (retaken_identity, actor),
+                        (counterspell, counter_generation)
+                    ),
+                "the opponent's Commandeer published with its printing and announced at the \
+                 actor's Counterspell with its crime, then the actor's, with its own"
+            );
+            // Finding 1: the transfer a face-down spell's.
+            let mut concealed = saved(taken_cast);
+            concealed["PublishedCastIdentityV1"]["receipt"]["public_identity"] =
+                serde_json::json!({"Concealed": {"disguised": true}});
+            replace(
+                "the opponent's Commandeer's publication concealed, a face-down spell's",
+                vec![(taken_cast, concealed)],
+            );
+        }
+        _ => unreachable!(
+            "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1, \
+             r27_verdicts_v1, r28_verdicts_v1, r29_verdicts_v1, r30_verdicts_v1 or \
+             r31_verdicts_v1"
+        ),
+    }
+    let borrowed: Vec<GameEditV1<'_>> = edits
+        .iter()
+        .map(|(row, edit)| {
+            let edit: &dyn Fn(&GameState) -> GameState = edit.as_ref();
+            (*row, edit)
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(&mut wrong, label, &finished, &borrowed);
+    for (row, restore) in &restorations {
+        let restored_label = format!("{label}: {row} and back");
+        match &finished {
+            Ok(done) => verdict_v1(&mut wrong, &restored_label, &restore(done), false),
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 23b of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
 /// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
 /// then `R23PlayV1::KeptCountered` (`r23_verdicts_v1`).
@@ -41417,6 +41566,38 @@ fn flat_v9_round31bc_eternal_misdirected_counterspell_retarget_after_decree_targ
         R23PlayV1::CounterspellMisdirected,
         "R31b,c the opponent's cycled Decree aimed at Dark Ritual, then its Counterspell at the \
          Ritual changed by its Misdirection to its second Ritual, which it counters",
+    );
+}
+
+/// Round 32a-d of PR #1173 (rulings 3212-3227, review of 973fa2c76,
+/// findings 1 to 4): the opponent's Spellstutter Sprite aimed at the actor's
+/// Dark Ritual, then `R23PlayV1::CounterspellCopiesExchanged`
+/// (`r32_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round32_eternal_lutri_copies_and_transfers_bound_after_sprite_targets_ritual() {
+    r32_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::CounterspellCopiesExchanged,
+        "R32 the opponent's Sprite aimed at Dark Ritual, then the actor's Counterspell copied by \
+         its Lutri, taken and taken back, copied again, the second copy countering the first",
+    );
+}
+
+/// Round 32a-d: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round32_eternal_lutri_copies_and_transfers_bound_after_decree_targets_ritual() {
+    r32_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::CounterspellCopiesExchanged,
+        "R32 the opponent's cycled Decree aimed at Dark Ritual, then the actor's Counterspell \
+         copied by its Lutri, taken and taken back, copied again, the second copy countering the \
+         first",
     );
 }
 
