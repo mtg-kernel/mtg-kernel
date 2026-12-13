@@ -5990,9 +5990,9 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// graveyard target writes no `Targeted` row, so the target is unrecorded;
 /// the resolution is shown instead. The card is in that graveyard
 /// incarnation from the cast to the entry (no move between) or, round 19d
-/// of PR #1173 (rulings 1938-1947), from the latest completed Misdirection
+/// of PR #1173 (rulings 1938-1947), from the last completed Misdirection
 /// (round 21a, rulings 2054-2063: or Commandeer) aimed at the spell
-/// (`retargeted_to_v1`), and the spell on the stack at
+/// (`aimed_under_v1`), and the spell on the stack at
 /// its cast generation at the entry. The spell's own next
 /// move off the stack ends that resolution. Flashback and replacement
 /// effects can send the spell to exile instead of the graveyard. Between
@@ -6010,7 +6010,10 @@ fn return_interval_crossed_v1(event: Option<&CommittedEvent>) -> bool {
 /// resolved, under its controller as its own departure records it), and
 /// returned. A spell merely waiting on the stack
 /// (another resolution first), a fizzle (no loss) or an unrelated loss
-/// shows nothing, and the entry row's own controller stands.
+/// shows nothing, and the entry row's own controller stands. Round 22c of
+/// PR #1173 (rulings 2190-2199, review of 51c712437, finding 3): the card's
+/// targeting and that player come from one possible history
+/// (`aimed_under_v1`): a Commandeer that chose the card took the spell first.
 ///
 /// `ReanimateV1` loses life only for a positive value (rulings 1426-1436),
 /// so a card of mana value zero leaves no loss to show the resolution. Its
@@ -6035,11 +6038,12 @@ fn spell_resolved_return_v1(
 ) -> Option<PlayerId> {
     let history = &state.engine.event_history;
     // Round 19d of PR #1173 (rulings 1938-1947): or in that incarnation when
-    // a completed Misdirection chose it as the new target
-    // (`retargeted_to_v1`). Round 20b: none when that is contradicted.
-    // Round 21a (rulings 2054-2063): or a completed Commandeer.
-    if (zone_and_zcc_at(state, card.0, cast_at) != Some((Zone::Graveyard, card.1))
-        && !retargeted_to_v1(state, (cast_at, receipt), card, entry)?)
+    // a completed Misdirection chose it as the new target. Round 20b: none
+    // when that is contradicted. Round 21a (rulings 2054-2063): or a
+    // completed Commandeer. Round 22c (rulings 2190-2199): in a possible
+    // history, bound below to the player it leaves under (`aimed_under_v1`).
+    let aimed_under = aimed_under_v1(state, (cast_at, receipt), card, entry)?;
+    if aimed_under.is_empty()
         || zone_and_zcc_before(state, receipt.spell, entry)
             != Some((Zone::Stack, receipt.stack_zone_change_count))
     {
@@ -6066,6 +6070,11 @@ fn spell_resolved_return_v1(
     // under loses the life. Round 20c (rulings 2005-2017): as its departure
     // records it (`resolved_under_v1`).
     let loser = resolved_under_v1(state, (cast_at, receipt), entry, resolved)?;
+    // Round 22c (rulings 2190-2199, review of 51c712437, finding 3): the
+    // card its target in a history that leaves it under that player.
+    if !aimed_under.contains(&loser) {
+        return None;
+    }
     let losses: Vec<(usize, i32)> = (entry + 1..resolved)
         .filter_map(|i| match history.get(i) {
             Some(CommittedEvent::LifeLoss { player, amount }) if *player == loser => {
@@ -9978,33 +9987,44 @@ fn resolved_under_v1(
         .then_some(*controller_before)
 }
 
-/// Whether the latest Misdirection or Commandeer aimed at the spell of the
-/// published cast `receipt` (at `cast_at`) that could have resolved before
-/// its return at the row `entry` changed its target while `card`, that
-/// graveyard incarnation, was in its graveyard (round 19d of PR #1173,
+/// Round 22c of PR #1173 (rulings 2190-2199, review of 51c712437, finding
+/// 3): the players under whom the spell of the published cast `receipt` (at
+/// `cast_at`) may stand before its return at the row `entry`, each in a
+/// possible history in which `card`, that graveyard incarnation, is its
+/// target (`spell_takers_v1`, `SpellTakersV1::outcomes`). In each history
+/// the target is its cast's, with the card in that incarnation at the cast,
+/// or the choice of the last Misdirection or Commandeer aimed at it that
+/// resolved there, with the card in that incarnation just before that
+/// spell's move off the stack, when it chose (round 19d of PR #1173,
 /// rulings 1938-1947, review of 80d283b77, finding 3;
 /// `eternal_cards_v1::e3`, `engine::retarget_spell_targets_v1`; round 21a,
 /// rulings 2054-2063, review of 11fce7756, finding 1: a Commandeer offers
 /// the taken spell's targets again as it resolves, its control changed or
-/// not, `eternal_vintage_e7b_v1::stage_retarget_slot`): read from positive
-/// evidence only (`spell_takers_v1`), with the card in that incarnation just
-/// before that spell's move off the stack, when it chose the new target.
-/// That new graveyard target writes no `Targeted` row, so it is not read;
-/// the caller's resolution (the return, its identifying loss and the
-/// spell's departure) shows it. One aimed elsewhere as it left, unfinished,
-/// removed with a later spell still above it (round 21c, finding 3), or
-/// completed before the card reached its graveyard shows nothing. None when
-/// the takers' rows contradict the history (round 20b, rulings 2005-2017).
-fn retargeted_to_v1(
+/// not, `eternal_vintage_e7b_v1::stage_retarget_slot`). The target and the
+/// controller come from one history: a Commandeer that chose took the spell
+/// for its controller first, and one countered did neither. A new graveyard
+/// target writes no `Targeted` row, so it is not read; the caller's
+/// resolution (the return, its identifying loss and the spell's departure)
+/// shows it. None when the takers' rows contradict the history (round 20b,
+/// rulings 2005-2017).
+fn aimed_under_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
     card: (ObjectId, u32),
     entry: usize,
-) -> Option<bool> {
+) -> Option<Vec<PlayerId>> {
     let takers = spell_takers_v1(state, (cast_at, receipt), entry)?;
-    Some(takers.retargeters.iter().max().is_some_and(|&left| {
-        zone_and_zcc_before(state, card.0, left) == Some((Zone::Graveyard, card.1))
-    }))
+    let mut players = Vec::new();
+    for (player, chosen) in takers.outcomes {
+        let incarnation = match chosen {
+            None => zone_and_zcc_at(state, card.0, cast_at),
+            Some(left) => zone_and_zcc_before(state, card.0, left),
+        };
+        if incarnation == Some((Zone::Graveyard, card.1)) && !players.contains(&player) {
+            players.push(player);
+        }
+    }
+    Some(players)
 }
 
 /// What the Commandeers and Misdirections read by `spell_takers_v1` show
@@ -10012,8 +10032,11 @@ fn retargeted_to_v1(
 struct SpellTakersV1 {
     /// The players who may control it at the window's end, its caster first.
     controllers: Vec<PlayerId>,
-    /// The departures of its possible retargeters, in history order.
-    retargeters: Vec<usize>,
+    /// Round 22c (rulings 2190-2199, review of 51c712437, finding 3): its
+    /// possible histories, each its controller at the window's end with the
+    /// departure of the taker whose resolution last chose its target, or
+    /// None for its cast's own. Their controllers are `controllers`.
+    outcomes: Vec<(PlayerId, Option<usize>)>,
 }
 
 /// One spell `spell_takers_v1` reads: the aimed spell, or a Commandeer or a
@@ -10087,7 +10110,14 @@ struct TakenSpellV1 {
 ///   aim's possible controllers and removes none, since it may still have
 ///   been countered (ruling 2057). A taker aimed at the aimed spell that
 ///   could have resolved is a possible retargeter of it. Its aim is read at
-///   that spell's stack incarnation (round 21d).
+///   that spell's stack incarnation (round 21d). Round 22c (rulings
+///   2190-2199, review of 51c712437, finding 3): the aimed spell's possible
+///   histories carry its controller and its target's chooser together, one
+///   pass, no recursion. Such a taker either was countered, the history
+///   unchanged, or resolved: a Commandeer first takes the spell for its
+///   controller, then keeps the target or chooses one; a Misdirection
+///   chooses one. An earlier choice followed by a countered taker stays
+///   possible.
 /// - Round 22a of PR #1173 (rulings 2190-2199, review of 51c712437,
 ///   finding 1): a spell above leaves by its own kind of row. A physical
 ///   spell moves; a Prepare copy, a virtual spell cast from exile, leaves
@@ -10107,8 +10137,8 @@ struct TakenSpellV1 {
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
-/// `before` and its possible retargeters' departures. The aimed spell's own
-/// rows are not read. Shared by `resolved_under_v1` and `retargeted_to_v1`.
+/// `before` and its possible histories. The aimed spell's own rows are not
+/// read. Shared by `resolved_under_v1` and `aimed_under_v1`.
 fn spell_takers_v1(
     state: &GameState,
     (cast_at, receipt): (usize, &crate::cast_identity_v1::ReceiptV1),
@@ -10306,7 +10336,9 @@ fn spell_takers_v1(
     fn start_of(spell: &TakenSpellV1) -> usize {
         spell.cast + if spell.copy { 1 } else { 2 }
     }
-    let mut retargeters = Vec::new();
+    // Round 22c: the aimed spell's possible histories, at first its caster
+    // and its cast's own target.
+    let mut outcomes: Vec<(PlayerId, Option<usize>)> = vec![(receipt.controller, None)];
     let mut i = cast_at + 2;
     while i < before {
         let row = history.get(i)?;
@@ -10555,14 +10587,36 @@ fn spell_takers_v1(
                 });
                 if let Some(y) = aimed {
                     if takes {
-                        for resolver in resolvers {
+                        for &resolver in &resolvers {
                             if !spells[y].controllers.contains(&resolver) {
                                 spells[y].controllers.push(resolver);
                             }
                         }
                     }
                     if y == 0 {
-                        retargeters.push(i);
+                        // Round 22c (rulings 2190-2199, review of 51c712437,
+                        // finding 3): each history goes on unchanged (this
+                        // taker countered), or with it resolved: a
+                        // Commandeer first takes the spell for its
+                        // controller, then keeps its target or chooses one;
+                        // a Misdirection chooses one.
+                        let mut grown = outcomes.clone();
+                        for &(player, chosen) in &outcomes {
+                            let resolved: Vec<(PlayerId, Option<usize>)> = if takes {
+                                resolvers
+                                    .iter()
+                                    .flat_map(|&resolver| [(resolver, chosen), (resolver, Some(i))])
+                                    .collect()
+                            } else {
+                                vec![(player, Some(i))]
+                            };
+                            for outcome in resolved {
+                                if !grown.contains(&outcome) {
+                                    grown.push(outcome);
+                                }
+                            }
+                        }
+                        outcomes = grown;
                     }
                 }
             }
@@ -10577,7 +10631,7 @@ fn spell_takers_v1(
     }
     Some(SpellTakersV1 {
         controllers: spells.swap_remove(0).controllers,
-        retargeters,
+        outcomes,
     })
 }
 
