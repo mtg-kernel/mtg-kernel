@@ -45127,12 +45127,26 @@ enum WoodlandModelV1 {
 /// Woodland ends the old attachment. Only a fresh Aegis form could equip
 /// and offer this particular exiled card to the host.
 fn woodland_equipment_v1(when: WoodlandModelV1) {
+    woodland_equipment_with_other_model_v1(when, false);
+}
+
+fn woodland_equipment_with_other_model_v1(when: WoodlandModelV1, opposing: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, full) = earlier_full_golem_copy_v1(&mut game);
     let ballista = ballista_for_response_v1(&mut game);
     let (aegis, exiled) = aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
     let woodland = put(&mut game, actor, "Shifting Woodland", Zone::Battlefield);
+    if opposing {
+        let other = put(
+            &mut game,
+            actor.opponent(),
+            "Assimilation Aegis",
+            Zone::Graveyard,
+        );
+        assert_eq!(game.objects.get(other).owner, actor.opponent());
+        assert_eq!(game.objects.get(aegis).controller, actor);
+    }
     let model = match when {
         WoodlandModelV1::Missing => None,
         WoodlandModelV1::InGraveyard => {
@@ -45211,6 +45225,21 @@ fn flat_v9_round19ba_eternal_an_aegis_after_the_aim_cannot_supply_woodland() {
 #[test]
 fn flat_v9_round19ba_eternal_woodland_with_no_graveyard_aegis_cannot_equip() {
     woodland_equipment_v1(WoodlandModelV1::Missing);
+}
+
+#[test]
+fn flat_v9_round19bl_eternal_woodland_cannot_copy_an_opposing_graveyard_aegis() {
+    woodland_equipment_with_other_model_v1(WoodlandModelV1::Missing, true);
+}
+
+#[test]
+fn flat_v9_round19bl_eternal_woodland_needs_its_own_model_before_equip() {
+    woodland_equipment_with_other_model_v1(WoodlandModelV1::AfterAim, true);
+}
+
+#[test]
+fn flat_v9_round19bl_eternal_woodland_can_copy_its_own_model_with_both_present() {
+    woodland_equipment_with_other_model_v1(WoodlandModelV1::InGraveyard, true);
 }
 
 #[test]
