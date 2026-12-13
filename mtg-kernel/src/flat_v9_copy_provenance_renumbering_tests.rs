@@ -35715,6 +35715,13 @@ fn r37_copied_counter_verdicts_v1(label: &str) {
         &|state: &GameState| with_history_row_moved_v1(state, made, entered);
     let early_copy_back: EditFnV1<'_> =
         &|state: &GameState| with_history_row_moved_v1(&early_copy(state), entered, made);
+    // Physical casts can announce targets before publication. The copy
+    // writer records creation before announcing the copy's targets.
+    let early_aim: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(state, copy_aimed, made);
+    let early_aim_back: EditFnV1<'_> =
+        &|state: &GameState| with_history_row_moved_v1(&early_aim(state), made, copy_aimed);
+    let order_label = "the copy's target moved before its creation";
     let gone_label = "the copy's cessation moved before Dark Ritual's departure";
     let late_label = "the copy's cessation moved after the Image's entry";
     let aim_label = "the copy's target row naming the original Counterspell";
@@ -35729,6 +35736,7 @@ fn r37_copied_counter_verdicts_v1(label: &str) {
             (late_label, late_end),
             (aim_label, other_aim),
             (below_label, early_copy),
+            (order_label, early_aim),
         ],
     );
     for (row, restore) in [
@@ -35736,6 +35744,7 @@ fn r37_copied_counter_verdicts_v1(label: &str) {
         (late_label, late_end_back),
         (aim_label, other_aim_back),
         (below_label, early_copy_back),
+        (order_label, early_aim_back),
     ] {
         let restored_label = format!("{label}: {row} and back");
         match &finished {
