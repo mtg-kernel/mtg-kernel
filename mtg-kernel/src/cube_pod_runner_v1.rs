@@ -3905,6 +3905,44 @@ pub fn validate_pod_record_json(json_text: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod json_parser_tests {
+    use super::{JsonParser, OrderedJson};
+
+    #[test]
+    fn decodes_mixed_unicode_and_escapes() {
+        let input = r#""Aé水🦀\"\\\n\u03bb\uD83D\uDE80終""#;
+        assert_eq!(
+            JsonParser::new(input).parse_root(),
+            Ok(OrderedJson::Str("Aé水🦀\"\\\nλ🚀終".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preserves_string_errors_and_byte_offsets() {
+        for (input, expected) in [
+            (r#""é\q""#, r"invalid escape '\q' at offset 5"),
+            (r#""é\u12x4""#, r"invalid hex escape \u12x4 at offset 5"),
+            (r#""é\u123é""#, "invalid UTF-8 in unicode escape"),
+            (r#""é\uD800""#, "unpaired high surrogate in string"),
+            (r#""é\uD800\u0041""#, "invalid low surrogate in string"),
+            (r#""é\uDC00""#, "invalid unicode scalar"),
+            ("\"水\n\"", "unescaped control character at offset 4"),
+            ("\"é\\", "truncated string escape"),
+            (r#""é\u12"#, "truncated unicode escape at offset 5"),
+            ("\"é", "unterminated JSON string"),
+            (r#"{"é":0,"\u00e9":1}"#, r#"duplicate JSON key "é""#),
+            (r#""🦀" x"#, "trailing bytes at offset 7"),
+        ] {
+            assert_eq!(
+                JsonParser::new(input).parse_root().unwrap_err(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod league_draw_tests {
     #[test]
     fn draws_snapshots_in_ascending_chair_order() {
