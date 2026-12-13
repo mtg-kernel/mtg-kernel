@@ -2064,7 +2064,7 @@ fn printed_ability(card_def: u16) -> RetainedAbilityV1 {
 }
 
 /// The ability `record`'s copy keeps.
-fn kept_ability(record: &CopyRecordV1) -> RetainedAbilityV1 {
+pub(crate) fn kept_ability(record: &CopyRecordV1) -> RetainedAbilityV1 {
     record
         .retained_v1
         .unwrap_or_else(|| printed_ability(record.card_def))

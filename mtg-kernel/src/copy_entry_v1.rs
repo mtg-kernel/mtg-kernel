@@ -2879,6 +2879,33 @@ fn expired_woodland_form_v1(
     woodland_form_possible_v1(state, host, copied, face, since.max(turn_start), at)
 }
 
+/// A Woodland copy lives through the end step. Before cleanup only a
+/// lasting renewal on this incarnation can retire its pending expiry.
+fn woodland_lifetime_matches_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::eternal_legacy_e7a_v1::{kept_ability, RetainedAbilityV1};
+    if !crate::state::battlefield_incarnation_holds(state, host)
+        || has_upkeep_between(state, at + 1, state.engine.event_history.len())
+        || matches!(
+            state.step,
+            crate::state::Step::Cleanup | crate::state::Step::Untap
+        )
+    {
+        return true;
+    }
+    let Some(et) = state.eternal_v1.as_ref() else {
+        return false;
+    };
+    let Some(record) = et.e7a.copies.iter().find(|record| record.host == host) else {
+        return false;
+    };
+    et.c5c.woodland_copies.contains(&host)
+        || match kept_ability(record) {
+            RetainedAbilityV1::ThespiansStage => et.e7a.stage_hosts.contains(&host),
+            RetainedAbilityV1::Curie => link_had_name(state, host, "Curie, Emergent Intelligence"),
+            RetainedAbilityV1::NoAbility => false,
+        }
+}
+
 /// The latest Saheeli form can activate Woodland. A receiver keeps the
 /// resulting front face (or a subsequent transform) even after both
 /// temporary copies and the donor itself have gone.
@@ -2935,22 +2962,8 @@ fn woodland_over_saheeli_v1(
         {
             return false;
         }
-        if crate::state::battlefield_incarnation_holds(state, host)
-            && !has_cleanup_boundary_after(state, applied)
-        {
-            if !crate::eternal_legacy_e7a_v1::active_copy(state, host.object) {
-                return false;
-            }
-            // Only a lasting Stage or Curie renewal can retire the
-            // Woodland expiration while this incarnation remains.
-            if !state.eternal_v1.as_ref().is_some_and(|et| {
-                et.c5c.woodland_copies.contains(&host) || et.e7a.stage_hosts.contains(&host)
-            }) && !link_had_name(state, host, "Curie, Emergent Intelligence")
-            {
-                return false;
-            }
-        }
-        return woodland_form_possible_v1(state, host, copied, face, applied + 1, at);
+        return woodland_lifetime_matches_v1(state, host, applied)
+            && woodland_form_possible_v1(state, host, copied, face, applied + 1, at);
     }
     false
 }
