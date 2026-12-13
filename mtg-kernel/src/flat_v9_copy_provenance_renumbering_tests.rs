@@ -16983,6 +16983,8 @@ enum CreatureAnswerV1 {
     Sage,
     RitualOverSage,
     RitualOverMastermind,
+    RitualOverTrigger(bool),
+    Etali,
 }
 
 /// Also accept a real earlier combat. Install the remaining fixture cards
@@ -22363,6 +22365,153 @@ fn flat_v9_round26f_eternal_ritual_above_waiting_mastermind() {
     creature_response_order_v1(false);
 }
 
+/// A response above the cast trigger must already have left at creation.
+/// Etali's other free cast instead waits below the deferred trigger.
+fn sage_trigger_order_v1(order: CreatureAnswerV1) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let etali = matches!(order, CreatureAnswerV1::Etali);
+    let (game, delivery) = if etali {
+        let mut state = ready_state_for(actor);
+        put(&mut state, actor, "Sage of the Skies", Zone::Library);
+        put(&mut state, opponent, "Cabal Ritual", Zone::Library);
+        for seat in SEATS {
+            for _ in 0..8 {
+                put(&mut state, seat, "Forest", Zone::Library);
+            }
+        }
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+        (state, R14aSpriteV1::VialNecromancy(false))
+    } else {
+        (ready_v1(actor), R14aSpriteV1::AnsweredNecromancy(false))
+    };
+    let (settled, _) = r9l_game_from_v1(
+        game,
+        actor,
+        true,
+        R9lRouteV1::SpriteDelivered(delivery),
+        |state| {
+            if etali {
+                let vial = state.players[actor.index()]
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .find(|&id| state.objects.get(id).name == "Aether Vial")
+                    .unwrap();
+                state.objects.get_mut(vial).counters.charge = 7;
+            }
+        },
+        |_| {},
+        order,
+    );
+    let game = settled.expect("the Image returned after Sage");
+    let history = &game.engine.event_history;
+    let (cast, sage, ..) = r13d_cast_v1(&game, actor, "Sage of the Skies");
+    let (later, spell, ..) = if etali {
+        r13d_cast_v1(&game, actor, "Cabal Ritual")
+    } else {
+        r13d_cast_v1(&game, opponent, "Dark Ritual")
+    };
+    let (made, copy, identity) = (cast + 1..history.len())
+        .find_map(|i| match history.get(i) {
+            Some(CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                origin,
+                stack_item_id,
+            }) if origin.parent == sage => Some((i, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("a copy made by Sage's trigger");
+    let original = r9e_moves_v1(&game, sage, cast + 1..history.len())[0];
+    let left = r9e_moves_v1(&game, spell, later + 1..history.len())[0];
+    assert!(cast < later && later < made && made < original);
+    assert!(matches!(
+        history.get(left),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            ..
+        })
+    ));
+    let countered = matches!(order, CreatureAnswerV1::RitualOverTrigger(true));
+    let ended = if countered {
+        (made + 1..original)
+            .find(|&i| {
+                matches!(history.get(i),
+            Some(CommittedEvent::SpellCopyCeasedV1 { copy: gone, stack_item_id })
+                if *gone == copy && *stack_item_id == identity)
+            })
+            .expect("countered copy")
+    } else {
+        let entry = r9e_moves_v1(&game, copy, made + 1..original)[0];
+        assert!(matches!(
+            history.get(entry),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            })
+        ));
+        entry
+    };
+    if etali {
+        assert_eq!(game.objects.get(spell).owner, opponent);
+        for at in [cast, later] {
+            assert!(
+                matches!(history.get(at), Some(CommittedEvent::PublishedCastIdentityV1 {
+                receipt
+            }) if receipt.origin_zone == Zone::Exile && receipt.controller == actor)
+            );
+        }
+        assert!(ended < left && left < original);
+    } else {
+        assert!(later < left && left < made);
+    }
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let label = format!("R26g Etali {etali}, countered {countered}");
+    let mut wrong = Vec::new();
+    if etali {
+        finished_verdicts_v1(&mut wrong, &label, &finished, &[]);
+    } else {
+        let over_trigger = |s: &GameState| with_history_row_moved_v1(s, left, made);
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            &finished,
+            &[("exit after creation", &over_trigger)],
+        );
+        if let Ok(genuine) = &finished {
+            if !countered {
+                let across = with_history_row_moved_v1(genuine, left, ended);
+                verdict_v1(&mut wrong, "exit after entry", &across, true);
+            }
+            let restored = with_history_row_moved_v1(&over_trigger(genuine), made, left);
+            verdict_v1(&mut wrong, &format!("{label}: restored"), &restored, false);
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &label, actor, &finished);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round26g_eternal_ritual_above_sage_trigger() {
+    sage_trigger_order_v1(CreatureAnswerV1::RitualOverTrigger(false));
+}
+
+#[test]
+fn flat_v9_round26g_eternal_ritual_above_trigger_for_countered_sage_copy() {
+    sage_trigger_order_v1(CreatureAnswerV1::RitualOverTrigger(true));
+}
+
+#[test]
+fn flat_v9_round26g_eternal_etali_casts_twice_before_sage_trigger() {
+    sage_trigger_order_v1(CreatureAnswerV1::Etali);
+}
+
 /// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
 /// `waiting` holding and `spell` on the stack, `player` casts Spellstutter
 /// Sprite; once it enters, its trigger targets `spell` and counters it.
@@ -22637,9 +22786,15 @@ fn sprite_delivered_v1(
         );
         let sage_response = matches!(
             answer_order,
-            CreatureAnswerV1::Sage | CreatureAnswerV1::RitualOverSage
+            CreatureAnswerV1::Sage
+                | CreatureAnswerV1::RitualOverSage
+                | CreatureAnswerV1::RitualOverTrigger(_)
         );
-        let answer = if sage_response {
+        let etali = matches!(answer_order, CreatureAnswerV1::Etali);
+        let answer = if etali {
+            assert_eq!(delivery, R14aSpriteV1::VialNecromancy(false));
+            "Etali, Primal Conqueror"
+        } else if sage_response {
             assert_eq!(delivery, R14aSpriteV1::AnsweredNecromancy(false));
             put(game, responder, "Aluren", Zone::Battlefield);
             "Sage of the Skies"
@@ -22649,7 +22804,7 @@ fn sprite_delivered_v1(
         let card = put(game, responder, answer, Zone::Hand);
         // Round 17a: Goblin Welder at one charge counter.
         let charge = match delivery {
-            R14aSpriteV1::VialNecromancy(_) => Some(2),
+            R14aSpriteV1::VialNecromancy(_) => Some(if etali { 7 } else { 2 }),
             R14aSpriteV1::WelderNecromancy(_) => Some(1),
             _ => None,
         };
@@ -22671,11 +22826,24 @@ fn sprite_delivered_v1(
                             item.source == aura && item.targets == [Target::Object(sprite)]
                         })
                 },
-                |_, decision| match decision {
+                |state, decision| match decision {
                     Decision::ChooseEffectTargets { legal_targets, .. }
                         if legal_targets.contains(&Target::Object(card)) =>
                     {
                         Some(Action::ChooseEffectTarget(Target::Object(card)))
+                    }
+                    Decision::ChooseEffectTargets {
+                        source,
+                        legal_targets,
+                        ..
+                    } if etali && *source == card => {
+                        ["Sage of the Skies", "Cabal Ritual"]
+                            .into_iter()
+                            .find_map(|name| {
+                                legal_targets.iter().copied().find(|target| matches!(target,
+                                Target::Object(id) if state.objects.get(*id).name == name
+                            )).map(Action::ChooseEffectTarget)
+                            })
                     }
                     _ => None,
                 },
@@ -22714,6 +22882,45 @@ fn sprite_delivered_v1(
                 let response = put(game, player, "Dark Ritual", Zone::Hand);
                 add_mana_v1(game, player, &[(ManaColor::B, 1)]);
                 cast_v1(game, response, &[]);
+            }
+            if let CreatureAnswerV1::RitualOverTrigger(counter_copy) = answer_order {
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision,
+                            Decision::CastSpellOrPass { player: who, .. } if *who == player
+                        ) && state.stack.last().is_some_and(|item| {
+                            item.kind == crate::state::StackItemKind::TriggeredAbility
+                                && item.source == card
+                        })
+                    },
+                    |_, _| None,
+                );
+                let response = put(game, player, "Dark Ritual", Zone::Hand);
+                add_mana_v1(game, player, &[(ManaColor::B, 1)]);
+                cast_v1(game, response, &[]);
+                if counter_copy {
+                    run_until_v1(
+                        game,
+                        |state, decision| {
+                            matches!(decision,
+                                Decision::CastSpellOrPass { player: who, .. } if *who == player
+                            ) && state.stack.last().is_some_and(|item| {
+                                item.kind == crate::state::StackItemKind::Spell
+                                    && state
+                                        .objects
+                                        .get(item.source)
+                                        .spell_copy_origin
+                                        .is_some_and(|origin| origin.parent == card)
+                            })
+                        },
+                        |_, _| None,
+                    );
+                    let copy = game.stack.last().unwrap().source;
+                    let counter = put(game, player, "Counterspell", Zone::Hand);
+                    add_mana_v1(game, player, &[(ManaColor::U, 2)]);
+                    cast_v1(game, counter, &[Target::Object(copy)]);
+                }
             }
         }
     }
