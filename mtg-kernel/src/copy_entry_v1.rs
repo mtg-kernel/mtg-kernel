@@ -2946,20 +2946,76 @@ fn spell_copy_outstanding_v1(state: &GameState, q: usize, at: usize) -> bool {
     }
 }
 
+/// For a cast or copy creation, whether that exact spell is still
+/// waiting just before the given event. Other rows give no constraint.
+fn spell_waiting_v1(state: &GameState, position: usize, at: usize) -> Option<bool> {
+    match state.engine.event_history.get(position)? {
+        CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(stack_incarnation_live_v1(
+            state,
+            (receipt.spell, receipt.stack_zone_change_count),
+            at,
+        )),
+        CommittedEvent::SpellCopyCreatedV1 { .. } => {
+            Some(spell_copy_outstanding_v1(state, position, at))
+        }
+        _ => None,
+    }
+}
+
 /// A resolving response or exile trigger cannot still have a later spell
 /// above it. Prepare can leave a stack marker after cessation. A copy can
 /// outlive the original spell or enter the battlefield as a token.
 fn later_spell_outstanding_v1(state: &GameState, after: usize, at: usize) -> bool {
-    let history = &state.engine.event_history;
-    (after + 1..at).any(|position| match history.get(position) {
-        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
-            stack_incarnation_live_v1(state, (receipt.spell, receipt.stack_zone_change_count), at)
+    (after + 1..at).any(|position| spell_waiting_v1(state, position, at) == Some(true))
+}
+
+/// Aegis chooses its target as the entry trigger goes on the stack.
+/// A later ability can target the same creature, so keep every possible
+/// aim between the last spell below the trigger and the first above it.
+fn aegis_entry_aim_v1(
+    state: &GameState,
+    source: ObjectLinkV4,
+    creature: ObjectLinkV4,
+    exile: usize,
+) -> bool {
+    // The caller has already established this incarnation at exile.
+    let prior = &state.engine.event_history[..exile];
+    let Some((entered, from_stack)) =
+        prior
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, row)| match row {
+                CommittedEvent::ZoneChange {
+                    object,
+                    from,
+                    to: Zone::Battlefield,
+                    ..
+                } if *object == source.object => Some((at, *from == Zone::Stack)),
+                CommittedEvent::CreateToken { object, .. } if *object == source.object => {
+                    Some((at, false))
+                }
+                _ => None,
+            })
+    else {
+        return false;
+    };
+    let mut start = entered + 1;
+    let mut end = exile;
+    for (at, row) in prior.iter().enumerate().skip(start) {
+        if is_step_boundary(row) || matches!(row, CommittedEvent::DeclaredAttacker { .. }) {
+            return false;
         }
-        Some(CommittedEvent::SpellCopyCreatedV1 { .. }) => {
-            spell_copy_outstanding_v1(state, position, at)
+        match spell_waiting_v1(state, at, exile) {
+            // Bargain can return the Equipment during payment, before
+            // publication. A resolving parent can also cast a child.
+            Some(true) if from_stack || at >= end => return false,
+            Some(true) => start = at + 1,
+            Some(false) => end = end.min(at),
+            None => {}
         }
-        _ => false,
-    })
+    }
+    aegis_target_in_v1(state, &prior[start..end], creature).is_some()
 }
 
 /// An old capture may have outlived its equipment. A form still saved
@@ -3093,15 +3149,10 @@ fn aegis_borrow_at_v1(
                 matches!(event, CommittedEvent::LinkedExileDepartureV1 { exiled, .. }
                     if exiled.object == *object && exiled.zone_change_count == generation)
             });
-        let chosen = aegis_target_in_v1(
-            state,
-            &history[..i],
-            ObjectLinkV4 {
-                object: *object,
-                zone_change_count: prior,
-            },
-        )
-        .filter(|&targeted| !later_spell_outstanding_v1(state, targeted, i));
+        let victim = ObjectLinkV4 {
+            object: *object,
+            zone_change_count: prior,
+        };
         // The exiled card must still be available for the attachment
         // trigger. Karn can take it to hand without ending the borrow.
         let start = i + 1;
@@ -3161,7 +3212,8 @@ fn aegis_borrow_at_v1(
                     }
                 }
                 if banishing.is_none() {
-                    let targeted = *from == Zone::Battlefield && chosen.is_some_and(present);
+                    let targeted =
+                        *from == Zone::Battlefield && aegis_entry_aim_v1(state, link, victim, i);
                     if !targeted && !previous_exile_ability_v1(state, link, *from) {
                         return false;
                     }
