@@ -8087,6 +8087,15 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
 /// (rulings 2365-2376, review of bc55c9bc2, findings 5 and 6): read for a
 /// departure aimed at an unread target (`spell_takers_v1`), which adds a
 /// possible controller only when such a spell could have resolved.
+///
+/// Round 32a (rulings 3212-3227, review of 973fa2c76, finding 1): a
+/// concealed publication (`PublicIdentityV1::Concealed`) is affirmative
+/// evidence, not absent evidence: it is published exactly when the cast
+/// spell is face down (`cast_identity_v1::publish`), and a face-down spell
+/// is no Commandeer, which has no face-down cast, so it takes nothing. Only
+/// a missing object or a publication that fails its check leaves the
+/// printing unread, as round 31a reads a retarget's writer
+/// (`uncollected_writer_exit_v1`).
 fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at: usize) -> bool {
     let commandeer = card_id_by_name("Commandeer");
     state
@@ -8101,17 +8110,20 @@ fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at
             CommittedEvent::PublishedCastIdentityV1 { receipt }
                 if receipt.stack_item_id == identity =>
             {
-                state
+                let printing = state
                     .objects
                     .try_get(receipt.spell)
+                    .ok_or(())
                     .and_then(|card| {
                         crate::cast_identity_v1::checked_printing(
                             state, position, receipt, card.owner,
                         )
-                        .ok()
-                        .flatten()
-                    })
-                    .is_none_or(|printing| Some(printing) == commandeer)
+                    });
+                match printing {
+                    Ok(Some(printing)) => Some(printing) == commandeer,
+                    Ok(None) => false,
+                    Err(()) => true,
+                }
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 stack_item_id,
