@@ -30523,6 +30523,76 @@ fn flat_v9_round21e_eternal_scalelord_returns_scream_before_bloodletter_enters()
     r21e_returned_aura_v1(R21eHostV1::LaterBloodletter);
 }
 
+/// Lattice makes the enchantment itself a legal Beastbinder target.
+/// When that effect expires the same attached Scream works again.
+fn r21f_bind_scream_v1(stop_aura: bool) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut game = ready_v1(actor);
+    let bloodletter = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let other = put(&mut game, actor, "Sol Ring", Zone::Battlefield);
+    put(&mut game, actor, "Mycosynth Lattice", Zone::Battlefield);
+    let binder = put(&mut game, opponent, "Azure Beastbinder", Zone::Battlefield);
+    r20j_scream_v1(&mut game, actor, bloodletter);
+    let aura = game
+        .objects
+        .iter()
+        .find_map(|(id, card)| (card.name == "Unable to Scream").then_some(id))
+        .unwrap();
+    r20d_next_upkeep_v1(&mut game).unwrap();
+    r21e_attack_v1(
+        &mut game,
+        binder,
+        if stop_aura { aura } else { other },
+        None,
+    );
+    let active = crate::continuous_characteristics_v1::printed_abilities_active;
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(&game, bloodletter))
+    );
+    assert_eq!(active(&game, aura), !stop_aura);
+    assert_eq!(active(&game, bloodletter), stop_aura);
+    let game = r21e_response_v1(game);
+    let expected = if stop_aura { 4 } else { 2 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(&mut wrong, "bound artifact", &copied, loss, expected, true);
+    let expired = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(active(state, aura));
+            assert!(!active(state, bloodletter));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Scream active again",
+        &expired,
+        loss,
+        expected,
+        !stop_aura,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21f_eternal_beastbinder_suppresses_scream_on_bloodletter() {
+    r21f_bind_scream_v1(true);
+}
+
+#[test]
+fn flat_v9_round21f_eternal_beastbinder_leaves_scream_on_bloodletter_active() {
+    r21f_bind_scream_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
