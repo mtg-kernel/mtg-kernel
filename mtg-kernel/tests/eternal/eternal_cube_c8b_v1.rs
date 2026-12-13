@@ -3393,6 +3393,206 @@ fn prototyped_golem_under_an_aegis_copy_of_an_unprototyped_golem_shows_that_card
     assert_prototyped_golem(&state, golem, when);
 }
 
+const CURIE: &str = "Curie, Emergent Intelligence";
+
+/// P0's Llanowar Elves under three copy effects at once, oldest first: the
+/// copy of an Aegis that exiled Curie, the copy of Myr Enforcer that the
+/// borrowed Curie ability made it, and Saheeli's copy of Gurmag Angler.
+struct ThreeCopies {
+    state: GameState,
+    elves: ObjectId,
+    aegis: ObjectId,
+    /// P1's Curie, exiled with the Aegis.
+    curie: ObjectId,
+    /// P0's Myr Enforcer, exiled to pay for the borrowed ability.
+    enforcer: ObjectId,
+    /// The Elves' owner, controller, token status and incarnation from
+    /// before any copy.
+    who: Identity,
+    /// The Elves' stored form before any copy.
+    own: Form,
+    /// The form the borrowed ability's copy gives the Elves.
+    as_enforcer: Form,
+    /// The form Saheeli's copy gives the Elves.
+    as_angler: Form,
+}
+
+/// Puts P0's Llanowar Elves under those three copies in P0's first main
+/// phase. P0's Aegis exiles P1's Curie and makes the Elves a copy of it. The
+/// Elves then activates the ability it borrowed, "{1}{U}, Exile another
+/// nontoken artifact creature you control: Curie becomes a copy of the exiled
+/// creature", exiling P0's Myr Enforcer. Saheeli's -2 makes that artifact a
+/// copy of P0's Gurmag Angler until end of turn.
+///
+/// Each copy has its own duration (611.2): the Aegis's lasts while the Aegis
+/// stays attached, the ability's while the Elves stays on the battlefield and
+/// Saheeli's until end of turn. They apply in timestamp order (613.7, 707.2),
+/// so the Elves shows the newest one still in effect.
+fn curie_copy_between_an_aegis_copy_and_saheelis_copy() -> ThreeCopies {
+    let (mut state, elves) = with_creature("Llanowar Elves");
+    let who = identity(&state, elves);
+    let own = stored_form(&state, elves);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let curie = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, curie);
+    let saheeli = cast_saheeli(&mut state);
+    equip(&mut state, aegis, elves);
+    assert_eq!(zone(&state, curie), Zone::Exile);
+    assert_form(&state, elves, CURIE, true, "as the Aegis's copy");
+    // The Myr Enforcer is the only other nontoken artifact creature P0
+    // controls, so it is the one exiled.
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    activate(&mut state, elves, 0, &[]);
+    settle_choosing(&mut state, enforcer);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(identity(&state, elves), who, "{when}");
+    let as_enforcer = stored_form(&state, elves);
+    let as_angler = copy_angler(&mut state, saheeli, elves, angler);
+    assert_eq!(equipped_creature(&state, aegis), Some(elves));
+    assert_eq!(zone(&state, curie), Zone::Exile);
+    assert_eq!(zone(&state, enforcer), Zone::Exile);
+    assert!(state.active_player == P0 && state.step == Step::Main1);
+    ThreeCopies {
+        state,
+        elves,
+        aegis,
+        curie,
+        enforcer,
+        who,
+        own,
+        as_enforcer,
+        as_angler,
+    }
+}
+
+/// P0's Llanowar Elves is in the graveyard as its own card, and the Myr
+/// Enforcer it exiled as a cost stays exiled, on no one's battlefield.
+fn assert_elves_card_in_graveyard(
+    state: &GameState,
+    elves: ObjectId,
+    enforcer: ObjectId,
+    who: Identity,
+    own: &Form,
+    when: &str,
+) {
+    assert_eq!(zone(state, elves), Zone::Graveyard, "{when}");
+    assert_eq!(&stored_form(state, elves), own, "{when}");
+    let card = state.objects.get(elves);
+    assert_eq!((card.owner, card.v4.is_token), (who.0, who.2), "{when}");
+    assert_eq!(zone(state, enforcer), Zone::Exile, "{when}");
+    assert!(named(state, P0, "Myr Enforcer").is_empty(), "{when}");
+}
+
+/// Destroying the Aegis ends the oldest of the three copies only, and
+/// returns Curie. The Elves stays Saheeli's artifact Gurmag Angler until
+/// cleanup and is the Myr Enforcer copy from then on, not Llanowar Elves:
+/// that copy has no end while the Elves stays on the battlefield. Destroyed
+/// on P0's next turn, the card in the graveyard is Llanowar Elves.
+#[test]
+fn aegis_copy_ending_beneath_a_curie_copy_and_saheelis_copy_leaves_both_in_place() {
+    let ThreeCopies {
+        mut state,
+        elves,
+        aegis,
+        curie,
+        enforcer,
+        who,
+        own,
+        as_enforcer,
+        as_angler,
+    } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, elves, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, elves), as_angler, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, elves), as_enforcer, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    to_next_main(&mut state, P0);
+    disenchant(&mut state, elves);
+    let when = "after the Elves left";
+    assert_elves_card_in_graveyard(&state, elves, enforcer, who, &own, when);
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "{when}");
+}
+
+/// The other order: cleanup ends Saheeli's copy, the newest, with the Aegis
+/// still attached. The Elves is the Myr Enforcer copy, which is newer than
+/// the Aegis's copy of Curie, and stays that when P0 destroys the Aegis on
+/// the next turn and Curie returns. Destroyed then, the card in the graveyard
+/// is Llanowar Elves.
+#[test]
+fn saheelis_copy_ending_above_a_curie_copy_and_an_aegis_copy_leaves_both_in_place() {
+    let ThreeCopies {
+        mut state,
+        elves,
+        aegis,
+        curie,
+        enforcer,
+        who,
+        own,
+        as_enforcer,
+        ..
+    } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_eq!(equipped_creature(&state, aegis), Some(elves), "{when}");
+    assert_eq!(zone(&state, curie), Zone::Exile, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, elves), as_enforcer, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    to_next_main(&mut state, P0);
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, elves), as_enforcer, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    disenchant(&mut state, elves);
+    let when = "after the Elves left";
+    assert_elves_card_in_graveyard(&state, elves, enforcer, who, &own, when);
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "{when}");
+}
+
+/// P0 destroys the Elves, Saheeli's artifact Gurmag Angler, while all three
+/// copies last. All of them end with it: the card in the graveyard is
+/// Llanowar Elves, also after cleanup, and the Aegis stays on the
+/// battlefield unattached, still keeping Curie exiled.
+#[test]
+fn creature_leaving_under_an_aegis_copy_a_curie_copy_and_saheelis_copy_is_its_own_card() {
+    let ThreeCopies {
+        mut state,
+        elves,
+        aegis,
+        curie,
+        enforcer,
+        who,
+        own,
+        ..
+    } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
+    disenchant(&mut state, elves);
+    let check = |state: &GameState, when: &str| {
+        assert_elves_card_in_graveyard(state, elves, enforcer, who, &own, when);
+        assert_eq!(zone(state, aegis), Zone::Battlefield, "{when}");
+        assert_eq!(equipped_creature(state, aegis), None, "{when}");
+        assert_eq!(zone(state, curie), Zone::Exile, "{when}");
+        assert!(named(state, P0, CURIE).is_empty(), "{when}");
+    };
+    check(&state, "after the Elves left");
+    through_cleanup(&mut state);
+    check(&state, "after cleanup");
+}
+
 /// What P0 could target with Disenchant now, tried on a copy of `state`.
 fn disenchant_targets(state: &GameState) -> Vec<Target> {
     let mut probe = state.clone();
