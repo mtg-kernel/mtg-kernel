@@ -24161,6 +24161,9 @@ fn r14j_edit_v1(
 ///   deliverer's Aether Vial: the round 16j entry and target row edits, and
 ///   its entry from the stack with no cast. Goblin Welder put by the active
 ///   player's Vial: the round 16i edits of the Mastermind's entry.
+/// - Round 18c (rulings 1902-1909): Force of Will's target row under the
+///   other player alone, its publication, crime, identity and the removed
+///   spell's generation kept.
 fn r14j_edits_v1(
     game: &GameState,
     delivery: R14aSpriteV1,
@@ -24334,6 +24337,18 @@ fn r14j_edits_v1(
                         "Force of Will's target row naming the removed Brainstorm's next \
                          incarnation",
                         move |state| r17a_next_incarnation_v1(state, aimed),
+                    ),
+                    // Round 18c (rulings 1902-1909): its controller alone
+                    // changed, its publication, crime, identity and target
+                    // generation kept.
+                    r14j_edit_v1(
+                        "Force of Will's target row under the other player",
+                        move |state| {
+                            with_history_row_v1(state, aimed, |row| {
+                                row["Targeted"]["targeting_controller"] =
+                                    serde_json::json!(remover.opponent());
+                            })
+                        },
                     ),
                 ]);
             }
@@ -25400,6 +25415,10 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   by an unrelated row, naming its next stack generation or under the
 ///   other player, its departure moved before the Sprite's entry, and
 ///   Reanimate's loss replaced by an unrelated row.
+/// - Round 18c (rulings 1902-1909): Force of Will's one crime under the
+///   opponent lies between its target row and its publication. Refused too
+///   that target row under the other player alone, Force's publication,
+///   crime, identity and Brainstorm's generation kept.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -25534,6 +25553,18 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             let aimed = targeted_row_v1(&game, lower, identity);
             bound(aimed, lower_generation);
             assert!(targeted < aimed && aimed < force_cast && removed < force_left);
+            // Round 18c (rulings 1902-1909): its one crime, under the
+            // opponent, between its target row and its publication.
+            let crimes: Vec<usize> = (aimed + 1..force_cast)
+                .filter(|&at| {
+                    matches!(
+                        history.get(at),
+                        Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                            if *player == opponent && *targeting_stack_item == identity
+                    )
+                })
+                .collect();
+            assert_eq!(crimes.len(), 1, "Force of Will's crime: {crimes:?}");
             assert!(force_left < countered);
             assert_eq!(
                 crossing,
@@ -25784,6 +25815,13 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             (
                 "Force of Will's target row naming Brainstorm's next incarnation",
                 misaimed,
+            ),
+            // Round 18c (rulings 1902-1909): that row's controller alone
+            // changed, Force's publication, crime, identity and Brainstorm's
+            // generation kept.
+            (
+                "Force of Will's target row under the other player",
+                other_aimer,
             ),
         ]),
         R15lRemovalV1::Decree => edits.extend([
