@@ -9210,6 +9210,188 @@ fn flat_v9_round15m_eternal_golem_wearing_aegis() {
 }
 
 #[test]
+fn flat_v9_round16g_eternal_nantuko_copies_aegis_definition() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        let original = game.objects.get(golem).card_def;
+        r10_aegis_after_action_v1(&mut game, actor, golem);
+        let model = game.objects.get(golem).card_def;
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+            .expect("equipped Aegis");
+        bestow_nantuko_v1(&mut game, actor, golem);
+        springheart_landfall_v1(&mut game, actor, false);
+        let receipts = token_receipts_v1(&game);
+        let &[(_, token, _)] = receipts.as_slice() else {
+            panic!("one paid Elves token: {receipts:?}");
+        };
+        assert_eq!(game.objects.get(token).card_def, model);
+        assert_eq!(is_prototyped_permanent(&game, golem), prototype);
+        assert!(!is_prototyped_permanent(&game, token));
+        let values = token_receipt_json_v1(&game, token)["values"].clone();
+        assert_eq!(values["card_def"], model);
+        assert!(!values["prototyped"].as_bool().unwrap_or(false));
+        let equipped = reanimated_v1(&game, actor, token);
+        let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(golem).card_def, original);
+                assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                Ok(())
+            })
+        });
+        for (stage, result) in [("equipped", &equipped), ("removed", &removed)] {
+            let label = format!("R16g paid Elves {stage} prototype={prototype}");
+            finished_verdicts_v1(&mut wrong, &label, result, &[]);
+            if let Ok(good) = result {
+                let changed = r12a_prototyped_v1(good, token, true);
+                verdict_v1(&mut wrong, &format!("{label} inherited"), &changed, true);
+                let restored = r12a_prototyped_v1(&changed, token, false);
+                verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            }
+            finished_b21_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round16h_eternal_aegis_over_saheelis_stone() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let stone = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+        let original = game.objects.get(stone).card_def;
+        let link = live_link_v1(&game, stone);
+        let model = if prototype {
+            r12a_golem_v1(&mut game, actor, true)
+        } else {
+            put(&mut game, actor, "Llanowar Elves", Zone::Battlefield)
+        };
+        let underlying = game.objects.get(model).card_def;
+        let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        add_mana_v1(
+            &mut game,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+        );
+        cast_v1(&mut game, saheeli, &[]);
+        settle_choosing_v1(&mut game, None);
+        saheeli_copy_v1(&mut game, saheeli, stone, model);
+        assert_eq!(is_prototyped_permanent(&game, stone), prototype);
+
+        let imp = put(
+            &mut game,
+            actor.opponent(),
+            "Kitchen Imp",
+            Zone::Battlefield,
+        );
+        let borrowed = game.objects.get(imp).card_def;
+        assert_eq!(
+            madness_aegis_layer_v1(&mut game, actor, stone, imp),
+            "played to idle"
+        );
+        assert_eq!(game.objects.get(stone).card_def, borrowed);
+        assert_eq!(live_link_v1(&game, stone), link);
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
+            .unwrap();
+        let exile = game.engine.event_history.iter().position(|row| matches!(row,
+            CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..} if *object == imp
+        )).expect("Aegis exiled Kitchen Imp");
+        let equipped = reanimated_v1(&game, actor, stone);
+        let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(stone).card_def, underlying);
+                assert_eq!(is_prototyped_permanent(state, stone), prototype);
+                Ok(())
+            })
+        });
+        let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|g| {
+            continued_v1(g, |state| {
+                let turn = state.turn;
+                run_until_v1(
+                    state,
+                    |state, decision| {
+                        state.turn > turn && state.step == Step::Main1 && idle_v1(state, decision)
+                    },
+                    |_, _| None,
+                );
+                assert_eq!(state.objects.get(stone).card_def, original);
+                assert_eq!(live_link_v1(state, stone), link);
+                assert!(!is_prototyped_permanent(state, stone));
+                Ok(())
+            })
+        });
+        for (name, result) in [
+            ("equipped", &equipped),
+            ("disenchanted", &removed),
+            ("cleanup", &cleaned),
+        ] {
+            let label = format!("R16h {name} prototype={prototype}");
+            finished_verdicts_v1(
+                &mut wrong,
+                &label,
+                result,
+                &[("missing exile", &|state| r9_unrelated_row_v1(state, exile))],
+            );
+            if let Ok(state) = result {
+                let recipient = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .find_map(|row| {
+                        let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                            return None;
+                        };
+                        match journal.as_ref() {
+                            JournalV1::MetamorphCopied { entrant, copy, .. }
+                                if copy.copied.source == stone =>
+                            {
+                                assert_eq!(copy.copied.card_def, borrowed);
+                                let values = copy.values.as_ref().expect("Saheeli added artifact");
+                                assert!(values.mods.added_artifact && !values.prototyped);
+                                Some(entrant.source)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .expect("Metamorph copied the equipped Stone");
+                assert_eq!(state.objects.get(recipient).card_def, borrowed);
+                assert!(!is_prototyped_permanent(state, recipient));
+                let row =
+                    serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
+                let restored =
+                    with_history_row_v1(&r9_unrelated_row_v1(state, exile), exile, |x| *x = row);
+                verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            }
+            finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
     let (mut game, _, _) = springheart_on_its_insect_v1(actor, false);
@@ -15825,6 +16007,8 @@ enum R14aSpriteV1 {
     /// resolves onto the battlefield under the active player before the
     /// trigger returns the Sprite, and stays.
     FlashedNecromancy(bool),
+    /// As FlashedNecromancy, but Aether Vial delivers the Mastermind.
+    VialNecromancy(bool),
     /// Round 15g runs the same games with a cycling trigger instead.
     CycleDecree,
     /// Round 15l of PR #1173 (rulings 1750-1761): R9L only. As
@@ -15869,6 +16053,11 @@ fn r14a_setup_v1(
     (sprite_controller, opponent): (PlayerId, PlayerId),
     delivery: R14aSpriteV1,
 ) {
+    if matches!(delivery, R14aSpriteV1::VialNecromancy(_)) {
+        let actor = state.active_player;
+        let vial = put(state, actor, "Aether Vial", Zone::Battlefield);
+        state.objects.get_mut(vial).counters.charge = 2;
+    }
     match delivery {
         R14aSpriteV1::Cast | R14aSpriteV1::ShowAndTell | R14aSpriteV1::CycleDecree => {}
         R14aSpriteV1::Vial => {
@@ -15899,6 +16088,7 @@ fn r14a_setup_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => {
             put(state, opponent, "Spellstutter Sprite", Zone::Graveyard);
@@ -16494,6 +16684,11 @@ fn r15h_reanimated_ballista_v1(
     let reanimate = put(game, player, "Reanimate", Zone::Hand);
     add_mana_v1(game, player, &[(ManaColor::B, 1)]);
     cast_v1(game, reanimate, &[Target::Object(ballista)]);
+    // Choosing a target only updates the pending cast. Advance to priority
+    // without passing so we inspect the finalized spell and its target.
+    if !matches!(next_v1(game), Decision::CastSpellOrPass { .. }) {
+        return Err("setup: no priority after casting Reanimate".into());
+    }
     if !game
         .stack
         .last()
@@ -18387,6 +18582,78 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
     );
 }
 
+/// Each of two Nantukos bestowed on the same host saw exactly one land.
+#[test]
+fn flat_v9_round16e_eternal_two_paid_landfalls_need_distinct_sources() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let host = live_link_v1(&game, elves);
+    for _ in 0..2 {
+        let aura = put(&mut game, actor, "Springheart Nantuko", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(&mut game, Action::CastSpell(aura));
+        act_v1(&mut game, Action::ChooseSpellMode(1));
+        settle_choosing_v1(&mut game, Some(elves));
+        assert_eq!(game.objects.get(aura).v4.attached_to, Some(host));
+    }
+    // Supply the second payment in addition to the landfall helper's.
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    springheart_landfall_v1(&mut game, actor, false);
+    let copies = token_receipts_v1(&game);
+    let &[(row_a, a, created_a), (row_b, b, created_b)] = copies.as_slice() else {
+        panic!("expected one paid token from each source: {copies:?}");
+    };
+    assert!(created_a < row_a && row_a < created_b && created_b < row_b);
+    let [first, second] = [a, b].map(|token| token_receipt_json_v1(&game, token));
+    assert_ne!(first["stack_item"], second["stack_item"]);
+    let [x, y] = [&first, &second].map(|receipt| {
+        let p = &receipt["producer"];
+        assert_eq!(p["attached_to"], serde_json::to_value(host).unwrap());
+        assert_eq!(
+            p["zone_change_count"],
+            first["producer"]["zone_change_count"]
+        );
+        p["source"].as_u64().unwrap()
+    });
+    assert_ne!(x, y);
+    let mut wrong = Vec::new();
+    let finished = reanimated_v1(&game, actor, a);
+    let good = finished.as_ref().expect("copy the first token");
+    verdict_v1(&mut wrong, "two Nantukos paid once each", good, false);
+    for (row, from, to, label) in [
+        (row_b, y, x, "unselected token reuses selected source"),
+        (row_a, x, y, "selected token reuses unselected source"),
+    ] {
+        let edit = |state: &GameState, source: u64| {
+            with_history_row_v1(state, row, |record| {
+                record["CopyEntryProvenanceV1"]["journal"]["TokenCopyCreated"]["producer"]
+                    ["source"] = source.into();
+            })
+        };
+        let altered = edit(good, to);
+        verdict_v1(&mut wrong, label, &altered, true);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} restored"),
+            &edit(&altered, from),
+            false,
+        );
+    }
+    finished_b21_verdict_v1(&mut wrong, "two paid sources", actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round16d_eternal_countered_landfall_attachment() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("R16d countered landfall attachment", true, false)],
+        true,
+        ArborLandfallV1::CounterAttachment,
+    );
+}
+
 #[test]
 fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
     competing_arbor_return_with_counter_v1(
@@ -18455,6 +18722,7 @@ fn r15i_fallback_v1(game: &mut GameState, actor: PlayerId) {
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
+    CounterAttachment,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
     EarlierInsect,
@@ -18789,6 +19057,53 @@ fn competing_arbor_return_with_counter_v1(
             &finished,
             &[("unexplained Insect", &extra)],
         );
+        if landfall == ArborLandfallV1::CounterAttachment {
+            use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let source = live_link_v1(good, nantuko);
+            let host = live_link_v1(good, elves);
+            let row = good
+                .engine
+                .event_history
+                .iter()
+                .position(|event| {
+                    matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::AbilityCountered {
+                            kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                            stack_item,
+                        } if *stack_item == trigger
+                            && producer.source == source.object
+                            && producer.zone_change_count == source.zone_change_count
+                            && producer.attached_to == Some(host)
+                    ))
+                })
+                .expect("the countered trigger records its actual host");
+            let attach = |state: &GameState, to: crate::state::ObjectLinkV4| {
+                with_history_row_v1(state, row, |record| {
+                    record["CopyEntryProvenanceV1"]["journal"]["AbilityCountered"]["kind"]
+                        ["SpringheartLandfall"]["producer"]["attached_to"] =
+                        serde_json::to_value(to).unwrap();
+                })
+            };
+            let mut future = host;
+            future.zone_change_count += 1;
+            let changed = attach(good, source);
+            verdict_v1(&mut wrong, "countered self attachment", &changed, true);
+            verdict_v1(
+                &mut wrong,
+                "countered future host",
+                &attach(good, future),
+                true,
+            );
+            verdict_v1(
+                &mut wrong,
+                "countered host restored",
+                &attach(&changed, host),
+                false,
+            );
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
         if let Some(link) = earlier {
             use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
             let good = finished.as_ref().expect("the paid copy was reanimated");
@@ -20203,6 +20518,7 @@ fn sprite_delivered_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => game.players[player.opponent().index()]
             .graveyard
@@ -20246,6 +20562,7 @@ fn sprite_delivered_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..) => {
             let necromancy = put(game, player, "Necromancy", Zone::Hand);
             add_mana_v1(game, player, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
@@ -20261,7 +20578,7 @@ fn sprite_delivered_v1(
     };
     // Round 15a: at the active player's first priority with the Aura's
     // trigger on top, aimed at the Sprite, that player casts Dark Ritual.
-    // Round 15j: or Faerie Mastermind.
+    // Round 15j: or Faerie Mastermind. Round 16i: or activate Vial for it.
     if let (Some(answer), Some(aura)) = (r15j_answer_name_v1(delivery), deliverer) {
         let responder = game.active_player;
         run_until_v1(
@@ -20291,12 +20608,42 @@ fn sprite_delivered_v1(
             },
         );
         let card = put(game, responder, answer, Zone::Hand);
-        if answer == "Faerie Mastermind" {
-            add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        if matches!(delivery, R14aSpriteV1::VialNecromancy(_)) {
+            let vial = game.players[responder.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&id| game.objects.get(id).name == "Aether Vial")
+                .unwrap();
+            assert_eq!(game.objects.get(vial).counters.charge, 2);
+            activate_v1(game, vial, 0, &[]);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && state.objects.get(card).zone == Zone::Battlefield
+                        && state.stack.last().is_some_and(|item| {
+                            item.source == aura && item.targets == [Target::Object(sprite)]
+                        })
+                },
+                |_, decision| match decision {
+                    Decision::ChooseEffectTargets { legal_targets, .. }
+                        if legal_targets.contains(&Target::Object(card)) =>
+                    {
+                        Some(Action::ChooseEffectTarget(Target::Object(card)))
+                    }
+                    _ => None,
+                },
+            );
+            assert_eq!(game.objects.get(card).controller, responder);
         } else {
-            add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+            if answer == "Faerie Mastermind" {
+                add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            } else {
+                add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
+            }
+            cast_v1(game, card, &[]);
         }
-        cast_v1(game, card, &[]);
     }
     // Round 15l: the deliverer removes the second earlier spell while the
     // Aura's trigger waits.
@@ -22533,6 +22880,7 @@ fn r14a_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => (Zone::Graveyard, controller.opponent()),
     };
@@ -22556,6 +22904,7 @@ fn r14a_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => {
             assert!(uncast, "no cast of the Sprite");
@@ -22570,6 +22919,7 @@ fn r14a_rows_v1(
         | R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..)
         | R14aSpriteV1::Reanimate => assert_eq!(died, None, "the Sprite stayed"),
         R14aSpriteV1::Flash | R14aSpriteV1::Plague => {
@@ -22656,6 +23006,7 @@ fn r14j_returner_rows_v1(
         R14aSpriteV1::Necromancy(_)
         | R14aSpriteV1::AnsweredNecromancy(_)
         | R14aSpriteV1::FlashedNecromancy(_)
+        | R14aSpriteV1::VialNecromancy(_)
         | R14aSpriteV1::RemovedNecromancy(..) => true,
         R14aSpriteV1::Reanimate => false,
         other => panic!("{other:?} returns no Sprite"),
@@ -22705,6 +23056,10 @@ fn r14j_returner_rows_v1(
         // Round 15a: answered, only the Dark Ritual's rows lie between.
         // Round 15j: or the Faerie Mastermind's.
         let quiet = match delivery {
+            R14aSpriteV1::VialNecromancy(_) => {
+                let hand = r16i_mastermind_row_v1(game, entered, sprite_entry);
+                !crossed(entered + 1..hand) && !crossed(hand + 1..sprite_entry)
+            }
             R14aSpriteV1::AnsweredNecromancy(_) | R14aSpriteV1::FlashedNecromancy(_) => {
                 let [answer, answered] =
                     r15a_answer_rows_v1(game, delivery, [entered, sprite_entry]);
@@ -22868,6 +23223,7 @@ fn r14j_cleaned_up_v1(mut state: GameState, delivery: R14aSpriteV1) -> GameState
         R14aSpriteV1::Necromancy(true)
             | R14aSpriteV1::AnsweredNecromancy(true)
             | R14aSpriteV1::FlashedNecromancy(true)
+            | R14aSpriteV1::VialNecromancy(true)
             | R14aSpriteV1::RemovedNecromancy(_, true)
     ) {
         return state;
@@ -22966,6 +23322,7 @@ fn r14j_edits_v1(
         R14aSpriteV1::Necromancy(_)
             | R14aSpriteV1::AnsweredNecromancy(_)
             | R14aSpriteV1::FlashedNecromancy(_)
+            | R14aSpriteV1::VialNecromancy(_)
             | R14aSpriteV1::RemovedNecromancy(..)
             | R14aSpriteV1::Reanimate
     ) {
@@ -23023,6 +23380,31 @@ fn r14j_edits_v1(
                     })
                 },
             ),
+        ]);
+    }
+    if let R14aSpriteV1::VialNecromancy(_) = delivery {
+        let hand = r16i_mastermind_row_v1(game, at, sprite_entry);
+        let other = game.active_player.opponent();
+        edits.extend([
+            r14j_edit_v1(
+                "Vial's Mastermind under the other player in hand",
+                move |state| {
+                    with_history_row_v1(state, hand, |row| {
+                        row["ZoneChange"]["controller_before"] = serde_json::json!(other);
+                    })
+                },
+            ),
+            r14j_edit_v1(
+                "Vial's Mastermind from the stack without a cast",
+                move |state| {
+                    with_history_row_v1(state, hand, |row| {
+                        row["ZoneChange"]["from"] = serde_json::json!(Zone::Stack);
+                    })
+                },
+            ),
+            r14j_edit_v1("Vial's Mastermind entered after the Sprite", move |state| {
+                with_history_row_moved_v1(state, hand, sprite_entry)
+            }),
         ]);
     }
     // Round 15j: the answering Faerie Mastermind still on the stack at the
@@ -23192,6 +23574,7 @@ fn r14j_edits_v1(
         R14aSpriteV1::Necromancy(after_cleanup)
         | R14aSpriteV1::AnsweredNecromancy(after_cleanup)
         | R14aSpriteV1::FlashedNecromancy(after_cleanup)
+        | R14aSpriteV1::VialNecromancy(after_cleanup)
         | R14aSpriteV1::RemovedNecromancy(_, after_cleanup) => {
             edits.push(r14j_edit_v1(
                 "the responding Aura's entry moved after the Sprite's return",
@@ -23277,6 +23660,7 @@ fn r14a_departed_necromancy_v1(delivery: R14aSpriteV1, label: &str) {
         R14aSpriteV1::Necromancy(_)
             | R14aSpriteV1::AnsweredNecromancy(_)
             | R14aSpriteV1::FlashedNecromancy(_)
+            | R14aSpriteV1::VialNecromancy(_)
             | R14aSpriteV1::RemovedNecromancy(..)
     ));
     assert_eq!(pairs.len(), responding, "the Necromancy pairs: {pairs:?}");
@@ -23730,6 +24114,7 @@ fn r15a_restored_verdict_v1(
     let moved = match delivery {
         R14aSpriteV1::AnsweredNecromancy(_) => "the answering Ritual's departure",
         R14aSpriteV1::FlashedNecromancy(_) => "the answering Mastermind's entry",
+        R14aSpriteV1::VialNecromancy(_) => "Vial's Mastermind entry",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Force, _) => "Force of Will's departure",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Decree, _) => "the cycling discard",
         R14aSpriteV1::RemovedNecromancy(R15lRemovalV1::Sprite, _) => "the second Sprite's entry",
@@ -23746,6 +24131,7 @@ fn r15a_restored_verdict_v1(
     // Round 15l: Force of Will's departure, or the cycling discard. Round
     // 16j: the second Sprite's entry.
     let answered = match delivery {
+        R14aSpriteV1::VialNecromancy(_) => r16i_mastermind_row_v1(game, entered, sprite_entry),
         R14aSpriteV1::RemovedNecromancy(removal, _) => {
             let [_, [first, second]] =
                 r15l_removal_rows_v1(game, (removal, *controller), [entered, sprite_entry]);
@@ -23839,9 +24225,61 @@ fn flat_v9_round15a_eternal_answered_necromancy_below_reanimate_after_cleanup() 
 fn r15j_answer_name_v1(delivery: R14aSpriteV1) -> Option<&'static str> {
     match delivery {
         R14aSpriteV1::AnsweredNecromancy(_) => Some("Dark Ritual"),
-        R14aSpriteV1::FlashedNecromancy(_) => Some("Faerie Mastermind"),
+        R14aSpriteV1::FlashedNecromancy(_) | R14aSpriteV1::VialNecromancy(_) => {
+            Some("Faerie Mastermind")
+        }
         _ => None,
     }
+}
+
+fn r16i_mastermind_row_v1(game: &GameState, from: usize, to: usize) -> usize {
+    let rows: Vec<_> = (from + 1..to)
+        .filter(|&i| {
+            matches!(
+                game.engine.event_history.get(i),
+                Some(CommittedEvent::ZoneChange {
+                    object, from: Zone::Hand, to: Zone::Battlefield, controller_before,
+                }) if game.objects.get(*object).name == "Faerie Mastermind"
+                    && *controller_before == game.active_player
+            )
+        })
+        .collect();
+    let &[row] = rows.as_slice() else {
+        panic!("one Mastermind from hand while Necromancy waited: {rows:?}")
+    };
+    row
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_opposing_necromancy() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::VialNecromancy(false),
+        "R16i Vial delivered Mastermind before the opposing Necromancy returned Sprite",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_opposing_necromancy_after_cleanup() {
+    r14a_departed_necromancy_v1(
+        R14aSpriteV1::VialNecromancy(true),
+        "R16i Vial above the opposing Necromancy after its sacrifice",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_reanimate() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::VialNecromancy(false),
+        "R16i Vial delivered Mastermind before the actor's Necromancy returned Sprite",
+    );
+}
+
+#[test]
+fn flat_v9_round16i_eternal_vial_above_reanimate_after_cleanup() {
+    r14a_reanimate_v1(
+        R14aSpriteV1::VialNecromancy(true),
+        "R16i Vial above Reanimate after the responding Necromancy's sacrifice",
+    );
 }
 
 /// Round 15j of PR #1173 (rulings 1725-1732): the R15a opposing Necromancy
@@ -27754,29 +28192,7 @@ fn r12a_golem_copies_v1(
 ) -> (Result<GameState, String>, ObjectId, ObjectId, ObjectId) {
     let mut state = ready_v1(actor);
     let golem = r12a_golem_v1(&mut state, actor, prototyped);
-    let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
-    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::CastSpellOrPass { .. }
-    ));
-    act_v1(&mut state, Action::CastSpell(nantuko));
-    assert!(matches!(
-        next_v1(&mut state),
-        Decision::ChooseSpellMode { .. }
-    ));
-    act_v1(&mut state, Action::ChooseSpellMode(1));
-    settle_choosing_v1(&mut state, Some(golem));
-    assert_eq!(
-        state
-            .objects
-            .get(nantuko)
-            .v4
-            .attached_to
-            .map(|link| link.object),
-        Some(golem),
-        "Nantuko bestowed on the Golem"
-    );
+    bestow_nantuko_v1(&mut state, actor, golem);
     springheart_landfall_v1(&mut state, actor, false);
     next_turn_landfall_v1(&mut state, actor);
     let receipts = token_receipts_v1(&state);
@@ -27785,6 +28201,58 @@ fn r12a_golem_copies_v1(
     };
     let (first, second) = (*first, *second);
     (reanimated_v1(&state, actor, first), golem, first, second)
+}
+
+fn bestow_nantuko_v1(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let nantuko = put(state, actor, "Springheart Nantuko", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
+    act_v1(state, Action::CastSpell(nantuko));
+    assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
+    act_v1(state, Action::ChooseSpellMode(1));
+    settle_choosing_v1(state, Some(host));
+    assert_eq!(
+        state
+            .objects
+            .get(nantuko)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(host),
+        "Nantuko bestowed on the chosen host"
+    );
+}
+
+#[test]
+fn flat_v9_round16f_eternal_departed_paid_token_prototype() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        bestow_nantuko_v1(&mut game, actor, golem);
+        springheart_landfall_v1(&mut game, actor, false);
+        let receipts = token_receipts_v1(&game);
+        let &[(_, token, _)] = receipts.as_slice() else {
+            panic!("one paid Golem: {receipts:?}");
+        };
+        let result = reanimated_v1(&game, actor, token)
+            .and_then(|g| r12a_cast_down_v1(&g, actor, token))
+            .and_then(|g| r12a_cast_down_v1(&g, actor, golem));
+        let label = format!("departed token and original, prototype={prototype}");
+        finished_verdicts_v1(&mut wrong, &label, &result, &[]);
+        if let Ok(good) = &result {
+            assert_eq!(game.objects.get(token).zone, Zone::Battlefield);
+            assert_ne!(good.objects.get(token).zone, Zone::Battlefield);
+            assert_eq!(good.objects.get(golem).zone, Zone::Graveyard);
+            let altered = r12a_prototyped_v1(good, token, !prototype);
+            verdict_v1(&mut wrong, &format!("{label} reversed"), &altered, true);
+            let restored = r12a_prototyped_v1(&altered, token, prototype);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_b21_verdict_v1(&mut wrong, &label, actor, &result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 /// Round 12a: the facts of a paid Golem game: the receipt of `token` names
@@ -28405,6 +28873,16 @@ fn flat_v9_round14c_eternal_parked_token_prototype() {
 /// it installed on entry, including under a temporary Saheeli copy.
 #[test]
 fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
+    metamorph_prototype_markers_v1(true);
+}
+
+/// The same saved marker controls cleanup even if the recipient never phases.
+#[test]
+fn flat_v9_round16c_eternal_battlefield_metamorph_prototype() {
+    metamorph_prototype_markers_v1(false);
+}
+
+fn metamorph_prototype_markers_v1(phase: bool) {
     use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let actor = PlayerId::P0;
@@ -28451,10 +28929,19 @@ fn flat_v9_round15c_eternal_phased_metamorph_prototype() {
                 saheeli_copy_v1(&mut game, saheeli, recipient, model);
                 assert!(!is_prototyped_permanent(&game, recipient));
             }
-            phase_token_with_charm_v1(&mut game, actor, recipient);
+            let label = if phase {
+                phase_token_with_charm_v1(&mut game, actor, recipient);
+                assert!(!is_prototyped_permanent(&game, recipient));
+                format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}")
+            } else {
+                assert_eq!(game.objects.get(recipient).zone, Zone::Battlefield);
+                assert_eq!(
+                    is_prototyped_permanent(&game, recipient),
+                    prototype && !overlay
+                );
+                format!("R16c battlefield Metamorph prototype={prototype}, Saheeli={overlay}")
+            };
             assert!(crate::state::battlefield_incarnation_holds(&game, link));
-            assert!(!is_prototyped_permanent(&game, recipient));
-            let label = format!("R15c phased Metamorph prototype={prototype}, Saheeli={overlay}");
             verdict_v1(&mut wrong, &label, &game, false);
             let mut altered = game.clone();
             let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
