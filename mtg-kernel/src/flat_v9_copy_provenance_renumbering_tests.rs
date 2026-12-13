@@ -30888,6 +30888,90 @@ fn flat_v9_round21i_eternal_tidebinder_counters_another_creatures_granted_abilit
     r21i_tidebinder_v1(false);
 }
 
+/// A regenerated Bloodletter is still on the battlefield. Day of Black
+/// Sun has already removed its abilities if its mana value was in range.
+#[cfg(feature = "popular-202612-fixtures")]
+fn r21j_regeneration_v1(in_range: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let original = live_link_v1(&game, host);
+    let hollow = put(&mut game, actor, "Yavimaya Hollow", Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::G, 1)]);
+    activate_v1(&mut game, hollow, 0, &[Target::Object(host)]);
+    settle_choosing_v1(&mut game, None);
+    let sun = put(&mut game, actor, "Day of Black Sun", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 2), (ManaColor::C, 4)]);
+    let x = if in_range { 4 } else { 3 };
+    cast_v1(&mut game, sun, &[]);
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::ChooseEffectOption { .. } | Decision::ChooseFullRangeCastXValueV59 { .. }
+    ));
+    act_v1(&mut game, Action::ChooseEffectOption(x));
+    assert!(matches!(
+        next_v1(&mut game),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(game.stack.last().unwrap().v4.x_value, x);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(sun).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(host).zone, Zone::Battlefield);
+    assert_eq!(live_link_v1(&game, host), original);
+    assert_eq!(game.objects.get(host).tapped, in_range);
+    let removed = crate::popular_w07_v1::removal_timestamp;
+    assert_eq!(removed(&game, host).is_some(), in_range);
+    let game = r21e_response_v1(game);
+    let expected = if in_range { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "same turn", &copied, loss, expected, true);
+    let later = copied.and_then(|done| {
+        continued_v1(&done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            run_until_v1(
+                state,
+                |game, decision| {
+                    game.active_player == actor
+                        && game.step == Step::Main1
+                        && idle_v1(game, decision)
+                },
+                |_, _| None,
+            );
+            assert_eq!(live_link_v1(state, host), original);
+            assert!(removed(state, host).is_none());
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "after the suppression expires",
+        &later,
+        loss,
+        expected,
+        false,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21j_popular_day_of_black_sun_regenerated_bloodletter() {
+    r21j_regeneration_v1(true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round21j_popular_day_of_black_sun_below_bloodletters_mana_value() {
+    r21j_regeneration_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
