@@ -1423,6 +1423,7 @@ fn flash_sacrificed_spellstutter_sprite_counts_the_faeries_that_remain() {
         // Mental Note mills P1's top two cards, then draws the third.
         let library = state.players[P1.index()].library.clone();
         let (milled, drawn) = ([library[0], library[1]], library[2]);
+        let first = usize::from(reload);
         let (_, generation) =
             flash_in_response(&mut state, sprite, (&[], 0), FlashAnswer::Sacrifice, reload);
         if other_faerie {
@@ -1464,38 +1465,29 @@ fn flash_sacrificed_spellstutter_sprite_counts_the_faeries_that_remain() {
                 }
                 other => panic!("{label}: expected the milled cards' order, got {other:?}"),
             }
-            choose_target(&mut state, Target::Object(milled[0]));
-            // The last card may still be asked for, or placed with no choice.
-            if let Decision::ChooseEffectTargets {
-                player,
-                source,
-                legal_targets,
-                ..
-            } = next(&mut state)
-            {
-                assert_eq!((player, source), (P1, note), "{label}");
-                assert_eq!(legal_targets, vec![Target::Object(milled[1])], "{label}");
-                act(
-                    &mut state,
-                    Action::ChooseEffectTarget(Target::Object(milled[1])),
-                );
-            }
+            // The selection is ordered and the last card is forced, so one
+            // answer orders both: each reload variant picks a different one.
+            choose_target(&mut state, Target::Object(milled[first]));
         }
         settled(&mut state);
-        assert_eq!(zone(&state, note), Zone::Graveyard, "{label}");
         let expected = if other_faerie { draws } else { draws + 1 };
         assert_eq!(
             state.players[P1.index()].draws_this_turn,
             expected,
             "{label}"
         );
+        // P1's graveyard starts empty and every Flash card is P0's.
+        let graveyard = &state.players[P1.index()].graveyard;
         if other_faerie {
             // Countered: nothing is milled or drawn.
+            assert_eq!(*graveyard, vec![note], "{label}");
             assert_eq!(state.players[P1.index()].library, library, "{label}");
         } else {
-            for card in milled {
-                assert_eq!(zone(&state, card), Zone::Graveyard, "{label}");
-            }
+            assert_eq!(
+                *graveyard,
+                vec![milled[first], milled[1 - first], note],
+                "{label}"
+            );
             assert_eq!(zone(&state, drawn), Zone::Hand, "{label}");
             assert_eq!(
                 state.players[P1.index()].library[..],
