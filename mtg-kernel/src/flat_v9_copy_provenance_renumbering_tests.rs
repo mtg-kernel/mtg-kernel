@@ -43987,6 +43987,109 @@ fn flat_v9_round19ar_eternal_old_equip_cannot_restore_an_enforcer_after_cleanup(
     detached_aegis_source_v1(false, true);
 }
 
+/// Give the prototype an actual earlier copy of this printing. Without
+/// that record the donor check can stop before it considers the borrow.
+fn earlier_full_golem_copy_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let host = r12a_golem_v1(game, actor, true);
+    let model = r12a_golem_v1(game, actor, false);
+    let saheeli = cast_artificer_v1(game, actor);
+    saheeli_copy_v1(game, saheeli, host, model);
+    assert!(!crate::eternal_pauper_pf2c_v1::shows_prototype(game, host));
+    r9b_bolted_v1(game, actor, saheeli).unwrap();
+    r21k_first_main_v1(game, actor.opponent());
+    r21k_first_main_v1(game, actor);
+    let live = game.objects.get(host);
+    assert!(crate::standard_cards_v1::had_card_def(
+        game,
+        host,
+        live.zone_change_count,
+        game.objects.get(model).card_def
+    ));
+    assert!(crate::eternal_pauper_pf2c_v1::shows_prototype(game, host));
+    (host, model)
+}
+
+fn cauldron_before_exile_v1(after_cleanup: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let (host, model) = earlier_full_golem_copy_v1(&mut game);
+    let ballista = ballista_for_response_v1(&mut game);
+    let (aegis, own) = aegis_before_equip_v1(&mut game, "Myr Enforcer");
+    let cauldron = put(
+        &mut game,
+        actor,
+        "Agatha's Soul Cauldron",
+        Zone::Battlefield,
+    );
+    let saheeli = cast_artificer_v1(&mut game, actor);
+    activate_v1(
+        &mut game,
+        saheeli,
+        0,
+        &[Target::Object(aegis), Target::Object(cauldron)],
+    );
+    run_until_v1(&mut game, idle_v1, |_, decision| match decision {
+        Decision::ChooseLegendPermanent { candidates, .. } => {
+            assert!(candidates.contains(&aegis) && candidates.contains(&cauldron));
+            Some(Action::ChooseLegendPermanent(aegis))
+        }
+        _ => None,
+    });
+    assert_eq!(game.objects.get(cauldron).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(aegis).name, "Agatha's Soul Cauldron");
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Graveyard,
+    );
+    activate_v1(&mut game, aegis, 0, &[Target::Object(card)]);
+    settle_choosing_v1(&mut game, Some(elves));
+    assert_eq!(game.objects.get(elves).counters.plus1_plus1, 1);
+    for exiled in [own, card] {
+        assert_eq!(game.objects.get(exiled).zone, Zone::Exile);
+        assert_eq!(
+            game.objects.get(exiled).v4.exiled_by,
+            Some(live_link_v1(&game, aegis))
+        );
+    }
+    if after_cleanup {
+        r21k_first_main_v1(&mut game, actor.opponent());
+        r21k_first_main_v1(&mut game, actor);
+        assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
+        move_aegis_v1(&mut game, aegis, host);
+        assert_eq!(game.objects.get(host).name, "Myr Enforcer");
+        let mut copied = reanimated_v1(&game, actor, host).unwrap();
+        golem_recipient_v1(&copied, host, false);
+        assert_relabeled_game_holds_v1("R19bc own card", actor, &copied);
+        disenchant_aegis_v1(&mut copied, actor, aegis);
+        assert_relabeled_game_holds_v1("R19bc own card returned", actor, &copied);
+    } else {
+        activate_v1(&mut game, ballista, 1, &[Target::Object(host)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(host).damage, 1);
+        assert_eq!(game.objects.get(aegis).name, "Agatha's Soul Cauldron");
+        assert!(crate::eternal_pauper_pf2c_v1::shows_prototype(&game, host));
+        let mut copied = reanimated_v1(&game, actor, model).unwrap();
+        check_other_donor_v1(&copied, model, host);
+        r21k_first_main_v1(&mut copied, actor.opponent());
+        r21k_first_main_v1(&mut copied, actor);
+        check_other_donor_v1(&copied, model, host);
+    }
+}
+
+#[test]
+fn flat_v9_round19bc_eternal_a_cauldron_before_its_exile_cannot_equip() {
+    cauldron_before_exile_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bc_eternal_aegis_after_cauldron_can_lend_its_own_card() {
+    cauldron_before_exile_v1(true);
+}
+
 /// The Aegis exiled a full Golem, but only Greaves equipped the prototype.
 fn greaves_only_equip_v1(after_cleanup: bool) {
     let actor = PlayerId::P0;
