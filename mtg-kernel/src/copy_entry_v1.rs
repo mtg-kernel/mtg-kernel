@@ -9100,6 +9100,124 @@ fn necromancy_returned_sprite_v1(
     .then_some(aura_entry)
 }
 
+/// Round 25a. The only supported permanent spell copy comes from the
+/// spell's own cast trigger. It has no cast of its own. Check the original
+/// cast, creation order and first move even if another copy now covers it.
+/// Its owner is the trigger's controller. No spell can take this creature
+/// spell, but the original can be countered after the copy was made.
+fn permanent_response_entry_v1(state: &GameState, at: usize) -> Option<usize> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::ZoneChange {
+        object,
+        from: Zone::Stack,
+        to: Zone::Battlefield,
+        controller_before,
+    } = history.get(at)?
+    else {
+        return None;
+    };
+    let card = state.objects.try_get(*object)?;
+    let origin = card.spell_copy_origin?;
+    let printing = origin.parent_card_def;
+    if !self_copying_permanent_v1(printing)
+        || card.owner != *controller_before
+        || *controller_before != origin.parent_controller
+        || zone_and_zcc_before(state, *object, at) != Some((Zone::Stack, 0))
+        || zone_and_zcc_at(state, *object, at) != Some((Zone::Battlefield, 1))
+        || !incarnation_had_card_def_v1(state, *object, 1, printing)
+    {
+        return None;
+    }
+    let cast =
+        crate::engine::resolved_permanent_copy_cast_v1(state, *object, origin, printing).ok()?;
+    // Older histories need not have a creation row. If present its
+    // identity belongs only to this spell. A resolved permanent has
+    // neither a cast publication nor a cessation as a virtual spell.
+    for (i, row) in history.of_kinds_v2(&[
+        EventKindV1::SpellCopyCreatedV1,
+        EventKindV1::SpellCopyCeasedV1,
+        EventKindV1::PublishedCastIdentityV1,
+        EventKindV1::SpellCast,
+    ]) {
+        match row {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } if copy == object => {
+                if !stack_item_in_bounds(state, *stack_item_id, None)
+                    || history.iter().enumerate().any(|(j, event)| {
+                        i != j && event_uses_stack_item(event, *stack_item_id, false)
+                    })
+                {
+                    return None;
+                }
+            }
+            CommittedEvent::SpellCopyCeasedV1 { copy, .. } if copy == object => return None,
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == *object => {
+                return None
+            }
+            CommittedEvent::SpellCast { spell, .. } if spell == object => return None,
+            _ => {}
+        }
+    }
+    Some(cast)
+}
+
+fn self_copying_permanent_v1(printing: u16) -> bool {
+    CARD_DEFS.get(usize::from(printing)).is_some_and(|def| {
+        def.has_type(crate::card_def::CardType::Creature)
+            && crate::eternal_cube_c4b_v1::copies_itself_on_the_stack(crate::trigger::triggers_for(
+                printing,
+            ))
+    })
+}
+
+/// An intervening permanent copy either ceases on the stack or enters
+/// as a token within this same window. Check the actual entry separately
+/// so a missing creation record cannot hide a contradictory movement.
+/// Only a checked copy row is consumed. Other spells keep their own scans.
+fn permanent_response_row_v1(
+    state: &GameState,
+    after: usize,
+    before: usize,
+    at: usize,
+    row: &CommittedEvent,
+) -> Option<bool> {
+    match row {
+        CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. }
+            if self_copying_permanent_v1(origin.parent_card_def) =>
+        {
+            let card = state.objects.try_get(*copy)?;
+            if card.spell_copy_origin != Some(*origin) {
+                return None;
+            }
+            if !card.v4.is_token {
+                ended_spell_copy_v1(state, at, before)?;
+            } else if !state.engine.event_history[at + 1..before]
+                .iter()
+                .any(|event| {
+                    matches!(event, CommittedEvent::ZoneChange {
+                    object, from: Zone::Stack, to: Zone::Battlefield, ..
+                } if object == copy)
+                })
+            {
+                return None;
+            }
+            Some(true)
+        }
+        CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            to: Zone::Battlefield,
+            ..
+        } if state.objects.try_get(*object)?.spell_copy_origin.is_some() => {
+            (permanent_response_entry_v1(state, at)? > after).then_some(true)
+        }
+        _ => Some(false),
+    }
+}
+
 /// All three response windows read the same physical cast record. A
 /// retarget adds target rows to the same cast. A concealed printing
 /// still has an owner, one stack incarnation and an adjacent cast marker.
@@ -9166,6 +9284,11 @@ fn completed_answers_v1(state: &GameState, copies: &EntryCopiesV1, from: usize, 
         let Some(event) = history.get(i) else {
             return false;
         };
+        match permanent_response_row_v1(state, from, to, i, event) {
+            Some(true) => continue,
+            Some(false) => {}
+            None => return false,
+        }
         match event {
             row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
             | CommittedEvent::SpellCast { .. }) => {
@@ -9456,7 +9579,11 @@ fn completed_counter_responses_v1(
     // Every outstanding response has its own cast identity and generation.
     let mut responses = Vec::new();
     for i in targeted + 1..at {
-        match history.get(i)? {
+        let event = history.get(i)?;
+        if permanent_response_row_v1(state, targeted, at, i, event)? {
+            continue;
+        }
+        match event {
             row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
             | CommittedEvent::SpellCast { .. }) => {
                 if !response_cast_row_v1(state, i, row, &mut responses) {
@@ -9831,6 +9958,11 @@ fn completed_spells_between_v1(
         let Some(event) = history.get(i) else {
             return false;
         };
+        match permanent_response_row_v1(state, from, to, i, event) {
+            Some(true) => continue,
+            Some(false) => {}
+            None => return false,
+        }
         match event {
             row @ (CommittedEvent::PublishedCastIdentityV1 { .. }
             | CommittedEvent::SpellCast { .. }) => {
@@ -9928,6 +10060,9 @@ fn unrelated_creature_entry_v1(state: &GameState, copies: &EntryCopiesV1, at: us
     let Some(card) = state.objects.try_get(*object) else {
         return false;
     };
+    if *from == Zone::Stack && card.spell_copy_origin.is_some() {
+        return permanent_response_entry_v1(state, at).is_some();
+    }
     let owner = card.owner;
     let printing = match from {
         Zone::Stack => {
@@ -10154,6 +10289,9 @@ fn completed_responses_v1(
         let event = history.get(i)?;
         if is_step_boundary(event) {
             return None;
+        }
+        if permanent_response_row_v1(state, published, entry, i, event)? {
+            continue;
         }
         let mut returned_under = None;
         match event {
@@ -11821,6 +11959,9 @@ fn unspent_entry_trigger_v1(
     let mut guides = Vec::new();
     for i in entered + 1..entry {
         let event = history.get(i)?;
+        if permanent_response_row_v1(state, entered, entry, i, event)? {
+            continue;
+        }
         match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
                 if !open.iter().any(|&(spell, ..)| spell == receipt.spell) {

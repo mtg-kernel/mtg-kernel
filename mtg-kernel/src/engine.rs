@@ -5895,6 +5895,21 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     } else {
         live.card_def
     };
+    resolved_permanent_copy_cast_v1(state, object, origin, printing).map(|_| ())
+}
+
+/// Check the copy as it entered and return its parent's cast position.
+/// A current target needs the unambiguous printing recovered above.
+/// A historical response can bind the original printing independently
+/// of layers that have since covered the token.
+pub(crate) fn resolved_permanent_copy_cast_v1(
+    state: &GameState,
+    object: ObjectId,
+    origin: SpellCopyOriginV4,
+    printing: u16,
+) -> Result<usize, String> {
+    let invalid = || "resolved permanent spell copy lost its exact ancestry".to_string();
+    let live = state.objects.try_get(object).ok_or_else(invalid)?;
     if !live.v4.is_token
         || live.spell_copy_origin != Some(origin)
         || live.v4.spell_cast_origin.is_some()
@@ -5962,7 +5977,7 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     if changes.any(|(_, _, to)| to == Zone::Battlefield) {
         return Err(invalid());
     }
-    Ok(())
+    Ok(cast_at)
 }
 
 /// The parts of [`authenticate_resolved_permanent_copy`] that read no cast
