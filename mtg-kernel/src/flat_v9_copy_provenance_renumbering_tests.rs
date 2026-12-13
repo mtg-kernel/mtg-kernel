@@ -43095,15 +43095,46 @@ fn copy_and_exile_order_v1(
 
 #[test]
 fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
-    wrenn_then_swords_v1(false);
+    unrelated_swords_v1(SwordsAimV1::Wrenn);
 }
 
 #[test]
 fn flat_v9_round19aj_eternal_a_lutri_copy_exiles_above_the_earlier_target() {
-    wrenn_then_swords_v1(true);
+    unrelated_swords_v1(SwordsAimV1::Copied);
 }
 
-fn wrenn_then_swords_v1(copy: bool) {
+#[test]
+fn flat_v9_round19an_eternal_a_ballista_above_swords_cannot_supply_the_aegis_aim() {
+    unrelated_swords_v1(SwordsAimV1::Ballista);
+}
+
+#[test]
+fn flat_v9_round19an_eternal_a_ballista_above_shock_keeps_the_aegis_aim() {
+    completed_aegis_response_v1(AegisResponseV1::Ballista);
+}
+
+fn ballista_for_response_v1(game: &mut GameState) -> ObjectId {
+    let actor = PlayerId::P0;
+    let ballista = put(game, actor, "Walking Ballista", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::C, 4)]);
+    cast_v1(game, ballista, &[]);
+    run_until_v1(game, idle_v1, |_, decision| {
+        matches!(decision, Decision::ChooseEffectOption { .. })
+            .then_some(Action::ChooseEffectOption(2))
+    });
+    assert_eq!(game.objects.get(ballista).counters.plus1_plus1, 2);
+    ballista
+}
+
+#[derive(Clone, Copy)]
+enum SwordsAimV1 {
+    Wrenn,
+    Copied,
+    Ballista,
+}
+
+fn unrelated_swords_v1(aim: SwordsAimV1) {
+    let copy = matches!(aim, SwordsAimV1::Copied);
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -43115,13 +43146,18 @@ fn wrenn_then_swords_v1(copy: bool) {
         "Boulderbranch Golem",
         Zone::Battlefield,
     );
-    let wrenn = put(&mut game, actor, "Wrenn and Six", Zone::Hand);
-    add_mana_v1(&mut game, actor, &[(ManaColor::R, 1), (ManaColor::G, 1)]);
-    cast_v1(&mut game, wrenn, &[]);
-    settle_choosing_v1(&mut game, None);
-    activate_v1(&mut game, wrenn, 1, &[Target::Object(card)]);
-    settle_choosing_v1(&mut game, None);
-    assert_eq!(game.objects.get(card).damage, 1);
+    let ballista = if matches!(aim, SwordsAimV1::Ballista) {
+        Some(ballista_for_response_v1(&mut game))
+    } else {
+        let wrenn = put(&mut game, actor, "Wrenn and Six", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1), (ManaColor::G, 1)]);
+        cast_v1(&mut game, wrenn, &[]);
+        settle_choosing_v1(&mut game, None);
+        activate_v1(&mut game, wrenn, 1, &[Target::Object(card)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(card).damage, 1);
+        None
+    };
     let swords = put(&mut game, actor, "Swords to Plowshares", Zone::Hand);
     add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
     let before = game.engine.event_history.len();
@@ -43129,7 +43165,19 @@ fn wrenn_then_swords_v1(copy: bool) {
     if copy {
         copy_then_counter_original_v1(&mut game, swords, card);
     }
+    if let Some(ballista) = ballista {
+        activate_v1(&mut game, ballista, 1, &[Target::Object(card)]);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(game.stack.len(), 2);
+        assert_eq!(game.stack[0].source, swords);
+    }
     settle_choosing_v1(&mut game, None);
+    if let Some(ballista) = ballista {
+        assert_eq!(game.objects.get(ballista).counters.plus1_plus1, 1);
+    }
     if copy {
         let (end, exile) = copy_and_exile_order_v1(&game, before, swords, card);
         assert!(exile < end);
@@ -43149,6 +43197,71 @@ fn wrenn_then_swords_v1(copy: bool) {
     check_other_donor_v1(&copied, model, host);
     disenchant_aegis_v1(&mut copied, actor, aegis);
     check_other_donor_v1(&copied, model, host);
+}
+
+/// Paying for Beseech returns the Aegis before the cast is published.
+/// The new trigger chooses its target with the spell already below it.
+#[test]
+fn flat_v9_round19an_eternal_aegis_returns_while_paying_for_beseech() {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
+    r21k_first_main_v1(&mut game, other);
+    let binding = put(&mut game, other, "Leyline Binding", Zone::Hand);
+    add_mana_v1(&mut game, other, &[(ManaColor::W, 1), (ManaColor::C, 5)]);
+    cast_v1(&mut game, binding, &[]);
+    settle_choosing_v1(&mut game, Some(aegis));
+    assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
+    let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let spell = put(&mut game, other, "Beseech the Mirror", Zone::Hand);
+    add_mana_v1(&mut game, other, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+    let start = game.engine.event_history.len();
+    cast_v1(&mut game, spell, &[]);
+    run_until_v1(&mut game, idle_v1, |state, decision| match decision {
+        Decision::ChooseEffectOption { source, .. }
+            if *source == spell && state.objects.get(binding).zone == Zone::Battlefield =>
+        {
+            Some(Action::ChooseEffectOption(1))
+        }
+        Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&binding) => {
+            Some(Action::ChooseCostTarget(binding))
+        }
+        Decision::ChooseTargets { spell: source, .. } if *source == aegis => {
+            Some(Action::ChooseTarget(Target::Object(card)))
+        }
+        _ => None,
+    });
+    assert_eq!(game.objects.get(binding).zone, Zone::Graveyard);
+    assert_eq!(
+        game.objects.get(card).v4.exiled_by,
+        Some(live_link_v1(&game, aegis))
+    );
+    let mut rows = game.engine.event_history[start..].iter();
+    assert!(rows.any(|ev| matches!(ev,
+        CommittedEvent::ZoneChange { object, from: Zone::Exile, to: Zone::Battlefield, .. }
+            if *object == aegis
+    )));
+    assert!(rows.any(|ev| matches!(ev,
+        CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell
+    )));
+    assert!(rows.any(|ev| matches!(ev,
+        CommittedEvent::Targeted { target, .. } if *target == card
+    )));
+    assert!(rows.any(|ev| matches!(ev,
+        CommittedEvent::ZoneChange { object, to: Zone::Exile, .. } if *object == card
+    )));
+    assert!(rows.any(|ev| matches!(ev,
+        CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if *object == spell
+    )));
+    r21k_first_main_v1(&mut game, actor);
+    move_aegis_v1(&mut game, aegis, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    golem_recipient_v1(&copied, host, false);
+    assert_relabeled_game_holds_v1("bargained", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_relabeled_game_holds_v1("returned after bargain", actor, &copied);
 }
 
 #[test]
@@ -43177,6 +43290,7 @@ enum AegisResponseV1 {
     Recall,
     CopiedShock,
     Sage,
+    Ballista,
 }
 
 fn completed_aegis_response_v1(response: AegisResponseV1) {
@@ -43189,6 +43303,8 @@ fn completed_aegis_response_v1(response: AegisResponseV1) {
         "Boulderbranch Golem",
         Zone::Battlefield,
     );
+    let ballista =
+        matches!(response, AegisResponseV1::Ballista).then(|| ballista_for_response_v1(&mut game));
     let answer = if matches!(response, AegisResponseV1::Recall) {
         let emeritus = put(&mut game, actor, "Emeritus of Ideation", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
@@ -43234,7 +43350,19 @@ fn completed_aegis_response_v1(response: AegisResponseV1) {
     if matches!(response, AegisResponseV1::CopiedShock) {
         copy_then_counter_original_v1(&mut game, spell, card);
     }
+    if let Some(ballista) = ballista {
+        activate_v1(&mut game, ballista, 1, &[Target::Object(card)]);
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(game.stack.len(), 3);
+        assert_eq!(game.stack[1].source, spell);
+    }
     settle_choosing_v1(&mut game, None);
+    if let Some(ballista) = ballista {
+        assert_eq!(game.objects.get(ballista).counters.plus1_plus1, 1);
+    }
     if matches!(response, AegisResponseV1::Recall) {
         let response_rows = &game.engine.event_history[before..];
         let identity = response_rows
