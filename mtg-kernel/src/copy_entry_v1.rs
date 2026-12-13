@@ -10237,14 +10237,20 @@ struct TakenSpellV1 {
 /// that row names the parent itself or its run's crime is another player's
 /// or a copy's. Round 31c (rulings 3062-3075, review of 06fad1f02, finding
 /// 3): or when that row, not the parent's announcement, breaks the retarget
-/// contract (`retarget_bound_v1`) before the creation.
+/// contract (`retarget_bound_v1`) before the creation. Round 32f (rulings
+/// 3212-3227, review of 973fa2c76, finding 6): or when that row is a
+/// physical parent's announcement that is not the run just before its
+/// publication under its caster, naming a spell alive on the stack where it
+/// was written.
 fn copy_parent_aim_v1(
     state: &GameState,
     origin: crate::state::SpellCopyOriginV4,
     created: usize,
 ) -> Option<(ObjectId, u32)> {
     let history = &state.engine.event_history;
-    let (made, parent) = history
+    // The parent's publication or creation, its identity, and a physical
+    // parent's caster as its receipt records it.
+    let (made, parent, caster) = history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
             EventKindV1::SpellCopyCreatedV1,
@@ -10256,7 +10262,7 @@ fn copy_parent_aim_v1(
                     && receipt.spell == origin.parent
                     && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
             {
-                Some((position, receipt.stack_item_id))
+                Some((position, receipt.stack_item_id, Some(receipt.controller)))
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
@@ -10267,7 +10273,7 @@ fn copy_parent_aim_v1(
                 && zone_and_zcc_before(state, *copy, position + 1)
                     == Some((Zone::Stack, origin.parent_stack_zone_change_count)) =>
             {
-                Some((position, *stack_item_id))
+                Some((position, *stack_item_id, None))
             }
             _ => None,
         })
@@ -10329,6 +10335,25 @@ fn copy_parent_aim_v1(
         }) if *targeting_stack_item == parent => Some(*player),
         _ => None,
     };
+    // Round 32f (rulings 3212-3227, review of 973fa2c76, finding 6): a
+    // physical parent's announcement, however early, before the window
+    // where the copy is read included, is checked against its own receipt:
+    // the run just before its publication (`engine::log_final_targeting_events`,
+    // then `cast_identity_v1::publish`), under its caster, naming a spell
+    // alive on the stack where it was written (`stack_incarnation_live_v1`),
+    // as a collected cast's is. An aim impossible when it was chosen is no
+    // contract to keep. One that became illegal later still is, and its
+    // liveness at the copy's creation is not required. Only that one row is
+    // read: a later retarget is bound above, and a copied parent's first run
+    // as before.
+    if !origin.parent_was_copy
+        && announced
+        && (row + 1 + usize::from(crime.is_some()) != made
+            || caster != Some(controller)
+            || !stack_incarnation_live_v1(state, aim, row))
+    {
+        return None;
+    }
     (aim.0 != origin.parent
         && crime.is_none_or(|player| !origin.parent_was_copy && player == controller))
     .then_some(aim)
@@ -11004,6 +11029,10 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   two retarget rows read here, a collected spell's, a spell observer's,
 ///   such a copy's or a read taker's, share one writer's departure, nor both
 ///   lie inside a resolution the history ends in (`exits`).
+/// - Round 32f (finding 6): a physical parent's announcement, however
+///   early, gives a copy a kept contract only when it was possible as
+///   written: the run just before its publication, under its caster,
+///   naming a spell alive there (`copy_parent_aim_v1`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
