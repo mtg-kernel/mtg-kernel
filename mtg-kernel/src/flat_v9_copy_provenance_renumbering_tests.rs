@@ -18888,6 +18888,7 @@ fn two_paid_landfalls_v1(with_creature: bool) {
 fn stifle_arbor_landfall_v1(
     game: &mut GameState,
     host: Option<crate::state::ObjectLinkV4>,
+    response: impl FnOnce(&mut GameState),
 ) -> (ObjectId, usize) {
     use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
     let actor = PlayerId::P0;
@@ -18908,6 +18909,18 @@ fn stifle_arbor_landfall_v1(
         |_, _| None,
     );
     let trigger = game.stack.last().unwrap().v4.stack_item_id;
+    response(game);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                && state
+                    .stack
+                    .last()
+                    .is_some_and(|item| item.v4.stack_item_id == trigger)
+        },
+        |_, _| None,
+    );
     cast_stifle_v1(game, stifle, trigger);
     settle_choosing_v1(game, None);
     assert_eq!(game.objects.get(arbor).zone, Zone::Battlefield);
@@ -18940,7 +18953,7 @@ fn flat_v9_round18d_eternal_countered_host_survives_madness_abort() {
         let host = if named { imp } else { angler };
         let link = live_link_v1(&game, host);
         bestow_nantuko_v1(&mut game, actor, host);
-        let (arbor, counter) = stifle_arbor_landfall_v1(&mut game, Some(link));
+        let (arbor, counter) = stifle_arbor_landfall_v1(&mut game, Some(link), |_| {});
         // Deny the real Madness attempt any land or black mana.
         let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
         add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
@@ -19003,6 +19016,60 @@ fn flat_v9_round18d_eternal_countered_host_survives_madness_abort() {
             );
         }
         madness_b21_verdict_v1(&mut wrong, "R18d B21", actor, &Ok(post));
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round18e_eternal_bestow_host_must_survive_until_landfall() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for before in [true, false] {
+        let mut game = ready_v1(actor);
+        let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        reanimate_metamorph_copying_v1(&mut game, actor, angler);
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let host = live_link_v1(&game, elves);
+        bestow_nantuko_v1(&mut game, actor, elves);
+        let bomb = put(&mut game, actor, "Aether Spellbomb", Zone::Battlefield);
+        let bounce = |state: &mut GameState| {
+            add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
+            activate_v1(state, bomb, 0, &[Target::Object(elves)]);
+        };
+        if before {
+            bounce(&mut game);
+            settle_choosing_v1(&mut game, None);
+        }
+        let (arbor, row) =
+            stifle_arbor_landfall_v1(&mut game, (!before).then_some(host), |state| {
+                if !before {
+                    bounce(state);
+                }
+            });
+        assert_eq!(game.objects.get(elves).zone, Zone::Hand);
+        let moves = |id| r9e_moves_v1(&game, id, 0..row);
+        let (left, entered) = (moves(elves)[0], moves(arbor)[0]);
+        assert_eq!(left < entered, before);
+        let label = format!("R18e bounce before landfall={before}");
+        verdict_v1(&mut wrong, &label, &game, false);
+        madness_b21_verdict_v1(&mut wrong, &label, actor, &Ok(game.clone()));
+        if before {
+            let change = |state: &GameState, claim: bool| {
+                with_history_row_v1(state, row, |record| {
+                    record["CopyEntryProvenanceV1"]["journal"]["AbilityCountered"]["kind"]
+                        ["SpringheartLandfall"]["producer"]["attached_to"] =
+                        serde_json::to_value(claim.then_some(host)).unwrap();
+                })
+            };
+            let altered = change(&game, true);
+            verdict_v1(&mut wrong, "R18e named host already gone", &altered, true);
+            verdict_v1(
+                &mut wrong,
+                "R18e unattached restored",
+                &change(&altered, false),
+                false,
+            );
+        }
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
