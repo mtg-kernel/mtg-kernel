@@ -40718,6 +40718,113 @@ fn golem_beneath_layers_v1(paid: bool) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+#[test]
+fn flat_v9_round19z_eternal_aegis_hides_a_prototype_of_the_same_printing() {
+    checked_aegis_targets_v1("Boulderbranch Golem", false, false);
+}
+
+#[test]
+fn flat_v9_round19z_eternal_aegis_covers_a_different_printing() {
+    checked_aegis_targets_v1("Myr Enforcer", false, false);
+}
+
+#[test]
+fn flat_v9_round19z_eternal_aegis_hides_a_paid_token_prototype() {
+    checked_aegis_targets_v1("Boulderbranch Golem", true, false);
+}
+
+#[test]
+fn flat_v9_round19z_eternal_skydiver_targets_the_equipment_instead_of_the_host() {
+    checked_aegis_targets_v1("Myr Enforcer", false, true);
+}
+
+/// Keep the exile, copy choices and every receipt in place. Change one
+/// targeting generation on either side of the exile, then put it back.
+fn checked_aegis_targets_v1(printing: &str, paid: bool, skydiver: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = if skydiver {
+        put(&mut game, actor, "Thieving Skydiver", Zone::Hand)
+    } else {
+        let golem = r12a_golem_v1(&mut game, actor, true);
+        if paid {
+            paid_golem_v1(&mut game, actor, golem)
+        } else {
+            golem
+        }
+    };
+    let card = put(&mut game, actor.opponent(), printing, Zone::Battlefield);
+    let definition = game.objects.get(card).card_def;
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    let before = game.engine.event_history.len();
+    cast_v1(&mut game, aegis, &[]);
+    settle_choosing_v1(&mut game, Some(card));
+    let source = live_link_v1(&game, aegis);
+    assert_eq!(game.objects.get(card).v4.exiled_by, Some(source));
+    let chosen = targeted_after_v1(&game, before, card);
+    let exiled = game.engine.event_history.len();
+    if skydiver {
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 4)]);
+        cast_v1(&mut game, host, &[]);
+        assert!(matches!(next_v1(&mut game), Decision::ChooseKicker { .. }));
+        act_v1(&mut game, Action::ChooseKicker(true));
+        assert!(matches!(
+            next_v1(&mut game),
+            Decision::ChooseEffectOption {
+                option_count: 3,
+                ..
+            }
+        ));
+        act_v1(&mut game, Action::ChooseEffectOption(2));
+        settle_choosing_v1(&mut game, Some(aegis));
+    } else {
+        add_mana_v1(&mut game, actor, &[(ManaColor::W, 2)]);
+        activate_v1(&mut game, aegis, 0, &[Target::Object(host)]);
+        settle_choosing_v1(&mut game, None);
+    }
+    assert_eq!(
+        game.objects.get(aegis).v4.attached_to,
+        Some(live_link_v1(&game, host))
+    );
+    assert_eq!(game.objects.get(host).card_def, definition);
+    let attached = targeted_after_v1(&game, exiled, if skydiver { aegis } else { host });
+    assert!(chosen < exiled && exiled <= attached);
+    let copied = reanimated_v1(&game, actor, host);
+    let removed = copied.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |g| {
+            disenchant_aegis_v1(g, actor, aegis);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (label, result) in [("equipped", &copied), ("disenchanted", &removed)] {
+        finished_verdicts_v1(&mut wrong, label, result, &[]);
+        finished_relabeled_verdict_v1(&mut wrong, label, actor, result);
+        if let Ok(g) = result {
+            let receiver = golem_recipient_v1(g, host, false);
+            assert_eq!(g.objects.get(receiver).card_def, definition);
+            // Distinct live printings agree while equipped. Once the copy
+            // ends the underlying form forces the historical comparison.
+            if g.objects.get(aegis).zone == Zone::Battlefield {
+                continue;
+            }
+            for (phase, at) in [("exile", chosen), ("attachment", attached)] {
+                let name = format!("R19z {label} {phase}");
+                let row = serde_json::to_value(g.engine.event_history.get(at).unwrap()).unwrap();
+                let changed = with_history_row_v1(g, at, |event| {
+                    let count = &mut event["Targeted"]["target_zone_change_count"];
+                    *count = (count.as_u64().unwrap() + 1).into();
+                });
+                verdict_v1(&mut wrong, &name, &changed, true);
+                let restored = with_history_row_v1(&changed, at, |event| *event = row);
+                verdict_v1(&mut wrong, &format!("{name} restored"), &restored, false);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GolemCaptureV1 {
     Physical,
