@@ -9096,6 +9096,119 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Aegis lends an Elves definition without erasing the underlying Golem's
+/// prototype marker. The recipient keeps that definition after Disenchant.
+#[test]
+fn flat_v9_round15m_eternal_golem_wearing_aegis() {
+    use crate::eternal_pauper_pf2c_v1::is_prototyped_permanent;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, prototype);
+        let link = live_link_v1(&game, golem);
+        let original = game.objects.get(golem).card_def;
+        r10_aegis_after_action_v1(&mut game, actor, golem);
+        let model = game.objects.get(golem).card_def;
+        let aegis = game.players[actor.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&object| game.objects.get(object).name == "Assimilation Aegis")
+            .expect("equipped Aegis");
+        let exile = game
+            .engine
+            .event_history
+            .iter()
+            .position(|row| {
+                matches!(row,
+                    CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Exile, .. }
+                        if game.objects.get(*object).card_def == model)
+            })
+            .expect("the exiled Elves");
+        let finished = reanimated_v1(&game, actor, golem);
+        let removed = finished.as_ref().map_err(Clone::clone).and_then(|state| {
+            continued_v1(state, |state| {
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aegis)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+                assert_eq!(live_link_v1(state, golem), link);
+                assert_eq!(state.objects.get(golem).card_def, original);
+                Ok(())
+            })
+        });
+        for (stage, result) in [("equipped", &finished), ("disenchanted", &removed)] {
+            let label = format!("R15m {stage} prototype={prototype}");
+            finished_verdicts_v1(&mut wrong, &label, result, &[]);
+            if let Ok(state) = result {
+                assert_eq!(is_prototyped_permanent(state, golem), prototype);
+                let recipient = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .find_map(|event| {
+                        let CommittedEvent::MeddlingMageEntryV1 { journal } = event else {
+                            return None;
+                        };
+                        match journal.as_ref() {
+                            JournalV1::MetamorphCopied { entrant, copy, .. }
+                                if copy.copied.source == golem =>
+                            {
+                                assert_eq!(copy.copied.card_def, model);
+                                assert!(!copy.values.as_ref().is_some_and(|v| v.prototyped));
+                                Some(entrant.source)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .expect("Metamorph copied the equipped Golem");
+                assert_eq!(state.objects.get(recipient).card_def, model);
+                assert!(!is_prototyped_permanent(state, recipient));
+                let mut altered = state.clone();
+                let marker = live_link_v1(state, recipient);
+                altered
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .pf2c
+                    .prototyped_permanents
+                    .push(marker);
+                verdict_v1(
+                    &mut wrong,
+                    &format!("{label} marker leaked"),
+                    &altered,
+                    true,
+                );
+                assert_eq!(
+                    altered
+                        .eternal_v1
+                        .as_mut()
+                        .unwrap()
+                        .pf2c
+                        .prototyped_permanents
+                        .pop(),
+                    Some(marker)
+                );
+                verdict_v1(&mut wrong, &format!("{label} restored"), &altered, false);
+                if stage == "disenchanted" {
+                    let missing = r9_unrelated_row_v1(state, exile);
+                    verdict_v1(
+                        &mut wrong,
+                        &format!("{label} missing exile"),
+                        &missing,
+                        true,
+                    );
+                }
+            }
+            finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round10_eternal_unselected_paid_abilities() {
     let actor = PlayerId::P0;
