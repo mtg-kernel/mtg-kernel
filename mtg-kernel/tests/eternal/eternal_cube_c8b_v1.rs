@@ -3149,6 +3149,7 @@ fn assert_absorbing_tyrant(state: &GameState, object: ObjectId, when: &str) {
 /// trigger of P1's Absorbing Man `man` asks P1 once for up to one target and
 /// P1 chooses `target`. The trigger has resolved when this returns.
 fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) {
+    assert_eq!(state.active_player, P0);
     let turn = state.turn;
     let mut prompts = 0;
     run_until(
@@ -3156,7 +3157,6 @@ fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) 
         |s| {
             s.active_player == P1
                 && s.step == Step::Main1
-                && s.turn > turn
                 && s.stack.is_empty()
                 && s.engine.pending_triggers.is_empty()
         },
@@ -3178,6 +3178,8 @@ fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) 
             _ => None,
         },
     );
+    // The turn counter advances when play returns to the starting player, P0.
+    assert_eq!(state.turn, turn, "stopped at P1's first precombat main");
     assert_eq!(prompts, 1, "Absorbing Man's trigger chose its target once");
 }
 
