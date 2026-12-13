@@ -7253,9 +7253,11 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                     else {
                         return Err(invalid);
                     };
-                    // A Storm copy takes its parent's owner and controller
-                    // from its cast, frozen before anyone could gain control
-                    // of the spell (round 8, audit finding 6).
+                    // A Storm copy's origin records its parent's owner and
+                    // controller from its cast, frozen before anyone could
+                    // gain control of the spell (round 8, audit finding 6).
+                    // These are the parent's: the copy object itself is
+                    // owned by the controller it was created under (707.10).
                     if stack_item_id != copy
                         || origin.parent_was_copy
                         || origin.parent_card_def != printing
@@ -41324,7 +41326,7 @@ pub(crate) fn create_storm_spell_copies(
             let copy_source = staged.objects.push(crate::state::GameObject {
                 card_def: binding.source_contract.card_def,
                 name: parent_name.clone(),
-                owner: binding.source_contract.owner,
+                owner: binding.source_contract.controller,
                 controller: binding.source_contract.controller,
                 zone: Zone::Stack,
                 tapped: false,
@@ -41408,7 +41410,7 @@ pub(crate) fn create_targeted_storm_copies_v1(
             let copy_source = staged.objects.push(crate::state::GameObject {
                 card_def: binding.source_contract.card_def,
                 name: parent_name.clone(),
-                owner: binding.source_contract.owner,
+                owner: binding.source_contract.controller,
                 controller: binding.source_contract.controller,
                 zone: Zone::Stack,
                 tapped: false,
