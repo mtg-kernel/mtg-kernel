@@ -1138,6 +1138,13 @@ pub(crate) fn validate_ability_countered_receipt(
                         )
                 })
                 && object_was_link_on_battlefield_prior_to(state, link, at)
+                // The attachment is captured with the trigger. Its host can
+                // have left since, but it cannot be the Aura itself or an
+                // incarnation that never reached the battlefield.
+                && producer.attached_to.is_none_or(|host| {
+                    host.object != link.object
+                        && object_was_link_on_battlefield_prior_to(state, host, at)
+                })
                 && springheart_counter_witnessed_v1(state, at, producer)
         }
         CounteredAbilityKindV1::LandAnimate { host } => {
