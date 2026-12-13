@@ -46644,6 +46644,9 @@ enum EarlierEquipmentV1 {
     Servo,
     SolitudeCopy,
     AegisCopy,
+    LaterModel,
+    ExpiredModel,
+    LiveModel,
 }
 
 fn later_equipment_v1(form: EarlierEquipmentV1) {
@@ -46653,6 +46656,30 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
     let (host, full) = earlier_full_golem_copy_v1(&mut game);
     let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
     let saheeli = cast_artificer_v1(&mut game, actor);
+    // Keep this candidate on one incarnation throughout. For the early
+    // cases remove the printed model before the Metamorph enters.
+    let greaves = matches!(
+        form,
+        EarlierEquipmentV1::LaterModel
+            | EarlierEquipmentV1::ExpiredModel
+            | EarlierEquipmentV1::LiveModel
+    )
+    .then(|| put(&mut game, actor, "Lightning Greaves", Zone::Battlefield));
+    if matches!(
+        form,
+        EarlierEquipmentV1::ExpiredModel | EarlierEquipmentV1::LiveModel
+    ) {
+        let printed = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
+        let model = greaves.unwrap();
+        saheeli_copy_v1(&mut game, saheeli, model, printed);
+        disenchant_aegis_v1(&mut game, actor, printed);
+        assert_eq!(game.objects.get(model).name, "Assimilation Aegis");
+        if matches!(form, EarlierEquipmentV1::ExpiredModel) {
+            r21k_first_main_v1(&mut game, other);
+            r21k_first_main_v1(&mut game, actor);
+            assert_eq!(game.objects.get(model).name, "Lightning Greaves");
+        }
+    }
     let equipment = match form {
         EarlierEquipmentV1::Greaves | EarlierEquipmentV1::Servo => {
             let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Hand);
@@ -46685,14 +46712,25 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
                 greaves
             }
         }
-        EarlierEquipmentV1::SolitudeCopy | EarlierEquipmentV1::AegisCopy => {
-            let real = matches!(form, EarlierEquipmentV1::AegisCopy);
+        EarlierEquipmentV1::SolitudeCopy
+        | EarlierEquipmentV1::AegisCopy
+        | EarlierEquipmentV1::LaterModel
+        | EarlierEquipmentV1::ExpiredModel
+        | EarlierEquipmentV1::LiveModel => {
+            let real = matches!(
+                form,
+                EarlierEquipmentV1::AegisCopy | EarlierEquipmentV1::LiveModel
+            );
             let name = if real {
                 "Assimilation Aegis"
             } else {
                 "Solitude"
             };
-            let original = put(&mut game, actor, name, Zone::Battlefield);
+            let original = if matches!(form, EarlierEquipmentV1::LiveModel) {
+                greaves.unwrap()
+            } else {
+                put(&mut game, actor, name, Zone::Battlefield)
+            };
             let copy = put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand);
             add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
             cast_v1(&mut game, copy, &[]);
@@ -46757,6 +46795,15 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
         _ => None,
     });
     assert!(declined.get());
+    if matches!(form, EarlierEquipmentV1::LaterModel) {
+        let model = greaves.unwrap();
+        let before = live_link_v1(&game, model);
+        saheeli_copy_v1(&mut game, saheeli, model, aegis);
+        r21k_first_main_v1(&mut game, other);
+        r21k_first_main_v1(&mut game, actor);
+        assert_eq!(live_link_v1(&game, model), before);
+        assert_eq!(game.objects.get(model).name, "Lightning Greaves");
+    }
     saheeli_copy_v1(&mut game, saheeli, equipment, aegis);
     assert_eq!(live_link_v1(&game, equipment), link);
     assert!(crate::standard_cards_v1::had_card_def(
@@ -46786,6 +46833,21 @@ fn flat_v9_round19bh_eternal_cast_metamorph_had_no_earlier_aegis() {
 #[test]
 fn flat_v9_round19bh_eternal_cast_metamorph_had_an_earlier_aegis() {
     later_equipment_v1(EarlierEquipmentV1::AegisCopy);
+}
+
+#[test]
+fn flat_v9_round19bo_eternal_an_aegis_model_cannot_appear_after_metamorph() {
+    later_equipment_v1(EarlierEquipmentV1::LaterModel);
+}
+
+#[test]
+fn flat_v9_round19bo_eternal_an_expired_aegis_model_cannot_supply_metamorph() {
+    later_equipment_v1(EarlierEquipmentV1::ExpiredModel);
+}
+
+#[test]
+fn flat_v9_round19bo_eternal_an_active_aegis_model_can_supply_metamorph() {
+    later_equipment_v1(EarlierEquipmentV1::LiveModel);
 }
 
 #[derive(Clone, Copy)]
