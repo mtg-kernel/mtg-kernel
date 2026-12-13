@@ -305,11 +305,9 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
         })
 }
 
-/// Whether `object` on the battlefield is currently a prototyped permanent:
-/// it carries the prototype mark and shows it. A permanent whose newest copy
-/// effect is an Assimilation Aegis copy has the exiled card's own values
-/// (707.2), so it is not prototyped even when that card is the same printing.
-/// The mark stays beneath the copy for when it ends.
+/// Whether `object` on the battlefield is currently a prototyped permanent.
+/// This is the prototype mark itself, which stays beneath an Assimilation
+/// Aegis copy applied over it. `shows_prototype` tells whether it shows.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
@@ -320,12 +318,19 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
     let Some(live) = state.objects.try_get(object) else {
         return false;
     };
-    if live.zone != Zone::Battlefield {
-        return false;
-    }
-    let link = live_link(state, object);
-    pf2c.prototyped_permanents.contains(&link)
-        && !crate::standard_cards_v1::aegis_copy_on_top(state, link)
+    live.zone == Zone::Battlefield
+        && pf2c
+            .prototyped_permanents
+            .contains(&live_link(state, object))
+}
+
+/// Whether `object` on the battlefield shows its prototype mark. A permanent
+/// whose newest copy effect is an Assimilation Aegis copy has the exiled
+/// card's own values (707.2), so it does not, even when that card is the same
+/// printing. The mark stays beneath the copy for when it ends.
+pub(crate) fn shows_prototype(state: &GameState, object: ObjectId) -> bool {
+    is_prototyped_permanent(state, object)
+        && !crate::standard_cards_v1::aegis_copy_on_top(state, live_link(state, object))
 }
 
 /// Whether `object`'s current incarnation carries the prototype mark, shown
@@ -439,7 +444,7 @@ pub(crate) fn apply_pending_token_prototyped(state: &mut GameState, object: Obje
 /// Prototype mana value of a battlefield permanent (4 for a prototyped
 /// Boulderbranch Golem). Stack spells read `prototype_stack_mana_value`.
 pub(crate) fn prototype_battlefield_mana_value(state: &GameState, object: ObjectId) -> Option<u16> {
-    if !is_prototyped_permanent(state, object) {
+    if !shows_prototype(state, object) {
         return None;
     }
     definition(state, object)
@@ -465,7 +470,7 @@ pub(crate) fn prototype_stack_mana_value(
 /// Prototype color mask of a spell on the stack or a permanent on the
 /// battlefield (CR 718.3b-c).
 pub(crate) fn prototype_color_mask(state: &GameState, object: ObjectId) -> Option<u8> {
-    if !is_prototyped_stack_spell(state, object) && !is_prototyped_permanent(state, object) {
+    if !is_prototyped_stack_spell(state, object) && !shows_prototype(state, object) {
         return None;
     }
     definition(state, object)
@@ -476,7 +481,7 @@ pub(crate) fn prototype_color_mask(state: &GameState, object: ObjectId) -> Optio
 /// Prototype base power and toughness of a permanent on the battlefield (or a
 /// spell on the stack, if queried).
 pub(crate) fn prototype_base_pt(state: &GameState, object: ObjectId) -> Option<(i32, i32)> {
-    if !is_prototyped_permanent(state, object) && !is_prototyped_stack_spell(state, object) {
+    if !shows_prototype(state, object) && !is_prototyped_stack_spell(state, object) {
         return None;
     }
     definition(state, object)
