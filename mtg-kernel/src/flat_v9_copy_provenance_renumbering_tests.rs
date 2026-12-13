@@ -57265,6 +57265,7 @@ fn flat_v9_round12k_eternal_reanimate_arbor_with_flashback() {
 enum ShowCopySaveV1 {
     Current,
     CheckBounds,
+    ScanBounds,
     BeforeResolution,
     AfterResolution,
     EarlierRecords,
@@ -57565,17 +57566,27 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         }
         assert!(wrong.is_empty(), "{saved:?}: {wrong:?}");
     }
-    if saved == CheckBounds {
+    if matches!(saved, CheckBounds | ScanBounds) {
         // A missing creation cannot excuse contradictory surviving rows.
         // Exercise the retained reader, independently of the restore checks
         // on the copy itself. Keep the original cast below the trigger.
         let departure = serde_json::to_value(&copied.engine.event_history[ceased]).unwrap();
         let gap = with_rows_spliced_v1(&copied, ceased, 1, &[]);
         let mut wrong = Vec::new();
+        // Change only the lookup used in the retained check. Generate
+        // the game and all edits with the standard history index.
+        let mut check = |label: &str, state: &GameState, refuse| {
+            let mut read = || verdict_v1(&mut wrong, label, state, refuse);
+            if saved == ScanBounds {
+                crate::event_history_v1::guard_tests_v1::with_scans_forced(read);
+            } else {
+                read();
+            }
+        };
         let resumed = with_rows_spliced_v1(&copied, creation, 1, &[]);
-        verdict_v1(&mut wrong, "old copy with departure", &resumed, false);
+        check("old copy with departure", &resumed, false);
         let resolved = with_rows_spliced_v1(&gap, creation, 1, &[]);
-        verdict_v1(&mut wrong, "old copy before both records", &resolved, false);
+        check("old copy before both records", &resolved, false);
         for (at, label) in [
             (first, "old copy gone before entry"),
             (second, "old copy gone between entries"),
@@ -57584,7 +57595,7 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         ] {
             let shifted = with_rows_spliced_v1(&gap, at, 0, std::slice::from_ref(&departure));
             let old = with_rows_spliced_v1(&shifted, creation, 1, &[]);
-            verdict_v1(&mut wrong, label, &old, true);
+            check(label, &old, true);
         }
 
         // Even without a departure, the parent must be the right cast
@@ -57594,7 +57605,7 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         })
         .unwrap();
         let earlier = with_rows_spliced_v1(&gap, creation, 1, &[boundary]);
-        verdict_v1(&mut wrong, "old copy across combat", &earlier, true);
+        check("old copy across combat", &earlier, true);
         let mut other_cast = resolved;
         other_cast
             .objects
@@ -57603,7 +57614,7 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
             .as_mut()
             .unwrap()
             .parent_stack_zone_change_count += 1;
-        verdict_v1(&mut wrong, "old copy of another cast", &other_cast, true);
+        check("old copy of another cast", &other_cast, true);
         assert!(wrong.is_empty(), "{wrong:?}");
     }
     disenchant_aegis_v1(&mut copied, actor, aegis);
@@ -57659,4 +57670,9 @@ fn flat_v9_round19cv_eternal_a_lone_storm_placement_predates_the_show_cast() {
 #[test]
 fn flat_v9_round19cv_eternal_an_empty_storm_batch_predates_the_show_cast() {
     copied_show_joint_entries_v1(ShowCopySaveV1::EarlierStormBatch);
+}
+
+#[test]
+fn flat_v9_round19cw_eternal_old_show_copy_bounds_without_the_history_index() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::ScanBounds);
 }
