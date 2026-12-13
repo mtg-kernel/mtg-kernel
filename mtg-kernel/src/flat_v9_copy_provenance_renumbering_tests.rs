@@ -16250,7 +16250,8 @@ enum R9lRouteV1 {
     /// trigger on top, at the owner's own priority, removes Brainstorm
     /// (`R15lRemovalV1`) before the counter resolves
     /// (`r16a_counter_and_removal_v1`).
-    RemovedAfterTarget(R16aCounterV1, R15lRemovalV1),
+    /// The last field requests a Misdirection from Ritual to Brainstorm.
+    RemovedAfterTarget(R16aCounterV1, R15lRemovalV1, bool),
 }
 
 /// Round 16a of PR #1173 (rulings 1770-1779): the counter aimed at Dark
@@ -16615,14 +16616,14 @@ fn r9l_game_v1(
     };
     // Round 17a: the owner's Aether Vial at two charge counters for its
     // second Sprite.
-    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::VialSprite) = route {
+    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::VialSprite, _) = route {
         let vial = put(&mut state, owner, "Aether Vial", Zone::Battlefield);
         state.objects.get_mut(vial).counters.charge = 2;
     }
     // Round 18a: the second Sprite in a graveyard for its return
     // (`r18a_graveyard_sprite_v1`). Round 18b: in the owner's own, above
     // the Image, its top creature card.
-    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::ReturnedSprite(how)) = route {
+    if let R9lRouteV1::RemovedAfterTarget(_, R15lRemovalV1::ReturnedSprite(how), _) = route {
         put(
             &mut state,
             r18a_graveyard_owner_v1(how, owner),
@@ -16958,16 +16959,19 @@ fn r9l_game_v1(
                     let [_, sprite] = teferi.expect("round 14l's setup");
                     r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
                 }
-                R9lRouteV1::RemovedAfterTarget(counter, removal) => r16a_counter_and_removal_v1(
-                    state,
-                    owner,
-                    trigger_on_top,
-                    (
-                        spell,
-                        second_below.expect("round 16a's second earlier spell"),
-                    ),
-                    (counter, removal),
-                ),
+                R9lRouteV1::RemovedAfterTarget(counter, removal, redirect) => {
+                    r16a_counter_and_removal_v1(
+                        state,
+                        owner,
+                        trigger_on_top,
+                        (
+                            spell,
+                            second_below.expect("round 16a's second earlier spell"),
+                        ),
+                        (counter, removal),
+                        redirect,
+                    )
+                }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
             };
             // Round 16a: both earlier spells are legal targets when the
@@ -22332,6 +22336,7 @@ fn r16a_counter_and_removal_v1(
     waiting: impl Fn(&GameState) -> bool,
     (spell, second): (ObjectId, ObjectId),
     (counter, removal): (R16aCounterV1, R15lRemovalV1),
+    redirect: bool,
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
         |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
@@ -22401,13 +22406,54 @@ fn r16a_counter_and_removal_v1(
         R15lRemovalV1::Force => {
             let force = put(game, player, "Force of Will", Zone::Hand);
             add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
-            cast_v1(game, force, &[Target::Object(second)]);
+            let aim = if redirect { spell } else { second };
+            cast_v1(game, force, &[Target::Object(aim)]);
             // Paid with mana, not by exiling a blue card.
             if let Decision::ChooseCastMode { .. } = next_v1(game) {
                 act_v1(
                     game,
                     Action::ChooseCastMode(crate::engine::CastMode::Normal),
                 );
+            }
+            if redirect {
+                // Leave the original counter's trigger waiting below both
+                // responses. Resolve only Misdirection here.
+                let answer = put(game, player, "Misdirection", Zone::Hand);
+                add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision,
+                            Decision::CastSpellOrPass { player: p, castable_spells, .. }
+                            if *p == player && castable_spells.contains(&answer))
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == force && item.targets == [Target::Object(spell)]
+                            })
+                    },
+                    |_, _| None,
+                );
+                cast_v1(game, answer, &[Target::Object(force)]);
+                run_until_v1(
+                    game,
+                    |state, decision| {
+                        matches!(decision, Decision::CastSpellOrPass { .. })
+                            && state.stack.last().is_some_and(|item| {
+                                item.source == force && item.targets == [Target::Object(second)]
+                            })
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseCastMode { .. } => {
+                            Some(Action::ChooseCastMode(crate::engine::CastMode::Normal))
+                        }
+                        Decision::ChooseEffectTargets { legal_targets, .. }
+                            if legal_targets.contains(&Target::Object(second)) =>
+                        {
+                            Some(Action::ChooseEffectTarget(Target::Object(second)))
+                        }
+                        _ => None,
+                    },
+                );
+                assert_eq!(game.objects.get(answer).zone, Zone::Graveyard);
             }
             force
         }
@@ -25987,13 +26033,21 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   crime, identity and Brainstorm's generation kept.
 ///
 /// Then the B21 rebuild.
-fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV1), label: &str) {
+fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
+    counter_response_verdicts_v1(pair, false, label);
+}
+
+fn counter_response_verdicts_v1(
+    (counter, removal): (R16aCounterV1, R15lRemovalV1),
+    redirect: bool,
+    label: &str,
+) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
     let (settled, [image, necro]) = r9l_game_v1(
         actor,
         true,
-        R9lRouteV1::RemovedAfterTarget(counter, removal),
+        R9lRouteV1::RemovedAfterTarget(counter, removal, redirect),
     );
     let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
     let history = &game.engine.event_history;
@@ -26016,7 +26070,8 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
     ));
     let (ritual_cast, ritual, ritual_identity, ritual_generation) =
         r13d_cast_v1(&game, actor, "Dark Ritual");
-    let (lower_cast, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+    let (lower_cast, lower, lower_id, lower_generation) =
+        r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
     let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
     assert_eq!(necro_spell, necro);
     assert!(ritual_cast < lower_cast && lower_cast < necro_cast && necro_cast < entered);
@@ -26118,10 +26173,23 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             let force_left = gone(force, "Force of Will");
             let aimed = targeted_row_v1(&game, lower, identity);
             bound(aimed, lower_generation);
-            assert!(targeted < aimed && aimed < force_cast && removed < force_left);
-            // Round 18c (rulings 1902-1909): its one crime, under the
-            // opponent, between its target row and its publication.
-            let crimes: Vec<usize> = (aimed + 1..force_cast)
+            let mut expected = vec![force_cast, force_cast + 1];
+            let until = if redirect {
+                let original = targeted_row_v1(&game, ritual, identity);
+                bound(original, ritual_generation);
+                let (cast, card, misdirection, _) = r13d_cast_v1(&game, opponent, "Misdirection");
+                let chose_force = targeted_row_v1(&game, force, misdirection);
+                let left = gone(card, "Misdirection");
+                assert!(targeted < original && original < force_cast && force_cast < chose_force);
+                assert!(chose_force < cast && cast < aimed && aimed < left && left < removed);
+                expected.extend([cast, cast + 1, left]);
+                left
+            } else {
+                assert!(targeted < aimed && aimed < force_cast);
+                force_cast
+            };
+            // The crime belongs to this announcement, even on a retarget.
+            let crimes: Vec<usize> = (aimed + 1..until)
                 .filter(|&at| {
                     matches!(
                         history.get(at),
@@ -26131,12 +26199,9 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
                 })
                 .collect();
             assert_eq!(crimes.len(), 1, "Force of Will's crime: {crimes:?}");
-            assert!(force_left < countered);
-            assert_eq!(
-                crossing,
-                [force_cast, force_cast + 1, removed, force_left],
-                "only Force of Will's rows and the removal cross"
-            );
+            assert!(removed < force_left && force_left < countered);
+            expected.extend([removed, force_left]);
+            assert_eq!(crossing, expected);
             ([force_cast, force_left, aimed], None, None)
         }
         R15lRemovalV1::Decree => {
@@ -26367,6 +26432,32 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             no_counter_discard,
         )),
     }
+    let self_aimed: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(lower_id);
+        })
+    };
+    let wrong_crime: EditFnV1<'_> = &|state| {
+        let CommittedEvent::Targeted {
+            targeting_stack_item,
+            ..
+        } = history.get(aimed).unwrap()
+        else {
+            panic!("Force's target")
+        };
+        let crime = (aimed + 1..removed)
+            .find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::CrimeCommitted { targeting_stack_item: id, .. })
+                        if id == targeting_stack_item
+                )
+            })
+            .expect("Force's crime on Brainstorm");
+        with_history_row_v1(state, crime, |row| {
+            row["CrimeCommitted"]["player"] = serde_json::json!(actor);
+        })
+    };
     match removal {
         R15lRemovalV1::Force => edits.extend([
             (
@@ -26388,6 +26479,12 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
             (
                 "Force of Will's target row under the other player",
                 other_aimer,
+            ),
+            ("Brainstorm named as targeting itself", self_aimed),
+            ("Force target without an issued identity", unissued_aimed),
+            (
+                "Force's corresponding crime under the other player",
+                wrong_crime,
             ),
         ]),
         R15lRemovalV1::Decree => edits.extend([
@@ -26558,6 +26655,24 @@ fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV
     }
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19f_eternal_force_redirected_while_sprite_targets_ritual() {
+    counter_response_verdicts_v1(
+        (R16aCounterV1::Sprite, R15lRemovalV1::Force),
+        true,
+        "R19f Force redirected from Ritual to Brainstorm while Sprite waits",
+    );
+}
+
+#[test]
+fn flat_v9_round19f_eternal_force_redirected_while_decree_targets_ritual() {
+    counter_response_verdicts_v1(
+        (R16aCounterV1::Decree, R15lRemovalV1::Force),
+        true,
+        "R19f Force redirected from Ritual to Brainstorm while Decree waits",
+    );
 }
 
 /// Round 16a of PR #1173 (rulings 1770-1779): the opponent's Spellstutter
