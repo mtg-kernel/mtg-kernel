@@ -3002,6 +3002,52 @@ fn lower_spell_removal_aim_v1(state: &GameState, cast: usize, before: usize) -> 
     })
 }
 
+fn aegis_step_crossed_v1(row: &CommittedEvent) -> bool {
+    is_step_boundary(row)
+        || matches!(
+            row,
+            CommittedEvent::DeclaredAttacker { .. }
+                | CommittedEvent::ControllerAttacked { .. }
+                | CommittedEvent::CombatDamageToPlayer { .. }
+        )
+}
+
+/// Bargaining away a source can return the Equipment during payment.
+/// Otherwise a child can be announced while a parent is still resolving.
+/// In either case a spell may be below the trigger despite being published
+/// after the entry. More than one linked card can return in the same move.
+fn aegis_deferral_possible_v1(state: &GameState, entered: usize, origin: Option<Zone>) -> bool {
+    if origin == Some(Zone::Stack) {
+        return false;
+    }
+    let prior = &state.engine.event_history[..entered];
+    let mut payment = origin == Some(Zone::Exile);
+    for (at, row) in prior.iter().enumerate().rev() {
+        if aegis_step_crossed_v1(row) {
+            break;
+        }
+        if payment {
+            match row {
+                CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    ..
+                } => return true,
+                CommittedEvent::ZoneChange {
+                    from: Zone::Exile,
+                    to: Zone::Battlefield | Zone::Exile,
+                    ..
+                } => {}
+                CommittedEvent::ZoneChange { .. } => payment = false,
+                _ => {}
+            }
+        }
+        if spell_waiting_v1(state, at, entered) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Aegis chooses its target as the entry trigger goes on the stack.
 /// A later ability can target the same creature, so keep every possible
 /// aim between the last spell below the trigger and the first above it.
@@ -3013,42 +3059,74 @@ fn aegis_entry_aim_v1(
 ) -> bool {
     // The caller has already established this incarnation at exile.
     let prior = &state.engine.event_history[..exile];
-    let Some((entered, from_stack)) =
-        prior
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, row)| match row {
-                CommittedEvent::ZoneChange {
-                    object,
-                    from,
-                    to: Zone::Battlefield,
-                    ..
-                } if *object == source.object => Some((at, *from == Zone::Stack)),
-                CommittedEvent::CreateToken { object, .. } if *object == source.object => {
-                    Some((at, false))
-                }
-                _ => None,
-            })
+    let Some((entered, origin)) = prior
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, row)| match row {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source.object => Some((at, Some(*from))),
+            CommittedEvent::CreateToken { object, .. } if *object == source.object => {
+                Some((at, None))
+            }
+            _ => None,
+        })
     else {
         return false;
     };
     let mut start = entered + 1;
     let mut end = exile;
+    let mut deferred = None;
+    let mut aimed = None;
     for (at, row) in prior.iter().enumerate().skip(start) {
-        if is_step_boundary(row) || matches!(row, CommittedEvent::DeclaredAttacker { .. }) {
+        if aegis_step_crossed_v1(row) {
             return false;
         }
+        let item = match row {
+            CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            } => {
+                // The lower spell can choose targets during its announcement.
+                // A distinct item's target means this is a response.
+                if aimed
+                    .replace(*targeting_stack_item)
+                    .is_some_and(|was| was != *targeting_stack_item)
+                {
+                    deferred = Some(false);
+                }
+                continue;
+            }
+            CommittedEvent::ZoneChange {
+                from: Zone::Stack, ..
+            }
+            | CommittedEvent::SpellCopyCeasedV1 { .. }
+            | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
+                deferred = Some(false);
+                continue;
+            }
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => receipt.stack_item_id,
+            CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => *stack_item_id,
+            _ => continue,
+        };
+        let below = at < end
+            && aimed.take().is_none_or(|id| id == item)
+            && *deferred.get_or_insert_with(|| aegis_deferral_possible_v1(state, entered, origin));
+        if !below {
+            deferred = Some(false);
+        }
         match spell_waiting_v1(state, at, exile) {
-            // Bargain can return the Equipment during payment, before
-            // publication. A resolving parent can also cast a child.
-            Some(true) if from_stack || at >= end => return false,
+            Some(true) if !below => return false,
             Some(true) => start = at + 1,
-            Some(false) if !from_stack && at < end => {
+            Some(false) if below => {
                 end = end.min(lower_spell_removal_aim_v1(state, at, exile).unwrap_or(at));
             }
             Some(false) => end = end.min(at),
-            None => {}
+            None => return false,
         }
     }
     aegis_target_in_v1(state, &prior[start..end], creature).is_some()
