@@ -53925,6 +53925,111 @@ fn flat_v9_round19cd_popular_ultima_discard_still_needs_land_animation() {
     until_ultima_expiration_v1(true);
 }
 
+/// Cleanup can open priority. The first copy has outlived its animation,
+/// but a second animation made there lasts until the repeated cleanup.
+#[cfg(feature = "popular-202612-fixtures")]
+fn pit_animated_in_cleanup_v1(stop: bool) {
+    use crate::engine::{ordinary_cleanup_v1, time_stop_v1};
+    let actor = PlayerId::P0;
+    let (mut game, host, inti, ultima) = earlier_ultima_copy_v1(true);
+    let teferi = put(&mut game, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, teferi, 4);
+    activate_v1(&mut game, teferi, 0, &[]);
+    settle_choosing_v1(&mut game, None);
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    if stop {
+        add_mana_v1(&mut game, actor, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    }
+    ultima_prefixes_v1(game, host, inti, ultima, |mut s, h, i, u| {
+        let link = live_link_v1(&s, h);
+        let first = golem_recipient_v1(&s, h, false);
+        let old = s.objects.get(h).v4.animation_timestamp.unwrap();
+        if stop {
+            cast_v1(&mut s, u, &[]);
+        }
+        run_until_v1(
+            &mut s,
+            |g, d| g.step == Step::Cleanup && idle_v1(g, d),
+            |_, _| None,
+        );
+        let check_priority = |g: &GameState| {
+            assert_eq!(g.step, Step::Cleanup);
+            assert_eq!(ordinary_cleanup_v1::at_priority(g), !stop);
+            assert_eq!(time_stop_v1::at_priority(g), stop);
+            assert_eq!(live_link_v1(g, h), link);
+            assert_eq!(g.objects.get(i).zone, Zone::Battlefield);
+            assert_eq!(g.objects.get(first).zone, Zone::Battlefield);
+        };
+        check_priority(&s);
+        assert!(s.objects.get(h).v4.animation_timestamp.is_none());
+        assert!(crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(
+            &s, actor
+        ));
+        let start = s.engine.event_history.len();
+        add_mana_v1(
+            &mut s,
+            actor,
+            &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 1)],
+        );
+        activate_v1(&mut s, h, 0, &[]);
+        settle_choosing_v1(&mut s, None);
+        let current = s.objects.get(h).v4.animation_timestamp.unwrap();
+        assert!(current > old);
+        let second = reanimate_metamorph_copying_v1(&mut s, actor, h);
+        assert_ne!(first, second);
+        check_priority(&s);
+        assert_eq!(s.objects.get(h).v4.animation_timestamp, Some(current));
+        assert_eq!(s.objects.get(second).card_def, s.objects.get(h).card_def);
+        assert!(!s.engine.event_history[start..].iter().any(|ev| matches!(
+            ev,
+            CommittedEvent::UpkeepBegan { .. }
+                | CommittedEvent::OrdinaryCleanupStageV1 { .. }
+                | CommittedEvent::TimeStopJournalV1 { .. }
+        )));
+        let mut wrong = Vec::new();
+        verdict_v1(&mut wrong, "R19ck second capture", &s, false);
+        for (label, stamp) in [("missing", None), ("expired", Some(old))] {
+            let mut edited = s.clone();
+            edited.objects.get_mut(h).v4.animation_timestamp = stamp;
+            verdict_v1(&mut wrong, label, &edited, true);
+            edited.objects.get_mut(h).v4.animation_timestamp = Some(current);
+            assert_eq!(edited, s);
+            verdict_v1(&mut wrong, "R19ck restored", &edited, false);
+        }
+        let mut saved = r12a_round_trip_v1(&s);
+        assert_eq!(s.state_hash(), saved.state_hash());
+        let priority = s.clone();
+        for g in [&mut s, &mut saved] {
+            r21k_first_main_v1(g, actor.opponent());
+            assert!(g.objects.get(h).v4.animation_timestamp.is_none());
+            for receiver in [first, second] {
+                assert_eq!(g.objects.get(receiver).zone, Zone::Battlefield);
+                assert_eq!(g.objects.get(receiver).card_def, g.objects.get(h).card_def);
+            }
+            verdict_v1(&mut wrong, "R19ck next turn", g, false);
+        }
+        assert_eq!(s.state_hash(), saved.state_hash());
+        assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+        priority
+    });
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19ck_popular_tar_pit_animated_at_ordinary_cleanup_priority() {
+    pit_animated_in_cleanup_v1(false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19ck_popular_tar_pit_animated_at_ultima_cleanup_priority() {
+    pit_animated_in_cleanup_v1(true);
+}
+
 /// The copy can outlast both the graveyard model's stay and the land's
 /// temporary form. Nothing here uses another copy effect on the land.
 fn expired_woodland_donor_v1(move_model: bool) {
