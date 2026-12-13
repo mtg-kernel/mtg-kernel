@@ -2672,6 +2672,46 @@ fn overwriting_definition_at_v1(
         || curie_definition_at_v1(state, donor, original, borrowed, face, at)
 }
 
+/// A target announcing a different, identified operation cannot be the
+/// missing equip, exile or Skydiver choice. Keep the common identity
+/// checks for spells, copies and copy producers too.
+fn other_target_owner_v1(row: &CommittedEvent, item: StackItemId) -> bool {
+    use crate::drakuseth_damage_source_v76::JournalV76;
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent as Event;
+    match row {
+        Event::BanishingPublishedV1 { item: published }
+        | Event::SourcePowerActivationCommittedV1 {
+            item: published, ..
+        }
+        | Event::TemporaryControlResolutionV1 {
+            item: published, ..
+        }
+        | Event::SowerRestrictionResolutionV1 {
+            item: published, ..
+        } => published.v4.stack_item_id == item,
+        Event::FixedDamagePaidV3 { payment } => payment.item.v4.stack_item_id == item,
+        Event::EquipmentDamagePublishedV4 { publication } => {
+            publication.item.v4.stack_item_id == item
+        }
+        Event::GorehornPublishedV1 { publication } => publication.item.v4.stack_item_id == item,
+        Event::RaidEntryPublishedV1 { publication } => publication.item.v4.stack_item_id == item,
+        Event::FrenziedGoblinPublishedV1 { publication } => {
+            publication.item.v4.stack_item_id == item
+        }
+        Event::ZulAshurPublishedV1 { publication } => publication.item.v4.stack_item_id == item,
+        Event::DrakusethDamageSourceV76 { journal } => matches!(
+            journal.as_ref(), JournalV76::Published { item: published }
+                if published.v4.stack_item_id == item
+        ),
+        Event::EternalOwnedDrawV1 { journal } => matches!(
+            journal.as_ref(), JournalV1::MinscTarget(publication)
+                if publication.stack_item_id() == item
+        ),
+        _ => event_uses_stack_item(row, item, true),
+    }
+}
+
 /// Find the last possible activation or trigger, skipping newer spells
 /// and abilities whose own receipts identify a different operation.
 /// Both ordinary equip and the Skydiver trigger have finished before the
@@ -2694,11 +2734,11 @@ fn aegis_target_in_v1(
         *target == link.object
             && *target_zone_change_count == link.zone_change_count
             && stack_item_in_bounds(state, *targeting_stack_item, None)
-            && !state.engine.event_history.iter().any(|row| {
-                event_uses_stack_item(row, *targeting_stack_item, true)
-                    || matches!(row, CommittedEvent::BanishingPublishedV1 { item }
-                        if item.v4.stack_item_id == *targeting_stack_item)
-            })
+            && !state
+                .engine
+                .event_history
+                .iter()
+                .any(|row| other_target_owner_v1(row, *targeting_stack_item))
     })
 }
 
@@ -2945,7 +2985,22 @@ fn aegis_borrow_at_v1(
                 object: *object,
                 zone_change_count: prior,
             },
-        );
+        )
+        .filter(|&targeted| {
+            // A later spell cannot still cover this trigger when it
+            // exiles the card. A completed Prepare cast has ceased even
+            // though its arena object retains the stack zone.
+            !history[targeted + 1..i].iter().any(|event| {
+                let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                    return false;
+                };
+                stack_incarnation_live_v1(
+                    state,
+                    (receipt.spell, receipt.stack_zone_change_count),
+                    i,
+                )
+            })
+        });
         // The exiled card must still be available for the attachment
         // trigger. Karn can take it to hand without ending the borrow.
         let start = i + 1;
