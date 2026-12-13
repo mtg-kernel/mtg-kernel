@@ -4219,6 +4219,33 @@ fn a_woodland_copy_of_the_aegis_can_start_a_real_borrow() {
     );
 }
 
+/// A Woodland form with no Aegis to copy cannot turn Ballista's aim
+/// into an equip, even though the host has shown both Golem forms.
+#[test]
+fn a_woodland_with_no_aegis_in_the_graveyard_cannot_supply_an_equip() {
+    let (mut state, host, full) = earlier_full_golem();
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let ballista = cast_ballista_for_two(&mut state);
+    let golem = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, golem);
+    let woodland = put(&mut state, P0, "Shifting Woodland", Zone::Battlefield);
+    let lattice = put(&mut state, P0, "Mycosynth Lattice", Zone::Hand);
+    pool(&mut state, P0, &[], 6);
+    cast(&mut state, lattice, &[]);
+    settled(&mut state);
+    let saheeli = named(&state, P0, "Saheeli, Sublime Artificer")[0];
+    saheeli_copies(&mut state, saheeli, aegis, woodland);
+    disenchant(&mut state, lattice);
+    activate(&mut state, ballista, 1, &[Target::Object(host)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(host).damage, 1);
+    assert_prototyped_golem(&state, host, "after the shot");
+    reanimated_metamorph_copying(&mut state, full);
+    disenchant(&mut state, aegis);
+    refuse_substituted_model(&state, host);
+}
+
 /// A real borrow survives a later aim at the Golem while the Aegis
 /// shows another Equipment. Only the earlier aim can be its equip.
 #[test]
