@@ -2657,6 +2657,15 @@ fn has_token_origin_v1(state: &GameState, object: ObjectId) -> bool {
         })
 }
 
+/// These two transfers need not target the permanent or leave a
+/// control record in a game without graveyard order.
+fn untracked_transfer_possible_v1(state: &GameState, host: ObjectLinkV4) -> bool {
+    !crate::graveyard_order_v1::enabled(state)
+        && ["Coveted Jewel", "Wishclaw Talisman"]
+            .iter()
+            .any(|name| link_had_name(state, host, name))
+}
+
 /// Curie can copy the creature exiled for its activation even if another
 /// copy ends in response. The host records its definitions by incarnation.
 /// The payment is a plain move to exile, unlike an Aegis-linked card.
@@ -2718,12 +2727,8 @@ fn curie_definition_at_v1(
             {
                 return false;
             }
-            // Curie's controller exiles a permanent they control. Jewel
-            // and Talisman can also hand themselves to another player.
-            let untracked = !crate::graveyard_order_v1::enabled(state)
-                && ["Coveted Jewel", "Wishclaw Talisman"]
-                    .iter()
-                    .any(|name| link_had_name(state, host, name));
+            // Curie's controller exiles a permanent they control.
+            let untracked = untracked_transfer_possible_v1(state, host);
             let payer = controller_at_history_v1(state, host, i);
             (untracked || payer.is_none_or(|seat| seat == *controller_before))
                 && generation
@@ -2794,7 +2799,7 @@ fn stage_definition_at_v1(
             target,
             target_zone_change_count,
             targeting_stack_item,
-            ..
+            targeting_controller,
         } = row
         else {
             continue;
@@ -2805,6 +2810,9 @@ fn stage_definition_at_v1(
             || zone_and_zcc_before(state, host.object, i)
                 != Some((Zone::Battlefield, host.zone_change_count))
             || !unclaimed_ability_target_v1(state, *targeting_stack_item)
+            || (!untracked_transfer_possible_v1(state, host)
+                && controller_at_history_v1(state, host, i)
+                    .is_some_and(|controller| controller != *targeting_controller))
         {
             continue;
         }
@@ -3156,12 +3164,7 @@ fn woodland_model_start_v1(
     end: usize,
 ) -> Option<usize> {
     let window = state.engine.event_history.get_range_v2(start..end)?;
-    // These two transfers need not target the permanent or leave a
-    // control record in a game without graveyard order.
-    let untracked = !crate::graveyard_order_v1::enabled(state)
-        && ["Coveted Jewel", "Wishclaw Talisman"]
-            .iter()
-            .any(|name| link_had_name(state, source, name));
+    let untracked = untracked_transfer_possible_v1(state, source);
     state
         .objects
         .iter()
