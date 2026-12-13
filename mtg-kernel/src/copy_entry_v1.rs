@@ -2773,6 +2773,19 @@ fn donor_def_and_face_match(
                 else {
                     return false;
                 };
+                // A physical donor can have no origin receipt of its own.
+                // Its receiver still observed the marker Saheeli later
+                // saved, where the captured printing exposes a prototype.
+                if crate::eternal_pauper_pf2c_v1::prototype_profile(def).is_some()
+                    && prototyped.is_some_and(|p| {
+                        p != state
+                            .eternal_v1
+                            .as_ref()
+                            .is_some_and(|et| et.pf2c.saheeli_prev_prototyped.contains(&donor))
+                    })
+                {
+                    return false;
+                }
                 (saved.card_def, saved.face_index)
             } else {
                 (live.card_def, live.v4.face_index)
