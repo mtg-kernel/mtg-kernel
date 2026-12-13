@@ -9965,8 +9965,8 @@ fn graveyard_spell_response_v1(
 /// player who controlled the spell as it left. That player is bound to
 /// positive evidence (`spell_takers_v1`): the caster, or the controller, as
 /// its own departure records it, of a Commandeer aimed at the spell that
-/// could have resolved before `entry` (a copy's, any of its possible
-/// controllers, round 22b). Round 21b of PR #1173 (rulings
+/// could have resolved before `entry` (a copy's, its arena object's
+/// controller, rounds 22b and 23d). Round 21b of PR #1173 (rulings
 /// 2054-2063, review of 11fce7756, finding 2): a Commandeer itself taken
 /// counts under its taker's controller. Round 21c (finding 3): one that left
 /// with a later spell still above it was removed, not resolved, and counts
@@ -10147,11 +10147,10 @@ struct TakenSpellV1 {
 ///   who made it. Its announcement is its first run after its creation,
 ///   before anything else is cast, copied or leaves the stack; it never
 ///   writes a crime, so its runs settle none. Its departure is its
-///   cessation (`SpellCopyCeasedV1`) with its identity, never a move, and
-///   as a resolving Commandeer it may have been under any of its possible
-///   controllers. A copy that retargets writes inside its own resolution,
-///   its cessation next. A row naming a read copy lies between its creation
-///   and its cessation.
+///   cessation (`SpellCopyCeasedV1`) with its identity, never a move, under
+///   its arena object's controller (round 23d, below). A copy that
+///   retargets writes inside its own resolution, its cessation next. A row
+///   naming a read copy lies between its creation and its cessation.
 /// - Round 22d (finding 4): no target row names its own spell. Round 22e
 ///   (finding 5): an unread target's controller settles the crime too when
 ///   it is proved: its caster, by its own checked published cast at that
@@ -10161,6 +10160,13 @@ struct TakenSpellV1 {
 ///   copy's announcement may keep its parent's exact contract, the parent's
 ///   aim as the copy was made, after that target has left the stack; a new
 ///   choice names a spell on the stack.
+/// - Round 23d (finding 4): a copy resolves under one player, its arena
+///   object's controller (`engine::gain_control_of_spell_v1` sets it with
+///   its stack item's), which must be one of its possible controllers: the
+///   writer of each of its retargets as a Commandeer, and the only player
+///   its cessation adds to its aim's possible controllers. Round 23e
+///   (finding 5): at `before` no copy made after the aimed spell's cast is
+///   still on the stack, above it.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10316,6 +10322,35 @@ fn spell_takers_v1(
             _ => None,
         })
         .collect();
+    // Whether the copy created at the row `q` is still on the stack at the
+    // row `at`: no cessation naming the copy and its identity between.
+    let outstanding = |q: usize, at: usize| match history.get(q) {
+        Some(CommittedEvent::SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            ..
+        }) => !(q + 1..at).any(|m| {
+            matches!(
+                history.get(m),
+                Some(CommittedEvent::SpellCopyCeasedV1 {
+                    copy: ceased,
+                    stack_item_id: identity,
+                }) if ceased == copy && identity == stack_item_id
+            )
+        }),
+        _ => false,
+    };
+    // Round 23d (rulings 2257-2266, review of dc0c75a3b, finding 4): the
+    // player a read copy resolved under, its arena object's controller,
+    // which `engine::gain_control_of_spell_v1` keeps with its stack item's,
+    // when that is one of its possible controllers.
+    let arena_controller = |spell: &TakenSpellV1| {
+        state
+            .objects
+            .try_get(spell.spell)
+            .map(|card| card.controller)
+            .filter(|player| spell.controllers.contains(player))
+    };
     // Whether a spell cast or copied after `own`, from the row `start` (just
     // past its own cast marker or creation), is still on the stack at the
     // row `at`. A physical spell leaves by its move, a Prepare copy by its
@@ -10341,19 +10376,9 @@ fn spell_takers_v1(
                     _ => false,
                 })
             }
-            Some(CommittedEvent::SpellCopyCreatedV1 {
-                copy,
-                stack_item_id,
-                ..
-            }) if *copy != own => !(q + 1..at).any(|m| {
-                matches!(
-                    history.get(m),
-                    Some(CommittedEvent::SpellCopyCeasedV1 {
-                        copy: ceased,
-                        stack_item_id: identity,
-                    }) if ceased == copy && identity == stack_item_id
-                )
-            }),
+            Some(CommittedEvent::SpellCopyCreatedV1 { copy, .. }) if *copy != own => {
+                outstanding(q, at)
+            }
             _ => false,
         })
     };
@@ -10562,7 +10587,9 @@ fn spell_takers_v1(
                 // Round 22b: a physical writer leaves by its move, under
                 // the player it resolved for; a copy by its cessation,
                 // naming the copy and its identity, which records no
-                // controller.
+                // controller. Round 23d (finding 4): a copy resolved under
+                // its arena object's controller, the same player for each
+                // of its retargets and its cessation.
                 let (r, resolver) = match history.get(next) {
                     Some(CommittedEvent::ZoneChange {
                         object,
@@ -10573,31 +10600,28 @@ fn spell_takers_v1(
                         taker_of(&spells, |spell: &TakenSpellV1| {
                             !spell.copy && spell.spell == *object && spell.cast < i && !spell.left
                         })?,
-                        Some(*controller_before),
+                        *controller_before,
                     ),
                     Some(CommittedEvent::SpellCopyCeasedV1 {
                         copy,
                         stack_item_id,
-                    }) => (
-                        taker_of(&spells, |spell: &TakenSpellV1| {
+                    }) => {
+                        let r = taker_of(&spells, |spell: &TakenSpellV1| {
                             spell.copy
                                 && spell.spell == *copy
                                 && spell.identity == *stack_item_id
                                 && spell.cast < i
                                 && !spell.left
-                        })?,
-                        None,
-                    ),
+                        })?;
+                        (r, arena_controller(&spells[r])?)
+                    }
                     _ => return None,
                 };
                 let redirector = &spells[r];
                 // A Commandeer writes it under its own controller, a
                 // Misdirection under the retargeted spell's.
                 let written = if redirector.commandeer == Some(true) {
-                    resolver.map_or_else(
-                        || redirector.controllers.contains(controller),
-                        |resolver| resolver == *controller,
-                    )
+                    resolver == *controller
                 } else {
                     taker.controllers.contains(controller)
                 };
@@ -10621,8 +10645,8 @@ fn spell_takers_v1(
         }
         // A taker's departure, with the players it may have resolved for:
         // a physical one's move under one of its possible controllers, or
-        // a copy's cessation (round 22b), naming its identity, under any of
-        // them.
+        // a copy's cessation (round 22b), naming its identity, under its
+        // arena object's controller, one of them (round 23d).
         let departure = match row {
             CommittedEvent::ZoneChange {
                 object,
@@ -10653,7 +10677,9 @@ fn spell_takers_v1(
                 let taker = &spells[k];
                 (
                     k,
-                    (taker.identity == *stack_item_id).then(|| taker.controllers.clone()),
+                    arena_controller(taker)
+                        .filter(|_| taker.identity == *stack_item_id)
+                        .map(|player| vec![player]),
                 )
             }),
             _ => None,
@@ -10717,6 +10743,18 @@ fn spell_takers_v1(
     if spells
         .iter()
         .any(|spell| spell.relevant && !spell.announced)
+    {
+        return None;
+    }
+    // Round 23e (rulings 2257-2266, review of dc0c75a3b, finding 5): the
+    // aimed spell resolves at `before` only with no copy made after its cast
+    // still above it there; a copy made earlier, or one that has ceased, is
+    // not.
+    if history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .skip_while(|(position, _)| *position <= cast_at)
+        .take_while(|(position, _)| *position < before)
+        .any(|(position, _)| outstanding(position, before))
     {
         return None;
     }
