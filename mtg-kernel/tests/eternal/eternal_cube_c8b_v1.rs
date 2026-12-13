@@ -4101,10 +4101,13 @@ fn an_answer_that_resolves_before_the_aegis_exile_does_not_hide_a_real_borrow() 
     assert_eq!(zone(&state, card), Zone::Exile);
     equip(&mut state, aegis, host);
     let copy = reanimated_metamorph_copying(&mut state, host);
-    karn_takes_the_card_then_shock_targets_the_host(&mut state, card, host);
+    // Move the Aegis after entry, while P0 can still activate equip.
+    // P1's Karn will prevent artifact activations once it enters.
     let other = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
     equip(&mut state, aegis, other);
     assert_prototyped_golem(&state, host, "after moving the Aegis");
+    karn_takes_the_card_then_shock_targets_the_host(&mut state, card, host);
+    assert_eq!(equipped_creature(&state, aegis), Some(other));
     assert_form(
         &resume_copy_game(&state),
         copy,
