@@ -2058,6 +2058,15 @@ fn has_cleanup_boundary_after(state: &GameState, entry: usize) -> bool {
     })
 }
 
+/// Ordinary cleanup can give players priority after expiring Saheeli's
+/// copy, even before the next upkeep. The preceding discard and the
+/// transition into expiration still have the old form.
+fn saheeli_expired_v1(row: &CommittedEvent) -> bool {
+    matches!(row, CommittedEvent::UpkeepBegan { .. })
+        || matches!(row, CommittedEvent::OrdinaryCleanupStageV1 { stage }
+            if stage.opens_priority())
+}
+
 fn has_upkeep_between(state: &GameState, start: usize, end: usize) -> bool {
     start < end
         && state.engine.event_history[start..end]
@@ -2763,7 +2772,7 @@ fn stage_position_possible_v1(state: &GameState, host: ObjectLinkV4, at: usize) 
         return true;
     }
     for (i, row) in state.engine.event_history.iter().enumerate().rev() {
-        if matches!(row, CommittedEvent::UpkeepBegan { .. }) {
+        if saheeli_expired_v1(row) {
             break;
         }
         if matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
@@ -2828,15 +2837,15 @@ fn stage_definition_at_v1(
         return false;
     };
     let history = &state.engine.event_history;
-    let mut this_turn = true;
+    let mut since_expiration = true;
     for i in (since..at).rev() {
         let row = &history[i];
-        if matches!(row, CommittedEvent::UpkeepBegan { .. }) {
-            this_turn = false;
+        if saheeli_expired_v1(row) {
+            since_expiration = false;
         }
-        // An older Stage activation cannot hide a same-turn Saheeli
+        // An older Stage activation cannot hide an active Saheeli
         // grant. Modifier comparisons can start at the very first row.
-        if this_turn
+        if since_expiration
             && matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
             if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host: applied, .. } if *applied == host))
         {
@@ -2989,7 +2998,7 @@ fn woodland_over_saheeli_v1(
     }
     let history = &state.engine.event_history;
     for applied in (0..at).rev() {
-        if matches!(history[applied], CommittedEvent::UpkeepBegan { .. }) {
+        if saheeli_expired_v1(&history[applied]) {
             break;
         }
         let CommittedEvent::CopyEntryProvenanceV1 { journal } = &history[applied] else {
@@ -3359,11 +3368,11 @@ fn aegis_attachment_possible_v1(
             break;
         }
         let event = &history[at];
-        if matches!(event, CommittedEvent::UpkeepBegan { .. }) {
+        if saheeli_expired_v1(event) {
             if at < start {
                 break;
             }
-            // Cleanup has ended the preceding turn's temporary copy.
+            // The prior temporary copy has ended by this row.
             found = found || aimed(at + 1, upper);
             upper = at;
             current = false;
@@ -3770,7 +3779,7 @@ fn aegis_model_at_entry_v1(
                 values,
             } if *host == link && !saheeli => {
                 saheeli = true;
-                if !has_upkeep_between(state, i + 1, entered) {
+                if !history[i + 1..entered].iter().any(saheeli_expired_v1) {
                     // The newest active form hides earlier copies as well as
                     // the printed or token definition.
                     return (values.card_def == aegis
@@ -4453,7 +4462,7 @@ fn captured_mods_match_v1(
         state.engine.event_history[..at]
             .iter()
             .rev()
-            .take_while(|ev| !matches!(ev, CommittedEvent::UpkeepBegan { .. }))
+            .take_while(|ev| !saheeli_expired_v1(ev))
             .any(|ev| {
                 matches!(ev,
                     CommittedEvent::CopyEntryProvenanceV1 { journal }
@@ -5087,7 +5096,7 @@ fn validate_saheeli_provenance(
 }
 
 /// Authenticates the latest Saheeli, Sublime Artificer `-2` resolution covering
-/// exact slot-0 `host_link` as of `before` (same turn, no intervening upkeep).
+/// exact slot-0 `host_link` as of `before`, without an intervening expiration.
 /// Never accepts a post-entry record or a slot-1 model target.
 fn saheeli_applied_at_entry(
     state: &GameState,
@@ -5103,7 +5112,7 @@ fn saheeli_applied_at_entry(
         .enumerate()
         .rev()
     {
-        if matches!(ev, event::CommittedEvent::UpkeepBegan { .. }) {
+        if saheeli_expired_v1(ev) {
             break;
         }
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
@@ -5143,7 +5152,7 @@ fn has_valid_post_entry_saheeli(state: &GameState, host_link: ObjectLinkV4, entr
         .enumerate()
         .rev()
     {
-        if matches!(ev, event::CommittedEvent::UpkeepBegan { .. }) {
+        if saheeli_expired_v1(ev) {
             break;
         }
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {

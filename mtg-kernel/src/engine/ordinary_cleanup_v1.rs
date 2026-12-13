@@ -53,6 +53,13 @@ pub struct StageV1 {
     end_step: u64,
     phase: PhaseV1,
 }
+
+impl StageV1 {
+    pub(crate) fn opens_priority(&self) -> bool {
+        self.phase == PhaseV1::Priority
+    }
+}
+
 fn terminal(phase: PhaseV1) -> bool {
     matches!(
         phase,
