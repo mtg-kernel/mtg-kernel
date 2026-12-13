@@ -10136,9 +10136,10 @@ struct TakenSpellV1 {
     /// A virtual copy (round 22b of PR #1173): announced after its creation,
     /// gone by its cessation, never by a move, and never a crime's writer.
     copy: bool,
-    /// Round 23b (rulings 2257-2266, review of dc0c75a3b, finding 2): a
-    /// copy's parent, the stack incarnation its creation records.
-    parent: Option<(ObjectId, u32)>,
+    /// Round 24b (rulings 2291-2304, review of 9d93f1059, finding 2): a
+    /// copy's parent's aim as the copy was made (`copy_parent_aim_v1`),
+    /// which its announcement may keep.
+    parent_aim: Option<(ObjectId, u32)>,
     /// `Some(true)` for a Commandeer, `Some(false)` for a Misdirection,
     /// None for the aimed spell.
     commandeer: Option<bool>,
@@ -10149,6 +10150,80 @@ struct TakenSpellV1 {
     aim: Option<(ObjectId, u32)>,
     announced: bool,
     left: bool,
+}
+
+/// Round 24b of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
+/// 2): the aim of the parent `origin` records as the copy created at the
+/// row `created` was made, read from the history whether or not anything
+/// reads that parent: the target and generation of the parent's last
+/// `Targeted` row before the creation, its announcement however early, or a
+/// later retarget. The parent is the stack incarnation the origin names:
+/// the identity its cast published at that generation, or a parent copy's
+/// as created there (`SpellCopyCreatedV1`). None when there is no such row.
+fn copy_parent_aim_v1(
+    state: &GameState,
+    origin: crate::state::SpellCopyOriginV4,
+    created: usize,
+) -> Option<(ObjectId, u32)> {
+    let history = &state.engine.event_history;
+    let parent = history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .take_while(|(position, _)| *position < created)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if !origin.parent_was_copy
+                    && receipt.spell == origin.parent
+                    && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
+            {
+                Some(receipt.stack_item_id)
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } if origin.parent_was_copy
+                && *copy == origin.parent
+                && zone_and_zcc_before(state, *copy, position + 1)
+                    == Some((Zone::Stack, origin.parent_stack_zone_change_count)) =>
+            {
+                Some(*stack_item_id)
+            }
+            _ => None,
+        })
+        .last()?;
+    history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(position, _)| *position < created)
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == parent => Some((*target, *target_zone_change_count)),
+            _ => None,
+        })
+        .last()
+}
+
+/// Whether `event` casts, copies or removes a spell: a copy's announcement
+/// comes before any such row after its creation, and a retarget's writer
+/// leaves the stack at the first one after the retarget.
+fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
+    matches!(
+        event,
+        Some(
+            CommittedEvent::ZoneChange { .. }
+                | CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCast { .. }
+                | CommittedEvent::SpellCopyCreatedV1 { .. }
+                | CommittedEvent::SpellCopyCeasedV1 { .. }
+                | CommittedEvent::PrepareCopyCeasedV1 { .. }
+        )
+    )
 }
 
 /// Round 21b of PR #1173 (rulings 2054-2063, review of 11fce7756, findings
@@ -10243,6 +10318,12 @@ struct TakenSpellV1 {
 ///   included, read or not (`stack_incarnation_live_v1`). Round 23g
 ///   (finding 7): an ability's target row leaves an unread target's proved
 ///   caster standing; only a spell's can take it.
+/// - Round 24a (rulings 2291-2304, review of 9d93f1059, finding 1): that
+///   binds every collected spell's target rows, whether or not it is read,
+///   so a fresh choice of a spell gone is refused even when it leaves
+///   nothing reading its spell. Round 24b (finding 2): the kept contract is
+///   the parent's aim as the copy was made, read from the history whether or
+///   not the parent is read (`copy_parent_aim_v1`).
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10262,7 +10343,7 @@ fn spell_takers_v1(
         generation: receipt.stack_zone_change_count,
         cast: cast_at,
         copy: false,
-        parent: None,
+        parent_aim: None,
         commandeer: None,
         relevant: true,
         controllers: vec![receipt.controller],
@@ -10278,7 +10359,7 @@ fn spell_takers_v1(
         .skip_while(|(position, _)| *position <= cast_at)
         .take_while(|(position, _)| *position < before)
     {
-        let (spell, identity, generation, printing, controller, parent) = match event {
+        let (spell, identity, generation, printing, controller, copied) = match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt: taker } => {
                 let Some(owner) = state.objects.try_get(taker.spell).map(|card| card.owner) else {
                     continue;
@@ -10327,7 +10408,7 @@ fn spell_takers_v1(
                     generation,
                     origin.parent_card_def,
                     card.owner,
-                    Some((origin.parent, origin.parent_stack_zone_change_count)),
+                    Some(*origin),
                 )
             }
             _ => continue,
@@ -10344,8 +10425,8 @@ fn spell_takers_v1(
             identity,
             generation,
             cast: position,
-            copy: parent.is_some(),
-            parent,
+            copy: copied.is_some(),
+            parent_aim: copied.and_then(|origin| copy_parent_aim_v1(state, origin, position)),
             commandeer: Some(is_commandeer),
             relevant: false,
             controllers: vec![controller],
@@ -10354,11 +10435,19 @@ fn spell_takers_v1(
             left: false,
         });
     }
-    // The objects each taker's target rows name, read once.
+    // The objects each taker's target rows name, read once. Round 24a
+    // (rulings 2291-2304, review of 9d93f1059, finding 1): each such row,
+    // whether or not anything reads its spell below, names its target within
+    // its lifetime on the stack (`stack_incarnation_live_v1`, round 23f), but
+    // a copy's announcement, its first run after its creation, keeping its
+    // parent's aim as the copy was made (round 24b, finding 2;
+    // `standard_spell_copy::copy_snapshot_assignment_is_legal`: an unchanged
+    // illegal original may remain).
     let mut named: Vec<Vec<ObjectId>> = vec![Vec::new(); spells.len()];
     for i in cast_at + 2..before {
         if let Some(CommittedEvent::Targeted {
             target,
+            target_zone_change_count,
             targeting_stack_item,
             ..
         }) = history.get(i)
@@ -10366,6 +10455,15 @@ fn spell_takers_v1(
             if let Some(k) =
                 (1..spells.len()).find(|&k| spells[k].identity == *targeting_stack_item)
             {
+                let aim = (*target, *target_zone_change_count);
+                let taker = &spells[k];
+                let kept = taker.copy
+                    && taker.parent_aim == Some(aim)
+                    && taker.cast < i
+                    && !(taker.cast + 1..i).any(|at| stack_changing_v1(history.get(at)));
+                if !(kept || stack_incarnation_live_v1(state, aim, i)) {
+                    return None;
+                }
                 named[k].push(*target);
             }
         }
@@ -10523,45 +10621,19 @@ fn spell_takers_v1(
             let announcement = !taker.announced
                 && if taker.copy {
                     taker.cast < i
-                        && !(taker.cast + 1..i).any(|at| {
-                            matches!(
-                                history.get(at),
-                                Some(
-                                    CommittedEvent::ZoneChange { .. }
-                                        | CommittedEvent::PublishedCastIdentityV1 { .. }
-                                        | CommittedEvent::SpellCast { .. }
-                                        | CommittedEvent::SpellCopyCreatedV1 { .. }
-                                        | CommittedEvent::SpellCopyCeasedV1 { .. }
-                                        | CommittedEvent::PrepareCopyCeasedV1 { .. }
-                                )
-                            )
-                        })
+                        && !(taker.cast + 1..i).any(|at| stack_changing_v1(history.get(at)))
                 } else {
                     end == taker.cast
                 };
-            // Round 23b (rulings 2257-2266, review of dc0c75a3b, finding 2):
-            // a copy's announcement may keep its parent's exact contract,
-            // the parent's aim as the copy was made, even once that target
-            // has left the stack (`standard_spell_copy::
-            // copy_snapshot_assignment_is_legal`: an unchanged illegal
-            // original may remain). A new choice, and every other row, names
-            // its target on the stack.
-            let kept = announcement
-                && taker.parent.is_some_and(|parent| {
-                    spells.iter().any(|spell| {
-                        (spell.spell, spell.generation) == parent && spell.aim == Some(aim)
-                    })
-                });
             // Round 21d (rulings 2054-2063, review of 11fce7756, finding
-            // 4): its target on the stack at the generation the row names,
-            // and its crime as the writer decides it
-            // (`engine::targets_commit_crime`) for a read spell whose
-            // possible controllers settle it: logged when none of them is
-            // this player, never when this player is the only one.
-            // Round 23f (finding 6): on the stack within its lifetime, a
-            // virtual spell's included, taker or not
-            // (`stack_incarnation_live_v1`).
-            if ours(end) || !(kept || stack_incarnation_live_v1(state, aim, i)) {
+            // 4): its target on the stack at the generation the row names
+            // (round 23f, finding 6, within its lifetime; round 24a, checked
+            // above for every collected spell's row, a copy's kept contract
+            // excepted, round 23b and 24b), and its crime as the writer
+            // decides it (`engine::targets_commit_crime`) for a read spell
+            // whose possible controllers settle it: logged when none of them
+            // is this player, never when this player is the only one.
+            if ours(end) {
                 return None;
             }
             // Round 22d (rulings 2190-2199, review of 51c712437, finding 4):
@@ -10650,19 +10722,7 @@ fn spell_takers_v1(
             } else if taker.announced && taker.cast < i && !taker.left {
                 // A retarget, inside the resolution of the next spell to
                 // leave, a relevant taker aimed at it that could resolve.
-                let next = (end..before).find(|&at| {
-                    matches!(
-                        history.get(at),
-                        Some(
-                            CommittedEvent::ZoneChange { .. }
-                                | CommittedEvent::PublishedCastIdentityV1 { .. }
-                                | CommittedEvent::SpellCast { .. }
-                                | CommittedEvent::SpellCopyCreatedV1 { .. }
-                                | CommittedEvent::SpellCopyCeasedV1 { .. }
-                                | CommittedEvent::PrepareCopyCeasedV1 { .. }
-                        )
-                    )
-                })?;
+                let next = (end..before).find(|&at| stack_changing_v1(history.get(at)))?;
                 // Round 22b: a physical writer leaves by its move, under
                 // the player it resolved for; a copy by its cessation,
                 // naming the copy and its identity, which records no
