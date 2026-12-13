@@ -57271,6 +57271,8 @@ enum ShowCopySaveV1 {
     EarlierDeparture,
     RecordedParent,
     ResumeWithReply,
+    EarlierStormPlacement,
+    EarlierStormBatch,
 }
 
 fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
@@ -57330,11 +57332,75 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
         }));
     }
 
+    // The first spell of the turn earns no copies. A countered
+    // trigger leaves only its placement. A trigger from before
+    // placements can instead resolve today and record an empty batch.
+    fn earlier_storm(game: &mut GameState, stifled: bool) {
+        let other = PlayerId::P1;
+        let weather = put(game, other, "Weather the Storm", Zone::Hand);
+        add_mana_v1(game, other, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        act_v1(game, Action::Pass);
+        cast_v1(game, weather, &[]);
+        run_until_v1(
+            game,
+            |s, d| {
+                matches!(d, Decision::CastSpellOrPass { player, .. } if *player == other)
+                    && s.stack.last().is_some_and(|item| {
+                        item.source == weather
+                            && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    })
+            },
+            |_, _| None,
+        );
+        let id = game.stack.last().unwrap().v4.stack_item_id;
+        let placement = game
+            .engine
+            .event_history
+            .iter()
+            .position(|row| {
+                matches!(row, CommittedEvent::StormTriggerPlacedV1 {
+                    trigger, entitled: 0, ..
+                } if *trigger == id)
+            })
+            .unwrap();
+        if stifled {
+            let stifle = put(game, other, "Stifle", Zone::Hand);
+            add_mana_v1(game, other, &[(ManaColor::U, 1)]);
+            cast_stifle_v1(game, stifle, id);
+        } else {
+            *game = restored(&with_rows_spliced_v1(game, placement, 1, &[]));
+        }
+        run_until_v1(game, idle_v1, |_, _| None);
+        let mut records = game.engine.event_history.iter().filter(|row| {
+            matches!(
+                row,
+                CommittedEvent::StormTriggerPlacedV1 { .. }
+                    | CommittedEvent::StormCopiesCreatedV1 { .. }
+                    | CommittedEvent::StormCopyTargetsFinalizedV1 { .. }
+                    | CommittedEvent::SpellCopyCreatedV1 { .. }
+                    | CommittedEvent::SpellCopyCeasedV1 { .. }
+            )
+        });
+        let record = records.next().unwrap();
+        if stifled {
+            assert!(matches!(record, CommittedEvent::StormTriggerPlacedV1 {
+                trigger, entitled: 0, ..
+            } if *trigger == id));
+        } else {
+            assert!(matches!(record, CommittedEvent::StormCopiesCreatedV1 {
+                trigger, copies, ..
+            } if *trigger == id && copies.is_empty()));
+        }
+        assert!(records.next().is_none());
+    }
+
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
     if matches!(saved, EarlierRecords | EarlierDeparture) {
         other_ritual(&mut game, saved == EarlierDeparture);
+    } else if matches!(saved, EarlierStormPlacement | EarlierStormBatch) {
+        earlier_storm(&mut game, saved == EarlierStormPlacement);
     }
     let host = r12a_golem_v1(&mut game, actor, true);
     let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
@@ -57468,7 +57534,12 @@ fn copied_show_joint_entries_v1(saved: ShowCopySaveV1) {
     assert_relabeled_game_holds_v1("copied Show with Aegis", actor, &copied);
     if matches!(
         saved,
-        EarlierRecords | EarlierDeparture | RecordedParent | ResumeWithReply
+        EarlierRecords
+            | EarlierDeparture
+            | RecordedParent
+            | ResumeWithReply
+            | EarlierStormPlacement
+            | EarlierStormBatch
     ) {
         let mut wrong = Vec::new();
         let no_exit = with_rows_spliced_v1(&copied, ceased, 1, &[]);
@@ -57578,4 +57649,14 @@ fn flat_v9_round19cu_eternal_show_copy_after_a_recorded_copy_parent() {
 #[test]
 fn flat_v9_round19cu_eternal_an_old_show_copy_can_receive_a_new_response() {
     copied_show_joint_entries_v1(ShowCopySaveV1::ResumeWithReply);
+}
+
+#[test]
+fn flat_v9_round19cv_eternal_a_lone_storm_placement_predates_the_show_cast() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::EarlierStormPlacement);
+}
+
+#[test]
+fn flat_v9_round19cv_eternal_an_empty_storm_batch_predates_the_show_cast() {
+    copied_show_joint_entries_v1(ShowCopySaveV1::EarlierStormBatch);
 }
