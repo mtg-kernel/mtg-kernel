@@ -2818,27 +2818,15 @@ fn stage_definition_at_v1(
     false
 }
 
-/// The latest Saheeli form can activate Woodland. A receiver keeps the
-/// resulting front face (or a subsequent transform) even after both
-/// temporary copies and the donor itself have gone.
-fn woodland_over_saheeli_v1(
+fn woodland_form_possible_v1(
     state: &GameState,
     host: ObjectLinkV4,
-    original: u16,
     copied: u16,
     face: u8,
     since: usize,
     at: usize,
 ) -> bool {
     use crate::card_def::CardType;
-    let recorded =
-        |id| crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id);
-    let Some(woodland) = card_id_by_name("Shifting Woodland") else {
-        return false;
-    };
-    if !recorded(woodland) || !recorded(copied) || (original != woodland && original != copied) {
-        return false;
-    }
     let Some(def) = CARD_DEFS.get(usize::from(copied)) else {
         return false;
     };
@@ -2854,7 +2842,63 @@ fn woodland_over_saheeli_v1(
     {
         return false;
     }
+    let Some(start) = woodland_model_start_v1(state, host, copied, since, at) else {
+        return false;
+    };
+    face == 0
+        || (def.transform_face.is_some()
+            && face_after_transforms_between(state, host.object, 0, start, at) == Some(face))
+}
 
+/// An uncovered Woodland may have supplied its temporary form before
+/// cleanup. Both definitions survive on the same land. The graveyard
+/// model need not have stayed there until the receiver entered.
+fn expired_woodland_form_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    woodland: u16,
+    copied: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    if at >= history.len()
+        || !(has_upkeep_between(state, at + 1, history.len())
+            || matches!(
+                state.step,
+                crate::state::Step::Cleanup | crate::state::Step::Untap
+            ))
+        || ![woodland, copied].into_iter().all(|id| {
+            crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
+        })
+    {
+        return false;
+    }
+    let (turn_start, _) = turn_window_containing(state, at);
+    woodland_form_possible_v1(state, host, copied, face, since.max(turn_start), at)
+}
+
+/// The latest Saheeli form can activate Woodland. A receiver keeps the
+/// resulting front face (or a subsequent transform) even after both
+/// temporary copies and the donor itself have gone.
+fn woodland_over_saheeli_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    original: u16,
+    copied: u16,
+    face: u8,
+    since: usize,
+    at: usize,
+) -> bool {
+    let recorded =
+        |id| crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id);
+    let Some(woodland) = card_id_by_name("Shifting Woodland") else {
+        return false;
+    };
+    if !recorded(woodland) || !recorded(copied) || (original != woodland && original != copied) {
+        return false;
+    }
     let history = &state.engine.event_history;
     for applied in (0..at).rev() {
         if matches!(history[applied], CommittedEvent::UpkeepBegan { .. }) {
@@ -2906,12 +2950,7 @@ fn woodland_over_saheeli_v1(
                 return false;
             }
         }
-        let Some(start) = woodland_model_start_v1(state, host, copied, applied, at) else {
-            return false;
-        };
-        return face == 0
-            || (def.transform_face.is_some()
-                && face_after_transforms_between(state, host.object, 0, start, at) == Some(face));
+        return woodland_form_possible_v1(state, host, copied, face, applied + 1, at);
     }
     false
 }
@@ -3090,7 +3129,7 @@ fn woodland_aegis_start_v1(
     end: usize,
 ) -> Option<usize> {
     let aegis = card_id_by_name("Assimilation Aegis")?;
-    woodland_model_start_v1(state, source, aegis, applied, end)
+    woodland_model_start_v1(state, source, aegis, applied + 1, end)
 }
 
 /// The Woodland target need not be published. A different physical card
@@ -3100,10 +3139,9 @@ fn woodland_model_start_v1(
     state: &GameState,
     source: ObjectLinkV4,
     definition: u16,
-    applied: usize,
+    start: usize,
     end: usize,
 ) -> Option<usize> {
-    let start = applied + 1;
     let window = state.engine.event_history.get_range_v2(start..end)?;
     // These two transfers need not target the permanent or leave a
     // control record in a game without graveyard order.
@@ -3123,15 +3161,18 @@ fn woodland_model_start_v1(
             {
                 return None;
             }
-            let available = |at| {
-                matches!(
-                    zone_and_zcc_at(state, object, at),
+            let available = |before: usize| {
+                if !matches!(
+                    zone_and_zcc_before(state, object, before),
                     Some((Zone::Graveyard, _))
-                ) && (untracked
-                    || controller_at_history_v1(state, source, at)
-                        .is_none_or(|controller| controller == live.owner))
+                ) {
+                    return false;
+                }
+                untracked
+                    || controller_before_history_v1(state, source, before)
+                        .is_none_or(|player| player == live.owner)
             };
-            if available(applied) {
+            if available(start) {
                 return Some(start);
             }
             // Check again when this model enters the graveyard or a
@@ -3151,7 +3192,7 @@ fn woodland_model_start_v1(
                     _ => false,
                 };
                 let at = start + offset;
-                (changed && available(at)).then_some(at + 1)
+                (changed && available(at + 1)).then_some(at + 1)
             })
         })
         .min()
@@ -4405,9 +4446,13 @@ fn donor_def_and_face_match(
         if underlying != card_def {
             let since = latest_battlefield_entry(state, donor.object, at).map_or(0, |i| i + 1);
             return origin.is_none()
-                && overwriting_definition_at_v1(
+                && (overwriting_definition_at_v1(
                     state, donor, underlying, card_def, face_index, since, at,
-                );
+                ) || (prototyped != Some(true)
+                    && Some(underlying) == card_id_by_name("Shifting Woodland")
+                    && expired_woodland_form_v1(
+                        state, donor, underlying, card_def, face_index, since, at,
+                    )));
         }
         if reconstruct_face_at_entry(state, donor.object, face, at) != Some(face_index) {
             return false;
@@ -8200,6 +8245,16 @@ fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: u
 /// Otherwise use a later observation only across an interval without a
 /// possible transfer. Temporary control has its own exact installation.
 fn controller_at_history_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<PlayerId> {
+    controller_before_history_v1(state, host, at.checked_add(1)?)
+}
+
+// This also covers the boundary before the first recorded event, when
+// a graveyard model can already be available to a Woodland in play.
+fn controller_before_history_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    before: usize,
+) -> Option<PlayerId> {
     let history = &state.engine.event_history;
     if crate::graveyard_order_v1::enabled(state) {
         let mut previous = None;
@@ -8210,7 +8265,7 @@ fn controller_at_history_v1(state: &GameState, host: ObjectLinkV4, at: usize) ->
             } = row
             {
                 if *permanent == host {
-                    if i > at {
+                    if i >= before {
                         return previous.or(Some(controller.opponent()));
                     }
                     previous = Some(*controller);
@@ -8220,7 +8275,7 @@ fn controller_at_history_v1(state: &GameState, host: ObjectLinkV4, at: usize) ->
         if previous.is_some() {
             return previous;
         }
-    } else if bloodletter_transfer_possible_v1(state, host, at) {
+    } else if bloodletter_transfer_possible_v1(state, host, before.saturating_sub(1)) {
         return None;
     }
     use crate::effect::temporary_control_v1::authority::InstallationV1;
@@ -8229,7 +8284,7 @@ fn controller_at_history_v1(state: &GameState, host: ObjectLinkV4, at: usize) ->
             object, zone_change_count, .. } if object == host.object
                 && zone_change_count == host.zone_change_count)
     };
-    for row in &history[at + 1..] {
+    for row in history.get_range_v2(before..)?.iter() {
         match row {
             CommittedEvent::TemporaryControlInstalledV1 { installation }
                 if temporary(installation) =>
