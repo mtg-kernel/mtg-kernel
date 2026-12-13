@@ -44941,7 +44941,14 @@ fn earlier_full_golem_copy_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
     (host, model)
 }
 
-fn cauldron_before_exile_v1(after_cleanup: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CauldronCaptureV1 {
+    During,
+    AfterCleanup,
+    Reequipped,
+}
+
+fn cauldron_before_exile_v1(capture: CauldronCaptureV1) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
@@ -44986,7 +44993,7 @@ fn cauldron_before_exile_v1(after_cleanup: bool) {
             Some(live_link_v1(&game, aegis))
         );
     }
-    if after_cleanup {
+    if capture == CauldronCaptureV1::Reequipped {
         r21k_first_main_v1(&mut game, actor.opponent());
         r21k_first_main_v1(&mut game, actor);
         assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
@@ -45003,22 +45010,42 @@ fn cauldron_before_exile_v1(after_cleanup: bool) {
         assert_eq!(game.objects.get(host).damage, 1);
         assert_eq!(game.objects.get(aegis).name, "Agatha's Soul Cauldron");
         assert!(crate::eternal_pauper_pf2c_v1::shows_prototype(&game, host));
+        if capture == CauldronCaptureV1::AfterCleanup {
+            r21k_first_main_v1(&mut game, actor.opponent());
+            r21k_first_main_v1(&mut game, actor);
+            assert_eq!(game.objects.get(aegis).name, "Assimilation Aegis");
+            assert!(game.objects.get(aegis).v4.attached_to.is_none());
+            assert_eq!(
+                game.objects.get(card).v4.exiled_by,
+                Some(live_link_v1(&game, aegis))
+            );
+            assert!(crate::eternal_pauper_pf2c_v1::shows_prototype(&game, host));
+        }
         let mut copied = reanimated_v1(&game, actor, model).unwrap();
         check_other_donor_v1(&copied, model, host);
-        r21k_first_main_v1(&mut copied, actor.opponent());
-        r21k_first_main_v1(&mut copied, actor);
+        if capture == CauldronCaptureV1::AfterCleanup {
+            disenchant_aegis_v1(&mut copied, actor, aegis);
+        } else {
+            r21k_first_main_v1(&mut copied, actor.opponent());
+            r21k_first_main_v1(&mut copied, actor);
+        }
         check_other_donor_v1(&copied, model, host);
     }
 }
 
 #[test]
 fn flat_v9_round19bc_eternal_a_cauldron_before_its_exile_cannot_equip() {
-    cauldron_before_exile_v1(false);
+    cauldron_before_exile_v1(CauldronCaptureV1::During);
 }
 
 #[test]
 fn flat_v9_round19bc_eternal_aegis_after_cauldron_can_lend_its_own_card() {
-    cauldron_before_exile_v1(true);
+    cauldron_before_exile_v1(CauldronCaptureV1::Reequipped);
+}
+
+#[test]
+fn flat_v9_round19bj_eternal_a_cauldron_turn_aim_cannot_equip_after_cleanup() {
+    cauldron_before_exile_v1(CauldronCaptureV1::AfterCleanup);
 }
 
 /// The Aegis exiled a full Golem, but only Greaves equipped the prototype.
