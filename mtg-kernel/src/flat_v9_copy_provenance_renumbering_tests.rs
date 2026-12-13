@@ -48539,18 +48539,61 @@ fn flat_v9_round19as_eternal_ballista_over_swords_after_show_and_tell() {
     unrelated_swords_v1(SwordsAimV1::Show);
 }
 
-fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VialOrderV1 {
+    Cast,
+    Stoneforge,
+    BelowStoneforge,
+    OpponentAboveShock,
+    OpponentBelowStoneforge,
+}
+
+fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
+    let stoneforge = order != VialOrderV1::Cast;
+    let below = matches!(
+        order,
+        VialOrderV1::BelowStoneforge | VialOrderV1::OpponentBelowStoneforge
+    );
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
     let (host, model) = earlier_full_golem_copy_v1(&mut game);
     let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
     let elf = put(&mut game, other, "Llanowar Elves", Zone::Battlefield);
-    let vial = put(&mut game, actor, "Aether Vial", Zone::Battlefield);
+    let owner = if matches!(
+        order,
+        VialOrderV1::OpponentAboveShock | VialOrderV1::OpponentBelowStoneforge
+    ) {
+        other
+    } else {
+        actor
+    };
+    let vial = put(&mut game, owner, "Aether Vial", Zone::Battlefield);
     game.objects.get_mut(vial).counters.charge = 5;
-    let solitude = put(&mut game, actor, "Solitude", Zone::Hand);
+    let solitude = put(&mut game, owner, "Solitude", Zone::Hand);
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
     let start = game.engine.event_history.len();
+    let shock = (owner == other).then(|| {
+        let spell = put(&mut game, actor, "Shock", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
+        cast_v1(&mut game, spell, &[Target::Object(model)]);
+        spell
+    });
+    if below {
+        if shock.is_some() {
+            act_v1(&mut game, Action::Pass);
+        }
+        activate_v1(&mut game, vial, 0, &[]);
+        run_until_v1(
+            &mut game,
+            |s, d| {
+                matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
+                    && s.stack.last().is_some_and(|item| item.source == vial)
+            },
+            |_, _| None,
+        );
+    }
+    let waiting = if below { Some(vial) } else { shock };
     let mystic = if stoneforge {
         let mystic = put(&mut game, actor, "Stoneforge Mystic", Zone::Battlefield);
         add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
@@ -48573,6 +48616,9 @@ fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
                 && matches!(d, Decision::CastSpellOrPass { player, .. } if *player == actor)
                 && if chose {
                     s.stack.last().is_some_and(|item| item.source == aegis)
+                } else if let Some(source) = waiting {
+                    s.stack.len() == usize::from(below) + usize::from(shock.is_some())
+                        && s.stack.last().is_some_and(|item| item.source == source)
                 } else {
                     s.stack.is_empty()
                 }
@@ -48598,7 +48644,16 @@ fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
     );
     assert_eq!(game.objects.get(golem).zone, Zone::Battlefield);
     let taken = if chose { elf } else { golem };
-    activate_v1(&mut game, vial, 0, &[]);
+    if owner == other && !below {
+        act_v1(&mut game, Action::Pass);
+        assert!(
+            matches!(next_v1(&mut game), Decision::CastSpellOrPass { player, .. } if player == other)
+        );
+        assert_eq!(Some(game.stack[0].source), shock);
+    }
+    if !below {
+        activate_v1(&mut game, vial, 0, &[]);
+    }
     run_until_v1(&mut game, idle_v1, |_, d| match d {
         Decision::ChooseEffectTargets { source, .. } if *source == vial => {
             Some(Action::ChooseEffectTarget(Target::Object(solitude)))
@@ -48610,6 +48665,9 @@ fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
     });
     let mut rows = game.engine.event_history[start..].iter();
     let origin = if stoneforge { Zone::Hand } else { Zone::Stack };
+    if below {
+        assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+    }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::ZoneChange { object, from, to: Zone::Battlefield, .. }
             if *object == aegis && *from == origin
@@ -48619,7 +48677,9 @@ fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
             CommittedEvent::Targeted { target, .. } if *target == golem
         )));
     }
-    assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+    if !below {
+        assert!(rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == vial)));
+    }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Battlefield, .. }
             if *object == solitude
@@ -48651,17 +48711,37 @@ fn vial_after_aegis_v1(stoneforge: bool, chose: bool) {
 
 #[test]
 fn flat_v9_round19cj_eternal_cast_aegis_cannot_claim_the_later_vial_aim() {
-    vial_after_aegis_v1(false, false);
+    vial_after_aegis_v1(VialOrderV1::Cast, false);
 }
 
 #[test]
 fn flat_v9_round19cj_eternal_stoneforge_aegis_cannot_claim_the_later_vial_aim() {
-    vial_after_aegis_v1(true, false);
+    vial_after_aegis_v1(VialOrderV1::Stoneforge, false);
 }
 
 #[test]
 fn flat_v9_round19cj_eternal_real_aim_survives_vial_delivery_above_it() {
-    vial_after_aegis_v1(false, true);
+    vial_after_aegis_v1(VialOrderV1::Cast, true);
+}
+
+#[test]
+fn flat_v9_round19co_eternal_vial_below_stoneforge_cannot_supply_the_aegis_aim() {
+    vial_after_aegis_v1(VialOrderV1::BelowStoneforge, false);
+}
+
+#[test]
+fn flat_v9_round19co_eternal_vial_below_stoneforge_keeps_the_real_aegis_aim() {
+    vial_after_aegis_v1(VialOrderV1::BelowStoneforge, true);
+}
+
+#[test]
+fn flat_v9_round19co_eternal_opposing_vial_while_shock_waits_is_a_separate_delivery() {
+    vial_after_aegis_v1(VialOrderV1::OpponentAboveShock, false);
+}
+
+#[test]
+fn flat_v9_round19co_eternal_shock_cannot_join_two_hand_entries_above_it() {
+    vial_after_aegis_v1(VialOrderV1::OpponentBelowStoneforge, false);
 }
 
 /// Solitude is already waiting when Stoneforge puts the Aegis into play.
@@ -50113,6 +50193,15 @@ enum LinkedRemovalV1 {
 /// Both entry triggers choose targets before either card leaves. Keep
 /// the two sources separate even after the linked records are gone.
 fn simultaneous_aegis_exiles_v1(borrow_golem: bool, order: LinkedRemovalV1) {
+    simultaneous_after_vial_v1(borrow_golem, order, false);
+}
+
+#[test]
+fn flat_v9_round19co_eternal_earlier_vial_keeps_the_joint_show_and_tell_entries() {
+    simultaneous_after_vial_v1(true, LinkedRemovalV1::JourneyFirst, true);
+}
+
+fn simultaneous_after_vial_v1(borrow_golem: bool, order: LinkedRemovalV1, earlier: bool) {
     let actor = PlayerId::P0;
     let other = actor.opponent();
     let mut game = ready_v1(actor);
@@ -50120,6 +50209,17 @@ fn simultaneous_aegis_exiles_v1(borrow_golem: bool, order: LinkedRemovalV1) {
     let model = r12a_golem_v1(&mut game, actor, false);
     let golem = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
     let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+    if earlier {
+        let vial = put(&mut game, actor, "Aether Vial", Zone::Battlefield);
+        game.objects.get_mut(vial).counters.charge = 1;
+        let elf = put(&mut game, actor, "Llanowar Elves", Zone::Hand);
+        activate_v1(&mut game, vial, 0, &[]);
+        settle_choosing_v1(&mut game, Some(elf));
+        assert_eq!(game.objects.get(elf).zone, Zone::Battlefield);
+        assert!(game.engine.event_history.iter().any(|row| matches!(row,
+            CommittedEvent::Tap { object } if *object == vial
+        )));
+    }
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
     let solitude = matches!(order, LinkedRemovalV1::SolitudeThenKarn);
     let name = if solitude {
