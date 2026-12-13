@@ -1485,10 +1485,15 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let owner = state.objects.get(target).owner;
-            event::propose_and_commit(
+            // A crossing at the insertion ends the spell before the shuffle.
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(target, event::LibraryPlacement::Top),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.shuffle_library(owner).is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,

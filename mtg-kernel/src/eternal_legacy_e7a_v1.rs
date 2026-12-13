@@ -2279,10 +2279,16 @@ fn gamble_finish(
     found: Option<EffectObjectBinding>,
 ) -> Result<(), String> {
     if let Some(card) = found {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        // A crossing at the move ends Gamble before the random discard.
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     match state.random_hand_card_v1(player) {
-        Ok(Some(card)) => crate::engine::commit_discarded_card(state, card),
+        Ok(Some(card)) => {
+            crate::engine::commit_discarded_card(state, card);
+            // A crossing in the discard ends Gamble before either shuffle.
+            crate::step_bound_v1::crossed_v1(state).map_err(BoundCrossedV1::into_native_v1)?;
+        }
         Ok(None) => {}
         Err(error) => return Err(format!("Gamble's random discard failed: {error:?}")),
     }
