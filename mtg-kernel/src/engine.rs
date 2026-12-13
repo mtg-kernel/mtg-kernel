@@ -43532,9 +43532,9 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
 /// Record the restored incarnation when a stack payment, a retained
 /// copy-producer publication (#1107) or retained copy evidence that rewinds
 /// the card's movements (a Metamorph's copied source, an entry, Absorbing
-/// Man or token copy's donor, Saheeli's host or model:
-/// `copy_entry_v1::names_retained_copy_donor_v1`, rulings 1017-1028 on PR
-/// #1173) needs to reconstruct these moves. The card is restored to its
+/// Man or token copy's donor, Saheeli's host or model, or a countered
+/// Springheart landfall's host) needs to reconstruct these moves. See
+/// `copy_entry_v1::names_retained_copy_donor_v1`. The card is restored to its
 /// origin, or to the graveyard for a failed Madness cast from exile; the
 /// rewind reads the origin from the card's nearest earlier movement.
 /// Harvester's reversal since `rollback_from` already covers both moves,
