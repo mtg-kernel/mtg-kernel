@@ -8822,6 +8822,32 @@ fn cycled_decree_before_v1(
     false
 }
 
+/// A copy with a later stack position must finish before the lower
+/// response or exile trigger can resolve. A permanent spell copy can
+/// move to the battlefield as a token instead of writing a cessation.
+fn spell_copy_outstanding_v1(state: &GameState, q: usize, at: usize) -> bool {
+    let history = &state.engine.event_history;
+    match history.get(q) {
+        Some(CommittedEvent::SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            ..
+        }) => !(q + 1..at).any(|m| match history.get(m) {
+            Some(CommittedEvent::SpellCopyCeasedV1 {
+                copy: ceased,
+                stack_item_id: identity,
+            }) => ceased == copy && identity == stack_item_id,
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            }) => object == copy,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 fn completed_counter_responses_v1(
     state: &GameState,
     copies: &EntryCopiesV1,
@@ -8907,6 +8933,13 @@ fn completed_counter_responses_v1(
                     continue;
                 };
                 responses.remove(index);
+            }
+            // A copy can remain above this trigger without having removed
+            // a spell yet. Check it even when no departure needed it as proof.
+            CommittedEvent::SpellCopyCreatedV1 { .. }
+                if spell_copy_outstanding_v1(state, i, at) =>
+            {
+                return None;
             }
             // A permanent leaving the battlefield, the Sprite included, shows
             // nothing by itself: the count on resolution is of Faeries the
