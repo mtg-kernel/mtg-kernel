@@ -10328,9 +10328,22 @@ fn copy_parent_aim_v1(
     // the copy is made, itself a row that casts or copies a spell. An aim
     // alive when its row was written and gone since, an inherited contract
     // that became illegal, is still kept, whether its parent is cast or
-    // copied.
+    // copied. Round 33b (rulings 3303-3315, review of 87f316456, finding 2):
+    // a copied parent's announcement is its first row there, the one its
+    // writer logs; a second row of its identity before anything else is
+    // cast, copied or leaves the stack is a later run.
     let announced = if origin.parent_was_copy {
-        made < row && !(made + 1..row).any(|at| stack_changing_v1(history.get(at)))
+        made < row
+            && !(made + 1..row).any(|at| {
+                stack_changing_v1(history.get(at))
+                    || matches!(
+                        history.get(at),
+                        Some(CommittedEvent::Targeted {
+                            targeting_stack_item,
+                            ..
+                        }) if *targeting_stack_item == parent
+                    )
+            })
     } else {
         row < made
     };
@@ -11094,6 +11107,12 @@ fn single_spell_printing_v1(printing: u16) -> bool {
 ///   changed the parent since; a Storm batch's copy, a chain's later link
 ///   and a copy of a live parent read the parent's last row, as before
 ///   (`copy_parent_aim_v1`).
+/// - Round 33b (finding 2): a copy announces its target once. Its
+///   announcement is its first row after its creation, before anything else
+///   is cast, copied or leaves the stack, wherever a copy's announcement is
+///   read (a collected copy's here and in the main loop, `spell_copies`',
+///   and a copied parent's in `copy_parent_aim_v1`); a second row there is a
+///   later run, a retarget, bound as any is.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -11343,10 +11362,24 @@ fn spell_takers_v1(
                         Some(CommittedEvent::CrimeCommitted { .. })
                     );
                 let end = i + 1 + usize::from(crime);
-                // A copy's first run after its creation.
+                // A copy's first run after its creation. Round 33b (rulings
+                // 3303-3315, review of 87f316456, finding 2): its first row
+                // there, as `spell_copies`' announcement is: the writer logs
+                // one (`standard_spell_copy`), so a second row of its
+                // identity before anything else is cast, copied or leaves
+                // the stack is a later run, a retarget, bound below.
                 let first = taker.copy
                     && taker.cast < i
-                    && !(taker.cast + 1..i).any(|at| stack_changing_v1(history.get(at)));
+                    && !(taker.cast + 1..i).any(|at| {
+                        stack_changing_v1(history.get(at))
+                            || matches!(
+                                history.get(at),
+                                Some(CommittedEvent::Targeted {
+                                    targeting_stack_item: id,
+                                    ..
+                                }) if id == targeting_stack_item
+                            )
+                    });
                 let announcement = if taker.copy { first } else { i < taker.cast };
                 if aim.0 == taker.spell
                     || run_row(end)
