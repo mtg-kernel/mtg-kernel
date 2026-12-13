@@ -16711,6 +16711,17 @@ enum R23PlayV1 {
     /// that Ritual resolves and ceases (`SpellCopyCeasedV1`), and then the
     /// second Ritual resolves.
     CopiedRitualFirst,
+    /// Round 24g (finding 7): as `TakenCopyRetargets` until the remover's
+    /// Commandeer has taken the copy and kept its target; then the other
+    /// player's Misdirection, aimed at the remover's copy with its crime,
+    /// changes the copy's target to Shallow Grave. The copy resolves there
+    /// under the remover, and the original on Brainstorm under the other
+    /// player.
+    TakenCopyMisdirected,
+    /// Round 24h (finding 8): as `RitualRedirected`, but first the remover
+    /// casts Counterspell at the actor's Dark Ritual, with its crime, and
+    /// the other player counters that Counterspell with its own.
+    RitualCounterCountered,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -22792,11 +22803,13 @@ fn r18a_returner_v1(
         // Round 23 (rulings 2257-2266, review of dc0c75a3b): the remover's
         // Shallow Grave at its own priority; round 23g: the other player's,
         // which then comes first, as for a Redirected Commandeer (round 24f
-        // too).
+        // and 24h too).
         R18aReturnV1::Round23(play) => {
             let caster = if matches!(
                 play,
-                R23PlayV1::RitualRedirected | R23PlayV1::CopiedRitualFirst
+                R23PlayV1::RitualRedirected
+                    | R23PlayV1::CopiedRitualFirst
+                    | R23PlayV1::RitualCounterCountered
             ) {
                 remover.opponent()
             } else {
@@ -23309,7 +23322,7 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
             );
             lutri
         }
-        R23PlayV1::TakenCopyRetargets => {
+        R23PlayV1::TakenCopyRetargets | R23PlayV1::TakenCopyMisdirected => {
             run_until_v1(
                 game,
                 |state, decision| priority_on(state, decision, other, grave),
@@ -23350,6 +23363,13 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
                 Some(remover),
                 "the copy is the remover's"
             );
+            // Round 24g: or the other player's Misdirection changes the
+            // remover's copy's target to Shallow Grave, and the copy then
+            // resolves there and the original on Brainstorm.
+            let misdirected = play == R23PlayV1::TakenCopyMisdirected;
+            if misdirected {
+                misdirect(game, other, (copy, grave));
+            }
             let chose = std::cell::Cell::new(false);
             run_until_v1(
                 game,
@@ -23360,7 +23380,7 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
                 },
                 |_, decision| match decision {
                     Decision::ChooseEffectTargets { legal_targets, .. }
-                        if legal_targets.contains(&Target::Object(grave)) =>
+                        if !misdirected && legal_targets.contains(&Target::Object(grave)) =>
                     {
                         chose.set(true);
                         Some(Action::ChooseEffectTarget(Target::Object(grave)))
@@ -23368,9 +23388,10 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
                     _ => None,
                 },
             );
-            assert!(
+            assert_eq!(
                 chose.get(),
-                "the copy changed the original's target to Shallow Grave"
+                !misdirected,
+                "the copy changed the original's target to Shallow Grave, unless Misdirected"
             );
             lutri
         }
@@ -23507,6 +23528,44 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
                         if game.objects.get(*copy).name == "Dark Ritual"
                 )),
                 "Lutri's copy of the second Ritual resolved and ceased"
+            );
+            r20b_commandeer_v1(game, (remover, R18aReturnV1::Round23(play)), grave);
+            return;
+        }
+        R23PlayV1::RitualCounterCountered => {
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, remover, grave),
+                |_, _| None,
+            );
+            let first = put(game, remover, "Counterspell", Zone::Hand);
+            add_mana_v1(game, remover, &[(ManaColor::U, 2)]);
+            cast_v1(game, first, &[Target::Object(ritual)]);
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, other, first),
+                |_, _| None,
+            );
+            let second = put(game, other, "Counterspell", Zone::Hand);
+            add_mana_v1(game, other, &[(ManaColor::U, 2)]);
+            cast_v1(game, second, &[Target::Object(first)]);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && on_top(state, grave)
+                        && state.objects.get(second).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+            assert_eq!(
+                game.objects.get(first).zone,
+                Zone::Graveyard,
+                "the other player's Counterspell countered the remover's"
+            );
+            assert!(
+                game.stack.iter().any(|item| item.source == ritual),
+                "Dark Ritual still on the stack"
             );
             r20b_commandeer_v1(game, (remover, R18aReturnV1::Round23(play)), grave);
             return;
@@ -24136,7 +24195,8 @@ fn r19d_commandeer_v1(game: &mut GameState, remover: PlayerId, grave: ObjectId) 
 ///   of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding 7): for
 ///   `R23PlayV1::RitualRedirected`, first aimed at the actor's Dark Ritual,
 ///   the counter's target, in Brainstorm's place; round 24f, so too for
-///   `R23PlayV1::CopiedRitualFirst`.
+///   `R23PlayV1::CopiedRitualFirst`, and round 24h for
+///   `R23PlayV1::RitualCounterCountered`.
 ///
 /// Plays on until the Commandeer has resolved into its graveyard, Shallow
 /// Grave on top again under `remover` and Brainstorm still the actor's.
@@ -24156,7 +24216,11 @@ fn r20b_commandeer_v1(
     let lower = named(game, R15L_SECOND_BELOW_V1);
     let initial = if matches!(
         how,
-        R18aReturnV1::Round23(R23PlayV1::RitualRedirected | R23PlayV1::CopiedRitualFirst)
+        R18aReturnV1::Round23(
+            R23PlayV1::RitualRedirected
+                | R23PlayV1::CopiedRitualFirst
+                | R23PlayV1::RitualCounterCountered
+        )
     ) {
         named(game, "Dark Ritual")
     } else {
@@ -25374,7 +25438,7 @@ fn r18a_returned_sprite_rows_v1(
     // and the Shallow Grave of a retargeting taken Commandeer. Round 22a: and
     // the one Commandeered below the prepared Recall. Round 23g: and the one
     // of a Commandeer first aimed at Dark Ritual (round 24f: after a copied
-    // second Ritual too).
+    // second Ritual too; round 24h: after a countered Counterspell at it).
     let caster = if matches!(
         how,
         R18aReturnV1::CommandeeredGrave
@@ -25383,7 +25447,11 @@ fn r18a_returned_sprite_rows_v1(
             | R18aReturnV1::CommandeerTransferredReanimate
             | R18aReturnV1::RecommandeeredRetargeting
             | R18aReturnV1::PreparedAboveCommandeer
-            | R18aReturnV1::Round23(R23PlayV1::RitualRedirected | R23PlayV1::CopiedRitualFirst)
+            | R18aReturnV1::Round23(
+                R23PlayV1::RitualRedirected
+                    | R23PlayV1::CopiedRitualFirst
+                    | R23PlayV1::RitualCounterCountered
+            )
     ) {
         remover.opponent()
     } else {
@@ -25990,7 +26058,8 @@ fn r16a_counter_and_removal_v1(
     // transferred one. Round 21b: and for a retargeting taken Commandeer's
     // Shallow Grave. Round 22a: and for the one Commandeered below the
     // prepared Recall. Round 23g: and for the one of a Commandeer first
-    // aimed at Dark Ritual (round 24f: after a copied second Ritual too).
+    // aimed at Dark Ritual (round 24f: after a copied second Ritual too;
+    // round 24h: after a countered Counterspell at it).
     let first = if matches!(
         removal,
         R15lRemovalV1::ReturnedSprite(
@@ -26000,7 +26069,11 @@ fn r16a_counter_and_removal_v1(
                 | R18aReturnV1::CommandeerTransferredReanimate
                 | R18aReturnV1::RecommandeeredRetargeting
                 | R18aReturnV1::PreparedAboveCommandeer
-                | R18aReturnV1::Round23(R23PlayV1::RitualRedirected | R23PlayV1::CopiedRitualFirst)
+                | R18aReturnV1::Round23(
+                    R23PlayV1::RitualRedirected
+                        | R23PlayV1::CopiedRitualFirst
+                        | R23PlayV1::RitualCounterCountered
+                )
         )
     ) {
         player.opponent()
@@ -35158,8 +35231,15 @@ fn flat_v9_round22c_eternal_recommandeered_reanimate_sprite_removes_brainstorm_a
 ///   finding 1); or with the parent's retarget and its crime replaced by
 ///   unrelated rows, its aim then Brainstorm. The first and the third undone
 ///   again, held.
+/// - Taken copy misdirected (round 24g, finding 7): the actor's Misdirection
+///   is announced at the opponent's copy with the actor's crime, and its
+///   retarget of the copy to Shallow Grave is written under the opponent,
+///   the only later evidence of the copy's controller. Refused with that
+///   crime dropped, the announcement still just before its publication;
+///   restored, held.
 ///
-/// Ritual redirected (finding 7) is read by `r23g_verdicts_v1`.
+/// Ritual redirected (finding 7) is read by `r23g_verdicts_v1`, with round
+/// 24f's copied Ritual and round 24h's countered Counterspell.
 fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
@@ -35385,6 +35465,19 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                 r9_unrelated_row_v1(&altered, at)
             })
     };
+    // Round 24g (rulings 2291-2304, review of 9d93f1059, finding 7): the
+    // actor's Misdirection's announcement, its target row just before its
+    // crime and its publication; that crime dropped, then restored.
+    let misdirection_aim = || r13d_cast_v1(&game, actor, "Misdirection").0 - 2;
+    let misdirection_crimeless: EditFnV1<'_> = &|state| r24_crimeless_v1(state, misdirection_aim());
+    let misdirection_crime_back: EditFnV1<'_> = &|state| {
+        let aim = misdirection_aim();
+        let crime = history
+            .get(aim + 1)
+            .cloned()
+            .expect("the Misdirection's crime");
+        r24_crime_restored_v1(&misdirection_crimeless(state), aim, &crime)
+    };
     let mut edits: Vec<GameEditV1<'_>> = Vec::new();
     let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
     match play {
@@ -35518,7 +35611,64 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             edits.push((renamed, retarget_recall));
             restorations.push((renamed, retarget_recall_back));
         }
-        R23PlayV1::RitualRedirected => unreachable!("round 23g: read by r23g_verdicts_v1"),
+        R23PlayV1::TakenCopyMisdirected => {
+            let (misdirection_cast, _, misdirection_identity, _) =
+                r13d_cast_v1(&game, actor, "Misdirection");
+            let aim = misdirection_aim();
+            let copy_generation = game.objects.get(copy).zone_change_count;
+            assert!(
+                matches!(
+                    history.get(aim),
+                    Some(CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        targeting_controller,
+                    }) if *target == copy
+                        && *target_zone_change_count == copy_generation
+                        && *targeting_stack_item == misdirection_identity
+                        && *targeting_controller == actor
+                ) && matches!(
+                    history.get(aim + 1),
+                    Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                        if *player == actor && *targeting_stack_item == misdirection_identity
+                ),
+                "the actor's Misdirection announced at the opponent's copy with its crime"
+            );
+            assert!(
+                matches!(copy_aims[..], [announced, retargeted]
+                if announced < aim
+                    && misdirection_cast < retargeted
+                    && names(announced, (taken, taken_generation))
+                    && names(retargeted, (grave, grave_generation))
+                    && matches!(
+                        history.get(retargeted),
+                        Some(CommittedEvent::Targeted { targeting_controller, .. })
+                            if *targeting_controller == opponent
+                    )),
+                "the copy kept the actor's Commandeer, then the Misdirection changed it to \
+                 Shallow Grave under the opponent: {copy_aims:?}"
+            );
+            assert!(
+                game.objects.get(copy).controller == opponent
+                    && matches!(
+                        history.get(taken_left()),
+                        Some(CommittedEvent::ZoneChange { controller_before, .. })
+                            if *controller_before == actor
+                    ),
+                "the copy the opponent's, the actor's Commandeer left under the actor"
+            );
+            let dropped = "the actor's Misdirection's announcement crime dropped, the \
+                           announcement still just before its publication";
+            edits.push((dropped, misdirection_crimeless));
+            restorations.push((dropped, misdirection_crime_back));
+        }
+        // Round 24f and 24h too.
+        R23PlayV1::RitualRedirected
+        | R23PlayV1::CopiedRitualFirst
+        | R23PlayV1::RitualCounterCountered => {
+            unreachable!("round 23g: read by r23g_verdicts_v1")
+        }
         R23PlayV1::KeptRedirected => {
             let (lower_cast, lower, _, lower_generation) =
                 r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
@@ -35606,6 +35756,13 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 /// its creation and cessation both recorded), and then also with the
 /// copy's creation replaced by an unrelated row (its cessation alone left,
 /// as for a copy made before the records); the first undone again, held.
+///
+/// Round 24h (rulings 2291-2304, review of 9d93f1059, finding 8): `play` may
+/// be `R23PlayV1::RitualCounterCountered`, the opponent's Counterspell at
+/// Dark Ritual, with its crime, countered by the actor's before the
+/// Commandeer. A spell that cannot take control of Dark Ritual leaves the
+/// actor's cast proving it the actor's, so the crime dropped is still
+/// refused; restored, held.
 fn r23g_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     let actor = PlayerId::P0;
     let opponent = actor.opponent();
@@ -35654,11 +35811,16 @@ fn r23g_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
     let crimeless: EditFnV1<'_> =
         &|state| with_history_row_raised_v1(&r9_unrelated_row_v1(state, aim + 1), aim + 1, aim);
-    let mut edits: Vec<GameEditV1<'_>> = vec![(
-        "the opponent's Commandeer's announcement crime dropped, the announcement still just \
-         before its publication",
-        crimeless,
-    )];
+    let crimeless_label = "the opponent's Commandeer's announcement crime dropped, the \
+                           announcement still just before its publication";
+    let mut edits: Vec<GameEditV1<'_>> = vec![(crimeless_label, crimeless)];
+    // Round 24h (rulings 2291-2304, review of 9d93f1059, finding 8): that
+    // crime restored.
+    let crime = history
+        .get(aim + 1)
+        .cloned()
+        .expect("the Commandeer's crime");
+    let crime_back: EditFnV1<'_> = &|state| r24_crime_restored_v1(&crimeless(state), aim, &crime);
     let mut restorations: Vec<GameEditV1<'_>> = Vec::new();
     let aimed_at = |state: &GameState, (target, generation): (ObjectId, u32)| {
         with_history_row_v1(state, aim, |row| {
@@ -35723,6 +35885,44 @@ fn r23g_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             ]);
             restorations.push((named, aimed_copy_back));
         }
+        R23PlayV1::RitualCounterCountered => {
+            let (first_cast, first, first_identity, first_generation) =
+                r13d_cast_v1(&game, opponent, "Counterspell");
+            let (second_cast, _, second_identity, _) = r13d_cast_v1(&game, actor, "Counterspell");
+            assert!(
+                matches!(
+                    history.get(first_cast - 2),
+                    Some(CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        ..
+                    }) if *target == ritual
+                        && *target_zone_change_count == ritual_generation
+                        && *targeting_stack_item == first_identity
+                ) && matches!(
+                    history.get(first_cast - 1),
+                    Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+                        if *player == opponent && *targeting_stack_item == first_identity
+                ),
+                "the opponent's Counterspell announced at Dark Ritual with its crime"
+            );
+            assert!(
+                matches!(
+                    history.get(second_cast - 2),
+                    Some(CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        ..
+                    }) if *target == first
+                        && *target_zone_change_count == first_generation
+                        && *targeting_stack_item == second_identity
+                ) && !r9e_moves_v1(&game, first, second_cast..aim).is_empty(),
+                "the actor's Counterspell countered the opponent's before the Commandeer"
+            );
+            restorations.push((crimeless_label, crime_back));
+        }
         _ => unreachable!("read by r23_verdicts_v1"),
     }
     let mut wrong = Vec::new();
@@ -35740,6 +35940,24 @@ fn r23g_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     }
     finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 24g,h of PR #1173 (rulings 2291-2304, review of 9d93f1059,
+/// findings 7 and 8): `state` with the announcement crime at the row
+/// `aim + 1` dropped, an unrelated row raised to `aim` so that the target
+/// row at `aim` stays just before its publication.
+fn r24_crimeless_v1(state: &GameState, aim: usize) -> GameState {
+    with_history_row_raised_v1(&r9_unrelated_row_v1(state, aim + 1), aim + 1, aim)
+}
+
+/// Round 24g,h: `r24_crimeless_v1` undone in `state`: the unrelated row at
+/// `aim` lowered after the target row again and replaced by `crime`.
+fn r24_crime_restored_v1(state: &GameState, aim: usize, crime: &CommittedEvent) -> GameState {
+    with_history_row_v1(
+        &with_history_row_moved_v1(state, aim, aim + 1),
+        aim + 1,
+        |row| *row = serde_json::to_value(crime).unwrap(),
+    )
 }
 
 /// Round 23b of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
@@ -35984,6 +36202,70 @@ fn flat_v9_round24f_eternal_commandeer_at_ceased_ritual_copy_after_decree_target
         R23PlayV1::CopiedRitualFirst,
         "R24f the opponent's cycled Decree aimed at Dark Ritual, the actor's copy of its second \
          Ritual ceased, then the opponent's Commandeer aimed at Dark Ritual with its crime, \
+         redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 24g of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
+/// 7): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::TakenCopyMisdirected` (`r23_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24g_eternal_taken_copy_misdirected_after_sprite_targets_ritual() {
+    r23_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::TakenCopyMisdirected,
+        "R24g the opponent's Sprite aimed at Dark Ritual, then its Commandeer took the actor's \
+         copy of the actor's Commandeer, and the actor's Misdirection changed the copy's target \
+         to Shallow Grave",
+    );
+}
+
+/// Round 24g: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24g_eternal_taken_copy_misdirected_after_decree_targets_ritual() {
+    r23_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::TakenCopyMisdirected,
+        "R24g the opponent's cycled Decree aimed at Dark Ritual, then its Commandeer took the \
+         actor's copy of the actor's Commandeer, and the actor's Misdirection changed the copy's \
+         target to Shallow Grave",
+    );
+}
+
+/// Round 24h of PR #1173 (rulings 2291-2304, review of 9d93f1059, finding
+/// 8): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::RitualCounterCountered` (`r23g_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24h_eternal_countered_counterspell_at_ritual_after_sprite_targets_ritual() {
+    r23g_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::RitualCounterCountered,
+        "R24h the opponent's Sprite aimed at Dark Ritual, its Counterspell at Dark Ritual \
+         countered by the actor's, then its Commandeer aimed at Dark Ritual with its crime, \
+         redirected to the actor's Shallow Grave",
+    );
+}
+
+/// Round 24h: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round24h_eternal_countered_counterspell_at_ritual_after_decree_targets_ritual() {
+    r23g_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::RitualCounterCountered,
+        "R24h the opponent's cycled Decree aimed at Dark Ritual, its Counterspell at Dark Ritual \
+         countered by the actor's, then its Commandeer aimed at Dark Ritual with its crime, \
          redirected to the actor's Shallow Grave",
     );
 }
