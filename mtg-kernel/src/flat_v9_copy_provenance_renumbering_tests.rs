@@ -9100,6 +9100,137 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// The receiver observed the artifact token before either overlay. Validate
+/// that observation independently of which layer an expiring effect restores.
+#[test]
+fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
+    let actor = PlayerId::P0;
+    let (mut game, token) = vaultborn_token_v1(actor, actor);
+    let host = live_link_v1(&game, token);
+    let original = game.objects.get(token).card_def;
+    let tyrant = game.players[actor.index()]
+        .graveyard
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).card_def == original)
+        .expect("the original Tyrant after Wrath");
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
+    assert_eq!(game.objects.get(receiver).card_def, original);
+    let before = game.engine.event_history.len();
+    r10_aegis_after_action_v1(&mut game, actor, token);
+    let borrowed = game.objects.get(token).card_def;
+    let aegis = game.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
+        .unwrap();
+    assert_eq!(game.objects.get(aegis).v4.attached_to, Some(host));
+    let exile = game.engine.event_history[before..]
+        .iter()
+        .position(|row| {
+            matches!(row,
+                CommittedEvent::ZoneChange {object, from: Zone::Battlefield, to: Zone::Exile, ..}
+                if game.objects.get(*object).card_def == borrowed
+            )
+        })
+        .expect("Aegis exiled Elves")
+        + before;
+
+    let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::B, 1)]);
+    cast_v1(&mut game, spell, &[Target::Object(tyrant)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(tyrant).zone, Zone::Battlefield);
+    let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    add_mana_v1(
+        &mut game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut game, saheeli, &[]);
+    settle_choosing_v1(&mut game, None);
+    saheeli_copy_v1(&mut game, saheeli, token, tyrant);
+    let saved = |s: &GameState| {
+        s.eternal_v1
+            .as_ref()
+            .unwrap()
+            .c8b
+            .saheeli_copies
+            .iter()
+            .find(|row| row.host == host)
+            .map(|row| row.card_def)
+    };
+    assert_eq!(saved(&game), Some(borrowed));
+    let removed = continued_v1(&game, |state| {
+        let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+        add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+        cast_v1(state, disenchant, &[Target::Object(aegis)]);
+        settle_choosing_v1(state, None);
+        assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+        assert!(!crate::standard_cards_v1::active_aegis_copy(state, token));
+        assert!(saved(state).is_some());
+        Ok(())
+    });
+    let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |state| {
+            let turn = state.turn;
+            run_until_v1(
+                state,
+                |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                |_, _| None,
+            );
+            assert_eq!(saved(state), None);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    let covered = Ok(game);
+    for (label, result) in [
+        ("R18h covered", &covered),
+        ("R18h Aegis removed", &removed),
+        ("R18h cleaned", &cleaned),
+    ] {
+        finished_verdicts_v1(
+            &mut wrong,
+            label,
+            result,
+            &[
+                ("creation says Elves", &|s| {
+                    with_receipt_part_field_v1(s, token, ("values", "card_def"), borrowed.into())
+                }),
+                ("producer in hand", &|s| {
+                    with_receipt_part_field_v1(
+                        s,
+                        token,
+                        ("producer", "zone"),
+                        serde_json::json!("Hand"),
+                    )
+                }),
+            ],
+        );
+        finished_relabeled_verdict_v1(&mut wrong, label, actor, result);
+        let Ok(state) = result else { continue };
+        assert_eq!(live_link_v1(state, token), host);
+        assert_eq!(state.objects.get(receiver).card_def, original);
+        // If the writer retains or restores the borrowed layer, it owes
+        // the actual exile. A writer that unwinds it need not retain it.
+        if saved(state).unwrap_or(state.objects.get(token).card_def) == borrowed {
+            let missing = r9_unrelated_row_v1(state, exile);
+            verdict_v1(
+                &mut wrong,
+                &format!("{label} missing exile"),
+                &missing,
+                true,
+            );
+            let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
+            let restored = with_history_row_v1(&missing, exile, |x| *x = row);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Aegis lends an Elves definition without erasing the underlying Golem's
 /// prototype marker. The recipient keeps that definition after Disenchant.
 #[test]
