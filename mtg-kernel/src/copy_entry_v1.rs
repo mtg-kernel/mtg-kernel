@@ -2829,9 +2829,22 @@ fn aegis_elsewhere_at_entry_v1(
     let Some(equipment) = state.objects.try_get(source.object) else {
         return false;
     };
-    if equipment.zone_change_count != source.zone_change_count
-        || equipment.v4.attached_to.is_none_or(|host| host == donor)
-    {
+    if equipment.zone_change_count != source.zone_change_count {
+        return false;
+    }
+    // An indirect phase keeps the attachment. A direct phase parks
+    // that same link on the exact phasing record until phase-in.
+    let attached = equipment.v4.attached_to.or_else(|| {
+        if equipment.zone != Zone::Command {
+            return None;
+        }
+        crate::eternal_e5a_v1::read_state(state)?
+            .phased_out
+            .iter()
+            .find(|row| row.object == source)?
+            .attached_to
+    });
+    if attached.is_none_or(|host| host == donor) {
         return false;
     }
     let Some(moved) = equipment.v4.layer_timestamp else {
