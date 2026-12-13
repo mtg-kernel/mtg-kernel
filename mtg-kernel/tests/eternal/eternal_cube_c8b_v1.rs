@@ -3654,14 +3654,15 @@ fn shock_host(state: &mut GameState, host: ObjectId) {
     assert_eq!(state.objects.get(host).damage, 2);
 }
 
-#[test]
-fn a_spell_targeting_the_prototype_cannot_date_a_later_equip_before_entry() {
+/// The exact target is right, but its recorded stack item belongs to
+/// something other than equip. Only the later equip supplied that form.
+fn refuse_late_equip_after_targeting(target: fn(&mut GameState, ObjectId)) {
     for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
         let (mut state, host) = prototyped_golem();
         let model = put(&mut state, P0, printing, Zone::Battlefield);
         let donor = put(&mut state, P1, printing, Zone::Battlefield);
         let aegis = aegis_exiling(&mut state, donor);
-        shock_host(&mut state, host);
+        target(&mut state, host);
         let copy = reanimated_metamorph_copying(&mut state, model);
         assert_form(&state, copy, printing, true, "at entry");
         equip(&mut state, aegis, host);
@@ -3669,6 +3670,73 @@ fn a_spell_targeting_the_prototype_cannot_date_a_later_equip_before_entry() {
         assert_prototyped_golem(&state, host, "after the late equip");
         refuse_substituted_model(&state, host);
     }
+}
+
+#[test]
+fn a_spell_targeting_the_prototype_cannot_date_a_later_equip_before_entry() {
+    refuse_late_equip_after_targeting(shock_host);
+}
+
+#[test]
+fn minscs_reflexive_trigger_cannot_stand_in_for_equip() {
+    refuse_late_equip_after_targeting(|state, host| {
+        let minsc = put(state, P0, "Minsc & Boo, Timeless Heroes", Zone::Hand);
+        pool(state, P0, &[ManaColor::R, ManaColor::G], 2);
+        cast(state, minsc, &[]);
+        settle_option(state, 1);
+        let [boo] = named(state, P0, "Boo Token").try_into().unwrap();
+        activate(state, minsc, 1, &[]);
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        choose_target(state, Target::Object(boo));
+        choose_target(state, Target::Object(host));
+        settled(state);
+        assert_eq!(state.objects.get(host).damage, 1);
+    });
+}
+
+#[test]
+fn a_storm_copy_retargeted_to_the_prototype_cannot_stand_in_for_equip() {
+    refuse_late_equip_after_targeting(|state, host| {
+        // The Golem and the Aegis were both cast this turn. Only the first
+        // copy of Grapeshot gets a new target.
+        let shot = put(state, P0, "Grapeshot", Zone::Hand);
+        pool(state, P0, &[ManaColor::R], 1);
+        cast(state, shot, &[Target::Player(P1)]);
+        let mut copies = 0;
+        settle_with(state, |_, decision| match decision {
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                can_finish: true,
+                ..
+            } if source == shot => {
+                copies += 1;
+                if copies == 1 {
+                    assert!(legal_targets.contains(&Target::Object(host)));
+                    Action::ChooseEffectTarget(Target::Object(host))
+                } else {
+                    Action::FinishEffectSelection
+                }
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        assert_eq!(copies, 2);
+        assert_eq!(state.objects.get(host).damage, 1);
+    });
+}
+
+#[test]
+fn a_paid_fanatic_activation_cannot_stand_in_for_equip() {
+    refuse_late_equip_after_targeting(|state, host| {
+        let fanatic = put(state, P0, "Mogg Fanatic", Zone::Battlefield);
+        activate(state, fanatic, 0, &[Target::Object(host)]);
+        settled(state);
+        assert_eq!(zone(state, fanatic), Zone::Graveyard);
+        assert_eq!(state.objects.get(host).damage, 1);
+    });
 }
 
 #[test]
