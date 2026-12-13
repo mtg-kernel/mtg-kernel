@@ -1,0 +1,309 @@
+import { useLayoutEffect, useState } from "react";
+import Game from "@/views/Game";
+import { applySnapshot, applyState, applyPrompt } from "@/stores/gameStore.constants";
+import { useGameStore } from "@/stores/useGameStore";
+import { usePromptPreferencesStore } from "@/stores/usePromptPreferencesStore";
+import { useGameUIStore } from "@/stores/useGameUIStore";
+import { Button } from "@/components/ui/button";
+import { interaction } from "./decisions";
+import { table, player, type Decision, type Opening } from "./table";
+import type { Frame, Round, Submit } from "./pod";
+
+type PlayFrame = Extract<Frame, { event: "opening" | "decision" }>;
+interface Props {
+  frame: PlayFrame;
+  round: Round;
+  busy: boolean;
+  submit: Submit;
+}
+
+export function Table({ frame, round, busy, submit }: Props) {
+  const gameId = frame.session + "-" + round.round;
+  const [ready, setReady] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  useLayoutEffect(() => {
+    const store = useGameStore;
+    const previous = store.getState();
+    const preferences = usePromptPreferencesStore.getState();
+    preferences.setFullControl(true);
+    useGameUIStore.getState().resetAll();
+    store.setState({
+      gameView: null,
+      isGameActive: true,
+      gameConfig: { formatId: "draft", startingLife: 20 },
+      myPlayerSlot: player(round.human_seat),
+      isHost: true,
+      isMultiplayer: false,
+      currentPrompt: null,
+      deferredQueue: [],
+      isFlashing: false,
+      isWaitingForResponse: false,
+    });
+    return () => {
+      store.setState(previous, true);
+      preferences.setFullControl(preferences.fullControl);
+      useGameUIStore.getState().resetAll();
+    };
+  }, [gameId, round.human_seat]);
+  useLayoutEffect(() => {
+    const { getState, setState } = useGameStore;
+    const board = table(frame.view, round, gameId);
+    const { prompt, respond } = interaction(frame.view, board, frame.revision, submit);
+    const confirm = async () => setConfirming(true);
+    setState({ respond, concede: confirm, endGame: confirm, currentPrompt: null });
+    applyState(board, "Cube", setState, getState);
+    // A fixed-seat frame already contains the resulting board and decision.
+    // Do not expose the next choice over the previous board during a turn flash.
+    const queue = getState().deferredQueue;
+    if (queue.length) {
+      setState({ deferredQueue: [] });
+      for (const snapshot of queue)
+        applySnapshot({ ...snapshot, transitions: [] }, setState, getState);
+    }
+    if (prompt) applyPrompt(prompt, "Cube", setState, getState);
+    setConfirming(false);
+    setReady(true);
+  }, [frame, gameId, round, submit]);
+  const opening = frame.event === "opening" ? frame.view.opening : null;
+  return (
+    <div className="pod-table">
+      <div className="pod-board" inert={busy || confirming}>
+        {ready && <Game />}
+      </div>
+      <aside className="pod-menu" aria-label="Game decisions">
+        {confirming ? (
+          <div className="pod-list">
+            <strong>Concede this game?</strong>
+            <Button variant="primary" onClick={() => setConfirming(false)}>
+              Keep playing
+            </Button>
+            <Button variant="secondary" disabled={busy} onClick={() => submit({ kind: "concede" })}>
+              Confirm concession
+            </Button>
+          </div>
+        ) : (
+          <>
+            {frame.event === "decision" && (
+              <Menu key={frame.revision} decision={frame.view} submit={submit} busy={busy} />
+            )}
+            {opening && (
+              <div className="pod-list">
+                <h2>Opening hand</h2>
+                <span>
+                  {opening.human_seat === opening.starting_player
+                    ? "You play first"
+                    : "You draw first"}{" "}
+                  · {opening.mulligans_taken}{" "}
+                  {opening.mulligans_taken === 1 ? "mulligan" : "mulligans"}
+                </span>
+                <Hand key={frame.revision} opening={opening} busy={busy} submit={submit} />
+              </div>
+            )}
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirming(true)}>
+              Concede game
+            </Button>
+          </>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+function Hand({
+  opening,
+  busy,
+  submit,
+}: {
+  opening: Opening["opening"];
+  busy: boolean;
+  submit: Submit;
+}) {
+  const [order, setOrder] = useState<number[]>([]);
+  const bottom = opening.phase === "bottom";
+  if (!bottom)
+    return (
+      <>
+        <ul>
+          {opening.hand.map((card) => (
+            <li key={card.index}>{card.name}</li>
+          ))}
+        </ul>
+        {opening.can_keep && (
+          <Button variant="primary" disabled={busy} onClick={() => submit({ kind: "keep" })}>
+            Keep
+          </Button>
+        )}
+        {opening.can_mulligan && (
+          <Button variant="secondary" disabled={busy} onClick={() => submit({ kind: "mulligan" })}>
+            Mulligan
+          </Button>
+        )}
+      </>
+    );
+  const ready = order.length === opening.required_bottom;
+  return (
+    <>
+      <p>Choose {opening.required_bottom} here in order. The last card goes on the bottom.</p>
+      {opening.hand.map(({ name, index }) => {
+        const at = order.indexOf(index);
+        return (
+          <button
+            key={index}
+            aria-pressed={at !== -1}
+            disabled={busy || (ready && at === -1)}
+            onClick={() =>
+              setOrder(at !== -1 ? order.filter((other) => other !== index) : [...order, index])
+            }
+          >
+            {at !== -1 && <b>{at + 1} · </b>}
+            {name}
+          </button>
+        );
+      })}
+      <Button
+        variant="primary"
+        disabled={busy || !ready}
+        onClick={() => submit({ kind: "bottom", order })}
+      >
+        Put back {opening.required_bottom}
+      </Button>
+    </>
+  );
+}
+
+function VisibleCards({ decision }: { decision: Decision }) {
+  const me = decision.human_seat === "p0" ? 0 : 1;
+  const board = decision.public;
+  const line = ({ name, handle }: Decision["hand"][number]) => name + " [" + handle + "]";
+  return (
+    <details className="pod-visible">
+      <summary>Card references</summary>
+      <h3>Your hand</h3>
+      {decision.hand.map((card) => (
+        <p key={card.handle}>{line(card)}</p>
+      ))}
+      {board.battlefield.map(
+        (cards, i) =>
+          cards.length > 0 && (
+            <div key={i}>
+              <h3>{i === me ? "Your" : "Their"} battlefield</h3>
+              {cards.map((c) => (
+                <p key={c.stable.handle}>
+                  {line(c.stable)}
+                  {c.tapped && " · Tapped"}
+                  {c.characteristics.type_flags.creature &&
+                    " · " +
+                      c.characteristics.effective_power +
+                      "/" +
+                      c.characteristics.effective_toughness}
+                  {c.damage > 0 && " · " + c.damage + " damage"}
+                </p>
+              ))}
+            </div>
+          ),
+      )}
+      {board.stack.length > 0 && <h3>Stack</h3>}
+      {board.stack.map((item) => (
+        <p key={item.stack_index}>
+          {line(item.source)}
+          {item.is_copy && " · Copy"}
+        </p>
+      ))}
+    </details>
+  );
+}
+
+function Menu({ decision, busy, submit }: { decision: Decision; busy: boolean; submit: Submit }) {
+  const [filter, setFilter] = useState("");
+  const [limit, setLimit] = useState(100);
+  const options = decision.actions.filter((a) =>
+    a.label.toLowerCase().includes(filter.toLowerCase()),
+  );
+  const other = decision.human_seat === "p0" ? 1 : 0;
+  const known = decision.known_hand[other].map((c) => c.stable.name);
+  const combat = decision.context.private_combat_selection;
+  const choices = decision.search?.cards ?? [];
+  return (
+    <>
+      <h2>
+        Legal actions <span>{decision.actions.length}</span>
+      </h2>
+      {combat && (
+        <p>
+          Choosing for {combat.current_candidate.name} [{combat.current_candidate.handle}]
+        </p>
+      )}
+      {combat && combat.selected.length > 0 && (
+        <p>Selected · {combat.selected.map((c) => c.name).join(", ")}</p>
+      )}
+      {choices.length > 0 && (
+        <details>
+          <summary>Searchable cards ({choices.length})</summary>
+          {choices.map(({ stable }) => (
+            <p key={stable.handle}>
+              {stable.name} [{stable.handle}]
+            </p>
+          ))}
+        </details>
+      )}
+      {known.length > 0 && <p>Revealed · {known.join(", ")}</p>}
+      {decision.known_library.map(
+        (cards, i) =>
+          cards.length > 0 && (
+            <details key={i}>
+              <summary>{i === other ? "Their" : "Your"} known library cards</summary>
+              {cards.map(({ card, position }) => (
+                <p key={position}>
+                  {position + 1} · {card.stable.name}
+                </p>
+              ))}
+            </details>
+          ),
+      )}
+      {decision.known_face_down.map(({ object, name }) => (
+        <p key={object.handle}>
+          Face down [{object.handle}] · {name}
+        </p>
+      ))}
+      {decision.restricted_mana.map((mana, i) =>
+        mana.map((m, j) => (
+          <p key={i + "-" + j}>
+            {i === other ? "Their" : "Your"} {m.color} from {m.source_name} ·{" "}
+            {m.restriction.replace(/([a-z])([A-Z])/g, "$1 $2")}
+          </p>
+        )),
+      )}
+      <VisibleCards decision={decision} />
+      {decision.actions.length > 8 && (
+        <input
+          aria-label="Filter actions"
+          type="search"
+          placeholder="Filter actions"
+          value={filter}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            setLimit(100);
+          }}
+        />
+      )}
+      <div className="pod-list">
+        {options.slice(0, limit).map((a) => (
+          <button
+            key={a.action_index}
+            disabled={busy}
+            data-pass={a.label === "Pass priority"}
+            onClick={() => submit({ kind: "action", action_index: a.action_index })}
+          >
+            {a.label}
+          </button>
+        ))}
+        {!options.length && <span>No matching actions</span>}
+        {options.length > limit && (
+          <Button size="sm" variant="secondary" onClick={() => setLimit(limit + 100)}>
+            Show more
+          </Button>
+        )}
+      </div>
+    </>
+  );
+}
