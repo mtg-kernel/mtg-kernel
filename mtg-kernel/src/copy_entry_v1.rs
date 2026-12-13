@@ -6608,6 +6608,70 @@ fn bloodletter_binding_at_v1(
     Some(false)
 }
 
+/// Dress Down is tracked as it enters. Its live entry is pruned when
+/// it leaves. A face-up cast still identifies the historical effect
+/// even if it was destroyed before the waiting Aura returned its card.
+/// A copied definition or an unrecorded face alone cannot do that.
+fn dress_down_at_loss_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<bool> {
+    let Some(dress) = card_id_by_name("Dress Down").filter(|_| cfg!(feature = "eternal-fixtures"))
+    else {
+        return Some(false);
+    };
+    let history = &state.engine.event_history;
+    let mut uncertain = false;
+    for (object, live) in state.objects.iter() {
+        if object == host.object {
+            continue;
+        }
+        let Some((Zone::Battlefield, generation)) = zone_and_zcc_at(state, object, at) else {
+            continue;
+        };
+        if !incarnation_had_card_def_v1(state, object, generation, dress) {
+            continue;
+        }
+        uncertain = true;
+        if crate::standard_cards_v1::had_card_def_matching(
+            state,
+            object,
+            generation,
+            |definition| definition != dress,
+        ) {
+            continue;
+        }
+        if live.zone_change_count == generation
+            && live.v4.face_down_v1.is_none()
+            && state.eternal_v1.as_ref().is_some_and(|eternal| {
+                eternal
+                    .e7a
+                    .dress_downs
+                    .iter()
+                    .any(|(link, _)| link.object == object && link.zone_change_count == generation)
+            })
+        {
+            return Some(true);
+        }
+        let Some(entry) = latest_battlefield_entry(state, object, at) else {
+            continue;
+        };
+        if matches!(history.get(entry), Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack, ..
+        })) && history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(i, _)| *i < entry)
+            .any(|(i, row)| matches!(
+                row,
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == object
+                        && receipt.stack_zone_change_count.checked_add(1) == Some(generation)
+                        && crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                            == Ok(Some(dress))
+            ))
+        {
+            return Some(true);
+        }
+    }
+    (!uncertain).then_some(false)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6650,6 +6714,7 @@ fn replaced_loss_matches_v1(
             continue;
         }
         let suppressed = [
+            dress_down_at_loss_v1(state, host, at),
             bloodletter_aura_at_v1(state, host, at, entered),
             suppression_without_auras_v1(state, host, at, entered),
         ];
