@@ -2388,12 +2388,14 @@ fn absorbing_application_direct_v1(
     face_index: u8,
     stack_item: crate::ids::StackItemId,
 ) -> bool {
-    if host.object == donor.object
-        || !crate::card_def::CARD_DEFS
-            .get(usize::from(card_def))
-            .is_some_and(|copied| {
-                face_index == 0 || (face_index == 1 && copied.transform_face.is_some())
-            })
+    // The source can itself be a legal artifact target. Both links must
+    // still match the battlefield incarnation, and a self-copy reads its
+    // donor's earlier form strictly before this application.
+    if !crate::card_def::CARD_DEFS
+        .get(usize::from(card_def))
+        .is_some_and(|copied| {
+            face_index == 0 || (face_index == 1 && copied.transform_face.is_some())
+        })
         || !stack_item_in_bounds(state, stack_item, Some(host.object))
         || stack_item_collides_in_history(state, stack_item, at, true)
         || !link_had_name(state, host, crate::eternal_cube_c8c_v1::ABSORBING_MAN)
