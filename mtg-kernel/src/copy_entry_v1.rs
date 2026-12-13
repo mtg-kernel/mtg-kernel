@@ -2969,6 +2969,26 @@ fn later_spell_outstanding_v1(state: &GameState, after: usize, at: usize) -> boo
     (after + 1..at).any(|position| spell_waiting_v1(state, position, at) == Some(true))
 }
 
+/// A spell published during a noncast entry can leave from below the
+/// waiting trigger. For example, a counter can target the Beseech whose
+/// payment returned the Equipment. The trigger must already have aimed
+/// when that answer targeted the exact spell, before its departure.
+fn lower_spell_removal_aim_v1(state: &GameState, cast: usize, before: usize) -> Option<usize> {
+    let history = &state.engine.event_history;
+    let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast)? else {
+        return None;
+    };
+    let spell = (receipt.spell, receipt.stack_zone_change_count);
+    (cast + 1..before).rev().find(|&at| {
+        matches!(history.get(at), Some(CommittedEvent::Targeted {
+            target, target_zone_change_count, targeting_stack_item, ..
+        }) if (*target, *target_zone_change_count) == spell
+            && *targeting_stack_item != receipt.stack_item_id
+            && stack_item_in_bounds(state, *targeting_stack_item, None)
+            && stack_incarnation_live_v1(state, spell, at))
+    })
+}
+
 /// Aegis chooses its target as the entry trigger goes on the stack.
 /// A later ability can target the same creature, so keep every possible
 /// aim between the last spell below the trigger and the first above it.
@@ -3011,6 +3031,9 @@ fn aegis_entry_aim_v1(
             // publication. A resolving parent can also cast a child.
             Some(true) if from_stack || at >= end => return false,
             Some(true) => start = at + 1,
+            Some(false) if !from_stack && at < end => {
+                end = end.min(lower_spell_removal_aim_v1(state, at, exile).unwrap_or(at));
+            }
             Some(false) => end = end.min(at),
             None => {}
         }
