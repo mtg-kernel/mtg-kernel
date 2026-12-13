@@ -6,7 +6,10 @@
 //! change (702.26d), so it keeps its incarnation (`zone_change_count`),
 //! counters, damage, tapped state, summoning sickness and controller; nothing
 //! sees it as a battlefield permanent, and effects that remember it by
-//! incarnation apply again once it returns. During its controller's next
+//! incarnation apply again once it returns. An effect that lasts "for as
+//! long as" it remains on the battlefield is the exception: that duration
+//! ends for good when it phases out (702.26f, 611.2b), so Tishana's
+//! Tidebinder's links to it are retired then. During its controller's next
 //! untap step, before permanents untap, it phases in under that player's
 //! control (502.1). Phasing in or out is not a zone change, so no enter or
 //! leave abilities trigger.
@@ -163,6 +166,9 @@ fn phase_out_one(
         lifelink,
         deathtouch,
     });
+    // What lasts "for as long as" this permanent remains on the battlefield
+    // ends here and does not start again when it phases in (702.26f, 611.2b).
+    crate::standard_creatures_v1::retire_suppression_by(state, link);
 }
 
 /// Whether `object` is phased out.

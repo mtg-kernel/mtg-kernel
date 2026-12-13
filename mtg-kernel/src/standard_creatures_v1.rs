@@ -370,6 +370,44 @@ pub(crate) fn removal_timestamp(state: &GameState, target: ObjectId) -> Option<u
         .max()
 }
 
+/// Retires the links that name `source`, the exact incarnation of a
+/// permanent that is phasing out, directly or indirectly. It keeps that
+/// incarnation (702.26d), so those links would apply again once it phases
+/// in, but their duration, "for as long as Tishana's Tidebinder remains on
+/// the battlefield", ended for good when it phased out (702.26f, 611.2b).
+/// Every host is reached, one that is itself phased out included, and its
+/// links from other sources keep their order and timestamps. A source that
+/// leaves the battlefield needs no call: its links stop matching.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn retire_suppression_by(state: &mut GameState, source: crate::state::ObjectLinkV4) {
+    // The search only reads: a host is written only if it names `source`.
+    let hosts = state
+        .objects
+        .iter()
+        .filter(|(_, object)| {
+            object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade
+                    .suppressed_by
+                    .iter()
+                    .any(|effect| effect.source == source)
+            })
+        })
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for host in hosts {
+        let object = state.objects.get_mut(host);
+        if let Some(upgrade) = &mut object.v4.creature_upgrade {
+            upgrade
+                .suppressed_by
+                .retain(|effect| effect.source != source);
+            // As at cleanup: an upgrade with nothing left is no upgrade.
+            if *upgrade == CreatureUpgradeV1::default() {
+                object.v4.creature_upgrade = None;
+            }
+        }
+    }
+}
+
 fn upgrade(state: &GameState, id: ObjectId) -> Option<&CreatureUpgradeV1> {
     let object = state.objects.try_get(id)?;
     (object.zone == Zone::Battlefield)
