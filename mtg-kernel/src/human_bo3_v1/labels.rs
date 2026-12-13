@@ -2773,6 +2773,410 @@ mod printed_tap_mana_tests {
             assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
         }
     }
+
+    type Prompt = super::super::visible::HumanDecisionV1;
+
+    /// The human's complete projected prompt at its next actual decision,
+    /// each sorted label with the engine action its row issues. The other
+    /// seat cannot answer that prompt.
+    fn project(state: &mut GameState, actor: PlayerId) -> (Prompt, Vec<(String, Action)>) {
+        let decision = engine::advance_until_decision(state);
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::super::visible::project_decision(&observation, &actions, actor.into(), 1)
+                .unwrap();
+        assert!(matches!(
+            super::super::visible::project_decision(
+                &observation,
+                &actions,
+                actor.opponent().into(),
+                1
+            ),
+            Err(Error::NotHumanTurn)
+        ));
+        let mapped = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(
+                |(action, &index)| match &rows[index as usize].surface_action {
+                    SurfaceAction::Action(issued) => (action.label.clone(), issued.clone()),
+                    _ => panic!("{}", action.label),
+                },
+            )
+            .collect();
+        (prompt, mapped)
+    }
+
+    /// The prompt's labels are exactly `expected`, in sorted order.
+    fn assert_labels(rows: &[(String, Action)], expected: &[String]) {
+        let mut wanted = expected.to_vec();
+        wanted.sort();
+        let labels = rows
+            .iter()
+            .map(|(label, _)| label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, wanted);
+    }
+
+    /// The engine action of the row labelled `label`.
+    fn issued(rows: &[(String, Action)], label: &str) -> Action {
+        rows.iter()
+            .find(|(shown, _)| shown == label)
+            .unwrap_or_else(|| panic!("{label}: {rows:?}"))
+            .1
+            .clone()
+    }
+
+    /// The one card named `name` in `zone` that the prompt shows, as its
+    /// labels name it.
+    fn shown_in(prompt: &Prompt, name: &str, zone: Zone) -> String {
+        let public = &prompt.state.public;
+        let library = prompt
+            .state
+            .extensions
+            .decision_local_library
+            .iter()
+            .flat_map(|search| &search.cards)
+            .map(|card| &card.stable);
+        let cards = public
+            .battlefield
+            .iter()
+            .chain(&public.graveyards)
+            .flatten()
+            .map(|card| &card.stable)
+            .chain(library)
+            .filter(|card| card.name == name && card.zone == zone)
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 1, "{name} {zone:?}");
+        format!("{name} [{}]", cards[0].handle)
+    }
+
+    /// No card in `hidden` is named anywhere in the projected prompt.
+    fn assert_hidden(prompt: &Prompt, hidden: &[&str]) {
+        let text = serde_json::to_string(prompt).unwrap();
+        for name in hidden {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+    }
+
+    /// The ten fetchlands: "{T}, Pay 1 life, Sacrifice this land: Search
+    /// your library for a <first> or <second> card, put it onto the
+    /// battlefield, then shuffle."
+    const FETCHLANDS: [(&str, &str, &str); 10] = [
+        ("Arid Mesa", "Mountain", "Plains"),
+        ("Bloodstained Mire", "Swamp", "Mountain"),
+        ("Flooded Strand", "Plains", "Island"),
+        ("Marsh Flats", "Plains", "Swamp"),
+        ("Misty Rainforest", "Forest", "Island"),
+        ("Polluted Delta", "Island", "Swamp"),
+        ("Scalding Tarn", "Island", "Mountain"),
+        ("Verdant Catacombs", "Swamp", "Forest"),
+        ("Windswept Heath", "Forest", "Plains"),
+        ("Wooded Foothills", "Mountain", "Forest"),
+    ];
+
+    fn fetch_label(source: &str, first: &str, second: &str) -> String {
+        format!(
+            "Activate {source}: tap {source}, pay 1 life, sacrifice {source}: search your library for a card with land type {first} or {second}, put it onto the battlefield, then shuffle"
+        )
+    }
+
+    // All ten untapped fetchlands share one complete priority prompt, each
+    // row naming both land types its own printed search takes. The frozen
+    // effect description still refuses the program. Rows edited to another
+    // ability, incarnation, card, zone or controller are refused.
+    #[test]
+    fn fetchlands_label_their_printed_search_for_both_seats() {
+        for actor in SEATS {
+            let seat = actor.index();
+            let human: PlayerSeatV1 = actor.into();
+            let mut state = ready_state_for(actor);
+            for (name, _, _) in FETCHLANDS {
+                put(&mut state, actor, name, Zone::Battlefield);
+                let def = definition(&CardStableRefV1 {
+                    arena_id: 0,
+                    card_db_id: card_def::card_id_by_name(name).unwrap(),
+                    owner: human,
+                    controller: human,
+                    zone: Zone::Battlefield,
+                    zone_change_count: 0,
+                })
+                .unwrap();
+                let [ability] = def.activated_abilities else {
+                    panic!("{name}");
+                };
+                assert!(matches!(
+                    describe_effect(&(ability.effect)()),
+                    Err(Error::UnsupportedPrompt)
+                ));
+            }
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            let (actions, engine_actions, observation) = issue(&mut state, actor);
+            let templates =
+                FETCHLANDS.map(|(name, first, second)| (name, fetch_label("SELF", first, second)));
+            let expected = templates
+                .iter()
+                .map(|(name, template)| (*name, template.as_str()))
+                .collect::<Vec<_>>();
+            let rows = assert_prompt(&actions, &observation, actor, &expected);
+            assert_eq!(rows.len(), FETCHLANDS.len() + 1);
+            for (label, index) in &rows {
+                if label != "Pass priority" {
+                    assert!(matches!(
+                        engine_actions[*index],
+                        Some(Action::ActivateAbility(_, 0))
+                    ));
+                }
+            }
+
+            let visible = |name: &str| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.card_name == name)
+                    .unwrap()
+                    .stable
+                    .clone()
+            };
+            let delta = visible("Polluted Delta");
+            let tarn = visible("Scalding Tarn");
+            assert!(actions.iter().any(
+                |action| matches!(action, A::ActivateAbility { source, .. } if *source == delta)
+            ));
+            let refused = |edit: &dyn Fn(&mut CardStableRefV1, &mut u8)| {
+                let edited = actions
+                    .iter()
+                    .cloned()
+                    .map(|mut action| {
+                        if let A::ActivateAbility {
+                            source,
+                            ability_index,
+                            ..
+                        } = &mut action
+                        {
+                            if *source == delta {
+                                edit(source, ability_index);
+                            }
+                        }
+                        action
+                    })
+                    .collect::<Vec<_>>();
+                super::super::visible::project_decision(&observation, &edited, human, 1).err()
+            };
+            assert!(matches!(
+                refused(&|_, index| *index = 1),
+                Some(Error::UnsupportedPrompt)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.zone = Zone::Graveyard),
+                Some(Error::UnsupportedPrompt)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.zone_change_count += 1),
+                Some(Error::InvalidVisibleReference)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.card_db_id = tarn.card_db_id),
+                Some(Error::InvalidVisibleReference)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.controller = actor.opponent().into()),
+                Some(Error::InvalidVisibleReference)
+            ));
+        }
+    }
+
+    // Polluted Delta with Watery Grave (a nonbasic Island Swamp), a basic
+    // Island and Sacred Foundry (a Mountain Plains that never qualifies) in
+    // its controller's library. Each real step is projected for the seat
+    // that acts: the activation, its paid costs and stack entry, the
+    // opponent's priority, the search, the fetched shockland's entry life
+    // and the return to priority. Taking nothing is also followed.
+    #[test]
+    fn polluted_delta_activation_and_search_label_each_real_step_for_both_seats() {
+        use crate::state::Target;
+        const DELTA: &str = "Polluted Delta";
+        const GRAVE: &str = "Watery Grave";
+        const ISLAND: &str = "Island";
+        const FOUNDRY: &str = "Sacred Foundry";
+        for actor in SEATS {
+            let seat = actor.index();
+            let human: PlayerSeatV1 = actor.into();
+            let mut state = ready_state_for(actor);
+            let delta = put(&mut state, actor, DELTA, Zone::Battlefield);
+            let grave = put(&mut state, actor, GRAVE, Zone::Library);
+            let island = put(&mut state, actor, ISLAND, Zone::Library);
+            let foundry = put(&mut state, actor, FOUNDRY, Zone::Library);
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            let life = state.players[seat].life;
+
+            // The human's priority offers the activation and a pass.
+            let (prompt, rows) = project(&mut state, actor);
+            let shown = shown_in(&prompt, DELTA, Zone::Battlefield);
+            let activate = fetch_label(&shown, "Island", "Swamp");
+            assert_labels(&rows, &[activate.clone(), "Pass priority".into()]);
+            assert_eq!(issued(&rows, &activate), Action::ActivateAbility(delta, 0));
+            assert_eq!(issued(&rows, "Pass priority"), Action::Pass);
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            engine::issue_and_step_for_test(&mut state, issued(&rows, &activate)).unwrap();
+
+            // Its costs are paid and it waits on the stack.
+            let (prompt, rows) = project(&mut state, actor);
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, delta);
+            assert_eq!(state.objects.get(delta).zone, Zone::Graveyard);
+            assert_eq!(state.players[seat].life, life - 1);
+            assert_eq!(prompt.state.public.life_totals[seat], life - 1);
+            assert!(prompt.state.public.battlefield[seat].is_empty());
+            shown_in(&prompt, DELTA, Zone::Graveyard);
+            let item = &prompt.state.public.stack[0];
+            assert_eq!(prompt.state.public.stack.len(), 1);
+            assert_eq!(item.source.name, DELTA);
+            assert_eq!(item.controller, human);
+            assert_eq!(item.stack_item_kind, StackItemKindV2::ActivatedAbility);
+            assert_labels(&rows, &["Pass priority".into()]);
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+
+            // The opponent sees the same stack item and passes.
+            let (prompt, rows) = project(&mut state, actor.opponent());
+            let mountain = shown_in(&prompt, MOUNTAIN, Zone::Battlefield);
+            assert_labels(
+                &rows,
+                &[
+                    "Pass priority".into(),
+                    format!("Tap {mountain}: add 1 {{R}}"),
+                ],
+            );
+            assert_eq!(prompt.state.public.stack.len(), 1);
+            assert_eq!(prompt.state.public.stack[0].source.name, DELTA);
+            assert_eq!(prompt.state.public.life_totals[seat], life - 1);
+            assert!(prompt.state.extensions.decision_local_library.is_none());
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            engine::issue_and_step_for_test(&mut state, issued(&rows, "Pass priority")).unwrap();
+            let searching = state;
+
+            for take in [Some((grave, GRAVE)), Some((island, ISLAND)), None] {
+                // The search offers each qualifying card and taking nothing.
+                // Sacred Foundry is neither offered nor shown.
+                let mut state = searching.clone();
+                let (prompt, rows) = project(&mut state, actor);
+                let source = shown_in(&prompt, DELTA, Zone::Graveyard);
+                let search = prompt
+                    .state
+                    .extensions
+                    .decision_local_library
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(search.chooser, human);
+                assert_eq!(search.library_owner, human);
+                let mut found = search
+                    .cards
+                    .iter()
+                    .map(|card| card.stable.name.as_str())
+                    .collect::<Vec<_>>();
+                found.sort_unstable();
+                assert_eq!(found, [ISLAND, GRAVE]);
+                let select = |name| {
+                    format!(
+                        "Select {} for {source} (already selected 0; choose 0 to 1)",
+                        shown_in(&prompt, name, Zone::Library)
+                    )
+                };
+                let finish = format!("Finish selection for {source} with 0 selected");
+                assert_labels(&rows, &[select(GRAVE), select(ISLAND), finish.clone()]);
+                assert_eq!(
+                    issued(&rows, &select(GRAVE)),
+                    Action::ChooseEffectTarget(Target::Object(grave))
+                );
+                assert_eq!(
+                    issued(&rows, &select(ISLAND)),
+                    Action::ChooseEffectTarget(Target::Object(island))
+                );
+                assert_eq!(issued(&rows, &finish), Action::FinishEffectSelection);
+                assert_hidden(&prompt, &[FOUNDRY]);
+                let answer = match take {
+                    Some((_, name)) => select(name),
+                    None => finish,
+                };
+                engine::issue_and_step_for_test(&mut state, issued(&rows, &answer)).unwrap();
+
+                // The search ends with the fetched card on the battlefield,
+                // the rest shuffled back, and the human at priority again.
+                let settled = |state: &mut GameState, paid: i32, untapped: &[&str]| {
+                    next_priority(state, actor);
+                    let fetched = take.map(|(object, _)| object);
+                    let mut library = state.players[seat].library.clone();
+                    library.sort_unstable_by_key(|object| object.0);
+                    let mut rest = [grave, island, foundry]
+                        .into_iter()
+                        .filter(|object| Some(*object) != fetched)
+                        .collect::<Vec<_>>();
+                    rest.sort_unstable_by_key(|object| object.0);
+                    assert_eq!(library, rest);
+                    assert_eq!(state.players[seat].life, life - 1 - paid);
+                    assert!(state.stack.is_empty());
+                    assert!(state.engine.pending_effect.is_none());
+                    assert_eq!(state.objects.get(delta).zone, Zone::Graveyard);
+                    let (prompt, rows) = project(state, actor);
+                    assert!(prompt.state.extensions.decision_local_library.is_none());
+                    assert!(prompt.state.known_library_cards.iter().all(Vec::is_empty));
+                    assert_eq!(prompt.state.public.library_counts[seat], rest.len());
+                    assert_eq!(prompt.state.public.life_totals[seat], life - 1 - paid);
+                    assert_hidden(&prompt, &[FOUNDRY]);
+                    let mut expected = vec!["Pass priority".to_string()];
+                    if let Some((object, name)) = take {
+                        assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
+                        let land = shown_in(&prompt, name, Zone::Battlefield);
+                        let tapped = untapped.is_empty();
+                        assert_eq!(state.objects.get(object).tapped, tapped);
+                        assert_eq!(prompt.state.public.battlefield[seat].len(), 1);
+                        assert_eq!(prompt.state.public.battlefield[seat][0].tapped, tapped);
+                        for mana in untapped {
+                            expected.push(format!("Tap {land}: add 1 {mana}"));
+                        }
+                    } else {
+                        assert!(prompt.state.public.battlefield[seat].is_empty());
+                    }
+                    assert_labels(&rows, &expected);
+                };
+                match take {
+                    Some((object, GRAVE)) => {
+                        // Watery Grave's entry life fee is the existing
+                        // shockland menu, shown with the land on the
+                        // battlefield and the search finished.
+                        let (prompt, rows) = project(&mut state, actor);
+                        assert!(state.engine.pending_effect.is_none());
+                        assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
+                        assert!(prompt.state.extensions.decision_local_library.is_none());
+                        assert_eq!(prompt.state.public.library_counts[seat], 2);
+                        let land = shown_in(&prompt, GRAVE, Zone::Battlefield);
+                        assert!(!prompt.state.public.battlefield[seat][0].tapped);
+                        assert_hidden(&prompt, &[FOUNDRY]);
+                        let decline = format!("Do not pay 2 life for {land} (enters tapped)");
+                        let pay = format!("Pay 2 life for {land} as it enters");
+                        assert_labels(&rows, &[decline.clone(), pay.clone()]);
+                        assert_eq!(issued(&rows, &decline), Action::ChooseEffectOption(0));
+                        assert_eq!(issued(&rows, &pay), Action::ChooseEffectOption(1));
+                        let mut declined = state.clone();
+                        engine::issue_and_step_for_test(&mut declined, issued(&rows, &decline))
+                            .unwrap();
+                        settled(&mut declined, 0, &[]);
+                        engine::issue_and_step_for_test(&mut state, issued(&rows, &pay)).unwrap();
+                        settled(&mut state, 2, &["{B}", "{U}"]);
+                    }
+                    Some(_) => settled(&mut state, 0, &["{U}"]),
+                    None => settled(&mut state, 0, &[]),
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn label_v8(
