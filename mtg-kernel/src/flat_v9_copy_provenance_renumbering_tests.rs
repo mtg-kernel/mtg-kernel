@@ -29389,6 +29389,91 @@ fn flat_v9_round20k_eternal_ordered_acquisition_of_bloodletter_after_reanimate()
     r20k_controllers_v1(false, true);
 }
 
+fn r20l_sting_v1(game: &mut GameState, host: ObjectId) {
+    let actor = PlayerId::P0;
+    let wasp = put(game, actor, "The Wondrous Wasp", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    cast_v1(game, wasp, &[]);
+    settle_choosing_v1(game, Some(host));
+    assert!(game.objects.get(host).tapped);
+    assert!(crate::eternal_cube_c7c_v1::removal_timestamp(game, host).is_some());
+}
+
+/// A sting removes the printed ability while the Wasp stays. After Bolt
+/// only its presence and a candidate target at the time can survive.
+fn r20l_wasp_v1(early: bool) {
+    let actor = PlayerId::P0;
+    let route = R9lRouteV1::RemovedAfterTarget(
+        R16aCounterV1::Sprite,
+        R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
+        false,
+    );
+    let (game, _) = r9l_game_setup_v1(actor, true, route, |game| {
+        let host = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
+        if early {
+            r20l_sting_v1(game, host);
+        }
+    });
+    let game = game.expect("the response and paid landfall");
+    let expected = if early { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, paid);
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "before any later sting",
+        &copied,
+        loss,
+        expected,
+        true,
+    );
+    let host = game
+        .objects
+        .iter()
+        .find_map(|(object, live)| (live.name == "Bloodletter of Aclazotz").then_some(object))
+        .unwrap();
+    let stung = if early {
+        copied
+    } else {
+        let result = copied.and_then(|game| {
+            continued_v1(&game, |state| {
+                r20l_sting_v1(state, host);
+                Ok(())
+            })
+        });
+        r20k_loss_checks_v1(&mut wrong, "later sting", &result, loss, expected, true);
+        result
+    };
+    let gone = stung.and_then(|game| {
+        continued_v1(&game, |state| {
+            let wasp = state
+                .objects
+                .iter()
+                .find_map(|(object, live)| (live.name == "The Wondrous Wasp").then_some(object))
+                .unwrap();
+            let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+            add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
+            cast_v1(state, bolt, &[Target::Object(wasp)]);
+            settle_choosing_v1(state, None);
+            assert_eq!(state.objects.get(wasp).zone, Zone::Graveyard);
+            assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(&mut wrong, "Wasp gone", &gone, loss, expected, !early);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round20l_eternal_wasp_stings_bloodletter_before_reanimate() {
+    r20l_wasp_v1(true);
+}
+
+#[test]
+fn flat_v9_round20l_eternal_wasp_stings_bloodletter_after_reanimate() {
+    r20l_wasp_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
