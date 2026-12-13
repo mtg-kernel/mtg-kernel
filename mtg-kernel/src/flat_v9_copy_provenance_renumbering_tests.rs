@@ -16799,6 +16799,18 @@ enum R23PlayV1 {
     /// Counterspell is aimed at that Ritual, with its crime, and the other
     /// player's Counterspell counters that one, with its crime.
     TakenRitualCounterReaimed,
+    /// Round 28a of PR #1173 (rulings 2765-2776, review of 545140d5c,
+    /// finding 1): the other player's Chain of Vapor aimed at its Mind Stone
+    /// and its Lutri, whose trigger copies Chain of Vapor, the copy aimed at
+    /// Lutri. With that copy on top, the remover's Commandeer takes Chain of
+    /// Vapor, with its crime, which keeps its target. The copy resolves,
+    /// returning Lutri; the other player sacrifices its Forest and copies the
+    /// resolving copy (`engine::copy_resolving_spell_for_v1`), the new copy
+    /// aimed at its second Mind Stone with the first copy's origin, which
+    /// records the other player while Chain of Vapor, still on the stack, is
+    /// the remover's. That copy resolves, the chain ending with no land left,
+    /// and then Chain of Vapor under the remover.
+    ChainContinuedTakenRoot,
 }
 
 /// Round 15l: the second earlier spell, an instant with no target, distinct
@@ -23277,6 +23289,17 @@ fn r23_copy_v1(
 ///   Commandeer on top, its Counterspell aimed at it; at `remover`'s,
 ///   `remover`'s Counterspell aimed at that one, which counters it. The
 ///   taken Commandeer then resolves.
+/// - Chain continued with its root taken (round 28a, rulings 2765-2776,
+///   review of 545140d5c, finding 1): the other player's two Mind Stones.
+///   At its priority with `grave` on top, its Chain of Vapor aimed at the
+///   first and Lutri, whose trigger copies Chain of Vapor aimed at Lutri
+///   (`r23_copy_v1`). At `remover`'s priority with the copy on top,
+///   `remover`'s Commandeer aimed at Chain of Vapor, which resolves first,
+///   offered its target again keeping the first Mind Stone. Then the other
+///   player's Forest; the copy resolves, returning Lutri, and the other
+///   player sacrifices the Forest and aims the chain's copy at the second
+///   Mind Stone. That copy and then Chain of Vapor resolve, the chain
+///   declined with no land left.
 fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), grave: ObjectId) {
     let other = remover.opponent();
     let named = |state: &GameState, name: &str| {
@@ -24265,6 +24288,117 @@ fn r23_play_v1(game: &mut GameState, (remover, play): (PlayerId, R23PlayV1), gra
                 game.objects.get(aimed).zone,
                 Zone::Graveyard,
                 "the remover's Counterspell countered the other player's"
+            );
+            assert_eq!(
+                game.stack.last().map(|item| item.controller),
+                Some(remover),
+                "Shallow Grave still the remover's"
+            );
+            return;
+        }
+        // Round 28a (rulings 2765-2776, review of 545140d5c, finding 1).
+        R23PlayV1::ChainContinuedTakenRoot => {
+            let stone = put(game, other, "Mind Stone", Zone::Battlefield);
+            let spare = put(game, other, "Mind Stone", Zone::Battlefield);
+            run_until_v1(
+                game,
+                |state, decision| priority_on(state, decision, other, grave),
+                |_, _| None,
+            );
+            let chain = put(game, other, "Chain of Vapor", Zone::Hand);
+            add_mana_v1(game, other, &[(ManaColor::U, 1)]);
+            cast_v1(game, chain, &[Target::Object(stone)]);
+            let lutri = lutri_by(game, other);
+            r23_copy_v1(game, (lutri, chain, lutri), |state, decision| {
+                matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == remover)
+                    && r23_copy_aimed_v1(state, lutri)
+            });
+            let first = game.stack.last().expect("the copy on top").source;
+            let taker = commandeer_at(game, remover, chain);
+            let kept = std::cell::Cell::new(false);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && on_top(state, first)
+                        && state.objects.get(taker).zone == Zone::Graveyard
+                },
+                |_, decision| match decision {
+                    Decision::ChooseEffectTargets {
+                        legal_targets,
+                        selected_count: 0,
+                        ..
+                    } if legal_targets.contains(&Target::Object(stone)) => {
+                        kept.set(true);
+                        Some(Action::ChooseEffectTarget(Target::Object(stone)))
+                    }
+                    _ => None,
+                },
+            );
+            assert!(
+                kept.get(),
+                "the remover's Commandeer offered Chain of Vapor's target again, the Mind Stone kept"
+            );
+            assert!(
+                game.stack.iter().any(|item| {
+                    item.source == chain
+                        && item.controller == remover
+                        && item.targets == [Target::Object(stone)]
+                }),
+                "Chain of Vapor the remover's, still aimed at the Mind Stone"
+            );
+            // The other player's land, sacrificed for the chain.
+            let forest = put(game, other, "Forest", Zone::Battlefield);
+            let chained = std::cell::Cell::new(false);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && r23_copy_aimed_v1(state, spare)
+                },
+                |_, decision| match decision {
+                    Decision::ChooseEffectTargets {
+                        legal_targets,
+                        selected_count: 0,
+                        ..
+                    } if legal_targets.contains(&Target::Object(forest)) => {
+                        Some(Action::ChooseEffectTarget(Target::Object(forest)))
+                    }
+                    Decision::ChooseEffectTargets {
+                        legal_targets,
+                        selected_count: 0,
+                        ..
+                    } if legal_targets.contains(&Target::Object(spare)) => {
+                        chained.set(true);
+                        Some(Action::ChooseEffectTarget(Target::Object(spare)))
+                    }
+                    _ => None,
+                },
+            );
+            assert!(
+                chained.get(),
+                "the other player continued the chain, its copy aimed at the second Mind Stone"
+            );
+            assert_eq!(game.objects.get(lutri).zone, Zone::Hand);
+            assert_eq!(game.objects.get(forest).zone, Zone::Graveyard);
+            run_until_v1(
+                game,
+                |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && on_top(state, grave)
+                        && state.objects.get(chain).zone == Zone::Graveyard
+                },
+                |_, _| None,
+            );
+            assert!(
+                [stone, spare]
+                    .iter()
+                    .all(|&object| game.objects.get(object).zone == Zone::Hand),
+                "the chain's copy and then Chain of Vapor returned the Mind Stones"
+            );
+            assert!(
+                !game.stack.iter().any(|item| item.is_copy),
+                "the copies ceased"
             );
             assert_eq!(
                 game.stack.last().map(|item| item.controller),
@@ -36512,6 +36646,10 @@ fn r23_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
         | R23PlayV1::RecommandeeredCounterExchanged => {
             unreachable!("round 27b,c,e: read by r27_verdicts_v1")
         }
+        // Round 28a (rulings 2765-2776, review of 545140d5c).
+        R23PlayV1::ChainContinuedTakenRoot => {
+            unreachable!("round 28a: read by r28_verdicts_v1")
+        }
         // Round 25d (rulings 2365-2376, review of bc55c9bc2, finding 4): the
         // copy's creation records the opponent as its parent's controller,
         // and no transfer follows; the actor's Commandeer's departure under
@@ -37894,6 +38032,157 @@ fn r27_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+/// Round 28 of PR #1173 (rulings 2765-2776, review of 545140d5c):
+/// `counter`'s outer trigger aimed at the actor's Dark Ritual, then `play`
+/// (`r23_play_v1`) above the opponent's Shallow Grave. Each genuine game
+/// holds. Then B21.
+/// - `ChainContinuedTakenRoot` (finding 1): the actor's Lutri copy of its
+///   Chain of Vapor records the actor; the opponent's Commandeer, with its
+///   crime, takes Chain of Vapor; the chain's copy, made inside the Lutri
+///   copy's resolution (`engine::copy_resolving_spell_for_v1`), keeps the
+///   Lutri copy's origin unchanged, the actor again, while Chain of Vapor
+///   is the opponent's on the stack, and the Lutri copy's cessation is the
+///   next row to cast, copy or remove a spell. Chain of Vapor then leaves
+///   under the opponent. The control that needs the distinction is round
+///   27c's (`TakenRitualCopiedTwice`): two equal records of independent
+///   Lutri copies, its edit still refused.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+fn r28_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, _) = r9l_game_v1(
+        actor,
+        true,
+        R9lRouteV1::RemovedAfterTarget(
+            counter,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::Round23(play)),
+            false,
+        ),
+    );
+    let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    // Whether `identity`'s announcement, the run just before its published
+    // cast at `cast`, names `aim` under `player`, with its crime.
+    let announced_with_crime = |cast: usize,
+                                (identity, player): (crate::ids::StackItemId, PlayerId),
+                                aim: (ObjectId, u32)| {
+        matches!(
+            history.get(cast - 2),
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                targeting_controller,
+            }) if (*target, *target_zone_change_count) == aim
+                && *targeting_stack_item == identity
+                && *targeting_controller == player
+        ) && matches!(
+            history.get(cast - 1),
+            Some(CommittedEvent::CrimeCommitted { player: criminal, targeting_stack_item })
+                if *criminal == player && *targeting_stack_item == identity
+        )
+    };
+    // The one move of `object` after the row `from`, and the controller it
+    // records.
+    let departure = |object: ObjectId, from: usize| {
+        let [left] = r9e_moves_v1(&game, object, from + 1..history.len())[..] else {
+            panic!("one move of {object:?} after {from}")
+        };
+        let Some(CommittedEvent::ZoneChange {
+            controller_before, ..
+        }) = history.get(left)
+        else {
+            unreachable!("a move")
+        };
+        (left, *controller_before)
+    };
+    match play {
+        // Round 28a (finding 1): the chain's copy keeps the resolving Lutri
+        // copy's origin while its physical root, taken, is on the stack.
+        R23PlayV1::ChainContinuedTakenRoot => {
+            let (chain_cast, chain, _, chain_generation) =
+                r13d_cast_v1(&game, actor, "Chain of Vapor");
+            let (taker_cast, _, taker_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
+            let made: Vec<(usize, crate::state::SpellCopyOriginV4)> = (0..history.len())
+                .filter_map(|at| match history.get(at) {
+                    Some(CommittedEvent::SpellCopyCreatedV1 { origin, .. })
+                        if (origin.parent, origin.parent_stack_zone_change_count)
+                            == (chain, chain_generation)
+                            && !origin.parent_was_copy =>
+                    {
+                        Some((at, *origin))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(first_made, first_origin), (again_made, again_origin)] = made[..] else {
+                panic!("Lutri's copy of Chain of Vapor and the chain's copy: {made:?}")
+            };
+            let Some(CommittedEvent::SpellCopyCreatedV1 {
+                copy: first,
+                stack_item_id: first_identity,
+                ..
+            }) = history.get(first_made)
+            else {
+                unreachable!("a creation")
+            };
+            // The first row after the chain's copy to cast, copy or remove a
+            // spell.
+            let next = (again_made + 1..history.len()).find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(
+                        CommittedEvent::ZoneChange { .. }
+                            | CommittedEvent::PublishedCastIdentityV1 { .. }
+                            | CommittedEvent::SpellCast { .. }
+                            | CommittedEvent::SpellCopyCreatedV1 { .. }
+                            | CommittedEvent::SpellCopyCeasedV1 { .. }
+                            | CommittedEvent::PrepareCopyCeasedV1 { .. }
+                    )
+                )
+            });
+            let (left, under) = departure(chain, chain_cast);
+            assert!(
+                chain_cast < first_made
+                    && first_origin == again_origin
+                    && first_origin.parent_controller == actor
+                    && first_made < taker_cast
+                    && announced_with_crime(
+                        taker_cast,
+                        (taker_identity, opponent),
+                        (chain, chain_generation)
+                    )
+                    && taker_cast < again_made
+                    && matches!(
+                        next.and_then(|at| history.get(at)),
+                        Some(CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id })
+                            if copy == first && stack_item_id == first_identity
+                    )
+                    && again_made < left
+                    && under == opponent,
+                "the chain's copy with the Lutri copy's origin recording the actor, made after the \
+                 opponent's Commandeer took Chain of Vapor and just before the Lutri copy ceased, \
+                 Chain of Vapor then leaving under the opponent"
+            );
+        }
+        _ => unreachable!(
+            "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1 or \
+             r27_verdicts_v1"
+        ),
+    }
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(&mut wrong, label, &finished, &[]);
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
 /// Round 23b of PR #1173 (rulings 2257-2266, review of dc0c75a3b, finding
 /// 2): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
 /// then `R23PlayV1::KeptCountered` (`r23_verdicts_v1`).
@@ -38523,6 +38812,37 @@ fn flat_v9_round27e_eternal_counterspell_at_taken_ritual_reaimed_after_decree_ta
         "R27e the opponent's cycled Decree aimed at Dark Ritual, then its second Ritual, taken by \
          the actor's Commandeer; its Counterspell at that Ritual countered by the actor's; its \
          Commandeer at the Ritual, misdirected to its Shallow Grave and back",
+    );
+}
+
+/// Round 28a of PR #1173 (rulings 2765-2776, review of 545140d5c, finding
+/// 1): the opponent's Spellstutter Sprite aimed at the actor's Dark Ritual,
+/// then `R23PlayV1::ChainContinuedTakenRoot` (`r28_verdicts_v1`).
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round28a_eternal_chain_continues_while_taken_root_waits_after_sprite_targets_ritual() {
+    r28_verdicts_v1(
+        R16aCounterV1::Sprite,
+        R23PlayV1::ChainContinuedTakenRoot,
+        "R28a the opponent's Sprite aimed at Dark Ritual, then the actor's Chain of Vapor copied by \
+         its Lutri, taken by the opponent's Commandeer, the Lutri copy continuing the chain",
+    );
+}
+
+/// Round 28a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round28a_eternal_chain_continues_while_taken_root_waits_after_decree_targets_ritual() {
+    r28_verdicts_v1(
+        R16aCounterV1::Decree,
+        R23PlayV1::ChainContinuedTakenRoot,
+        "R28a the opponent's cycled Decree aimed at Dark Ritual, then the actor's Chain of Vapor \
+         copied by its Lutri, taken by the opponent's Commandeer, the Lutri copy continuing the \
+         chain",
     );
 }
 
