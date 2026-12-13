@@ -3041,6 +3041,36 @@ fn aegis_entry_aim_v1(
     aegis_target_in_v1(state, &prior[start..end], creature).is_some()
 }
 
+/// Aegis returns its card during the commit that removes this incarnation
+/// from the battlefield. Other cards can move in that commit, but another
+/// spell cannot resolve or be cast before the return. The slice starts
+/// just after the exile and ends immediately before the direct return.
+fn aegis_return_in_departure_v1(rows: &[CommittedEvent], equipment: ObjectId) -> bool {
+    let Some(left) = rows.iter().position(|row| {
+        matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, ..
+        } if *object == equipment)
+    }) else {
+        return false;
+    };
+    !rows[left + 1..].iter().any(|row| {
+        is_step_boundary(row)
+            || matches!(
+                row,
+                CommittedEvent::DeclaredAttacker { .. }
+                    | CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::SpellCast { .. }
+                    | CommittedEvent::SpellCopyCreatedV1 { .. }
+                    | CommittedEvent::PrepareCopyCeasedV1 { .. }
+                    | CommittedEvent::SpellCopyCeasedV1 { .. }
+                    | CommittedEvent::ZoneChange {
+                        from: Zone::Stack,
+                        ..
+                    }
+            )
+    })
+}
+
 /// An old capture may have outlived its equipment. A form still saved
 /// beneath Saheeli must come from the exact surviving Aegis at that rank.
 fn aegis_borrow_at_v1(
@@ -3219,7 +3249,14 @@ fn aegis_borrow_at_v1(
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
                 if !present(i)
-                    || returned.is_some_and(present)
+                    // An older choice could borrow from Journey on this same
+                    // incarnation. Journey returns through a later trigger.
+                    || returned.is_some_and(|when| {
+                        let rows = &state.engine.event_history[start..when];
+                        present(when)
+                            || (!aegis_return_in_departure_v1(rows, aegis)
+                                && !link_had_name(state, link, "Journey to Nowhere"))
+                    })
                     || aegis_elsewhere_at_entry_v1(state, link, donor, at)
                     || !aegis_attachment_possible_v1(state, link, at)
                 {
