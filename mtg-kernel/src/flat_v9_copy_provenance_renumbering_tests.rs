@@ -49345,6 +49345,140 @@ fn later_copies_of_returned_card_v1(curie: bool, aegis_first: bool) {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
+// The printed card can be either the equipment that lent the Golem
+// or the model of a Metamorph that lent it. Only the printed card moves.
+fn recast_loan_source_v1(as_model: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let card = put(
+        &mut game,
+        actor.opponent(),
+        "Boulderbranch Golem",
+        Zone::Battlefield,
+    );
+    let original = live_link_v1(&game, card);
+    let printed = put(
+        &mut game,
+        actor,
+        "Assimilation Aegis",
+        if as_model {
+            Zone::Battlefield
+        } else {
+            Zone::Hand
+        },
+    );
+    let aegis = game.objects.get(printed).card_def;
+    let source = if as_model {
+        put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand)
+    } else {
+        printed
+    };
+    let start = game.engine.event_history.len();
+    if as_model {
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+    } else {
+        add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    }
+    cast_v1(&mut game, source, &[]);
+    run_until_v1(&mut game, idle_v1, |_, d| match d {
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if as_model && legal_targets.contains(&Target::Object(printed)) =>
+        {
+            Some(Action::ChooseEffectTarget(Target::Object(printed)))
+        }
+        Decision::ChooseTargets { spell, .. } if *spell == source => {
+            Some(Action::ChooseTarget(Target::Object(card)))
+        }
+        _ => None,
+    });
+    let aim = targeted_after_v1(&game, start, card);
+    let earlier = live_link_v1(&game, printed);
+    let lender = live_link_v1(&game, source);
+    assert_eq!(game.objects.get(card).v4.exiled_by, Some(lender));
+    assert!(!crate::standard_cards_v1::had_card_def(
+        &game,
+        printed,
+        earlier.zone_change_count,
+        aegis
+    ));
+    move_aegis_v1(&mut game, source, host);
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let full = game.objects.get(card).card_def;
+    assert_eq!(game.objects.get(receiver).card_def, full);
+    let chain = put(&mut game, actor, "Chain of Vapor", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+    cast_v1(&mut game, chain, &[Target::Object(printed)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(printed).zone, Zone::Hand);
+    if as_model {
+        assert_eq!(game.objects.get(card).v4.exiled_by, Some(lender));
+    } else {
+        assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+    }
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    cast_v1(&mut game, printed, &[]);
+    run_until_v1(&mut game, idle_v1, |_, d| match d {
+        Decision::ChooseTargets {
+            spell,
+            can_finish: true,
+            ..
+        } if *spell == printed => Some(Action::FinishEffectSelection),
+        _ => None,
+    });
+    let current = live_link_v1(&game, printed);
+    assert_ne!(current, earlier);
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    let other = game.objects.get(angler).card_def;
+    cover_with_model_v1(&mut game, actor, printed, angler);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "R19ce single cover", &game, false);
+    let layered = continued_v1(&game, |s| {
+        equip_borrowed_v1(s, actor, printed, "Myr Enforcer");
+        assert_eq!(live_link_v1(s, printed), current);
+        assert_eq!(s.objects.get(receiver).card_def, full);
+        assert!(crate::standard_cards_v1::aegis_copy_on_top(s, current));
+        assert_eq!(
+            crate::standard_cards_v1::archived_copy_printing(
+                s,
+                current,
+                s.objects.get(printed).card_def
+            ),
+            None
+        );
+        Ok(())
+    });
+    finished_verdicts_v1(&mut wrong, "R19ce two covers", &layered, &[]);
+    if let Ok(s) = &layered {
+        check_saved_form_v1(&mut wrong, "R19ce bottom", s, printed, aegis, other);
+        let changed = with_history_row_v1(s, aim, |row| {
+            let generation = &mut row["Targeted"]["target_zone_change_count"];
+            assert_eq!(
+                generation.as_u64(),
+                Some(u64::from(original.zone_change_count))
+            );
+            *generation = (original.zone_change_count + 1).into();
+        });
+        verdict_v1(&mut wrong, "R19ce wrong earlier aim", &changed, true);
+        let restored = with_history_row_v1(&changed, aim, |row| {
+            row["Targeted"]["target_zone_change_count"] = original.zone_change_count.into();
+        });
+        assert_eq!(&restored, s);
+        verdict_v1(&mut wrong, "R19ce restored aim", &restored, false);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19ce_eternal_recast_aegis_lent_a_creature_before_two_copies() {
+    recast_loan_source_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ce_eternal_recast_aegis_was_a_metamorph_model_before_two_copies() {
+    recast_loan_source_v1(true);
+}
+
 #[test]
 fn flat_v9_round19z_eternal_aegis_hides_a_prototype_of_the_same_printing() {
     checked_aegis_targets_v1("Boulderbranch Golem", false, false);
