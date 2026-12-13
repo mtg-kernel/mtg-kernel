@@ -45194,6 +45194,25 @@ fn aegis_before_equip_v1(game: &mut GameState, printing: &str) -> (ObjectId, Obj
     (aegis, card)
 }
 
+fn with_donor_source_v1(
+    state: &GameState,
+    prepared: usize,
+    row: usize,
+    from: ObjectId,
+    to: ObjectId,
+) -> GameState {
+    let mut result = state.clone();
+    for (at, kind) in [(prepared, "NoncastCopyPrepared"), (row, "MetamorphCopied")] {
+        result = with_history_row_v1(&result, at, |event| {
+            let source =
+                &mut event["MeddlingMageEntryV1"]["journal"][kind]["copy"]["copied"]["source"];
+            assert_eq!(source.as_u64(), Some(u64::from(from.0)));
+            *source = to.0.into();
+        });
+    }
+    result
+}
+
 /// The prepared and completed rows are required to agree. Substitute only
 /// the source object in both, holding printing, owner and generation fixed.
 fn check_other_donor_v1(game: &GameState, donor: ObjectId, other: ObjectId) {
@@ -45213,16 +45232,7 @@ fn check_other_donor_v1(game: &GameState, donor: ObjectId, other: ObjectId) {
         Some(u64::from(live.zone_change_count))
     );
     let replace = |state: &GameState, from: ObjectId, to: ObjectId| {
-        let mut result = state.clone();
-        for (at, kind) in [(prepared, "NoncastCopyPrepared"), (row, "MetamorphCopied")] {
-            result = with_history_row_v1(&result, at, |event| {
-                let source =
-                    &mut event["MeddlingMageEntryV1"]["journal"][kind]["copy"]["copied"]["source"];
-                assert_eq!(source.as_u64(), Some(u64::from(from.0)));
-                *source = to.0.into();
-            });
-        }
-        result
+        with_donor_source_v1(state, prepared, row, from, to)
     };
     let edited = replace(game, donor, other);
     verdict_v1(&mut wrong, "other donor", &edited, true);
@@ -49574,6 +49584,120 @@ fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_a_different_land() {
 #[test]
 fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_the_same_land() {
     capture_after_stage_v1(true);
+}
+
+/// The host copied the right land earlier. Only another Stage targeted
+/// that land after Saheeli covered the host.
+fn other_stage_aim_v1(same: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let stage = "Thespian's Stage";
+    let host = put(&mut game, actor, stage, Zone::Battlefield);
+    let link = live_link_v1(&game, host);
+    let cover = put(&mut game, actor, stage, Zone::Battlefield);
+    let land = if same {
+        cover
+    } else {
+        put(&mut game, actor, "Ancient Den", Zone::Battlefield)
+    };
+    let aim = live_link_v1(&game, land);
+    let second = put(&mut game, other, stage, Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(land)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(host).card_def,
+        game.objects.get(land).card_def
+    );
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .e7a
+        .stage_hosts
+        .contains(&link));
+    r21k_first_main_v1(&mut game, other);
+    r21k_first_main_v1(&mut game, actor);
+    assert!(!game.objects.get(host).tapped);
+
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    cover_with_model_v1(&mut game, actor, host, cover);
+    let start = game.engine.event_history.len();
+    assert_eq!(game.priority_player, actor);
+    act_v1(&mut game, Action::Pass);
+    assert_eq!(game.priority_player, other);
+    add_mana_v1(&mut game, other, &[(ManaColor::C, 2)]);
+    activate_v1(&mut game, second, 0, &[Target::Object(land)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(
+        game.objects.get(second).card_def,
+        game.objects.get(land).card_def
+    );
+    let players: Vec<_> = game.engine.event_history[start..]
+        .iter()
+        .filter_map(|row| match row {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_controller,
+                ..
+            } if *target == land && *target_zone_change_count == aim.zone_change_count => {
+                Some(*targeting_controller)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(players, [other]);
+    assert_eq!(game.objects.get(host).controller, actor);
+    assert_eq!(game.objects.get(host).owner, game.objects.get(land).owner);
+    assert_eq!(link.zone_change_count, aim.zone_change_count);
+    assert!(capture(&game, host).unwrap().mods.added_artifact);
+    assert!(capture(&game, land).unwrap().mods.is_empty());
+
+    reanimate_metamorph_copying_v1(&mut game, actor, land);
+    let (row, copy) = r10d_claim_v1(&game, land).unwrap();
+    let prepared = usize::try_from(copy["prepared_at"].as_u64().unwrap()).unwrap();
+    assert_eq!(
+        copy["copied"]["zone_change_count"].as_u64(),
+        Some(u64::from(link.zone_change_count))
+    );
+    let mut wrong = Vec::new();
+    let mut check = |state: &GameState, when: &str| {
+        let label = format!("R19bq same={same} {when}");
+        verdict_v1(&mut wrong, &format!("{label} actual"), state, false);
+        let changed = with_donor_source_v1(state, prepared, row, land, host);
+        verdict_v1(&mut wrong, &format!("{label} other donor"), &changed, true);
+        let restored = with_donor_source_v1(&changed, prepared, row, host, land);
+        assert_eq!(state, &restored);
+        verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, &Ok(restored));
+    };
+    check(&game, "copied");
+    let mut cleaned = game.clone();
+    r20d_next_upkeep_v1(&mut cleaned).unwrap();
+    assert_eq!(
+        cleaned.objects.get(host).card_def,
+        cleaned.objects.get(land).card_def
+    );
+    check(&cleaned, "cleaned");
+    disenchant_aegis_v1(&mut game, actor, host);
+    check(&game, "departed");
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bq_eternal_the_opposing_stage_aimed_at_the_den() {
+    other_stage_aim_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bq_eternal_the_opposing_stage_aimed_at_the_stage() {
+    other_stage_aim_v1(true);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
