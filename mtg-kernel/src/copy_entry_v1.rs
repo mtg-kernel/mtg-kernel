@@ -2897,7 +2897,7 @@ fn aegis_borrow_at_v1(
         let mut links = state.engine.linked_exile_records.iter().filter(|record| {
             record.exiled == *object && record.exiled_zone_change_count == generation
         });
-        let retained = links.next();
+        let stored_return = links.next();
         let banishing = state
             .engine
             .event_history
@@ -2914,13 +2914,13 @@ fn aegis_borrow_at_v1(
             || banishing.is_some_and(|r| {
                 r.exiled != *object
                     || r.exiled_zone_change_count != generation
-                    || retained.is_some_and(|live| live != r)
+                    || stored_return.is_some_and(|live| live != r)
                     || Some(r.source.card_def) != card_id_by_name("Banishing Light")
             })
         {
             return false;
         }
-        let record = retained.or(banishing);
+        let record = stored_return.or(banishing);
         if record.is_some_and(|r| !matching_exile_record_v1(state, r, *from, borrowed)) {
             return false;
         }
@@ -2965,6 +2965,16 @@ fn aegis_borrow_at_v1(
                         == Some((Zone::Battlefield, link.zone_change_count))
                 };
                 if !present(i) || aegis_elsewhere_at_entry_v1(state, link, donor, at) {
+                    return false;
+                }
+                // The linked card may have moved again, including to hand
+                // via Karn. A return record lasts until the equipment's
+                // departure. Old Cauldron exiles from the graveyard used
+                // only the card's own exiled_by link.
+                if stored_return.is_none()
+                    && *from != Zone::Graveyard
+                    && crate::state::battlefield_incarnation_holds(state, link)
+                {
                     return false;
                 }
                 if departure {
