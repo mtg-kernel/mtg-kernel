@@ -6074,7 +6074,7 @@ fn spell_resolved_return_v1(
         let &[(at, amount)] = losses.as_slice() else {
             return None;
         };
-        return replaced_loss_matches_v1(state, loser, value, at, amount).then_some(());
+        return replaced_loss_matches_v1(state, loser, value, at, amount, card).then_some(());
     }
     // checked_printing already bound the next row to this cast.
     if !losses.is_empty()
@@ -6100,26 +6100,28 @@ fn spell_resolved_return_v1(
     .map(|_| ())
 }
 
-/// Oko leaves the printing alone. The live Elk mark, or the lost-abilities
-/// marker on departure, belongs to one exact incarnation. A later activation
-/// cannot suppress an earlier loss. Target rows have no ability source, so
-/// when there are candidates on both sides the timing can be ambiguous.
-fn bloodletter_elk_window_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> (bool, bool) {
-    let history = &state.engine.event_history;
-    let live = state.objects.get(host.object);
-    let elk = live.zone_change_count == host.zone_change_count
-        && crate::eternal_e5a_v1::statics::elk_timestamp(state, host.object).is_some();
-    let departed = || {
-        history[at + 1..].iter().any(|row| matches!(
-        row,
-        CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, zone_change_count }
-            if *object == host.object && *zone_change_count == host.zone_change_count
-    ))
+/// The target is announced before resolution. Oko can still be waiting
+/// underneath the entire return. Both the Elk effect and an unattached
+/// creature entering use next_timestamp, and nobody receives priority
+/// between Reanimate's entry and loss. The exact Elk record survives even
+/// when the host leaves. A later +1 on that link replaces its timestamp.
+///
+/// Some(true) proves suppression. With the entrant gone, an intervening
+/// step boundary clears the stack. Same-step timing can remain unknown.
+fn bloodletter_elk_window_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    let Some(&(_, elk)) = crate::eternal_e5a_v1::read_state(state)
+        .and_then(|data| data.elks.iter().find(|(link, _)| *link == host))
+    else {
+        return Some(false);
     };
-    if !elk && !departed() {
-        return (false, false);
-    }
-    let mut earlier = false;
+    let history = &state.engine.event_history;
+    let mut earlier = None;
+    let mut candidates = 0_usize;
     let mut later = false;
     for (i, row) in history.of_kinds_v2(&[EventKindV1::Targeted]) {
         let CommittedEvent::Targeted {
@@ -6148,10 +6150,24 @@ fn bloodletter_elk_window_v1(state: &GameState, host: ObjectLinkV4, at: usize) -
         {
             continue;
         }
-        earlier |= i < at;
-        later |= i > at;
+        candidates += 1;
+        if i < at {
+            earlier = Some(i);
+        } else {
+            later = true;
+        }
     }
-    (earlier, later)
+    let Some(last) = earlier else {
+        return Some(false);
+    };
+    if let Some(entry) = entered {
+        if elk < entry {
+            return Some(true);
+        }
+        // More than one possible activation may hide a previous +1.
+        return (candidates == 1).then_some(false);
+    }
+    (!later && history[last + 1..at].iter().any(is_step_boundary)).then_some(true)
 }
 
 /// Reanimate records one loss. Each active Bloodletter controlled by the
@@ -6163,6 +6179,7 @@ fn replaced_loss_matches_v1(
     amount: i32,
     at: usize,
     recorded: i32,
+    returned: (ObjectId, u32),
 ) -> bool {
     let history = &state.engine.event_history;
     let active = history[..at]
@@ -6176,6 +6193,11 @@ fn replaced_loss_matches_v1(
     if active == player {
         return amount == recorded;
     }
+    let live_return = state.objects.get(returned.0);
+    let entered = live_return.v4.layer_timestamp.filter(|_| {
+        returned.1.checked_add(1) == Some(live_return.zone_change_count)
+            && live_return.v4.attached_to.is_none()
+    });
     let mut required = amount;
     let mut ambiguous = 0;
     for (object, live) in state.objects.iter() {
@@ -6206,10 +6228,10 @@ fn replaced_loss_matches_v1(
             object,
             zone_change_count: generation,
         };
-        match bloodletter_elk_window_v1(state, host, at) {
-            (true, false) => {}
-            (true, true) => ambiguous += 1,
-            (false, _) => required = required.saturating_mul(2),
+        match bloodletter_elk_window_v1(state, host, at, entered) {
+            Some(true) => {}
+            None => ambiguous += 1,
+            Some(false) => required = required.saturating_mul(2),
         }
     }
     (0..=ambiguous).any(|_| {
