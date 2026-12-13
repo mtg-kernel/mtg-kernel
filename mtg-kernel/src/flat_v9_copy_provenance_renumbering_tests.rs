@@ -40329,6 +40329,16 @@ fn r31_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
 ///   (`PublicIdentityV1::Concealed`): affirmative evidence of a face-down
 ///   spell, which is no Commandeer and passes no control, so that nothing
 ///   explains the actor's crime.
+/// - `CounterspellCopiesExchanged` (findings 2 to 4): the same game, the
+///   Counterspell's two Lutri copies, the second announced at the first,
+///   which ceased after it, its arena object kept on the stack under the
+///   actor. Refused with the first copy's announcement naming itself at its
+///   own stack generation, which its creation could not choose (finding 2);
+///   with the second trigger's target row replaced by a crime of the first
+///   copy, which no copy commits (finding 3); and with the first copy's
+///   ceased arena object under the opponent, who never controlled it, so
+///   that following the copy to its cessation finds a controller its
+///   transfers do not explain (finding 4).
 ///
 /// Every check runs and prints its verdict; the test fails at the end on
 /// any wrong one.
@@ -40372,6 +40382,50 @@ fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                 if *criminal == player && *targeting_stack_item == identity
         )
     };
+    // The first row after `from` to cast, copy or remove a spell.
+    let next_changing = |from: usize| {
+        (from + 1..history.len()).find(|&at| {
+            matches!(
+                history.get(at),
+                Some(
+                    CommittedEvent::ZoneChange { .. }
+                        | CommittedEvent::PublishedCastIdentityV1 { .. }
+                        | CommittedEvent::SpellCast { .. }
+                        | CommittedEvent::SpellCopyCreatedV1 { .. }
+                        | CommittedEvent::SpellCopyCeasedV1 { .. }
+                        | CommittedEvent::PrepareCopyCeasedV1 { .. }
+                )
+            )
+        })
+    };
+    // Each target row of `identity` after the row `from`.
+    let rows_of = |identity: crate::ids::StackItemId, from: usize| -> Vec<usize> {
+        (from + 1..history.len())
+            .filter(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::Targeted { targeting_stack_item, .. })
+                        if *targeting_stack_item == identity
+                )
+            })
+            .collect()
+    };
+    // Whether the row `at` is a target row naming `aim` under `player`, with
+    // no crime after it.
+    let names = |at: usize, aim: (ObjectId, u32), player: PlayerId| {
+        matches!(
+            history.get(at),
+            Some(CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_controller,
+                ..
+            }) if (*target, *target_zone_change_count) == aim && *targeting_controller == player
+        ) && !matches!(
+            history.get(at + 1),
+            Some(CommittedEvent::CrimeCommitted { .. })
+        )
+    };
     // The history row at `at`, as JSON.
     let saved = |at: usize| serde_json::to_value(history.get(at).expect("a history row")).unwrap();
     // `state` with each row at its place replaced by its JSON.
@@ -40400,9 +40454,10 @@ fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
     match play {
         // Round 32a (finding 1): round 29a's game, the actor's Counterspell
         // taken by the opponent's Commandeer and taken back by the actor's,
-        // each announced with its crime.
+        // each announced with its crime. Round 32b-d (findings 2 to 4): its
+        // two Lutri copies, the second aimed at the first.
         R23PlayV1::CounterspellCopiesExchanged => {
-            let (_, counterspell, _, counter_generation) =
+            let (_, counterspell, counter_identity, counter_generation) =
                 r13d_cast_v1(&game, actor, "Counterspell");
             let (taken_cast, _, taken_identity, _) = r13d_cast_v1(&game, opponent, "Commandeer");
             let (retaken_cast, _, retaken_identity, _) = r13d_cast_v1(&game, actor, "Commandeer");
@@ -40436,6 +40491,128 @@ fn r32_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
                 "the opponent's Commandeer's publication concealed, a face-down spell's",
                 vec![(taken_cast, concealed)],
             );
+            // Round 32b-d (findings 2 to 4): the Counterspell's two Lutri
+            // copies, the second announced at the first.
+            let made: Vec<(usize, ObjectId, crate::ids::StackItemId)> = (0..history.len())
+                .filter_map(|at| match history.get(at) {
+                    Some(CommittedEvent::SpellCopyCreatedV1 {
+                        copy,
+                        stack_item_id,
+                        origin,
+                    }) if (origin.parent, origin.parent_stack_zone_change_count)
+                        == (counterspell, counter_generation)
+                        && !origin.parent_was_copy =>
+                    {
+                        Some((at, *copy, *stack_item_id))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(first_made, first, first_identity), (again_made, _, again_identity)] = made[..]
+            else {
+                panic!("Lutri's two copies of the Counterspell: {made:?}")
+            };
+            let (first_rows, again_rows) = (
+                rows_of(first_identity, first_made),
+                rows_of(again_identity, again_made),
+            );
+            let (Some(&first_announced), Some(&again_announced)) =
+                (first_rows.first(), again_rows.first())
+            else {
+                panic!("each copy's announcement: {first_rows:?}, {again_rows:?}")
+            };
+            let Some(CommittedEvent::Targeted {
+                target_zone_change_count: generation,
+                ..
+            }) = history.get(again_announced)
+            else {
+                unreachable!("a target row")
+            };
+            let generation = *generation;
+            // The second Lutri trigger's target row: the last row before the
+            // second copy's creation naming the Counterspell under the actor,
+            // not the Counterspell's own.
+            let Some(second_trigger) = (0..again_made).rev().find(|&at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        targeting_controller,
+                    }) if (*target, *target_zone_change_count)
+                        == (counterspell, counter_generation)
+                        && *targeting_stack_item != counter_identity
+                        && *targeting_controller == actor
+                )
+            }) else {
+                panic!("the second Lutri trigger's target row")
+            };
+            let ceased = (again_announced + 1..history.len()).any(|at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id })
+                        if *copy == first && *stack_item_id == first_identity
+                )
+            });
+            assert!(
+                next_changing(first_made).is_none_or(|next| first_announced < next)
+                    && matches!(
+                        history.get(first_announced),
+                        Some(CommittedEvent::Targeted {
+                            target,
+                            targeting_controller,
+                            ..
+                        }) if *target != first && *targeting_controller == actor
+                    )
+                    && names(again_announced, (first, generation), actor)
+                    && first_made < second_trigger
+                    && next_changing(second_trigger) == Some(again_made)
+                    && ceased
+                    && game.objects.try_get(first).is_some_and(|card| {
+                        card.zone == Zone::Stack
+                            && card.zone_change_count == generation
+                            && card.controller == actor
+                    }),
+                "the first copy announced under the actor at another spell, the second trigger's \
+                 row then the second copy, announced at the first, which ceased after it, its \
+                 arena object kept on the stack at that generation under the actor"
+            );
+            // Finding 2: the first copy announced at itself.
+            let mut own = saved(first_announced);
+            own["Targeted"]["target"] = first.0.into();
+            own["Targeted"]["target_zone_change_count"] = serde_json::json!(generation);
+            replace(
+                "the first Lutri copy's announcement naming itself",
+                vec![(first_announced, own)],
+            );
+            // Finding 3: a crime of the first copy, which no copy commits.
+            let crime = serde_json::to_value(CommittedEvent::CrimeCommitted {
+                player: actor,
+                targeting_stack_item: first_identity,
+            })
+            .unwrap();
+            replace(
+                "the second Lutri trigger's target row replaced by a crime of the first copy",
+                vec![(second_trigger, crime)],
+            );
+            // Finding 4: the first copy's arena object, ceased, under the
+            // opponent, who never controlled it.
+            let flipped = move |state: &GameState| {
+                let mut altered = state.clone();
+                altered.objects.get_mut(first).controller = opponent;
+                altered
+            };
+            let row = "the first Lutri copy's arena object, ceased, under the opponent";
+            edits.push((row, Box::new(flipped)));
+            restorations.push((
+                row,
+                Box::new(move |state: &GameState| {
+                    let mut altered = flipped(state);
+                    altered.objects.get_mut(first).controller = actor;
+                    altered
+                }),
+            ));
         }
         _ => unreachable!(
             "read by r23_verdicts_v1, r23g_verdicts_v1, r26_verdicts_v1, r26d_verdicts_v1, \
