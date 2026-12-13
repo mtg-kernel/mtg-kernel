@@ -3593,6 +3593,210 @@ fn creature_leaving_under_an_aegis_copy_a_curie_copy_and_saheelis_copy_is_its_ow
     check(&state, "after cleanup");
 }
 
+/// P0 attacks with `creature` alone and it is not blocked. It deals combat
+/// damage equal to `power`, and the trigger it kept from Curie draws P0 that
+/// many cards: its base power.
+fn assert_kept_trigger_draws(state: &mut GameState, creature: ObjectId, power: i32, when: &str) {
+    assert_eq!(engine::effective_base_power(state, creature), Some(power));
+    let life_before = life(state, P1);
+    let hand_before = state.players[P0.index()].hand.len();
+    attack_with(state, vec![creature], |_, _| None);
+    assert_eq!(life(state, P1), life_before - power, "{when}");
+    assert_eq!(
+        state.players[P0.index()].hand.len(),
+        hand_before + usize::try_from(power).unwrap(),
+        "{when}"
+    );
+}
+
+/// The copy the borrowed ability made keeps "Whenever this creature deals
+/// combat damage to a player, draw cards equal to its base power" as its own
+/// exception (707.9b), so the trigger does not end with the Aegis's copy of
+/// Curie beneath it. With the Aegis destroyed and Saheeli's copy ended, the
+/// Elves attacks as a Myr Enforcer and P0 draws four.
+#[test]
+fn curie_copy_keeps_curies_trigger_after_the_aegis_copy_beneath_it_ends() {
+    let ThreeCopies {
+        mut state,
+        elves,
+        aegis,
+        who,
+        as_enforcer,
+        ..
+    } = curie_copy_between_an_aegis_copy_and_saheelis_copy();
+    disenchant(&mut state, aegis);
+    through_cleanup(&mut state);
+    to_next_main(&mut state, P0);
+    let when = "on P0's next turn";
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, elves), as_enforcer, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    assert_kept_trigger_draws(&mut state, elves, 4, when);
+    assert_form(&state, elves, "Myr Enforcer", true, "after combat");
+}
+
+/// P0's Baleful Strix under two copy effects, older first: Saheeli's copy of
+/// Curie and the copy of Myr Enforcer that the copied Curie ability made it.
+struct CurieCopyAboveSaheelis {
+    state: GameState,
+    strix: ObjectId,
+    saheeli: ObjectId,
+    /// The Strix's owner, controller, token status and incarnation from
+    /// before either copy.
+    who: Identity,
+    /// The Strix's stored form before either copy.
+    own: Form,
+    /// The form the copied ability's copy gives the Strix.
+    as_enforcer: Form,
+}
+
+/// Puts P0's Baleful Strix under those two copies in P0's first main phase.
+/// Saheeli's -2 makes it a copy of P0's Curie until end of turn, and P0
+/// keeps it under the legend rule (704.5j). It then activates the ability it
+/// copied, exiling P0's Myr Enforcer, and becomes a copy of that card for as
+/// long as it stays on the battlefield.
+fn curie_copy_above_saheelis_copy() -> CurieCopyAboveSaheelis {
+    let (mut state, strix) = with_creature("Baleful Strix");
+    let who = identity(&state, strix);
+    let own = stored_form(&state, strix);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let curie = put(&mut state, P0, CURIE, Zone::Battlefield);
+    let saheeli = cast_saheeli(&mut state);
+    saheeli_copies_keeping(&mut state, saheeli, strix, curie, strix);
+    assert_eq!(loyalty(&state, saheeli), Some(3));
+    assert_eq!(zone(&state, curie), Zone::Graveyard, "the legend rule");
+    assert_form(&state, strix, CURIE, true, "as Saheeli's copy");
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    activate(&mut state, strix, 0, &[]);
+    settle_choosing(&mut state, enforcer);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_form(&state, strix, "Myr Enforcer", true, when);
+    assert_eq!(identity(&state, strix), who, "{when}");
+    let as_enforcer = stored_form(&state, strix);
+    assert!(state.active_player == P0 && state.step == Step::Main1);
+    CurieCopyAboveSaheelis {
+        state,
+        strix,
+        saheeli,
+        who,
+        own,
+        as_enforcer,
+    }
+}
+
+/// `strix` is in the graveyard as P0's Baleful Strix card.
+fn assert_strix_card_in_graveyard(state: &GameState, strix: ObjectId, who: Identity, own: &Form) {
+    assert_eq!(zone(state, strix), Zone::Graveyard);
+    assert_eq!(&stored_form(state, strix), own);
+    let card = state.objects.get(strix);
+    assert_eq!((card.owner, card.v4.is_token), (who.0, who.2));
+}
+
+/// Cleanup ends Saheeli's copy beneath the newer Myr Enforcer copy, which
+/// stays: the Strix is not Baleful Strix again while it is on the
+/// battlefield. It still has the trigger that copy kept, so it attacks on
+/// P0's next turn and P0 draws four. Destroyed after that, the card in the
+/// graveyard is Baleful Strix.
+#[test]
+fn curie_copy_above_saheelis_copy_stays_and_keeps_curies_trigger_after_cleanup() {
+    let CurieCopyAboveSaheelis {
+        mut state,
+        strix,
+        who,
+        own,
+        as_enforcer,
+        ..
+    } = curie_copy_above_saheelis_copy();
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_form(&state, strix, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, strix), as_enforcer, "{when}");
+    assert_eq!(identity(&state, strix), who, "{when}");
+    to_next_main(&mut state, P0);
+    assert_kept_trigger_draws(&mut state, strix, 4, "on P0's next turn");
+    disenchant(&mut state, strix);
+    assert_strix_card_in_graveyard(&state, strix, who, &own);
+}
+
+/// A second Saheeli copy resolving over the Myr Enforcer copy is the newest
+/// copy on the Strix, and the first one never shows again. Cleanup ends it
+/// and leaves the Myr Enforcer copy, not Baleful Strix. Destroyed on P0's
+/// next turn, the card in the graveyard is Baleful Strix.
+#[test]
+fn saheeli_copy_renewed_over_a_newer_curie_copy_ends_at_cleanup_above_it() {
+    let CurieCopyAboveSaheelis {
+        mut state,
+        strix,
+        saheeli,
+        who,
+        own,
+        as_enforcer,
+    } = curie_copy_above_saheelis_copy();
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let second = cast_second_saheeli(&mut state, saheeli);
+    saheeli_copies(&mut state, second, strix, angler);
+    assert_eq!(loyalty(&state, second), Some(3));
+    let when = "as the second Saheeli's copy";
+    assert_form(&state, strix, "Gurmag Angler", true, when);
+    assert_eq!(identity(&state, strix), who, "{when}");
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_form(&state, strix, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, strix), as_enforcer, "{when}");
+    assert_eq!(identity(&state, strix), who, "{when}");
+    to_next_main(&mut state, P0);
+    disenchant(&mut state, strix);
+    assert_strix_card_in_graveyard(&state, strix, who, &own);
+}
+
+/// The Curie ability renewed over a newer Aegis copy. P0's Curie exiles Myr
+/// Enforcer and is a copy of it, then wears an Aegis that exiled P1's Curie
+/// and so has the ability again, and exiles Baleful Strix to become a copy
+/// of that card: the newest copy on it. Destroying the Aegis ends the
+/// Aegis's copy only, so it stays a Baleful Strix and is not a Myr Enforcer
+/// again. Destroyed, the card in the graveyard is Curie.
+#[test]
+fn curie_copy_renewed_over_a_newer_aegis_copy_outlasts_that_aegis_copy() {
+    let (mut state, host) = with_creature(CURIE);
+    let who = identity(&state, host);
+    let own = stored_form(&state, host);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let strix = put(&mut state, P0, "Baleful Strix", Zone::Battlefield);
+    let other = put(&mut state, P1, CURIE, Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    activate(&mut state, host, 0, &[]);
+    settle_choosing(&mut state, enforcer);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_eq!(zone(&state, strix), Zone::Battlefield, "{when}");
+    assert_form(&state, host, "Myr Enforcer", true, when);
+    let aegis = aegis_exiling(&mut state, other);
+    equip(&mut state, aegis, host);
+    assert_form(&state, host, CURIE, true, "as the Aegis's copy");
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    activate(&mut state, host, 0, &[]);
+    settle_choosing(&mut state, strix);
+    let when = "as the copy of the exiled Baleful Strix";
+    assert_eq!(zone(&state, strix), Zone::Exile, "{when}");
+    assert_form(&state, host, "Baleful Strix", true, when);
+    assert_eq!(equipped_creature(&state, aegis), Some(host), "{when}");
+    assert_eq!(identity(&state, host), who, "{when}");
+    let as_strix = stored_form(&state, host);
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+    assert_form(&state, host, "Baleful Strix", true, when);
+    assert_eq!(stored_form(&state, host), as_strix, "{when}");
+    assert_eq!(identity(&state, host), who, "{when}");
+    disenchant(&mut state, host);
+    let when = "after it left";
+    assert_eq!(zone(&state, host), Zone::Graveyard, "{when}");
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_eq!(zone(&state, strix), Zone::Exile, "{when}");
+}
+
 /// What P0 could target with Disenchant now, tried on a copy of `state`.
 fn disenchant_targets(state: &GameState) -> Vec<Target> {
     let mut probe = state.clone();
