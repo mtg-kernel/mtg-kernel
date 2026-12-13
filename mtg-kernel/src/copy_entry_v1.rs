@@ -4308,14 +4308,15 @@ fn linked_exile_entry_possible_v1(
     )
 }
 
-/// Even a Vial activated before Stoneforge can deliver a creature after
-/// the Aegis trigger. Keep both entries together when Show and Tell
-/// could have put one card from each hand onto the battlefield.
-fn later_vial_delivery_v1(
+/// A later hand entry can supply a target of its own. Keep the two
+/// entries together only if a common spell could have made both before
+/// the triggers aimed. An earlier ability can outlive its source.
+fn separate_hand_entry_v1(
     state: &GameState,
     entered: usize,
     later: usize,
     player: PlayerId,
+    exile: usize,
 ) -> bool {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let history = &state.engine.event_history;
@@ -4347,31 +4348,63 @@ fn later_vial_delivery_v1(
     if (entered + 1..later).any(tap) {
         return true;
     }
-    if *from != Zone::Hand
-        || !(0..entered)
-            .rev()
-            .take_while(|&i| !aegis_step_crossed_v1(&history[i]))
-            .any(tap)
-    {
+    if *from != Zone::Hand {
         return false;
     }
-    *controller_before == player
-        || !(0..entered).any(|at| {
-            let printing = match &history[at] {
-                CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                    state.objects.try_get(receipt.spell).and_then(|card| {
-                        crate::cast_identity_v1::checked_printing(state, at, receipt, card.owner)
-                            .ok()
-                            .flatten()
-                    })
-                }
-                CommittedEvent::SpellCopyCreatedV1 { origin, .. } => Some(origin.parent_card_def),
-                _ => return false,
-            };
-            printing.is_none_or(|id| matches!(registered_route(id), Some(Route::ShowAndTell)))
-                && spell_waiting_v1(state, at, entered) == Some(true)
-                && spell_waiting_v1(state, at, later) == Some(true)
-        })
+    let limit = (later + 1..exile)
+        .find(|&i| matches!(history[i], CommittedEvent::Targeted { .. }))
+        .unwrap_or(exile);
+    // Show and Tell takes at most one card from each hand. Multiple
+    // Through the Breach effects can be spliced onto one Arcane spell.
+    let same_hand = *controller_before == player;
+    if same_hand && [entered, later].into_iter().any(|i| {
+        matches!(&history[i], CommittedEvent::ZoneChange { object, .. }
+            if physical_printing_v1(state, *object)
+                .and_then(|id| CARD_DEFS.get(usize::from(id)))
+                .is_some_and(|def| !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)))
+    }) {
+        return true;
+    }
+    !(0..entered).any(|at| {
+        let printing = match &history[at] {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                state.objects.try_get(receipt.spell).and_then(|card| {
+                    crate::cast_identity_v1::checked_printing(state, at, receipt, card.owner)
+                        .ok()
+                        .flatten()
+                })
+            }
+            CommittedEvent::SpellCopyCreatedV1 { origin, .. } => Some(origin.parent_card_def),
+            // An older cast with no printing receipt still has to span
+            // both entries and leave before the trigger aims.
+            CommittedEvent::SpellCast { spell, .. }
+                if !matches!(
+                    at.checked_sub(1).and_then(|i| history.get(i)),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+                ) =>
+            {
+                let Some((Zone::Stack, generation)) = zone_and_zcc_at(state, *spell, at) else {
+                    return false;
+                };
+                let link = (*spell, generation);
+                return stack_incarnation_live_v1(state, link, entered)
+                    && stack_incarnation_live_v1(state, link, later)
+                    && !stack_incarnation_live_v1(state, link, limit);
+            }
+            _ => return false,
+        };
+        printing.is_none_or(|id| {
+            if same_hand {
+                CARD_DEFS
+                    .get(usize::from(id))
+                    .is_some_and(crate::eternal_pauper_e8b_v1::is_spliceable_arcane)
+            } else {
+                matches!(registered_route(id), Some(Route::ShowAndTell))
+            }
+        }) && spell_waiting_v1(state, at, entered) == Some(true)
+            && spell_waiting_v1(state, at, later) == Some(true)
+            && spell_waiting_v1(state, at, limit) == Some(false)
+    })
 }
 
 /// Aegis chooses its target as the entry trigger goes on the stack.
@@ -4440,7 +4473,7 @@ fn aegis_entry_aim_v1(
                 to: Zone::Battlefield,
                 controller_before,
                 ..
-            } if later_vial_delivery_v1(state, entered, at, *controller_before) => {
+            } if separate_hand_entry_v1(state, entered, at, *controller_before, exile) => {
                 end = end.min(at);
                 lower = LowerSpell::Closed;
                 continue;
