@@ -2515,8 +2515,33 @@ fn aegis_source_at_entry(
     {
         return false;
     }
-    archived_copy_printing(state, current, equipment.card_def) == Some(aegis)
-        || had_card_def(state, source.object, source.zone_change_count, aegis)
+    if archived_copy_printing(state, current, equipment.card_def) != Some(aegis)
+        && !had_card_def(state, source.object, source.zone_change_count, aegis)
+    {
+        return false;
+    }
+    // Saheeli can force a detach before entry. Her copy expires at
+    // cleanup, but that does not restore the attachment. Do not rule
+    // out a form that can stay attached (including Reconfigure).
+    let Some((at, form)) = saheeli_applied_at_entry(state, source, entry, 0) else {
+        return true;
+    };
+    let Some(face) =
+        face_after_transforms_between(state, source.object, form.face_index, at + 1, entry)
+    else {
+        return false;
+    };
+    CARD_DEFS
+        .get(usize::from(form.card_def))
+        .is_some_and(|def| {
+            let subtypes = def.subtypes_for_face(face);
+            def.equipment.is_some()
+                || subtypes.contains(&Subtype::Equipment)
+                || def.attachment.is_some()
+                || def.bestow.is_some()
+                || subtypes.contains(&Subtype::Aura)
+                || crate::standard_cards_v1::is_aura(def)
+        })
 }
 
 /// A Prepare copy keeps its last stack zone when it ceases. Its cast
