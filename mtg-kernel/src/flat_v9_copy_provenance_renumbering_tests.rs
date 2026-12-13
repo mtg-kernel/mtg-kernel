@@ -54222,7 +54222,7 @@ fn flat_v9_round19cd_popular_ultima_discard_still_needs_land_animation() {
 /// Cleanup can open priority. The first copy has outlived its animation,
 /// but a second animation made there lasts until the repeated cleanup.
 #[cfg(feature = "popular-202612-fixtures")]
-fn pit_animated_in_cleanup_v1(stop: bool) {
+fn pit_animated_in_cleanup_v1(stop: bool, check_history: bool) {
     use crate::engine::{ordinary_cleanup_v1, time_stop_v1};
     let actor = PlayerId::P0;
     let (mut game, host, inti, ultima) = earlier_ultima_copy_v1(true);
@@ -54307,6 +54307,47 @@ fn pit_animated_in_cleanup_v1(stop: bool) {
             verdict_v1(&mut wrong, "R19ck next turn", g, false);
         }
         assert_eq!(s.state_hash(), saved.state_hash());
+        if check_history {
+            use crate::copy_entry_v1::ProvenanceV1;
+            let rows = s
+                .engine
+                .event_history
+                .iter()
+                .enumerate()
+                .filter_map(|(at, row)| {
+                    let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+                        return None;
+                    };
+                    match journal.as_ref() {
+                        ProvenanceV1::LandAnimated {
+                            host,
+                            animation_timestamp,
+                            ..
+                        } if *host == link => Some((at, *animation_timestamp)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 2);
+            assert!(rows[0].0 < start && rows[1].0 >= start);
+            assert_eq!((rows[0].1, rows[1].1), (old, current));
+            let edited = r9_unrelated_row_v1(&s, rows[1].0);
+            assert_ne!(edited, s);
+            verdict_v1(
+                &mut wrong,
+                "R19cp only the expired animation remains",
+                &edited,
+                true,
+            );
+            let restored = r12a_round_trip_v1(&saved);
+            assert_eq!(restored.state_hash(), s.state_hash());
+            verdict_v1(
+                &mut wrong,
+                "R19cp second animation restored",
+                &restored,
+                false,
+            );
+        }
         assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
         priority
     });
@@ -54315,13 +54356,25 @@ fn pit_animated_in_cleanup_v1(stop: bool) {
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn flat_v9_round19ck_popular_tar_pit_animated_at_ordinary_cleanup_priority() {
-    pit_animated_in_cleanup_v1(false);
+    pit_animated_in_cleanup_v1(false, false);
 }
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn flat_v9_round19ck_popular_tar_pit_animated_at_ultima_cleanup_priority() {
-    pit_animated_in_cleanup_v1(true);
+    pit_animated_in_cleanup_v1(true, false);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cp_popular_ordinary_expiry_separates_tar_pit_activations() {
+    pit_animated_in_cleanup_v1(false, true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round19cp_popular_ultima_expiry_separates_tar_pit_activations() {
+    pit_animated_in_cleanup_v1(true, true);
 }
 
 /// The copy can outlast both the graveyard model's stay and the land's
