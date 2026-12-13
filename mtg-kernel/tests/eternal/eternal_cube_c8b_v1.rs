@@ -3496,11 +3496,12 @@ fn saheeli_copies_the_full_size_golem_shown_over_a_prototype() {
     assert_form(&state, artifact, "Myr Enforcer", true, "after cleanup");
 }
 
-/// Substitute only the other Golem's exact contract in the retained entry.
+/// Change only the donor link in the retained entry, keeping the form it
+/// claims to have copied. Both candidates are P0's battlefield permanents.
 /// The original game must resume, and rejection must leave the save intact.
-fn refuse_other_golem(state: &GameState, other: ObjectId) {
+fn refuse_substituted_model(state: &GameState, other: ObjectId) {
     let _ = resume_copy_game(state);
-    let contract = mtg_kernel::state::AbilitySourceContractV4::capture(state, other);
+    let generation = state.objects.get(other).zone_change_count;
     let mut save = serde_json::to_value(state).unwrap();
     let mut completed = 0;
     for row in save["engine"]["event_history"].as_array_mut().unwrap() {
@@ -3514,8 +3515,8 @@ fn refuse_other_golem(state: &GameState, other: ObjectId) {
             if let Some(entry) = journal.get_mut(kind) {
                 let copied = &mut entry["copy"]["copied"];
                 assert_ne!(copied["source"], serde_json::json!(other));
-                assert_eq!(copied["card_def"], serde_json::json!(contract.card_def));
-                *copied = serde_json::json!(contract);
+                copied["source"] = serde_json::json!(other);
+                copied["zone_change_count"] = serde_json::json!(generation);
                 completed += usize::from(kind == "MetamorphCopied");
             }
         }
@@ -3528,26 +3529,22 @@ fn refuse_other_golem(state: &GameState, other: ObjectId) {
 }
 
 #[test]
-fn a_later_aegis_cannot_explain_an_earlier_full_size_golem_copy() {
-    let (mut state, host) = prototyped_golem();
-    let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
-    let copy = reanimated_metamorph_copying(&mut state, full);
-    assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
-    refuse_other_golem(&state, host);
+fn a_later_aegis_cannot_explain_an_earlier_copy_of_either_printing() {
+    for printing in ["Boulderbranch Golem", "Myr Enforcer"] {
+        let (mut state, host) = prototyped_golem();
+        let model = put(&mut state, P0, printing, Zone::Battlefield);
+        let copy = reanimated_metamorph_copying(&mut state, model);
+        assert_form(&state, copy, printing, true, "at entry");
+        refuse_substituted_model(&state, host);
 
-    let donor = put(&mut state, P1, "Boulderbranch Golem", Zone::Battlefield);
-    let aegis = aegis_exiling(&mut state, donor);
-    equip(&mut state, aegis, host);
-    assert_form(
-        &state,
-        host,
-        "Boulderbranch Golem",
-        true,
-        "during the later copy",
-    );
-    disenchant(&mut state, aegis);
-    assert_prototyped_golem(&state, host, "after the later copy");
-    refuse_other_golem(&state, host);
+        let donor = put(&mut state, P1, printing, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, donor);
+        equip(&mut state, aegis, host);
+        assert_form(&state, host, printing, true, "during the later copy");
+        disenchant(&mut state, aegis);
+        assert_prototyped_golem(&state, host, "after the later copy");
+        refuse_substituted_model(&state, host);
+    }
 }
 
 #[test]
@@ -3561,7 +3558,7 @@ fn an_aegis_with_a_golem_in_exile_needs_an_earlier_equip_target() {
     equip(&mut state, aegis, host);
     disenchant(&mut state, aegis);
     assert_prototyped_golem(&state, host, "after the later equip");
-    refuse_other_golem(&state, host);
+    refuse_substituted_model(&state, host);
 }
 
 #[test]
@@ -3570,7 +3567,7 @@ fn reanimated_metamorph_copies_an_uncovered_prototype_only_from_the_prototyped_g
     let full = put(&mut state, P0, "Boulderbranch Golem", Zone::Battlefield);
     let copy = reanimated_metamorph_copying(&mut state, host);
     assert_prototyped_golem(&state, copy, "at entry");
-    refuse_other_golem(&state, full);
+    refuse_substituted_model(&state, full);
 }
 
 const CURIE: &str = "Curie, Emergent Intelligence";
