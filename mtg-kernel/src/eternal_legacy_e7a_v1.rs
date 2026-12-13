@@ -161,11 +161,14 @@ pub struct CopyRecordV1 {
     /// permanent carries.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub temporaries_beneath_v1: usize,
-    /// The ability this copy keeps, once noted. Until then it is the one
-    /// `card_def` has: the definition the permanent showed when it became
-    /// the copy, or when the copy was last renewed over a newer Aegis or
-    /// Saheeli copy. It is noted before the saved values are replaced by
-    /// those of a copy that lay directly beneath this one and ended.
+    /// The ability this copy keeps, noted only where the saved values do not
+    /// say it. Unset, it is the ability printed on `card_def`: that of a
+    /// Curie or a Thespian's Stage, and none on any other card. Set, it is
+    /// the ability named by the ability that made the copy while the
+    /// permanent showed another card (a Curie ability borrowed through an
+    /// Aegis copy that ended before it resolved), or the ability the copy
+    /// went on keeping when its saved values changed. The saved values are
+    /// always those of what lies beneath the copy, whatever it keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_v1: Option<RetainedAbilityV1>,
 }
@@ -182,8 +185,8 @@ impl std::hash::Hash for CopyRecordV1 {
         self.color_mask.hash(h);
         self.subtype_ids.hash(h);
         self.face_index.hash(h);
-        // Neither adds input while unset, so a copy that never shared its
-        // host with an Aegis or Saheeli copy hashes as before.
+        // Preserve the original hash when no temporary copy lies beneath
+        // this copy and the saved printing already implies its ability.
         if self.temporaries_beneath_v1 != 0 {
             "temporaries-beneath/v1".hash(h);
             self.temporaries_beneath_v1.hash(h);
@@ -195,8 +198,8 @@ impl std::hash::Hash for CopyRecordV1 {
     }
 }
 
-/// The ability a copy keeps from the permanent that became it ("except it
-/// has this ability").
+/// The ability a copy keeps: the one named by the ability that made it
+/// ("except it has this ability").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RetainedAbilityV1 {
     /// None: a Shifting Woodland or Echoing Deeps copy.
@@ -1389,7 +1392,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
-            become_copy(state, stage, copied, face);
+            let kept = Some(RetainedAbilityV1::ThespiansStage);
+            become_copy_keeping(state, stage, copied, face, kept);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
@@ -1646,7 +1650,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            become_copy(state, curie, copied, 0);
+            become_copy_keeping(state, curie, copied, 0, Some(RetainedAbilityV1::Curie));
         }
         E7aOpV1::CurieDrawV1 { fallback } => {
             let count = curie::legacy_draw_count(state, ctx, *fallback);
@@ -1890,8 +1894,27 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
 }
 
 /// `host` becomes a copy of `copied` (shown with `face`), keeping its own
-/// identity and any copy record for when it leaves.
+/// identity and any copy record for when it leaves. The effect names no
+/// ability for the copy to keep (Shifting Woodland, Echoing Deeps), so what
+/// the record keeps is read as before: from the definition a first copy
+/// saves, unchanged for a copy renewed as the newest, and from what `host`
+/// shows for a copy renewed over a newer Aegis or Saheeli copy.
 pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, face: u8) {
+    become_copy_keeping(state, host, copied, face, None);
+}
+
+/// `become_copy` for an ability that names what its copy keeps ("except it
+/// has this ability"): `kept`, on a first copy and on every renewal, also of
+/// a copy that already was the newest. What `host` shows as the ability
+/// resolves does not decide it (707.9a): an ability borrowed through an
+/// Assimilation Aegis copy can resolve after that copy ended.
+fn become_copy_keeping(
+    state: &mut GameState,
+    host: ObjectId,
+    copied: u16,
+    face: u8,
+    kept: Option<RetainedAbilityV1>,
+) {
     let link = live_link(state, host);
     // This copy is the newest copy effect on `host`: every Assimilation
     // Aegis and Saheeli -2 copy now on it lies beneath.
@@ -1900,7 +1923,7 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
         read_state(state).and_then(|e7a| e7a.copies.iter().position(|copy| copy.host == link));
     let live = state.objects.get_mut(host);
     let own_def = live.card_def;
-    match recorded {
+    let index = match recorded {
         None => {
             let record = CopyRecordV1 {
                 host: link,
@@ -1912,9 +1935,17 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
                 temporaries_beneath_v1: temporaries,
                 retained_v1: None,
             };
-            e7a_state(state).copies.push(record);
+            let copies = &mut e7a_state(state).copies;
+            copies.push(record);
+            copies.len() - 1
         }
-        Some(index) => renew_copy(state, host, index, temporaries),
+        Some(index) => {
+            renew_copy(state, host, index, temporaries);
+            index
+        }
+    };
+    if let Some(kept) = kept {
+        note_kept(&mut e7a_state(state).copies[index], kept);
     }
     let base = crate::state::ObjectStateV4::from_card_def(copied);
     let live = state.objects.get_mut(host);
@@ -1982,10 +2013,10 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
 /// which has `temporaries` Assimilation Aegis and Saheeli -2 copies. With
 /// one of those applied after the earlier copy, that copy leaves its place:
 /// the one directly above it takes over the values it saved, and the record
-/// starts over as for a first copy. It saves what `host` shows now, and the
-/// ability the new copy keeps is the one those values have (the trigger of
-/// a borrowed Curie), whatever the earlier copy kept. With none, the record
-/// already saves what lies beneath the copy.
+/// starts over as for a first copy. It saves what `host` shows now and notes
+/// no ability, whatever the earlier copy kept: `become_copy_keeping` notes
+/// the one a renewing ability names. With none of those applied after it,
+/// the record already saves what lies beneath the copy and stays as it is.
 fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: usize) {
     let Some(record) = read_state(state).and_then(|e7a| e7a.copies.get(index)) else {
         return;
@@ -2021,18 +2052,36 @@ fn renew_copy(state: &mut GameState, host: ObjectId, index: usize, temporaries: 
 
 /// `record`'s copy now saves `form`, the values of what lies beneath it, in
 /// place of those of a copy that lay directly beneath it and ended. The
-/// ability the copy keeps no longer follows from the saved values, so it is
-/// noted first.
+/// copy keeps the ability it kept until now, noted against the new values.
 fn save_beneath(record: &mut CopyRecordV1, form: SavedCopyFormV1) {
-    if record.retained_v1.is_none() {
-        let own = CARD_DEFS.get(usize::from(record.card_def));
-        record.retained_v1 = Some(match own.map(|def| def.name) {
-            Some(CURIE) => RetainedAbilityV1::Curie,
-            Some(THESPIANS_STAGE) => RetainedAbilityV1::ThespiansStage,
-            _ => RetainedAbilityV1::NoAbility,
-        });
-    }
+    let kept = kept_ability(record);
     save_form(record, form);
+    note_kept(record, kept);
+}
+
+/// The ability a copy keeps when its record notes none: the one printed on
+/// `card_def`, the definition the record saves.
+fn printed_ability(card_def: u16) -> RetainedAbilityV1 {
+    match CARD_DEFS.get(usize::from(card_def)).map(|def| def.name) {
+        Some(CURIE) => RetainedAbilityV1::Curie,
+        Some(THESPIANS_STAGE) => RetainedAbilityV1::ThespiansStage,
+        _ => RetainedAbilityV1::NoAbility,
+    }
+}
+
+/// The ability `record`'s copy keeps.
+fn kept_ability(record: &CopyRecordV1) -> RetainedAbilityV1 {
+    record
+        .retained_v1
+        .unwrap_or_else(|| printed_ability(record.card_def))
+}
+
+/// `record`'s copy keeps `kept`, whatever values it saves. The note is left
+/// out where the saved definition says the same, so the record of an
+/// ordinary Curie or Thespian's Stage copy serializes and hashes as it did
+/// before a copy could keep anything else.
+fn note_kept(record: &mut CopyRecordV1, kept: RetainedAbilityV1) {
+    record.retained_v1 = (printed_ability(record.card_def) != kept).then_some(kept);
 }
 
 /// Replaces the values `record` saves with `form`.
@@ -2157,9 +2206,8 @@ fn own_definition(state: &GameState, object: ObjectId) -> Option<u16> {
     }
 }
 
-/// The definition whose ability `record`'s copy keeps: the one it saved from
-/// the permanent that became the copy, or, once another copy's values took
-/// that one's place in the record, the definition of the noted ability.
+/// The definition whose ability `record`'s copy keeps: the one it saves
+/// while no ability is noted, otherwise the definition of the noted ability.
 fn kept_definition(record: &CopyRecordV1) -> Option<u16> {
     match record.retained_v1 {
         None => Some(record.card_def),

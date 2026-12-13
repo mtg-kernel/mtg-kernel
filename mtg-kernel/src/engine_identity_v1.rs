@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 /// 17 preserves the order of copy effects from Assimilation Aegis, Saheeli
 /// and abilities such as Curie's. When a copy ends, the newest remaining
 /// effect determines which abilities, copy modifications and prototype
-/// characteristics the permanent shows (#1211).
+/// characteristics the permanent shows (#1211). A resolving Curie or
+/// Thespian's Stage ability grants its copy the specified ability even if
+/// the source has changed form since activation (#1213).
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).

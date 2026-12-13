@@ -3149,6 +3149,7 @@ fn assert_absorbing_tyrant(state: &GameState, object: ObjectId, when: &str) {
 /// trigger of P1's Absorbing Man `man` asks P1 once for up to one target and
 /// P1 chooses `target`. The trigger has resolved when this returns.
 fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) {
+    assert_eq!(state.active_player, P0);
     let turn = state.turn;
     let mut prompts = 0;
     run_until(
@@ -3156,7 +3157,6 @@ fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) 
         |s| {
             s.active_player == P1
                 && s.step == Step::Main1
-                && s.turn > turn
                 && s.stack.is_empty()
                 && s.engine.pending_triggers.is_empty()
         },
@@ -3178,6 +3178,8 @@ fn absorbing_man_copies(state: &mut GameState, man: ObjectId, target: ObjectId) 
             _ => None,
         },
     );
+    // The turn counter advances when play returns to the starting player, P0.
+    assert_eq!(state.turn, turn, "stopped at P1's first precombat main");
     assert_eq!(prompts, 1, "Absorbing Man's trigger chose its target once");
 }
 
@@ -3925,6 +3927,467 @@ fn stage_copy_renewed_by_a_borrowed_curie_ability_keeps_curies_trigger_only() {
     assert_eq!(zone(&state, stage), Zone::Graveyard, "{when}");
     assert_eq!(stored_form(&state, stage), own, "{when}");
     assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+}
+
+/// P0 activates the Curie ability `source` has, "{1}{U}, Exile another
+/// nontoken artifact creature you control", exiling `material`, and keeps
+/// priority with the ability on the stack and its cost paid.
+fn activate_curie_ability_exiling(state: &mut GameState, source: ObjectId, material: ObjectId) {
+    let unspent = [ManaColor::U, ManaColor::C].map(|color| mana(state, P0, color));
+    pool(state, P0, &[ManaColor::U], 1);
+    activate(state, source, 0, &[]);
+    // A sole candidate is exiled without a choice.
+    if let Decision::ChooseCostTargets { candidates, .. } = next(state) {
+        assert!(candidates.contains(&material), "{candidates:?}");
+        act(state, Action::ChooseCostTarget(material));
+    }
+    let decision = next(state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert_eq!(zone(state, material), Zone::Exile);
+    assert_eq!(
+        [ManaColor::U, ManaColor::C].map(|color| mana(state, P0, color)),
+        unspent
+    );
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, source);
+}
+
+/// P0 answers the one ability on the stack by destroying `aegis` with
+/// Disenchant, which returns `donor`, the creature exiled with it. The
+/// ability is still on the stack.
+fn disenchant_aegis_in_response(state: &mut GameState, aegis: ObjectId, donor: ObjectId) {
+    assert_eq!(state.stack.len(), 1);
+    let pending = state.stack[0].source;
+    let spell = put(state, P0, "Disenchant", Zone::Hand);
+    pool(state, P0, &[ManaColor::W], 1);
+    cast(state, spell, &[Target::Object(aegis)]);
+    pass_until(state, |state| zone(state, donor) == Zone::Battlefield);
+    assert_eq!(zone(state, aegis), Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, pending);
+}
+
+/// The Curie ability can resolve after the copy that lent it has ended, and
+/// its copy still keeps Curie's trigger: the ability says so, whatever its
+/// source shows by then (707.9a). P0's Curie exiles Baleful Strix and is a
+/// copy of it. Saheeli's -2 makes that artifact a copy of Gurmag Angler, and
+/// an Aegis that exiled P1's Curie makes it a copy of Curie, so it has the
+/// ability again. It activates it, exiling Myr Enforcer, and P0 answers by
+/// destroying the Aegis: P1's Curie returns, and the creature is Saheeli's
+/// artifact Gurmag Angler with the ability still on the stack. The ability
+/// resolves and renews the earlier copy over Saheeli's: a Myr Enforcer, the
+/// newest copy on it, with the trigger. It attacks before cleanup and P0
+/// draws four. Cleanup ends Saheeli's copy beneath it, and on P0's next turn
+/// it attacks again and P0 draws four. Destroyed, the card in the graveyard
+/// is Curie, and both exiled cards stay exiled.
+#[test]
+fn curie_copy_renewed_by_an_ability_whose_aegis_copy_ended_first_keeps_curies_trigger() {
+    let (mut state, host) = with_creature(CURIE);
+    let who = identity(&state, host);
+    let own = stored_form(&state, host);
+    let strix = put(&mut state, P0, "Baleful Strix", Zone::Battlefield);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let other = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, other);
+    let saheeli = cast_saheeli(&mut state);
+    activate_curie_ability_exiling(&mut state, host, strix);
+    settled(&mut state);
+    let when = "as the copy of the exiled Baleful Strix";
+    assert_form(&state, host, "Baleful Strix", true, when);
+    let as_angler = copy_angler(&mut state, saheeli, host, angler);
+    equip(&mut state, aegis, host);
+    assert_form(&state, host, CURIE, true, "as the Aegis's copy");
+    // The Myr Enforcer is the only other nontoken artifact creature P0 still
+    // controls, so it is the one exiled.
+    activate_curie_ability_exiling(&mut state, host, enforcer);
+    disenchant_aegis_in_response(&mut state, aegis, other);
+    let when = "with the ability on the stack, after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+    assert_form(&state, host, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, host), as_angler, "{when}");
+    assert_eq!(identity(&state, host), who, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    settled(&mut state);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_form(&state, host, "Myr Enforcer", true, when);
+    assert_eq!(identity(&state, host), who, "{when}");
+    let as_enforcer = stored_form(&state, host);
+    assert_kept_trigger_draws(&mut state, host, 4, "before cleanup");
+    through_cleanup(&mut state);
+    let when = "after cleanup";
+    assert_form(&state, host, "Myr Enforcer", true, when);
+    assert_eq!(stored_form(&state, host), as_enforcer, "{when}");
+    assert_eq!(identity(&state, host), who, "{when}");
+    to_next_main(&mut state, P0);
+    assert_kept_trigger_draws(&mut state, host, 4, "on P0's next turn");
+    disenchant(&mut state, host);
+    let when = "after it left";
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    assert_eq!(zone(&state, strix), Zone::Exile, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+}
+
+/// The same answer to the first use of a borrowed ability (#1213). P0's
+/// Llanowar Elves wears an Aegis that exiled P1's Curie and activates the
+/// ability it borrowed, exiling Myr Enforcer. P0 destroys the Aegis in
+/// response: Curie returns and the Elves is Llanowar Elves again, with the
+/// ability still on the stack. It resolves and the Elves is a copy of Myr
+/// Enforcer with Curie's trigger, though it showed no Curie by then: it
+/// attacks for 4 and P0 draws four. Destroyed, the card in the graveyard is
+/// Llanowar Elves.
+#[test]
+fn curie_copy_made_by_an_ability_whose_aegis_copy_ended_first_keeps_curies_trigger() {
+    let (mut state, elves) = with_creature("Llanowar Elves");
+    let who = identity(&state, elves);
+    let own = stored_form(&state, elves);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let curie = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, curie);
+    equip(&mut state, aegis, elves);
+    assert_form(&state, elves, CURIE, true, "as the Aegis's copy");
+    activate_curie_ability_exiling(&mut state, elves, enforcer);
+    disenchant_aegis_in_response(&mut state, aegis, curie);
+    let when = "with the ability on the stack, after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "{when}");
+    assert_form(&state, elves, "Llanowar Elves", false, when);
+    assert_eq!(stored_form(&state, elves), own, "{when}");
+    assert_eq!(identity(&state, elves), who, "{when}");
+    assert_eq!(zone(&state, enforcer), Zone::Exile, "{when}");
+    settled(&mut state);
+    let when = "as the copy of the exiled Myr Enforcer";
+    assert_form(&state, elves, "Myr Enforcer", true, when);
+    assert_eq!(identity(&state, elves), who, "{when}");
+    assert_kept_trigger_draws(&mut state, elves, 4, when);
+    assert_form(&state, elves, "Myr Enforcer", true, "after combat");
+    assert_eq!(named(&state, P1, CURIE), vec![curie], "after combat");
+    disenchant(&mut state, elves);
+    assert_elves_card_in_graveyard(&state, elves, enforcer, who, &own, "after the Elves left");
+}
+
+/// The same position, answered by flickering the Elves with Ephemerate
+/// instead: it leaves and returns as a new object (400.7) while the ability
+/// is on the stack. The ability's source was the Elves that left, so it
+/// resolves without making the returned Elves a copy. That one is Llanowar
+/// Elves, also after cleanup, the Myr Enforcer stays exiled, and the Aegis
+/// stays on the battlefield unattached, still keeping Curie exiled.
+#[test]
+fn curie_ability_resolving_after_its_source_left_and_returned_copies_nothing() {
+    let (mut state, elves) = with_creature("Llanowar Elves");
+    let who = identity(&state, elves);
+    let own = stored_form(&state, elves);
+    let enforcer = put(&mut state, P0, "Myr Enforcer", Zone::Battlefield);
+    let curie = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, curie);
+    equip(&mut state, aegis, elves);
+    assert_form(&state, elves, CURIE, true, "as the Aegis's copy");
+    activate_curie_ability_exiling(&mut state, elves, enforcer);
+    let flicker = put(&mut state, P0, "Ephemerate", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, flicker, &[Target::Object(elves)]);
+    pass_until(&mut state, |state| {
+        zone(state, elves) == Zone::Battlefield && identity(state, elves).3 != who.3
+    });
+    assert_eq!(state.stack.len(), 1, "the ability is still on the stack");
+    assert_eq!(state.stack[0].source, elves);
+    let back = identity(&state, elves);
+    assert_eq!((back.0, back.1, back.2), (who.0, who.1, who.2));
+    settled(&mut state);
+    let check = |state: &GameState, when: &str| {
+        assert_form(state, elves, "Llanowar Elves", false, when);
+        assert_eq!(stored_form(state, elves), own, "{when}");
+        assert_eq!(identity(state, elves), back, "{when}");
+        assert_eq!(zone(state, enforcer), Zone::Exile, "{when}");
+        assert!(named(state, P0, "Myr Enforcer").is_empty(), "{when}");
+        assert_eq!(zone(state, aegis), Zone::Battlefield, "{when}");
+        assert_eq!(equipped_creature(state, aegis), None, "{when}");
+        assert_eq!(zone(state, curie), Zone::Exile, "{when}");
+    };
+    check(&state, "after the ability resolved");
+    through_cleanup(&mut state);
+    check(&state, "after cleanup");
+}
+
+/// P0's Curie under three copy effects at once, oldest first: the copy of
+/// Baleful Strix its own ability made it, Saheeli's copy of Gurmag Angler
+/// and the copy of an Aegis that exiled P1's Curie.
+struct CurieUnderThreeCopies {
+    state: GameState,
+    host: ObjectId,
+    aegis: ObjectId,
+    /// P0's Gurmag Angler, the card Saheeli's copy copies.
+    angler: ObjectId,
+    /// P0's Baleful Strix, exiled to pay for the ability.
+    strix: ObjectId,
+    /// P1's Curie, exiled with the Aegis.
+    other: ObjectId,
+    /// The host's owner, controller, token status and incarnation from
+    /// before any copy.
+    who: Identity,
+    /// The host's stored form before any copy.
+    own: Form,
+    /// The form Saheeli's copy gives the host.
+    as_angler: Form,
+}
+
+/// Puts P0's Curie under those three copies in P0's first main phase, the
+/// position the renewal test above reaches before its second activation. The
+/// host shows the newest copy, so it is a Curie and has Curie's trigger. The
+/// trigger its own copy kept is beneath Saheeli's copy (707.9a, 613.7): once
+/// the Aegis's copy ends, the host is Saheeli's artifact Gurmag Angler and
+/// has no trigger of Curie's.
+fn curie_under_its_own_copy_saheelis_copy_and_an_aegis_copy() -> CurieUnderThreeCopies {
+    let (mut state, host) = with_creature(CURIE);
+    let who = identity(&state, host);
+    let own = stored_form(&state, host);
+    let strix = put(&mut state, P0, "Baleful Strix", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let other = put(&mut state, P1, CURIE, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, other);
+    let saheeli = cast_saheeli(&mut state);
+    // The Baleful Strix is the only other nontoken artifact creature P0
+    // controls, so it is the one exiled.
+    activate_curie_ability_exiling(&mut state, host, strix);
+    settled(&mut state);
+    let when = "as the copy of the exiled Baleful Strix";
+    assert_form(&state, host, "Baleful Strix", true, when);
+    let as_angler = copy_angler(&mut state, saheeli, host, angler);
+    equip(&mut state, aegis, host);
+    let when = "as the Aegis's copy";
+    assert_eq!(zone(&state, other), Zone::Exile, "{when}");
+    assert_form(&state, host, CURIE, true, when);
+    assert_eq!(identity(&state, host), who, "{when}");
+    assert!(state.active_player == P0 && state.step == Step::Main1);
+    CurieUnderThreeCopies {
+        state,
+        host,
+        aegis,
+        angler,
+        strix,
+        other,
+        who,
+        own,
+        as_angler,
+    }
+}
+
+/// P0 attacks with `creature` alone and it is not blocked. The game stops in
+/// the combat damage step with the damage dealt, nothing drawn and P0
+/// holding priority: the trigger `creature` has from Curie is the one item
+/// on the stack.
+fn attack_holding_curies_trigger(state: &mut GameState, creature: ObjectId) {
+    use mtg_kernel::state::StackItemKind;
+
+    let power = engine::effective_power(state, creature);
+    let life_before = life(state, P1);
+    let hand_before = state.players[P0.index()].hand.len();
+    pass_until(state, |state| state.step == Step::DeclareAttackers);
+    act(state, Action::DeclareAttackers(vec![creature]));
+    pass_until(state, |state| !state.stack.is_empty());
+    let decision = next(state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert!(state.step == Step::CombatDamage);
+    assert_eq!(life(state, P1), life_before - power);
+    assert_eq!(state.players[P0.index()].hand.len(), hand_before);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, creature);
+    assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
+}
+
+/// The base power each record of a Curie departure in the history holds,
+/// oldest first: the last known information a Curie draw counts once its
+/// source has left the battlefield.
+fn curie_departure_powers(state: &GameState) -> Vec<u64> {
+    let save = serde_json::to_value(state).unwrap();
+    save["engine"]["event_history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            entry["EternalOwnedDrawV1"]["journal"]["CurieDeparture"]["power"].as_u64()
+        })
+        .collect()
+}
+
+/// A draw that Curie's trigger owes still counts its cards when its source
+/// has left the battlefield showing another card. P0's Curie attacks under
+/// those three copies as a Curie and deals 1. With the trigger on the stack
+/// P0 destroys the Aegis: P1's Curie returns and the attacker is Saheeli's
+/// artifact Gurmag Angler. Before the trigger resolves, P0 destroys that
+/// artifact too. The card in the graveyard is Curie, and the trigger draws
+/// five: the base power its source had as it left (the Gurmag Angler's), not
+/// the 1 damage it dealt and not the base power of the Curie it was then.
+#[test]
+fn curie_trigger_whose_source_left_as_saheelis_copy_draws_its_last_base_power() {
+    let CurieUnderThreeCopies {
+        mut state,
+        host,
+        aegis,
+        strix,
+        other,
+        who,
+        own,
+        as_angler,
+        ..
+    } = curie_under_its_own_copy_saheelis_copy_and_an_aegis_copy();
+    assert_eq!(engine::effective_base_power(&state, host), Some(1));
+    let life_before = life(&state, P1);
+    let hand_before = state.players[P0.index()].hand.len();
+    attack_holding_curies_trigger(&mut state, host);
+    let trigger = state.stack[0].v4.stack_item_id;
+    disenchant_aegis_in_response(&mut state, aegis, other);
+    let when = "with the trigger on the stack, after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+    assert_form(&state, host, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, host), as_angler, "{when}");
+    assert_eq!(identity(&state, host), who, "{when}");
+    assert_eq!(
+        engine::effective_base_power(&state, host),
+        Some(5),
+        "{when}"
+    );
+    assert_eq!(state.stack[0].v4.stack_item_id, trigger, "{when}");
+    assert!(curie_departure_powers(&state).is_empty(), "{when}");
+    // Saheeli's copy makes the Gurmag Angler an artifact, so Disenchant can
+    // destroy it.
+    let spell = put(&mut state, P0, "Disenchant", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 1);
+    cast(&mut state, spell, &[Target::Object(host)]);
+    pass_until(&mut state, |state| zone(state, host) == Zone::Graveyard);
+    let when = "with the trigger on the stack, after its source left";
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    let card = state.objects.get(host);
+    assert_eq!((card.owner, card.v4.is_token), (who.0, who.2), "{when}");
+    assert_eq!(state.stack.len(), 1, "{when}");
+    assert_eq!(state.stack[0].source, host, "{when}");
+    assert_eq!(state.stack[0].v4.stack_item_id, trigger, "{when}");
+    assert_eq!(state.players[P0.index()].hand.len(), hand_before, "{when}");
+    settled(&mut state);
+    let when = "after the trigger resolved";
+    assert_eq!(
+        state.players[P0.index()].hand.len(),
+        hand_before + 5,
+        "{when}"
+    );
+    assert_eq!(life(&state, P1), life_before - 1, "{when}");
+    assert_eq!(curie_departure_powers(&state), [5], "{when}");
+    assert_eq!(zone(&state, host), Zone::Graveyard, "{when}");
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    assert_eq!(zone(&state, strix), Zone::Exile, "{when}");
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+}
+
+/// The same draw when its source leaves as one of several permanents moved
+/// at once. With the trigger on the stack and the Aegis destroyed, P0 casts
+/// Echoing Truth on the Gurmag Angler that Saheeli's copy copies. The
+/// attacker has that name, so both return to P0's hand together, the
+/// attacker second. The card that returns for it is Curie, and the trigger
+/// draws five.
+#[test]
+fn curie_trigger_whose_source_left_with_its_namesake_draws_its_last_base_power() {
+    let CurieUnderThreeCopies {
+        mut state,
+        host,
+        aegis,
+        angler,
+        other,
+        own,
+        as_angler,
+        ..
+    } = curie_under_its_own_copy_saheelis_copy_and_an_aegis_copy();
+    let life_before = life(&state, P1);
+    let hand_before = state.players[P0.index()].hand.len();
+    attack_holding_curies_trigger(&mut state, host);
+    let trigger = state.stack[0].v4.stack_item_id;
+    disenchant_aegis_in_response(&mut state, aegis, other);
+    let when = "with the trigger on the stack, after the Aegis left";
+    assert_form(&state, host, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, host), as_angler, "{when}");
+    assert_eq!(
+        engine::effective_base_power(&state, host),
+        Some(5),
+        "{when}"
+    );
+    let truth = put(&mut state, P0, "Echoing Truth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    cast(&mut state, truth, &[Target::Object(angler)]);
+    pass_until(&mut state, |state| zone(state, host) == Zone::Hand);
+    let when = "with the trigger on the stack, after both returned";
+    let returned = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|entry| match entry {
+            event::CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Hand,
+                ..
+            } => Some(*object),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(returned, [angler, host], "{when}");
+    assert!(hand_contains(&state, P0, angler), "{when}");
+    assert!(hand_contains(&state, P0, host), "{when}");
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    assert_eq!(state.stack.len(), 1, "{when}");
+    assert_eq!(state.stack[0].source, host, "{when}");
+    assert_eq!(state.stack[0].v4.stack_item_id, trigger, "{when}");
+    assert_eq!(
+        state.players[P0.index()].hand.len(),
+        hand_before + 2,
+        "{when}"
+    );
+    settled(&mut state);
+    let when = "after the trigger resolved";
+    assert_eq!(
+        state.players[P0.index()].hand.len(),
+        hand_before + 7,
+        "{when}"
+    );
+    assert_eq!(life(&state, P1), life_before - 1, "{when}");
+    assert_eq!(curie_departure_powers(&state), [5], "{when}");
+    assert_eq!(stored_form(&state, host), own, "{when}");
+}
+
+/// A draw that has resolved waits for nothing. P0's Curie attacks under
+/// those three copies as a Curie, deals 1, and its trigger draws one. P0
+/// then destroys the Aegis and, after it, the creature, by now Saheeli's
+/// artifact Gurmag Angler. No Curie draw can count that creature's last base
+/// power, so its departure records none: the place right after its move in
+/// the history stays free for a record another card's ability may need.
+#[test]
+fn curie_trigger_that_resolved_records_nothing_when_its_source_leaves_as_saheelis_copy() {
+    let CurieUnderThreeCopies {
+        mut state,
+        host,
+        aegis,
+        other,
+        own,
+        as_angler,
+        ..
+    } = curie_under_its_own_copy_saheelis_copy_and_an_aegis_copy();
+    assert_kept_trigger_draws(&mut state, host, 1, "as the Aegis's copy");
+    assert_form(&state, host, CURIE, true, "after combat");
+    disenchant(&mut state, aegis);
+    let when = "after the Aegis left";
+    assert_eq!(named(&state, P1, CURIE), vec![other], "{when}");
+    assert_form(&state, host, "Gurmag Angler", true, when);
+    assert_eq!(stored_form(&state, host), as_angler, "{when}");
+    let hand_before = state.players[P0.index()].hand.len();
+    disenchant(&mut state, host);
+    let when = "after it left";
+    assert_eq!(stored_form(&state, host), own, "{when}");
+    assert_eq!(state.players[P0.index()].hand.len(), hand_before, "{when}");
+    assert!(curie_departure_powers(&state).is_empty(), "{when}");
 }
 
 /// What P0 could target with Disenchant now, tried on a copy of `state`.
