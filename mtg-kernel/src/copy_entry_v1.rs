@@ -4314,6 +4314,7 @@ fn legacy_show_cast_v1(
     state: &GameState,
     mut origin: crate::state::SpellCopyOriginV4,
     entered: usize,
+    recorded_from: usize,
 ) -> bool {
     let history = &state.engine.event_history;
     let printing = origin.parent_card_def;
@@ -4341,11 +4342,12 @@ fn legacy_show_cast_v1(
         {
             return false;
         }
+        // A child made before the records cannot have a recorded creation
+        // for its own parent. That copy must have existed even earlier.
         if history
             .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
-            .any(|(at, row)| {
-                at >= entered
-                    && matches!(row, CommittedEvent::SpellCopyCreatedV1 { copy, .. }
+            .any(|(_, row)| {
+                matches!(row, CommittedEvent::SpellCopyCreatedV1 { copy, .. }
                     if *copy == origin.parent)
             })
         {
@@ -4355,7 +4357,7 @@ fn legacy_show_cast_v1(
     };
     history
         .of_kinds_v2(&[EventKindV1::SpellCast])
-        .take_while(|(at, _)| *at < entered)
+        .take_while(|(at, _)| *at < entered && *at < recorded_from)
         .any(|(at, row)| {
             if !matches!(row, CommittedEvent::SpellCast { spell, .. } if *spell == origin.parent)
                 || zone_and_zcc_at(state, origin.parent, at)
@@ -4401,18 +4403,26 @@ fn legacy_show_batch_v1(state: &GameState, entered: usize, later: usize, limit: 
             EventKindV1::SpellCopyCreatedV1,
             EventKindV1::SpellCopyCeasedV1,
         ]);
+        let mut recorded_from = state.engine.event_history.len();
+        let mut departed = false;
         for (at, row) in records {
+            recorded_from = recorded_from.min(at);
             match row {
                 CommittedEvent::SpellCopyCreatedV1 { copy: id, .. } if *id == copy => return false,
-                CommittedEvent::SpellCopyCeasedV1 { copy: id, .. }
-                    if *id == copy && !(later < at && at < limit) =>
-                {
-                    return false
+                CommittedEvent::SpellCopyCeasedV1 { copy: id, .. } if *id == copy => {
+                    if departed || !(later < at && at < limit) {
+                        return false;
+                    }
+                    departed = true;
                 }
                 _ => {}
             }
         }
-        legacy_show_cast_v1(state, origin, entered)
+        // An old copy can resume before a new response above it. In
+        // that case the writer also records its eventual departure.
+        // With neither row, both entries must predate the first record.
+        (departed || later < recorded_from)
+            && legacy_show_cast_v1(state, origin, entered, recorded_from)
     })
 }
 
