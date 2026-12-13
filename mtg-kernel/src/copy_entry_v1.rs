@@ -5850,14 +5850,36 @@ fn controlled_landfalls_v1(
         .collect()
 }
 
-/// A counter or paid copy names its Nantuko. An Insect usually does not.
-/// Reserve each named outcome's latest available earlier trigger on its
-/// own incarnation, in reverse outcome order. This leaves the largest
-/// possible number of early triggers for the unattributed Insects.
 fn springheart_counter_witnessed_v1(
     state: &GameState,
     at: usize,
     producer: &AbilitySourceContractV4,
+) -> bool {
+    // Counter receipts are validated in order. The first for this
+    // controller already accounts for all sources and outcomes.
+    if state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(i, _)| *i < at)
+        .any(|(_, event)| countered_landfall_v1(event, producer.controller).is_some())
+    {
+        return true;
+    }
+    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
+    let landfalls = controlled_landfalls_v1(state, producer.controller, control.as_ref());
+    springheart_outcomes_witnessed_v1(state, producer, &landfalls, control.as_ref())
+}
+
+/// A counter or paid copy names its Nantuko. An Insect usually does not.
+/// Reserve each named outcome's latest available earlier trigger on its
+/// own incarnation, in reverse outcome order. This leaves the largest
+/// possible number of early triggers for the unattributed Insects.
+fn springheart_outcomes_witnessed_v1(
+    state: &GameState,
+    producer: &AbilitySourceContractV4,
+    landfalls: &[usize],
+    control: Option<&ControlFactsV1>,
 ) -> bool {
     let history = &state.engine.event_history;
     let controller = producer.controller;
@@ -5871,14 +5893,7 @@ fn springheart_counter_witnessed_v1(
             ProvenanceV1::AbilityCountered {
                 kind: CounteredAbilityKindV1::SpringheartLandfall { producer: p },
                 ..
-            } if p.controller == controller => {
-                // Receipts are checked in order. The first counter for this
-                // controller accounts for all the sources together.
-                if i < at {
-                    return true;
-                }
-                (p, i)
-            }
+            } if p.controller == controller => (p, i),
             ProvenanceV1::TokenCopyCreated {
                 producer: p,
                 stack_item,
@@ -5897,14 +5912,8 @@ fn springheart_counter_witnessed_v1(
             .or_default()
             .push(end);
     }
-    let control = crate::graveyard_order_v1::enabled(state).then(|| ControlFactsV1::read(state));
-    let landfalls = controlled_landfalls_v1(state, controller, control.as_ref());
     let mut reserved = vec![0usize; landfalls.len()];
-    let possible = |link, i| {
-        control
-            .as_ref()
-            .is_none_or(|facts| facts.possible(link, i, controller))
-    };
+    let possible = |link, i| control.is_none_or(|facts| facts.possible(link, i, controller));
     for (link, mut ends) in named {
         ends.sort_unstable();
         let mut available = landfalls.iter().enumerate().rev().filter(|&(_, &i)| {
@@ -9636,6 +9645,12 @@ fn authenticated_mods_for_link(
                 if !producer_saw_landfall
                     || prefix_triggers < prefix_outcomes
                     || total_triggers < total_outcomes
+                    || !springheart_outcomes_witnessed_v1(
+                        state,
+                        producer,
+                        &landfalls,
+                        recorded_control.as_ref(),
+                    )
                 {
                     return None;
                 }
