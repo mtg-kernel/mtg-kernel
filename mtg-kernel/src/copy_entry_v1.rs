@@ -11677,28 +11677,26 @@ fn grant_origin_recorded_v1(
         })
 }
 
-/// Aegis changes the visible printing and leaves the token's own
-/// modifier record in place. Read it on the same link, independently
-/// of what its receivers saw. Saheeli has a separate saved record.
+/// Aegis and permanent copies change the visible printing but leave the
+/// token's own modifiers in place. A Saheeli copy has a separate save.
 #[cfg(feature = "popular-202612-fixtures")]
-fn token_mods_under_aegis_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
+fn token_mods_under_copy_v1(state: &GameState, token: ObjectLinkV4) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(token.object)?;
     (live.zone == Zone::Battlefield
         && live.zone_change_count == token.zone_change_count
         && live.v4.face_down_v1.is_none()
-        && crate::standard_cards_v1::active_aegis_copy(state, token.object)
+        && crate::standard_cards_v1::overwriting_copy_on_top(state, token)
         && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, token.object)
-        && !crate::eternal_cube_c8c_v1::active_copy(state, token.object)
-        && !crate::eternal_legacy_e7a_v1::active_copy(state, token.object))
+        && !crate::eternal_cube_c8c_v1::active_copy(state, token.object))
     .then(|| current_copy_mods(state, token).unwrap_or_default())
 }
 
 /// The creature grant observed on the receipt-free token `token`, created
 /// at `created` with `definition` (rulings 918-945 on PR #1173):
 /// `Ok(Some(grant))` while that incarnation is on the battlefield with no
-/// copy layer over it (`copy_layer_over_v1`), its own installed grant
-/// (`creature_grant`); otherwise, after it departed or while a layer covers
-/// it, the grant in the values that later copies taken from it with its
+/// copy layer over it, its own installed grant, also read directly from
+/// the same link under Aegis or a permanent copy when available. Otherwise
+/// use the grant in the values that later copies taken from it with its
 /// definition record, which preserve the source's grant: a Phyrexian
 /// Metamorph copy naming it as copied, a token receipt naming it as donor,
 /// a Saheeli application naming it as model, or the entry application of a
@@ -11728,7 +11726,7 @@ fn observed_token_grant_v1(
     {
         return Ok(Some(creature_grant(state, token.object)));
     }
-    if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+    if let Some(installed) = token_mods_under_copy_v1(state, token) {
         return Ok(Some(installed.creature_grant_v1));
     }
     let history = &state.engine.event_history;
@@ -12690,8 +12688,9 @@ fn token_creation_v1(
 
 /// The receivers of the receipt-free token `token`, created at `created`
 /// with `definition` (rounds 10d and 10h of PR #1173): while that
-/// incarnation is on the battlefield with no copy layer over it and face
-/// up, its own installed modifications; and each later copy taken from it
+/// with `definition` while that incarnation is on the battlefield and
+/// face up, its own installed modifications when visible or preserved
+/// beneath Aegis or a permanent copy, and each later copy taken from it
 /// with its definition, by what that copy preserves (`TokenModsSeenV1`): a
 /// Phyrexian Metamorph copy naming it as copied, a token receipt naming it
 /// as donor, a Saheeli, Sublime Artificer application naming it as model,
@@ -12721,7 +12720,7 @@ fn token_mods_seen_v1(
         seen.push(TokenModsSeenV1::Exact(
             crate::eternal_cube_c8b_v1::active_copy_mods(state, token.object).unwrap_or_default(),
         ));
-    } else if let Some(installed) = token_mods_under_aegis_v1(state, token) {
+    } else if let Some(installed) = token_mods_under_copy_v1(state, token) {
         seen.push(TokenModsSeenV1::Exact(installed));
     }
     let history = &state.engine.event_history;
