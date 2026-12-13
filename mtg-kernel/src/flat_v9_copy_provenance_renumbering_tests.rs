@@ -18336,6 +18336,16 @@ fn flat_v9_round12_eternal_countered_landfall_after_guide_return() {
 }
 
 #[test]
+fn flat_v9_round16d_eternal_countered_landfall_attachment() {
+    competing_arbor_return_with_counter_v1(
+        "Flash",
+        &[("R16d countered landfall attachment", true, false)],
+        true,
+        ArborLandfallV1::CounterAttachment,
+    );
+}
+
+#[test]
 fn flat_v9_round14f_eternal_countered_landfall_cannot_target() {
     competing_arbor_return_with_counter_v1(
         "Flash",
@@ -18403,6 +18413,7 @@ fn r15i_fallback_v1(game: &mut GameState, actor: PlayerId) {
 enum ArborLandfallV1 {
     Ordinary,
     Counter,
+    CounterAttachment,
     CounterAfterSpellbomb,
     CounterAfterDeparted { paid: bool },
     EarlierInsect,
@@ -18737,6 +18748,53 @@ fn competing_arbor_return_with_counter_v1(
             &finished,
             &[("unexplained Insect", &extra)],
         );
+        if landfall == ArborLandfallV1::CounterAttachment {
+            use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+            let good = finished.as_ref().expect("the paid copy was reanimated");
+            let source = live_link_v1(good, nantuko);
+            let host = live_link_v1(good, elves);
+            let row = good
+                .engine
+                .event_history
+                .iter()
+                .position(|event| {
+                    matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal } if matches!(
+                        journal.as_ref(),
+                        ProvenanceV1::AbilityCountered {
+                            kind: CounteredAbilityKindV1::SpringheartLandfall { producer },
+                            stack_item,
+                        } if *stack_item == trigger
+                            && producer.source == source.object
+                            && producer.zone_change_count == source.zone_change_count
+                            && producer.attached_to == Some(host)
+                    ))
+                })
+                .expect("the countered trigger records its actual host");
+            let attach = |state: &GameState, to: crate::state::ObjectLinkV4| {
+                with_history_row_v1(state, row, |record| {
+                    record["CopyEntryProvenanceV1"]["journal"]["AbilityCountered"]["kind"]
+                        ["SpringheartLandfall"]["producer"]["attached_to"] =
+                        serde_json::to_value(to).unwrap();
+                })
+            };
+            let mut future = host;
+            future.zone_change_count += 1;
+            let changed = attach(good, source);
+            verdict_v1(&mut wrong, "countered self attachment", &changed, true);
+            verdict_v1(
+                &mut wrong,
+                "countered future host",
+                &attach(good, future),
+                true,
+            );
+            verdict_v1(
+                &mut wrong,
+                "countered host restored",
+                &attach(&changed, host),
+                false,
+            );
+            finished_b21_verdict_v1(&mut wrong, name, actor, &finished);
+        }
         if let Some(link) = earlier {
             use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
             let good = finished.as_ref().expect("the paid copy was reanimated");
