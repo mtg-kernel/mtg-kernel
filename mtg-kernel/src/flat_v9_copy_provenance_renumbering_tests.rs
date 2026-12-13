@@ -46657,6 +46657,10 @@ enum EarlierEquipmentV1 {
     LaterModel,
     ExpiredModel,
     LiveModel,
+    CoveredPrinting,
+    RevealedPrinting,
+    CoveredAbsorbing,
+    VisibleAbsorbing,
 }
 
 fn later_equipment_v1(form: EarlierEquipmentV1) {
@@ -46690,6 +46694,51 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
             assert_eq!(game.objects.get(model).name, "Lightning Greaves");
         }
     }
+    let absorbing = matches!(
+        form,
+        EarlierEquipmentV1::CoveredAbsorbing | EarlierEquipmentV1::VisibleAbsorbing
+    );
+    let covered = matches!(
+        form,
+        EarlierEquipmentV1::CoveredPrinting | EarlierEquipmentV1::CoveredAbsorbing
+    );
+    let timed_model = if absorbing
+        || matches!(
+            form,
+            EarlierEquipmentV1::CoveredPrinting | EarlierEquipmentV1::RevealedPrinting
+        ) {
+        let printed = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
+        let model = if absorbing {
+            let man = put(&mut game, actor, "Absorbing Man", Zone::Battlefield);
+            r21k_first_main_v1(&mut game, other);
+            absorbing_main_v1(&mut game, man, Some(printed));
+            disenchant_aegis_v1(&mut game, actor, printed);
+            assert_eq!(game.objects.get(man).name, "Absorbing Man");
+            man
+        } else {
+            printed
+        };
+        if !matches!(form, EarlierEquipmentV1::VisibleAbsorbing) {
+            let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Battlefield);
+            saheeli_copy_v1(&mut game, saheeli, model, greaves);
+            if !covered {
+                r21k_first_main_v1(&mut game, other);
+                r21k_first_main_v1(&mut game, actor);
+            }
+        }
+        let expected = if covered {
+            "Lightning Greaves"
+        } else {
+            "Assimilation Aegis"
+        };
+        assert_eq!(
+            Some(game.objects.get(model).card_def),
+            crate::card_def::card_id_by_name(expected)
+        );
+        Some(model)
+    } else {
+        None
+    };
     let equipment = match form {
         EarlierEquipmentV1::Greaves | EarlierEquipmentV1::Servo => {
             let greaves = put(&mut game, actor, "Lightning Greaves", Zone::Hand);
@@ -46726,17 +46775,26 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
         | EarlierEquipmentV1::AegisCopy
         | EarlierEquipmentV1::LaterModel
         | EarlierEquipmentV1::ExpiredModel
+        | EarlierEquipmentV1::CoveredPrinting
+        | EarlierEquipmentV1::RevealedPrinting
+        | EarlierEquipmentV1::CoveredAbsorbing
+        | EarlierEquipmentV1::VisibleAbsorbing
         | EarlierEquipmentV1::LiveModel => {
             let real = matches!(
                 form,
-                EarlierEquipmentV1::AegisCopy | EarlierEquipmentV1::LiveModel
+                EarlierEquipmentV1::AegisCopy
+                    | EarlierEquipmentV1::LiveModel
+                    | EarlierEquipmentV1::RevealedPrinting
+                    | EarlierEquipmentV1::VisibleAbsorbing
             );
             let name = if real {
                 "Assimilation Aegis"
             } else {
                 "Solitude"
             };
-            let original = if matches!(form, EarlierEquipmentV1::LiveModel) {
+            let original = if let Some(visible) = timed_model.filter(|_| real) {
+                visible
+            } else if matches!(form, EarlierEquipmentV1::LiveModel) {
                 greaves.unwrap()
             } else {
                 put(&mut game, actor, name, Zone::Battlefield)
@@ -46814,6 +46872,18 @@ fn later_equipment_v1(form: EarlierEquipmentV1) {
         assert_eq!(live_link_v1(&game, model), before);
         assert_eq!(game.objects.get(model).name, "Lightning Greaves");
     }
+    if covered {
+        let hidden = timed_model.unwrap();
+        assert_eq!(game.objects.get(hidden).name, "Lightning Greaves");
+        r21k_first_main_v1(&mut game, other);
+        if absorbing {
+            absorbing_main_v1(&mut game, hidden, None);
+            assert_eq!(game.objects.get(hidden).name, "Absorbing Man");
+        } else {
+            r21k_first_main_v1(&mut game, actor);
+            assert_eq!(game.objects.get(hidden).name, "Assimilation Aegis");
+        }
+    }
     saheeli_copy_v1(&mut game, saheeli, equipment, aegis);
     assert_eq!(live_link_v1(&game, equipment), link);
     assert!(crate::standard_cards_v1::had_card_def(
@@ -46858,6 +46928,26 @@ fn flat_v9_round19bo_eternal_an_expired_aegis_model_cannot_supply_metamorph() {
 #[test]
 fn flat_v9_round19bo_eternal_an_active_aegis_model_can_supply_metamorph() {
     later_equipment_v1(EarlierEquipmentV1::LiveModel);
+}
+
+#[test]
+fn flat_v9_round19bs_eternal_a_hidden_printing_is_no_aegis_model() {
+    later_equipment_v1(EarlierEquipmentV1::CoveredPrinting);
+}
+
+#[test]
+fn flat_v9_round19bs_eternal_the_printing_returns_when_the_cover_expires() {
+    later_equipment_v1(EarlierEquipmentV1::RevealedPrinting);
+}
+
+#[test]
+fn flat_v9_round19bs_eternal_a_hidden_absorbing_copy_is_no_aegis_model() {
+    later_equipment_v1(EarlierEquipmentV1::CoveredAbsorbing);
+}
+
+#[test]
+fn flat_v9_round19bs_eternal_a_visible_absorbing_copy_is_an_aegis_model() {
+    later_equipment_v1(EarlierEquipmentV1::VisibleAbsorbing);
 }
 
 #[derive(Clone, Copy)]
