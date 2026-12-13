@@ -305,7 +305,11 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
         })
 }
 
-/// Whether `object` on the battlefield is currently a prototyped permanent.
+/// Whether `object` on the battlefield is currently a prototyped permanent:
+/// it carries the prototype mark and shows it. A permanent whose newest copy
+/// effect is an Assimilation Aegis copy has the exiled card's own values
+/// (707.2), so it is not prototyped even when that card is the same printing.
+/// The mark stays beneath the copy for when it ends.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
@@ -316,10 +320,24 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
     let Some(live) = state.objects.try_get(object) else {
         return false;
     };
-    live.zone == Zone::Battlefield
-        && pf2c
-            .prototyped_permanents
-            .contains(&live_link(state, object))
+    if live.zone != Zone::Battlefield {
+        return false;
+    }
+    let link = live_link(state, object);
+    pf2c.prototyped_permanents.contains(&link)
+        && !crate::standard_cards_v1::aegis_copy_on_top(state, link)
+}
+
+/// Whether `object`'s current incarnation carries the prototype mark, shown
+/// or beneath a copy effect.
+fn has_prototype_mark(state: &GameState, object: ObjectId) -> bool {
+    state.objects.try_get(object).is_some_and(|live| {
+        let link = ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        };
+        read_state(state).is_some_and(|pf2c| pf2c.prototyped_permanents.contains(&link))
+    })
 }
 
 /// Records that `object` just entered the battlefield as a prototyped spell
@@ -353,10 +371,12 @@ pub(crate) fn clear_prototyped(state: &mut GameState, object: ObjectId) {
     }
 }
 
-/// Saves `object`'s current prototype status before a temporary Saheeli copy
-/// overwrites it (only when not already saved for this incarnation).
+/// Saves `object`'s prototype mark before a temporary Saheeli copy overwrites
+/// it (only when not already saved for this incarnation). The mark is saved
+/// whether or not it shows: an Assimilation Aegis copy beneath Saheeli's
+/// hides it without removing it.
 pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
-    if !is_prototyped_permanent(state, object) {
+    if !has_prototype_mark(state, object) {
         return;
     }
     let link = live_link(state, object);
@@ -366,8 +386,11 @@ pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
     }
 }
 
-/// Restores `object`'s pre-Saheeli prototype status when a temporary Saheeli
-/// copy ends at cleanup or on departure.
+/// Restores `object`'s pre-Saheeli prototype mark when a temporary Saheeli
+/// copy ends at cleanup or on departure. Only the mark returns, also for a
+/// phased-out permanent: the colors are those of whatever the permanent shows
+/// now, which is an Assimilation Aegis copy when one was applied after
+/// Saheeli's.
 pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId) {
     let Some(live) = state.objects.try_get(object) else {
         return;
@@ -389,10 +412,9 @@ pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId)
             false
         }
     });
+    clear_prototyped(state, object);
     if was_prototyped {
-        note_prototyped_entry(state, object);
-    } else {
-        clear_prototyped(state, object);
+        pf2c_state(state).prototyped_permanents.push(link);
     }
 }
 
