@@ -13083,7 +13083,10 @@ fn necromancy_can_explain_v1(
 ///   the entry still there: had it resolved, the trigger had left first.
 ///   Spellstutter Sprite's entry trigger countering it there is the one
 ///   departure that leaves the trigger waiting (`countered_below_v1`,
-///   rulings 1600-1609).
+///   rulings 1600-1609). Round 35 of PR #1173 (rulings 3506-3514): nor with
+///   some still there when an ability's target row naming it follows all of
+///   their casts (`aimed_above_open_v1`): that ability is above them, so it
+///   needs the same counter.
 /// - No copy-producer publication whose registered route returns a card
 ///   from a graveyard names `object`: that ability could be the return.
 /// - Every spell cast after the entry left the stack before `entry`: the
@@ -13146,7 +13149,8 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if open.is_empty() && !countered_below_v1(state, entered, i, *moved, copies)
+                } else if (open.is_empty() || aimed_above_open_v1(state, &open, i, *moved))
+                    && !countered_below_v1(state, entered, i, *moved, copies)
                 {
                     return None;
                 }
@@ -13162,7 +13166,8 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if open.is_empty()
+                } else if (open.is_empty()
+                    || copy.is_some_and(|copy| aimed_above_open_v1(state, &open, i, copy)))
                     && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
                 {
                     return None;
@@ -13245,6 +13250,37 @@ fn unspent_entry_trigger_v1(
         }
     }
     open.is_empty().then_some(!possibly_spent)
+}
+
+/// Round 35 of PR #1173 (rulings 3506-3514): whether the departure at the
+/// row `at` of `spell`, from below a waiting trigger while the spells in
+/// `open` (each with the row of its cast) are still on the stack, follows a
+/// target row naming `spell` that lies after every one of those casts and is
+/// no spell's (`spell_identity_before_v1`): an ability's, such as a counter
+/// trigger's. That ability went on the stack above every open spell, so
+/// their being open no longer accounts for the departure, and
+/// `unspent_entry_trigger_v1` reads it as with none open
+/// (`countered_below_v1`). Read from the rows alone, by position, never by
+/// identity number; with no such row an open spell still accounts for it.
+fn aimed_above_open_v1(
+    state: &GameState,
+    open: &[(ObjectId, usize, bool)],
+    at: usize,
+    spell: ObjectId,
+) -> bool {
+    let Some(latest) = open.iter().map(|&(_, cast_at, _)| cast_at).max() else {
+        return false;
+    };
+    state.engine.event_history[latest + 1..at]
+        .iter()
+        .any(|row| match row {
+            CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } => *target == spell && !spell_identity_before_v1(state, *targeting_stack_item, at),
+            _ => false,
+        })
 }
 
 /// The live controller of `object` when it can stand for the controller its
