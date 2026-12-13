@@ -26094,7 +26094,7 @@ fn counter_response_verdicts_v1(
         r13d_cast_v1(&game, actor, "Dark Ritual");
     let (lower_cast, lower, lower_id, lower_generation) =
         r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
-    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    let (necro_cast, necro_spell, necro_id, _) = r13d_cast_v1(&game, actor, "Necromancy");
     assert_eq!(necro_spell, necro);
     assert!(ritual_cast < lower_cast && lower_cast < necro_cast && necro_cast < entered);
     let gone = |spell: ObjectId, name: &str| {
@@ -26455,6 +26455,14 @@ fn counter_response_verdicts_v1(
             row["Targeted"]["targeting_stack_item"] = serde_json::json!(lower_id);
         })
     };
+    // Necromancy is on the battlefield when the response targets the
+    // lower spell. Its old cast cannot make a new announcement.
+    let spent_aimed: EditFnV1<'_> = &|state| {
+        assert!(entered < aimed);
+        with_history_row_v1(state, aimed, |row| {
+            row["Targeted"]["targeting_stack_item"] = serde_json::json!(necro_id);
+        })
+    };
     let wrong_crime: EditFnV1<'_> = &|state| {
         let CommittedEvent::Targeted {
             targeting_stack_item,
@@ -26499,6 +26507,10 @@ fn counter_response_verdicts_v1(
                 other_aimer,
             ),
             ("Brainstorm named as targeting itself", self_aimed),
+            (
+                "Force target credited to the spent Necromancy cast",
+                spent_aimed,
+            ),
             ("Force target without an issued identity", unissued_aimed),
             (
                 "Force's corresponding crime under the other player",
