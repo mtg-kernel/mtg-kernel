@@ -48699,6 +48699,122 @@ fn curie_payment_v1(game: &mut GameState, host: ObjectId, material: ObjectId) ->
     payment
 }
 
+/// Stage keeps its ability but not the older Saheeli grant, even if the
+/// land it copies is itself a Stage.
+fn capture_after_stage_v1(same: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+    let link = live_link_v1(&game, host);
+    let stage = put(&mut game, actor, "Thespian's Stage", Zone::Battlefield);
+    let land = if same {
+        stage
+    } else {
+        put(&mut game, actor, "Ancient Den", Zone::Battlefield)
+    };
+    let model = live_link_v1(&game, land);
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    cover_with_model_v1(&mut game, actor, host, stage);
+    assert!(capture(&game, host).unwrap().mods.added_artifact);
+    let start = game.engine.event_history.len();
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 2)]);
+    activate_v1(&mut game, host, 0, &[Target::Object(land)]);
+    settle_choosing_v1(&mut game, None);
+    let targets: Vec<_> = (start..game.engine.event_history.len())
+        .filter(|&at| {
+            matches!(&game.engine.event_history[at], CommittedEvent::Targeted {
+            target, target_zone_change_count, ..
+        } if *target == land && *target_zone_change_count == model.zone_change_count)
+        })
+        .collect();
+    assert_eq!(targets.len(), 1);
+    let aim = targets[0];
+    assert!(game
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .e7a
+        .stage_hosts
+        .contains(&link));
+    let shown = capture(&game, host).unwrap();
+    assert_eq!(shown.card_def, game.objects.get(land).card_def);
+    assert!(shown.mods.is_empty());
+    let copied = reanimated_v1(&game, actor, host);
+    let cleaned = copied
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| continued_v1(s, r20d_next_upkeep_v1));
+    let departed = copied.as_ref().map_err(Clone::clone).and_then(|s| {
+        continued_v1(s, |g| {
+            disenchant_aegis_v1(g, actor, host);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (when, result) in [
+        ("copied", &copied),
+        ("cleaned", &cleaned),
+        ("departed", &departed),
+    ] {
+        let label = format!("R19bk {when} same={same}");
+        let missing = |s: &GameState| r9_unrelated_row_v1(s, aim);
+        let next = |s: &GameState| {
+            with_history_row_v1(s, aim, |row| {
+                row["Targeted"]["target_zone_change_count"] = (model.zone_change_count + 1).into();
+            })
+        };
+        let unmarked = |s: &GameState| {
+            let mut edit = s.clone();
+            edit.eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .stage_hosts
+                .retain(|l| *l != link);
+            assert_ne!(&edit, s);
+            edit
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[
+                ("missing aim", &missing),
+                ("other generation", &next),
+                ("unmarked Stage", &unmarked),
+            ],
+        );
+        if let Ok(done) = result {
+            let receiver = golem_recipient_v1(done, host, false);
+            assert_eq!(done.objects.get(receiver).card_def, shown.card_def);
+            if when != "departed" {
+                assert_eq!(capture(done, host).unwrap(), shown);
+            }
+            let restored = with_history_row_v1(&missing(done), aim, |row| {
+                *row = serde_json::to_value(&done.engine.event_history[aim]).unwrap();
+            });
+            assert_eq!(&restored, done);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_a_different_land() {
+    capture_after_stage_v1(false);
+}
+
+#[test]
+fn flat_v9_round19bk_eternal_stage_over_saheeli_copies_the_same_land() {
+    capture_after_stage_v1(true);
+}
+
 /// The permanent copy hides the temporary Artifact grant or the raw prototype.
 /// The payment can have the same printing as the prototyped host.
 fn capture_after_curie_v1(same: bool) {
