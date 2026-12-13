@@ -46503,6 +46503,82 @@ fn flat_v9_round19au_eternal_absorbing_man_expires_to_the_same_printing() {
     equal_man_receipt_v1("R19au expired copy", &after, man, model);
 }
 
+/// X can be an artifact through Lattice or its own Metamorph exception.
+/// Only the second is a copiable grant when X selects itself.
+fn absorbing_self_v1(vintage: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    let actor = PlayerId::P0;
+    let (mut game, man) = if vintage {
+        let mut game = ready_v1(actor);
+        let original = put(
+            &mut game,
+            actor.opponent(),
+            "Absorbing Man",
+            Zone::Battlefield,
+        );
+        let host = reanimate_metamorph_copying_v1(&mut game, actor, original);
+        // The other player will be able to keep the next Metamorph.
+        let swords = put(&mut game, actor, "Swords to Plowshares", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
+        cast_v1(&mut game, swords, &[Target::Object(original)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(original).zone, Zone::Exile);
+        r21k_first_main_v1(&mut game, actor.opponent());
+        (game, host)
+    } else {
+        lattice_man_v1()
+    };
+    let label = format!("R19av self vintage={vintage}");
+    let host = live_link_v1(&game, man);
+    let receiver = game.active_player;
+    let start = game.engine.event_history.len();
+    let born = capture(&game, man).unwrap();
+    assert_eq!(born.mods.added_artifact, vintage);
+    assert!(!born.mods.added_vigilance);
+    absorbing_main_v1(&mut game, man, Some(man));
+    let now = capture(&game, man).unwrap();
+    assert_eq!(now.card_def, born.card_def);
+    assert!(now.mods.added_vigilance);
+    assert_eq!(now.mods.added_artifact, vintage);
+    let targets: Vec<_> = (start..game.engine.event_history.len())
+        .filter(|&at| {
+            matches!(&game.engine.event_history[at], CommittedEvent::Targeted {
+            target, target_zone_change_count, ..
+        } if *target == man && *target_zone_change_count == host.zone_change_count)
+        })
+        .collect();
+    assert_eq!(targets.len(), 1);
+    r21k_first_main_v1(&mut game, receiver);
+    let copied = reanimated_v1(&game, receiver, man);
+    equal_man_receipt_v1(&label, &copied, man, host);
+    if let Ok(s) = &copied {
+        let altered = with_history_row_v1(s, targets[0], |row| {
+            row["Targeted"]["target_zone_change_count"] = (host.zone_change_count + 1).into();
+        });
+        let mut wrong = Vec::new();
+        verdict_v1(&mut wrong, &format!("{label} wrong aim"), &altered, true);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    let expired = copied.and_then(|s| {
+        continued_v1(&s, |s| {
+            absorbing_main_v1(s, man, None);
+            assert_eq!(capture(s, man).unwrap(), born);
+            Ok(())
+        })
+    });
+    equal_man_receipt_v1(&format!("{label} expired"), &expired, man, host);
+}
+
+#[test]
+fn flat_v9_round19av_eternal_absorbing_man_can_copy_itself_under_lattice() {
+    absorbing_self_v1(false);
+}
+
+#[test]
+fn flat_v9_round19av_eternal_absorbing_man_can_copy_its_own_vintage_grant() {
+    absorbing_self_v1(true);
+}
+
 #[cfg(feature = "popular-202612-fixtures")]
 fn three_steps_grant_model_v1(actor: PlayerId, bird: bool) -> (GameState, ObjectId) {
     if bird {
