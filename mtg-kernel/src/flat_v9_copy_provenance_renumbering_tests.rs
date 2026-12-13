@@ -45166,6 +45166,7 @@ enum LinkedRemovalV1 {
     AegisFirst,
     AegisInResponse,
     Priest,
+    PriestJourneyFirst,
     SolitudeThenKarn,
 }
 
@@ -45237,14 +45238,19 @@ fn simultaneous_aegis_exiles_v1(borrow_golem: bool, order: LinkedRemovalV1) {
             check_other_donor_v1(&copied, model, host);
             return;
         }
-        LinkedRemovalV1::Priest => {
+        LinkedRemovalV1::Priest | LinkedRemovalV1::PriestJourneyFirst => {
             let priest = put(&mut copied, actor, "Containment Priest", Zone::Hand);
             add_mana_v1(&mut copied, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
             cast_v1(&mut copied, priest, &[]);
             settle_choosing_v1(&mut copied, None);
             assert_eq!(copied.objects.get(priest).zone, Zone::Battlefield);
             let before = copied.engine.event_history.len();
-            for (piece, card) in [(aegis, borrow), (second_source, taken)] {
+            let journey_first = matches!(order, LinkedRemovalV1::PriestJourneyFirst);
+            let mut departures = [(aegis, borrow), (second_source, taken)];
+            if journey_first {
+                departures.reverse();
+            }
+            for (piece, card) in departures {
                 let generation = copied.objects.get(card).zone_change_count;
                 disenchant_aegis_v1(&mut copied, actor, piece);
                 let live = copied.objects.get(card);
@@ -45257,6 +45263,13 @@ fn simultaneous_aegis_exiles_v1(borrow_golem: bool, order: LinkedRemovalV1) {
                             object, from: Zone::Exile, to: Zone::Exile, ..
                         } if *object == card
                     )));
+                if journey_first && piece == second_source {
+                    assert_eq!(copied.objects.get(aegis).zone, Zone::Battlefield);
+                    assert_eq!(
+                        copied.objects.get(borrow).v4.exiled_by,
+                        Some(live_link_v1(&copied, aegis))
+                    );
+                }
             }
             let check = |state: &GameState| {
                 if borrow_golem {
@@ -45367,6 +45380,16 @@ fn flat_v9_round19at_eternal_journey_return_under_containment_priest() {
 #[test]
 fn flat_v9_round19at_eternal_karn_after_source_loss_cannot_hide_solitude() {
     simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::SolitudeThenKarn);
+}
+
+#[test]
+fn flat_v9_round19bb_eternal_journey_returns_to_exile_before_aegis_leaves() {
+    simultaneous_aegis_exiles_v1(false, LinkedRemovalV1::PriestJourneyFirst);
+}
+
+#[test]
+fn flat_v9_round19bb_eternal_priest_does_not_invalidate_a_later_aegis_return() {
+    simultaneous_aegis_exiles_v1(true, LinkedRemovalV1::PriestJourneyFirst);
 }
 
 fn aegis_exile_evidence_v1(printing: &str) {
