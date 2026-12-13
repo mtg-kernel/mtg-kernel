@@ -13086,7 +13086,11 @@ fn necromancy_can_explain_v1(
 ///   rulings 1600-1609). Round 35 of PR #1173 (rulings 3506-3514): nor with
 ///   some still there when an ability's target row naming it follows all of
 ///   their casts (`aimed_above_open_v1`): that ability is above them, so it
-///   needs the same counter.
+///   needs the same counter. Round 36 (rulings 3548-3554): read first from
+///   the topmost of them, the one that can be resolving
+///   (`open_leaves_unexplained_v1`): its own recorded target naming that
+///   incarnation explains the departure, and recorded targets naming only
+///   others leave it needing the same counter.
 /// - No copy-producer publication whose registered route returns a card
 ///   from a graveyard names `object`: that ability could be the return.
 /// - Every spell cast after the entry left the stack before `entry`: the
@@ -13149,7 +13153,8 @@ fn unspent_entry_trigger_v1(
                     if counters && !open.iter().any(|&(_, later, _)| later > cast_at) {
                         possibly_spent = true;
                     }
-                } else if (open.is_empty() || aimed_above_open_v1(state, &open, i, *moved))
+                } else if (open.is_empty()
+                    || open_leaves_unexplained_v1(state, &open, entered, i, *moved))
                     && !countered_below_v1(state, entered, i, *moved, copies)
                 {
                     return None;
@@ -13167,7 +13172,9 @@ fn unspent_entry_trigger_v1(
                         possibly_spent = true;
                     }
                 } else if (open.is_empty()
-                    || copy.is_some_and(|copy| aimed_above_open_v1(state, &open, i, copy)))
+                    || copy.is_some_and(|copy| {
+                        open_leaves_unexplained_v1(state, &open, entered, i, copy)
+                    }))
                     && !copy.is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
                 {
                     return None;
@@ -13262,6 +13269,8 @@ fn unspent_entry_trigger_v1(
 /// `unspent_entry_trigger_v1` reads it as with none open
 /// (`countered_below_v1`). Read from the rows alone, by position, never by
 /// identity number; with no such row an open spell still accounts for it.
+/// Round 36 (rulings 3548-3554): read only when the topmost open spell's own
+/// aim cannot be (`open_leaves_unexplained_v1`).
 fn aimed_above_open_v1(
     state: &GameState,
     open: &[(ObjectId, usize, bool)],
@@ -13281,6 +13290,156 @@ fn aimed_above_open_v1(
             } => *target == spell && !spell_identity_before_v1(state, *targeting_stack_item, at),
             _ => false,
         })
+}
+
+/// Round 36 of PR #1173 (rulings 3548-3554, review of 6c8138344, findings
+/// 1 to 3): whether the departure at the row `at` of `spell`, from below the
+/// waiting trigger of a Necromancy that entered at the row `entered`, while
+/// the spells in `open` (each with the row of its cast) are still on the
+/// stack, is left unexplained by them, so that `unspent_entry_trigger_v1`
+/// reads it as with none open (`countered_below_v1`). Only the topmost spell
+/// there can be resolving: the last open cast, or a copy created after it
+/// that has neither ceased nor left the stack since. Its own target rows,
+/// by its recorded identity, against the incarnation `spell` leaves
+/// (`top_open_aim_v1`):
+/// - One names that incarnation: that spell can be the removal, as Force of
+///   Will aimed at Brainstorm is, even after an ability's target row naming
+///   Brainstorm above it (round 36a: Lutri's trigger, its copy resolved or
+///   the trigger Stifled). For a printing whose every cast names one target
+///   (`single_target_printing_v1`) only its last row counts, so a
+///   redirected spell is read at its new target. Explained.
+/// - Its printing read and its rows naming only other objects or
+///   incarnations: it cannot remove `spell` (round 36b: Force aimed at
+///   Brainstorm while Dark Ritual leaves), so the departure needs the
+///   counter, and the counter waiting below it cannot have resolved. Nor
+///   can a Commandeer or a Misdirection, which only takes or redirects the
+///   spell it aims at, whatever its rows name.
+/// - Otherwise (a bare cast, no target row, or an unread printing with no
+///   row naming `spell`): as round 35, unexplained only with an ability's
+///   target row naming `spell` after the last open cast
+///   (`aimed_above_open_v1`).
+///
+/// Read by position, exact incarnation and recorded identity, identities
+/// compared for equality only. No counter proof is entered.
+fn open_leaves_unexplained_v1(
+    state: &GameState,
+    open: &[(ObjectId, usize, bool)],
+    entered: usize,
+    at: usize,
+    spell: ObjectId,
+) -> bool {
+    match top_open_aim_v1(state, open, entered, at, spell) {
+        Some(names) => !names,
+        None => aimed_above_open_v1(state, open, at, spell),
+    }
+}
+
+/// Round 36 of PR #1173 (rulings 3548-3554): whether the topmost spell cast
+/// or copied after the row `entered` and still on the stack just before the
+/// row `at`, above every spell in `open` (`open_leaves_unexplained_v1`),
+/// aims at the incarnation `spell` leaves at `at` by its own target rows:
+/// `Some(true)` when they name it, `Some(false)` when its printing is read
+/// and they name only other targets or it is a Commandeer or a
+/// Misdirection, and None when that cannot be read.
+/// That incarnation is a Prepare copy's by its cast's identity
+/// (`PrepareCopyCeasedV1`), any other's as the history rebuilds it.
+fn top_open_aim_v1(
+    state: &GameState,
+    open: &[(ObjectId, usize, bool)],
+    entered: usize,
+    at: usize,
+    spell: ObjectId,
+) -> Option<bool> {
+    let history = &state.engine.event_history;
+    let cast_at = open.iter().map(|&(_, cast_at, _)| cast_at).max()?;
+    let generation = match history.get(at)? {
+        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < at)
+            .filter_map(|(_, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *stack_item_id && receipt.spell == spell =>
+                {
+                    Some(receipt.stack_zone_change_count)
+                }
+                _ => None,
+            })
+            .last()?,
+        _ => match zone_and_zcc_before(state, spell, at)? {
+            (Zone::Stack, generation) => generation,
+            _ => return None,
+        },
+    };
+    // A copy created after that cast and still there is above it.
+    let copied = history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .skip_while(|(position, _)| *position <= cast_at)
+        .take_while(|(position, _)| *position < at)
+        .filter_map(|(position, event)| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+                ..
+            } => Some((position, *copy, *stack_item_id, origin.parent_card_def)),
+            _ => None,
+        })
+        .filter(|&(position, copy, identity, _)| {
+            !history[position + 1..at].iter().any(|row| match row {
+                CommittedEvent::SpellCopyCeasedV1 {
+                    copy: ceased,
+                    stack_item_id,
+                } => *ceased == copy && *stack_item_id == identity,
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    ..
+                } => *object == copy,
+                _ => false,
+            })
+        })
+        .last();
+    let (identity, printing) = match copied {
+        Some((_, _, identity, printing)) => (identity, Some(printing)),
+        None => match history.get(cast_at)? {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => (
+                receipt.stack_item_id,
+                state.objects.try_get(receipt.spell).and_then(|live| {
+                    crate::cast_identity_v1::checked_printing(state, cast_at, receipt, live.owner)
+                        .ok()
+                        .flatten()
+                }),
+            ),
+            // A bare cast has no identity to read.
+            _ => return None,
+        },
+    };
+    let rows: Vec<(ObjectId, u32)> = history[entered + 1..at]
+        .iter()
+        .filter_map(|row| match row {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == identity => Some((*target, *target_zone_change_count)),
+            _ => None,
+        })
+        .collect();
+    let names = |&(target, named): &(ObjectId, u32)| target == spell && named == generation;
+    // A Commandeer or a Misdirection only takes or redirects the spell it
+    // aims at (`uncollected_writer_exit_v1`), so its aim explains no
+    // departure.
+    let writer = |printing: u16| {
+        Some(printing) == card_id_by_name("Commandeer")
+            || Some(printing) == card_id_by_name("Misdirection")
+    };
+    match printing {
+        Some(printing) if writer(printing) => Some(false),
+        Some(printing) if single_target_printing_v1(printing) => rows.last().map(names),
+        Some(_) => (!rows.is_empty()).then(|| rows.iter().any(names)),
+        None => rows.iter().any(names).then_some(true),
+    }
 }
 
 /// The live controller of `object` when it can stand for the controller its
