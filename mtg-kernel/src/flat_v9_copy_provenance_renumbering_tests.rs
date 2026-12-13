@@ -37892,6 +37892,7 @@ fn r26_verdicts_v1(counter: R16aCounterV1, play: R23PlayV1, label: &str) {
             route,
             |_| {},
             |_| {},
+            CreatureAnswerV1::Usual,
         ),
         _ => unreachable!("read by r23_verdicts_v1 or r23g_verdicts_v1"),
     };
