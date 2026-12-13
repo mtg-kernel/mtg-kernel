@@ -37176,7 +37176,6 @@ fn r10d_facts_v1(
 
 /// Round 10d: the Phyrexian Metamorph's one copy record naming `token`: its
 /// row and its copy (as JSON), or why there is none.
-#[cfg(feature = "popular-202612-fixtures")]
 fn r10d_claim_v1(game: &GameState, token: ObjectId) -> Result<(usize, serde_json::Value), String> {
     let history = &game.engine.event_history;
     let rows: Vec<(usize, serde_json::Value)> = (0..history.len())
@@ -40715,6 +40714,142 @@ fn golem_beneath_layers_v1(paid: bool) {
             }
         }
     }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn aegis_before_equip_v1(game: &mut GameState, printing: &str) -> (ObjectId, ObjectId) {
+    let actor = PlayerId::P0;
+    let card = put(game, actor.opponent(), printing, Zone::Battlefield);
+    let aegis = put(game, actor, "Assimilation Aegis", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
+    cast_v1(game, aegis, &[]);
+    settle_choosing_v1(game, Some(card));
+    assert_eq!(
+        game.objects.get(card).v4.exiled_by,
+        Some(live_link_v1(game, aegis))
+    );
+    assert_eq!(game.objects.get(aegis).v4.attached_to, None);
+    (aegis, card)
+}
+
+/// The prepared and completed rows are required to agree. Substitute only
+/// the source object in both, holding printing, owner and generation fixed.
+fn check_other_donor_v1(game: &GameState, donor: ObjectId, other: ObjectId) {
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "actual donor", game, false);
+    let (row, copy) = r10d_claim_v1(game, donor).unwrap();
+    let prepared = usize::try_from(copy["prepared_at"].as_u64().unwrap()).unwrap();
+    let live = game.objects.get(other);
+    assert_eq!(game.objects.get(donor).owner, live.owner);
+    assert_eq!(game.objects.get(donor).controller, live.controller);
+    assert_eq!(
+        game.objects.get(donor).zone_change_count,
+        live.zone_change_count
+    );
+    assert_eq!(
+        copy["copied"]["zone_change_count"].as_u64(),
+        Some(u64::from(live.zone_change_count))
+    );
+    let replace = |state: &GameState, from: ObjectId, to: ObjectId| {
+        let mut result = state.clone();
+        for (at, kind) in [(prepared, "NoncastCopyPrepared"), (row, "MetamorphCopied")] {
+            result = with_history_row_v1(&result, at, |event| {
+                let source =
+                    &mut event["MeddlingMageEntryV1"]["journal"][kind]["copy"]["copied"]["source"];
+                assert_eq!(source.as_u64(), Some(u64::from(from.0)));
+                *source = to.0.into();
+            });
+        }
+        result
+    };
+    let edited = replace(game, donor, other);
+    verdict_v1(&mut wrong, "other donor", &edited, true);
+    let restored = replace(&edited, other, donor);
+    assert_eq!(r10d_claim_v1(&restored, donor).unwrap().1, copy);
+    verdict_v1(&mut wrong, "original donor restored", &restored, false);
+    finished_relabeled_verdict_v1(&mut wrong, "actual donor", PlayerId::P0, &Ok(restored));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+fn grow_golem_v1(game: &mut GameState, host: ObjectId) {
+    let growth = put(game, PlayerId::P0, "Mutagenic Growth", Zone::Hand);
+    add_mana_v1(game, PlayerId::P0, &[(ManaColor::G, 1)]);
+    cast_v1(game, growth, &[Target::Object(host)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(game.objects.get(growth).zone, Zone::Graveyard);
+}
+
+#[test]
+fn flat_v9_round19aa_eternal_spell_before_entry_and_equip_after_entry() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = put(&mut game, actor, "Myr Enforcer", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 7)]);
+    cast_v1(&mut game, model, &[]);
+    settle_choosing_v1(&mut game, None);
+    let (aegis, _) = aegis_before_equip_v1(&mut game, "Myr Enforcer");
+    grow_golem_v1(&mut game, host);
+    let mut copied = reanimated_v1(&game, actor, model).unwrap();
+    move_aegis_v1(&mut copied, aegis, host);
+    assert_eq!(
+        copied.objects.get(host).card_def,
+        copied.objects.get(model).card_def
+    );
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    check_other_donor_v1(&copied, model, host);
+}
+
+fn expired_golem_layer_v1(earlier_exile: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    if earlier_exile {
+        aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
+    }
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, angler);
+    let turn = game.turn;
+    run_until_v1(
+        &mut game,
+        |s, d| s.turn > turn && s.active_player == actor && s.step == Step::Main1 && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+        &game, host
+    ));
+    if !earlier_exile {
+        aegis_before_equip_v1(&mut game, "Boulderbranch Golem");
+        grow_golem_v1(&mut game, host);
+    }
+    let copied = reanimated_v1(&game, actor, model).unwrap();
+    check_other_donor_v1(&copied, model, host);
+}
+
+#[test]
+fn flat_v9_round19aa_eternal_expired_copy_and_only_a_spell_target() {
+    expired_golem_layer_v1(false);
+}
+
+#[test]
+fn flat_v9_round19aa_eternal_saheeli_target_does_not_equip_aegis() {
+    expired_golem_layer_v1(true);
+}
+
+#[test]
+fn flat_v9_round19aa_eternal_genuine_equip_before_a_later_spell_target() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    grow_golem_v1(&mut game, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    golem_recipient_v1(&copied, host, false);
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "earlier equip", &copied, false);
+    finished_relabeled_verdict_v1(&mut wrong, "earlier equip", actor, &Ok(copied));
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
