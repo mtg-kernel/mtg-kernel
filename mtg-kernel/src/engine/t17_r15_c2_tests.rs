@@ -4917,7 +4917,7 @@ mod eternal {
         let pick = |card| Action::ChooseEffectTarget(Target::Object(card));
         extraction_search(&mut state, pick(copies[0]), &copies[1..], 4);
         extraction_search(&mut state, pick(copies[2]), &[copies[1], copies[3]], 4);
-        step(&mut state, pick(copies[3])).unwrap();
+        extraction_search(&mut state, pick(copies[3]), &[copies[1]], 4);
         let exiled = [copies[0], copies[2], copies[3]];
         let ((fit, completed), (crossed, halt)) = at_bound(
             &state,
