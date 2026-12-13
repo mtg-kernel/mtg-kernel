@@ -11393,7 +11393,7 @@ fn r21k_blue_sun_v1(
             spell: source,
             legal_targets,
             ..
-        } if *source != spell => {
+        } if sting.is_some() && *source != spell => {
             let host = sting?;
             assert!(state.objects.get(*source).v4.is_token);
             assert!(legal_targets.contains(&Target::Object(host)));
@@ -30820,7 +30820,7 @@ fn flat_v9_round21h_eternal_dress_down_after_the_loss() {
 
 /// Tidebinder counters the creature's granted ability. Its equipment
 /// supplies the ability but is not the permanent that loses abilities.
-fn r21i_tidebinder_v1(suppress: bool) {
+fn r21n_tidebinder_setup_v1(suppress: bool) -> (GameState, ObjectId, ObjectId, ObjectId) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let bloodletter = put(
@@ -30869,6 +30869,13 @@ fn r21i_tidebinder_v1(suppress: bool) {
     let removed = crate::standard_creatures_v1::removal_timestamp;
     assert!(removed(&game, shooter).is_some());
     assert_eq!(removed(&game, bloodletter).is_some(), suppress);
+    (game, bloodletter, shooter, binder)
+}
+
+fn r21i_tidebinder_v1(suppress: bool) {
+    let actor = PlayerId::P0;
+    let (game, bloodletter, shooter, binder) = r21n_tidebinder_setup_v1(suppress);
+    let removed = crate::standard_creatures_v1::removal_timestamp;
     let game = r21e_response_v1(game);
     let expected = if suppress { 2 } else { 4 };
     let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
@@ -30912,6 +30919,96 @@ fn flat_v9_round21i_eternal_tidebinder_counters_bloodletters_granted_ability() {
 #[test]
 fn flat_v9_round21i_eternal_tidebinder_counters_another_creatures_granted_ability() {
     r21i_tidebinder_v1(false);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R21nPhasedV1 {
+    Binder,
+    Bloodletter,
+    Other,
+}
+
+/// These games share the same historical link before and after untap.
+/// The rewind cannot tell whether the targeting trigger resolved.
+fn r21n_talon_v1(phase: R21nPhasedV1) {
+    let actor = PlayerId::P0;
+    let (mut game, host, target) = if phase == R21nPhasedV1::Binder {
+        let (game, host, _, binder) = r21n_tidebinder_setup_v1(true);
+        (game, host, binder)
+    } else {
+        let mut game = ready_v1(actor);
+        let host = put(
+            &mut game,
+            actor,
+            "Bloodletter of Aclazotz",
+            Zone::Battlefield,
+        );
+        let target = if phase == R21nPhasedV1::Other {
+            put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+        } else {
+            host
+        };
+        (game, host, target)
+    };
+    let link = live_link_v1(&game, target);
+    let gates = put(&mut game, actor, "Talon Gates of Madara", Zone::Hand);
+    act_v1(&mut game, Action::PlayLand(gates));
+    assert!(matches!(next_v1(&mut game), Decision::ChooseTargets { spell, .. } if spell == gates));
+    act_v1(&mut game, Action::ChooseTarget(Target::Object(target)));
+    settle_choosing_v1(&mut game, None);
+    assert!(crate::state::object_is_phased_out(&game, target));
+    assert!(crate::state::battlefield_incarnation_holds(&game, link));
+    if phase == R21nPhasedV1::Binder {
+        assert!(crate::standard_creatures_v1::removal_timestamp(&game, host).is_none());
+    }
+    let game = r21e_response_v1(game);
+    let expected = if phase == R21nPhasedV1::Bloodletter {
+        2
+    } else {
+        4
+    };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let definite = phase == R21nPhasedV1::Other;
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "phased out", &copied, loss, expected, definite);
+    let back = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            assert!(crate::state::object_is_phased_out(state, target));
+            r21k_first_main_v1(state, actor);
+            assert_eq!(state.objects.get(target).zone, Zone::Battlefield);
+            assert_eq!(live_link_v1(state, target), link);
+            if phase == R21nPhasedV1::Binder {
+                assert!(crate::standard_creatures_v1::removal_timestamp(state, host).is_some());
+            }
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "phased back in",
+        &back,
+        loss,
+        expected,
+        definite,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_tidebinder_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Binder);
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_bloodletter_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Bloodletter);
+}
+
+#[test]
+fn flat_v9_round21n_eternal_talon_gates_phases_another_creature_before_reanimate() {
+    r21n_talon_v1(R21nPhasedV1::Other);
 }
 
 /// A regenerated Bloodletter is still on the battlefield. Day of Black
