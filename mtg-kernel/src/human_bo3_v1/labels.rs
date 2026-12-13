@@ -3028,6 +3028,7 @@ mod printed_tap_mana_tests {
                 ));
             }
             put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            let base = state.clone();
             let (actions, engine_actions, observation) = issue(&mut state, actor);
             let templates =
                 FETCHLANDS.map(|(name, first, second)| (name, fetch_label("SELF", first, second)));
@@ -3099,6 +3100,43 @@ mod printed_tap_mana_tests {
                 refused(&|source, _| source.controller = actor.opponent().into()),
                 Some(Error::InvalidVisibleReference)
             ));
+
+            // Once the same Delta is tapped its incarnation and handle
+            // stay visible but its printed tap cannot be paid. The engine
+            // offers no Delta row, and the untapped row replayed beside
+            // the genuine rows is refused.
+            let object = base.players[seat]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&id| id.0 == delta.arena_id)
+                .unwrap();
+            let mut tapped = base.clone();
+            tapped.objects.get_mut(object).tapped = true;
+            let (live, _, tapped_view) = issue(&mut tapped, actor);
+            assert!(tapped_view.projection.surface.battlefield[seat]
+                .iter()
+                .any(|card| card.stable == delta && card.tapped));
+            assert!(!live.iter().any(|action| matches!(
+                action,
+                A::ActivateAbility { source, .. } if source.arena_id == delta.arena_id
+            )));
+            assert_eq!(live.len(), FETCHLANDS.len());
+            assert!(super::super::visible::project_decision(&tapped_view, &live, human, 1).is_ok());
+            let mut replay = live.clone();
+            replay.extend(
+                actions
+                    .iter()
+                    .filter(|action| {
+                        matches!(action, A::ActivateAbility { source, .. } if *source == delta)
+                    })
+                    .cloned(),
+            );
+            assert_eq!(replay.len(), live.len() + 1);
+            assert!(matches!(
+                super::super::visible::project_decision(&tapped_view, &replay, human, 1),
+                Err(Error::UnsupportedPrompt)
+            ));
         }
     }
 
@@ -3134,6 +3172,22 @@ mod printed_tap_mana_tests {
             assert_eq!(issued(&rows, &activate), Action::ActivateAbility(delta, 0));
             assert_eq!(issued(&rows, "Pass priority"), Action::Pass);
             assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            // The actual activation semantic of this prompt, frozen before
+            // its costs are paid.
+            let (before, _, _) = issue(&mut state, actor);
+            let frozen = before
+                .iter()
+                .find(|action| matches!(action, A::ActivateAbility { .. }))
+                .unwrap()
+                .clone();
+            let original = match &frozen {
+                A::ActivateAbility { source, .. } => source.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                (original.zone, original.arena_id),
+                (Zone::Battlefield, delta.0)
+            );
             engine::issue_and_step_for_test(&mut state, issued(&rows, &activate)).unwrap();
 
             // Its costs are paid and it waits on the stack.
@@ -3152,6 +3206,39 @@ mod printed_tap_mana_tests {
             assert_eq!(item.stack_item_kind, StackItemKindV2::ActivatedAbility);
             assert_labels(&rows, &["Pass priority".into()]);
             assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+
+            // The stack item keeps the frozen battlefield incarnation as
+            // its source, so that handle stays visible while only the
+            // graveyard incarnation is live. Replaying the pre-payment
+            // activation beside the genuine pass is refused, and the
+            // genuine prompt still projects.
+            let (after, _, observation) = issue(&mut state, actor);
+            let surface = &observation.projection.surface;
+            assert_eq!(surface.stack[0].source, original);
+            assert_eq!(item.source.zone, Zone::Battlefield);
+            assert_ne!(
+                format!("{DELTA} [{}]", item.source.handle),
+                shown_in(&prompt, DELTA, Zone::Graveyard)
+            );
+            assert!(surface
+                .battlefield
+                .iter()
+                .flatten()
+                .all(|card| card.stable.arena_id != original.arena_id));
+            assert!(surface.graveyards[seat].iter().any(|card| {
+                card.stable.arena_id == original.arena_id
+                    && card.stable.zone == Zone::Graveyard
+                    && card.stable.zone_change_count != original.zone_change_count
+            }));
+            assert!(
+                super::super::visible::project_decision(&observation, &after, human, 1).is_ok()
+            );
+            let mut replay = after.clone();
+            replay.push(frozen.clone());
+            assert!(matches!(
+                super::super::visible::project_decision(&observation, &replay, human, 1),
+                Err(Error::UnsupportedPrompt)
+            ));
             engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
 
             // The opponent sees the same stack item and passes.
