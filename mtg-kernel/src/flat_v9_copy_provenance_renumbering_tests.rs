@@ -16953,6 +16953,7 @@ fn r9l_game_responding_v1(
         route,
         setup,
         before_earlier,
+        false,
     )
 }
 
@@ -16965,6 +16966,7 @@ fn r9l_game_from_v1(
     route: R9lRouteV1,
     setup: impl FnOnce(&mut GameState),
     before_earlier: impl FnOnce(&mut GameState),
+    sage_response: bool,
 ) -> (Result<GameState, String>, [ObjectId; 2]) {
     let opponent = actor.opponent();
     let caster = if returning { actor } else { opponent };
@@ -17456,9 +17458,14 @@ fn r9l_game_from_v1(
                         r13e_answer_v1(state, caster, answer, bolt_target)
                     })
                 }
-                R9lRouteV1::SpriteDelivered(delivery) => {
-                    sprite_delivered_v1(state, owner, trigger_on_top, spell, delivery)
-                }
+                R9lRouteV1::SpriteDelivered(delivery) => sprite_delivered_v1(
+                    state,
+                    owner,
+                    trigger_on_top,
+                    spell,
+                    delivery,
+                    sage_response,
+                ),
                 R9lRouteV1::TeferiReanimate => {
                     let [_, sprite] = teferi.expect("round 14l's setup");
                     r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
@@ -17474,6 +17481,7 @@ fn r9l_game_from_v1(
                         ),
                         (counter, removal),
                         redirect,
+                        sage_response,
                     )
                 }
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
@@ -22087,6 +22095,148 @@ fn flat_v9_round24c_eternal_lutri_over_decree_below_reanimate() {
     lutri_counter_verdicts_v1(R16aCounterV1::Decree, false);
 }
 
+/// Round 25a. The copy of Sage resolves into a token above a return.
+/// Either the responding Aura's trigger waits for that answer or a
+/// counter waits for Shallow Grave to return a second Sprite.
+fn sage_response_verdicts_v1(counter: Option<R16aCounterV1>) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (route, caster, waiting) = match counter {
+        None => (
+            R9lRouteV1::SpriteDelivered(R14aSpriteV1::AnsweredNecromancy(false)),
+            actor,
+            "Necromancy",
+        ),
+        Some(counter) => (
+            R9lRouteV1::RemovedAfterTarget(
+                counter,
+                R15lRemovalV1::ReturnedSprite(R18aReturnV1::ShallowGrave),
+                false,
+            ),
+            opponent,
+            "Shallow Grave",
+        ),
+    };
+    let (settled, [image, _]) =
+        r9l_game_from_v1(ready_v1(actor), actor, true, route, |_| {}, |_| {}, true);
+    let game = settled.expect("the Image returned after the counter");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let (lower, spell, ..) = r13d_cast_v1(&game, opponent, waiting);
+    let (cast, sage, identity, generation) = r13d_cast_v1(&game, caster, "Sage of the Skies");
+    let (made, copy, copy_id, origin) = (cast + 1..history.len())
+        .find_map(|i| match history.get(i) {
+            Some(CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            }) if origin.parent == sage => Some((i, *copy, *stack_item_id, *origin)),
+            _ => None,
+        })
+        .expect("Sage's cast trigger copied it");
+    assert_ne!(copy_id, identity);
+    assert_eq!(origin.parent_stack_zone_change_count, generation);
+    assert_eq!(origin.parent_controller, caster);
+    let token = game.objects.get(copy);
+    assert!(token.v4.is_token);
+    assert_eq!(token.spell_copy_origin, Some(origin));
+    assert!(!history.iter().any(|row| matches!(row,
+        CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == copy)));
+    let [entered] = moves(copy)[..] else {
+        panic!("the copy entered once")
+    };
+    let [original] = moves(sage)[..] else {
+        panic!("Sage entered once")
+    };
+    for i in [entered, original] {
+        assert!(matches!(history.get(i), Some(CommittedEvent::ZoneChange {
+            from: Zone::Stack, to: Zone::Battlefield, controller_before, ..
+        }) if *controller_before == caster));
+    }
+    let (returned, sprite) = (lower + 1..history.len())
+        .find_map(|i| match history.get(i) {
+            Some(CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            }) if game.objects.get(*object).name == "Spellstutter Sprite" => Some((i, *object)),
+            _ => None,
+        })
+        .expect("the waiting return delivered a Sprite");
+    let departure = moves(spell)[0];
+    if counter.is_some() {
+        assert!(returned < departure);
+    } else {
+        let aimed = targeted_after_v1(&game, departure + 1, sprite);
+        assert!(departure < aimed && aimed < cast);
+    }
+    assert!(lower < cast && cast < made && made < entered && entered < original);
+    let (_, ritual, ..) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let left = moves(ritual)[0];
+    assert!(original < returned && returned < left && left < moves(image)[0]);
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, _)] = receipts.as_slice() else {
+        panic!("one paid copy")
+    };
+    let finished = reanimated_v1(&game, actor, paid);
+    let label = format!("R25a Sage above {waiting} {counter:?}");
+    let mut wrong = Vec::new();
+    let entry_for = |s: &GameState, seat: PlayerId| {
+        with_history_row_v1(s, entered, |row| {
+            row["ZoneChange"]["controller_before"] = serde_json::json!(seat);
+        })
+    };
+    finished_verdicts_v1(
+        &mut wrong,
+        &label,
+        &finished,
+        &[
+            ("wrong entry controller", &|s| {
+                entry_for(s, caster.opponent())
+            }),
+            ("wrong parent generation", &|s| {
+                with_history_row_v1(s, made, |row| {
+                    row["SpellCopyCreatedV1"]["origin"]["parent_stack_zone_change_count"] =
+                        serde_json::json!(generation + 1);
+                })
+            }),
+            ("copy reused cast identity", &|s| {
+                with_history_row_v1(s, made, |row| {
+                    row["SpellCopyCreatedV1"]["stack_item_id"] = serde_json::json!(identity);
+                })
+            }),
+            ("creation after entry", &|s| {
+                with_history_row_moved_v1(s, made, entered)
+            }),
+            ("original resolved first", &|s| {
+                with_history_row_moved_v1(s, entered, original)
+            }),
+        ],
+    );
+    if let Ok(genuine) = &finished {
+        let restored = entry_for(&entry_for(genuine, caster.opponent()), caster);
+        verdict_v1(&mut wrong, &format!("{label}: restored"), &restored, false);
+    }
+    finished_b21_verdict_v1(&mut wrong, &label, actor, &finished);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round25a_eternal_sage_above_shallow_grave_over_sprite() {
+    sage_response_verdicts_v1(Some(R16aCounterV1::Sprite));
+}
+
+#[test]
+fn flat_v9_round25a_eternal_sage_above_shallow_grave_over_decree() {
+    sage_response_verdicts_v1(Some(R16aCounterV1::Decree));
+}
+
+#[test]
+fn flat_v9_round25a_eternal_sage_above_answered_necromancy() {
+    sage_response_verdicts_v1(None);
+}
+
 /// Round 13d of PR #1173 (rulings 1600-1609): at `player`'s priority, with
 /// `waiting` holding and `spell` on the stack, `player` casts Spellstutter
 /// Sprite; once it enters, its trigger targets `spell` and counters it.
@@ -22248,6 +22398,7 @@ fn sprite_delivered_v1(
     waiting: impl Fn(&GameState) -> bool,
     spell: ObjectId,
     delivery: R14aSpriteV1,
+    sage_response: bool,
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
         |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
@@ -22358,6 +22509,13 @@ fn sprite_delivered_v1(
                 _ => None,
             },
         );
+        let answer = if sage_response {
+            assert_eq!(delivery, R14aSpriteV1::AnsweredNecromancy(false));
+            put(game, responder, "Aluren", Zone::Battlefield);
+            "Sage of the Skies"
+        } else {
+            answer
+        };
         let card = put(game, responder, answer, Zone::Hand);
         // Round 17a: Goblin Welder at one charge counter.
         let charge = match delivery {
@@ -22396,7 +22554,7 @@ fn sprite_delivered_v1(
         } else {
             if answer == "Faerie Mastermind" {
                 add_mana_v1(game, responder, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-            } else {
+            } else if !sage_response {
                 add_mana_v1(game, responder, &[(ManaColor::B, 1)]);
             }
             cast_v1(game, card, &[]);
@@ -26331,6 +26489,7 @@ fn r16a_counter_and_removal_v1(
     (spell, second): (ObjectId, ObjectId),
     (counter, removal): (R16aCounterV1, R15lRemovalV1),
     redirect: bool,
+    sage_response: bool,
 ) -> (ObjectId, Vec<Target>) {
     let on_stack =
         |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
@@ -26483,6 +26642,13 @@ fn r16a_counter_and_removal_v1(
             r18a_returner_v1(game, player, how, r18a_graveyard_owner_v1(how, player))
         }
     };
+    if sage_response {
+        assert_eq!(
+            removal,
+            R15lRemovalV1::ReturnedSprite(R18aReturnV1::ShallowGrave)
+        );
+        r24_above_reanimate_v1(game, player, remover, R24AboveV1::Sage);
+    }
     // Round 18a: the returned Sprite, whose trigger is aimed at `second`.
     let returned = match removal {
         R15lRemovalV1::ReturnedSprite(how) => Some(r18a_graveyard_sprite_v1(
@@ -27293,7 +27459,7 @@ fn reanimate_above_counter_v1(
                     })
                 }
                 (None, Some(delivery)) => {
-                    sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery)
+                    sprite_delivered_v1(state, actor, reanimate_on_top, spell, delivery, false)
                 }
                 (None, None) => sprite_counters_spell_v1(state, actor, reanimate_on_top, spell),
             }
@@ -33838,7 +34004,7 @@ fn r21e_response_v1(game: GameState) -> GameState {
         R15lRemovalV1::ReturnedSprite(R18aReturnV1::Reanimate),
         false,
     );
-    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {});
+    let (result, _) = r9l_game_from_v1(game, actor, true, route, |_| {}, |_| {}, false);
     result.expect("the response and paid landfall after the attack")
 }
 
