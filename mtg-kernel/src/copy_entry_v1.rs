@@ -6231,7 +6231,33 @@ fn bloodletter_enchanted_v1(
     .then_some(false)
 }
 
-fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Option<bool> {
+/// Unable to Scream applies only while its own printed abilities work.
+/// Lattice, for example, lets Beastbinder target the Aura itself. These
+/// checks never follow an attachment back to its host.
+fn suppression_without_auras_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
+    let effects = [
+        bloodletter_elk_window_v1(state, host, at, entered),
+        bloodletter_sting_at_v1(state, host, at, entered),
+        bloodletter_binding_at_v1(state, host, at, entered),
+    ];
+    if effects.contains(&Some(true)) {
+        Some(true)
+    } else {
+        (!effects.contains(&None)).then_some(false)
+    }
+}
+
+fn bloodletter_aura_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<u64>,
+) -> Option<bool> {
     use crate::card_def::AttachmentDef;
     let mut uncertain = false;
     for (object, aura) in state.objects.iter() {
@@ -6253,11 +6279,24 @@ fn bloodletter_aura_at_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> O
             object,
             zone_change_count: generation,
         };
-        match bloodletter_enchanted_v1(state, host, source, at) {
-            Some(true) => return Some(true),
-            Some(false) => {}
-            None => uncertain = true,
+        let enchanted = bloodletter_enchanted_v1(state, host, source, at);
+        if enchanted == Some(false) {
+            continue;
         }
+        if def.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM {
+            match suppression_without_auras_v1(state, source, at, entered) {
+                Some(true) => continue,
+                None => {
+                    uncertain = true;
+                    continue;
+                }
+                Some(false) => {}
+            }
+        }
+        if enchanted == Some(true) {
+            return Some(true);
+        }
+        uncertain = true;
     }
     (!uncertain).then_some(false)
 }
@@ -6573,11 +6612,10 @@ fn replaced_loss_matches_v1(
         if controller == Some(player) {
             continue;
         }
-        let aura = bloodletter_aura_at_v1(state, host, at);
-        let elk = bloodletter_elk_window_v1(state, host, at, entered);
-        let sting = bloodletter_sting_at_v1(state, host, at, entered);
-        let binding = bloodletter_binding_at_v1(state, host, at, entered);
-        let suppressed = [aura, elk, sting, binding];
+        let suppressed = [
+            bloodletter_aura_at_v1(state, host, at, entered),
+            suppression_without_auras_v1(state, host, at, entered),
+        ];
         if suppressed.contains(&Some(true)) {
             continue;
         }
