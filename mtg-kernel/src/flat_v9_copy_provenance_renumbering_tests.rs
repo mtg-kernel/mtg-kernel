@@ -29602,6 +29602,12 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
 ///   both Commandeers' casts, `SpellCast` rows and departures. Refused as for
 ///   the round 21a retargeted Reanimate, and with the taken Commandeer's
 ///   departure alone under the actor, undone again, held.
+/// - Round 22d (finding 4): the round 20b superseded Commandeer's last
+///   retarget row naming the Commandeer's own stack incarnation is refused,
+///   undone again, held. Round 22e (finding 5): the round 20b redirected
+///   Commandeer's announced crime at the actor's Brainstorm replaced by an
+///   unrelated row, its target row kept just before its publication, is
+///   refused.
 ///
 /// Then the B21 rebuild.
 fn r16a_removed_after_target_v1(pair: (R16aCounterV1, R15lRemovalV1), label: &str) {
@@ -30360,6 +30366,27 @@ fn counter_response_verdicts_v1(
     let to_grave = || redirected_rows().1[0][1];
     let last_retarget = || redirected_rows().1.last().expect("a Misdirection")[1];
     let redirected_left = || redirected_rows().0[1];
+    // Round 22d (rulings 2190-2199, review of 51c712437, finding 4): the last
+    // retarget aimed at the Commandeer's own stack incarnation, and back.
+    // Round 22e (finding 5): the Commandeer's announced crime at Brainstorm
+    // dropped, its target row kept just before its publication.
+    let commandeer_incarnation = || match game.engine.event_history.get(redirected_rows().0[0]) {
+        Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) => {
+            (receipt.spell, receipt.stack_zone_change_count)
+        }
+        _ => unreachable!("the Commandeer's published cast"),
+    };
+    let final_aim_self: EditFnV1<'_> =
+        &|state| aimed_at(state, last_retarget(), commandeer_incarnation());
+    let final_aim_self_back: EditFnV1<'_> = &|state| {
+        aimed_at(
+            &final_aim_self(state),
+            last_retarget(),
+            (lower, lower_generation),
+        )
+    };
+    let commandeer_lower_crimeless: EditFnV1<'_> =
+        &|state| crime_dropped(state, redirected_rows().0[0] - 2);
     let to_grave_crime_under = |state: &GameState, player: PlayerId| {
         with_history_row_v1(state, to_grave() + 1, |row| {
             row["CrimeCommitted"]["player"] = serde_json::json!(player);
@@ -31346,6 +31373,25 @@ fn counter_response_verdicts_v1(
                                 (misplaced, misdirection_crime_back),
                                 (late, final_aim_crime_late_back),
                             ]);
+                            // Round 22e (rulings 2190-2199, review of
+                            // 51c712437, finding 5): the actor cast Brainstorm
+                            // and nothing took it before the announcement, so
+                            // the remover's Commandeer committed a crime.
+                            edits.push((
+                                "the Commandeer's announced crime at Brainstorm replaced by an \
+                                 unrelated row, its target row kept just before its publication",
+                                commandeer_lower_crimeless,
+                            ));
+                        }
+                        // Round 22d (finding 4): the last retarget aimed at
+                        // the Commandeer's own stack incarnation, the actor's
+                        // like Brainstorm, so no crime is missing. Undone
+                        // again, held.
+                        if how == R18aReturnV1::SupersededCommandeer {
+                            let own = "the Commandeer's last retarget row naming its own stack \
+                                       incarnation";
+                            edits.push((own, final_aim_self));
+                            restorations.push((own, final_aim_self_back));
                         }
                         if matches!(
                             how,
