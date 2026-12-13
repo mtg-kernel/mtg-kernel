@@ -52036,6 +52036,91 @@ fn check_pre_expiration_v1(base: &GameState, host: ObjectId, woodland: bool) {
 }
 
 #[test]
+fn flat_v9_round19cb_eternal_finished_cleanup_cannot_precede_its_end_decision() {
+    use crate::engine::ordinary_cleanup_v1;
+    let actor = PlayerId::P0;
+    let (s, [stone, _]) = r10d_saheeli_stone_v1(actor);
+    let mut game = reanimated_v1(&s, actor, stone).unwrap();
+    let link = live_link_v1(&game, stone);
+    put(
+        &mut game,
+        actor,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    for _ in 0..8 {
+        put(&mut game, actor, "Forest", Zone::Hand);
+    }
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    let end = game.clone();
+    assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+        &end, link
+    ));
+    let start = end.engine.event_history.len();
+    r21k_first_main_v1(&mut game, actor.opponent());
+    let next = game.clone();
+    assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(
+        &next, link
+    ));
+    let mut early = end.clone();
+    let mut priority = false;
+    for row in &next.engine.event_history[start..] {
+        if let CommittedEvent::OrdinaryCleanupStageV1 { stage } = row {
+            priority |= stage.opens_priority();
+            let at = early.engine.event_history.len();
+            early.engine.event_history.insert(at, row.clone()).unwrap();
+        }
+    }
+    assert!(priority);
+    assert!(next.engine.ordinary_cleanup_v1.is_empty());
+    let mut missing = early.clone();
+    missing
+        .eternal_v1
+        .as_mut()
+        .unwrap()
+        .c8b
+        .saheeli_copies
+        .retain(|r| r.host != link);
+    assert_ne!(missing, early);
+    let mut wrong = Vec::new();
+    for (label, altered) in [("early cleanup", early), ("missing copy", missing)] {
+        let mut restored = r12a_round_trip_v1(&altered);
+        if ordinary_cleanup_v1::validate(&restored).is_ok() {
+            wrong.push(format!("{label} held by the ordinary cleanup reader"));
+        }
+        if !matches!(
+            engine::advance_until_decision(&mut restored),
+            Decision::Halted { .. }
+        ) {
+            wrong.push(format!("{label} reached a decision"));
+        }
+    }
+    r21k_first_main_v1(&mut game, actor);
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert_eq!(game.active_player, actor);
+    assert_ne!(game.turn_key_v1(), end.turn_key_v1());
+    for (label, state) in [("end", &end), ("next turn", &next), ("later end", &game)] {
+        let mut restored = r12a_round_trip_v1(state);
+        assert_eq!(restored.state_hash(), state.state_hash());
+        ordinary_cleanup_v1::validate(&restored).unwrap();
+        assert!(matches!(
+            next_v1(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_relabeled_game_holds_v1(label, state.active_player, state);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round19by_eternal_saheeli_survives_the_cleanup_discard() {
     let actor = PlayerId::P0;
     let (s, [stone, _]) = r10d_saheeli_stone_v1(actor);
