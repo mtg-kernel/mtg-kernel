@@ -4352,6 +4352,68 @@ fn aegis_borrow_at_v1(
     })
 }
 
+/// A Metamorph that entered as Shifting Woodland can activate the land's
+/// ability itself. The later copy hides the Vintage grant, even if it shows
+/// the same printing. A cast has no named donor, so require a possible model
+/// at that entry. A return has the earlier copy's exact receipt.
+fn metamorph_woodland_at_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    copied: u16,
+    face: u8,
+    at: usize,
+) -> bool {
+    let Some(woodland) = card_id_by_name("Shifting Woodland") else {
+        return false;
+    };
+    if ![woodland, copied].into_iter().all(|id| {
+        crate::standard_cards_v1::had_card_def(state, host.object, host.zone_change_count, id)
+    }) {
+        return false;
+    }
+    let Some(entered) = latest_battlefield_entry(state, host.object, at) else {
+        return false;
+    };
+    if zone_and_zcc_at(state, host.object, entered)
+        != Some((Zone::Battlefield, host.zone_change_count))
+    {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    if let Some(prior) = noncast_entry_link(state, host, at) {
+        if prior.copied.card_def != woodland {
+            return false;
+        }
+    } else {
+        let Some(live) = state.objects.try_get(host.object) else {
+            return false;
+        };
+        let Some(metamorph) = card_id_by_name("Phyrexian Metamorph") else {
+            return false;
+        };
+        if !matches!(history[entered], CommittedEvent::ZoneChange { from: Zone::Stack, .. })
+            || !history[..entered].iter().enumerate().any(|(i, row)| {
+                matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == host.object
+                        && receipt.stack_zone_change_count.checked_add(1) == Some(host.zone_change_count)
+                        && crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                            == Ok(Some(metamorph)))
+            })
+            || !any_permanent_named_on_battlefield_at(
+                state, "Shifting Woodland", Some(host.object), entered,
+            )
+        {
+            return false;
+        }
+    }
+    let since = history[entered + 1..at]
+        .iter()
+        .rposition(|ev| matches!(ev, CommittedEvent::UpkeepBegan { .. }))
+        .map_or(entered + 1, |offset| entered + 2 + offset);
+    woodland_lifetime_matches_v1(state, host, at)
+        && woodland_form_possible_v1(state, host, copied, face, since, at, None)
+}
+
 /// Check the modifiers inherited by a receiver. Installation, including a
 /// covered token's own receipt, always uses the original modifiers. A later
 /// receiver can instead see the normal exiled printing where the evidence
@@ -4369,16 +4431,11 @@ fn captured_mods_match_v1(
         return true;
     }
     let (card_def, face, prototype) = printing;
-    if prototype
-        || installed.is_empty()
-        || !overwriting_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
-    {
+    if prototype || installed.is_empty() {
         return false;
     }
-    // Absorbing Man's own exception is supplied by C8c. It is only
-    // replaced on this path if Saheeli has taken over that host.
-    if has_unexpired_absorbing_before(state, donor, at)
-        && !state.engine.event_history[..at]
+    let saheeli = || {
+        state.engine.event_history[..at]
             .iter()
             .rev()
             .take_while(|ev| !matches!(ev, CommittedEvent::UpkeepBegan { .. }))
@@ -4389,7 +4446,17 @@ fn captured_mods_match_v1(
                             if *host == donor)
                 )
             })
+    };
+    if !(overwriting_definition_at_v1(state, donor, card_def, card_def, face, 0, at)
+        || (installed.added_artifact
+            && !saheeli()
+            && metamorph_woodland_at_v1(state, donor, card_def, face, at)))
     {
+        return false;
+    }
+    // Absorbing Man's own exception is supplied by C8c. It is only
+    // replaced on this path if Saheeli has taken over that host.
+    if has_unexpired_absorbing_before(state, donor, at) && !saheeli() {
         return false;
     }
     // A borrowed printing hides the donor's Vintage exception too.
