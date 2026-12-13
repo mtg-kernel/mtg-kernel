@@ -3430,6 +3430,26 @@ fn reanimated_metamorph_copies_the_enforcer_above_a_prototype_after_cleanup() {
     assert_form(&restored, copy, "Myr Enforcer", true, "after reload");
 }
 
+/// Phasing keeps the same incarnation and timestamp, including for a
+/// directly phased Equipment whose attachment is held until it phases in.
+fn phase_artifact(state: &GameState, target: ObjectId) -> GameState {
+    let mut phased = state.clone();
+    let charm = put(&mut phased, P0, "Vision Charm", Zone::Hand);
+    pool(&mut phased, P0, &[ManaColor::U], 0);
+    cast_mode(&mut phased, charm, 2, &[Target::Object(target)]);
+    settled(&mut phased);
+    assert_eq!(zone(&phased, target), Zone::Command);
+    assert_eq!(
+        phased.objects.get(target).zone_change_count,
+        state.objects.get(target).zone_change_count
+    );
+    assert_eq!(
+        phased.objects.get(target).v4.layer_timestamp,
+        state.objects.get(target).v4.layer_timestamp
+    );
+    phased
+}
+
 /// The two Golems share a card definition. The copy must keep the 6/5
 /// it saw even when its model goes back to being a green 3/3.
 #[test]
@@ -3449,9 +3469,21 @@ fn reanimated_metamorph_keeps_the_full_size_golem_after_the_aegis_moves_and_leav
     let copy = reanimated_metamorph_copying(&mut state, host);
     assert_form(&state, copy, "Boulderbranch Golem", true, "at entry");
 
+    let phased = phase_artifact(&state, aegis);
+    assert_prototyped_golem(&phased, host, "with the Aegis phased out");
+    let restored = resume_copy_game(&phased);
+    assert_form(&restored, copy, "Boulderbranch Golem", true, "same host");
+
     equip(&mut state, aegis, other);
     assert_eq!(zone(&state, donor), Zone::Exile);
     assert_prototyped_golem(&state, host, "after moving the Aegis");
+    for target in [aegis, other, copy] {
+        let phased = phase_artifact(&state, target);
+        let restored = resume_copy_game(&phased);
+        if target != copy {
+            assert_form(&restored, copy, "Boulderbranch Golem", true, "later move");
+        }
+    }
     let restored = resume_copy_game(&state);
     assert_form(
         &restored,
@@ -3815,6 +3847,13 @@ fn an_aegis_already_moved_off_the_prototype_cannot_supply_the_model() {
             < state.objects.get(copy).v4.layer_timestamp.unwrap()
     );
     refuse_substituted_model(&state, host);
+    for target in [aegis, other, copy] {
+        let phased = phase_artifact(&state, target);
+        if target == other {
+            assert_eq!(zone(&phased, aegis), Zone::Command);
+        }
+        refuse_substituted_model(&phased, host);
+    }
 }
 
 #[test]
