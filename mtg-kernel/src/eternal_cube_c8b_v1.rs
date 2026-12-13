@@ -1027,7 +1027,7 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
         || c8b.saheeli_copies.iter().any(|copy| copy.host == link)
 }
 
-fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
+pub(crate) fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link))
 }
 
@@ -1053,7 +1053,8 @@ pub(crate) fn has_saheeli_copy(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// The copy modifications `object` shows. `current_copy_mods` reads the
-/// stored ones, which stay beneath a newer Assimilation Aegis copy.
+/// stored ones, which stay beneath a newer Assimilation Aegis copy or a
+/// newer copy the permanent became on the battlefield (Curie's ability).
 pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(object)?;
     if live.zone != Zone::Battlefield {
@@ -1073,8 +1074,9 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
     // exceptions of every copy beneath it, such as "an artifact in addition"
     // on a Vaultborn Tyrant token or under Saheeli's copy, are part of the
     // values it overwrites (707.9b). They show again when the Aegis copy
-    // ends.
-    if crate::standard_cards_v1::aegis_copy_on_top(state, link) {
+    // ends. The same holds beneath a newer copy the permanent became through
+    // Curie's ability, which lasts until it leaves.
+    if crate::standard_cards_v1::overwriting_copy_on_top(state, link) {
         return None;
     }
     current_copy_mods(state, link)
@@ -1210,10 +1212,11 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
 
 /// Ends the Saheeli copy `saved`, already taken out of `saheeli_copies`, at
 /// cleanup or as its creature leaves. The copy directly above it takes over
-/// the values it saved: the oldest Assimilation Aegis copy applied after it,
-/// which stays the copy the creature shows. With no copy above it, the
-/// creature gets them back. Either way the stored copy modifications and the
-/// prototype mark return to what they were before Saheeli's copy.
+/// the values it saved: a copy the creature became on the battlefield
+/// (Curie's ability), or the oldest Assimilation Aegis copy applied after
+/// it. With no copy above it, the creature gets them back. Either way the
+/// stored copy modifications and the prototype mark return to what they were
+/// before Saheeli's copy.
 fn end_saheeli_copy(state: &mut GameState, saved: C8bTempCopyV1) {
     let host = saved.host;
     let form = SavedCopyFormV1 {
@@ -1223,15 +1226,20 @@ fn end_saheeli_copy(state: &mut GameState, saved: C8bTempCopyV1) {
         color_mask: saved.color_mask,
         subtype_ids: saved.subtype_ids,
     };
-    if crate::standard_cards_v1::aegis_copy_on_top(state, host) {
-        crate::standard_cards_v1::aegis_copy_above_saheeli_takes(state, host, form);
-    } else {
-        let obj = state.objects.get_mut(host.object);
-        obj.card_def = form.card_def;
-        obj.name = form.name;
-        obj.v4.effective_color_mask = form.color_mask;
-        obj.v4.effective_subtype_ids = form.subtype_ids;
-        obj.v4.face_index = form.face_index;
+    // Saheeli's copy lay directly above the Aegis copies marked beneath it.
+    let place = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host);
+    let form = crate::eternal_legacy_e7a_v1::temporary_copy_ends(state, host, place, form);
+    if let Some(form) = form {
+        if crate::standard_cards_v1::aegis_copy_above_saheeli(state, host) {
+            crate::standard_cards_v1::aegis_copy_above_saheeli_takes(state, host, form);
+        } else {
+            let obj = state.objects.get_mut(host.object);
+            obj.card_def = form.card_def;
+            obj.name = form.name;
+            obj.v4.effective_color_mask = form.color_mask;
+            obj.v4.effective_subtype_ids = form.subtype_ids;
+            obj.v4.face_index = form.face_index;
+        }
     }
     // No Saheeli copy is left on this creature for its Aegis copies to be
     // beneath.
@@ -1667,22 +1675,36 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
             prev_mods,
         };
         c8b_state(state).saheeli_copies.push(saved);
-    } else if crate::standard_cards_v1::aegis_copy_on_top(state, host_link) {
-        // Saheeli's copy is renewed over an Assimilation Aegis copy applied
-        // after the earlier one, and becomes the newest copy. The earlier
-        // one leaves the saved chain: the oldest such Aegis copy takes what
-        // lay beneath it, and the record saves what the creature shows now.
-        // The first `prev_mods` and saved prototype mark stay.
-        let live = state.objects.get(target_artifact);
-        let shown = SavedCopyFormV1 {
-            card_def: live.card_def,
-            name: live.name.clone(),
-            face_index: live.v4.face_index,
-            color_mask: live.v4.effective_color_mask,
-            subtype_ids: live.v4.effective_subtype_ids.clone(),
-        };
-        if let Ok(beneath) = saheeli_copy_takes(state, host_link, shown) {
-            crate::standard_cards_v1::aegis_copy_above_saheeli_takes(state, host_link, beneath);
+    } else {
+        let place = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host_link);
+        if crate::standard_cards_v1::aegis_copy_above_saheeli(state, host_link)
+            || crate::eternal_legacy_e7a_v1::copy_lies_above(state, host_link, place)
+        {
+            // Saheeli's copy is renewed over a copy applied after the earlier
+            // one, and becomes the newest copy. The earlier one leaves the
+            // saved chain: the copy directly above it takes what lay beneath
+            // it, a copy the creature became through Curie's ability or the
+            // oldest such Assimilation Aegis copy, and the record saves what
+            // the creature shows now. The first `prev_mods` and saved
+            // prototype mark stay.
+            let live = state.objects.get(target_artifact);
+            let shown = SavedCopyFormV1 {
+                card_def: live.card_def,
+                name: live.name.clone(),
+                face_index: live.v4.face_index,
+                color_mask: live.v4.effective_color_mask,
+                subtype_ids: live.v4.effective_subtype_ids.clone(),
+            };
+            if let Ok(beneath) = saheeli_copy_takes(state, host_link, shown) {
+                let beneath = crate::eternal_legacy_e7a_v1::temporary_copy_ends(
+                    state, host_link, place, beneath,
+                );
+                if let Some(beneath) = beneath {
+                    crate::standard_cards_v1::aegis_copy_above_saheeli_takes(
+                        state, host_link, beneath,
+                    );
+                }
+            }
         }
     }
     // Every Assimilation Aegis copy now on the creature was applied before

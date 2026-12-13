@@ -307,7 +307,8 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
 
 /// Whether `object` on the battlefield is currently a prototyped permanent.
 /// This is the prototype mark itself, which stays beneath an Assimilation
-/// Aegis copy applied over it. `shows_prototype` tells whether it shows.
+/// Aegis copy, or a copy made by Curie's ability, applied over it.
+/// `shows_prototype` tells whether it shows.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
@@ -327,10 +328,12 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
 /// Whether `object` on the battlefield shows its prototype mark. A permanent
 /// whose newest copy effect is an Assimilation Aegis copy has the exiled
 /// card's own values (707.2), so it does not, even when that card is the same
-/// printing. The mark stays beneath the copy for when it ends.
+/// printing. Neither does one whose newest copy effect made it a copy of a
+/// card through Curie's ability. The mark stays beneath the copy for when it
+/// ends.
 pub(crate) fn shows_prototype(state: &GameState, object: ObjectId) -> bool {
     is_prototyped_permanent(state, object)
-        && !crate::standard_cards_v1::aegis_copy_on_top(state, live_link(state, object))
+        && !crate::standard_cards_v1::overwriting_copy_on_top(state, live_link(state, object))
 }
 
 /// Whether `object`'s current incarnation carries the prototype mark, shown
