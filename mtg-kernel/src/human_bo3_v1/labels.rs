@@ -2491,21 +2491,13 @@ mod printed_tap_mana_tests {
         }
     }
 
-    /// Passes priority until the stack is empty, checking each pass is a
-    /// real priority decision.
-    fn resolve_stack(state: &mut GameState) {
-        for _ in 0..8 {
-            if state.stack.is_empty() {
-                return;
-            }
-            let decision = engine::advance_until_decision(state);
-            assert!(
-                matches!(decision, Decision::CastSpellOrPass { .. }),
-                "{decision:?}"
-            );
-            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
-        }
-        assert!(state.stack.is_empty());
+    /// Advances to the next decision and checks it is `player`'s priority.
+    fn next_priority(state: &mut GameState, player: PlayerId) {
+        let decision = engine::advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player: next, .. } if next == player),
+            "{decision:?}"
+        );
     }
 
     // Sol Ring and Mana Crypt: "{T}: Add {C}{C}." Mana Vault: "{T}: Add
@@ -2560,9 +2552,11 @@ mod printed_tap_mana_tests {
                         .unwrap()
                         .1
                 };
-                // Activates the untap row of this exact prompt and checks
-                // the engine action is the Monolith's own ability, paid from
-                // the pool, then resolves it.
+                // Announces the untap row of this exact prompt, checking the
+                // engine action is the Monolith's own ability. The
+                // announcement only stages it. The human's next priority
+                // follows its payment from the pool and its stack entry, and
+                // after one pass by each player it resolves.
                 let activate = |state: &mut GameState,
                                 engine_actions: &[Option<Action>],
                                 row: usize,
@@ -2575,13 +2569,32 @@ mod printed_tap_mana_tests {
                     let life = state.players[seat].life;
                     engine::issue_and_step_for_test(state, engine_actions[row].clone().unwrap())
                         .unwrap();
+                    let pending = state.engine.pending_activation.as_ref().unwrap();
+                    assert_eq!(
+                        (pending.source, pending.controller, pending.ability_index),
+                        (monolith, actor, 0)
+                    );
+                    assert!(state.stack.is_empty());
+                    assert_eq!(state.objects.get(monolith).tapped, tapped);
+                    assert_eq!(state.players[seat].life, life);
+                    assert_pool(state, actor, Some((C, pool_before)), None);
+
+                    next_priority(state, actor);
+                    assert!(state.engine.pending_activation.is_none());
                     assert_eq!(state.stack.len(), 1);
                     assert_eq!(state.stack[0].source, monolith);
                     assert_eq!(state.objects.get(monolith).tapped, tapped);
                     assert_eq!(state.players[seat].life, life);
                     assert_pool(state, actor, Some((C, pool_before - untap)), None);
-                    resolve_stack(state);
+
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+                    next_priority(state, actor.opponent());
+                    assert_eq!(state.stack.len(), 1);
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+                    next_priority(state, actor);
+                    assert!(state.stack.is_empty());
                     assert!(!state.objects.get(monolith).tapped);
+                    assert_eq!(state.players[seat].life, life);
                     assert_pool(state, actor, Some((C, pool_before - untap)), None);
                 };
 
