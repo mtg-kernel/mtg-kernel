@@ -3,13 +3,16 @@
 //! does not exist (702.26b). Stack items whose source or target phased out,
 //! permanents with Auras and Equipment (indirect phasing, 702.26g), linked
 //! exile, last known information and the schema 5 public record
-//! (`phased_out`) are followed through real engine play.
+//! (`phased_out`) are followed through real engine play. So is an effect
+//! that lasts "for as long as" a permanent remains on the battlefield
+//! (Tishana's Tidebinder, #1214): it ends for good when that permanent
+//! phases out (702.26f, 611.2b).
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{propose_and_commit, ProposedEvent};
-use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone};
@@ -719,4 +722,328 @@ fn taking_the_initiative_from_a_phased_out_source() {
     to_main_of(&mut state, P1);
     to_main_of(&mut state, P0);
     assert_eq!(state.objects.get(plume).zone, Zone::Battlefield);
+}
+
+/// P0's first main phase with P0's Walking Ballista, one +1/+1 counter on it.
+fn tidebinder_game() -> (GameState, ObjectId) {
+    let mut state = game(true);
+    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Battlefield);
+    state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
+    (state, ballista)
+}
+
+/// P0 pays {4} for Walking Ballista's "put a +1/+1 counter on this creature"
+/// at their next priority. Returns the ability, waiting on the stack.
+fn tidebinder_ballista_ability(state: &mut GameState, ballista: ObjectId) -> StackItemId {
+    run_until(state, priority_for(P0));
+    pool(state, P0, &[], 4);
+    act(state, Action::ActivateAbility(ballista, 0));
+    next(state);
+    let ability = state.stack.last().expect("Ballista's ability waits");
+    assert_eq!(ability.source, ballista);
+    ability.v4.stack_item_id
+}
+
+/// Whether `ability` is still on the stack.
+fn tidebinder_waits(state: &GameState, ability: StackItemId) -> bool {
+    state
+        .stack
+        .iter()
+        .any(|item| item.v4.stack_item_id == ability)
+}
+
+/// `player` casts Tishana's Tidebinder ({2}{U}, flash) at their next priority
+/// and its entry trigger counters `ability`. Returns the Tidebinder at the
+/// first decision after the ability left the stack.
+fn tidebinder_counters(state: &mut GameState, player: PlayerId, ability: StackItemId) -> ObjectId {
+    let tidebinder = put(state, player, "Tishana's Tidebinder", Zone::Hand);
+    run_until(state, priority_for(player));
+    pool(state, player, &[ManaColor::U], 2);
+    act(state, Action::CastSpell(tidebinder));
+    let mut targeted = false;
+    for _ in 0..60 {
+        match next(state) {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if !targeted => {
+                assert_eq!(spell, tidebinder);
+                assert!(
+                    legal_targets.contains(&Target::StackItem(ability)),
+                    "{legal_targets:?}"
+                );
+                act(state, Action::ChooseTarget(Target::StackItem(ability)));
+                targeted = true;
+            }
+            _ if targeted && !tidebinder_waits(state, ability) => {
+                assert_eq!(state.objects.get(tidebinder).zone, Zone::Battlefield);
+                return tidebinder;
+            }
+            decision => act(state, routine(decision)),
+        }
+    }
+    panic!("the Tidebinder never countered the ability");
+}
+
+/// `object`'s current incarnation.
+fn tidebinder_incarnation(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
+    ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.get(object).zone_change_count,
+    }
+}
+
+/// The Tidebinder links `host` records, oldest first: the incarnation each
+/// lasts for, and its timestamp.
+fn tidebinder_links(state: &GameState, host: ObjectId) -> Vec<(ObjectLinkV4, u64)> {
+    state
+        .objects
+        .get(host)
+        .v4
+        .creature_upgrade
+        .iter()
+        .flat_map(|upgrade| &upgrade.suppressed_by)
+        .map(|link| (link.source, link.timestamp))
+        .collect()
+}
+
+/// Whether P0, holding {4} at priority, is offered Ballista's "{4}: put a
+/// +1/+1 counter on this creature", checked against the engine taking that
+/// answer. Asked of a copy of the game, which itself spends nothing.
+fn tidebinder_ballista_can_grow(state: &GameState, ballista: ObjectId) -> bool {
+    let mut probe = state.clone();
+    run_until(&mut probe, priority_for(P0));
+    pool(&mut probe, P0, &[], 4);
+    let Decision::CastSpellOrPass {
+        player,
+        activatable_abilities,
+        ..
+    } = next(&mut probe)
+    else {
+        panic!("P0 holds priority");
+    };
+    assert_eq!(player, P0);
+    let offered = activatable_abilities.contains(&(ballista, 0));
+    let taken = engine::step(&mut probe, Action::ActivateAbility(ballista, 0)).is_ok();
+    assert_eq!(offered, taken, "the engine takes the answers it offers");
+    offered
+}
+
+/// P0 pays {4} for Ballista's ability and it resolves: one more counter.
+fn tidebinder_ballista_grows(state: &mut GameState, ballista: ObjectId) {
+    let counters = state.objects.get(ballista).counters.plus1_plus1;
+    tidebinder_ballista_ability(state, ballista);
+    settle(state);
+    assert_eq!(
+        state.objects.get(ballista).counters.plus1_plus1,
+        counters + 1,
+        "the ability resolved"
+    );
+}
+
+/// `player` casts Lightning Bolt at `creature` at their next priority and it
+/// dies: an ordinary departure from the battlefield.
+fn tidebinder_bolted(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+    let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
+    run_until(state, priority_for(player));
+    pool(state, player, &[ManaColor::R], 0);
+    act(state, Action::CastSpell(bolt));
+    match next(state) {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&Target::Object(creature)));
+            act(state, Action::ChooseTarget(Target::Object(creature)));
+        }
+        other => panic!("expected the Bolt's target, got {other:?}"),
+    }
+    settle(state);
+    assert_eq!(state.objects.get(creature).zone, Zone::Graveyard);
+}
+
+/// P0's Walking Ballista pays {4} for a counter and P1's Tishana's Tidebinder
+/// counters that ability: Ballista loses all abilities for as long as that
+/// Tidebinder remains on the battlefield. Returns Ballista and the
+/// Tidebinder, at P0's priority with the stack empty.
+fn tidebinder_binds_ballista() -> (GameState, ObjectId, ObjectId) {
+    let (mut state, ballista) = tidebinder_game();
+    let ability = tidebinder_ballista_ability(&mut state, ballista);
+    let tidebinder = tidebinder_counters(&mut state, P1, ability);
+    assert!(state.stack.is_empty());
+    assert_eq!(
+        state.objects.get(ballista).counters.plus1_plus1,
+        1,
+        "the ability was countered"
+    );
+    let links = tidebinder_links(&state, ballista);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].0, tidebinder_incarnation(&state, tidebinder));
+    assert!(
+        !tidebinder_ballista_can_grow(&state, ballista),
+        "Ballista has no abilities, whatever P0 can pay"
+    );
+    (state, ballista, tidebinder)
+}
+
+/// Ballista pays {4} twice and P1's two Tidebinders counter one of those
+/// abilities each, so Ballista records a link to each, the first
+/// Tidebinder's first. Returns Ballista and the Tidebinders in that order.
+fn tidebinder_two_bind_ballista() -> (GameState, ObjectId, [ObjectId; 2]) {
+    let (mut state, ballista) = tidebinder_game();
+    let below = tidebinder_ballista_ability(&mut state, ballista);
+    let above = tidebinder_ballista_ability(&mut state, ballista);
+    assert_ne!(below, above);
+    let first = tidebinder_counters(&mut state, P1, above);
+    assert!(tidebinder_waits(&state, below), "the other ability waits");
+    let second = tidebinder_counters(&mut state, P1, below);
+    assert!(state.stack.is_empty());
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 1);
+    let links = tidebinder_links(&state, ballista);
+    assert_eq!(
+        links.iter().map(|link| link.0).collect::<Vec<_>>(),
+        [first, second].map(|tidebinder| tidebinder_incarnation(&state, tidebinder))
+    );
+    assert!(links[0].1 < links[1].1, "in timestamp order");
+    assert!(!tidebinder_ballista_can_grow(&state, ballista));
+    (state, ballista, [first, second])
+}
+
+/// #1214: Tishana's Tidebinder counters an ability, and its source "loses
+/// all abilities for as long as Tishana's Tidebinder remains on the
+/// battlefield". That duration ends when the Tidebinder phases out and does
+/// not start again when it phases in (702.26f, 611.2b), though it is still
+/// the same permanent (702.26d): Ballista activates again and gets its
+/// counter.
+#[test]
+fn tidebinder_suppression_ends_for_good_when_it_phases_out() {
+    let (mut state, ballista, tidebinder) = tidebinder_binds_ballista();
+    let bound = tidebinder_incarnation(&state, tidebinder);
+
+    phase_out_with_gates(&mut state, P0, tidebinder);
+    assert!(
+        tidebinder_ballista_can_grow(&state, ballista),
+        "nothing binds Ballista while the Tidebinder is phased out"
+    );
+
+    to_main_of(&mut state, P1);
+    assert!(state.players[1].battlefield.contains(&tidebinder));
+    assert_eq!(state.objects.get(tidebinder).zone, Zone::Battlefield);
+    assert_eq!(tidebinder_incarnation(&state, tidebinder), bound);
+    assert_eq!(
+        state.objects.get(ballista).counters.plus1_plus1,
+        1,
+        "the countered ability stayed countered"
+    );
+    // Before #1214 the Tidebinder's return bound Ballista again here.
+    assert!(
+        tidebinder_ballista_can_grow(&state, ballista),
+        "the duration ended when the Tidebinder phased out"
+    );
+    tidebinder_ballista_grows(&mut state, ballista);
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
+    assert!(
+        tidebinder_links(&state, ballista).is_empty(),
+        "no link is left to apply again"
+    );
+}
+
+/// #1214: the Tidebinder phases out while the permanent it bound is itself
+/// phased out, and is back before that permanent is. The duration ended on
+/// the phased-out permanent too: Ballista phases in with its abilities.
+#[test]
+fn tidebinder_suppression_of_a_phased_out_permanent_ends_when_it_phases_out() {
+    let (mut state, ballista, tidebinder) = tidebinder_binds_ballista();
+    phase_out_with_gates(&mut state, P0, ballista);
+    phase_out_with_gates(&mut state, P1, tidebinder);
+    assert!(phased_out(&state, ballista), "Ballista was out first");
+
+    to_main_of(&mut state, P1);
+    assert!(state.players[1].battlefield.contains(&tidebinder));
+    assert!(phased_out(&state, ballista), "the Tidebinder is back first");
+    to_main_of(&mut state, P0);
+    assert!(state.players[0].battlefield.contains(&ballista));
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 1);
+    // Before #1214 Ballista phased in bound by the returned Tidebinder.
+    assert!(
+        tidebinder_ballista_can_grow(&state, ballista),
+        "the duration ended while Ballista was phased out"
+    );
+    tidebinder_ballista_grows(&mut state, ballista);
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
+    assert!(tidebinder_links(&state, ballista).is_empty());
+}
+
+/// Control for #1214 (holds with and without it): the duration follows the
+/// Tidebinder, not the permanent it bound. Ballista phases out and in while
+/// the Tidebinder stays on the battlefield, and is still bound, by the same
+/// link. The Tidebinder then dies, and that ordinary departure frees
+/// Ballista without touching the record.
+#[test]
+fn tidebinder_suppression_holds_while_only_its_host_phases() {
+    let (mut state, ballista, tidebinder) = tidebinder_binds_ballista();
+    let links = tidebinder_links(&state, ballista);
+
+    phase_out_with_gates(&mut state, P0, ballista);
+    to_main_of(&mut state, P1);
+    assert!(phased_out(&state, ballista));
+    to_main_of(&mut state, P0);
+    assert!(state.players[0].battlefield.contains(&ballista));
+    assert_eq!(state.objects.get(tidebinder).zone, Zone::Battlefield);
+    assert!(
+        !tidebinder_ballista_can_grow(&state, ballista),
+        "the Tidebinder never left the battlefield"
+    );
+    assert_eq!(tidebinder_links(&state, ballista), links);
+
+    tidebinder_bolted(&mut state, P0, tidebinder);
+    assert!(tidebinder_ballista_can_grow(&state, ballista));
+    tidebinder_ballista_grows(&mut state, ballista);
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
+    assert_eq!(tidebinder_links(&state, ballista), links);
+}
+
+/// Control for #1214 (holds with and without it): a second Tidebinder's
+/// duration is its own. While the first is phased out, and once it is back,
+/// the second still binds Ballista, by its link as recorded.
+#[test]
+fn tidebinder_second_suppressor_holds_while_the_first_phases() {
+    let (mut state, ballista, [first, second]) = tidebinder_two_bind_ballista();
+    let link = tidebinder_links(&state, ballista)[1];
+    assert_eq!(link.0, tidebinder_incarnation(&state, second));
+
+    phase_out_with_gates(&mut state, P0, first);
+    assert!(
+        !tidebinder_ballista_can_grow(&state, ballista),
+        "the second Tidebinder still binds Ballista"
+    );
+    assert_eq!(tidebinder_links(&state, ballista).last(), Some(&link));
+
+    to_main_of(&mut state, P1);
+    assert!(state.players[1].battlefield.contains(&first));
+    assert_eq!(state.objects.get(second).zone, Zone::Battlefield);
+    assert!(!tidebinder_ballista_can_grow(&state, ballista));
+    assert_eq!(tidebinder_links(&state, ballista).last(), Some(&link));
+}
+
+/// #1214: of two Tidebinders that bound Ballista, the first phases out and
+/// in, then the second dies. Only the second still bound Ballista, so
+/// Ballista is free: the first's link, and only that one, was retired when
+/// it phased out.
+#[test]
+fn tidebinder_first_link_stays_ended_once_the_second_leaves() {
+    let (mut state, ballista, [first, second]) = tidebinder_two_bind_ballista();
+    let link = tidebinder_links(&state, ballista)[1];
+    phase_out_with_gates(&mut state, P0, first);
+    to_main_of(&mut state, P1);
+    assert!(state.players[1].battlefield.contains(&first));
+
+    tidebinder_bolted(&mut state, P0, second);
+    // Before #1214 the first Tidebinder, back on the battlefield, bound
+    // Ballista again here.
+    assert!(
+        tidebinder_ballista_can_grow(&state, ballista),
+        "the first Tidebinder's duration ended when it phased out"
+    );
+    tidebinder_ballista_grows(&mut state, ballista);
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
+    assert_eq!(tidebinder_links(&state, ballista), vec![link]);
 }
