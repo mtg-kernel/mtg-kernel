@@ -41904,6 +41904,99 @@ fn flat_v9_round19ab_eternal_reconfiguring_the_receiver_keeps_the_earlier_borrow
 }
 
 #[test]
+fn flat_v9_round19ac_eternal_aegis_record_for_the_full_size_golem() {
+    aegis_exile_evidence_v1("Boulderbranch Golem");
+}
+
+#[test]
+fn flat_v9_round19ac_eternal_aegis_record_for_a_different_printing() {
+    aegis_exile_evidence_v1("Myr Enforcer");
+}
+
+/// Move the Equipment after capture. Comparing the donor's own prototype
+/// to its borrowed form now needs the earlier exile, even for equal names.
+fn aegis_exile_evidence_v1(printing: &str) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let other = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let (aegis, card) = aegis_before_equip_v1(&mut game, printing);
+    move_aegis_v1(&mut game, aegis, host);
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    let receiver = golem_recipient_v1(&copied, host, false);
+    let exiled = live_link_v1(&copied, card);
+    let definition = copied.objects.get(card).card_def;
+    assert_eq!(copied.objects.get(receiver).card_def, definition);
+    move_aegis_v1(&mut copied, aegis, other);
+    let index = copied
+        .engine
+        .linked_exile_records
+        .iter()
+        .position(|r| r.exiled == card && r.exiled_zone_change_count == exiled.zone_change_count)
+        .unwrap();
+    let saved = copied.engine.linked_exile_records[index];
+    assert_eq!(saved.source.source, aegis);
+    assert_eq!(saved.source.owner, actor);
+    assert_eq!(saved.exiled_owner, actor.opponent());
+    assert_eq!(saved.exiled_card_def, definition);
+    let elves = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+    let mut wrong = Vec::new();
+    verdict_v1(&mut wrong, "equipped elsewhere", &copied, false);
+    let mut challenge = |label, record| {
+        assert_ne!(record, saved);
+        copied.engine.linked_exile_records[index] = record;
+        verdict_v1(&mut wrong, label, &copied, true);
+        copied.engine.linked_exile_records[index] = saved;
+        verdict_v1(&mut wrong, &format!("{label} restored"), &copied, false);
+    };
+    let mut changed = saved;
+    changed.exiled_owner = actor;
+    challenge("card owner", changed);
+    changed = saved;
+    changed.exiled_card_def = elves;
+    challenge("card printing", changed);
+    changed = saved;
+    changed.source.owner = actor.opponent();
+    challenge("source owner", changed);
+    changed = saved;
+    changed.source.zone = Zone::Hand;
+    challenge("source zone", changed);
+    changed = saved;
+    changed.source.card_def = elves;
+    challenge("source printing", changed);
+    finished_relabeled_verdict_v1(&mut wrong, "moved", actor, &Ok(copied.clone()));
+
+    disenchant_aegis_v1(&mut copied, actor, aegis);
+    assert_eq!(copied.objects.get(card).zone, Zone::Battlefield);
+    verdict_v1(&mut wrong, "returned", &copied, false);
+    let history = &copied.engine.event_history;
+    let left = history
+        .iter()
+        .rposition(|row| {
+            matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Exile, to: Zone::Battlefield, ..
+        } if *object == card)
+        })
+        .unwrap();
+    // Only Fiend, Sculler and Journey write this receipt. No such source
+    // ever had this Aegis incarnation. The card and move are otherwise real.
+    let receipt = CommittedEvent::LinkedExileDepartureV1 {
+        exiled,
+        owner: saved.exiled_owner,
+        card_def: definition,
+        move_history_index: left as u64,
+    };
+    let at = history.len();
+    let mut forged =
+        with_history_row_inserted_v1(&copied, at, serde_json::to_value(receipt).unwrap());
+    verdict_v1(&mut wrong, "foreign link", &forged, true);
+    forged.engine.event_history.remove(at);
+    verdict_v1(&mut wrong, "link restored", &forged, false);
+    finished_relabeled_verdict_v1(&mut wrong, "returned", actor, &Ok(forged));
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn flat_v9_round19z_eternal_aegis_hides_a_prototype_of_the_same_printing() {
     checked_aegis_targets_v1("Boulderbranch Golem", false, false);
 }
