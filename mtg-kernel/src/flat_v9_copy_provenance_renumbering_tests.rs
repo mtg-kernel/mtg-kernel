@@ -38159,6 +38159,77 @@ fn flat_v9_round19q_eternal_saved_token_above_two_distinct_aegises() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The receiver captured a physical Golem before either temporary copy.
+#[test]
+fn flat_v9_round19r_eternal_physical_capture_checks_the_form_below_saheeli() {
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    let mut base = ready_v1(actor);
+    let host = r12a_golem_v1(&mut base, actor, true);
+    let received = reanimated_v1(&base, actor, host).expect("copy the prototyped Golem");
+    golem_recipient_v1(&received, host, true);
+    let link = live_link_v1(&received, host);
+    let original = received.objects.get(host).card_def;
+    for below in [false, true] {
+        let mut game = received.clone();
+        let model = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+        if !below {
+            cover_with_model_v1(&mut game, actor, host, model);
+        }
+        equip_borrowed_v1(&mut game, actor, host, "Myr Enforcer");
+        let borrowed = game.objects.get(host).card_def;
+        if below {
+            cover_with_model_v1(&mut game, actor, host, model);
+        }
+        assert_eq!(
+            crate::standard_cards_v1::aegis_copy_on_top(&game, link),
+            !below
+        );
+        let (saved, wrong_def) = if below {
+            (borrowed, original)
+        } else {
+            (original, borrowed)
+        };
+        let label = format!("R19r Aegis below={below}");
+        check_saved_form_v1(&mut wrong, &label, &game, host, saved, wrong_def);
+        let mut changed = game.clone();
+        let previous = |state: &mut GameState, mods| {
+            let row = state
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .c8b
+                .saheeli_copies
+                .iter_mut()
+                .find(|row| row.host == link)
+                .unwrap();
+            std::mem::replace(&mut row.prev_mods, mods)
+        };
+        let mods = previous(
+            &mut changed,
+            Some(crate::eternal_cube_c8b_v1::C8bCopyModsV1 {
+                added_vigilance: true,
+                ..Default::default()
+            }),
+        );
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} altered original modifiers"),
+            &changed,
+            true,
+        );
+        let _ = previous(&mut changed, mods);
+        assert_eq!(changed, game);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} modifiers restored"),
+            &changed,
+            false,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn flat_v9_round19m_eternal_saheeli_renewed_above_aegis_on_paid_golem() {
     renewed_saheeli_v1(true);
