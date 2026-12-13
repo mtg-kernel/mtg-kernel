@@ -6299,13 +6299,43 @@ fn phase_possible_at_loss_v1(state: &GameState, link: ObjectLinkV4, at: usize) -
         {
             continue;
         }
-        if history
+        if let Some((cast, receipt)) = history
             .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .any(|(_, row)| {
-                matches!(row, CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.stack_item_id == *targeting_stack_item)
+            .find_map(|(cast, row)| match row {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *targeting_stack_item =>
+                {
+                    Some((cast, receipt))
+                }
+                _ => None,
             })
         {
+            // Vision Charm can phase out an artifact. The final target
+            // must precede this cast's departure, itself before the loss.
+            let Some(spell) = state.objects.try_get(receipt.spell) else {
+                continue;
+            };
+            if !card_id_by_name("Vision Charm").is_some_and(|charm| {
+                crate::cast_identity_v1::checked_printing(state, cast, receipt, spell.owner)
+                    == Ok(Some(charm))
+            }) {
+                continue;
+            }
+            let Some(left) = (cast + 1..at).find(|&j| {
+                matches!(history[j], CommittedEvent::ZoneChange {
+                    object, from: Zone::Stack, ..
+                } if object == receipt.spell)
+            }) else {
+                continue;
+            };
+            if i < left
+                && zone_and_zcc_before(state, receipt.spell, left)
+                    == Some((Zone::Stack, receipt.stack_zone_change_count))
+                && last_target_before_v1(state, *targeting_stack_item, left)
+                    == Some((link.object, link.zone_change_count))
+            {
+                return true;
+            }
             continue;
         }
         // Talon Gates targets when its entry trigger joins the stack.
@@ -6421,6 +6451,10 @@ fn bloodletter_aura_at_v1(
         };
         let enchanted = bloodletter_enchanted_v1(state, host, source, at);
         if enchanted == Some(false) {
+            continue;
+        }
+        if phase_possible_at_loss_v1(state, source, at) {
+            uncertain = true;
             continue;
         }
         // Moon checks the source for Tidebinder suppression. Scream
@@ -6743,6 +6777,13 @@ fn dress_down_at_loss_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Op
             continue;
         }
         uncertain = true;
+        let source = ObjectLinkV4 {
+            object,
+            zone_change_count: generation,
+        };
+        if phase_possible_at_loss_v1(state, source, at) {
+            continue;
+        }
         if crate::standard_cards_v1::had_card_def_matching(
             state,
             object,
