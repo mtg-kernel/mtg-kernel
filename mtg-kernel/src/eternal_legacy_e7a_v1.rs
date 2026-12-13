@@ -1945,6 +1945,7 @@ fn become_copy_keeping(
     live.name = CARD_DEFS[copied as usize].object_name.into();
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
+    live.v4.ward_generic = base.ward_generic;
     live.v4.face_index = face;
     crate::standard_cards_v1::note_copied_definitions(
         state,
@@ -1999,6 +2000,7 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_color_mask = form.color_mask;
     live.v4.effective_subtype_ids = form.subtype_ids;
     live.v4.face_index = form.face_index;
+    live.v4.ward_generic = crate::standard_cards_v1::copy_ward_generic(form.card_def);
 }
 
 /// Move the existing copy above any newer Aegis or Saheeli copies.

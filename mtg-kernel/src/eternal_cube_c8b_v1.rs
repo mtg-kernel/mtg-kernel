@@ -1239,6 +1239,7 @@ fn end_saheeli_copy(state: &mut GameState, saved: C8bTempCopyV1) {
             obj.v4.effective_color_mask = form.color_mask;
             obj.v4.effective_subtype_ids = form.subtype_ids;
             obj.v4.face_index = form.face_index;
+            obj.v4.ward_generic = crate::standard_cards_v1::copy_ward_generic(form.card_def);
         }
     }
     // No Saheeli copy is left on this creature for its Aegis copies to be
@@ -1719,6 +1720,8 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
         values.face_index,
         mods,
     );
+    state.objects.get_mut(target_artifact).v4.ward_generic =
+        crate::standard_cards_v1::copy_ward_generic(values.card_def);
     crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     if values.prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, target_artifact);
