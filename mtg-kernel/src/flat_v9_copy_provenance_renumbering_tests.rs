@@ -44456,12 +44456,21 @@ fn exile_above_empty_aegis_v1(
     card: ObjectId,
     ballista: ObjectId,
     below: Option<ObjectId>,
+    actor: PlayerId,
 ) {
-    let actor = PlayerId::P0;
+    if game.priority_player != actor {
+        act_v1(game, Action::Pass);
+    }
     let swords = put(game, actor, "Swords to Plowshares", Zone::Hand);
     let start = game.engine.event_history.len();
     add_mana_v1(game, actor, &[(ManaColor::W, 1)]);
     cast_v1(game, swords, &[Target::Object(card)]);
+    if actor != PlayerId::P0 {
+        assert!(
+            matches!(next_v1(game), Decision::CastSpellOrPass { player, .. } if player == actor)
+        );
+        act_v1(game, Action::Pass);
+    }
     activate_v1(game, ballista, 1, &[Target::Object(card)]);
     assert!(matches!(next_v1(game), Decision::CastSpellOrPass { .. }));
     assert_eq!(game.stack.len(), 2 + usize::from(below.is_some()));
@@ -44578,7 +44587,7 @@ fn shock_below_stoneforge_v1(real: bool) {
         assert_relabeled_game_holds_v1("R19ay after removal", actor, &copied);
     } else {
         assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
-        exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock));
+        exile_above_empty_aegis_v1(&mut game, card, ballista, Some(shock), actor);
         empty_aegis_capture_v1(&mut game, host, model, aegis, card);
     }
 }
@@ -44591,6 +44600,79 @@ fn flat_v9_round19ay_eternal_a_waiting_shock_cannot_defer_the_aegis_aim() {
 #[test]
 fn flat_v9_round19ay_eternal_aegis_can_choose_the_golem_above_a_waiting_shock() {
     shock_below_stoneforge_v1(true);
+}
+
+/// An unrelated channel returns the Aegis. The first spell announced
+/// after that return cannot have used the Binding to pay its costs.
+fn channel_before_swords_v1(destroy: bool) {
+    let actor = PlayerId::P0;
+    let other = actor.opponent();
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let model = r12a_golem_v1(&mut game, actor, false);
+    let ballista = ballista_for_response_v1(&mut game);
+    let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Battlefield);
+    r21k_first_main_v1(&mut game, other);
+    let binding = put(&mut game, other, "Leyline Binding", Zone::Hand);
+    add_mana_v1(&mut game, other, &[(ManaColor::W, 1), (ManaColor::C, 5)]);
+    cast_v1(&mut game, binding, &[]);
+    settle_choosing_v1(&mut game, Some(aegis));
+    assert_eq!(game.objects.get(aegis).zone, Zone::Exile);
+    r21k_first_main_v1(&mut game, actor);
+    let card = put(&mut game, other, "Boulderbranch Golem", Zone::Battlefield);
+    let (name, color, generic, destination, caster) = if destroy {
+        (
+            "Boseiju, Who Endures",
+            ManaColor::G,
+            1,
+            Zone::Graveyard,
+            other,
+        )
+    } else {
+        ("Otawara, Soaring City", ManaColor::U, 3, Zone::Hand, actor)
+    };
+    let start = game.engine.event_history.len();
+    let channel = put(&mut game, actor, name, Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(color, 1), (ManaColor::C, generic)]);
+    activate_v1(&mut game, channel, 0, &[Target::Object(binding)]);
+    let declined = std::cell::Cell::new(false);
+    run_until_v1(&mut game, idle_v1, |_, d| match d {
+        Decision::ChooseTargets {
+            spell,
+            can_finish: true,
+            ..
+        } if *spell == aegis => {
+            assert!(!declined.replace(true));
+            Some(Action::FinishEffectSelection)
+        }
+        _ => None,
+    });
+    assert!(declined.get());
+    let history = &game.engine.event_history[start..];
+    assert!(!history.iter().any(
+        |row| matches!(row, CommittedEvent::Sacrificed { object, .. }
+        if *object == binding)
+    ));
+    let mut rows = history.iter();
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, from: Zone::Battlefield, to, controller_before
+    } if *object == binding && *controller_before == other && *to == destination)));
+    assert!(rows.any(|row| matches!(row, CommittedEvent::ZoneChange {
+        object, from: Zone::Exile, to: Zone::Battlefield, ..
+    } if *object == aegis)));
+    assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+    exile_above_empty_aegis_v1(&mut game, card, ballista, None, caster);
+    empty_aegis_capture_v1(&mut game, host, model, aegis, card);
+}
+
+#[test]
+fn flat_v9_round19az_eternal_returning_an_opposing_binding_cannot_pay_for_swords() {
+    channel_before_swords_v1(false);
+}
+
+#[test]
+fn flat_v9_round19az_eternal_a_destroyed_binding_has_no_sacrifice_payment() {
+    channel_before_swords_v1(true);
 }
 
 #[derive(Clone, Copy)]
