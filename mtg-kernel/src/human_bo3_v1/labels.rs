@@ -600,14 +600,40 @@ fn shockland_entry_life_fee(
 
 /// #1223: the basic land types of Multiversal Passage's as-enters menu ("As
 /// this land enters, choose a basic land type."), in the order the eternal
-/// C2a entry hook offers them.
-const PASSAGE_BASIC_LAND_TYPES: [(card_def::Subtype, &str); 5] = [
-    (card_def::Subtype::Plains, "Plains"),
-    (card_def::Subtype::Island, "Island"),
-    (card_def::Subtype::Swamp, "Swamp"),
-    (card_def::Subtype::Mountain, "Mountain"),
-    (card_def::Subtype::Forest, "Forest"),
+/// C2a entry hook offers them, each with the color of the mana its
+/// intrinsic ability adds (305.6).
+const PASSAGE_BASIC_LAND_TYPES: [(card_def::Subtype, &str, ManaColor); 5] = [
+    (card_def::Subtype::Plains, "Plains", ManaColor::W),
+    (card_def::Subtype::Island, "Island", ManaColor::U),
+    (card_def::Subtype::Swamp, "Swamp", ManaColor::B),
+    (card_def::Subtype::Mountain, "Mountain", ManaColor::R),
+    (card_def::Subtype::Forest, "Forest", ManaColor::G),
 ];
+
+/// #1223: the human's visible Multiversal Passage: `source` is that exact
+/// battlefield incarnation, under the human's control.
+fn passage_card<'a>(
+    source: &CardStableRefV1,
+    observation: &LabelInput<'a>,
+    human: PlayerSeatV1,
+) -> Option<&'a crate::rl::CardPublicV2> {
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || def.name != crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+        || source.zone != Zone::Battlefield
+        || source.controller != human
+    {
+        return None;
+    }
+    let projection: &'a crate::rl::PublicObservationProjectionV5 = observation.projection;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    projection.surface.battlefield[seat]
+        .iter()
+        .find(|card| card.stable == *source)
+}
 
 /// #1223: the human's visible Multiversal Passage whose as-enters menus the
 /// eternal C2a entry hook issues with its controller choosing: first one
@@ -620,22 +646,8 @@ fn passage_entry_card<'a>(
     observation: &LabelInput<'a>,
     human: PlayerSeatV1,
 ) -> Option<&'a crate::rl::CardPublicV2> {
-    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
-    if !cfg!(feature = "eternal-fixtures")
-        || def.name != crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
-    {
-        return None;
-    }
-    let projection: &'a crate::rl::PublicObservationProjectionV5 = observation.projection;
-    let surface = &projection.surface;
-    let context = &surface.engine_context;
-    let seat = match human {
-        PlayerSeatV1::P0 => 0,
-        PlayerSeatV1::P1 => 1,
-    };
-    if source.zone != Zone::Battlefield
-        || source.controller != human
-        || context.pending_cast.is_some()
+    let context = &observation.projection.surface.engine_context;
+    if context.pending_cast.is_some()
         || context.pending_activation.is_some()
         || context.pending_discard.is_some()
         || context.pending_optional_cost.is_some()
@@ -645,9 +657,35 @@ fn passage_entry_card<'a>(
     {
         return None;
     }
-    surface.battlefield[seat]
-        .iter()
-        .find(|card| card.stable == *source)
+    passage_card(source, observation, human)
+}
+
+/// #1223: the mana an engine-issued mana row of the human's Multiversal
+/// Passage adds, when it is the intrinsic "{T}: Add [mana]." of a basic land
+/// type the untapped visible incarnation has (305.6): its chosen type, or
+/// one an effect such as Urborg, Tomb of Yawgmoth or Yavimaya, Cradle of
+/// Growth adds. `None` for any other color (the any-color ability Alpine
+/// Moon gives a land whose types it removed, or a replaced output) and for a
+/// row with a cost target.
+fn passage_land_type_mana(
+    source: &CardStableRefV1,
+    mana_choice: Option<ManaColor>,
+    cost_target: Option<&CardStableRefV1>,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<ManaColor> {
+    let choice = mana_choice?;
+    let card = passage_card(source, observation, human)?;
+    (cost_target.is_none()
+        && !card.tapped
+        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _, adds)| {
+            *adds == choice
+                && card
+                    .characteristics
+                    .effective_subtype_ids
+                    .contains(&subtype.stable_id())
+        }))
+    .then_some(choice)
 }
 
 /// #1223: Multiversal Passage's life fee, offered only after its type
@@ -670,7 +708,7 @@ fn passage_entry_life_fee(
     };
     (option_count == 2
         && observation.projection.surface.life_totals[seat] >= fee
-        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _)| {
+        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _, _)| {
             card.characteristics
                 .effective_subtype_ids
                 .contains(&subtype.stable_id())
@@ -2842,6 +2880,19 @@ fn label_common(
                     handles.name(source)?
                 ));
             }
+            if let Some(choice) = passage_land_type_mana(
+                source,
+                *mana_choice,
+                cost_target.as_ref(),
+                observation,
+                human,
+            ) {
+                return Ok(format!(
+                    "Tap {}: add 1 {{{}}}",
+                    handles.name(source)?,
+                    color(choice)
+                ));
+            }
             let choice = mana_choice
                 .or_else(|| {
                     (def.mana_ability_choices.len() == 1).then(|| def.mana_ability_choices[0])
@@ -3145,7 +3196,7 @@ fn label_common(
             if usize::from(*option_count) == PASSAGE_BASIC_LAND_TYPES.len()
                 && passage_entry_card(source, observation, human).is_some()
             {
-                let (_, land_type) = PASSAGE_BASIC_LAND_TYPES
+                let (_, land_type, _) = PASSAGE_BASIC_LAND_TYPES
                     .get(usize::from(*option_index))
                     .ok_or(Error::UnsupportedPrompt)?;
                 return Ok(format!(
