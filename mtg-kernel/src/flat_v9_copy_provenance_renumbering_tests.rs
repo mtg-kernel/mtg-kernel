@@ -7027,16 +7027,16 @@ fn madness_reanimate_imp_v1(
 }
 
 /// Rulings 1053-1062: `actor` casts Assimilation Aegis, which exiles the
-/// opponent's `elves`, and equips it to `imp`, which becomes a copy of the
-/// Elves (the supported route of `standard_magezero_family_ef_v1.rs`,
+/// opponent's creature, and equips it to the host, which copies the
+/// creature (the supported route of `standard_magezero_family_ef_v1.rs`,
 /// writer `standard_cards_v1::apply_aegis_copy`). The play runs to idle
 /// under `catch_unwind`, so a driver halt after the layer leaves the state
 /// as it stood. Returns how the play ended.
 fn madness_aegis_layer_v1(
     game: &mut GameState,
     actor: PlayerId,
-    imp: ObjectId,
-    elves: ObjectId,
+    host: ObjectId,
+    borrowed: ObjectId,
 ) -> String {
     let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let aegis = put(game, actor, "Assimilation Aegis", Zone::Hand);
@@ -7044,24 +7044,24 @@ fn madness_aegis_layer_v1(
         cast_v1(game, aegis, &[]);
         run_until_v1(game, idle_v1, |_, decision| match decision {
             Decision::ChooseTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(elves)) =>
+                if legal_targets.contains(&Target::Object(borrowed)) =>
             {
-                Some(Action::ChooseTarget(Target::Object(elves)))
+                Some(Action::ChooseTarget(Target::Object(borrowed)))
             }
             Decision::ChooseEffectTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(elves)) =>
+                if legal_targets.contains(&Target::Object(borrowed)) =>
             {
-                Some(Action::ChooseEffectTarget(Target::Object(elves)))
+                Some(Action::ChooseEffectTarget(Target::Object(borrowed)))
             }
             _ => None,
         });
         assert_eq!(
-            game.objects.get(elves).zone,
+            game.objects.get(borrowed).zone,
             Zone::Exile,
-            "Assimilation Aegis exiled the opponent's Elves"
+            "Assimilation Aegis exiled the opponent's creature"
         );
         add_mana_v1(game, actor, &[(ManaColor::W, 2)]);
-        activate_v1(game, aegis, 0, &[Target::Object(imp)]);
+        activate_v1(game, aegis, 0, &[Target::Object(host)]);
         settle_choosing_v1(game, None);
     }));
     match played {
@@ -9010,13 +9010,23 @@ fn flat_v9_round9_eternal_reflection_insect() {
 /// Give a permanent a new definition after its relevant action. The host
 /// stays on the battlefield at the same generation throughout the equip.
 fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let original = game.objects.get(host).card_def;
+    equip_borrowed_v1(game, actor, host, "Llanowar Elves");
+    assert_ne!(original, game.objects.get(host).card_def);
+}
+
+fn equip_borrowed_v1(
+    game: &mut GameState,
+    actor: PlayerId,
+    host: ObjectId,
+    name: &str,
+) -> ObjectId {
     let link = live_link_v1(game, host);
     let original = game.objects.get(host).card_def;
-    let elves = put(game, actor.opponent(), "Llanowar Elves", Zone::Battlefield);
-    let borrowed = game.objects.get(elves).card_def;
-    assert_ne!(original, borrowed);
+    let other = put(game, actor.opponent(), name, Zone::Battlefield);
+    let borrowed = game.objects.get(other).card_def;
     assert_eq!(
-        madness_aegis_layer_v1(game, actor, host, elves),
+        madness_aegis_layer_v1(game, actor, host, other),
         "played to idle"
     );
     assert_eq!(live_link_v1(game, host), link);
@@ -9028,6 +9038,16 @@ fn r10_aegis_after_action_v1(game: &mut GameState, actor: PlayerId, host: Object
         link.zone_change_count,
         original
     ));
+    let aegis = game
+        .objects
+        .get(other)
+        .v4
+        .exiled_by
+        .expect("Aegis kept the exiled card");
+    assert_eq!(live_link_v1(game, aegis.object), aegis);
+    assert_eq!(game.objects.get(aegis.object).name, "Assimilation Aegis");
+    assert_eq!(game.objects.get(aegis.object).v4.attached_to, Some(link));
+    aegis.object
 }
 
 #[test]
@@ -9181,9 +9201,20 @@ fn flat_v9_round15e_eternal_vaultborn_token_wearing_aegis() {
 }
 
 /// The receiver observed the artifact token before either overlay. Validate
-/// that observation independently of which layer an expiring effect restores.
+/// its original definition after the last of those effects expires.
 #[test]
 fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
+    captured_before_aegis_and_saheeli_v1(false);
+}
+
+/// A distinct creature stays visible until cleanup. Restoring the earlier
+/// Tyrant prematurely would go unnoticed if Saheeli also copied a Tyrant.
+#[test]
+fn flat_v9_round19b_eternal_vaultborn_keeps_later_model_until_cleanup() {
+    captured_before_aegis_and_saheeli_v1(true);
+}
+
+fn captured_before_aegis_and_saheeli_v1(distinct_model: bool) {
     let actor = PlayerId::P0;
     let (mut game, token) = vaultborn_token_v1(actor, actor);
     let host = live_link_v1(&game, token);
@@ -9197,15 +9228,10 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
     let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
     assert_eq!(game.objects.get(receiver).card_def, original);
     let before = game.engine.event_history.len();
-    r10_aegis_after_action_v1(&mut game, actor, token);
+    // Saheeli needs an artifact even when the Aegis hides the token's grant.
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Myr Enforcer");
     let borrowed = game.objects.get(token).card_def;
-    let aegis = game.players[actor.index()]
-        .battlefield
-        .iter()
-        .copied()
-        .find(|&id| game.objects.get(id).name == "Assimilation Aegis")
-        .unwrap();
-    assert_eq!(game.objects.get(aegis).v4.attached_to, Some(host));
+    assert_ne!(original, borrowed);
     let exile = game.engine.event_history[before..]
         .iter()
         .position(|row| {
@@ -9214,7 +9240,7 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
                 if game.objects.get(*object).card_def == borrowed
             )
         })
-        .expect("Aegis exiled Elves")
+        .expect("Aegis exiled Myr Enforcer")
         + before;
 
     let spell = put(&mut game, actor, "Reanimate", Zone::Hand);
@@ -9222,6 +9248,14 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
     cast_v1(&mut game, spell, &[Target::Object(tyrant)]);
     settle_choosing_v1(&mut game, None);
     assert_eq!(game.objects.get(tyrant).zone, Zone::Battlefield);
+    let model = if distinct_model {
+        put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
+    } else {
+        tyrant
+    };
+    let applied = game.objects.get(model).card_def;
+    assert_eq!(applied != original, distinct_model);
+    assert_ne!(borrowed, applied);
     let saheeli = put(&mut game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
     add_mana_v1(
         &mut game,
@@ -9230,7 +9264,9 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
     );
     cast_v1(&mut game, saheeli, &[]);
     settle_choosing_v1(&mut game, None);
-    saheeli_copy_v1(&mut game, saheeli, token, tyrant);
+    saheeli_copy_v1(&mut game, saheeli, token, model);
+    assert!(crate::standard_cards_v1::active_aegis_copy(&game, token));
+    assert_eq!(game.objects.get(token).card_def, applied);
     let saved = |s: &GameState| {
         s.eternal_v1
             .as_ref()
@@ -9249,34 +9285,40 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
         settle_choosing_v1(state, None);
         assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
         assert!(!crate::standard_cards_v1::active_aegis_copy(state, token));
-        assert!(saved(state).is_some());
+        assert_eq!(saved(state), Some(original));
+        assert_eq!(state.objects.get(token).card_def, applied);
         Ok(())
     });
     let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|s| {
         continued_v1(s, |state| {
-            let turn = state.turn;
+            assert_eq!(state.active_player, actor);
             run_until_v1(
                 state,
-                |s, d| s.turn > turn && s.step == Step::Main1 && idle_v1(s, d),
+                |s, d| {
+                    s.active_player == actor.opponent() && s.step == Step::Main1 && idle_v1(s, d)
+                },
                 |_, _| None,
             );
             assert_eq!(saved(state), None);
+            assert_eq!(state.objects.get(token).card_def, original);
             Ok(())
         })
     });
     let mut wrong = Vec::new();
     let covered = Ok(game);
-    for (label, result) in [
-        ("R18h covered", &covered),
-        ("R18h Aegis removed", &removed),
-        ("R18h cleaned", &cleaned),
+    let round = if distinct_model { "R19b" } else { "R18h" };
+    for (stage, result) in [
+        ("covered", &covered),
+        ("Aegis removed", &removed),
+        ("cleaned", &cleaned),
     ] {
+        let label = &format!("{round} {stage}");
         finished_verdicts_v1(
             &mut wrong,
             label,
             result,
             &[
-                ("creation says Elves", &|s| {
+                ("creation says Myr Enforcer", &|s| {
                     with_receipt_part_field_v1(s, token, ("values", "card_def"), borrowed.into())
                 }),
                 ("producer in hand", &|s| {
@@ -9293,9 +9335,8 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
         let Ok(state) = result else { continue };
         assert_eq!(live_link_v1(state, token), host);
         assert_eq!(state.objects.get(receiver).card_def, original);
-        // If the writer retains or restores the borrowed layer, it owes
-        // the actual exile. A writer that unwinds it need not retain it.
-        if saved(state).unwrap_or(state.objects.get(token).card_def) == borrowed {
+        if crate::standard_cards_v1::active_aegis_copy(state, token) {
+            assert_eq!(saved(state), Some(borrowed));
             let missing = r9_unrelated_row_v1(state, exile);
             verdict_v1(
                 &mut wrong,
@@ -9306,7 +9347,41 @@ fn flat_v9_round18h_eternal_vaultborn_captured_before_aegis_and_saheeli() {
             let row = serde_json::to_value(state.engine.event_history.get(exile).unwrap()).unwrap();
             let restored = with_history_row_v1(&missing, exile, |x| *x = row);
             verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            continue;
         }
+        // Once that Aegis is gone, its borrow is neither a saved lower
+        // layer nor the result of cleanup. Only change the definition.
+        let set_underlying = |s: &mut GameState, def| {
+            if let Some(saved) = s
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .c8b
+                .saheeli_copies
+                .iter_mut()
+                .find(|row| row.host == host)
+            {
+                saved.card_def = def;
+            } else {
+                s.objects.get_mut(token).card_def = def;
+            }
+        };
+        let mut changed = state.clone();
+        set_underlying(&mut changed, borrowed);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} expired borrow"),
+            &changed,
+            true,
+        );
+        set_underlying(&mut changed, original);
+        assert_eq!(changed, *state);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} underlying restored"),
+            &changed,
+            false,
+        );
     }
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
@@ -33316,6 +33391,477 @@ fn golem_recipient_v1(base: &GameState, first: ObjectId, prototype: bool) -> Obj
             }
         })
         .expect("the Metamorph receipt")
+}
+
+#[test]
+fn flat_v9_round19k_eternal_physical_golem_under_aegis_and_saheeli() {
+    golem_beneath_layers_v1(false);
+}
+
+#[test]
+fn flat_v9_round19k_eternal_paid_golem_under_aegis_and_saheeli() {
+    golem_beneath_layers_v1(true);
+}
+
+fn cover_with_model_v1(game: &mut GameState, actor: PlayerId, host: ObjectId, model: ObjectId) {
+    let saheeli = put(game, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    add_mana_v1(
+        game,
+        actor,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(game, saheeli, &[]);
+    settle_choosing_v1(game, None);
+    saheeli_copy_v1(game, saheeli, host, model);
+}
+
+fn disenchant_aegis_v1(game: &mut GameState, actor: PlayerId, aegis: ObjectId) {
+    let spell = put(game, actor, "Disenchant", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+    cast_v1(game, spell, &[Target::Object(aegis)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(game.objects.get(aegis).zone, Zone::Graveyard);
+}
+
+fn check_golem_mark_v1(
+    wrong: &mut Vec<String>,
+    label: &str,
+    game: &GameState,
+    host: crate::state::ObjectLinkV4,
+    prototype: bool,
+    covered: bool,
+) {
+    let actor = PlayerId::P0;
+    assert_eq!(live_link_v1(game, host.object), host);
+    let et = game.eternal_v1.as_ref().unwrap();
+    assert_eq!(
+        et.c8b.saheeli_copies.iter().any(|s| s.host == host),
+        covered
+    );
+    assert_eq!(
+        et.pf2c.saheeli_prev_prototyped.contains(&host),
+        covered && prototype
+    );
+    assert_eq!(
+        et.pf2c.prototyped_permanents.contains(&host),
+        !covered && prototype
+    );
+    verdict_v1(wrong, label, game, false);
+    let mut altered = game.clone();
+    let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+    let markers = if covered {
+        &mut pf.saheeli_prev_prototyped
+    } else {
+        &mut pf.prototyped_permanents
+    };
+    let original = markers.clone();
+    if prototype {
+        markers.retain(|&link| link != host);
+    } else {
+        markers.push(host);
+    }
+    verdict_v1(wrong, &format!("{label} reversed"), &altered, true);
+    let pf = &mut altered.eternal_v1.as_mut().unwrap().pf2c;
+    if covered {
+        pf.saheeli_prev_prototyped = original;
+    } else {
+        pf.prototyped_permanents = original;
+    }
+    assert_eq!(altered, *game);
+    verdict_v1(wrong, &format!("{label} restored"), &altered, false);
+    b21_verdict_v1(wrong, label, || {
+        assert_relabeled_game_holds_v1(label, actor, game)
+    });
+}
+
+fn golem_beneath_layers_v1(paid: bool) {
+    let visible = |game: &GameState, object| {
+        crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value(game, object).is_some()
+    };
+    let actor = PlayerId::P0;
+    let mut wrong = Vec::new();
+    for prototype in [false, true] {
+        let (initial, donor) = if paid {
+            let (copy, _, first, _) = r12a_golem_copies_v1(actor, prototype);
+            (copy.expect("copy the paid Golem token"), first)
+        } else {
+            let mut base = ready_v1(actor);
+            let donor = r12a_golem_v1(&mut base, actor, prototype);
+            (
+                reanimated_v1(&base, actor, donor).expect("copy the physical Golem"),
+                donor,
+            )
+        };
+        golem_recipient_v1(&initial, donor, prototype);
+        let host = live_link_v1(&initial, donor);
+        let original = initial.objects.get(donor).card_def;
+        for aegis_first in [true, false] {
+            let mut both = initial.clone();
+            // The full-price model and the host have the same printing but
+            // can have different prototype status.
+            let model = put(&mut both, actor, "Boulderbranch Golem", Zone::Battlefield);
+            assert!(!visible(&both, model));
+            if !aegis_first {
+                cover_with_model_v1(&mut both, actor, donor, model);
+            }
+            let aegis = equip_borrowed_v1(&mut both, actor, donor, "Myr Enforcer");
+            let borrowed = both.objects.get(donor).card_def;
+            assert_ne!(original, borrowed);
+            if aegis_first {
+                cover_with_model_v1(&mut both, actor, donor, model);
+            }
+            let label = format!("R19k paid={paid} prototype={prototype} Aegis first={aegis_first}");
+            assert_eq!(
+                both.objects.get(donor).card_def,
+                if aegis_first { original } else { borrowed }
+            );
+            assert!(!visible(&both, donor));
+            check_golem_mark_v1(&mut wrong, &label, &both, host, prototype, true);
+
+            for early in [false, true] {
+                let mut game = both.clone();
+                if early {
+                    disenchant_aegis_v1(&mut game, actor, aegis);
+                    assert_eq!(game.objects.get(donor).card_def, original);
+                    assert!(!visible(&game, donor));
+                    check_golem_mark_v1(
+                        &mut wrong,
+                        &format!("{label} removed"),
+                        &game,
+                        host,
+                        prototype,
+                        true,
+                    );
+                }
+                let turn = game.turn;
+                run_until_v1(
+                    &mut game,
+                    |s, d| {
+                        s.turn > turn
+                            && s.active_player == actor
+                            && s.step == Step::Main1
+                            && idle_v1(s, d)
+                    },
+                    |_, _| None,
+                );
+                assert_eq!(
+                    game.objects.get(donor).card_def,
+                    if early { original } else { borrowed }
+                );
+                assert_eq!(visible(&game, donor), early && prototype);
+                check_golem_mark_v1(
+                    &mut wrong,
+                    &format!("{label} cleanup early={early}"),
+                    &game,
+                    host,
+                    prototype,
+                    false,
+                );
+                if !early {
+                    disenchant_aegis_v1(&mut game, actor, aegis);
+                    assert_eq!(game.objects.get(donor).card_def, original);
+                    assert_eq!(visible(&game, donor), prototype);
+                    check_golem_mark_v1(
+                        &mut wrong,
+                        &format!("{label} late"),
+                        &game,
+                        host,
+                        prototype,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GolemCaptureV1 {
+    Physical,
+    PaidDonor,
+    PaidCapture,
+    Saheeli,
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_physical_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::Physical);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_paid_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::PaidDonor);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_paid_capture_of_same_borrowed_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::PaidCapture);
+}
+
+#[test]
+fn flat_v9_round19l_eternal_aegis_borrows_same_saheeli_golem_printing() {
+    masked_golem_capture_v1(GolemCaptureV1::Saheeli);
+}
+
+fn paid_golem_v1(state: &mut GameState, actor: PlayerId, donor: ObjectId) -> ObjectId {
+    bestow_nantuko_v1(state, actor, donor);
+    springheart_landfall_v1(state, actor, false);
+    let receipts = token_receipts_v1(state);
+    let [(_, token, _)] = receipts.as_slice() else {
+        panic!("one paid copy expected: {receipts:?}")
+    };
+    assert_eq!(
+        state.objects.get(*token).card_def,
+        state.objects.get(donor).card_def
+    );
+    *token
+}
+
+/// The donor and the card in exile have the same printing. Only the donor
+/// is prototyped. Its own marker must survive the borrowed normal printing.
+fn masked_golem_capture_v1(route: GolemCaptureV1) {
+    use crate::eternal_pauper_pf2c_v1::prototype_battlefield_mana_value;
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let golem = r12a_golem_v1(&mut game, actor, true);
+    let host = match route {
+        GolemCaptureV1::PaidDonor => paid_golem_v1(&mut game, actor, golem),
+        GolemCaptureV1::Saheeli => {
+            let stone = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+            cover_with_model_v1(&mut game, actor, stone, golem);
+            stone
+        }
+        GolemCaptureV1::Physical | GolemCaptureV1::PaidCapture => golem,
+    };
+    let link = live_link_v1(&game, host);
+    assert_eq!(prototype_battlefield_mana_value(&game, host), Some(4));
+    let before = game.engine.event_history.len();
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    let borrowed = game.objects.get(host).card_def;
+    assert_eq!(game.objects.get(golem).card_def, borrowed);
+    let exile = game.engine.event_history[before..]
+        .iter()
+        .position(|row| {
+            matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).card_def == borrowed
+            && game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+        })
+        .expect("Aegis exiled the other Golem")
+        + before;
+    assert_eq!(prototype_battlefield_mana_value(&game, host), None);
+    assert_eq!(engine::object_mana_value(&game, host), 7);
+    let donor = if route == GolemCaptureV1::PaidCapture {
+        let token = paid_golem_v1(&mut game, actor, host);
+        assert_eq!(engine::object_mana_value(&game, token), 7);
+        token
+    } else {
+        host
+    };
+    let equipped = reanimated_v1(&game, actor, donor);
+    let removed = equipped.as_ref().map_err(Clone::clone).and_then(|g| {
+        continued_v1(g, |s| {
+            disenchant_aegis_v1(s, actor, aegis);
+            assert_eq!(prototype_battlefield_mana_value(s, host), Some(4));
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (stage, result) in [("equipped", &equipped), ("removed", &removed)] {
+        let label = format!("R19l {route:?} {stage}");
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[("missing normal Golem exile", &|s| {
+                r9_unrelated_row_v1(s, exile)
+            })],
+        );
+        if let Ok(s) = result {
+            let recipient = golem_recipient_v1(s, donor, false);
+            assert_eq!(s.objects.get(recipient).card_def, borrowed);
+            assert_eq!(engine::object_mana_value(s, recipient), 7);
+            assert!(s
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .pf2c
+                .prototyped_permanents
+                .contains(&link));
+            let row = serde_json::to_value(s.engine.event_history.get(exile).unwrap()).unwrap();
+            let restored = with_history_row_v1(&r9_unrelated_row_v1(s, exile), exile, |x| *x = row);
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+        }
+        finished_relabeled_verdict_v1(&mut wrong, &label, actor, result);
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19l_eternal_cast_metamorph_copies_the_borrowed_normal_golem() {
+    let actor = PlayerId::P0;
+    for borrow in [false, true] {
+        let mut game = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut game, actor, true);
+        let aegis =
+            borrow.then(|| equip_borrowed_v1(&mut game, actor, golem, "Boulderbranch Golem"));
+        let morph = put(&mut game, actor, "Phyrexian Metamorph", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+        cast_v1(&mut game, morph, &[]);
+        settle_choosing_v1(&mut game, Some(golem));
+        assert_eq!(game.objects.get(morph).zone, Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(morph).card_def,
+            game.objects.get(golem).card_def
+        );
+        let expected = if borrow { 7 } else { 4 };
+        assert_eq!(engine::object_mana_value(&game, morph), expected);
+        if let Some(aegis) = aegis {
+            disenchant_aegis_v1(&mut game, actor, aegis);
+            assert_eq!(engine::object_mana_value(&game, golem), 4);
+            assert_eq!(engine::object_mana_value(&game, morph), expected);
+        }
+        assert_relabeled_game_holds_v1("R19l cast Metamorph", actor, &game);
+    }
+}
+
+#[test]
+fn flat_v9_round19m_eternal_saheeli_renewed_above_aegis_on_paid_golem() {
+    renewed_saheeli_v1(true);
+}
+
+#[test]
+fn flat_v9_round19m_eternal_saheeli_renewed_above_aegis_on_vaultborn() {
+    renewed_saheeli_v1(false);
+}
+
+/// Both activations affect the same incarnation. The second saves the
+/// intervening borrow. Its raw marker and modifiers still belong to the
+/// original token, which a Metamorph copied before either activation.
+fn renewed_saheeli_v1(paid: bool) {
+    let actor = PlayerId::P0;
+    let (mut game, token) = if paid {
+        let mut base = ready_v1(actor);
+        let golem = r12a_golem_v1(&mut base, actor, true);
+        let token = paid_golem_v1(&mut base, actor, golem);
+        (base, token)
+    } else {
+        vaultborn_token_v1(actor, actor)
+    };
+    let original = game.objects.get(token).card_def;
+    let host = live_link_v1(&game, token);
+    let receiver = reanimate_metamorph_copying_v1(&mut game, actor, token);
+    assert_eq!(game.objects.get(receiver).card_def, original);
+    let row = |s: &GameState| {
+        let c8b = &s.eternal_v1.as_ref().unwrap().c8b;
+        let mut matching = c8b.saheeli_copies.iter().filter(|c| c.host == host);
+        let saved = matching.next().expect("one save on the token");
+        assert!(matching.next().is_none());
+        (saved.card_def, saved.prev_mods.clone())
+    };
+    let mut wrong = Vec::new();
+    let angler = put(&mut game, actor, "Gurmag Angler", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, token, angler);
+    let first = game.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&id| game.objects.get(id).name == "Saheeli, Sublime Artificer")
+        .unwrap();
+    let (lower, initial_mods) = row(&game);
+    assert_eq!(lower, original);
+    assert_eq!(
+        initial_mods.as_ref().is_some_and(|m| m.added_artifact),
+        !paid
+    );
+    check_golem_mark_v1(&mut wrong, "R19m first", &game, host, paid, true);
+    r9b_bolted_v1(&mut game, actor, first).expect("remove the first Saheeli at three loyalty");
+    let start = game.engine.event_history.len();
+    let aegis = equip_borrowed_v1(&mut game, actor, token, "Myr Enforcer");
+    let borrowed = game.objects.get(token).card_def;
+    let exile = start
+        + game.engine.event_history[start..]
+            .iter()
+            .position(|ev| {
+                matches!(ev, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+            })
+            .expect("the Enforcer went into exile after the first activation");
+    assert_ne!(borrowed, original);
+    assert_eq!(row(&game), (original, initial_mods.clone()));
+    let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    let renewed = continued_v1(&game, |s| {
+        cover_with_model_v1(s, actor, token, elves);
+        Ok(())
+    });
+    let renewed = renewed.expect("renew the overlay after equipping Aegis");
+    assert_eq!(row(&renewed), (borrowed, initial_mods.clone()));
+    check_golem_mark_v1(&mut wrong, "R19m renewed", &renewed, host, paid, true);
+    let applications: Vec<usize> = renewed
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return None;
+            };
+            matches!(journal.as_ref(),
+                crate::copy_entry_v1::ProvenanceV1::SaheeliApplied {
+                    host: target, ..
+                } if *target == host
+            )
+            .then_some(at)
+        })
+        .collect();
+    let [one, two] = applications.as_slice() else {
+        panic!("expected two applications, got {applications:?}")
+    };
+    assert!(*one < exile && exile < *two);
+    for (label, at) in [("missing exile", exile), ("missing renewal", *two)] {
+        let missing = r9_unrelated_row_v1(&renewed, at);
+        verdict_v1(&mut wrong, &format!("R19m {label}"), &missing, true);
+        let event = serde_json::to_value(renewed.engine.event_history.get(at).unwrap()).unwrap();
+        let restored = with_history_row_v1(&missing, at, |v| *v = event);
+        verdict_v1(
+            &mut wrong,
+            &format!("R19m {label} restored"),
+            &restored,
+            false,
+        );
+    }
+    let mut changed = renewed.clone();
+    let saved = changed
+        .eternal_v1
+        .as_mut()
+        .unwrap()
+        .c8b
+        .saheeli_copies
+        .iter_mut()
+        .find(|row| row.host == host)
+        .unwrap();
+    let modifiers = saved.prev_mods.get_or_insert_default();
+    modifiers.added_artifact = !modifiers.added_artifact;
+    verdict_v1(&mut wrong, "R19m wrong original modifiers", &changed, true);
+    let mut game = renewed;
+    disenchant_aegis_v1(&mut game, actor, aegis);
+    assert_eq!(
+        game.objects.get(token).card_def,
+        game.objects.get(elves).card_def
+    );
+    assert_eq!(row(&game), (original, initial_mods));
+    check_golem_mark_v1(&mut wrong, "R19m removed", &game, host, paid, true);
+    run_until_v1(
+        &mut game,
+        |s, d| s.active_player == actor.opponent() && s.step == Step::Main1 && idle_v1(s, d),
+        |_, _| None,
+    );
+    assert_eq!(game.objects.get(token).card_def, original);
+    assert_eq!(game.objects.get(receiver).card_def, original);
+    check_golem_mark_v1(&mut wrong, "R19m cleaned", &game, host, paid, false);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 #[test]
