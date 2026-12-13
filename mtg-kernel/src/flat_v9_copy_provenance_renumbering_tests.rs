@@ -49238,6 +49238,7 @@ enum VialOrderV1 {
     OpponentAboveShock,
     OpponentBelowStoneforge,
     OpponentAboveShow,
+    VialThenShow,
     DestroyedBelowStoneforge,
     SneakBelowStoneforge,
 }
@@ -49249,6 +49250,7 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
         VialOrderV1::BelowStoneforge
             | VialOrderV1::OpponentBelowStoneforge
             | VialOrderV1::OpponentAboveShow
+            | VialOrderV1::VialThenShow
             | VialOrderV1::DestroyedBelowStoneforge
             | VialOrderV1::SneakBelowStoneforge
     );
@@ -49263,24 +49265,29 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
         VialOrderV1::OpponentAboveShock
             | VialOrderV1::OpponentBelowStoneforge
             | VialOrderV1::OpponentAboveShow
+            | VialOrderV1::VialThenShow
     ) {
         other
     } else {
         actor
     };
+    // A Vial activation above Show can resolve without leaving a target.
+    // Then Show puts a second creature from that same hand into play.
+    let first = (order == VialOrderV1::VialThenShow)
+        .then(|| put(&mut game, other, "Llanowar Elves", Zone::Hand));
     let sneak = order == VialOrderV1::SneakBelowStoneforge;
     let delivery = if sneak {
         put(&mut game, owner, "Sneak Attack", Zone::Battlefield)
     } else {
         let vial = put(&mut game, owner, "Aether Vial", Zone::Battlefield);
-        game.objects.get_mut(vial).counters.charge = 5;
+        game.objects.get_mut(vial).counters.charge = if first.is_some() { 1 } else { 5 };
         vial
     };
     let solitude = put(&mut game, owner, "Solitude", Zone::Hand);
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
     let start = game.engine.event_history.len();
     let lower = (owner == other).then(|| {
-        if order == VialOrderV1::OpponentAboveShow {
+        if order == VialOrderV1::OpponentAboveShow || first.is_some() {
             let show = put(&mut game, actor, "Show and Tell", Zone::Hand);
             add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
             cast_v1(&mut game, show, &[]);
@@ -49375,7 +49382,12 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
         activate_v1(&mut game, delivery, 0, &[]);
     }
     run_until_v1(&mut game, idle_v1, |_, d| match d {
-        Decision::ChooseEffectTargets { source, .. } if *source == delivery => {
+        Decision::ChooseEffectTargets { source, .. } if *source == delivery => Some(
+            Action::ChooseEffectTarget(Target::Object(first.unwrap_or(solitude))),
+        ),
+        Decision::ChooseEffectTargets { source, player, .. }
+            if first.is_some() && Some(*source) == lower && *player == other =>
+        {
             Some(Action::ChooseEffectTarget(Target::Object(solitude)))
         }
         Decision::ChooseTargets { spell, .. } if *spell == solitude => {
@@ -49410,10 +49422,21 @@ fn vial_after_aegis_v1(order: VialOrderV1, chose: bool) {
             rows.any(|row| matches!(row, CommittedEvent::Tap { object } if *object == delivery))
         );
     }
+    if let Some(first) = first {
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Battlefield, controller_before, .. }
+                if *object == first && *controller_before == other
+        )));
+    }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Battlefield, .. }
             if *object == solitude
     )));
+    if first.is_some() {
+        assert!(rows.any(|row| matches!(row,
+            CommittedEvent::ZoneChange { object, from: Zone::Stack, .. } if Some(*object) == lower
+        )));
+    }
     assert!(rows.any(|row| matches!(row,
         CommittedEvent::Targeted { target, .. } if *target == taken
     )));
@@ -49480,6 +49503,16 @@ fn flat_v9_round19co_eternal_opposing_vial_while_shock_waits_is_a_separate_deliv
 #[test]
 fn flat_v9_round19co_eternal_shock_cannot_join_two_hand_entries_above_it() {
     vial_after_aegis_v1(VialOrderV1::OpponentBelowStoneforge, false);
+}
+
+#[test]
+fn flat_v9_round19cr_eternal_show_cannot_take_two_from_the_opposing_hand() {
+    vial_after_aegis_v1(VialOrderV1::VialThenShow, false);
+}
+
+#[test]
+fn flat_v9_round19cr_eternal_original_aim_precedes_both_opposing_hand_entries() {
+    vial_after_aegis_v1(VialOrderV1::VialThenShow, true);
 }
 
 #[test]
