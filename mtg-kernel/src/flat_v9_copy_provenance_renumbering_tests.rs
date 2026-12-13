@@ -15703,6 +15703,25 @@ enum R9lRouteV1 {
     /// life loss, and the state-based check puts it into its owner's
     /// graveyard before the trigger resolves (`r15h_reanimated_ballista_v1`).
     TeferiBallista,
+    /// Round 16a of PR #1173 (rulings 1770-1779): as `SpriteBelow(false)`,
+    /// with the caster's Brainstorm (`R15L_SECOND_BELOW_V1`) cast above Dark
+    /// Ritual before Necromancy. With Necromancy's trigger waiting, the owner
+    /// aims a counter at Dark Ritual (`R16aCounterV1`), and with that
+    /// trigger on top, at the owner's own priority, removes Brainstorm
+    /// (`R15lRemovalV1`) before the counter resolves
+    /// (`r16a_counter_and_removal_v1`).
+    RemovedAfterTarget(R16aCounterV1, R15lRemovalV1),
+}
+
+/// Round 16a of PR #1173 (rulings 1770-1779): the counter aimed at Dark
+/// Ritual below the waiting return before the second earlier spell is
+/// removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R16aCounterV1 {
+    /// Spellstutter Sprite, cast from the hand: its entry trigger.
+    Sprite,
+    /// Decree of Silence, cycled: its cycling trigger.
+    Decree,
 }
 
 /// Round 13e of PR #1173 (rulings 1610-1619): a spell answering
@@ -15933,6 +15952,7 @@ fn r9l_game_v1(
             | R9lRouteV1::SpriteDelivered(..)
             | R9lRouteV1::TeferiReanimate
             | R9lRouteV1::TeferiBallista
+            | R9lRouteV1::RemovedAfterTarget(..)
     );
     let actor_turn = returning == direct;
     let mut state = ready_v1(actor);
@@ -16112,7 +16132,9 @@ fn r9l_game_v1(
         let below_prepared = match route {
             R9lRouteV1::SpriteBelow(prepared_below) => Some(prepared_below),
             R9lRouteV1::SpriteAnswered(_) => Some(true),
-            R9lRouteV1::SpriteDelivered(_) | R9lRouteV1::TeferiReanimate => Some(false),
+            R9lRouteV1::SpriteDelivered(_)
+            | R9lRouteV1::TeferiReanimate
+            | R9lRouteV1::RemovedAfterTarget(..) => Some(false),
             _ => None,
         };
         let below = if let Some(prepared_below) = below_prepared {
@@ -16143,8 +16165,12 @@ fn r9l_game_v1(
             None
         };
         // Round 15l: the caster's second earlier spell, above the first and
-        // still on the stack at the caster's priority.
-        if let R9lRouteV1::SpriteDelivered(R14aSpriteV1::RemovedNecromancy(..)) = route {
+        // still on the stack at the caster's priority. Round 16a likewise.
+        let second_below = if matches!(
+            route,
+            R9lRouteV1::SpriteDelivered(R14aSpriteV1::RemovedNecromancy(..))
+                | R9lRouteV1::RemovedAfterTarget(..)
+        ) {
             let second = put(state, caster, R15L_SECOND_BELOW_V1, Zone::Hand);
             add_mana_v1(state, caster, &[(ManaColor::U, 1)]);
             cast_v1(state, second, &[]);
@@ -16156,7 +16182,10 @@ fn r9l_game_v1(
                 },
                 |_, _| None,
             );
-        }
+            Some(second)
+        } else {
+            None
+        };
         add_mana_v1(state, caster, &[(ManaColor::B, 1), (ManaColor::C, 2)]);
         cast_v1(state, necromancy, &[]);
         if direct && !returning {
@@ -16292,9 +16321,30 @@ fn r9l_game_v1(
                     let [_, sprite] = teferi.expect("round 14l's setup");
                     r14l_reanimated_sprite_v1(state, caster, trigger_on_top, (spell, sprite))
                 }
+                R9lRouteV1::RemovedAfterTarget(counter, removal) => r16a_counter_and_removal_v1(
+                    state,
+                    owner,
+                    trigger_on_top,
+                    (
+                        spell,
+                        second_below.expect("round 16a's second earlier spell"),
+                    ),
+                    (counter, removal),
+                ),
                 _ => sprite_counters_spell_v1(state, owner, trigger_on_top, spell),
             };
-            if !offered.is_empty() && offered != [Target::Object(spell)] {
+            // Round 16a: both earlier spells are legal targets when the
+            // counter is aimed, Brainstorm still on the stack.
+            let expected: Vec<Target> = match (route, second_below) {
+                (R9lRouteV1::RemovedAfterTarget(..), Some(second)) => {
+                    vec![Target::Object(spell), Target::Object(second)]
+                }
+                _ => vec![Target::Object(spell)],
+            };
+            if !offered.is_empty()
+                && !(offered.len() == expected.len()
+                    && expected.iter().all(|target| offered.contains(target)))
+            {
                 return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
             }
             if state.objects.get(image).zone != Zone::Graveyard {
@@ -20530,6 +20580,159 @@ fn r15l_cast_next_generation_v1(state: &GameState, at: usize) -> GameState {
     })
 }
 
+/// Round 16a of PR #1173 (rulings 1770-1779): at `player`'s priority, with
+/// `waiting` holding and both `spell` and `second` on the stack, `player`
+/// aims `counter` at `spell`: Spellstutter Sprite cast from the hand, its
+/// trigger once it enters, or Decree of Silence cycled, its trigger. With
+/// that trigger on top, at `player`'s own priority and with `second` still
+/// a legal target there, `player` removes `second` by `removal`: Force of
+/// Will hard cast at it, or a second Decree of Silence cycled, its trigger
+/// aimed at it and countering it. Plays on until the counter's trigger is
+/// on top again with neither the remover nor `second` on the stack, then
+/// to a priority with `waiting` holding again and neither `spell` nor the
+/// counter's source on the stack. Returns the counter's source and the
+/// targets its trigger offered.
+fn r16a_counter_and_removal_v1(
+    game: &mut GameState,
+    player: PlayerId,
+    waiting: impl Fn(&GameState) -> bool,
+    (spell, second): (ObjectId, ObjectId),
+    (counter, removal): (R16aCounterV1, R15lRemovalV1),
+) -> (ObjectId, Vec<Target>) {
+    let on_stack =
+        |state: &GameState, source: ObjectId| state.stack.iter().any(|item| item.source == source);
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && waiting(state)
+                && on_stack(state, spell)
+                && on_stack(state, second)
+        },
+        |_, _| None,
+    );
+    let source = match counter {
+        R16aCounterV1::Sprite => {
+            let sprite = put(game, player, "Spellstutter Sprite", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            cast_v1(game, sprite, &[]);
+            sprite
+        }
+        R16aCounterV1::Decree => {
+            let decree = put(game, player, "Decree of Silence", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+            activate_v1(game, decree, 0, &[]);
+            decree
+        }
+    };
+    let offered = std::cell::RefCell::new(Vec::new());
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { player: priority, .. } if *priority == player)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == source
+                        && item.kind == crate::state::StackItemKind::TriggeredAbility
+                        && item.targets == [Target::Object(spell)]
+                })
+                && on_stack(state, second)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: chooser,
+                legal_targets,
+                ..
+            } if *chooser == source => {
+                *offered.borrow_mut() = legal_targets.clone();
+                Some(Action::ChooseTarget(Target::Object(spell)))
+            }
+            _ => None,
+        },
+    );
+    let offered = offered.into_inner();
+    assert!(!offered.is_empty(), "the counter's target was chosen");
+    let trigger = game
+        .stack
+        .last()
+        .expect("the counter's trigger")
+        .v4
+        .stack_item_id;
+    let trigger_waits = |state: &GameState| {
+        state
+            .stack
+            .last()
+            .is_some_and(|item| item.v4.stack_item_id == trigger)
+    };
+    let remover = match removal {
+        R15lRemovalV1::Force => {
+            let force = put(game, player, "Force of Will", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+            cast_v1(game, force, &[Target::Object(second)]);
+            // Paid with mana, not by exiling a blue card.
+            if let Decision::ChooseCastMode { .. } = next_v1(game) {
+                act_v1(
+                    game,
+                    Action::ChooseCastMode(crate::engine::CastMode::Normal),
+                );
+            }
+            force
+        }
+        R15lRemovalV1::Decree => {
+            let decree = put(game, player, "Decree of Silence", Zone::Hand);
+            add_mana_v1(game, player, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+            activate_v1(game, decree, 0, &[]);
+            decree
+        }
+    };
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && trigger_waits(state)
+                && !on_stack(state, remover)
+                && !on_stack(state, second)
+        },
+        |_, decision| match decision {
+            Decision::ChooseTargets {
+                spell: chooser,
+                legal_targets,
+                ..
+            } if *chooser == remover => {
+                assert!(
+                    legal_targets.contains(&Target::Object(second)),
+                    "the second earlier spell is a legal target: {legal_targets:?}"
+                );
+                Some(Action::ChooseTarget(Target::Object(second)))
+            }
+            // The second Decree's trigger: counter it (as in round 15g).
+            Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(1)),
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(second).zone, Zone::Graveyard);
+    assert_eq!(game.objects.get(remover).zone, Zone::Graveyard);
+    assert!(
+        game.stack.iter().any(|item| item.source == spell),
+        "the counter's target still waits"
+    );
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && waiting(state)
+                && !on_stack(state, spell)
+                && !on_stack(state, source)
+        },
+        |_, decision| match decision {
+            // The cycled Decree's trigger: counter it.
+            Decision::ChooseEffectOption { .. } => Some(Action::ChooseEffectOption(1)),
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    (source, offered)
+}
+
 /// Round 13e: `responder` casts `answer` at its priority: Dark Ritual, or
 /// Lightning Bolt at `bolt_target`. Round 13g: Lightning Bolt at
 /// `bolt_target` (the Kitchen Imp) or at the Sprite whose trigger waits on
@@ -23592,6 +23795,380 @@ fn flat_v9_round15l_eternal_cycled_decree_removes_second_spell_below_both_after_
         "R15l the opponent's Necromancy returned the actor's Sprite after its cycled Decree of \
          Silence countered Brainstorm, countering Dark Ritual below both, after the responding \
          Aura's cleanup",
+    );
+}
+
+/// Round 16a of PR #1173 (rulings 1770-1779): the direct returning R9L game
+/// with Dark Ritual and then Brainstorm below Necromancy
+/// (`R9lRouteV1::RemovedAfterTarget`). With Necromancy's trigger waiting,
+/// the opponent aims `counter` at Dark Ritual, then, with that trigger on
+/// top, removes Brainstorm by `removal` before the counter resolves.
+/// Necromancy then returns the Image as in R13d.
+///
+/// - Facts, by history position only:
+///   - the Image's one entry from the opponent's graveyard and its departure,
+///     and Necromancy's entry and departure around it;
+///   - the actor's published casts of Dark Ritual, Brainstorm and
+///     Necromancy, in that order, before Necromancy's entry, and each earlier
+///     spell's one move, from the stack to the graveyard;
+///   - the counter: the Sprite's cast after Necromancy's entry, its entry and
+///     its trigger's target row (`sprite_counter_rows_v1`), or the one
+///     cycling discard before the second's and the next target row; either
+///     way naming Dark Ritual's exact incarnation under the opponent;
+///   - Force of Will: its published cast by the opponent after that target
+///     row, its `SpellCast` next, its target row before the cast naming
+///     exactly Brainstorm's incarnation under the opponent, and its one move,
+///     from the stack to the graveyard, after Brainstorm's and before the
+///     counter. The crossing rows from the counter's target row to the
+///     counter are exactly its cast, `SpellCast` and move and the removal;
+///   - or the second Decree: its one move, the discard from the opponent's
+///     hand, after the counter's target row, then the next target row naming
+///     exactly Brainstorm's incarnation under the opponent, before the
+///     removal. The removal is the only crossing row to the counter;
+///   - the counter before the Image's entry, no step boundary from
+///     Necromancy's cast to the Image's departure, and one paid Elves copy
+///     after the entry.
+/// - Held: the genuine game, Brainstorm's departure moved after the counter
+///   and back, and the removal's row (Force of Will's departure moved after
+///   the Image's entry, or the second discard after the counter) moved and
+///   back.
+/// - Refused: Brainstorm's published cast replaced by an unrelated row or
+///   naming its next stack generation; its departure moved after the
+///   counter; the counter's target row naming Dark Ritual's next
+///   incarnation or with the identity zero; the Sprite's entry moved after
+///   its trigger's target row, or the counter's cycling discard replaced by
+///   an unrelated row. Force of Will: its departure moved after the Image's
+///   entry, or replaced by an unrelated row. The second Decree: its discard
+///   replaced by an unrelated row, under the other player or moved after the
+///   counter, or its trigger's target row naming Brainstorm's next
+///   incarnation.
+///
+/// Then the B21 rebuild.
+fn r16a_removed_after_target_v1((counter, removal): (R16aCounterV1, R15lRemovalV1), label: &str) {
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let (settled, [image, necro]) = r9l_game_v1(
+        actor,
+        true,
+        R9lRouteV1::RemovedAfterTarget(counter, removal),
+    );
+    let game = settled.expect("the counter and the removal, then Necromancy returned the Image");
+    let history = &game.engine.event_history;
+    let moves = |id| r9e_moves_v1(&game, id, 0..history.len());
+    let [entry, left] = moves(image)[..] else {
+        panic!("the Image entered and left")
+    };
+    let [entered, departed] = moves(necro)[..] else {
+        panic!("Necromancy entered and left")
+    };
+    assert!(entered < entry && entry < departed && departed < left);
+    assert!(matches!(
+        history.get(entry),
+        Some(CommittedEvent::ZoneChange {
+            from: Zone::Graveyard,
+            to: Zone::Battlefield,
+            controller_before,
+            ..
+        }) if *controller_before == opponent
+    ));
+    let (ritual_cast, ritual, ritual_identity, ritual_generation) =
+        r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (lower_cast, lower, _, lower_generation) = r13d_cast_v1(&game, actor, R15L_SECOND_BELOW_V1);
+    let (necro_cast, necro_spell, ..) = r13d_cast_v1(&game, actor, "Necromancy");
+    assert_eq!(necro_spell, necro);
+    assert!(ritual_cast < lower_cast && lower_cast < necro_cast && necro_cast < entered);
+    let gone = |spell: ObjectId, name: &str| {
+        let [departure] = moves(spell)[..] else {
+            panic!("{name} left the stack once")
+        };
+        assert!(matches!(
+            history.get(departure),
+            Some(CommittedEvent::ZoneChange {
+                from: Zone::Stack,
+                to: Zone::Graveyard,
+                ..
+            })
+        ));
+        departure
+    };
+    let countered = gone(ritual, "Dark Ritual");
+    let removed = gone(lower, R15L_SECOND_BELOW_V1);
+    let bound = |row: usize, generation: u32| {
+        assert!(
+            matches!(
+                history.get(row),
+                Some(CommittedEvent::Targeted {
+                    target_zone_change_count,
+                    targeting_controller,
+                    ..
+                }) if *target_zone_change_count == generation && *targeting_controller == opponent
+            ),
+            "the target row at {row}: {:?}",
+            history.get(row)
+        );
+    };
+    // The cycling discards, in history order: each Decree's one move, from
+    // the opponent's hand to the graveyard.
+    let mut discards: Vec<usize> = game
+        .objects
+        .iter()
+        .filter(|(_, live)| live.name == "Decree of Silence")
+        .map(|(decree, _)| {
+            let [discard] = moves(decree)[..] else {
+                panic!("the Decree moved once, its cycling discard")
+            };
+            assert!(matches!(
+                history.get(discard),
+                Some(CommittedEvent::ZoneChange {
+                    from: Zone::Hand,
+                    to: Zone::Graveyard,
+                    controller_before,
+                    ..
+                }) if *controller_before == opponent
+            ));
+            discard
+        })
+        .collect();
+    discards.sort_unstable();
+    let cycled = usize::from(counter == R16aCounterV1::Decree)
+        + usize::from(removal == R15lRemovalV1::Decree);
+    assert_eq!(discards.len(), cycled, "the cycling discards: {discards:?}");
+    // The counter's target row, and the row that binds it: the Sprite's
+    // entry or the first cycling discard.
+    let (bind, targeted) = match counter {
+        R16aCounterV1::Sprite => {
+            let (sprite_cast, sprite, ..) = r13d_cast_v1(&game, opponent, "Spellstutter Sprite");
+            let (sprite_entry, targeted, at) = sprite_counter_rows_v1(
+                &game,
+                opponent,
+                sprite,
+                (ritual, ritual_identity, ritual_generation),
+                false,
+            );
+            assert_eq!(at, countered);
+            assert!(entered < sprite_cast && sprite_cast < sprite_entry);
+            (sprite_entry, targeted)
+        }
+        R16aCounterV1::Decree => {
+            let discard = discards[0];
+            let targeted = targeted_after_v1(&game, discard + 1, ritual);
+            assert!(entered < discard);
+            (discard, targeted)
+        }
+    };
+    bound(targeted, ritual_generation);
+    assert!(bind < targeted && targeted < removed && removed < countered && countered < entry);
+    let crossing: Vec<usize> = (targeted + 1..countered)
+        .filter(|&at| r9e_interferes_v1(history.get(at)))
+        .collect();
+    // The removal's own rows: Force of Will's cast and departure, or the
+    // second cycling discard and its trigger's target row.
+    let [first, second] = match removal {
+        R15lRemovalV1::Force => {
+            let (force_cast, force, identity, _) = r13d_cast_v1(&game, opponent, "Force of Will");
+            assert!(matches!(
+                history.get(force_cast + 1),
+                Some(CommittedEvent::SpellCast { spell, .. }) if *spell == force
+            ));
+            let force_left = gone(force, "Force of Will");
+            let aimed = targeted_row_v1(&game, lower, identity);
+            bound(aimed, lower_generation);
+            assert!(targeted < aimed && aimed < force_cast && removed < force_left);
+            assert!(force_left < countered);
+            assert_eq!(
+                crossing,
+                [force_cast, force_cast + 1, removed, force_left],
+                "only Force of Will's rows and the removal cross"
+            );
+            [force_cast, force_left]
+        }
+        R15lRemovalV1::Decree => {
+            let discard = discards[cycled - 1];
+            let aimed = targeted_after_v1(&game, discard + 1, lower);
+            bound(aimed, lower_generation);
+            assert!(targeted < discard && discard < aimed && aimed < removed);
+            assert_eq!(crossing, [removed], "only the removal crosses");
+            [discard, aimed]
+        }
+    };
+    assert!(!history[necro_cast..=left]
+        .iter()
+        .any(crate::copy_entry_v1::is_step_boundary));
+    let receipts = token_receipts_v1(&game);
+    let &[(_, paid, created)] = receipts.as_slice() else {
+        panic!("one paid Elves copy: {receipts:?}")
+    };
+    assert!(entry < created);
+    let finished = reanimated_v1(&game, actor, paid);
+    type EditFnV1<'a> = &'a dyn Fn(&GameState) -> GameState;
+    let next_incarnation = |state: &GameState, at: usize| {
+        with_history_row_v1(state, at, |row| {
+            let named = &mut row["Targeted"]["target_zone_change_count"];
+            if let Some(generation) = named.as_u64() {
+                *named = (generation + 1).into();
+            }
+        })
+    };
+    let uncast: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, lower_cast);
+    let regenerated: EditFnV1<'_> = &|state| r15l_cast_next_generation_v1(state, lower_cast);
+    let late_lower: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, removed, countered);
+    let retargeted: EditFnV1<'_> = &|state| next_incarnation(state, targeted);
+    let unissued: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, targeted, |row| {
+            row["Targeted"]["targeting_stack_item"] = 0.into();
+        })
+    };
+    let late_entry: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, bind, targeted);
+    let no_counter_discard: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, bind);
+    let late_force: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, second, entry);
+    let unfinished: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, second);
+    let no_discard: EditFnV1<'_> = &|state| r9_unrelated_row_v1(state, first);
+    let other_discarder: EditFnV1<'_> = &|state| {
+        with_history_row_v1(state, first, |row| {
+            row["ZoneChange"]["controller_before"] = serde_json::json!(actor);
+        })
+    };
+    let late_discard: EditFnV1<'_> = &|state| with_history_row_moved_v1(state, first, countered);
+    let misaimed: EditFnV1<'_> = &|state| next_incarnation(state, second);
+    let mut edits: Vec<GameEditV1<'_>> = vec![
+        (
+            "Brainstorm's published cast replaced by an unrelated row",
+            uncast,
+        ),
+        (
+            "Brainstorm's published cast naming its next stack generation",
+            regenerated,
+        ),
+        ("Brainstorm's departure moved after the counter", late_lower),
+        (
+            "the counter's target row naming Dark Ritual's next incarnation",
+            retargeted,
+        ),
+        ("the counter's target row with the identity zero", unissued),
+    ];
+    edits.push(match counter {
+        R16aCounterV1::Sprite => (
+            "the Sprite's entry moved after its trigger's target row",
+            late_entry,
+        ),
+        R16aCounterV1::Decree => (
+            "the counter's cycling discard replaced by an unrelated row",
+            no_counter_discard,
+        ),
+    });
+    match removal {
+        R15lRemovalV1::Force => edits.extend([
+            (
+                "Force of Will's departure moved after the Image's entry",
+                late_force,
+            ),
+            (
+                "Force of Will's departure replaced by an unrelated row",
+                unfinished,
+            ),
+        ]),
+        R15lRemovalV1::Decree => edits.extend([
+            (
+                "the second cycling discard replaced by an unrelated row",
+                no_discard,
+            ),
+            (
+                "the second cycling discard under the other player",
+                other_discarder,
+            ),
+            (
+                "the second cycling discard moved after the counter",
+                late_discard,
+            ),
+            (
+                "the second Decree trigger's target row naming Brainstorm's next incarnation",
+                misaimed,
+            ),
+        ]),
+    }
+    let mut wrong = Vec::new();
+    finished_verdicts_v1(&mut wrong, label, &finished, &edits);
+    // Restored: each row moved and moved back to its place.
+    let (moved, from, after) = match removal {
+        R15lRemovalV1::Force => ("Force of Will's departure", second, entry),
+        R15lRemovalV1::Decree => ("the second cycling discard", first, countered),
+    };
+    for (row, from, after) in [
+        ("Brainstorm's departure", removed, countered),
+        (moved, from, after),
+    ] {
+        let restored_label = format!("{label}: {row} moved and back");
+        match &finished {
+            Ok(done) => {
+                let pending = with_history_row_moved_v1(done, from, after);
+                let restored = with_history_row_moved_v1(&pending, after, from);
+                verdict_v1(&mut wrong, &restored_label, &restored, false);
+            }
+            Err(reason) => {
+                let line = format!("WRONG {restored_label}: not reached: {reason}");
+                println!("{line}");
+                wrong.push(line);
+            }
+        }
+    }
+    finished_b21_verdict_v1(&mut wrong, &format!("{label}: under B21"), actor, &finished);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// Round 16a of PR #1173 (rulings 1770-1779): the opponent's Spellstutter
+/// Sprite aims its trigger at the actor's Dark Ritual below the waiting
+/// Necromancy, then the opponent's Force of Will removes the actor's
+/// Brainstorm, also below it, before the trigger resolves.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16a_eternal_force_removes_brainstorm_after_sprite_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (R16aCounterV1::Sprite, R15lRemovalV1::Force),
+        "R16a the opponent's Sprite aimed at Dark Ritual, then its Force of Will removed \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 16a: as above, the counter a cycled Decree of Silence's trigger.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16a_eternal_force_removes_brainstorm_after_decree_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (R16aCounterV1::Decree, R15lRemovalV1::Force),
+        "R16a the opponent's cycled Decree aimed at Dark Ritual, then its Force of Will removed \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 16a: as the Sprite game, Brainstorm removed instead by a cycled
+/// Decree of Silence's trigger, with no spell above it.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16a_eternal_cycled_decree_removes_brainstorm_after_sprite_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (R16aCounterV1::Sprite, R15lRemovalV1::Decree),
+        "R16a the opponent's Sprite aimed at Dark Ritual, then its cycled Decree countered \
+         Brainstorm, below the actor's Necromancy",
+    );
+}
+
+/// Round 16a: as the Decree game, Brainstorm removed instead by a second
+/// cycled Decree of Silence's trigger, with no spell above it.
+///
+/// Every check runs and prints its verdict; the test fails at the end on
+/// any wrong one.
+#[test]
+fn flat_v9_round16a_eternal_cycled_decree_removes_brainstorm_after_decree_targets_ritual() {
+    r16a_removed_after_target_v1(
+        (R16aCounterV1::Decree, R15lRemovalV1::Decree),
+        "R16a the opponent's cycled Decree aimed at Dark Ritual, then its second cycled Decree \
+         countered Brainstorm, below the actor's Necromancy",
     );
 }
 
