@@ -51268,6 +51268,109 @@ fn flat_v9_round19bu_eternal_returned_metamorph_copies_another_woodland() {
     woodland_on_metamorph_v1(false, "Shifting Woodland");
 }
 
+/// A discard trigger opens priority after the current turn's temporary
+/// effects have expired. The next upkeep is still in the future.
+fn capture_at_cleanup_v1(stage: bool, step: Step) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let inti = put(
+        &mut game,
+        actor,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    let teferi = put(&mut game, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, teferi, 4);
+    activate_v1(&mut game, teferi, 0, &[]);
+    settle_choosing_v1(&mut game, None);
+    let host = if stage {
+        let land = put(&mut game, actor, "Thespian's Stage", Zone::Battlefield);
+        let den = put(&mut game, actor, "Ancient Den", Zone::Battlefield);
+        add_mana_v1(&mut game, actor, &[(ManaColor::C, 2)]);
+        activate_v1(&mut game, land, 0, &[Target::Object(den)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(
+            game.objects.get(land).card_def,
+            game.objects.get(den).card_def
+        );
+        land
+    } else {
+        put(&mut game, actor, "Mind Stone", Zone::Battlefield)
+    };
+    let underlying = game.objects.get(host).card_def;
+    let link = live_link_v1(&game, host);
+    let model = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, model);
+    let start = game.engine.event_history.len();
+    for _ in 0..8 {
+        put(&mut game, actor, "Forest", Zone::Hand);
+    }
+    run_until_v1(
+        &mut game,
+        |g, d| g.step == step && idle_v1(g, d),
+        |_, _| None,
+    );
+    assert_eq!(game.active_player, actor);
+    assert_eq!(game.priority_player, actor);
+    assert_eq!(live_link_v1(&game, host), link);
+    assert!(crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(
+        &game, actor
+    ));
+    assert!(!game.engine.event_history[start..]
+        .iter()
+        .any(|row| matches!(row, CommittedEvent::UpkeepBegan { .. })));
+    let expired = step == Step::Cleanup;
+    assert_eq!(
+        crate::engine::ordinary_cleanup_v1::at_priority(&game),
+        expired
+    );
+    assert_eq!(
+        crate::eternal_cube_c8b_v1::has_saheeli_copy_link(&game, link),
+        !expired
+    );
+    let expected = if expired {
+        underlying
+    } else {
+        game.objects.get(model).card_def
+    };
+    assert_eq!(game.objects.get(host).card_def, expected);
+    let label = format!("R19bw {step:?} Stage={stage}");
+    let mut wrong = Vec::new();
+    let copied = reanimated_v1(&game, actor, host);
+    finished_verdicts_v1(&mut wrong, &label, &copied, &[]);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+    let mut copied = copied.unwrap();
+    let receiver = golem_recipient_v1(&copied, host, false);
+    assert_eq!(copied.step, step);
+    assert_eq!(copied.objects.get(receiver).card_def, expected);
+    check_other_donor_v1(&copied, host, inti);
+    let mut restored = r12a_round_trip_v1(&copied);
+    assert_eq!(copied.state_hash(), restored.state_hash());
+    check_other_donor_v1(&restored, host, inti);
+    for s in [&mut copied, &mut restored] {
+        r21k_first_main_v1(s, actor.opponent());
+        assert_eq!(s.objects.get(host).card_def, underlying);
+        assert_eq!(s.objects.get(receiver).card_def, expected);
+    }
+    assert_eq!(copied.state_hash(), restored.state_hash());
+    check_other_donor_v1(&restored, host, inti);
+}
+
+#[test]
+fn flat_v9_round19bw_eternal_stone_after_cleanup_expiration() {
+    capture_at_cleanup_v1(false, Step::Cleanup);
+}
+
+#[test]
+fn flat_v9_round19bw_eternal_stage_after_cleanup_expiration() {
+    capture_at_cleanup_v1(true, Step::Cleanup);
+}
+
+#[test]
+fn flat_v9_round19bw_eternal_stage_still_covered_at_end_step() {
+    capture_at_cleanup_v1(true, Step::End);
+}
+
 /// The copy can outlast both the graveyard model's stay and the land's
 /// temporary form. Nothing here uses another copy effect on the land.
 fn expired_woodland_donor_v1(move_model: bool) {
