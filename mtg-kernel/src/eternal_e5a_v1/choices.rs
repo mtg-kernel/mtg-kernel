@@ -134,7 +134,7 @@ pub(crate) fn drive(
         }
         E5aOpV1::ExileGraveyardTargetsAfterDrawV1 { first, spec } => {
             let exiled = super::execute::graveyard_targets(&continuation.ctx, state, *first, *spec);
-            if !exiled.is_empty() && capture_before_exile(state, continuation) {
+            if !exiled.is_empty() && capture_before_departure(state, continuation) {
                 super::execute::exile_graveyard_targets(state, exiled);
             }
             Ok(false)
@@ -145,7 +145,7 @@ pub(crate) fn drive(
             else {
                 return Ok(false);
             };
-            if capture_before_exile(state, continuation) {
+            if capture_before_departure(state, continuation) {
                 event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
             }
             Ok(false)
@@ -290,6 +290,29 @@ pub(crate) fn drive(
             })?;
             Ok(false)
         }
+        E5aOpV1::FlashPayV1 { creature } | E5aOpV1::FlashSacrificeV1 { creature } => {
+            // The resumable interpreter dispatches these leaves here (they
+            // stage no decision). The creature's entry triggered as it
+            // entered (CR 603.2): match the resolution's events while it is
+            // still there, before a sacrifice can remove it, and hold them
+            // for the resolution's checkpoint. Then run the leaf by its
+            // ordinary route, which keeps its payment and every event and
+            // linked-operation guard.
+            let held: &EffectContinuation = continuation;
+            if captures_flash_entry(state, &held.ctx, *creature)
+                && !capture_before_departure(state, held)
+            {
+                return Ok(false);
+            }
+            let source = held.ctx.source;
+            crate::effect::try_execute_v1(&e5a(op.clone()), &held.ctx, state).map_err(
+                |crossed| {
+                    crossed.settle_at(state, source);
+                    crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+                },
+            )?;
+            Ok(false)
+        }
         other => {
             execute(other, &continuation.ctx, state);
             Ok(false)
@@ -360,11 +383,60 @@ fn kozilek(
     }
 }
 
-/// Match the draw's triggers while the legal exile targets are in their
-/// original zones (CR 603.2). Hold them until the resolution's checkpoint
-/// so they are ordered under APNAP with the exile's triggers (CR 603.3b).
-/// Returns whether the exile can proceed.
-fn capture_before_exile(state: &mut GameState, continuation: &EffectContinuation) -> bool {
+/// Whether Flash's payment or sacrifice leaf matches the resolution's
+/// earlier events before it runs: not in a halted game or a resolution with
+/// a donated payment (the ordinary route does nothing there), not while a
+/// linked operation is actually suspended (it owns every event until it is
+/// answered), and only while the creature is the incarnation Flash put
+/// onto the battlefield, with a direct entry trigger of its own.
+///
+/// The early match is kept to that case, which a sacrifice would otherwise
+/// lose: for any other creature (a Phyrexian Metamorph copying Kappa
+/// Cannoneer, whose only trigger observes controlled artifacts entering),
+/// every trigger keeps its existing collection at the checkpoint after
+/// Flash, as before #1207.
+///
+/// A merely potential linked operation does not stop the match. Its
+/// predicate reads the current stack, so it holds, for example, when Flash
+/// answers Show and Tell, and an executable Meddling Mage in the catalog
+/// makes `needs_event_owner` true in every Eternal game. The leaf's own
+/// route still decides whether that owner runs the effect.
+fn captures_flash_entry(
+    state: &GameState,
+    ctx: &crate::effect::ExecCtx,
+    creature: EffectObjectBinding,
+) -> bool {
+    state.engine.halted.is_none()
+        && !crate::linked_aura_operation_v1::has_pending(state)
+        && !ctx
+            .stack_item_id
+            .is_some_and(|id| crate::fixed_source_damage_v3::has_donated_payment(state, id))
+        && binding_live(state, creature)
+        && has_direct_entry_trigger(state, creature.object)
+}
+
+/// Whether `object`'s current definition (a copy's copied one) prints an
+/// "when this enters" trigger (`TriggerCondition::Etb`) on its current face,
+/// from the table the trigger collector reads. The collector still decides
+/// suppression, ability loss, source and placement.
+fn has_direct_entry_trigger(state: &GameState, object: crate::ids::ObjectId) -> bool {
+    let live = state.objects.get(object);
+    crate::trigger::triggers_for(live.card_def)
+        .iter()
+        .any(|def| {
+            def.condition == crate::trigger::TriggerCondition::Etb
+                && def.home_zone == Zone::Battlefield
+                && def.face_index == live.v4.face_index
+        })
+}
+
+/// Match the triggers of the resolution's events so far (Kozilek's
+/// Command's draw, the entry of Flash's creature) while the objects the next
+/// departure moves are in their original zones (CR 603.2). Hold them until
+/// the resolution's checkpoint so they are ordered under APNAP with the
+/// departure's triggers (CR 603.3b). Returns whether the departure can
+/// proceed.
+fn capture_before_departure(state: &mut GameState, continuation: &EffectContinuation) -> bool {
     if !state.engine.event_log.is_empty() {
         let captures = crate::trigger::capture_triggers_without_sba_owning(
             state,
@@ -576,4 +648,157 @@ pub(crate) fn resolution_cast_card(
         .iter()
         .copied()
         .find(|binding| Target::Object(binding.object) == target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::E5aOpV1;
+    use crate::effect::EffectObjectBinding;
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::ids::ObjectId;
+    use crate::state::Zone;
+
+    /// #1207: the resumable interpreter sends Flash's payment and sacrifice
+    /// leaves to `drive`, which matches the creature's entry triggers
+    /// before it departs. They stage no decision of their own.
+    #[test]
+    fn flash_payment_leaves_dispatch_to_the_resumable_driver() {
+        let creature = EffectObjectBinding {
+            object: ObjectId(1),
+            expected_zone: Zone::Battlefield,
+            expected_zone_change_count: 1,
+        };
+        for op in [
+            E5aOpV1::FlashPayV1 { creature },
+            E5aOpV1::FlashSacrificeV1 { creature },
+        ] {
+            assert!(!op.contains_player_choice(), "{op:?}");
+            let leaf = EternalOpV1::E5aV1(op.clone());
+            assert!(leaf.drives_in_resumable(), "{op:?}");
+            assert!(!leaf.contains_player_choice(), "{op:?}");
+        }
+    }
+
+    /// #1207: in an ordinary Eternal game, an executable Meddling Mage in
+    /// the catalog makes `needs_event_owner` true with no linked operation
+    /// pending. The driver arm still matches the entry of Flash's creature
+    /// before the sacrifice: Karmic Guide's trigger waits for the
+    /// resolution's checkpoint with its battlefield source, and the Guide is
+    /// in the graveyard.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn flash_payment_captures_the_entry_with_meddling_mage_only_in_the_catalog() {
+        use crate::effect::EffectContinuation;
+        use crate::engine::{self, Action, Decision};
+        use crate::event::{self, ProposedEvent};
+        use crate::ids::PlayerId;
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state};
+
+        for sacrifice in [false, true] {
+            let mut state = ready_state();
+            let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
+            let guide = put(&mut state, PlayerId::P0, "Karmic Guide", Zone::Hand);
+            let pool = &mut state.players[0].mana_pool;
+            pool[ManaColor::U.pool_index()] += 1;
+            pool[ManaColor::C.pool_index()] += 1;
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            // The resolving Flash is held off the stack, as on resumption.
+            let item = state.stack.pop().unwrap();
+            assert_eq!(item.source, flash);
+            let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_under_controller(guide, PlayerId::P0),
+            );
+            assert_eq!(state.objects.get(guide).zone, Zone::Battlefield);
+            let generation = state.objects.get(guide).zone_change_count;
+
+            let mage = crate::card_def::card_id_by_name("Meddling Mage").unwrap();
+            assert!(crate::eternal_sideboard_s1b_v1::meddling_mage_entry::owns_definition(mage));
+            assert!(crate::linked_aura_operation_v1::needs_event_owner(&state));
+            assert!(!crate::linked_aura_operation_v1::has_pending(&state));
+
+            // With an empty pool the payment can't be paid either.
+            let creature = super::bind(&state, guide);
+            let op = if sacrifice {
+                E5aOpV1::FlashSacrificeV1 { creature }
+            } else {
+                E5aOpV1::FlashPayV1 { creature }
+            };
+            let mut continuation = EffectContinuation {
+                resolving_item: item,
+                ctx,
+                frames: Vec::new(),
+                choice: None,
+                answered_choice_guard: None,
+            };
+            assert_eq!(
+                super::drive(&mut state, &mut continuation, &op, Vec::new()),
+                Ok(false),
+                "{op:?}"
+            );
+            assert_eq!(state.objects.get(guide).zone, Zone::Graveyard, "{op:?}");
+            assert!(state.stack.is_empty(), "{op:?}: no trigger is placed yet");
+            let waiting = crate::eternal_vintage_e7b_v1::dredge::waiting_triggers(&state);
+            let [trigger] = waiting else {
+                panic!("{op:?}: expected the Guide's waiting trigger, got {waiting:?}");
+            };
+            assert_eq!((trigger.source, trigger.controller), (guide, PlayerId::P0));
+            let origin = trigger.source_contract.unwrap();
+            assert_eq!(
+                (origin.zone, origin.zone_change_count),
+                (Zone::Battlefield, generation),
+                "{op:?}"
+            );
+        }
+    }
+
+    /// #1207: the early match is kept to creatures with a direct entry
+    /// trigger (Karmic Guide, Spellstutter Sprite). A creature whose only
+    /// trigger observes controlled artifacts entering (Kappa Cannoneer, as
+    /// a Phyrexian Metamorph copy becomes) keeps the checkpoint collection.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn flash_entry_capture_needs_a_direct_entry_trigger() {
+        use crate::engine::{self, Action, Decision};
+        use crate::ids::PlayerId;
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state};
+
+        let mut state = ready_state();
+        let flash = put(&mut state, PlayerId::P0, "Flash", Zone::Hand);
+        let pool = &mut state.players[0].mana_pool;
+        pool[ManaColor::U.pool_index()] += 1;
+        pool[ManaColor::C.pool_index()] += 1;
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(flash)).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let item = state.stack.pop().unwrap();
+        let ctx = engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        for (name, direct) in [
+            ("Karmic Guide", true),
+            ("Spellstutter Sprite", true),
+            ("Kappa Cannoneer", false),
+        ] {
+            let creature = put(&mut state, PlayerId::P0, name, Zone::Battlefield);
+            assert_eq!(
+                super::has_direct_entry_trigger(&state, creature),
+                direct,
+                "{name}"
+            );
+            let binding = super::bind(&state, creature);
+            assert_eq!(
+                super::captures_flash_entry(&state, &ctx, binding),
+                direct,
+                "{name}"
+            );
+        }
+    }
 }

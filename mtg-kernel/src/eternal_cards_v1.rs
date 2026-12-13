@@ -1094,8 +1094,10 @@ impl EternalOpV1 {
     }
 
     /// Whether the resumable interpreter runs this leaf through its own
-    /// driver: a leaf with a player decision or a draw with a replacement
-    /// choice.
+    /// driver: a leaf with a player decision, a draw with a replacement
+    /// choice, or a wave E5a departure (Kozilek's Command's exiles after
+    /// its draw, Flash's payment or sacrifice) that first matches the
+    /// resolution's earlier events. Those departures stage no decision.
     pub(crate) fn drives_in_resumable(&self) -> bool {
         self.contains_player_choice()
             || owned_draws_v1::recognizes(self)
@@ -1104,6 +1106,8 @@ impl EternalOpV1 {
                 EternalOpV1::E5aV1(
                     crate::eternal_e5a_v1::E5aOpV1::ExileGraveyardTargetsAfterDrawV1 { .. }
                         | crate::eternal_e5a_v1::E5aOpV1::ExileCreatureAfterDrawV1 { .. }
+                        | crate::eternal_e5a_v1::E5aOpV1::FlashPayV1 { .. }
+                        | crate::eternal_e5a_v1::E5aOpV1::FlashSacrificeV1 { .. }
                 )
             )
             || matches!(self, EternalOpV1::OwnedDrawCompletedV1 { .. } | EternalOpV1::EnterRoomV1 { .. })
