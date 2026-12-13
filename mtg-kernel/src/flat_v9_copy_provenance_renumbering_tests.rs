@@ -29064,19 +29064,36 @@ fn r20d_elk_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
     );
 }
 
+fn r20j_scream_v1(game: &mut GameState, actor: PlayerId, bloodletter: ObjectId) {
+    let aura = put(game, actor, "Unable to Scream", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::U, 1)]);
+    cast_v1(game, aura, &[Target::Object(bloodletter)]);
+    settle_choosing_v1(game, None);
+    assert_eq!(
+        game.objects.get(aura).v4.attached_to,
+        Some(live_link_v1(game, bloodletter))
+    );
+    assert!(!crate::continuous_characteristics_v1::printed_abilities_active(game, bloodletter));
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum R20iOkoV1 {
+enum R20RemovalV1 {
     Before,
     Waiting,
     After,
+    ScreamBefore,
+    ScreamAfter,
 }
 
 /// The same printed card throughout. In the middle case, activate before
 /// Ritual and leave the ability waiting until after Reanimate. The loss
 /// differs from the first game despite the earlier target in both histories.
-fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
-    let early = oko == R20iOkoV1::Before;
-    let waiting = oko == R20iOkoV1::Waiting;
+fn r20d_loss_v1(counter: R16aCounterV1, removal: R20RemovalV1) {
+    use R20RemovalV1::{After, Before, ScreamAfter, ScreamBefore, Waiting};
+    let early = matches!(removal, Before | ScreamBefore);
+    let waiting = removal == Waiting;
+    let after = matches!(removal, After | ScreamAfter);
+    let scream = matches!(removal, ScreamBefore | ScreamAfter);
+    let suppress = if scream { r20j_scream_v1 } else { r20d_elk_v1 };
     let actor = PlayerId::P0;
     let how = if early {
         R18aReturnV1::Reanimate
@@ -29091,7 +29108,7 @@ fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
         |game| {
             if early {
                 let bloodletter = put(game, actor, "Bloodletter of Aclazotz", Zone::Battlefield);
-                r20d_elk_v1(game, actor, bloodletter);
+                suppress(game, actor, bloodletter);
             }
         },
         |game| {
@@ -29124,7 +29141,7 @@ fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
         .unwrap();
     assert_eq!(
         crate::continuous_characteristics_v1::printed_abilities_active(&game, bloodletter),
-        oko == R20iOkoV1::After
+        after
     );
     let expected = if early { 2 } else { 4 };
     let history = &game.engine.event_history;
@@ -29148,7 +29165,7 @@ fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
     };
     let mut wrong = Vec::new();
     let check = |wrong: &mut Vec<String>, stage: &str, result: &Result<GameState, String>| {
-        let label = format!("Bloodletter {stage}, Oko {oko:?}");
+        let label = format!("Bloodletter {stage}, {removal:?}");
         let change = |game: &GameState, value: i32| {
             with_history_row_v1(game, loss, |row| row["LifeLoss"]["amount"] = value.into())
         };
@@ -29175,49 +29192,83 @@ fn r20d_loss_v1(counter: R16aCounterV1, oko: R20iOkoV1) {
     };
     let copied = reanimated_v1(&game, actor, paid);
     check(&mut wrong, "capture", &copied);
-    if oko == R20iOkoV1::After {
+    if after {
         let boundary = copied
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|done| continued_v1(done, r20d_next_upkeep_v1));
         check(&mut wrong, "active through next upkeep", &boundary);
     }
-    let elk = if early || waiting {
+    let suppressed = if early || waiting {
         copied
     } else {
         copied.and_then(|done| {
             continued_v1(&done, |state| {
-                r20d_elk_v1(state, actor, bloodletter);
+                suppress(state, actor, bloodletter);
                 Ok(())
             })
         })
     };
-    if oko == R20iOkoV1::After {
-        check(&mut wrong, "later Elk", &elk);
+    if after {
+        check(&mut wrong, "later suppression", &suppressed);
     }
-    let gone = elk
+    if scream {
+        let ended = suppressed.as_ref().map_err(Clone::clone).and_then(|game| {
+            continued_v1(game, |state| {
+                let aura = state
+                    .objects
+                    .iter()
+                    .find_map(|(id, object)| (object.name == "Unable to Scream").then_some(id))
+                    .unwrap();
+                let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+                add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
+                cast_v1(state, disenchant, &[Target::Object(aura)]);
+                settle_choosing_v1(state, None);
+                assert_eq!(state.objects.get(aura).zone, Zone::Graveyard);
+                assert!(
+                    crate::continuous_characteristics_v1::printed_abilities_active(
+                        state,
+                        bloodletter
+                    )
+                );
+                Ok(())
+            })
+        });
+        check(&mut wrong, "Aura removed", &ended);
+    }
+    let gone = suppressed
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|state| r12a_cast_down_v1(state, actor, bloodletter));
     check(&mut wrong, "departed", &gone);
-    let later = elk.and_then(|done| continued_v1(&done, r20d_next_upkeep_v1));
+    let later = suppressed.and_then(|done| continued_v1(&done, r20d_next_upkeep_v1));
     check(&mut wrong, "next upkeep", &later);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
 fn flat_v9_round20d_eternal_oko_removes_bloodletter_before_reanimate() {
-    r20d_loss_v1(R16aCounterV1::Sprite, R20iOkoV1::Before);
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::Before);
 }
 
 #[test]
 fn flat_v9_round20d_eternal_oko_removes_bloodletter_after_reanimate() {
-    r20d_loss_v1(R16aCounterV1::Decree, R20iOkoV1::After);
+    r20d_loss_v1(R16aCounterV1::Decree, R20RemovalV1::After);
 }
 
 #[test]
 fn flat_v9_round20i_eternal_oko_waits_below_the_reanimate_loss() {
-    r20d_loss_v1(R16aCounterV1::Sprite, R20iOkoV1::Waiting);
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::Waiting);
+}
+
+#[test]
+fn flat_v9_round20j_eternal_unable_to_scream_before_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Sprite, R20RemovalV1::ScreamBefore);
+}
+
+#[test]
+fn flat_v9_round20j_eternal_unable_to_scream_after_the_reanimate_loss() {
+    r20d_loss_v1(R16aCounterV1::Decree, R20RemovalV1::ScreamAfter);
 }
 
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
