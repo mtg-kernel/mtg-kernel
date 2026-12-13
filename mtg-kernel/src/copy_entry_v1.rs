@@ -2525,6 +2525,52 @@ fn cast_still_on_stack_before(
             })
 }
 
+/// A spell copy gets its own stack item. Countering the original leaves
+/// the copy in place. The copy can cease or move off the stack, as when
+/// a copy of Sage of the Skies enters the battlefield as a token.
+fn spell_copy_still_on_stack_before(
+    state: &GameState,
+    object: ObjectId,
+    item: StackItemId,
+    created: usize,
+    before: usize,
+) -> bool {
+    // A concealed template can stand for several copies in an export.
+    // Only a distinct copy object can be dated by its zone change alone.
+    let distinct = state
+        .objects
+        .try_get(object)
+        .is_some_and(|source| source.spell_copy_origin.is_some());
+    let exit = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1, EventKindV1::ZoneChange])
+        .skip_while(|(at, _)| *at <= created)
+        .find_map(|(at, event)| match event {
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } if *copy == object && *stack_item_id == item => Some(at),
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Stack,
+                ..
+            } if distinct && *moved == object => Some(at),
+            _ => None,
+        });
+    // The arena can retain Zone::Stack after a copy has ceased. Without
+    // a dated exit, require the exact live row to establish overlap.
+    if let Some(at) = exit {
+        return at > before;
+    }
+    state.stack.iter().any(|row| {
+        row.kind == StackItemKind::Spell
+            && row.is_copy
+            && row.source == object
+            && row.v4.stack_item_id == item
+    })
+}
+
 fn aegis_exile_at_choice(
     state: &GameState,
     host: ObjectLinkV4,
@@ -2576,18 +2622,27 @@ fn aegis_exile_at_choice(
     let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
         return false;
     };
-    // A later cast still on the stack at the move rules out resolution of
-    // this earlier target. A response that has already left does not.
+    // The earlier trigger cannot resolve while a later spell or copy
+    // still sits above it. A response that finished first is harmless.
     if state
         .engine
         .event_history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .skip_while(|(at, _)| *at <= chosen)
         .take_while(|(at, _)| *at < exile)
-        .any(|(at, event)| {
-            let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
-                return false;
-            };
-            at > chosen && cast_still_on_stack_before(state, receipt, at, exile)
+        .any(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                cast_still_on_stack_before(state, receipt, at, exile)
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile),
+            _ => false,
         })
     {
         return false;
