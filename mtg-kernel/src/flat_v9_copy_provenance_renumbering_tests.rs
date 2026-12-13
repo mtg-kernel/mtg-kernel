@@ -46960,6 +46960,89 @@ fn check_late_equip_v1(target: fn(&mut GameState, ObjectId)) {
     check_other_donor_v1(&copied, model, host);
 }
 
+fn host_form_after_equip_v1(printing: &str, scream: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = r12a_golem_v1(&mut game, actor, true);
+    let full = r12a_golem_v1(&mut game, actor, false);
+    let link = live_link_v1(&game, host);
+    let equipment = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
+    assert_eq!(game.objects.get(equipment).v4.attached_to, Some(link));
+    let aura = scream.then(|| {
+        let card = put(&mut game, actor, "Unable to Scream", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
+        cast_v1(&mut game, card, &[Target::Object(host)]);
+        settle_choosing_v1(&mut game, None);
+        assert_eq!(game.objects.get(card).v4.attached_to, Some(link));
+        card
+    });
+    let model = put(&mut game, actor, printing, Zone::Battlefield);
+    cover_with_model_v1(&mut game, actor, host, model);
+    let kept = scream || printing == "Gurmag Angler";
+    assert_eq!(
+        game.objects.get(host).card_def,
+        game.objects.get(model).card_def
+    );
+    assert_eq!(
+        engine::object_has_type(&game, host, crate::card_def::CardType::Creature),
+        kept
+    );
+    assert_eq!(
+        game.objects.get(equipment).v4.attached_to,
+        kept.then_some(link)
+    );
+    r21k_first_main_v1(&mut game, actor.opponent());
+    r21k_first_main_v1(&mut game, actor);
+    if let Some(card) = aura {
+        disenchant_aegis_v1(&mut game, actor, card);
+    }
+    assert_eq!(live_link_v1(&game, host), link);
+    assert_eq!(
+        game.objects.get(equipment).v4.attached_to,
+        kept.then_some(link)
+    );
+    assert_eq!(
+        crate::standard_cards_v1::active_aegis_copy(&game, host),
+        kept
+    );
+    if !kept {
+        assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
+            &game, host
+        ));
+        let mut other = reanimated_v1(&game, actor, full).unwrap();
+        check_other_donor_v1(&other, full, host);
+        disenchant_aegis_v1(&mut other, actor, equipment);
+        check_other_donor_v1(&other, full, host);
+        move_aegis_v1(&mut game, equipment, host);
+    }
+    let mut copied = reanimated_v1(&game, actor, host).unwrap();
+    let receiver = golem_recipient_v1(&copied, host, false);
+    assert_relabeled_game_holds_v1("R19cf equipped", actor, &copied);
+    disenchant_aegis_v1(&mut copied, actor, equipment);
+    assert_eq!(
+        copied.objects.get(receiver).card_def,
+        copied.objects.get(full).card_def
+    );
+    let restored = r12a_round_trip_v1(&copied);
+    assert_eq!(copied.state_hash(), restored.state_hash());
+    assert_relabeled_game_holds_v1("R19cf departed", actor, &restored);
+}
+
+#[test]
+fn flat_v9_round19cf_eternal_a_noncreature_host_must_be_equipped_again() {
+    host_form_after_equip_v1("Sol Ring", false);
+}
+
+#[test]
+fn flat_v9_round19cf_eternal_a_creature_host_keeps_the_same_equip() {
+    host_form_after_equip_v1("Gurmag Angler", false);
+}
+
+#[test]
+fn flat_v9_round19cf_eternal_scream_keeps_a_copied_artifact_a_creature() {
+    host_form_after_equip_v1("Sol Ring", true);
+}
+
 fn expired_golem_layer_v1(earlier_exile: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
