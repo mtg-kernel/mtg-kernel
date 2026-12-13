@@ -32793,6 +32793,134 @@ fn flat_v9_round21o_eternal_vision_charm_after_reanimate() {
     r21o_charm_v1(R21oPhasedV1::Later);
 }
 
+/// Lutri can choose a different artifact for the copy. Only the original
+/// spell has a cast receipt, and it is always aimed at the Lattice.
+fn r21s_lutri_charm_v1(change: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(
+        &mut game,
+        actor,
+        "Bloodletter of Aclazotz",
+        Zone::Battlefield,
+    );
+    let lattice = put(&mut game, actor, "Mycosynth Lattice", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::C, 6)]);
+    cast_v1(&mut game, lattice, &[]);
+    settle_choosing_v1(&mut game, None);
+    let charm = put(&mut game, actor, "Vision Charm", Zone::Hand);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    add_mana_v1(&mut game, actor, &[(ManaColor::U, 4)]);
+    cast_v1(&mut game, charm, &[]);
+    run_until_v1(
+        &mut game,
+        |_, d| matches!(d, Decision::CastSpellOrPass { .. }),
+        |_, d| match d {
+            Decision::ChooseSpellMode { .. } => Some(Action::ChooseSpellMode(2)),
+            Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(lattice))),
+            _ => None,
+        },
+    );
+    let original = game.stack.last().expect("Vision Charm").v4.stack_item_id;
+    cast_v1(&mut game, lutri, &[]);
+    let target = if change { host } else { lattice };
+    run_until_v1(&mut game, idle_v1, |state, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(charm)) =>
+        {
+            Some(Action::ChooseTarget(Target::Object(charm)))
+        }
+        Decision::ChooseEffectOption { option_count, .. } => {
+            let spell = state
+                .stack
+                .iter()
+                .find(|item| item.source == charm)
+                .unwrap();
+            let legal = engine::copy_snapshot_replacement_targets(state, spell, actor, &[])
+                .expect("Lutri can copy the artifact mode");
+            let options: Vec<_> = std::iter::once(Target::Object(lattice))
+                .chain(
+                    legal
+                        .into_iter()
+                        .filter(|item| *item != Target::Object(lattice)),
+                )
+                .collect();
+            assert_eq!(options.len(), usize::from(*option_count));
+            let chosen = options
+                .iter()
+                .position(|item| *item == Target::Object(target))
+                .unwrap();
+            Some(Action::ChooseEffectOption(u16::try_from(chosen).unwrap()))
+        }
+        _ => None,
+    });
+    let history = &game.engine.event_history;
+    let (start, copy, id) = history
+        .iter()
+        .enumerate()
+        .find_map(|(at, row)| match row {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            } if origin.parent == charm => Some((at, *copy, *stack_item_id)),
+            _ => None,
+        })
+        .expect("Lutri made the copy");
+    assert_ne!(id, original);
+    assert_eq!(casts_of_v1(&game, copy, start), 0);
+    let left = (start + 1..history.len())
+        .find(|&i| {
+            matches!(
+                history.get(i),
+                Some(CommittedEvent::SpellCopyCeasedV1 { copy: object, stack_item_id })
+                    if *object == copy && *stack_item_id == id
+            )
+        })
+        .expect("the copy ceased");
+    assert!((start + 1..left).any(|i| matches!(
+        history.get(i),
+        Some(CommittedEvent::Targeted { targeting_stack_item, target: aimed, .. })
+            if *targeting_stack_item == id && *aimed == target
+    )));
+    assert!(crate::state::object_is_phased_out(&game, lattice));
+    assert_eq!(crate::state::object_is_phased_out(&game, host), change);
+    let game = r21e_response_v1(game);
+    let expected = if change { 2 } else { 4 };
+    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
+    let copied = reanimated_v1(&game, actor, paid);
+    let mut wrong = Vec::new();
+    r20k_loss_checks_v1(&mut wrong, "Lutri copy", &copied, loss, expected, !change);
+    let back = copied.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            r20d_next_upkeep_v1(state)?;
+            r21k_first_main_v1(state, actor);
+            assert_eq!(state.objects.get(lattice).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(host).zone, Zone::Battlefield);
+            Ok(())
+        })
+    });
+    r20k_loss_checks_v1(
+        &mut wrong,
+        "Lutri copy after untap",
+        &back,
+        loss,
+        expected,
+        !change,
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round21s_eternal_lutri_phases_bloodletter() {
+    r21s_lutri_charm_v1(true);
+}
+
+#[test]
+fn flat_v9_round21s_eternal_lutri_keeps_unrelated_lattice() {
+    r21s_lutri_charm_v1(false);
+}
+
 /// Round 19d of PR #1173 (rulings 1938-1947, review of 80d283b77, finding
 /// 3): as the round 18b Reanimate game, the opponent's Sprite aimed at Dark
 /// Ritual and its Reanimate, cast as though it had flash, returning the
