@@ -3432,6 +3432,39 @@ fn woodland_model_start_v1(
         .min()
 }
 
+/// The Aura can have left before the host is copied. Conversely an Aura
+/// first applied after the change cannot keep the equipment attached then.
+fn creature_aura_at_host_change_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> bool {
+    use crate::card_def::AttachmentDef;
+    CARD_DEFS.iter().enumerate().any(|(index, form)| {
+        if !matches!(
+            form.attachment,
+            Some(AttachmentDef::AuraArtifactAnimation(_) | AttachmentDef::AuraCreatureOverride(_))
+        ) || !form.is_executable()
+        {
+            return false;
+        }
+        let Ok(printing) = u16::try_from(index) else {
+            return false;
+        };
+        state.objects.iter().any(|(object, _)| {
+            if object == host.object {
+                return false;
+            }
+            let Some((Zone::Battlefield, zone_change_count)) = zone_and_zcc_at(state, object, at)
+            else {
+                return false;
+            };
+            let source = ObjectLinkV4 {
+                object,
+                zone_change_count,
+            };
+            earlier_attachment_form_v1(state, source, printing)
+                && aura_enchanted_v1(state, host, source, printing, at) != Some(false)
+        })
+    })
+}
+
 /// A noncreature printing can still carry equipment through an independent
 /// type effect. Preserve both live grants and ones that could have ended
 /// since the change. The host may itself have left after the capture.
@@ -3451,7 +3484,6 @@ fn aegis_host_could_stay_creature_v1(
         || values.mods.added_creature
         || has_unexpired_absorbing_before(state, host, at)
         || crate::eternal_vintage_v1::has_type_override(state, id, CardType::Creature) == Some(true)
-        || crate::continuous_characteristics_v1::creature_override(state, id).is_some()
         || crate::standard_creatures_v1::animated_creature(state, id)
         || crate::eternal_cube_c9a_v1::is_earthbent(state, id)
         || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, id).is_some()
@@ -3483,9 +3515,10 @@ fn aegis_host_could_stay_creature_v1(
     }) {
         return true;
     }
-    if ["Unable to Scream", "Swift Reconfiguration"]
-        .into_iter()
-        .any(|name| any_permanent_named_on_battlefield_at(state, name, Some(id), at))
+    if creature_aura_at_host_change_v1(state, host, at)
+        || ["Unable to Scream", "Swift Reconfiguration"]
+            .into_iter()
+            .any(|name| any_permanent_named_on_battlefield_at(state, name, Some(id), at))
     {
         return true;
     }
@@ -4033,11 +4066,11 @@ fn second_etali_cast_possible_v1(
     true
 }
 
-/// A later incarnation of the printed Aegis can be under several copies.
-/// Recover its bottom printing only for the old loan or its entry model.
+/// A later incarnation of the equipment, model or Aura can be under
+/// several copies. Recover its bottom printing for the earlier incarnation.
 /// The earlier incarnation can also have acquired the name by copying.
-fn earlier_aegis_v1(state: &GameState, link: ObjectLinkV4, aegis: u16) -> bool {
-    if link_could_have_card_def(state, link, aegis) {
+fn earlier_attachment_form_v1(state: &GameState, link: ObjectLinkV4, printing: u16) -> bool {
+    if link_could_have_card_def(state, link, printing) {
         return true;
     }
     let Some(live) = state.objects.try_get(link.object) else {
@@ -4053,8 +4086,8 @@ fn earlier_aegis_v1(state: &GameState, link: ObjectLinkV4, aegis: u16) -> bool {
                 zone_change_count: live.zone_change_count,
             },
             link.zone_change_count,
-        ) == Some(aegis)
-        && entering_definition_v1(state, link).is_none_or(|printed| printed == aegis)
+        ) == Some(printing)
+        && entering_definition_v1(state, link).is_none_or(|printed| printed == printing)
 }
 
 /// A cast Metamorph need not name its model. A later change on another
@@ -4073,7 +4106,7 @@ fn aegis_model_at_entry_v1(
         object,
         zone_change_count,
     };
-    if !earlier_aegis_v1(state, link, aegis) {
+    if !earlier_attachment_form_v1(state, link, aegis) {
         return false;
     }
     let history = &state.engine.event_history;
@@ -4538,7 +4571,7 @@ fn aegis_borrow_at_v1(
         };
         (object != donor.object
             && required.is_none_or(|matched| matched == link)
-            && earlier_aegis_v1(state, link, equipment))
+            && earlier_attachment_form_v1(state, link, equipment))
         .then_some(link)
     };
     let history = &state.engine.event_history[..at];
@@ -8570,10 +8603,11 @@ fn bloodletter_elk_window_v1(
 /// A returning Aura enters attached, without announcing its host as
 /// a target. Once the attachment is lost it could have enchanted this
 /// incarnation only if the host already existed when the Aura arrived.
-fn bloodletter_enchanted_v1(
+fn aura_enchanted_v1(
     state: &GameState,
     host: ObjectLinkV4,
     source: ObjectLinkV4,
+    printing: u16,
     at: usize,
 ) -> Option<bool> {
     let aura = state.objects.get(source.object);
@@ -8606,7 +8640,7 @@ fn bloodletter_enchanted_v1(
                         && receipt.stack_zone_change_count.checked_add(1)
                             == Some(source.zone_change_count)
                         && crate::cast_identity_v1::checked_printing(state, i, receipt, aura.owner)
-                            == Ok(Some(aura.card_def))
+                            == Ok(Some(printing))
                         && last_target_before_v1(state, receipt.stack_item_id, entry)
                             == Some((host.object, host.zone_change_count))
                 }),
@@ -8868,7 +8902,7 @@ fn bloodletter_aura_at_v1(
             object,
             zone_change_count: generation,
         };
-        let enchanted = bloodletter_enchanted_v1(state, host, source, at);
+        let enchanted = aura_enchanted_v1(state, host, source, aura.card_def, at);
         if enchanted == Some(false) {
             continue;
         }
