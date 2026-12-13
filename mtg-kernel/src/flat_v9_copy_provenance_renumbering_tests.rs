@@ -50977,6 +50977,7 @@ enum WoodlandFollowV1 {
     EndStep,
     Renew,
     RenewCurie,
+    Discard,
     GiveAway,
 }
 
@@ -51067,7 +51068,7 @@ fn woodland_capture_from_v1(
     }
     let copied = reanimated_v1(&game, actor, host).and_then(|mut s| {
         match follow {
-            WoodlandFollowV1::Capture => {}
+            WoodlandFollowV1::Capture | WoodlandFollowV1::Discard => {}
             WoodlandFollowV1::GiveAway => {
                 let find = put(&mut s, actor, "Dark Ritual", Zone::Library);
                 add_mana_v1(&mut s, actor, &[(ManaColor::C, 1)]);
@@ -51115,6 +51116,9 @@ fn woodland_capture_from_v1(
         }
         Ok(s)
     });
+    if follow == WoodlandFollowV1::Discard {
+        check_pre_expiration_v1(copied.as_ref().unwrap(), host, true);
+    }
     let cleaned = copied
         .as_ref()
         .map_err(Clone::clone)
@@ -51292,6 +51296,131 @@ fn flat_v9_round19bx_eternal_a_renewed_stage_pays_with_its_own_tap() {
 #[test]
 fn flat_v9_round19bx_eternal_a_borrowed_curie_retires_woodland() {
     woodland_capture_v1("Mind Stone", "Myr Enforcer", WoodlandFollowV1::RenewCurie);
+}
+
+/// Saving after the discard decision or its answer must still show
+/// both temporary copies. Inti then opens priority with both gone.
+fn check_pre_expiration_v1(base: &GameState, host: ObjectId, woodland: bool) {
+    use crate::engine::ordinary_cleanup_v1;
+    let actor = PlayerId::P0;
+    let link = live_link_v1(base, host);
+    let receiver = golem_recipient_v1(base, host, false);
+    let captured = base.objects.get(receiver).card_def;
+    let mut game = base.clone();
+    put(
+        &mut game,
+        actor,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    for _ in 0..8 {
+        put(&mut game, actor, "Forest", Zone::Hand);
+    }
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::End && idle_v1(s, d),
+        |_, _| None,
+    );
+    let end = game.clone();
+    run_until_v1(
+        &mut game,
+        |s, d| s.step == Step::Cleanup && matches!(d, Decision::Discard { count: 1, .. }),
+        |_, _| None,
+    );
+    assert!(ordinary_cleanup_v1::owns_discard(
+        &game,
+        game.engine.pending_discard.as_ref().unwrap()
+    ));
+    let prompt = game.clone();
+    let mut resumed = r12a_round_trip_v1(&prompt);
+    let discard = first_answer_v1(&next_v1(&mut game));
+    for s in [&mut game, &mut resumed] {
+        act_v1(s, discard.clone());
+        assert_eq!(s.step, Step::Cleanup);
+        assert!(s.engine.pending_discard.is_none());
+        assert!(!ordinary_cleanup_v1::at_priority(s));
+    }
+    assert_eq!(game.state_hash(), resumed.state_hash());
+    let mut wrong = Vec::new();
+    for (label, s) in [("end", &end), ("discard", &prompt), ("answered", &game)] {
+        let label = format!("R19by {label} Woodland={woodland}");
+        assert_eq!(s.objects.get(host).card_def, captured);
+        assert!(crate::eternal_cube_c8b_v1::has_saheeli_copy_link(s, link));
+        let mut edited = s.clone();
+        edited
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .c8b
+            .saheeli_copies
+            .retain(|r| r.host != link);
+        assert_ne!(&edited, s);
+        verdict_v1(
+            &mut wrong,
+            &format!("{label} missing Saheeli"),
+            &edited,
+            true,
+        );
+        if woodland {
+            let mut edited = s.clone();
+            edited
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .c5c
+                .woodland_copies
+                .retain(|l| *l != link);
+            assert_ne!(&edited, s);
+            verdict_v1(&mut wrong, &format!("{label} no expiry"), &edited, true);
+            let mut edited = s.clone();
+            edited
+                .eternal_v1
+                .as_mut()
+                .unwrap()
+                .e7a
+                .copies
+                .retain(|r| r.host != link);
+            assert_ne!(&edited, s);
+            verdict_v1(&mut wrong, &format!("{label} no Woodland"), &edited, true);
+        }
+        let restored = r12a_round_trip_v1(s);
+        assert_eq!(restored.state_hash(), s.state_hash());
+        verdict_v1(&mut wrong, &label, &restored, false);
+        assert_relabeled_game_holds_v1(&label, actor, s);
+    }
+    let mut after_answer = r12a_round_trip_v1(&game);
+    for s in [&mut game, &mut resumed, &mut after_answer] {
+        run_until_v1(
+            s,
+            |g, d| ordinary_cleanup_v1::at_priority(g) && idle_v1(g, d),
+            |_, _| None,
+        );
+        assert_eq!(s.step, Step::Cleanup);
+        assert!(!crate::eternal_cube_c8b_v1::has_saheeli_copy_link(s, link));
+        assert!(!crate::eternal_legacy_e7a_v1::active_copy(s, host));
+        assert_eq!(s.objects.get(host).name, "Mind Stone");
+        assert_eq!(s.objects.get(receiver).card_def, captured);
+        verdict_v1(&mut wrong, "after expiration", s, false);
+    }
+    assert_eq!(game.state_hash(), resumed.state_hash());
+    assert_eq!(game.state_hash(), after_answer.state_hash());
+    assert_relabeled_game_holds_v1("expired", actor, &game);
+    r21k_first_main_v1(&mut game, actor.opponent());
+    verdict_v1(&mut wrong, "next turn", &game, false);
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19by_eternal_saheeli_survives_the_cleanup_discard() {
+    let actor = PlayerId::P0;
+    let (s, [stone, _]) = r10d_saheeli_stone_v1(actor);
+    let copied = reanimated_v1(&s, actor, stone).unwrap();
+    check_pre_expiration_v1(&copied, stone, false);
+}
+
+#[test]
+fn flat_v9_round19by_eternal_woodland_survives_the_cleanup_discard() {
+    woodland_capture_v1("Mind Stone", "Myr Enforcer", WoodlandFollowV1::Discard);
 }
 
 #[test]
