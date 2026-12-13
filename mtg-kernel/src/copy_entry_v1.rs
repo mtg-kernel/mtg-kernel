@@ -3902,6 +3902,22 @@ fn aegis_deferral_possible_v1(
         return false;
     }
     let prior = &state.engine.event_history[..entered];
+    // A resolving parent finishes before players can respond to the child.
+    // An older spell countered by such a response was only waiting below it.
+    let history = &state.engine.event_history;
+    let parent_limit = (publication + 1..exile).find(|&i| {
+        matches!(
+            history[i],
+            CommittedEvent::PublishedCastIdentityV1 { .. }
+                | CommittedEvent::SpellCopyCreatedV1 { .. }
+                | CommittedEvent::ZoneChange {
+                    from: Zone::Stack,
+                    ..
+                }
+                | CommittedEvent::SpellCopyCeasedV1 { .. }
+                | CommittedEvent::PrepareCopyCeasedV1 { .. }
+        )
+    });
     let mut payment = origin == Some(Zone::Exile);
     for (at, row) in prior.iter().enumerate().rev() {
         if aegis_step_crossed_v1(row) {
@@ -3927,12 +3943,10 @@ fn aegis_deferral_possible_v1(
                 _ => {}
             }
         }
-        // A resolving parent is still present when the child is cast,
-        // then finishes before the deferred Aegis trigger can resolve.
-        // A spell waiting below both cannot be that parent.
-        if spell_waiting_v1(state, at, publication) == Some(true)
-            && spell_waiting_v1(state, at, exile) == Some(false)
-        {
+        if parent_limit.is_some_and(|limit| {
+            spell_waiting_v1(state, at, publication) == Some(true)
+                && spell_waiting_v1(state, at, limit + 1) == Some(false)
+        }) {
             return true;
         }
     }
