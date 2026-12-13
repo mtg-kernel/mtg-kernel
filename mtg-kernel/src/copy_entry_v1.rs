@@ -6717,6 +6717,85 @@ fn dress_down_at_loss_v1(state: &GameState, host: ObjectLinkV4, at: usize) -> Op
     (!uncertain).then_some(false)
 }
 
+/// A regenerated creature still loses its abilities. The live removal
+/// is keyed to the turn and incarnation. After it expires, neither the
+/// value of X nor the set of survivors is in the cast receipt.
+#[cfg(feature = "popular-202612-fixtures")]
+fn black_sun_at_loss_v1(
+    state: &GameState,
+    host: ObjectLinkV4,
+    at: usize,
+    entered: Option<ReturnEntryTimeV1>,
+) -> Option<bool> {
+    let history = &state.engine.event_history;
+    let live = state.objects.get(host.object);
+    if live.zone == Zone::Battlefield && live.zone_change_count == host.zone_change_count {
+        match crate::popular_w07_v1::removal_timestamp(state, host.object) {
+            Some(stamp) if entered.is_some_and(|e| e.exact && stamp < e.latest) => {
+                return Some(true);
+            }
+            None if state.step != crate::state::Step::Untap
+                && !history[at + 1..].iter().any(|row| {
+                    matches!(
+                        row,
+                        CommittedEvent::UpkeepBegan { .. }
+                            | CommittedEvent::ExtraTurnBeganV1 { .. }
+                    )
+                }) =>
+            {
+                return Some(false);
+            }
+            _ => {}
+        }
+    }
+    let Some(sun) = card_id_by_name("Day of Black Sun") else {
+        return Some(false);
+    };
+    // A normal round advances on the starting player's turn. Extra
+    // turns use an explicit occurrence. A later Day or an earlier
+    // incarnation of the creature cannot explain this loss.
+    let begin = history[..at]
+        .iter()
+        .rposition(|row| match row {
+            CommittedEvent::UpkeepBegan { player } => *player == state.starting_player,
+            CommittedEvent::ExtraTurnBeganV1 { .. } => true,
+            _ => false,
+        })
+        .unwrap_or(0);
+    let possible = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .take_while(|(i, _)| *i < at)
+        .any(|(i, row)| {
+            let CommittedEvent::PublishedCastIdentityV1 { receipt } = row else {
+                return false;
+            };
+            if i < begin
+                || !state.objects.try_get(receipt.spell).is_some_and(|live| {
+                    crate::cast_identity_v1::checked_printing(state, i, receipt, live.owner)
+                        == Ok(Some(sun))
+                })
+            {
+                return false;
+            }
+            let left = history[i + 1..at].iter().position(|event| match event {
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    ..
+                } => *object == receipt.spell,
+                CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                    *stack_item_id == receipt.stack_item_id
+                }
+                _ => false,
+            });
+            left.is_some_and(|offset| {
+                zone_and_zcc_before(state, host.object, i + 1 + offset)
+                    == Some((Zone::Battlefield, host.zone_change_count))
+            })
+        });
+    (!possible).then_some(false)
+}
+
 /// Reanimate records one loss. Each active Bloodletter controlled by the
 /// opponent on their turn doubles it once. Keep only those discrete amounts.
 /// A fixture can start in the first main phase, before any recorded upkeep.
@@ -6759,6 +6838,8 @@ fn replaced_loss_matches_v1(
             continue;
         }
         let suppressed = [
+            #[cfg(feature = "popular-202612-fixtures")]
+            black_sun_at_loss_v1(state, host, at, entered),
             dress_down_at_loss_v1(state, host, at),
             bloodletter_aura_at_v1(state, host, at, entered),
             suppression_without_auras_v1(state, host, at, entered),
