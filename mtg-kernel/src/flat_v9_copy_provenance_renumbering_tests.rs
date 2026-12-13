@@ -47564,7 +47564,19 @@ fn check_late_equip_v1(target: fn(&mut GameState, ObjectId)) {
     check_other_donor_v1(&copied, model, host);
 }
 
-fn host_form_after_equip_v1(printing: &str, scream: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostAuraV1 {
+    None,
+    Scream,
+    Glyph,
+    RemovedGlyph,
+    RemovedWitness,
+    OtherGlyph,
+    LateWitness,
+}
+
+fn host_form_after_equip_v1(printing: &str, setup: HostAuraV1) {
+    use crate::card_def::CardType;
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -47572,23 +47584,52 @@ fn host_form_after_equip_v1(printing: &str, scream: bool) {
     let link = live_link_v1(&game, host);
     let equipment = equip_borrowed_v1(&mut game, actor, host, "Boulderbranch Golem");
     assert_eq!(game.objects.get(equipment).v4.attached_to, Some(link));
-    let aura = scream.then(|| {
-        let card = put(&mut game, actor, "Unable to Scream", Zone::Hand);
-        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1)]);
-        cast_v1(&mut game, card, &[Target::Object(host)]);
-        settle_choosing_v1(&mut game, None);
-        assert_eq!(game.objects.get(card).v4.attached_to, Some(link));
+    let enchant = |s: &mut GameState, name: &str, target: ObjectId| {
+        let card = put(s, actor, name, Zone::Hand);
+        add_mana_v1(s, actor, &[(ManaColor::U, 1)]);
+        if name == "Zoetic Glyph" {
+            add_mana_v1(s, actor, &[(ManaColor::C, 2)]);
+        }
+        cast_v1(s, card, &[Target::Object(target)]);
+        settle_choosing_v1(s, None);
+        assert_eq!(
+            s.objects.get(card).v4.attached_to,
+            Some(live_link_v1(s, target))
+        );
         card
-    });
+    };
+    let aura = match setup {
+        HostAuraV1::None | HostAuraV1::LateWitness => None,
+        HostAuraV1::Scream => Some(enchant(&mut game, "Unable to Scream", host)),
+        HostAuraV1::Glyph | HostAuraV1::RemovedGlyph => {
+            Some(enchant(&mut game, "Zoetic Glyph", host))
+        }
+        HostAuraV1::OtherGlyph => Some(enchant(&mut game, "Zoetic Glyph", full)),
+        HostAuraV1::RemovedWitness => {
+            let card = enchant(&mut game, "Witness Protection", host);
+            // Witness replaces the types. Saheeli's first target must be an artifact.
+            let coating = put(&mut game, actor, "Liquimetal Coating", Zone::Battlefield);
+            activate_v1(&mut game, coating, 0, &[Target::Object(host)]);
+            settle_choosing_v1(&mut game, None);
+            assert!(engine::object_has_type(&game, host, CardType::Artifact));
+            Some(card)
+        }
+    };
     let model = put(&mut game, actor, printing, Zone::Battlefield);
     cover_with_model_v1(&mut game, actor, host, model);
-    let kept = scream || printing == "Gurmag Angler";
+    let kept = matches!(
+        setup,
+        HostAuraV1::Scream
+            | HostAuraV1::Glyph
+            | HostAuraV1::RemovedGlyph
+            | HostAuraV1::RemovedWitness
+    ) || printing == "Gurmag Angler";
     assert_eq!(
         game.objects.get(host).card_def,
         game.objects.get(model).card_def
     );
     assert_eq!(
-        engine::object_has_type(&game, host, crate::card_def::CardType::Creature),
+        engine::object_has_type(&game, host, CardType::Creature),
         kept
     );
     assert_eq!(
@@ -47597,7 +47638,7 @@ fn host_form_after_equip_v1(printing: &str, scream: bool) {
     );
     r21k_first_main_v1(&mut game, actor.opponent());
     r21k_first_main_v1(&mut game, actor);
-    if let Some(card) = aura {
+    if let Some(card) = aura.filter(|_| setup != HostAuraV1::Glyph) {
         disenchant_aegis_v1(&mut game, actor, card);
     }
     assert_eq!(live_link_v1(&game, host), link);
@@ -47613,11 +47654,19 @@ fn host_form_after_equip_v1(printing: &str, scream: bool) {
         assert!(crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(
             &game, host
         ));
+        let late = (setup == HostAuraV1::LateWitness)
+            .then(|| enchant(&mut game, "Witness Protection", host));
         let mut other = reanimated_v1(&game, actor, full).unwrap();
         check_other_donor_v1(&other, full, host);
         disenchant_aegis_v1(&mut other, actor, equipment);
         check_other_donor_v1(&other, full, host);
+        if let Some(card) = late {
+            disenchant_aegis_v1(&mut game, actor, card);
+        }
         move_aegis_v1(&mut game, equipment, host);
+    }
+    if setup == HostAuraV1::Glyph {
+        assert_eq!(game.objects.get(aura.unwrap()).v4.attached_to, Some(link));
     }
     let mut copied = reanimated_v1(&game, actor, host).unwrap();
     let receiver = golem_recipient_v1(&copied, host, false);
@@ -47634,17 +47683,42 @@ fn host_form_after_equip_v1(printing: &str, scream: bool) {
 
 #[test]
 fn flat_v9_round19cf_eternal_a_noncreature_host_must_be_equipped_again() {
-    host_form_after_equip_v1("Sol Ring", false);
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::None);
 }
 
 #[test]
 fn flat_v9_round19cf_eternal_a_creature_host_keeps_the_same_equip() {
-    host_form_after_equip_v1("Gurmag Angler", false);
+    host_form_after_equip_v1("Gurmag Angler", HostAuraV1::None);
 }
 
 #[test]
 fn flat_v9_round19cf_eternal_scream_keeps_a_copied_artifact_a_creature() {
-    host_form_after_equip_v1("Sol Ring", true);
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::Scream);
+}
+
+#[test]
+fn flat_v9_round19cl_eternal_glyph_keeps_the_equipped_artifact_a_creature() {
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::Glyph);
+}
+
+#[test]
+fn flat_v9_round19cl_eternal_glyph_can_leave_after_the_host_reverts() {
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::RemovedGlyph);
+}
+
+#[test]
+fn flat_v9_round19cl_eternal_witness_can_leave_after_the_host_reverts() {
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::RemovedWitness);
+}
+
+#[test]
+fn flat_v9_round19cl_eternal_glyph_on_another_golem_cannot_preserve_the_equip() {
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::OtherGlyph);
+}
+
+#[test]
+fn flat_v9_round19cl_eternal_witness_after_detachment_cannot_preserve_the_equip() {
+    host_form_after_equip_v1("Sol Ring", HostAuraV1::LateWitness);
 }
 
 fn expired_golem_layer_v1(earlier_exile: bool) {
