@@ -18,9 +18,12 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 15 keeps copies valid across donor movement, including aborted casts,
+/// 16 keeps copies valid across donor movement, including aborted casts,
 /// preserves prototype status through phasing, and checks recorded copy
 /// origins during play and restore (#1151).
+///
+/// 15 keeps a creature's direct entry triggers when Flash sacrifices it.
+/// Players choose targets after Flash finishes resolving (#1207).
 ///
 /// 14 stops six Pauper effects when a tap, zone change, mana addition,
 /// discard or sacrifice exceeds the step limit (#1133).
@@ -64,7 +67,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 15;
+pub const ENGINE_RULES_VERSION_V1: u32 = 16;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

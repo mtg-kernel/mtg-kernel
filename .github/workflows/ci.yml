@@ -807,6 +807,9 @@ jobs:
             engine::t17_event_adapter_tests::resolution::master_of_death_ \
             engine::t17_event_adapter_tests::selections::ringleader_ \
             engine::t17_event_adapter_tests::selections::ice_tap_ \
+            eternal_cube_c9c_v1::event_adapter_bound_tests::flash_ \
+            eternal_e5a_v1::choices::tests::flash_ \
+            engine::t17_r19_w_tests::flash_ \
             engine::t17_event_adapter_tests::selections::ichorid_ \
             engine::t17_r13_x_cx1_tests::floodpits_drowner_ \
             engine::t17_event_adapter_tests::resolution::tamiyo_ultimate_ \
