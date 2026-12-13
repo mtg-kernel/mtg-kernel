@@ -3582,6 +3582,132 @@ fn second_etali_cast_possible_v1(
             == Some((Zone::Exile, next.origin_zone_change_count))
 }
 
+/// A cast Metamorph need not name its model. A later change on another
+/// permanent is not evidence that it could supply the earlier Aegis.
+fn aegis_model_at_entry_v1(
+    state: &GameState,
+    object: ObjectId,
+    aegis: u16,
+    entered: usize,
+) -> bool {
+    let Some((Zone::Battlefield, zone_change_count)) = zone_and_zcc_at(state, object, entered)
+    else {
+        return false;
+    };
+    let link = ObjectLinkV4 {
+        object,
+        zone_change_count,
+    };
+    if !link_could_have_card_def(state, link, aegis) {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let mut initial = noncast_entry_link(state, link, entered).map(|copy| copy.copied.card_def);
+    let mut saheeli = false;
+    let mut absorbing = false;
+    for (i, row) in history[..entered].iter().enumerate().rev() {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = row else {
+            if let CommittedEvent::CreateToken {
+                object: created,
+                token_def,
+                ..
+            } = row
+            {
+                if *created == object {
+                    initial.get_or_insert(*token_def);
+                    break;
+                }
+            }
+            continue;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::SaheeliApplied {
+                host,
+                model,
+                source,
+                stack_item,
+                values,
+            } if *host == link && !saheeli => {
+                saheeli = true;
+                if values.card_def == aegis
+                    && !has_upkeep_between(state, i + 1, entered)
+                    && saheeli_application_direct_v1(
+                        state,
+                        i,
+                        *source,
+                        *stack_item,
+                        link,
+                        *model,
+                        values,
+                    )
+                {
+                    return true;
+                }
+            }
+            ProvenanceV1::AbsorbingCopyApplied {
+                host,
+                donor,
+                until_turn_of,
+                card_def,
+                face_index,
+                stack_item,
+                ..
+            } if *host == link && !absorbing => {
+                absorbing = true;
+                if *card_def == aegis
+                    && !has_player_upkeep_between(state, *until_turn_of, i + 1, entered)
+                    && absorbing_application_direct_v1(
+                        state,
+                        i,
+                        link,
+                        *donor,
+                        *until_turn_of,
+                        *card_def,
+                        *face_index,
+                        *stack_item,
+                    )
+                {
+                    return true;
+                }
+            }
+            ProvenanceV1::EntryCopyApplied { host, values, .. } if *host == link => {
+                initial = Some(values.card_def);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(printing) = initial
+        .or_else(|| physical_printing_v1(state, object))
+        .or_else(|| entering_definition_v1(state, link))
+    else {
+        return true;
+    };
+    if printing == aegis {
+        return true;
+    }
+    // Some entry copies have no timed choice. Do not demand a receipt
+    // for them or for a possible Woodland activation.
+    if initial.is_none()
+        && CARD_DEFS.get(usize::from(printing)).is_some_and(|def| {
+            matches!(
+                def.name,
+                "Phyrexian Metamorph"
+                    | crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE
+                    | crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN
+            ) || has_creature_copy_rule(def.name)
+        })
+    {
+        return true;
+    }
+    if !link_had_name(state, link, "Shifting Woodland") {
+        return false;
+    }
+    let (turn_start, _) = turn_window_containing(state, entered);
+    let start = latest_battlefield_entry(state, object, entered).map_or(0, |i| i + 1);
+    woodland_model_start_v1(state, link, aegis, start.max(turn_start), entered).is_some()
+}
+
 /// A later change into an Aegis cannot supply an earlier exile trigger.
 /// Preserve older writers that let the same source lend a card from
 /// another linked ability. A retained link is checked independently.
@@ -3642,13 +3768,16 @@ fn linked_exile_entry_possible_v1(
         source.object,
         source.zone_change_count,
         |id| {
-            linked(id)
-                && any_permanent_named_on_battlefield_at(
-                    state,
-                    CARD_DEFS[usize::from(id)].name,
-                    Some(source.object),
-                    entered,
-                )
+            if !linked(id) {
+                return false;
+            }
+            let name = CARD_DEFS[usize::from(id)].name;
+            if name == "Assimilation Aegis" {
+                return state.objects.iter().any(|(object, _)| {
+                    object != source.object && aegis_model_at_entry_v1(state, object, id, entered)
+                });
+            }
+            any_permanent_named_on_battlefield_at(state, name, Some(source.object), entered)
         },
     )
 }
