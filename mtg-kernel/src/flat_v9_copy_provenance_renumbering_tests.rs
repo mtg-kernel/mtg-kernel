@@ -9735,8 +9735,10 @@ fn flat_v9_round16h_eternal_aegis_over_saheelis_stone() {
                                 if copy.copied.source == stone =>
                             {
                                 assert_eq!(copy.copied.card_def, borrowed);
-                                let values = copy.values.as_ref().expect("Saheeli added artifact");
-                                assert!(values.mods.added_artifact && !values.prototyped);
+                                assert!(
+                                    copy.values.is_none(),
+                                    "the borrow has neither a prototype nor an Artifact grant"
+                                );
                                 Some(entrant.source)
                             }
                             _ => None,
@@ -33862,6 +33864,172 @@ fn renewed_saheeli_v1(paid: bool) {
     assert_eq!(game.objects.get(receiver).card_def, original);
     check_golem_mark_v1(&mut wrong, "R19m cleaned", &game, host, paid, false);
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
+}
+
+/// A real noncast capture on either side of equipping Aegis. With the
+/// same printing only the visible Artifact grant distinguishes the captures.
+fn r19n_borrow_v1(same: bool, image: bool) {
+    use crate::copy_entry_v1::capture_battlefield_copiable_values as capture;
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let host = put(&mut game, actor, "Baleful Strix", Zone::Battlefield);
+    let initial = game.objects.get(host).card_def;
+    let model = put(
+        &mut game,
+        actor,
+        if same {
+            "Llanowar Elves"
+        } else {
+            "Gurmag Angler"
+        },
+        Zone::Battlefield,
+    );
+    cover_with_model_v1(&mut game, actor, host, model);
+    let saheeli = capture(&game, host).unwrap();
+    assert!(saheeli.mods.added_artifact);
+    let prior = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let start = game.engine.event_history.len();
+    let aegis = equip_borrowed_v1(&mut game, actor, host, "Llanowar Elves");
+    let exile = start
+        + game.engine.event_history[start..]
+            .iter()
+            .position(|row| {
+                matches!(row, CommittedEvent::ZoneChange {
+            object, from: Zone::Battlefield, to: Zone::Exile, ..
+        } if game.objects.get(*object).v4.exiled_by == Some(live_link_v1(&game, aegis)))
+            })
+            .expect("the separate Elves were exiled by Aegis");
+    let exposed = capture(&game, host).unwrap();
+    assert_eq!(exposed.card_def == saheeli.card_def, same);
+    assert!(
+        crate::eternal_cube_c8b_v1::current_copy_mods(&game, live_link_v1(&game, host))
+            .unwrap()
+            .added_artifact
+    );
+    assert!(
+        exposed.mods.is_empty(),
+        "borrowed Elves have no Artifact grant"
+    );
+    let later = reanimate_metamorph_copying_v1(&mut game, actor, host);
+    let record = |receiver| {
+        game.engine
+            .event_history
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| {
+                let CommittedEvent::MeddlingMageEntryV1 { journal } = row else {
+                    return None;
+                };
+                match journal.as_ref() {
+                    JournalV1::MetamorphCopied { entrant, copy, .. }
+                        if entrant.source == receiver =>
+                    {
+                        assert_eq!(copy.copied.source, host);
+                        Some((i, copy.values.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("the corresponding Metamorph capture")
+    };
+    let (earlier_row, original) = record(prior);
+    let (later_row, borrowed) = record(later);
+    assert!(earlier_row < exile && exile < later_row);
+    assert_eq!(original.as_ref(), Some(&saheeli));
+    assert!(borrowed.is_none());
+    // Metamorph receives its own Artifact exception even on the borrow.
+    assert!(capture(&game, later).unwrap().mods.added_artifact);
+    let receiver = if image {
+        let copy = put(&mut game, actor, "Phantasmal Image", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        cast_v1(&mut game, copy, &[]);
+        entry_choosing_v1(&mut game, copy, host, idle_v1);
+        copy
+    } else {
+        paid_golem_v1(&mut game, actor, host)
+    };
+    let received = capture(&game, receiver).unwrap();
+    assert_eq!(received.card_def, exposed.card_def);
+    assert!(!received.mods.added_artifact);
+    assert_eq!(received.mods.illusion_sacrifice, image);
+    let captured = reanimated_v1(&game, actor, receiver);
+    let removed = captured.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            disenchant_aegis_v1(state, actor, aegis);
+            assert_eq!(capture(state, host).unwrap(), saheeli);
+            Ok(())
+        })
+    });
+    let cleaned = removed.as_ref().map_err(Clone::clone).and_then(|done| {
+        continued_v1(done, |state| {
+            run_until_v1(
+                state,
+                |state, decision| {
+                    state.active_player == actor.opponent()
+                        && state.step == Step::Main1
+                        && idle_v1(state, decision)
+                },
+                |_, _| None,
+            );
+            assert_eq!(state.objects.get(host).card_def, initial);
+            Ok(())
+        })
+    });
+    let mut wrong = Vec::new();
+    for (stage, result) in [
+        ("attached", &captured),
+        ("removed", &removed),
+        ("cleaned", &cleaned),
+    ] {
+        let label = format!("R19n {stage} same={same} image={image}");
+        let erase = |state: &GameState| {
+            with_history_row_v1(state, earlier_row, |row| {
+                row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                    serde_json::Value::Null;
+            })
+        };
+        let foreign = |state: &GameState| {
+            with_history_row_v1(state, later_row, |row| {
+                let mut values = exposed.clone();
+                values.mods.added_vigilance = true;
+                row["MeddlingMageEntryV1"]["journal"]["MetamorphCopied"]["copy"]["values"] =
+                    serde_json::to_value(values).unwrap();
+            })
+        };
+        finished_verdicts_v1(
+            &mut wrong,
+            &label,
+            result,
+            &[
+                ("missing exile", &|s| r9_unrelated_row_v1(s, exile)),
+                ("borrow used before exile", &erase),
+                ("unrelated Vigilance grant", &foreign),
+            ],
+        );
+        if let Ok(state) = result {
+            assert_eq!(capture(state, receiver).unwrap(), received);
+            let restored = with_history_row_v1(&erase(state), earlier_row, |row| {
+                *row = serde_json::to_value(&state.engine.event_history[earlier_row]).unwrap();
+            });
+            verdict_v1(&mut wrong, &format!("{label} restored"), &restored, false);
+            b21_verdict_v1(&mut wrong, &label, || {
+                assert_relabeled_game_holds_v1(&label, actor, state)
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn flat_v9_round19n_eternal_image_copies_borrow_above_same_saheeli_printing() {
+    r19n_borrow_v1(true, true);
+}
+
+#[test]
+fn flat_v9_round19n_eternal_paid_token_copies_borrow_above_different_saheeli_printing() {
+    r19n_borrow_v1(false, false);
 }
 
 #[test]
