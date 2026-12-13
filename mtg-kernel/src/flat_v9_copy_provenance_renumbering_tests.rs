@@ -42277,6 +42277,15 @@ fn flat_v9_round19ai_eternal_an_earlier_wrenn_target_cannot_explain_swords() {
 
 #[test]
 fn flat_v9_round19ai_eternal_a_completed_response_allows_the_earlier_exile_trigger() {
+    completed_aegis_response_v1(false);
+}
+
+#[test]
+fn flat_v9_round19ai_eternal_a_ceased_prepare_spell_allows_the_earlier_exile_trigger() {
+    completed_aegis_response_v1(true);
+}
+
+fn completed_aegis_response_v1(prepare: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let host = r12a_golem_v1(&mut game, actor, true);
@@ -42286,6 +42295,25 @@ fn flat_v9_round19ai_eternal_a_completed_response_allows_the_earlier_exile_trigg
         "Boulderbranch Golem",
         Zone::Battlefield,
     );
+    let response = if prepare {
+        let emeritus = put(&mut game, actor, "Emeritus of Ideation", Zone::Hand);
+        add_mana_v1(&mut game, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+        cast_v1(&mut game, emeritus, &[]);
+        settle_choosing_v1(&mut game, None);
+        let copy = game
+            .exile
+            .iter()
+            .copied()
+            .find(|&id| game.objects.get(id).name == "Ancestral Recall")
+            .expect("prepared Recall");
+        (copy, ManaColor::U, Target::Player(actor))
+    } else {
+        (
+            put(&mut game, actor, "Shock", Zone::Hand),
+            ManaColor::R,
+            Target::Object(card),
+        )
+    };
     let aegis = put(&mut game, actor, "Assimilation Aegis", Zone::Hand);
     add_mana_v1(&mut game, actor, &[(ManaColor::W, 1), (ManaColor::U, 2)]);
     cast_v1(&mut game, aegis, &[]);
@@ -42299,11 +42327,32 @@ fn flat_v9_round19ai_eternal_a_completed_response_allows_the_earlier_exile_trigg
         |_, _| None,
     );
     act_v1(&mut game, Action::ChooseTarget(Target::Object(card)));
-    let shock = put(&mut game, actor, "Shock", Zone::Hand);
-    add_mana_v1(&mut game, actor, &[(ManaColor::R, 1)]);
-    cast_v1(&mut game, shock, &[Target::Object(card)]);
+    let (spell, color, target) = response;
+    let before = game.engine.event_history.len();
+    add_mana_v1(&mut game, actor, &[(color, 1)]);
+    cast_v1(&mut game, spell, &[target]);
     settle_choosing_v1(&mut game, None);
-    assert_eq!(game.objects.get(shock).zone, Zone::Graveyard);
+    if prepare {
+        let response_rows = &game.engine.event_history[before..];
+        let identity = response_rows
+            .iter()
+            .find_map(|ev| match ev {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .expect("Recall was cast");
+        let gone = response_rows.iter().position(|ev| matches!(ev,
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == identity
+        )).expect("the cast copy ceased");
+        assert!(response_rows[gone + 1..].iter().any(|ev| matches!(ev,
+            CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Exile, .. }
+            if *object == card
+        )));
+    } else {
+        assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+    }
     assert_eq!(
         game.objects.get(card).v4.exiled_by,
         Some(live_link_v1(&game, aegis))
