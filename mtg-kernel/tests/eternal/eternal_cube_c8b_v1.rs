@@ -3003,3 +3003,65 @@ fn vaultborn_token_under_both_copies_keeps_its_token_form_when_saheelis_copy_end
     let (state, token) = saheeli_copy_ends_first(game);
     assert_vaultborn_token(&state, token, "after both ended");
 }
+
+/// P0 casts Boulderbranch Golem for its prototype cost {3}{G} in P0's first
+/// main phase: a green 3/3 with mana value 4, whose entry trigger gains 3
+/// life. Returns the state and the Golem.
+fn prototyped_golem() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let golem = put(&mut state, P0, "Boulderbranch Golem", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 3);
+    assert!(castable(&mut state, golem));
+    act(&mut state, Action::CastSpell(golem));
+    if let Decision::ChooseCastMode { options, .. } = next(&mut state) {
+        let prototype = engine::CastMode::Alternative;
+        assert!(options.contains(&prototype), "{options:?}");
+        act(&mut state, Action::ChooseCastMode(prototype));
+    }
+    settled(&mut state);
+    assert_eq!(life(&state, P0), 23, "the entry trigger read power 3");
+    assert_prototyped_golem(&state, golem, "as cast");
+    (state, golem)
+}
+
+/// `golem` is on the battlefield as a prototyped Boulderbranch Golem (718.3):
+/// a green 3/3 artifact creature with mana value 4, not the printed colorless
+/// 6/5 with mana value 7.
+fn assert_prototyped_golem(state: &GameState, golem: ObjectId, when: &str) {
+    assert_eq!(zone(state, golem), Zone::Battlefield, "{when}");
+    assert_eq!(
+        CARD_DEFS[state.objects.get(golem).card_def as usize].name,
+        "Boulderbranch Golem",
+        "{when}"
+    );
+    assert_eq!(
+        shown(state, golem),
+        (mana_color_mask(ManaColor::G), (3, 3), 4),
+        "{when}"
+    );
+    assert!(has_type(state, golem, CardType::Artifact), "{when}");
+    assert!(has_type(state, golem, CardType::Creature), "{when}");
+}
+
+/// A prototyped Boulderbranch Golem under the Aegis's copy and then
+/// Saheeli's copy of Gurmag Angler, which is not prototyped. Under each copy
+/// it shows that card's own colors, power and toughness, and mana value.
+/// Cleanup ends Saheeli's copy with the Aegis still attached, and when the
+/// Aegis leaves the Golem is the prototyped green 3/3 with mana value 4
+/// again, not the printed colorless 6/5.
+#[test]
+fn prototyped_golem_under_an_aegis_copy_and_a_newer_saheeli_copy_returns_prototyped() {
+    let game = two_copies(prototyped_golem(), Newer::Saheeli);
+    let (state, golem) = saheeli_copy_ends_first(game);
+    assert_prototyped_golem(&state, golem, "after both ended");
+}
+
+/// The same Golem with Saheeli's copy first and the Aegis's copy applied over
+/// it. The Aegis's Myr Enforcer copy stays through cleanup, and the Golem is
+/// prototyped again when the Aegis leaves.
+#[test]
+fn prototyped_golem_under_a_saheeli_copy_and_a_newer_aegis_copy_returns_prototyped() {
+    let game = two_copies(prototyped_golem(), Newer::Aegis);
+    let (state, golem) = saheeli_copy_ends_first(game);
+    assert_prototyped_golem(&state, golem, "after both ended");
+}
