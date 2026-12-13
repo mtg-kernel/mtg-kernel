@@ -3515,9 +3515,11 @@ fn token_copy_receipt_admissible_v1(
                 values.card_def,
                 Some(values),
             )
-            && installed_values_since_v1(state, *token, *create_at).is_none_or(|installed| {
-                installed.mods == values.mods && installed.prototyped == values.prototyped
-            })
+            && installed_values_since_v1(state, *token, *create_at, CopyRoleV1::Host).is_none_or(
+                |installed| {
+                    installed.mods == values.mods && installed.prototyped == values.prototyped
+                },
+            )
             && !history.iter().enumerate().any(|(i, other)| {
                 !batch.contains(&i)
                     && (event_uses_stack_item(other, *stack_item, false)
@@ -3618,30 +3620,31 @@ fn saved_saheeli_values_match_v1(
         overlay,
     ) == Some(saved.face_index)
 }
-/// The copiable values that the writer's capture
-/// (`capture_battlefield_copiable_values`) reads from the incarnation
-/// `link` now, when its modifications are still the ones that capture read
-/// at `from` (round 11a of PR #1173, finding 5 of the review at dec9bec72,
-/// rulings 1455-1462). Only a Saheeli, Sublime Artificer or Absorbing Man
-/// copy, an as-enters copy or a Phyrexian Metamorph copy installs a
-/// permanent's modifications or changes what the capture reads of them,
-/// and leaving the battlefield removes them; an Aegis or
-/// `eternal_legacy_e7a_v1` copy changes its definition, not them. So they
-/// stand while that battlefield incarnation remains face up (even phased out), no Saheeli
-/// or Absorbing Man copy covers it, no application of either ever named it
-/// as host, and no as-enters or Metamorph copy named it after `from`. None
-/// otherwise: a departed incarnation, an overlay or an overwritten value is
-/// no evidence of the earlier one.
+
+enum CopyRoleV1 {
+    Host,
+    Donor,
+}
+
+/// Check the same face-up incarnation, including phased permanents.
+/// Saheeli's cleanup restores the host's underlying modifications and
+/// prototype. For a donor we may instead be checking what another object
+/// saw during the temporary effect, so keep that history exclusion.
+/// Absorbing Man, a later entry copy or a later Metamorph installation
+/// can still displace the values being checked. Aegis and the Legacy
+/// overlay change the printing without writing these modifications.
 fn installed_values_since_v1(
     state: &GameState,
     link: ObjectLinkV4,
     from: usize,
+    role: CopyRoleV1,
 ) -> Option<CopiableValuesV1> {
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
     let live = state.objects.try_get(link.object)?;
     if !crate::state::battlefield_incarnation_holds(state, link)
         || live.v4.face_down_v1.is_some()
-        || crate::eternal_cube_c8b_v1::has_saheeli_copy(state, link.object)
+        || read_state(state)
+            .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|saved| saved.host == link))
         || crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
     {
         return None;
@@ -3655,8 +3658,10 @@ fn installed_values_since_v1(
         ])
         .any(|(at, event)| match event {
             CommittedEvent::CopyEntryProvenanceV1 { journal } => match journal.as_ref() {
-                ProvenanceV1::SaheeliApplied { host, .. }
-                | ProvenanceV1::AbsorbingCopyApplied { host, .. } => *host == link,
+                ProvenanceV1::SaheeliApplied { host, .. } => {
+                    matches!(role, CopyRoleV1::Donor) && *host == link
+                }
+                ProvenanceV1::AbsorbingCopyApplied { host, .. } => *host == link,
                 ProvenanceV1::EntryCopyApplied { host, .. } => *host == link && at > from,
                 _ => false,
             },
@@ -5177,7 +5182,7 @@ fn entry_application_direct_v1(
     // The entry writer installs the prototype marker on this incarnation.
     // A parked copy retains that evidence while the play query hides it.
     if !host_still_same
-        && installed_values_since_v1(state, host, at)
+        && installed_values_since_v1(state, host, at, CopyRoleV1::Host)
             .is_some_and(|installed| installed.prototyped != values.prototyped)
     {
         return None;
@@ -5363,20 +5368,22 @@ fn springheart_receipt_direct_v1(state: &GameState, at: usize) -> bool {
         && zone_and_zcc_at(state, donor.object, *create_at)
             == Some((battlefield, donor.zone_change_count))
         && springheart_attached_v1(state, producer, donor, *create_at) == Some(true)
-        && installed_values_since_v1(state, *donor, *create_at).is_none_or(|installed| {
-            // This is the donor, not a check of the token's own marker.
-            // Aegis preserves the former marker for reversion. Only a
-            // prototype printing exposes it to a new copy, even if the
-            // donor has since phased out.
-            let visible = installed.prototyped
-                && (!crate::standard_cards_v1::active_aegis_copy(state, donor.object)
-                    || CARD_DEFS
-                        .get(usize::from(installed.card_def))
-                        .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
-                        .is_some());
-            (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
-                || (installed.mods == values.mods && visible == values.prototyped)
-        })
+        && installed_values_since_v1(state, *donor, *create_at, CopyRoleV1::Donor).is_none_or(
+            |installed| {
+                // This is the donor, not a check of the token's own marker.
+                // Aegis preserves the former marker for reversion. Only a
+                // prototype printing exposes it to a new copy, even if the
+                // donor has since phased out.
+                let visible = installed.prototyped
+                    && (!crate::standard_cards_v1::active_aegis_copy(state, donor.object)
+                        || CARD_DEFS
+                            .get(usize::from(installed.card_def))
+                            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
+                            .is_some());
+                (installed.card_def, installed.face_index) != (values.card_def, values.face_index)
+                    || (installed.mods == values.mods && visible == values.prototyped)
+            },
+        )
 }
 
 /// Whether a cast, an upkeep or an end step lies between a token's creation
