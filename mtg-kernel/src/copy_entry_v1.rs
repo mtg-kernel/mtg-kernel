@@ -10134,6 +10134,11 @@ struct TakenSpellV1 {
 ///   controllers. A copy that retargets writes inside its own resolution,
 ///   its cessation next. A row naming a read copy lies between its creation
 ///   and its cessation.
+/// - Round 22d (finding 4): no target row names its own spell. Round 22e
+///   (finding 5): an unread target's controller settles the crime too when
+///   it is proved: its caster, by its own checked published cast at that
+///   stack generation, with no other target row naming that incarnation
+///   since, so nothing could have taken it. Otherwise it stays unread.
 ///
 /// Any other row of a relevant taker, or a broken rule above, contradicts
 /// the history: None. Otherwise the aimed spell's possible controllers at
@@ -10396,12 +10401,17 @@ fn spell_takers_v1(
             }
             // Round 22b: a copy keeps its last zone after ceasing, so a row
             // naming a read copy is bound to its time on the stack, after
-            // its creation and before its cessation.
-            if spells.iter().any(|spell| {
-                spell.copy
-                    && (spell.spell, spell.generation) == aim
-                    && (spell.cast >= i || spell.left)
-            }) {
+            // its creation and before its cessation. Round 22d (rulings
+            // 2190-2199, review of 51c712437, finding 4): and no row names
+            // its own spell (`engine::retarget_spell_targets_v1` excludes
+            // it, as every announcement does).
+            if aim.0 == spells[k].spell
+                || spells.iter().any(|spell| {
+                    spell.copy
+                        && (spell.spell, spell.generation) == aim
+                        && (spell.cast >= i || spell.left)
+                })
+            {
                 return None;
             }
             let crime = end == i + 2;
@@ -10410,16 +10420,58 @@ fn spell_takers_v1(
             if spells[k].copy && crime {
                 return None;
             }
-            if let Some(y) = (0..spells.len()).find(|&y| {
-                !spells[k].copy
-                    && spells[y].relevant
-                    && !spells[y].left
-                    && (spells[y].spell, spells[y].generation) == aim
-            }) {
-                let others = !spells[y].controllers.contains(controller);
-                let own = spells[y].controllers == [*controller];
-                if (others && !crime) || (own && crime) {
-                    return None;
+            if !spells[k].copy {
+                // The target's possible controllers: a read spell's, or,
+                // round 22e (finding 5), an unread spell's caster, proved by
+                // its own checked published cast at that stack generation
+                // with no other target row naming that incarnation since, so
+                // that nothing could have taken it. Otherwise unread.
+                let tracked = (0..spells.len()).find(|&y| {
+                    spells[y].relevant
+                        && !spells[y].left
+                        && (spells[y].spell, spells[y].generation) == aim
+                });
+                let possible = match tracked {
+                    Some(y) => Some(spells[y].controllers.clone()),
+                    None => history
+                        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                        .take_while(|(position, _)| *position < i)
+                        .filter_map(|(position, event)| match event {
+                            CommittedEvent::PublishedCastIdentityV1 { receipt: cast }
+                                if (cast.spell, cast.stack_zone_change_count) == aim =>
+                            {
+                                Some((position, cast))
+                            }
+                            _ => None,
+                        })
+                        .last()
+                        .filter(|&(position, cast)| {
+                            state.objects.try_get(cast.spell).is_some_and(|card| {
+                                crate::cast_identity_v1::checked_printing(
+                                    state, position, cast, card.owner,
+                                )
+                                .is_ok()
+                            }) && !(position + 1..i).any(|at| {
+                                matches!(
+                                    history.get(at),
+                                    Some(CommittedEvent::Targeted {
+                                        target,
+                                        target_zone_change_count,
+                                        targeting_stack_item,
+                                        ..
+                                    }) if (*target, *target_zone_change_count) == aim
+                                        && *targeting_stack_item != spells[k].identity
+                                )
+                            })
+                        })
+                        .map(|(_, cast)| vec![cast.controller]),
+                };
+                if let Some(possible) = possible {
+                    let others = !possible.contains(controller);
+                    let own = possible == [*controller];
+                    if (others && !crime) || (own && crime) {
+                        return None;
+                    }
                 }
             }
             let taker = &spells[k];
