@@ -3,8 +3,9 @@
 [RL 06 rerun](paper_paired_ppo_design_v1.md) · [settings](paper_paired_ppo_settings_v1.md) · [opponent files](paper_ppo_bindings_v1.md)
 
 The [offline adapter](../../python/tools/paper_ppo_episodes_v1.py) expands the
-approved schedule into native input fragments. It has no launcher or device
-configuration. Run the [five checks](../../python/tests/test_paper_ppo_episodes_v1.py)
+approved schedule into native input fragments. The runner still supplies
+the schema, output directory, backend, worker allocation and qualified
+memory limits. Run the [five checks](../../python/tests/test_paper_ppo_episodes_v1.py)
 from the repository root with
 `python -B -m unittest discover -s python/tests -p test_paper_ppo_episodes_v1.py`.
 The tests use dummy sources and public registrations. They run no games.
@@ -28,7 +29,9 @@ Both registrations and selected lists follow physical seat order.
 
 Net-8 omits the [combat option](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L96-L115)
 for every game. The entity arm uses mixed combat against every released
-opponent. The [historical training template](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L169-L175)
+opponent. This follows the [per-player correction](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L29-L35).
+The earlier setting could hide pending blocks from net-8.
+The [historical training template](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L169-L175)
 allowed [replacement games on different seeds](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L4424-L4441).
 Here both collection modes use zero tolerance. A non-natural ending stops
 the study. The original command and actual retry history remain unknown.
@@ -52,7 +55,8 @@ effective policy, the measured opening and the actor of each action.
   both bypass the [older CPU preparation limit](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/ordered_update_preparation.rs#L164-L174).
   These code paths still need end-to-end qualification on the selected build.
 * **Effective settings.** The [comparison script](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L345-L362)
-  defaults to A48. Net-8 needs the matched PPO option for the same full
+  defaults to A48. The full-block branch specifies a 16,384 MiB trajectory
+  batch bound. Net-8 needs the matched PPO option for the same full
   block and previous opponent. Both [servers default to one epoch](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L465-L485).
   Verify g115, two passes, 64 decisions per minibatch, clip 0.2 and
   the declared initialization and sampling seeds in the actual run.
@@ -66,7 +70,9 @@ effective policy, the measured opening and the actor of each action.
   Loading constructs a [model with seed zero](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L146-L155).
   [Leaf dropout](https://github.com/WillWroble/MageZero/blob/ee6876b0ecf6c48fc0eb9dd96b140430613c840d/src/magezero/model.py#L338-L339)
   draws from the device generator. Its state is absent from that container.
-  The servers also derive minibatch order from different counters
+  Loading another entity model in the same process can also reseed the
+  generator during an uninterrupted run. The servers derive minibatch order
+  from different stored counters
   ([entity](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/gpu_server.py#L322-L340),
   [net-8](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L410-L423)).
   Freeze the actual optimization streams and compare the next complete
