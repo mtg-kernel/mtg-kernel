@@ -71,7 +71,7 @@ recording process itself did both. Include only the visible P0 roots.
 | All 60, including those three | 60 | 0 | 16,389–17,127 | 17,067 | 30,720 |
 
 The [root prior](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/model_guided_search_core_v4.rs#L453-L460)
-costs one evaluation. Each [simulation](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/model_guided_search_core_v4.rs#L569-L654)
+costs one evaluation. Each [simulation](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/model_guided_search_core_v4.rs#L470-L700)
 either reaches a natural ending without another call or evaluates one new
 node or cutoff. Each node costs one call including the root. Revisited
 internal nodes incur transitions without another expansion. The three
@@ -79,7 +79,10 @@ complete traces have 437 nodes and 13 evaluated cutoffs. Their verified
 leaf reasons exclude natural endings. For all 60, add those 13 calls
 to 16,376 nodes for the lower bound. At most one leaf call per simulation
 plus 60 roots gives the upper bound. The range comes from missing leaf
-reasons. A call need not take the same time for every menu.
+reasons. The three fully traced roots contain no depth cutoffs or natural
+leaves. The [search evaluator](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/sideboard_play_policy_v1/search_leaf_v4.rs#L73-L89)
+and direct scorer use different entry points and scratch buffers. Costs
+can also vary by menu. Dividing the call counts gives no latency ratio.
 
 For [the two-engine protocol](https://github.com/jackmaiorino/spellbench/issues/369)
 report this as a **Kernel-only** policy comparison on fixed positions.
