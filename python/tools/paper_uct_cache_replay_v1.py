@@ -92,6 +92,11 @@ def root(frame, other, on_sha, off_sha):
             action = a["actions"][number(move[4], len(a["actions"]))]
             check(node["parent"] == parent and move[:4] == [0, edge["step"], edge["physical"], edge["substep"]]
                   and number(edge["live"], len(visits[j])) == action["index"], "tree move differs")
+            # The exported root has richer labels. Its live order and menu
+            # are checked below. Interior rows share the rollout labels.
+            canonical = node["actions"][index]
+            check(canonical["kind"] == action["kind"]
+                  and (not j or canonical["label"] == action["label"]), "tree action differs")
             # Interior visits can have a different live order from the first visit.
             counts["remapped"] += node["liveOrder"][index] != edge["live"]
             if sim["backedUp"]:

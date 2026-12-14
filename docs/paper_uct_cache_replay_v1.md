@@ -18,7 +18,11 @@ choice. Here the recorded spell and target references are `o21` and
 `o25`. Reusing row 28 would have targeted `o9`. The recorded game made
 the intended choice. In the simulated games, **13 of 5,991 tree choices**
 used a different live index from the one stored at node creation.
-Every recorded choice's own live index agreed with its applied move.
+Twelve of those changes concerned this one target. The thirteenth was
+another Dread Return target, Saruli Caretaker.
+Every recorded choice's own live index and action kind agreed with its
+applied move. Interior labels matched too. Some simulated moves lack
+object references, so this cannot identify every card occurrence.
 This is why a policy adapter needs a current action mapping.
 
 ## What did the prediction cache save?
@@ -47,6 +51,10 @@ two uncommitted nodes with zero visits. Wins count from P0's perspective.
 The cache avoided **0.68%** of forwards. With a cold start at each root and
 the same [exact input groups](https://github.com/mtg-kernel/mtg-kernel/blob/91b3472cfb498bc50873cbebb8796f9bb6742c13/mtg-kernel/src/regret_census_v1/stage4a/viewer_uct.rs#L280-L297),
 only 5,861 requests (3.24%) were repeats even with unlimited retention.
+For each search, read the `m` and `h` codes in order alongside `groups`
+and `cacheBytes`. At every `m` for a group seen earlier in that search
+(4,637 repeat misses), the reported occupancy after the call exceeded
+99.89% of the budget. This alone cannot establish why an entry was missing.
 The [public format](https://github.com/mtg-kernel/mtg-kernel/blob/91b3472cfb498bc50873cbebb8796f9bb6742c13/python/tools/viewer_uct_export_v1.py#L15-L95)
 shows first-use ordinals and outcomes. The raw input keys, logits and
 private histories are absent. Matching ordinals establishes the pattern

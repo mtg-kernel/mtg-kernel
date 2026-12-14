@@ -175,16 +175,18 @@ to the last. The choices lead to the same orders. The model sees very different
 questions. Which one is faster to learn from, and does the player still see
 everything it needs?
 
-Now imagine picking Lotleth Giant from a graveyard. The search found it
-at row 28. When it came time to play, that row contained Sagu Wildling.
+Now imagine picking Lotleth Giant from a graveyard. When the search first
+saw the menu, the Giant was at row 28. By the time the player had to
+choose, that row contained Sagu Wildling.
 The player had to find the Giant again, at row 19. That happened at
 [decision 192](paper_uct_cache_replay_v1.md) in a recorded game. Even
 when two menus offer the same target, remembering a number can send
 the wrong creature back to the battlefield.
 
-In another game, Burn faced a choice on turn three. The network sampled
-“pass.” Search explored several futures and began casting Lava Dart
-instead. That was one of ten disagreements in the game. We can reconstruct
+In another game, Burn faced a choice during Rally's main phase on turn
+three. The network sampled “pass.” Search explored several futures and
+began casting Lava Dart instead. That was one of ten disagreements in
+the game. We can reconstruct
 the 149 visits to the spell and the 73 visits to passing at d44.
 We cannot see how the game would have ended had Burn passed.
 Across three recorded decisions, direct sampling took three network calls
