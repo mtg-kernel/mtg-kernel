@@ -78,5 +78,45 @@ effective policy, the measured opening and the actor of each action.
   Freeze the actual optimization streams and compare the next complete
   update across an uninterrupted and a restored run before relying on them.
 
-This is source evidence about the two implementations. The proposed rerun
-still needs a qualified trainer and replay. No spending or launch is authorized.
+## Keep the two counters separate
+
+Both native checkpoints advance once per synchronized block. This includes
+the entity [checkpoint and update record](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L507-L537),
+whose field is also called `adam_step`. For the declared PPO recipe the
+server advances by **2 × ceil(physical decisions / 64)**. Each epoch ends its
+own partial minibatch. For example, 65 decisions give four Adam steps even
+when the first decision has three rows. The [net-8 request](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/net8_remote_v1.rs#L195-L224)
+marks groups with a boolean. The [entity request](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L461-L495)
+uses numeric flags. Both send one row per substep.
+
+The [in-process helpers](../../python/tools/paper_ppo_recovery_v1.py) are for
+a trusted caller with exclusive access during an update. Start the cumulative
+optimizer count at zero. After each update, bind the returned metadata into
+the same verified publication as the native checkpoint. Retain its integrity
+digest outside the metadata. Never infer a missing count from the block.
+
+* For net-8 call `net8_progress` with the request header, exact output bytes,
+  parameter count, server mapping and previous optimizer count. At restart
+  reconstruct the three contiguous little-endian f32 arrays in native order
+  from the checkpoint. Use `net8_steps` with the restored block counter to
+  recover the one mapping entry. It checks both moments as well as parameters.
+  Preserve the native layout, bias anchor and block counter separately.
+* For entities use the actual default CPU generator and, on CUDA, the
+  learner's default CUDA generator (`torch.cuda.default_generators[ordinal]`).
+  Save `entity_progress` with the reply and raw server container before another
+  load can reseed the process. For **every** subsequent update, load all models
+  first. Enter `entity_stream` with the saved metadata, verified container and
+  step read from the loaded server state. Capture the next `entity_progress`
+  inside that context. On exit each supplied generator returns to its state
+  at entry. After failure discard the partial learner and return to the last
+  durable state.
+
+The [tests](../../python/tests/test_paper_ppo_recovery_v1.py) check the two
+wire layouts, stale counters, parameter and moment changes, interruptions,
+and the next CPU dropout mask. The second stream uses a CPU test double.
+The helpers never open or deserialize a checkpoint. These checks cannot
+establish GPU determinism, atomic publication or a real optimizer replay.
+The historical servers require integration before use.
+
+The proposed rerun still needs a qualified trainer and replay. No spending
+or launch is authorized.
