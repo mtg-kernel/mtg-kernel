@@ -2703,6 +2703,9 @@ pub fn read_bridge_input_line_v1(
     Ok(BridgeInputLineV1::Line(std::mem::take(buffer)))
 }
 
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
+mod gorge_prefix_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
