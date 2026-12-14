@@ -33789,6 +33789,10 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         // current grants here so new ones last until the next cleanup.
         eternal.s1b.artifact_until.clear();
         eternal.p2c.life_lands.clear();
+        if let Some(e3) = eternal.e3.as_deref_mut() {
+            e3.veils.clear();
+        }
+        eternal.vintage.protected_from_creatures.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
