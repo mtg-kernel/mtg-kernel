@@ -176,6 +176,97 @@ mod tests {
         assert_ne!(c.deal_sha256, b.deal_sha256);
     }
 
+    // Offline agreement with paper_paired_ppo_v1.py for the complete public
+    // development panel. Never answer the first decision or load a policy.
+    #[test]
+    fn opening_receipt_v1_all_registered_deals_reach_an_actor_menu() {
+        let labels = [
+            "Wildfire/c19a76864de9",
+            "Rally/1e349fa4fa7a",
+            "Affinity/84a9eab1c406",
+            "Elves/0643b1494373",
+            "Spy/4d47f8a74557",
+            "Burn/767fd2c27db3",
+            "Terror/9f78b1c320c4",
+            "CawGates/e20cd1d12a56",
+            "Faeries/a8c6f236b1b4",
+        ];
+        let names = labels.map(|name| name.split_once('/').unwrap().0);
+        let decks: [_; 9] = std::array::from_fn(|i| {
+            let (name, label) = (names[i], labels[i]);
+            let [mut deck, _] = episode([name; 2], 0, 0, 0).registered;
+            deck.label = label.into();
+            deck
+        });
+        let hash = |bytes: Vec<u8>| format!("{:x}", Sha256::digest(bytes));
+        assert_eq!(
+            hash(serde_json::to_vec(&decks).unwrap()),
+            "d404e66d8a3ce3d3d48c8e5a61cc094923be0a5523f0be8206b8c6dca954746c"
+        );
+
+        let mut e = episode([names[0]; 2], 0, 0, 0);
+        let mut measured = Vec::new();
+        let mut distinct = std::collections::BTreeSet::new();
+        let mut schedule = Vec::new();
+        let seats = ["p0", "p1"];
+        for (ai, &a) in names.iter().enumerate() {
+            for (bi, &b) in names.iter().enumerate() {
+                for repeat in 0..12 {
+                    let key = ("kernel-paper-rl06-draft-v1", "development", a, b, repeat);
+                    let bytes = Sha256::digest(serde_json::to_vec(&key).unwrap());
+                    e.seed = u64::from_be_bytes(bytes[..8].try_into().unwrap()) >> 11;
+                    e.starting_player = ((ai + bi + repeat) % 2) as u8;
+                    let mut mirror = None;
+                    for (seat, ids) in [[ai, bi], [bi, ai]].into_iter().enumerate() {
+                        e.id = format!("rl06-dev-basilisk2-{:04}", measured.len());
+                        e.learner_seat = seat as u8;
+                        e.registered = ids.map(|id| decks[id].clone());
+                        e.selected.clone_from(&e.registered);
+                        let (live, receipt) = e.start_with_opening_receipt_v1().unwrap();
+                        assert_eq!(receipt.deal_seed, e.seed);
+                        assert_eq!(receipt.learner_seat, e.learner_seat);
+                        assert_eq!(receipt.starting_player, e.starting_player);
+                        let learner = seats[receipt.learner_seat as usize];
+                        let first = seats[receipt.starting_player as usize];
+                        schedule.push((a, b, receipt.deal_seed, learner, first));
+                        let FastActorResponseV1::Decision(d) = live.current_response() else {
+                            panic!("no opening menu for {}", e.id);
+                        };
+                        let graph = live
+                            .actor_graph_v1(d)
+                            .unwrap_or_else(|error| panic!("first menu for {}: {error:?}", e.id));
+                        assert!(!graph.live_rows.is_empty());
+                        assert_eq!(graph.live_rows.len(), d.legal_action_count as usize);
+                        if ai == bi {
+                            // Only the requested learner and entry ID changed.
+                            let current = (receipt.deal_sha256.clone(), d.acting_player, graph);
+                            if let Some(first) = &mirror {
+                                assert_eq!(first, &current);
+                            } else {
+                                mirror = Some(current);
+                            }
+                        }
+                        distinct.insert(receipt.deal_sha256.clone());
+                        let key = (a, b, receipt.deal_seed, learner);
+                        measured.push((key, receipt.deal_sha256));
+                    }
+                }
+            }
+        }
+        // The deal digest cannot detect a swapped starting seat.
+        assert_eq!(
+            hash(serde_json::to_vec(&("basilisk2", schedule)).unwrap()),
+            "798337a2837ea52b1ac421082fd89fd24871559e30c2d2dd1c49492b6e2c5bc9"
+        );
+        assert_eq!(measured.len(), 1944);
+        assert_eq!(distinct.len(), 1836);
+        measured.sort_unstable();
+        assert_eq!(
+            hash(serde_json::to_vec(&measured).unwrap()),
+            "462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539"
+        );
+    }
+
     #[test]
     fn opening_receipt_v1_preserves_preflight_and_refuses_off_profile_episodes() {
         let original = episode(["Burn", "Rally"], 17, 0, 0);

@@ -9,7 +9,7 @@ the game that will actually be played.
 ## Trusted caller
 
 Call `episode.start_with_opening_receipt_v1()?` on an
-[`ExpandedEpisodeV1`](../mtg-kernel/src/expanded_deck_training_v1/opening_receipt_v1.rs).
+[`ExpandedEpisodeV1`](../mtg-kernel/src/expanded_deck_training_v1.rs).
 Keep the returned session for the game. Save the receipt alongside that
 game's private evidence. A second reset cannot attest to the first one.
 
@@ -82,3 +82,27 @@ for a, b, root in [
         raw = json.dumps(hands, separators=(",", ":")).encode()
         print(pair, root, hashlib.sha256(raw).hexdigest())
 ```
+
+## Check every public development opening
+
+The default Pauper test `opening_receipt_v1_all_registered_deals_reach_an_actor_menu`
+runs with the same command above. It uses the returned sessions for each
+check. It loads no opponent and answers no decisions.
+
+* Compare the ordered nine registrations including labels and sideboards
+  with the [Python registration loader](../python/tools/nine_deck_baseline_v1.py).
+* Compare the requested learners, measured starting players, seed order and
+  matchup names with `panel_sha256.basilisk2` in the [plan](../python/tools/paper_paired_ppo_v1.py).
+  Basilisk 2 names the development schedule only. Changing every starter
+  preserves all the opening card digests, so the schedule needs a separate check.
+* Compare all 1,944 native post-deal digests with the independent
+  [reference](research/paper_paired_ppo_settings_v1.md#check-the-actual-openings).
+  There are 1,836 distinct openings. For the 108 mirror pairs, require the
+  acting seat and the whole first [player graph](native_actor_graph_v1.md)
+  to stay the same when the requested learner seat changes. For every entry,
+  require a live graph row for each option on the first menu.
+
+The graph checks the current Kernel interface. The historical PPO port
+uses a different encoder. The digest excludes model identities and actions.
+A good first menu establishes neither support for later choices nor a legal
+natural result. No held-out lists, ratings or policy scores enter this check.
