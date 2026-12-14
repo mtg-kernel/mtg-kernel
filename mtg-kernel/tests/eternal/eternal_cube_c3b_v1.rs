@@ -1551,58 +1551,109 @@ fn walking_ballista_removing_its_last_counter_still_deals_the_damage() {
     assert_eq!(life(&state, P1), life_before - 1);
 }
 
-#[test]
-fn walking_ballista_losing_mutagenic_growth_returns_rancor_and_repeats_cleanup() {
-    let mut state = plains();
-    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
-    let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
-    let growth = put(&mut state, P0, "Mutagenic Growth", Zone::Hand);
-    for _ in 0..7 {
-        put(&mut state, P0, "Plains", Zone::Hand);
-    }
-    pool(&mut state, P0, &[], 2);
-    cast_ballista(&mut state, ballista, 1);
-    for spell in [rancor, growth] {
-        pool(&mut state, P0, &[ManaColor::G], 0);
-        cast(&mut state, spell, &[Target::Object(ballista)]);
-        settled(&mut state);
-    }
-    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
-    settled(&mut state);
-    assert_eq!(counters(&state, ballista), 0);
-    assert_eq!(power_toughness(&state, ballista), (4, 2));
-    assert_eq!(life(&state, P1), 19);
-    assert_eq!(hand_size(&state, P0), 7);
+fn ballista_with_rancor(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let ballista = put(state, P0, "Walking Ballista", Zone::Hand);
+    let rancor = put(state, P0, "Rancor", Zone::Hand);
+    pool(state, P0, &[], 2);
+    cast_ballista(state, ballista, 1);
+    pool(state, P0, &[ManaColor::G], 0);
+    cast(state, rancor, &[Target::Object(ballista)]);
+    settled(state);
+    assert_eq!(power_toughness(state, ballista), (3, 1));
+    (ballista, rancor)
+}
 
-    // No discard is due yet. Losing the bonus kills Ballista, then its
+fn check_rancor_returns_in_cleanup(state: &mut GameState, ballista: ObjectId, rancor: ObjectId) {
+    assert_eq!(counters(state, ballista), 0);
+    assert_eq!(life(state, P1), 19);
+    assert_eq!(hand_size(state, P0), 7);
+    // No discard is due yet. Losing the extra toughness kills Ballista, then its
     // unattached Aura goes to the graveyard and triggers in this cleanup.
-    pass_until(&mut state, |s| {
-        s.step == Step::Cleanup || s.active_player == P1
-    });
-    priority(&mut state);
+    pass_until(state, |s| s.step == Step::Cleanup || s.active_player == P1);
+    priority(state);
     assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
     assert_eq!(state.priority_player, P0);
-    assert_eq!(zone(&state, ballista), Zone::Graveyard);
-    assert_eq!(zone(&state, rancor), Zone::Graveyard);
+    assert_eq!(zone(state, ballista), Zone::Graveyard);
+    assert_eq!(zone(state, rancor), Zone::Graveyard);
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, rancor);
-    settled(&mut state);
-    assert_eq!(zone(&state, rancor), Zone::Hand);
-    assert_eq!(hand_size(&state, P0), 8);
+    settled(state);
+    assert_eq!(zone(state, rancor), Zone::Hand);
+    assert_eq!(hand_size(state, P0), 8);
 
-    pass_until(&mut state, |s| {
+    pass_until(state, |s| {
         s.engine.pending_discard.is_some() || s.active_player == P1
     });
     assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
     assert!(matches!(
-        next(&mut state),
+        next(state),
         Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
     ));
-    act(&mut state, Action::Discard(vec![rancor]));
-    priority(&mut state);
+    act(state, Action::Discard(vec![rancor]));
+    priority(state);
     assert_eq!(state.active_player, P1);
-    assert_eq!(hand_size(&state, P0), 7);
-    assert_eq!(zone(&state, rancor), Zone::Graveyard);
+    assert_eq!(hand_size(state, P0), 7);
+    assert_eq!(zone(state, rancor), Zone::Graveyard);
+}
+
+#[test]
+fn walking_ballista_losing_mutagenic_growth_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let (ballista, rancor) = ballista_with_rancor(&mut state);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    let growth = put(&mut state, P0, "Mutagenic Growth", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, growth, &[Target::Object(ballista)]);
+    settled(&mut state);
+    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, ballista), (4, 2));
+    check_rancor_returns_in_cleanup(&mut state, ballista, rancor);
+}
+
+#[test]
+fn walking_ballista_losing_inside_out_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let (ballista, rancor) = ballista_with_rancor(&mut state);
+    for _ in 0..6 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    // Inside Out draws the seventh card. Rancor now supplies toughness.
+    let inside = put(&mut state, P0, "Inside Out", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 1);
+    cast(&mut state, inside, &[Target::Object(ballista)]);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, ballista), (1, 3));
+    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, ballista), (0, 2));
+    check_rancor_returns_in_cleanup(&mut state, ballista, rancor);
+}
+
+#[test]
+fn two_inside_out_switches_cancel_without_staging_cleanup() {
+    let mut state = plains();
+    let (ballista, rancor) = ballista_with_rancor(&mut state);
+    for expected in [(1, 3), (3, 1)] {
+        let inside = put(&mut state, P0, "Inside Out", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, inside, &[Target::Object(ballista)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, ballista), expected);
+    }
+    pass_until(&mut state, |s| {
+        s.step == Step::Cleanup || s.active_player == P1
+    });
+    assert_eq!(state.active_player, P1);
+    assert_eq!(zone(&state, rancor), Zone::Battlefield);
+    assert_eq!(power_toughness(&state, ballista), (3, 1));
+    assert!(!state
+        .engine
+        .event_history
+        .iter()
+        .any(|record| matches!(record, CommittedEvent::OrdinaryCleanupStageV1 { .. })));
 }
 
 #[test]
