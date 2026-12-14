@@ -211,6 +211,39 @@ fn needs_fdn_cleanup(state: &GameState) -> bool {
     })
 }
 
+// A creature can lose its last point of toughness in 514.2. Match the
+// recipients used by checked_effective_pt, including the incarnation for
+// single-object effects. The normal SBA check decides who actually dies
+// after damage and all the bonuses have gone away together.
+fn has_expiring_toughness_bonus(state: &GameState) -> bool {
+    state
+        .engine
+        .until_end_of_turn
+        .iter()
+        .any(|effect| match effect {
+            UntilEndOfTurnEffect::ResolvedObjectEffect {
+                object_id,
+                object_zone_change_count,
+                toughness,
+                ..
+            } if *toughness > 0 => state.objects.try_get(*object_id).is_some_and(|object| {
+                object.zone == Zone::Battlefield
+                    && object.zone_change_count == *object_zone_change_count
+            }),
+            UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids,
+                toughness,
+                ..
+            } if *toughness > 0 => object_ids.iter().any(|&id| {
+                state
+                    .objects
+                    .try_get(id)
+                    .is_some_and(|object| object.zone == Zone::Battlefield)
+            }),
+            _ => false,
+        })
+}
+
 pub(super) fn needs_stages(state: &GameState) -> bool {
     // Check the raw hand size. Even the ability removing the limit can
     // expire in 514.2. Necromancy's sacrifice or an Aura losing its legal
@@ -228,6 +261,9 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         return true;
     }
     if state.players[state.active_player.index()].hand.len() <= 7 {
+        if has_expiring_toughness_bonus(state) {
+            return true;
+        }
         // Crew and printed animations on either side can expire in 514.2.
         // Check for illegal attachments and their triggers in 514.3a.
         return cfg!(feature = "standard-magezero-fixtures")

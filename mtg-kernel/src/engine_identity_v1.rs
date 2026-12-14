@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 21 checks for state-based actions and triggers when a toughness bonus
+/// expires in cleanup without a hand-size discard (#1270).
+///
 /// 20 ends the effects of Veil of Summer and the protection granted by
 /// Seasoned Dungeoneer before players get priority in cleanup (#1268).
 ///
@@ -78,7 +81,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 20;
+pub const ENGINE_RULES_VERSION_V1: u32 = 21;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
