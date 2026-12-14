@@ -254,6 +254,11 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         !eternal.c5c.instant_casts.is_empty()
             || !eternal.p2c.life_lands.is_empty()
             || !eternal.s1b.artifact_until.is_empty()
+            // Inside Out can keep a creature alive. Pairs of switches
+            // on the same incarnation cancel.
+            || (!eternal.pf2c.pt_switches.is_empty()
+                && battlefield_objects(state)
+                    .any(|id| crate::eternal_pauper_pf2c_v1::is_pt_switched(state, id)))
     }) {
         return true;
     }
