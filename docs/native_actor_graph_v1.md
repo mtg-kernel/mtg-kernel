@@ -29,8 +29,10 @@ an original occurrence even when two abilities look alike. The returned rows
 follow the supplied remaining list. Each pick changes the prefix in the caller.
 Only the producer can validate the menu against the live game and commit an
 order. This helper cannot intercept or shrink the legacy permutation menu.
-The V5 trigger input lacks the V6 queued Ward bindings. Do not use it where
-those relations are required by the model.
+The V5 trigger input lacks all V6 extensions, including historical sources,
+cast-object costs, queued and pending Ward payments, creature costs and
+library-search state. This path cannot encode those facts or apply V6 checks
+on them. Use it only when the model can work without those fields.
 
 ## What the graph can represent
 
@@ -64,14 +66,16 @@ those relations are required by the model.
   attackers. The edge carries the blocker's ordinal for that attacker.
   Repeated facts across the two partial views count once. Committed blockers
   also retain their order for damage assignment. The current pair is marked
-  separately. Selected trigger
-  occurrences retain order and cease to be legal rows.
+  separately. Selected trigger occurrences retain order and cease to be legal
+  rows. The vocabulary must include the required ordinal labels. Unseen
+  labels share the reference scorer's unknown row and can lose order.
 
 This profile refuses unknown menus, multiple heads in one menu, duplicate
 candidate rows, incorrect observation versions or database identity,
 unresolvable references, conflicting labels on one ordered pair and integer
 overflow. It also rejects decision-local library searches, known face-down
-identities, stale historical sources, structured creature options, selected-creature costs and unsupported
+identities, player loss or an empty-library draw flag, stale historical sources,
+structured creature options, selected-creature costs and unsupported
 extensions such as staged Escape, restricted mana, public shroud, alternate
 turn schedules and planeswalker ledgers. See the checks in
 [position.rs](../mtg-kernel/src/actor_graph_v1/position.rs) and

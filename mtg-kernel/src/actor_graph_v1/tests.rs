@@ -427,7 +427,7 @@ fn actor_graph_v1_prevention_dungeon_choices_and_ability_context() {
         Zone::Battlefield,
     );
     let mut v = view(&state);
-    let score = |input| encode(input, &[Action::Pass { actor: Seat::P0 }]).unwrap();
+    let score = |input: &ObservationV6| encode(input, &[Action::Pass { actor: Seat::P0 }]).unwrap();
     let base = score(&v);
     v.projection
         .surface
