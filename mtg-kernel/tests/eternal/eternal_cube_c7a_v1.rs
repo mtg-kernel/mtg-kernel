@@ -1512,18 +1512,18 @@ fn life_expires_after_discard_before_each_cleanup_copy_choice() {
 
 // Ending a type grant can make an Aura fall off even without a discard.
 // Its trigger belongs to this cleanup, before the turn changes.
-fn check_aura_falls_in_cleanup(state: &mut GameState, forest: ObjectId, aura: ObjectId) {
-    cast(state, aura, &[Target::Object(forest)]);
+fn check_aura_falls_in_cleanup(state: &mut GameState, host: ObjectId, aura: ObjectId) {
+    cast(state, aura, &[Target::Object(host)]);
     settled(state);
-    assert!(state.objects.get(forest).attachments.contains(&aura));
+    assert!(state.objects.get(host).attachments.contains(&aura));
     assert!(state.players[0].hand.len() <= 7);
     pass_until(state, |s| s.step == Step::Cleanup || s.active_player == P1);
     assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
     priority(state);
     assert_eq!(zone(state, aura), Zone::Graveyard);
-    assert!(!state.objects.get(forest).attachments.contains(&aura));
-    assert!(!engine::object_has_type(state, forest, CardType::Creature));
-    assert!(!engine::object_has_type(state, forest, CardType::Artifact));
+    assert!(!state.objects.get(host).attachments.contains(&aura));
+    assert!(!engine::object_has_type(state, host, CardType::Creature));
+    assert!(!engine::object_has_type(state, host, CardType::Artifact));
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, aura);
 }
@@ -1583,6 +1583,94 @@ fn life_expiration_returns_rancor_as_card_eight_and_repeats_cleanup() {
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, inti);
     assert!(!engine::object_has_type(&state, forest, CardType::Artifact));
+}
+
+fn animate_land(state: &mut GameState, land: ObjectId, cost: u8) {
+    let controller = state.objects.get(land).controller;
+    if state.priority_player != controller {
+        act(state, Action::Pass);
+    }
+    pool(state, controller, &[], cost);
+    activate(state, land, 0, &[]);
+    settled(state);
+    assert!(engine::object_has_type(state, land, CardType::Creature));
+}
+
+#[test]
+fn foundry_animation_ending_on_either_side_returns_rancor_and_repeats_cleanup() {
+    for controller in [P0, P1] {
+        let mut state = plains();
+        let foundry = put(
+            &mut state,
+            controller,
+            "Mishra's Foundry",
+            Zone::Battlefield,
+        );
+        animate_land(&mut state, foundry, 2);
+        for _ in 0..7 {
+            put(&mut state, P0, "Plains", Zone::Hand);
+        }
+        let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        check_aura_falls_in_cleanup(&mut state, foundry, rancor);
+        assert_eq!(state.players[0].hand.len(), 7);
+        settled(&mut state);
+        assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+        assert_eq!(zone(&state, rancor), Zone::Hand);
+        assert_eq!(state.players[0].hand.len(), 8);
+
+        // Only the new animation can remain through the next discard.
+        animate_land(&mut state, foundry, 2);
+        pass_until(&mut state, |s| {
+            s.engine.pending_discard.is_some() || s.active_player == P1
+        });
+        assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+        assert!(matches!(
+            next(&mut state),
+            Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
+        ));
+        assert!(engine::object_has_type(&state, foundry, CardType::Creature));
+        act(&mut state, Action::Discard(vec![rancor]));
+        priority(&mut state);
+        assert_eq!(state.active_player, P1);
+        assert_eq!(zone(&state, rancor), Zone::Graveyard);
+        assert!(!engine::object_has_type(
+            &state,
+            foundry,
+            CardType::Creature
+        ));
+    }
+}
+
+#[test]
+fn land_animations_without_an_illegal_aura_give_no_cleanup_priority() {
+    for (name, cost, permanent) in [
+        ("Mishra's Foundry", 2, false),
+        ("Soulstone Sanctuary", 4, true),
+    ] {
+        let mut state = plains();
+        let land = put(&mut state, P0, name, Zone::Battlefield);
+        animate_land(&mut state, land, cost);
+        let aura = permanent.then(|| {
+            let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::G], 0);
+            cast(&mut state, rancor, &[Target::Object(land)]);
+            settled(&mut state);
+            rancor
+        });
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup || s.active_player == P1
+        });
+        assert_eq!(state.active_player, P1);
+        assert_eq!(
+            engine::object_has_type(&state, land, CardType::Creature),
+            permanent
+        );
+        if let Some(rancor) = aura {
+            assert_eq!(zone(&state, rancor), Zone::Battlefield);
+            assert!(state.objects.get(land).attachments.contains(&rancor));
+        }
+    }
 }
 
 // ---- Malcolm, Alluring Scoundrel -----------------------------------------------
