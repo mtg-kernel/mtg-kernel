@@ -95,6 +95,8 @@ PREPARATION_FIELDS = (
     "opponent_loading_seconds",
     "parallel_replay_seconds",
 )
+RECEIPT_FIELDS = COLLECTION_FIELDS + UPDATE_FIELDS + tuple(
+    f"update_preparation.{field}" for field in PREPARATION_FIELDS)
 # Counts are not timings. In particular, summing a subset of receipts can
 # silently compare different workloads.
 WORK_RATES = {
@@ -1133,6 +1135,24 @@ def work_rates(sample: dict) -> dict:
     return rates
 
 
+def receipt_timings(sample: dict) -> dict:
+    """Sum phases over the process whose wall time the sample reports."""
+    cold = sample.get("kind") == "cold_resume"
+    if cold and (sample.get("ok") is not True or sample.get("complete") is not True):
+        return {}
+    rows = timed_receipts(sample) if cold else sample["iteration_receipts"]
+    metrics = {}
+    for field in RECEIPT_FIELDS:
+        values = [row[field] for row in rows if is_number(row.get(field))]
+        # A cold total needs the entire verified suffix. Keep the historical
+        # available-field convention for single-process comparisons.
+        if cold and (len(values) != len(rows) or not all(0 <= v < math.inf for v in values)):
+            continue
+        if values:
+            metrics[f"receipts.{field}"] = sum(values)
+    return metrics
+
+
 def sample_metrics(sample: dict) -> dict:
     """The compared numbers of one completed sample."""
     metrics = {name: sample["process"][name] for name in
@@ -1147,11 +1167,7 @@ def sample_metrics(sample: dict) -> dict:
             metrics[f"scheduler.{field}"] = sum(values)
     if "scheduler.iteration_wall_seconds" in metrics:
         metrics["outside_iterations_seconds"] = wall - metrics["scheduler.iteration_wall_seconds"]
-    for field in COLLECTION_FIELDS + UPDATE_FIELDS + tuple(
-            f"update_preparation.{f}" for f in PREPARATION_FIELDS):
-        values = [row[field] for row in sample["iteration_receipts"] if is_number(row.get(field))]
-        if values:
-            metrics[f"receipts.{field}"] = sum(values)
+    metrics.update(receipt_timings(sample))
     return metrics
 
 
@@ -1267,6 +1283,12 @@ def run(args) -> int:
     arms = {"A": parse_arm(args.baseline, "A"), "B": parse_arm(args.candidate, "B")}
     if arms["A"]["name"] == arms["B"]["name"]:
         raise BenchError("the baseline and candidate need different names")
+    if args.flat_v4_json:
+        if (arms["A"]["binary"] != arms["B"]["binary"]
+                or arms["A"]["sha256"] != arms["B"]["sha256"] or args.arm_env):
+            raise BenchError("--flat-v4-json needs one executable and no --arm-env")
+        arms["A"]["fixture_flat_v4"] = "direct"
+        arms["B"]["fixture_flat_v4"] = "json"
     shared_env = parse_assignments(args.env, "--env")
     for value in args.arm_env or []:
         name, sep, assignment = value.partition(":")
@@ -1329,6 +1351,7 @@ def run(args) -> int:
     write_json(out / "bench.json", manifest)
     samples_path = out / "samples.jsonl"
     references: dict[str, dict] = {}
+    fixture_counts = {}
     samples: list[dict] = []
     for entry in plan:
         arm = arms[entry["arm_letter"]]
@@ -1338,12 +1361,21 @@ def run(args) -> int:
             cache_diagnostics=not args.no_cache_diagnostics,
         )
         reference = references.get(entry["case"])
+        if args.flat_v4_json and sample["ok"]:
+            # Timed and warm-up samples cover the entire case. For a cold
+            # resume, also match the prefix and suffix separately across arms.
+            counts = [w["recorded"] for w in sample["fixture_flat_v4"]]
+            key = (entry["case"], len(counts))
+            if (counts != fixture_counts.setdefault(key, counts)
+                    or (reference and sum(counts) != sum(
+                        w["recorded"] for w in reference["fixture_flat_v4"]))):
+                sample.update(ok=False, error="FlatV4 fixture decision counts differ", metrics={})
         if sample["ok"] and reference is None:
             references[entry["case"]] = sample
         elif sample["ok"]:
+            across_builds = not args.flat_v4_json and reference["arm_letter"] != entry["arm_letter"]
             comparison = TreeComparison(out / reference["run_directory"], out / sample["run_directory"],
-                                        case["output_directory"],
-                                        across_builds=reference["arm_letter"] != entry["arm_letter"])
+                                        case["output_directory"], across_builds=across_builds)
             sample["parity"] = comparison.summary()
             sample["parity"]["reference_ordinal"] = reference["ordinal"]
             if sample["parity"]["status"] == "mismatch":
@@ -1396,7 +1428,7 @@ def finish(out: Path, manifest: dict, samples: list[dict]) -> int:
 
 
 def read_samples(out: Path) -> list[dict]:
-    """Rebuild rates from the retained counts, without reopening pruned run trees."""
+    """Rebuild derived metrics without reopening pruned run trees."""
     samples = [json.loads(line)
                for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
     for sample in samples:
@@ -1406,6 +1438,12 @@ def read_samples(out: Path) -> list[dict]:
         # Earlier v1 samples contain only receipt timings. They remain usable
         # without estimating counts from the plan or from another sample.
         metrics.update(work_rates(sample))
+        if sample.get("kind") == "cold_resume":
+            # Older drivers summed both processes. Never carry such a total
+            # into a receipt if the final process cannot be identified.
+            for field in RECEIPT_FIELDS:
+                metrics.pop(f"receipts.{field}", None)
+            metrics.update(receipt_timings(sample))
     return samples
 
 
@@ -1446,6 +1484,7 @@ def receipt_run(out: Path) -> dict:
     comparison = read_json(out / "comparison.json")
     samples = read_samples(out)
     metrics = sorted({name for sample in samples for name in sample.get("metrics", {})})
+    witness_columns = ["fixture_flat_v4"] if "fixture_flat_v4" in manifest["arms"]["baseline"] else []
     rows = []
     for sample in samples:
         parity = sample.get("parity") or {}
@@ -1461,7 +1500,8 @@ def receipt_run(out: Path) -> dict:
             *(sample.get("metrics", {}).get(name) for name in metrics),
             sample.get("durable_completed_iterations"), sample["storage"]["bytes"],
             parity.get("status", "reference" if sample["ok"] else None),
-            parity.get("identical_files"), parity.get("files"), accounted or None]))
+            parity.get("identical_files"), parity.get("files"), accounted or None,
+            *(sample.get(key) for key in witness_columns)]))
     cases = {}
     for case, result in comparison["cases"].items():
         reference = next((s for s in samples if s["case"] == case and s["ok"]), None)
@@ -1503,7 +1543,8 @@ def receipt_run(out: Path) -> dict:
                            for name in ("bench.json", "samples.jsonl", "comparison.json")},
         "sample_columns": ["ordinal", "case", "kind", "block", "position", "arm", "ok", "error",
                            "first_process_wall_seconds", *metrics, "durable_completed_iterations",
-                           "storage_bytes", "parity", "identical_files", "files", "accounted"],
+                           "storage_bytes", "parity", "identical_files", "files", "accounted",
+                           *witness_columns],
         "samples": rows,
         "verdict_columns": ["metric", "baseline_median", "candidate_median", "ratio",
                             "max_spread_fraction", "effect_fraction", "block_ratios", "verdict",
@@ -1603,6 +1644,21 @@ def require_completed_sample(result: dict, states: list[dict], tree: Path,
         raise BenchError("the durable completion does not match the run result")
 
 
+def flat_v4_witness(result: dict, mode: str) -> dict:
+    """Remove only the stdout diagnostic before the exact durable-result check."""
+    report = result.pop("fixture_flat_v4", None)
+    if (not isinstance(report, dict)
+            or report.get("schema") != "mtg-kernel-fixture-flat-v4/v1"
+            or report.get("mode") != mode
+            or not valid_count(report.get("recorded"))
+            or not valid_count(report.get("scored"))
+            or report["scored"] != report["recorded"]
+            or type(report.get("round_trips")) is not int
+            or report["round_trips"] != (report["recorded"] if mode == "json" else 0)):
+        raise BenchError(f"missing or inconsistent FlatV4 fixture witness for {mode}")
+    return report
+
+
 def run_sample(entry: dict, arm: dict, case: dict, out: Path, shared_env: dict,
                max_wall_seconds: float | None, *, cache_diagnostics: bool = True) -> dict:
     name = f"{entry['ordinal']:03d}-{entry['kind']}-{entry['position']}-{arm['name']}"
@@ -1625,11 +1681,16 @@ def run_sample(entry: dict, arm: dict, case: dict, out: Path, shared_env: dict,
               "directory": str(directory.relative_to(out)),
               "run_directory": str((directory / "run").relative_to(out))}
     processes = []
+    command = [arm["binary"], config]
+    mode = arm.get("fixture_flat_v4")
+    if mode is not None:
+        command.extend(["--fixture-flat-v4", mode])
+        sample["fixture_flat_v4"] = []
     try:
         if entry["kind"] == "cold_resume":
             if case.get("iterations", 0) < 2:
                 raise BenchError("a cold resume needs a case with at least two iterations")
-            first = run_process([arm["binary"], config, "--max-new-iterations", "1"], env,
+            first = run_process([*command, "--max-new-iterations", "1"], env,
                                 directory / "stdout-first.jsonl", directory / "stderr-first.txt",
                                 max_wall_seconds)
             processes.append(first)
@@ -1637,7 +1698,9 @@ def run_sample(entry: dict, arm: dict, case: dict, out: Path, shared_env: dict,
             sample["first_process_completed"] = (first_out["result"] or {}).get("completed_iterations")
             if first["exit_code"] != 0 or sample["first_process_completed"] != 1:
                 raise BenchError("the interrupted first process did not stop after one iteration")
-        processes.append(run_process([arm["binary"], config], env, directory / "stdout.jsonl",
+            if mode is not None:
+                sample["fixture_flat_v4"].append(flat_v4_witness(first_out["result"], mode))
+        processes.append(run_process(command, env, directory / "stdout.jsonl",
                                      directory / "stderr.txt", max_wall_seconds))
     except BenchError as error:
         sample["error"] = str(error)
@@ -1677,6 +1740,8 @@ def run_sample(entry: dict, arm: dict, case: dict, out: Path, shared_env: dict,
         sample["run_provenance"] = {key: recorded.get(key) for key in sorted(PROVENANCE_KEYS)}
     if "error" not in sample:
         try:
+            if mode is not None:
+                sample["fixture_flat_v4"].append(flat_v4_witness(result, mode))
             require_completed_sample(result, sample["boundaries"], tree, prefix, case["iterations"])
         except (BenchError, OSError, ValueError) as error:
             sample["error"] = str(error)
@@ -1727,6 +1792,8 @@ def main(argv: list[str] | None = None) -> int:
     bench.add_argument("--out", required=True, help="absolute; absent or empty")
     bench.add_argument("--baseline", required=True, help="NAME=BINARY (arm A)")
     bench.add_argument("--candidate", required=True, help="NAME=BINARY (arm B)")
+    bench.add_argument("--flat-v4-json", action="store_true",
+                       help="same diagnostic binary, A direct and B one FlatV4 tensor JSON round trip")
     bench.add_argument("--cases", help="comma-separated (default: every case)")
     bench.add_argument("--blocks", type=int, default=1, help="A-B-B-A blocks per case")
     bench.add_argument("--warmup-runs", type=int, default=1, help="untimed runs per arm per case")
