@@ -278,6 +278,11 @@ def starting_parameters(rows):
                 "unknown or duplicate starting learner")
         require(type(row["initialization_seed"]) is int and row["initialization_seed"] == key[0],
                 "wrong initialization seed")
+        if key[1] == "entities":
+            require(type(row["entity_embedding_seed"]) is int and row["entity_embedding_seed"] == key[0],
+                    "wrong entity embedding seed")
+        else:
+            require("entity_embedding_seed" not in row, "unexpected entity embedding seed")
         check_hash(row["initial_parameters_sha256"])
         require(row["regenerated_parameters_sha256"] == row["initial_parameters_sha256"],
                 "loaded parameters differ from regenerated start")

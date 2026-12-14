@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -233,6 +234,38 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(self.draw(), [torch.rand(48, generator=expected).tolist()] * 2)
         for g, state in zip(self.generators, before, strict=True):
             self.assertTrue(torch.equal(g.get_state(), state))
+
+    def test_embedding_seed_applies_before_the_first_feature_is_added(self):
+        import numpy as np
+
+        base = {"d_model": 128, "embed_std": 0.02}
+        net = torch.nn.Module()
+        learner = SimpleNamespace(net=net, vocab=SimpleNamespace(ids=[1947300738]),
+                                  edge_vocab=[], leaf_counts={}, label_counts={})
+
+        def row(s):
+            key = 0x4D5A45524F5F4645415455524553 + s
+            rng = np.random.Generator(np.random.Philox(key=key, counter=1947300738))
+            values = 0.02 * rng.standard_normal(128, dtype=np.float32)
+            return torch.nn.Embedding.from_pretrained(torch.from_numpy(values).unsqueeze(0))
+
+        digests = []
+        for s in study.TRAINING_SEEDS:
+            net.arch = dict(recovery.entity_architecture(s, base), decision_row=0)
+            self.assertNotIn("embed_seed", base)
+            net.embedding = row(s)
+            result = recovery.check_entity_start(s, learner)
+            self.assertEqual(result["entity_embedding_seed"], s)
+            digests.append(result["initial_parameters_sha256"])
+            net.embedding = row(0)  # Correct metadata, but the old constructor's first row.
+            with self.assertRaisesRegex(ValueError, "initial decision row"):
+                recovery.check_entity_start(s, learner)
+        self.assertEqual(len(set(digests)), 9)
+        self.assertEqual(sha256(study.canonical(digests).encode()).hexdigest(),
+                         "c948960e07a91ea649e69ea1890e2d07c08fe06f392de5f08069126965fe4f54")
+        net.arch["embed_seed"] = 0
+        with self.assertRaisesRegex(ValueError, "embedding seed"):
+            recovery.check_entity_start(study.TRAINING_SEEDS[-1], learner)
 
     def test_initial_identity_uses_loaded_weights_in_order_and_ignores_packaging(self):
         model = torch.nn.ParameterList([

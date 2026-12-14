@@ -84,6 +84,8 @@ def fixture(budget="games", opponent="basilisk2"):
                              ordinal=plan["serial_order"].index([seed, arm]), attempts=[attempt],
                              training_schedule_sha256=study.training_identity(seed), publications=pubs,
                              evaluated_checkpoint=pubs[block-1]["checkpoint"], games=games))
+            if arm == "entities":
+                runs[-1]["entity_embedding_seed"] = seed
     return dict(**identity, budget=budget, opponent=opponent, runs=runs,
                 preflight_ms=60000, evaluation_ms=32000000, replay_ms=24000000)
 
@@ -340,6 +342,8 @@ class DesignTests(unittest.TestCase):
         runs = data["runs"]
         starts = study.starting_parameters(reversed(runs))
         self.assertEqual([row[:2] for row in starts], study.schedule()["serial_order"])
+        with self.assertRaisesRegex(ValueError, "entity embedding seed"):
+            study.starting_parameters([runs[0], dict(runs[1], entity_embedding_seed=0), *runs[2:]])
         with self.assertRaisesRegex(ValueError, "missing starting learner"):
             study.starting_parameters(runs[:-1])
         with self.assertRaisesRegex(ValueError, "duplicate starting learner"):

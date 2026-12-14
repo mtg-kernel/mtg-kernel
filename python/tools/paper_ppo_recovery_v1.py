@@ -10,7 +10,38 @@ from hashlib import sha256
 import re
 from struct import pack
 
-from paper_paired_ppo_v1 import canonical, dropout_seed, require, shuffle_seeds
+from paper_paired_ppo_v1 import TRAINING_SEEDS, canonical, dropout_seed, require, shuffle_seeds
+
+
+def entity_architecture(training_seed, arch):
+    """Supply this to build_model before the constructor inserts its first feature."""
+    require(type(training_seed) is int and training_seed in TRAINING_SEEDS, "unknown training seed")
+    require(arch["d_model"] == 128 and arch["embed_std"] == 0.02, "unexpected entity embedding")
+    return {**arch, "embed_seed": training_seed}
+
+
+def check_entity_start(training_seed, learner):
+    """Verify the actual first feature before any training states grow the vocabulary."""
+    import numpy as np
+    from mtg_kernel_rl.entity_graph_v1 import DECIDER
+
+    net = learner.net
+    arch = entity_architecture(training_seed, net.arch)
+    require(type(net.arch.get("embed_seed")) is int and net.arch["embed_seed"] == training_seed,
+            "wrong entity embedding seed")
+    require(list(learner.vocab.ids) == [DECIDER] and not len(learner.edge_vocab)
+            and not learner.leaf_counts and not learner.label_counts and arch["decision_row"] == 0,
+            "expected the initial entity vocabulary")
+    # MageZero ee6876b, vocab.initial_rows. A late change to arch["embed_seed"]
+    # would leave the already-inserted IsDecisionPlayer row at seed zero.
+    philox = np.random.Philox(key=int.from_bytes(b"MZERO_FEATURES", "big") + training_seed,
+                              counter=DECIDER)
+    expected = np.random.Generator(philox).standard_normal((1, 128), dtype=np.float32) * arch["embed_std"]
+    actual = net.embedding.weight.detach().cpu().contiguous().numpy()
+    require(actual.dtype.str == "<f4" and actual.shape == expected.shape
+            and actual.tobytes() == expected.tobytes(), "initial decision row differs")
+    return {"entity_embedding_seed": training_seed,
+            "initial_parameters_sha256": initial_parameters_sha256(net)}
 
 
 def initial_parameters_sha256(model):

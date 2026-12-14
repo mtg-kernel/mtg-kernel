@@ -77,7 +77,7 @@ effective policy, the measured opening and the actor of each action.
   [net-8](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L410-L423)).
   Neither historical shuffle uses the training seed. The net-8 server
   uses the block counter, the entity server its optimizer step. The owner
-  selected [paired optimizer seeds](paper_paired_ppo_settings_v1.md#check-optimizer-randomness)
+  selected [per-pair optimizer seeds](paper_paired_ppo_settings_v1.md#check-optimizer-randomness)
   in place of both historical rules. Compare the next complete update
   across an uninterrupted and a restored run, including the permutations,
   model parameters, moments and dropout state, before relying on it.
@@ -115,9 +115,22 @@ and compare the ordered parameter digest with that of the actual loaded
 learner before vocabulary growth. Preserve the same net-8 shell within a
 pair. Qualify both loaders and check the vocabularies separately.
 
+In the [entity constructor](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L146-L167),
+pass the scheduled seed to the network and use
+`build_model(**entity_architecture(training_seed, ARCH))` before growing
+the initial vocabulary. The helper copies the options so another learner's
+settings cannot change. The pair seed replaces the old feature seed of
+zero. Retain the effective architecture in the [saved container](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L225-L239).
+Call `check_entity_start(training_seed, learner)` on the fresh wrapper,
+and separately after loading it for first use. This checks the first row
+against its per-ID Philox draw and returns the embedding seed and complete
+network parameter digest. Changing only the architecture metadata after
+the constructor has inserted that row fails the check.
+
 The offline function `paper_paired_ppo_v1.starting_parameters(rows)`
 accepts one row per learner with `training_seed`, `arm`, `initialization_seed`,
-`regenerated_parameters_sha256` and `initial_parameters_sha256`. It returns
+`regenerated_parameters_sha256` and `initial_parameters_sha256`. Entity
+rows must additionally supply `entity_embedding_seed`. It returns
 identities in the prescribed serial order.
 The [export rules](paper_paired_ppo_settings_v1.md#check-the-starting-weights)
 apply the same check before computing scores.

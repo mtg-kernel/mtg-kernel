@@ -86,14 +86,17 @@ have not been recovered.
 
 **Research decision, 14 December 2026.** Use fresh seeded starts and
 optimizer randomness for both arms. This changes the published comparison.
-Use Kernel's trainer-seeded V4 net-8 initializer, which draws Xavier weights
-and random biases. Use the pair seed in the historical entity constructor.
-Keep its existing feature-ID rule for growing the vocabulary. The
+Use Kernel's trainer-seeded V4 net-8 initializer. It draws
+[Xavier weights including card embeddings](../../python/mtg_kernel_rl/model.py#L231-L243)
+and random biases, with a zero padding row. Use the pair seed in the
+entity constructor and for feature embeddings. The
 [feature rows](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L157-L167)
 use MageZero's [per-ID streams](https://github.com/WillWroble/MageZero/blob/ee6876b0ecf6c48fc0eb9dd96b140430613c840d/src/magezero/vocab.py#L70-L77)
-with the existing [embedding seed of zero](https://github.com/WillWroble/MageZero/blob/ee6876b0ecf6c48fc0eb9dd96b140430613c840d/src/magezero/model.py#L261-L270).
-The entity model therefore has both parameters that vary by pair and
-feature rows that start identically whenever an ID is admitted.
+with the pair seed in place of the [historical default of zero](https://github.com/WillWroble/MageZero/blob/ee6876b0ecf6c48fc0eb9dd96b140430613c840d/src/magezero/model.py#L261-L270).
+This includes the first `IsDecisionPlayer` row and later leaf and edge
+rows. Within a pair the ID fixes its initial row regardless of when it
+enters the vocabulary. Record the effective `entity_embedding_seed` on
+each entity run. Disclose this change with the new net-8 start.
 
 Use the scheduled training seed as the base for each fresh learner.
 Record it as `initialization_seed` on the run. Pin the exact initializer
@@ -113,8 +116,12 @@ reused weights. The trainer must still verify how each seed produced them.
 Use the existing [53-bit seed function](../../python/tools/paper_paired_ppo_v1.py).
 For training seed `s`, block `b` from 1 through 50 and epoch `e` in 0, 1,
 use `seed("ppo_minibatch", s, b, e)` on a fresh CPU generator for each
-permutation of whole decisions. Both arms share the key. They can have
-different numbers of decisions. Initialize the entity learner's dropout
+permutation of whole decisions. Use the same PyTorch build for both arms.
+When decision counts differ, a shared key does not pair the orders.
+The reader compares orders only at equal counts. Otherwise it relies on
+the trusted server to regenerate and check the indices it used. Equal
+counts alone say nothing about the positions the policies reached.
+Initialize the entity learner's dropout
 stream once with `seed("entity_leaf_dropout", s)` and resume it thereafter.
 Net-8 has no dropout. The historical shuffles use the block counter for
 net-8 and the optimizer step for entities.
