@@ -95,14 +95,27 @@ optimizer count at zero. After each update, bind the returned metadata into
 the same verified publication as the native checkpoint. Retain its integrity
 digest outside the metadata. Never infer a missing count from the block.
 
+Pass the effective server settings to all four calls as
+`recipe={"epochs": EPOCHS, "minibatch": MINIBATCH, "ppo_clip": PPO_CLIP}`.
+Use the parsed settings from the actual server configuration. Both the saved
+and the incoming values must match the declared two passes, 64 decisions
+and clip 0.2. The step count alone cannot distinguish that recipe from one
+pass of 32 decisions on a block of 128.
+
 * For net-8 call `net8_progress` with the request header, exact output bytes,
   parameter count, server mapping and previous optimizer count. At restart
   reconstruct the three contiguous little-endian f32 arrays in native order
   from the checkpoint. Use `net8_steps` with the restored block counter to
   recover the one mapping entry. It checks both moments as well as parameters.
+  Rebuild the `--adam-steps` file **before** starting the server. It reads
+  the file [once at startup](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L597-L605).
   Preserve the native layout, bias anchor and block counter separately.
 * For entities use the actual default CPU generator and, on CUDA, the
   learner's default CUDA generator (`torch.cuda.default_generators[ordinal]`).
+  Supply `learner_device` from an actual learner parameter on capture and
+  restore. A CUDA learner requires the matching explicit device ordinal.
+  The caller must exclude other users of the process generators, including
+  [initialization outside the model lock](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/gpu_server.py#L365-L379).
   Save `entity_progress` with the reply and raw server container before another
   load can reseed the process. For **every** subsequent update, load all models
   first. Enter `entity_stream` with the saved metadata, verified container and
@@ -112,11 +125,14 @@ digest outside the metadata. Never infer a missing count from the block.
   durable state.
 
 The [tests](../../python/tests/test_paper_ppo_recovery_v1.py) check the two
-wire layouts, stale counters, parameter and moment changes, interruptions,
-and the next CPU dropout mask. The second stream uses a CPU test double.
+wire layouts, stale counters, parameter and moment changes, alternate PPO
+settings, missing or mismatched devices, interruptions and the next CPU
+dropout mask. The second stream uses a CPU test double.
 The helpers never open or deserialize a checkpoint. These checks cannot
 establish GPU determinism, atomic publication or a real optimizer replay.
-The historical servers require integration before use.
+The historical servers require integration before use. Verify which
+generator the pinned graph code consumes for leaf dropout and compare
+the full GPU update including reductions with repeated indices.
 
 The proposed rerun still needs a qualified trainer and replay. No spending
 or launch is authorized.

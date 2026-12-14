@@ -16,6 +16,9 @@ except ImportError:
     torch = None
 
 
+RECIPE = {"epochs": 2, "minibatch": 64, "ppo_clip": 0.2}
+
+
 def request(n, *, net8=True):
     rows = []
     for i in range(n):
@@ -38,30 +41,49 @@ class CounterTests(unittest.TestCase):
                     self.assertEqual(recovery._next_step(request(n, net8=net8), 8), 8 + expected)
 
     def test_next_block_uses_true_count_with_the_restored_parameters_and_moments(self):
-        first = recovery.net8_progress(request(65), self.raw, 2, {self.key: 4, "unused": 12}, 0)
+        first = recovery.net8_progress(
+            request(65), self.raw, 2, {self.key: 4, "unused": 12}, 0, recipe=RECIPE)
         saved = json.loads(json.dumps(first))
         self.assertEqual(saved["block"], 1)
-        self.assertEqual(recovery.net8_steps(saved, 1, self.raw, 2), {self.key: 4})
+        self.assertEqual(recovery.net8_steps(saved, 1, self.raw, 2, recipe=RECIPE), {self.key: 4})
         header = dict(request(64), step=1)
-        second = recovery.net8_progress(header, self.raw, 2, {self.key: 6}, first["adam_step"])
+        second = recovery.net8_progress(
+            header, self.raw, 2, {self.key: 6}, first["adam_step"], recipe=RECIPE)
         self.assertEqual((second["block"], second["adam_step"]), (2, 6))
         for at in (0, 8, 16):
             changed = bytearray(self.raw)
             changed[at] ^= 1
             with self.assertRaises(ValueError):
-                recovery.net8_steps(saved, 1, changed, 2)
+                recovery.net8_steps(saved, 1, changed, 2, recipe=RECIPE)
         with self.assertRaises(ValueError):
-            recovery.net8_steps(saved, 2, self.raw, 2)
+            recovery.net8_steps(saved, 2, self.raw, 2, recipe=RECIPE)
+
+    def test_same_step_count_cannot_hide_another_recipe(self):
+        # 128/32 once and 128/64 twice both report 4 optimizer steps.
+        args = (request(128), self.raw, 2, {self.key: 4}, 0)
+        effective = dict(RECIPE)
+        saved = recovery.net8_progress(*args, recipe=effective)
+        effective["epochs"] = 1
+        self.assertEqual(saved["recipe"], RECIPE)
+        for bad in (dict(RECIPE, epochs=1, minibatch=32), dict(RECIPE, ppo_clip=0.1),
+                    dict(RECIPE, minibatch=64.0), {}):
+            with self.assertRaisesRegex(ValueError, "PPO settings"):
+                recovery.net8_progress(*args, recipe=bad)
+            with self.assertRaisesRegex(ValueError, "PPO settings"):
+                recovery.net8_steps(saved, 1, self.raw, 2, recipe=bad)
+            with self.assertRaisesRegex(ValueError, "PPO settings"):
+                recovery.net8_steps(dict(saved, recipe=bad), 1, self.raw, 2, recipe=RECIPE)
 
     def test_wrong_map_and_ambiguous_counters_refused(self):
         for mapping in ({}, {self.key: 1}, {self.key: 2}, {self.key: 4.0},
                         {sha256(self.raw).hexdigest(): 4}):
             with self.assertRaises(ValueError):
-                recovery.net8_progress(request(65), self.raw, 2, mapping, 0)
+                recovery.net8_progress(request(65), self.raw, 2, mapping, 0, recipe=RECIPE)
         with self.assertRaises(ValueError):
-            recovery.net8_progress(request(65), self.raw[:-1], 2, {self.key: 4}, 0)
+            recovery.net8_progress(request(65), self.raw[:-1], 2, {self.key: 4}, 0, recipe=RECIPE)
         with self.assertRaises(ValueError):
-            recovery.net8_progress(dict(request(65), step=1), self.raw, 2, {self.key: 4}, 0)
+            recovery.net8_progress(
+                dict(request(65), step=1), self.raw, 2, {self.key: 4}, 0, recipe=RECIPE)
 
     def test_reject_incomplete_or_misbound_decisions(self):
         for i, changes in [(0, {"first": False}), (0, {"first": 1}),
@@ -98,7 +120,9 @@ class StreamTests(unittest.TestCase):
     def setUp(self):
         self.cpu = torch.Generator().manual_seed(73)
         self.gpu_double = DeviceDouble(torch.Generator().manual_seed(16))
-        self.streams = {"cpu": self.cpu, "cuda": self.gpu_double}
+        self.generators = (self.cpu, self.gpu_double)
+        self.streams = {"cpu": self.cpu, "cuda": self.gpu_double,
+                        "learner_device": "cuda:0", "recipe": RECIPE}
         self.container = b"MTGMZ1\0\0opaque"
         self.reply = {"state": sha256(self.container).hexdigest(), "adam_step": 4}
         self.header = request(65, net8=False)
@@ -117,12 +141,13 @@ class StreamTests(unittest.TestCase):
             cpu = torch.default_generator
             cpu.manual_seed(895)
             values = torch.ones(512)
-            saved = recovery.entity_progress(self.header, self.reply, self.container, 0, cpu=cpu)
+            runtime = {"cpu": cpu, "learner_device": values.device, "recipe": RECIPE}
+            saved = recovery.entity_progress(self.header, self.reply, self.container, 0, **runtime)
             expected = torch.nn.functional.dropout(values, p=0.1)
             cpu.manual_seed(0)
             self.assertFalse(torch.equal(torch.nn.functional.dropout(values, p=0.1), expected))
             state = cpu.get_state()
-            with recovery.entity_stream(saved, self.container, 4, cpu=cpu):
+            with recovery.entity_stream(saved, self.container, 4, **runtime):
                 self.assertTrue(torch.equal(torch.nn.functional.dropout(values, p=0.1), expected))
             self.assertTrue(torch.equal(state, cpu.get_state()))
 
@@ -132,7 +157,7 @@ class StreamTests(unittest.TestCase):
         self.gpu_double.stream.manual_seed(0)
         outside = self.draw()
         self.assertNotEqual(outside, expected)
-        states = [g.get_state() for g in self.streams.values()]
+        states = [g.get_state() for g in self.generators]
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             with self.restore():
                 self.assertEqual(self.draw(), expected)
@@ -144,8 +169,28 @@ class StreamTests(unittest.TestCase):
             successor = recovery.entity_progress(self.header, reply, next_raw, 4, **self.streams)
         with recovery.entity_stream(successor, next_raw, 8, **self.streams):
             self.assertEqual(self.draw(), following)
-        for g, before in zip(self.streams.values(), states, strict=True):
+        for g, before in zip(self.generators, states, strict=True):
             self.assertTrue(torch.equal(g.get_state(), before))
+
+    def test_both_operations_require_the_resolved_learner_device_and_effective_recipe(self):
+        missing = dict(self.streams)
+        del missing["cuda"]
+        alternate = dict(RECIPE, ppo_clip=0.0)
+        before = [g.get_state() for g in self.generators]
+        for args in (missing, dict(self.streams, learner_device="cuda:1"),
+                     dict(self.streams, learner_device="cuda"),
+                     dict(self.streams, learner_device="cpu"),
+                     dict(self.streams, recipe=alternate)):
+            with self.assertRaises(ValueError):
+                recovery.entity_progress(self.header, self.reply, self.container, 0, **args)
+            with self.assertRaises(ValueError), recovery.entity_stream(
+                    self.saved, self.container, 4, **args):
+                self.fail("entered a stream with the wrong device or recipe")
+        with self.assertRaisesRegex(ValueError, "PPO settings"), self.restore(
+                dict(self.saved, recipe=alternate)):
+            self.fail("ignored the published recipe")
+        for g, state in zip(self.generators, before, strict=True):
+            self.assertTrue(torch.equal(g.get_state(), state))
 
     def test_wrong_container_count_or_generator_is_refused(self):
         for reply in (dict(self.reply, adam_step=1), dict(self.reply, state="0" * 64)):
