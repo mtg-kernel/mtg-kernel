@@ -21,6 +21,7 @@ def published(seed, arm):
 def fixture(budget="games", opponent="basilisk2"):
     plan = study.schedule()
     identity = dict(panel_sha256=plan["panel_sha256"][opponent], protocol_sha256=digest("protocol"),
+                    opponent_checkpoint_sha256=study.REBOUND[opponent],
                     opponent_sha256=digest(opponent), allocation_sha256=digest("allocation"))
     examples = [
         dict(learner_deck=a, opponent_deck=b, deal_seed=d, seat=s, starting_player=first,
@@ -34,6 +35,7 @@ def fixture(budget="games", opponent="basilisk2"):
             block = 50 if budget == "games" else (40 if arm == "net8" else 26)
             games = [dict(g, checkpoint_sha256=pubs[block-1]["checkpoint"],
                           opponent_sha256=identity["opponent_sha256"],
+                          opponent_checkpoint_sha256=identity["opponent_checkpoint_sha256"],
                           outcome=("win" if g["seat"] == "p0" else "draw")
                           if arm == "entities" else "loss") for g in examples]
             attempt = dict(status="complete", elapsed_ms=pubs[-1]["elapsed_ms"],
@@ -165,12 +167,23 @@ class DesignTests(unittest.TestCase):
         self.assertNotIn("summary", diagnostic)
         self.assertNotIn("pairs", diagnostic)
         game = data["runs"][0]["games"][0]
-        for key in ("checkpoint_sha256", "opponent_sha256"):
+        for key in ("checkpoint_sha256", "opponent_sha256", "opponent_checkpoint_sha256"):
             saved = game[key]
             game[key] = digest("unexpected")
             with self.assertRaisesRegex(ValueError, "game identity"):
                 study.analyze(data)
             game[key] = saved
+
+    def test_consistent_wrong_opponent_cannot_pass(self):
+        data = fixture()
+        for digest_value in (study.PRIOR_INPUTS["basilisk2"], study.REBOUND["basilisk1"]):
+            data["opponent_checkpoint_sha256"] = digest_value
+            for run in data["runs"]:
+                run["opponent_checkpoint_sha256"] = digest_value
+                for game in run["games"]:
+                    game["opponent_checkpoint_sha256"] = digest_value
+            with self.assertRaisesRegex(ValueError, "unexpected opponent checkpoint"):
+                study.analyze(data)
 
     def test_failure_and_missing_run_have_no_aggregate(self):
         data = fixture()

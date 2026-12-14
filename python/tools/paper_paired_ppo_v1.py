@@ -30,6 +30,13 @@ PRIOR_INPUTS = {
     "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
     "basilisk2": "a4d9838498dfd9e9be9a2ff166fd3efe40b16787a49d2093518764fb0d6344ab",
 }
+# Expected checkpoint bytes for the v34 target, independent of the policy
+# configuration. See paper_ppo_bindings_v1.py for the offline reconstruction.
+REBOUND = {
+    "g115": "27931d5034af020020422995be056bf8716cbeced921d20333bd6b41433936a1",
+    "basilisk1": "fe965343388688adce5a011f1dc01bb751620a248f679181cacdbfba40f85131",
+    "basilisk2": "f507446b6e484688c092d79f82b994953ca7eabc552d74f8245b8c0dc7e502b8",
+}
 ARMS = ("net8", "entities")
 OPPONENTS = ("basilisk2", "basilisk1", "g115")
 N = 9
@@ -42,7 +49,8 @@ TIME_MS = 4 * HOUR_MS
 LIMIT_MS = 10 * HOUR_MS
 TOTAL_MS = N * (2 * LIMIT_MS + 6 * HOUR_MS)
 HALF_POINTS = {"loss": 0, "draw": 1, "win": 2}
-IDENTITIES = ("panel_sha256", "protocol_sha256", "opponent_sha256", "allocation_sha256")
+IDENTITIES = ("panel_sha256", "protocol_sha256", "opponent_sha256",
+              "opponent_checkpoint_sha256", "allocation_sha256")
 
 
 def require(ok, message):
@@ -202,7 +210,7 @@ def check_hash(x):
     require(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x), "expected a SHA-256 digest")
 
 
-def score(rows, expected, checkpoint_sha256, opponent_sha256):
+def score(rows, expected, checkpoint_sha256, header):
     """No selective deletion of draws, missing seats or non-natural outcomes."""
     by_key = {}
     for game in rows:
@@ -210,7 +218,9 @@ def score(rows, expected, checkpoint_sha256, opponent_sha256):
         require(type(key[2]) is int and key not in by_key and key in expected, "duplicate or invalid case")
         require(game["starting_player"] == expected[key], "wrong starting seat")
         require(game["checkpoint_sha256"] == checkpoint_sha256
-                and game["opponent_sha256"] == opponent_sha256, "game identity differs")
+                and game["opponent_sha256"] == header["opponent_sha256"]
+                and game["opponent_checkpoint_sha256"] == header["opponent_checkpoint_sha256"],
+                "game identity differs")
         if game["ending"] in ("turn_cap", "decision_cap", "policy_cap", "forfeit", "timeout", "halt"):
             raise Stopped(f"non-natural ending at {key}: {game['ending']}")
         require(game["ending"] == "natural" and game["outcome"] in HALF_POINTS, "unknown ending or outcome")
@@ -245,6 +255,7 @@ def analyze(data):
     budget, opponent = data["budget"], data["opponent"]
     require(budget in ("time", "games") and opponent in OPPONENTS, "unknown panel")
     require(data["panel_sha256"] == plan["panel_sha256"][opponent], "panel schedule differs")
+    require(data["opponent_checkpoint_sha256"] == REBOUND[opponent], "unexpected opponent checkpoint")
     for field in IDENTITIES:
         check_hash(data[field])
     expected = {(a, b, d, seat): first for a, b, d, seat, first in panel(plan["decks"])}
@@ -302,7 +313,7 @@ def complete_panel(plan, runs, expected, header):
                 checkpoints.add(row["checkpoint"])
             require(selected["checkpoint"] == run["evaluated_checkpoint"], "wrong evaluated checkpoint")
             selections[arm] = selected
-            scores[arm] = score(run["games"], expected, selected["checkpoint"], header["opponent_sha256"])
+            scores[arm] = score(run["games"], expected, selected["checkpoint"], header)
             deals = {k: v[0] for k, v in scores[arm].items()}
             if reference_deals is None:
                 reference_deals = deals

@@ -44,7 +44,12 @@ starting seat and opponent kind. Expand each into P0 and P1 in that order.
 
 Supply a trusted JSON export per budget and opponent. The single-file CLI
 reports validation without scores. Each game must name the evaluated
-checkpoint and actual opposing policy by digest. Each export repeats the same
+checkpoint and actual opposing policy by digest. Bind the opponent's
+configuration with `opponent_sha256` and the [expected bound checkpoint](paper_ppo_bindings_v1.md)
+with `opponent_checkpoint_sha256` at all three levels (export, run and game).
+The latter is a reconstruction for the v34 Pauper target. The original
+post-rebinding records are still needed for historical replication.
+Each export repeats the same
 study-wide costs and training history, including every attempt and 900
 distinct checkpoint identities. The deal digest covers both initial hands
 and ordered libraries keyed by learner deck, opposing deck, seed and learner
