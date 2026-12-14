@@ -75,6 +75,21 @@ def seed(*parts):
     return int.from_bytes(sha256(data).digest()[:8], "big") >> 11
 
 
+TRAINING_SEEDS = tuple(seed("train", i) for i in range(N))
+
+
+def shuffle_seeds(training_seed, block):
+    """Use the same two streams for the paired arms, regardless of Adam step."""
+    require(type(training_seed) is int and training_seed in TRAINING_SEEDS, "unknown training seed")
+    require(type(block) is int and 1 <= block <= BLOCKS, "wrong optimizer block")
+    return [seed("ppo_minibatch", training_seed, block, epoch) for epoch in (0, 1)]
+
+
+def dropout_seed(training_seed):
+    require(type(training_seed) is int and training_seed in TRAINING_SEEDS, "unknown training seed")
+    return seed("entity_leaf_dropout", training_seed)
+
+
 def training_block(training_seed, block):
     """One entry per deal. Always play learner p0 then p1. Deck indices are zero based."""
     require(1 <= block <= BLOCKS, "bad training block")
@@ -111,7 +126,7 @@ def schedule():
         main = Counter(c["name"] for c in deck["materialized_mainboard"])
         require(main == row["main"] and main.total() == 60 and sum(row["side"].values()) == 15,
                 "registered deck differs")
-    seeds = [seed("train", i) for i in range(N)]
+    seeds = list(TRAINING_SEEDS)
     return {
         "schema": "kernel-paper-rl06-rerun/v1", "decision": "design_only",
         "label": "rerun under declared settings", "launch_authorized": False,
@@ -216,6 +231,41 @@ def checkpoint(publications, budget):
 
 def check_hash(x):
     require(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x), "expected a SHA-256 digest")
+
+
+def check_optimizer(run, orders, first_streams):
+    """Reconcile the trusted server's measured order and stream receipts."""
+    training_seed = run["training_seed"]
+    step, last_rng = 0, None
+    for block, row in enumerate(run["publications"], 1):
+        item = row["optimizer"]
+        n = item["decisions"]
+        require(type(n) is int and n > 0, "invalid optimizer decision count")
+        step += 2 * ((n + 63) // 64)
+        require(type(item["adam_step"]) is int and item["adam_step"] == step,
+                "wrong cumulative minibatch count")
+        require(item["shuffle_seeds"] == shuffle_seeds(training_seed, block)
+                and all(type(s) is int for s in item["shuffle_seeds"]), "wrong shuffle seeds")
+        digest = item["orders_sha256"]
+        check_hash(digest)
+        # The same shuffle seed need not give the same order at different widths.
+        key = training_seed, block, n
+        require(orders.setdefault(key, digest) == digest, "paired decision orders differ")
+        if run["arm"] == "entities":
+            require(type(item["dropout_seed"]) is int
+                    and item["dropout_seed"] == dropout_seed(training_seed), "wrong dropout seed")
+            before, after = item["rng_before_sha256"], item["rng_after_sha256"]
+            check_hash(before)
+            check_hash(after)
+            require(before != after and (last_rng is None or last_rng == before),
+                    "interrupted entity generator stream")
+            if block == 1:
+                require(before not in first_streams, "reused initial entity stream")
+                first_streams.add(before)
+            last_rng = after
+        else:
+            require(not {"dropout_seed", "rng_before_sha256", "rng_after_sha256"}.intersection(item),
+                    "net-8 has no dropout stream")
 
 
 def starting_parameters(rows):
@@ -329,6 +379,7 @@ def complete_panel(plan, runs, expected, header):
     observations, deltas = [], []
     reference_deals = None
     training_schedules, checkpoints = set(), set()
+    orders, first_streams = {}, set()
     for training_seed in plan["training_seeds"]:
         selections, scores = {}, {}
         training_schedule = runs[training_seed, "net8"]["training_schedule_sha256"]
@@ -343,6 +394,7 @@ def complete_panel(plan, runs, expected, header):
             for row in run["publications"]:
                 require(row["checkpoint"] not in checkpoints, "duplicate published checkpoint")
                 checkpoints.add(row["checkpoint"])
+            check_optimizer(run, orders, first_streams)
             require(selected["checkpoint"] == run["evaluated_checkpoint"], "wrong evaluated checkpoint")
             selections[arm] = selected
             scores[arm] = score(run["games"], expected, selected["checkpoint"], header)

@@ -8,8 +8,9 @@ Store the returned metadata with the corresponding native checkpoint.
 from contextlib import contextmanager
 from hashlib import sha256
 import re
+from struct import pack
 
-from paper_paired_ppo_v1 import require
+from paper_paired_ppo_v1 import canonical, dropout_seed, require, shuffle_seeds
 
 
 def initial_parameters_sha256(model):
@@ -34,9 +35,8 @@ def _recipe(recipe):
     return expected
 
 
-def _next_step(header, previous):
-    """Count whole physical decisions. Neither server joins epoch tails."""
-    require(type(previous) is int and previous >= 0 and previous % 2 == 0, "bad previous Adam step")
+def _decisions(header):
+    """One decision may have several rows. Only its first row starts a group."""
     net8 = header["op"] == "net8_train"
     require(net8 or header["op"] == "train", "unknown training request")
     count = header["groups" if net8 else "batch"]
@@ -53,7 +53,60 @@ def _next_step(header, previous):
         if net8:
             require(type(row["group"]) is int and row["group"] == groups - 1, "wrong group")
     require(groups == count, "wrong decision count")
+    return groups
+
+
+def _next_step(header, previous):
+    """Neither server joins epoch tails."""
+    require(type(previous) is int and previous >= 0 and previous % 2 == 0, "bad previous Adam step")
+    groups = _decisions(header)
     return previous + 2 * ((groups + 63) // 64)
+
+
+def minibatches(training_seed, block, header, *, recipe):
+    """Yield the decision indices consumed by each PPO step on either server."""
+    import torch
+
+    _recipe(recipe)
+    seeds = shuffle_seeds(training_seed, block)
+    count = _decisions(header)
+    if header["op"] == "net8_train":
+        require(type(header["step"]) is int and header["step"] == block - 1, "wrong net-8 block")
+    for seed in seeds:
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        order = torch.randperm(count, generator=generator, device="cpu")
+        for chunk in order.split(recipe["minibatch"]):
+            yield chunk.tolist()
+
+
+def _rng_digest(rng):
+    return sha256(canonical(rng).encode()).hexdigest()
+
+
+def bind_optimizer(training_seed, block, header, consumed, progress, *, stream=None):
+    """Bind the exact lists used for optimizer steps to a verified publication.
+
+    Retain the indices as each batch is consumed. Regenerate on private CPU
+    generators so validation cannot advance a learner's dropout stream.
+    """
+    expected = minibatches(training_seed, block, header, recipe=progress["recipe"])
+    digest = sha256()
+    for actual, planned in zip(consumed, expected, strict=True):
+        require(type(actual) is list and actual == planned and all(type(i) is int for i in actual),
+                "consumed minibatch differs from paired schedule")
+        digest.update(pack(f"<{len(actual)}Q", *actual))
+    item = {"decisions": _decisions(header), "adam_step": progress["adam_step"],
+            "shuffle_seeds": shuffle_seeds(training_seed, block), "orders_sha256": digest.hexdigest()}
+    if header["op"] == "train":
+        require(stream is not None and stream["training_seed"] == training_seed
+                and stream["block"] == block and stream["dropout_seed"] == dropout_seed(training_seed),
+                "wrong entity update stream")
+        item.update(dropout_seed=stream["dropout_seed"], rng_before_sha256=stream["rng_before_sha256"],
+                    rng_after_sha256=_rng_digest(progress["rng"]))
+        require(item["rng_before_sha256"] != item["rng_after_sha256"], "unused entity stream")
+    else:
+        require(stream is None and progress["block"] == block, "wrong net-8 publication")
+    return {**progress, "optimizer": item}
 
 
 def _net8_key(raw, parameter_count):
@@ -101,6 +154,10 @@ def _generators(learner_device, cpu, cuda):
     return cpu, cuda
 
 
+def _capture(generators):
+    return {str(g.device): bytes(g.get_state().tolist()).hex() for g in generators}
+
+
 def entity_progress(header, reply, container, previous, *, recipe, learner_device, cpu, cuda=None):
     """Capture the learner stream after the update, before any other model load."""
     require(header["op"] == "train" and container.startswith(b"MTGMZ1\0\0")
@@ -109,8 +166,7 @@ def entity_progress(header, reply, container, previous, *, recipe, learner_devic
     require(type(reply["adam_step"]) is int and reply["adam_step"] == step,
             "wrong entity optimizer count")
     return {"recipe": _recipe(recipe), "state_sha256": reply["state"], "adam_step": step,
-            "rng": {str(g.device): bytes(g.get_state().tolist()).hex()
-                    for g in _generators(learner_device, cpu, cuda)}}
+            "rng": _capture(_generators(learner_device, cpu, cuda))}
 
 
 @contextmanager
@@ -140,3 +196,34 @@ def entity_stream(saved, container, held_step, *, recipe, learner_device, cpu, c
     finally:
         for g, state in zip(generators, previous, strict=True):
             g.set_state(state)
+
+
+@contextmanager
+def paired_entity_stream(training_seed, block, saved, container, held_step, *,
+                         recipe, learner_device, cpu, cuda=None):
+    """Initialize once, then continue the committed stream after all model loads."""
+    _recipe(recipe)
+    generators = _generators(learner_device, cpu, cuda)
+    shuffle_seeds(training_seed, block)  # Check the scheduled block before touching either stream.
+    seed = dropout_seed(training_seed)
+    stream = {"training_seed": training_seed, "block": block, "dropout_seed": seed}
+    if block == 1:
+        require(saved is None and type(held_step) is int and held_step == 0
+                and container.startswith(b"MTGMZ1\0\0"), "expected a fresh entity learner")
+        previous = [g.get_state() for g in generators]
+        try:
+            for g in generators:
+                g.manual_seed(seed)
+            yield {**stream, "rng_before_sha256": _rng_digest(_capture(generators))}
+        finally:
+            for g, state in zip(generators, previous, strict=True):
+                g.set_state(state)
+    else:
+        require(saved is not None, "missing entity predecessor")
+        item = saved["optimizer"]
+        require(item["shuffle_seeds"] == shuffle_seeds(training_seed, block - 1)
+                and item["dropout_seed"] == seed and item["adam_step"] == held_step
+                and item["rng_after_sha256"] == _rng_digest(saved["rng"]), "wrong entity predecessor")
+        with entity_stream(saved, container, held_step, recipe=recipe, learner_device=learner_device,
+                           cpu=cpu, cuda=cuda):
+            yield {**stream, "rng_before_sha256": _rng_digest(_capture(generators))}

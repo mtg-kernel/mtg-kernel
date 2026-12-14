@@ -41,8 +41,17 @@ def opening_hashes(*, catalog_order=False):
 
 
 def published(seed, arm):
+    def optimizer(i):
+        item = dict(decisions=65, adam_step=4*i, shuffle_seeds=study.shuffle_seeds(seed, i),
+                    orders_sha256=digest("orders", seed, i))
+        if arm == "entities":
+            item.update(dropout_seed=study.dropout_seed(seed),
+                        rng_before_sha256=digest("stream", seed, i-1),
+                        rng_after_sha256=digest("stream", seed, i))
+        return item
+
     return [dict(block=i, games=1620*i, elapsed_ms=i*60_000*(6 if arm == "net8" else 9),
-                 checkpoint=digest("ckpt", seed, arm, i)) for i in range(1, 51)]
+                 checkpoint=digest("ckpt", seed, arm, i), optimizer=optimizer(i)) for i in range(1, 51)]
 
 
 def fixture(budget="games", opponent="basilisk2"):
@@ -149,6 +158,46 @@ class DesignTests(unittest.TestCase):
             self.assertEqual(s["direction"], "support")
             self.assertFalse(s["meets_scaling_score_condition"])
 
+    def test_pair_specific_optimization_seeds_are_frozen_and_disjoint(self):
+        table = [[s, [study.shuffle_seeds(s, b) for b in range(1, 51)], study.dropout_seed(s)]
+                 for s in study.schedule()["training_seeds"]]
+        self.assertEqual(sha256(study.canonical(table).encode()).hexdigest(),
+                         "9a3f92178c891c9a51f59e3c512cbe0ad732979f921261957356d0d670104123")
+        values = [n for s, rows, stream in table for n in [s, stream] + sum(rows, [])]
+        self.assertEqual(len(values), 918)
+        self.assertEqual(len(set(n & 0xffffffff for n in values)), len(values))
+        for bad in (0, True, 51):
+            with self.assertRaises(ValueError):
+                study.shuffle_seeds(table[0][0], bad)
+        with self.assertRaises(ValueError):
+            study.dropout_seed(study.seed("scale", 0))
+
+    def test_optimizer_receipts_check_effective_streams_counts_and_order(self):
+        net, entity, _, other = fixture()["runs"][:4]
+        first = entity["publications"][0]["optimizer"]
+        following = entity["publications"][1]["optimizer"]
+        second_pair = other["publications"][0]["optimizer"]
+        for record, key, bad, reason in (
+                (first, "shuffle_seeds", [0, 1], "shuffle seeds"),
+                (first, "dropout_seed", second_pair["dropout_seed"], "dropout seed"),
+                (first, "rng_before_sha256", second_pair["rng_before_sha256"], "reused initial"),
+                (first, "orders_sha256", digest("unpaired"), "orders differ"),
+                (following, "adam_step", 2, "minibatch count"),
+                (following, "rng_before_sha256", first["rng_before_sha256"], "interrupted")):
+            orders, starts = {}, set()
+            study.check_optimizer(net, orders, starts)
+            study.check_optimizer(other, orders, starts)
+            original = record[key]
+            record[key] = bad
+            with self.assertRaisesRegex(ValueError, reason):
+                study.check_optimizer(entity, orders, starts)
+            record[key] = original
+        # Different games can produce different widths and orders for the same seed.
+        first.update(decisions=66, orders_sha256=digest("66"))
+        orders = {}
+        study.check_optimizer(net, orders, set())
+        study.check_optimizer(entity, orders, set())
+
     def test_exact_signs_ties_and_resampling_by_seed(self):
         s = study.summarize([2]*study.N, 1, True)
         self.assertEqual(s["two_sided_sign_p"], [1, 2**(study.N-1)])
@@ -200,7 +249,7 @@ class DesignTests(unittest.TestCase):
             study.analyze(data)
 
     def test_incomplete_history_invalid_cost_and_wrong_budget_refuse(self):
-        rows = published(7, "net8")
+        rows = published(study.TRAINING_SEEDS[0], "net8")
         for bad in (rows[:-1], rows[::-1], [dict(rows[0], games=True)] + rows[1:],
                     rows[:-1] + [dict(rows[-1], elapsed_ms=study.LIMIT_MS + 1)],
                     [dict(r, elapsed_ms=r["elapsed_ms"] + study.TIME_MS) for r in rows]):

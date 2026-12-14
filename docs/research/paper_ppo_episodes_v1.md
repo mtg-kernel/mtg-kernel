@@ -76,10 +76,11 @@ effective policy, the measured opening and the actor of each action.
   ([entity](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/gpu_server.py#L322-L340),
   [net-8](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L410-L423)).
   Neither historical shuffle uses the training seed. The net-8 server
-  uses the block counter, the entity server its optimizer step. A fresh
-  seed for the optimizer would change both paths. Freeze that choice and
-  compare the next complete update across an uninterrupted and a restored
-  run, including actual permutation and dropout state, before relying on it.
+  uses the block counter, the entity server its optimizer step. The owner
+  selected [paired optimizer seeds](paper_paired_ppo_settings_v1.md#check-optimizer-randomness)
+  in place of both historical rules. Compare the next complete update
+  across an uninterrupted and a restored run, including the permutations,
+  model parameters, moments and dropout state, before relying on it.
 
 ## Check the loaded learner
 
@@ -99,7 +100,7 @@ row for the card embedding. Reconstructing the 33 arrays in
 and independently checking the Python model gave the same SHA-256 over
 4,923,976 bytes, `1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1`.
 The [trainer-seeded initializer](../../python/mtg_kernel_rl/phase1_fresh_initialization_v1.py#L392-L458)
-is a candidate for the declared rerun. It uses Xavier weights and random
+is the selected net-8 start for the rerun. It uses Xavier weights and random
 biases. On Python 3.14.3 with CPU PyTorch 2.13 the base-seed-zero control
 gave `79f715b11ccce80ac66cc832bfdc0c963a8a20f27f7b492fdfbb433c008a90a5`
 twice, despite having the same seed fields as the fixed fixture.
@@ -138,7 +139,7 @@ optimizer count at zero. After each update, bind the returned metadata into
 the same verified publication as the native checkpoint. Retain its integrity
 digest outside the metadata. Never infer a missing count from the block.
 
-Pass the effective server settings to all four calls as
+Pass the effective server settings to the helpers as
 `recipe={"epochs": EPOCHS, "minibatch": MINIBATCH, "ppo_clip": PPO_CLIP}`.
 Use the parsed settings from the actual server configuration. Both the saved
 and the incoming values must match the declared two passes, 64 decisions
@@ -159,13 +160,39 @@ pass of 32 decisions on a block of 128.
   restore. A CUDA learner requires the matching explicit device ordinal.
   The caller must exclude other users of the process generators, including
   [initialization outside the model lock](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/gpu_server.py#L365-L379).
-  Save `entity_progress` with the reply and raw server container before another
-  load can reseed the process. For **every** subsequent update, load all models
-  first. Enter `entity_stream` with the saved metadata, verified container and
-  step read from the loaded server state. Capture the next `entity_progress`
-  inside that context. On exit each supplied generator returns to its state
-  at entry. After failure discard the partial learner and return to the last
-  durable state.
+  Finish loading models, collecting behavior probabilities and growing the
+  vocabulary first. Enter `paired_entity_stream(training_seed, block, saved,
+  container, held_step, **runtime)` around the PPO steps. The runtime supplies
+  `recipe`, `learner_device`, `cpu` and, for CUDA, `cuda`. At block one use
+  `saved=None`, a verified fresh container and step zero. Later calls restore
+  the previous publication and check its stream, container, seed, block and
+  loaded step. Keep the context's return value as `stream`. Capture
+  `entity_progress` with the new reply, container and incoming optimizer step
+  inside the context. On exit each generator returns to its state at entry.
+  On failure discard the partial learner and return to the last durable state.
+
+## Record the optimizer steps
+
+Both servers take `minibatches(training_seed, block, header, recipe=recipe)`
+in order. Each list contains indices of whole decisions, including the last
+partial minibatch of each epoch. Retain each list actually passed to the
+optimizer as it runs. Call `bind_optimizer(training_seed, block, header,
+consumed, progress, stream=stream)` before committing, with the lists and
+the output of `net8_progress` or `entity_progress`. For net-8 use
+`stream=None`. The helper regenerates each order on a local CPU generator.
+An extra, missing, reordered or split batch fails the check. Include this
+work in the update clock.
+
+Save the returned object with the private native checkpoint. Export only
+its `optimizer` field on each publication in the six panels. It records
+the decision count, cumulative Adam step, two shuffle seeds and SHA-256 of
+the concatenated decision indices as unsigned 64-bit little-endian integers.
+Entities also record the dropout seed and hashes of the incoming and
+outgoing generator states. Hash compact sorted JSON mapping device names
+to lowercase hexadecimal bytes. The reader checks paired orders at equal
+decision counts, the seed schedule, the cumulative count and stream
+continuity. The trusted server must supply the actual indices and device
+states. Authenticate the publication as a whole before recovery.
 
 The [tests](../../python/tests/test_paper_ppo_recovery_v1.py) check the two
 wire layouts, stale counters, parameter and moment changes, alternate PPO

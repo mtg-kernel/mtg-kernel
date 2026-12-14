@@ -5,6 +5,13 @@ and require at least eight positive differences. Label this a **rerun under
 declared settings**. There is no authority to launch, spend or expose held-out
 data. The six-pair alternative was considered and declined.
 
+**Initialization and optimization.** The research owner selected seeded
+starts and pair-specific optimizer randomness for both learners. The published
+launcher gives net-8 fixed weights and uses counters alone for minibatch
+order. This rerun uses the [trainer-seeded V4 initializer and paired shuffles](paper_paired_ppo_settings_v1.md#check-the-starting-weights).
+It also carries each entity learner's dropout stream across updates. Report
+those differences with the comparison. It cannot isolate architecture.
+
 | Pairs | Positive pairs required | Support if q = 0.90 | If q = 0.75 | Training games | Max eval games | Nominal training GPU-hours | Proposed safety ceiling in device-hours |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 9 | 8 | 77.5% | 30.0% | 1,458,000 | 209,952 | 112.5 | 234 |

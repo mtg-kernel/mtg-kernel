@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import paper_ppo_recovery_v1 as recovery
+import paper_paired_ppo_v1 as study
 
 try:
     import torch
@@ -115,6 +116,9 @@ class DeviceDouble:
     def set_state(self, state):
         self.stream.set_state(state)
 
+    def manual_seed(self, seed):
+        self.stream.manual_seed(seed)
+
 
 @unittest.skipIf(torch is None, "PyTorch required for generator state checks")
 class StreamTests(unittest.TestCase):
@@ -136,6 +140,99 @@ class StreamTests(unittest.TestCase):
 
     def restore(self, state=None):
         return recovery.entity_stream(state or self.saved, self.container, 4, **self.streams)
+
+    def test_paired_orders_depend_on_seed_and_block_and_leave_global_rng_alone(self):
+        seed, other = study.TRAINING_SEEDS[:2]
+        before = torch.default_generator.get_state()
+
+        def batches(s, block, net8=True):
+            header = request(65, net8=net8)
+            if net8:
+                header["step"] = block - 1
+            return list(recovery.minibatches(s, block, header, recipe=RECIPE))
+
+        actual = batches(seed, 1)
+        self.assertEqual([len(b) for b in actual], [64, 1, 64, 1])
+        self.assertEqual(actual, batches(seed, 1, False))
+        self.assertEqual(actual, batches(seed, 1))
+        self.assertNotEqual(actual, batches(other, 1))
+        self.assertNotEqual(actual, batches(seed, 2))
+        for epoch, key in enumerate((4452826650903053, 7143616800755679)):
+            expected = torch.randperm(65, generator=torch.Generator().manual_seed(key))
+            self.assertEqual(actual[2*epoch] + actual[2*epoch+1], expected.tolist())
+        self.assertTrue(torch.equal(torch.default_generator.get_state(), before))
+        with self.assertRaisesRegex(ValueError, "wrong net-8 block"):
+            list(recovery.minibatches(seed, 2, request(65), recipe=RECIPE))
+
+    def test_bind_the_consumed_batches_including_epoch_tails(self):
+        seed = study.TRAINING_SEEDS[0]
+        args = seed, 1, request(65)
+        raw, key = CounterTests.raw, CounterTests.key
+        progress = recovery.net8_progress(args[2], raw, 2, {key: 4}, 0, recipe=RECIPE)
+        used = list(recovery.minibatches(*args, recipe=RECIPE))
+        saved = recovery.bind_optimizer(*args, used, progress)
+        digest = sha256(struct.pack("<130Q", *sum(used, []))).hexdigest()
+        self.assertEqual(saved["optimizer"], {
+            "orders_sha256": digest, "decisions": 65, "adam_step": 4,
+            "shuffle_seeds": study.shuffle_seeds(seed, 1),
+        })
+        for bad in (used[2:] + used[:2], used[:-1], used + [[]], [sum(used, [])],
+                    [used[0][::-1], *used[1:]]):
+            with self.assertRaises(ValueError):
+                recovery.bind_optimizer(*args, bad, progress)
+
+    def test_seeded_dropout_continues_across_loads_and_interruption(self):
+        seed, other = study.TRAINING_SEEDS[:2]
+        # Match the leaf mask draw from the default device generator.
+        with torch.random.fork_rng(devices=[]):
+            cpu = torch.default_generator
+            runtime = {"cpu": cpu, "learner_device": cpu.device, "recipe": RECIPE}
+            independent = torch.Generator().manual_seed(study.dropout_seed(seed))
+            before = cpu.get_state()
+
+            def update(pair, block, previous, *, fail=False):
+                raw = self.container + bytes([block-1])
+                count = 4 * (block-1)
+                with recovery.paired_entity_stream(pair, block, previous, raw, count, **runtime) as stream:
+                    seen = list(recovery.minibatches(pair, block, self.header, recipe=RECIPE))
+                    mask = torch.rand(512) >= 0.1
+                    if fail:
+                        raise RuntimeError("interrupted")
+                    next_raw = self.container + bytes([block])
+                    reply = {"state": sha256(next_raw).hexdigest(), "adam_step": count + 4}
+                    progress = recovery.entity_progress(self.header, reply, next_raw, count, **runtime)
+                    bound = recovery.bind_optimizer(pair, block, self.header, seen, progress, stream=stream)
+                return mask, json.loads(json.dumps(bound))
+
+            first, saved = update(seed, 1, None)
+            self.assertTrue(torch.equal(first, torch.rand(512, generator=independent) >= 0.1))
+            self.assertFalse(torch.equal(first, update(other, 1, None)[0]))
+            self.assertTrue(torch.equal(cpu.get_state(), before))
+            cpu.manual_seed(0)  # A separate server operation loaded another model.
+            outside = cpu.get_state()
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                update(seed, 2, saved, fail=True)
+            self.assertTrue(torch.equal(cpu.get_state(), outside))
+            second, successor = update(seed, 2, saved)
+            self.assertTrue(torch.equal(second, torch.rand(512, generator=independent) >= 0.1))
+            self.assertEqual(saved["optimizer"]["rng_after_sha256"],
+                             successor["optimizer"]["rng_before_sha256"])
+            self.assertEqual(successor, update(seed, 2, saved)[1])
+            for args in ((seed, 2, None), (seed, 1, saved), (other, 2, saved),
+                         (seed, 3, saved), (seed, 51, saved),
+                         (seed, 2, dict(saved, rng=successor["rng"]))):
+                with self.assertRaises(ValueError):
+                    update(*args)
+            self.assertTrue(torch.equal(cpu.get_state(), outside))
+
+    def test_first_entity_update_seeds_only_the_two_supplied_generators(self):
+        before = [g.get_state() for g in self.generators]
+        pair = study.TRAINING_SEEDS[0]
+        with recovery.paired_entity_stream(pair, 1, None, self.container, 0, **self.streams):
+            expected = torch.Generator().manual_seed(study.dropout_seed(pair))
+            self.assertEqual(self.draw(), [torch.rand(48, generator=expected).tolist()] * 2)
+        for g, state in zip(self.generators, before, strict=True):
+            self.assertTrue(torch.equal(g.get_state(), state))
 
     def test_initial_identity_uses_loaded_weights_in_order_and_ignores_packaging(self):
         model = torch.nn.ParameterList([
