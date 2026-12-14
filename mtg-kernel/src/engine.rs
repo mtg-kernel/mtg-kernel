@@ -8797,6 +8797,34 @@ fn ceased_prepare_cast_v1(
         }))
 }
 
+/// A ceased Prepare copy keeps its final Stack marker and generation without
+/// a row, so a spell that targeted it holds a stale target. This needs the
+/// copy's unique recorded departure after its own cast and, when the
+/// targeting spell's announcement is on record, after that announcement. A
+/// copied spell can inherit a target chosen before the departure.
+fn ceased_prepare_stack_target_v1(
+    state: &GameState,
+    item: &StackItem,
+    object: ObjectId,
+    live: &crate::state::GameObject,
+) -> Result<bool, String> {
+    if live.zone != Zone::Stack
+        || state.stack.iter().any(|row| row.source == object)
+        || !ceased_prepare_cast_v1(state, object, live)?
+    {
+        return Ok(false);
+    }
+    let receipt = detached_cast_publication_v1(state, object)?;
+    let mut departures = prepare_departures_v1(state, receipt.stack_item_id);
+    let (Some(departed_at), None) = (departures.next(), departures.next()) else {
+        return Ok(false);
+    };
+    let announced_later = item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && current_spell_cast_marker(state, item.source).is_some_and(|at| at >= departed_at);
+    Ok(departed_at as u64 > receipt.spell_cast_history_index && !announced_later)
+}
+
 /// The native offers recorded for the stack incarnation `stack_item_id`,
 /// with the row each kept.
 fn native_optional_cost_offers_v1(
@@ -30123,6 +30151,9 @@ fn validated_stack_item_target_metadata(
                 // the stack without a zone transition is malformed.
                 if live.zone_change_count == zone_change_count {
                     let Some(origin) = spell_copy_origin else {
+                        if ceased_prepare_stack_target_v1(state, item, object, live)? {
+                            continue;
+                        }
                         return Err(
                             "physical stack target lost same-incarnation membership".to_string()
                         );
