@@ -33699,6 +33699,13 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
+fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
+    object.v4.animation_timestamp.is_some()
+        && card_def::CARD_DEFS[object.card_def as usize]
+            .animation
+            .is_some_and(|animation| animation.until_end_of_turn)
+}
+
 // Also used on a private copy for historical Pauper scorer inputs. Keep
 // these field updates separate from trigger, receipt and step processing.
 fn clear_cleanup_characteristics_v1(state: &mut GameState) {
@@ -33713,11 +33720,7 @@ fn clear_cleanup_characteristics_v1(state: &mut GameState) {
         obj.v4.temporary_base_pt_v1 = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
-        // Only effects with an explicit duration expire at cleanup.
-        if card_def::CARD_DEFS[obj.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
-        {
+        if animation_expires_at_cleanup(obj) {
             obj.v4.animation_timestamp = None;
         }
     }
@@ -33779,6 +33782,13 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         return Ok(());
     }
     clear_cleanup_characteristics_v1(state);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        // The turn key stays the same through cleanup priority. Expire the
+        // current grants here so new ones last until the next cleanup.
+        eternal.s1b.artifact_until.clear();
+        eternal.p2c.life_lands.clear();
+    }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
