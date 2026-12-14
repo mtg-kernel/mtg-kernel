@@ -12,6 +12,19 @@ import re
 from paper_paired_ppo_v1 import require
 
 
+def initial_parameters_sha256(model):
+    """Hash the loaded learner's parameters in registration order before training."""
+    digest = sha256()
+    size = 0
+    for parameter in model.parameters():
+        values = parameter.detach().cpu().contiguous().numpy()
+        require(values.dtype.str == "<f4", "expected little-endian float32 parameters")
+        digest.update(values.tobytes())
+        size += values.size
+    require(size > 0, "empty learner")
+    return digest.hexdigest()
+
+
 def _recipe(recipe):
     """Use the running server's effective PPO settings, even for an exact tail."""
     expected = {"epochs": 2, "minibatch": 64, "ppo_clip": 0.2}

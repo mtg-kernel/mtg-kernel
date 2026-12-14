@@ -58,6 +58,35 @@ freeze timing and prevent evaluation during training. Digests alone verify
 consistency. Fractions are [numerator, denominator]. Exit 1 means stopped
 or incomplete. Exit 2 means invalid input.
 
+## Check the starting weights
+
+The [historical launcher](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L508-L512)
+writes both starts once, with argument 1. Changing that argument alone
+leaves net-8 fixed. The [pair builder](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/x_learner_v1.rs#L556-L581)
+sends the seed to the entity server. It separately creates a
+[net-8 source](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/s_update_fixture_v1.rs#L347-L375)
+with [fixed parameters](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/fresh_initialization_source.rs#L745-L761)
+and [synthetic seed fields](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/fresh_initialization_source.rs#L856-L873).
+This is a property of that source path. The original run's input files
+have not been recovered.
+
+The proposed independent-start check below implements the fresh-seed row
+above. The research owner must settle this difference before training.
+It does not qualify a rerun with the historical fixed start.
+
+Use the scheduled training seed as the base for each fresh learner.
+Record it as `initialization_seed` on the run. Pin the exact initializer
+and derived seed in the run manifest. This differs from replaying the
+fixed net-8 fixture. Check the [loaded parameters](paper_ppo_episodes_v1.md#check-the-loaded-learner)
+before training. Each run and each attempt, including a void attempt,
+records `initial_parameters_sha256`. Require the loaded values to match a
+separate regeneration, recorded on the run as `regenerated_parameters_sha256`.
+The six panels must agree on every starting identity. A restart uses
+the same start. The eighteen distinct
+learners must have different parameter digests. The checker rejects the
+historical fixed payload even if it appears only once. These checks catch
+reused weights. The trainer must still verify how each seed produced them.
+
 ## Check the actual openings
 
 Use the [registered lists](../../python/tools/nine_deck_baseline_v1.py#L103-L135)

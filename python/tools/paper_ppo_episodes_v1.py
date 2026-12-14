@@ -6,9 +6,33 @@ See docs/research/paper_ppo_episodes_v1.md before using any fragment.
 """
 
 from copy import deepcopy
+from hashlib import sha256
 
 import nine_deck_baseline_v1 as registered
 import paper_paired_ppo_v1 as study
+
+
+def reproduce_seeded_net8(training_seed, request, manifest, payload):
+    """Repeat a trusted V4 CPU start in its original checkout and runtime.
+
+    This checks the seeded alternative to the historical fixed fixture. Run
+    in a fresh verifier process, never on a live scoring or training server.
+    """
+    from mtg_kernel_rl import features_v7, phase1_fresh_initialization_v1 as fresh
+    from paper_ppo_bindings_v1 import TARGET_DB
+
+    request = fresh.validate_request_v1(request)
+    target = request["target"]
+    study.require(type(training_seed) is int and training_seed == request["base_seed"],
+                  "wrong net-8 base seed")
+    study.require(target["card_db_hash"] == TARGET_DB
+                  and target["registry"]["sha256"] == study.CARDS_SHA
+                  and target["feature_contract_digest"] == features_v7.feature_contract_fingerprint()
+                  and target["feature_encoding_digest"] == features_v7.encoding_contract_fingerprint(),
+                  "expected the registered Pauper V4 target")
+    expected = fresh.generate_initialization_v1(request)
+    study.require(expected == (manifest, payload), "net-8 initialization does not reproduce")
+    return sha256(payload).hexdigest()
 
 
 def _fixed(name, source):

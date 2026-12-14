@@ -65,9 +65,13 @@ def fixture(budget="games", opponent="basilisk2"):
                           opponent_checkpoint_sha256=identity["opponent_checkpoint_sha256"],
                           outcome=("win" if g["seat"] == "p0" else "draw")
                           if arm == "entities" else "loss") for g in examples]
+            initial = digest("initial_parameters", seed, arm)
             attempt = dict(status="complete", elapsed_ms=pubs[-1]["elapsed_ms"],
+                           initial_parameters_sha256=initial,
                            receipt_sha256=digest("attempt", seed, arm))
             runs.append(dict(**identity, training_seed=seed, arm=arm, status="complete",
+                             initialization_seed=seed, initial_parameters_sha256=initial,
+                             regenerated_parameters_sha256=initial,
                              ordinal=plan["serial_order"].index([seed, arm]), attempts=[attempt],
                              training_schedule_sha256=study.training_identity(seed), publications=pubs,
                              evaluated_checkpoint=pubs[block-1]["checkpoint"], games=games))
@@ -274,12 +278,47 @@ class DesignTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 study.analyze(data)
 
+    def test_reused_weights_fail_even_with_different_seeds_and_publications(self):
+        data = fixture()
+        runs = data["runs"]
+        starts = study.starting_parameters(reversed(runs))
+        self.assertEqual([row[:2] for row in starts], study.schedule()["serial_order"])
+        with self.assertRaisesRegex(ValueError, "missing starting learner"):
+            study.starting_parameters(runs[:-1])
+        with self.assertRaisesRegex(ValueError, "duplicate starting learner"):
+            study.starting_parameters(runs[:-1] + [runs[0]])
+        fixed = dict(runs[0], initial_parameters_sha256=study.FIXED_NET8_SHA,
+                     regenerated_parameters_sha256=study.FIXED_NET8_SHA)
+        with self.assertRaisesRegex(ValueError, "fixed net-8 fixture"):
+            study.starting_parameters([fixed] + runs[1:])
+        for arm in study.ARMS:
+            first, second = [r for r in runs if r["arm"] == arm][:2]
+            original = second["initial_parameters_sha256"]
+            second["initialization_seed"] = first["training_seed"]
+            with self.assertRaisesRegex(ValueError, "initialization seed"):
+                study.analyze(data)
+            second["initialization_seed"] = second["training_seed"]
+            for record in (second, second["attempts"][0]):
+                record["initial_parameters_sha256"] = first["initial_parameters_sha256"]
+            with self.assertRaisesRegex(ValueError, "loaded parameters"):
+                study.analyze(data)
+            second["regenerated_parameters_sha256"] = first["initial_parameters_sha256"]
+            with self.assertRaisesRegex(ValueError, "reused starting parameters"):
+                study.analyze(data)
+            second["regenerated_parameters_sha256"] = original
+            for record in (second, second["attempts"][0]):
+                record["initial_parameters_sha256"] = original
+
     def test_every_attempt_counts_including_environmental_restarts(self):
         data = fixture()
         run = data["runs"][0]
         spent = study.analyze(data)["device_ms"]["total_ms"]
-        void = dict(status="void", reason="environmental", elapsed_ms=42, receipt_sha256=digest("first"))
+        void = dict(status="void", reason="environmental", elapsed_ms=42, receipt_sha256=digest("first"),
+                    initial_parameters_sha256=digest("different start"))
         run["attempts"].insert(0, void)
+        with self.assertRaisesRegex(ValueError, "starting parameters changed"):
+            study.analyze(data)
+        void["initial_parameters_sha256"] = run["initial_parameters_sha256"]
         self.assertEqual(study.analyze(data)["device_ms"]["total_ms"], spent + 42)
         data["preflight_ms"] += study.TOTAL_MS - spent
         self.assertEqual(study.analyze(data)["status"], "stopped")
@@ -308,7 +347,7 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(sum(p["primary"] for p in combined["panels"]), 1)
         self.assertEqual(combined, study.reconcile(panels[::-1]))
         for key in ("histories_sha256", "allocation_sha256", "protocol_sha256", "opponent_sha256",
-                    "deals_sha256"):
+                    "deals_sha256", "starting_parameters"):
             with self.assertRaises(ValueError):
                 study.reconcile([dict(panels[0], **{key: digest("other")})] + panels[1:])
         with self.assertRaisesRegex(ValueError, "opponent identity reused"):

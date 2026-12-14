@@ -7,6 +7,7 @@ import struct
 import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import paper_ppo_recovery_v1 as recovery
 
@@ -135,6 +136,44 @@ class StreamTests(unittest.TestCase):
 
     def restore(self, state=None):
         return recovery.entity_stream(state or self.saved, self.container, 4, **self.streams)
+
+    def test_initial_identity_uses_loaded_weights_in_order_and_ignores_packaging(self):
+        model = torch.nn.ParameterList([
+            torch.nn.Parameter(torch.tensor([[1.25, -2.5]], dtype=torch.float32)),
+            torch.nn.Parameter(torch.tensor([0.5], dtype=torch.float32)),
+        ])
+        expected = sha256(struct.pack("<3f", 1.25, -2.5, 0.5)).hexdigest()
+        self.assertEqual(recovery.initial_parameters_sha256(model), expected)
+        model.register_buffer("metadata", torch.tensor(42))
+        self.assertEqual(recovery.initial_parameters_sha256(model), expected)
+        with torch.no_grad():
+            model[1].add_(1)
+        self.assertNotEqual(recovery.initial_parameters_sha256(model), expected)
+        with self.assertRaisesRegex(ValueError, "float32"):
+            recovery.initial_parameters_sha256(model.double())
+        with self.assertRaisesRegex(ValueError, "empty learner"):
+            recovery.initial_parameters_sha256(torch.nn.Module())
+
+    def test_runner_fixed_is_distinct_from_repeatable_trainer_starts(self):
+        from mtg_kernel_rl.determinism import derive_model_init_seed
+        from mtg_kernel_rl.model import (
+            INITIALIZER_TRAINER_SEEDED_V1, KernelPolicyValueNet, ModelConfig,
+        )
+        from paper_paired_ppo_v1 import FIXED_NET8_SHA
+
+        def parameters(**kwargs):
+            model = KernelPolicyValueNet(ModelConfig(), configure_runtime=False, **kwargs)
+            return recovery.initial_parameters_sha256(model)
+
+        def fresh(seed):
+            return parameters(initializer=INITIALIZER_TRAINER_SEEDED_V1,
+                              initializer_seed=derive_model_init_seed(seed))
+
+        self.assertEqual(parameters(), FIXED_NET8_SHA)
+        first = fresh(0)
+        self.assertNotEqual(FIXED_NET8_SHA, first)
+        self.assertEqual(first, fresh(0))
+        self.assertNotEqual(first, fresh(1))
 
     def test_default_generator_reproduces_the_next_dropout_mask(self):
         with torch.random.fork_rng(devices=[]):

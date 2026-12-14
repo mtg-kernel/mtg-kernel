@@ -28,6 +28,9 @@ REGISTRATIONS_SHA = "095d66eef513caec81585d554cbd49304d1f5b1daf2e7ea969c5b5c9829
 # Reproduced independently from the registered mainboards and the Environment V2
 # shuffle in test_paper_paired_ppo_v1. Require actual post-deal receipts in exports.
 DEVELOPMENT_DEALS_SHA = "462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539"
+# The historical xsources command only seeds the entity learner. Its fixed
+# net-8 fixture is a useful control, never a seed-specific starting learner.
+FIXED_NET8_SHA = "1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1"
 PRIOR_INPUTS = {
     "g115": "88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1",
     "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
@@ -213,6 +216,26 @@ def check_hash(x):
     require(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x), "expected a SHA-256 digest")
 
 
+def starting_parameters(rows):
+    """Check actual learner weights in schedule order, independently of file metadata."""
+    order = list(map(tuple, schedule()["serial_order"]))
+    starts = {}
+    for row in rows:
+        key = row["training_seed"], row["arm"]
+        require(type(key[0]) is int and key in order and key not in starts,
+                "unknown or duplicate starting learner")
+        require(type(row["initialization_seed"]) is int and row["initialization_seed"] == key[0],
+                "wrong initialization seed")
+        check_hash(row["initial_parameters_sha256"])
+        require(row["regenerated_parameters_sha256"] == row["initial_parameters_sha256"],
+                "loaded parameters differ from regenerated start")
+        require(row["initial_parameters_sha256"] != FIXED_NET8_SHA, "fixed net-8 fixture")
+        starts[key] = row["initial_parameters_sha256"]
+    require(len(starts) == len(order), "missing starting learner")
+    require(len(set(starts.values())) == len(starts), "reused starting parameters")
+    return [[*key, starts[key]] for key in order]
+
+
 def score(rows, expected, checkpoint_sha256, header):
     """No selective deletion of draws, missing seats or non-natural outcomes."""
     by_key = {}
@@ -297,6 +320,10 @@ def analyze(data):
 
 def complete_panel(plan, runs, expected, header):
     budget, opponent = header["budget"], header["opponent"]
+    starts = starting_parameters(runs.values())
+    for seed_id, arm, digest in starts:
+        for attempt in runs[seed_id, arm]["attempts"]:
+            require(attempt["initial_parameters_sha256"] == digest, "starting parameters changed")
     observations, deltas = [], []
     reference_deals = None
     training_schedules, checkpoints = set(), set()
@@ -354,6 +381,7 @@ def complete_panel(plan, runs, expected, header):
                  for s, a in product(plan["training_seeds"], ARMS)]
     primary = (budget, opponent) == ("games", OPPONENTS[0])
     return {**header, "status": "complete", "primary": primary,
+            "starting_parameters": starts,
             "histories_sha256": sha256(canonical(histories).encode()).hexdigest(),
             "deals_sha256": observed,
             "games_per_arm_per_seed": len(expected), "pairs": observations,
@@ -370,7 +398,7 @@ def reconcile(reports):
             [r["budget"], r["opponent"], r["status"], r.get("reason")] for r in reports
         ]}
     for key in ("protocol_sha256", "allocation_sha256", "histories_sha256", "attempts", "device_ms",
-                "deals_sha256"):
+                "starting_parameters", "deals_sha256"):
         require(all(r[key] == reports[0][key] for r in reports), "study binding differs: " + key)
     for opp in OPPONENTS:
         pair = [r for r in reports if r["opponent"] == opp]

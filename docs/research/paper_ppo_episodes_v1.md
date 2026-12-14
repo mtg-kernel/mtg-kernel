@@ -75,8 +75,51 @@ effective policy, the measured opening and the actor of each action.
   from different stored counters
   ([entity](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/gpu_server.py#L322-L340),
   [net-8](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L410-L423)).
-  Freeze the actual optimization streams and compare the next complete
-  update across an uninterrupted and a restored run before relying on them.
+  Neither historical shuffle uses the training seed. The net-8 server
+  uses the block counter, the entity server its optimizer step. A fresh
+  seed for the optimizer would change both paths. Freeze that choice and
+  compare the next complete update across an uninterrupted and a restored
+  run, including actual permutation and dropout state, before relying on it.
+
+## Check the loaded learner
+
+Call `initial_parameters_sha256(model)` in the
+[recovery helpers](../../python/tools/paper_ppo_recovery_v1.py) before
+any update. Pass the loaded net-8 or the entity network itself. The
+entity model also has a net-8 shell, which does not represent its learned
+parameters. The hash covers the concatenated contiguous little-endian
+float32 values in parameter registration order. File names, metadata,
+optimizer state and vocabulary still need separate authentication.
+
+The historical [fixed net-8 initializer](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/native_policy_value_net_v1.rs#L672-L702)
+repeats [tables of 31 and 64 words](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/native_policy_value_net_v1.rs#L2684-L2802)
+from the start of each matrix and bias respectively, with a zero padding
+row for the card embedding. Reconstructing the 33 arrays in
+[payload order](../../python/mtg_kernel_rl/common_model_snapshot_v1.py#L135-L169)
+and independently checking the Python model gave the same SHA-256 over
+4,923,976 bytes, `1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1`.
+The [trainer-seeded initializer](../../python/mtg_kernel_rl/phase1_fresh_initialization_v1.py#L392-L458)
+is a candidate for the declared rerun. It uses Xavier weights and random
+biases. On Python 3.14.3 with CPU PyTorch 2.13 the base-seed-zero control
+gave `79f715b11ccce80ac66cc832bfdc0c963a8a20f27f7b492fdfbb433c008a90a5`
+twice, despite having the same seed fields as the fixed fixture.
+
+In a separate CPU process with the pinned runtime and source checkout,
+call `reproduce_seeded_net8(training_seed, request, manifest, payload)`
+with the trusted request and the two original byte strings. It regenerates
+the V4 manifest and weights, requires exact equality and returns the raw
+parameter digest. Compare it to the [first net-8 training request](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_gpu_v1/server.py#L335-L355)
+after load. For entities, construct the seeded model again in isolation
+and compare the ordered parameter digest with that of the actual loaded
+learner before vocabulary growth. Preserve the same net-8 shell within a
+pair. Qualify both loaders and check the vocabularies separately.
+
+The offline function `paper_paired_ppo_v1.starting_parameters(rows)`
+accepts one row per learner with `training_seed`, `arm`, `initialization_seed`,
+`regenerated_parameters_sha256` and `initial_parameters_sha256`. It returns
+identities in the prescribed serial order.
+The [export rules](paper_paired_ppo_settings_v1.md#check-the-starting-weights)
+apply the same check before computing scores.
 
 ## Keep the two counters separate
 
