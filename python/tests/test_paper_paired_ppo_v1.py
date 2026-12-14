@@ -32,7 +32,9 @@ def fixture(budget="games", opponent="basilisk2"):
         for arm in study.ARMS:
             pubs = published(seed, arm)
             block = 50 if budget == "games" else (40 if arm == "net8" else 26)
-            games = [dict(g, outcome=("win" if g["seat"] == "p0" else "draw")
+            games = [dict(g, checkpoint_sha256=pubs[block-1]["checkpoint"],
+                          opponent_sha256=identity["opponent_sha256"],
+                          outcome=("win" if g["seat"] == "p0" else "draw")
                           if arm == "entities" else "loss") for g in examples]
             attempt = dict(status="complete", elapsed_ms=pubs[-1]["elapsed_ms"],
                            receipt_sha256=digest("attempt", seed, arm))
@@ -151,6 +153,20 @@ class DesignTests(unittest.TestCase):
         third["training_schedule_sha256"] = first["training_schedule_sha256"]
         with self.assertRaisesRegex(ValueError, "reused"):
             study.analyze(data)
+
+    def test_per_game_models_and_single_panel_blinding(self):
+        data = fixture()
+        diagnostic = study.validate_one(study.analyze(data))
+        self.assertEqual(diagnostic["status"], "complete")
+        self.assertNotIn("summary", diagnostic)
+        self.assertNotIn("pairs", diagnostic)
+        game = data["runs"][0]["games"][0]
+        for key in ("checkpoint_sha256", "opponent_sha256"):
+            saved = game[key]
+            game[key] = digest("unexpected")
+            with self.assertRaisesRegex(ValueError, "game identity"):
+                study.analyze(data)
+            game[key] = saved
 
     def test_failure_and_missing_run_have_no_aggregate(self):
         data = fixture()

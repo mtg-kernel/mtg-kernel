@@ -1,4 +1,4 @@
-"""Propose the RL 06 schedule or summarize one paired opponent panel offline.
+"""Propose the RL 06 schedule, validate one export or analyze all six offline.
 
 With no input, print a small, unapproved design. This tool has no launcher,
 checkpoint reader, device access or holdout inputs. The optional input is a
@@ -199,13 +199,15 @@ def check_hash(x):
     require(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x), "expected a SHA-256 digest")
 
 
-def score(rows, expected):
+def score(rows, expected, checkpoint_sha256, opponent_sha256):
     """No selective deletion of draws, missing seats or non-natural outcomes."""
     by_key = {}
     for game in rows:
         key = (game["learner_deck"], game["opponent_deck"], game["deal_seed"], game["seat"])
         require(type(key[2]) is int and key not in by_key and key in expected, "duplicate or invalid case")
         require(game["starting_player"] == expected[key], "wrong starting seat")
+        require(game["checkpoint_sha256"] == checkpoint_sha256
+                and game["opponent_sha256"] == opponent_sha256, "game identity differs")
         if game["ending"] in ("turn_cap", "decision_cap", "policy_cap", "forfeit", "timeout", "halt"):
             raise Stopped(f"non-natural ending at {key}: {game['ending']}")
         require(game["ending"] == "natural" and game["outcome"] in HALF_POINTS, "unknown ending or outcome")
@@ -297,7 +299,7 @@ def complete_panel(plan, runs, expected, header):
                 checkpoints.add(row["checkpoint"])
             require(selected["checkpoint"] == run["evaluated_checkpoint"], "wrong evaluated checkpoint")
             selections[arm] = selected
-            scores[arm] = score(run["games"], expected)
+            scores[arm] = score(run["games"], expected, selected["checkpoint"], header["opponent_sha256"])
             deals = {k: v[0] for k, v in scores[arm].items()}
             if reference_deals is None:
                 reference_deals = deals
@@ -358,6 +360,11 @@ def reconcile(reports):
     return {"status": "complete", "panels": sorted(reports, key=lambda r: (r["budget"], r["opponent"]))}
 
 
+def validate_one(report):
+    """Single-panel CLI diagnostics never disclose scores or a direction."""
+    return {k: v for k, v in report.items() if k not in ("summary", "pairs")}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("panel", type=Path, nargs="*")
@@ -365,7 +372,8 @@ def main(argv=None):
     try:
         require(len(args.panel) in (0, 1, 6), "provide a single export or all six")
         reports = [analyze(json.loads(p.read_bytes())) for p in args.panel]
-        result = (schedule() if not reports else reports[0] if len(reports) == 1 else reconcile(reports))
+        result = (schedule() if not reports else validate_one(reports[0]) if len(reports) == 1
+                  else reconcile(reports))
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(canonical(result))

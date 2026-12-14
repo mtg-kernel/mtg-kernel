@@ -5,7 +5,7 @@
 The original command lines, run manifests, starting learners, exact rebound
 models and episode records are missing. Values below separate observations in
 the published code from proposed choices for a new run. Use **rerun under
-declared settings** unless all arm-specific settings are recovered. If Jack
+declared settings** unless all arm-specific settings are recovered. If the research lead
 requires the original settings, stop until the missing records are available.
 
 | Setting | Proposed value and scope | Basis |
@@ -19,12 +19,44 @@ requires the original settings, stop until the missing records are available.
 | Training opponents | Per ordered matchup, repeat numbers 0–2 current, 3–7 previous, 8–9 g115. Previous means the start of the last block. Use the fresh learner in blocks 1 and 2, then the published endpoint of block b − 2. | [Update order](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L231-L271) with the previous-block option on. |
 | Randomness | Use the proposed training seed for fresh initialization and optimization. Derive unit order and deal seeds as in the offline plan. Use the scheduled episode seed with the same qualified engine's native per-seat sampling streams. Preserve RNG and minibatch order on restore. No search or exploration override during evaluation. | Proposed. These are fresh 53-bit seeds. The [historical schedule](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L62-L90) used another derivation. |
 | Fixed opponents | g115, Basilisk 1 and Basilisk 2 from the release digests in the plan. Freeze each input, the checked [rebinding procedure](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/rebind_card_db_v1.py#L39-L71), its actual output and the policy configuration before use. No A48 substitution. | Release hashes verified in RL 06. The historical post-rebinding digests remain unknown. |
-| Endings | Learner perspective at natural terminal. Stop on a failed, capped or unsupported episode. Caps of 100,000 physical decisions and 200,000 policy steps. Exclude no completed pair after results. | [Panel contract](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L205-L238). |
+| Endings | Learner perspective at natural terminal. Stop on a failed, capped or unsupported episode. Caps of 100,000 physical decisions and 200,000 policy steps. Set no additional turn limit. Any unexpected engine turn cap also stops the study. Exclude no completed pair after results. | [Panel contract](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L205-L238). |
 
 Before exposure, name the operator and device, reserve a comparable allocation,
 and freeze the launcher, effective hyperparameters, optimizer initializers,
 sampling and dropout implementations, model and vocabulary digests, engine,
 versions, worker counts, clocks and replay tolerances in one run manifest.
-Verify the slower arm can fit. Record independent design review and Jack's
-decision. Any change to these choices needs review before a launch.
+Verify the slower arm can fit. Record independent design review and the research
+owner's decision. Any change to these choices needs review before a launch.
 The draft grants no launch authority.
+
+## Offline verification
+
+Run `python -I -B python/tools/paper_paired_ppo_v1.py` for the draft plan.
+The SHA-256 of the output without its final newline is
+`6acb82043c0670c6a65e4c4e8c74aa25432e0b7b16d88e53052a561ed0d98fc2`.
+The [synthetic fixture](../../python/tests/test_paper_paired_ppo_v1.py) shows the export shape.
+The order digest covers 50 LF-terminated compact JSON lists of proposed
+training units. Each unit specifies learner deck, opponent deck, deal seed,
+starting seat and opponent kind. Expand each into P0 and P1 in that order.
+
+Supply a trusted JSON export per budget and opponent. The single-file CLI
+reports validation without scores. Each game must name the evaluated
+checkpoint and actual opposing policy by digest. Each export repeats the same
+study-wide costs and training history, including every attempt and 900
+distinct checkpoint identities. The deal digest covers both initial hands
+and ordered libraries keyed by learner deck, opposing deck, seed and learner
+seat. The harness must authenticate the records, enforce actual serial order,
+freeze timing and prevent evaluation during training. Digests alone verify
+consistency. Fractions are [numerator, denominator]. Exit 1 means stopped
+or incomplete. Exit 2 means invalid input.
+
+## Scope of the follow-up proposal
+
+Use all nine public lists for the historical comparison. Before scaling,
+audit both orientations of every held-out matchup across self, previous,
+g115, pretraining, vocabularies and rebinding. Defer unseen-list and
+unseen-card tests for independently qualified lists. Compare the same run
+at 50 and 100 blocks, width 128 versus 256 at 50, broader eligible pool at
+50, then 0 versus 512 search transitions on identical weights. Freeze each
+primary endpoint, the multiplicity rule and the separate budget before
+exposure. Two points support a local difference only.
