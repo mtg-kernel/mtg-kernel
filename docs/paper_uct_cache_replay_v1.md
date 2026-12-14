@@ -58,6 +58,17 @@ playing-strength estimate or bound on reuse of parts of an entity graph.
 The [T512 example](paper_evidence_v1.md#search-work-at-identical-decision-points)
 uses another model and search algorithm.
 
+## Separately test what the cache can see
+
+The [native V4 test](../mtg-kernel/src/rl_session/flat_action_v4/search_state.rs)
+`v4_search_prediction_cache_follows_the_observers_library_knowledge`
+uses the frozen scorer and its cache probe. For each seat it expects a
+shared entry after a hidden swap or a private look by the other player,
+two new entries for the two different cards shown to the actor, and the
+original entry after shuffling. It compares every logit and value by bits
+against the uncached scorer. This tests visibility on a constructed pair
+of states. The archive alone cannot check the underlying cache keys.
+
 ## Reproduce the counts
 
 Use the [same public zip](https://github.com/mtg-kernel/mtg-kernel/releases/download/viewer-spy-cache-demo-v1/viewer-demo.zip)
