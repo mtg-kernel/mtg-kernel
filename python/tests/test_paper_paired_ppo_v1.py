@@ -25,7 +25,7 @@ def fixture(budget="games", opponent="basilisk2"):
     examples = [
         dict(learner_deck=a, opponent_deck=b, deal_seed=d, seat=s, starting_player=first,
              ending="natural", deal_sha256=digest(a, b, d, s))
-        for a, b, d, s, first in study.panel(plan["decks"], opponent)
+        for a, b, d, s, first in study.panel(plan["decks"])
     ]
     runs = []
     for seed in plan["training_seeds"]:
@@ -49,21 +49,29 @@ class DesignTests(unittest.TestCase):
         plan = study.schedule()
         self.assertFalse(plan["approved"])
         self.assertEqual(sha256(study.canonical(plan).encode()).hexdigest(),
-                         "6e6497cd4103c11c122dff05aab27bcac044508d206ffe5fcbe10792548da2b6")
+                         "6acb82043c0670c6a65e4c4e8c74aa25432e0b7b16d88e53052a561ed0d98fc2")
         values = plan["training_seeds"] + plan["scaling_seeds"]
-        for opponent in plan["opponents"]:
-            panel = list(study.panel(plan["decks"], opponent))
-            self.assertEqual(len(set(panel)), 1944)
-            self.assertEqual(sum(row[4] == "p0" for row in panel), 972)
-            self.assertEqual(sum(row[3] == row[4] for row in panel), 972)
-            values.extend(row[2] for row in panel if row[3] == "p0")
-        self.assertEqual(len(set(values)), 2*study.N + 3*972)
+        self.assertEqual(len(set(plan["panel_sha256"].values())), 3)
+        panel = list(study.panel(plan["decks"]))
+        self.assertEqual(len(set(panel)), 1944)
+        self.assertEqual(sum(row[4] == "p0" for row in panel), 972)
+        self.assertEqual(sum(row[3] == row[4] for row in panel), 972)
+        values.extend(row[2] for row in panel if row[3] == "p0")
+        self.assertEqual(len(set(values)), 2*study.N + 972)
         self.assertTrue(all(0 <= x < 2**53 for x in values))
         units = study.training_block(plan["training_seeds"][0], 1)
         self.assertEqual(len(set(g[2] for g in units)), 810)
         self.assertEqual(sum(g[3] for g in units), 405)
         for kind, count in (("current", 243), ("previous", 405), ("g115", 162)):
             self.assertEqual(sum(g[4] == kind for g in units), count)
+
+    def test_direction_requires_eight_of_nine_even_with_ties(self):
+        s = study.summarize([1]*8 + [-1], 1, True)
+        self.assertEqual(s["two_sided_sign_p"], [5, 128])
+        self.assertEqual(s["direction"], "support")
+        self.assertEqual(s["resamples"], 387420489)
+        for other in ([-1, -1], [0, 0]):
+            self.assertEqual(study.summarize([1]*7 + other, 1, True)["direction"], "inconclusive")
 
     def test_exact_signs_ties_and_resampling_by_seed(self):
         s = study.summarize([2]*study.N, 1, True)
@@ -97,6 +105,7 @@ class DesignTests(unittest.TestCase):
             self.assertEqual(row["matchups"][0]["by_seat"]["entities"]["p1"],
                              {"win": 0, "draw": 12, "loss": 0})
             self.assertEqual(row["delta_half_points"], 2916)
+            self.assertEqual(row["by_arm"]["entities"], {"mean_score": [3, 4], "win_rate": [1, 2]})
         data["runs"].reverse()
         for run in data["runs"]:
             run["games"].reverse()
@@ -208,8 +217,11 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(combined["status"], "complete")
         self.assertEqual(sum(p["primary"] for p in combined["panels"]), 1)
         self.assertEqual(combined, study.reconcile(panels[::-1]))
-        for key in ("histories_sha256", "allocation_sha256", "protocol_sha256", "opponent_sha256"):
+        for key in ("histories_sha256", "allocation_sha256", "protocol_sha256", "opponent_sha256",
+                    "deals_sha256"):
             with self.assertRaises(ValueError):
                 study.reconcile([dict(panels[0], **{key: digest("other")})] + panels[1:])
+        with self.assertRaisesRegex(ValueError, "opponent identity reused"):
+            study.reconcile([dict(p, opponent_sha256=digest("same")) for p in panels])
         with self.assertRaises(ValueError):
             study.reconcile(panels[:-1])

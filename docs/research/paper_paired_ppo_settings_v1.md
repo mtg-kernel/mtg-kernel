@@ -1,0 +1,30 @@
+# RL 06 settings and unresolved inputs
+
+[Draft comparison](paper_paired_ppo_design_v1.md) · [source and model inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1235)
+
+The original command lines, run manifests, starting learners, exact rebound
+models and episode records are missing. Values below separate observations in
+the published code from proposed choices for a new run. Use **rerun under
+declared settings** unless all arm-specific settings are recovered. If Jack
+requires the original settings, stop until the missing records are available.
+
+| Setting | Proposed value and scope | Basis |
+| --- | --- | --- |
+| Engine and launcher | Use one reviewed, qualified implementation for both arms. Reconcile it against fork 440881b7c, including both two-pass servers, before freezing executable and source hashes. | [Comparison driver](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L116-L149). The older encoder revision alone lacks two-pass net-8. |
+| Pool | The [registered nine lists](sideboard_plan_inputs_2026-09/registered_nine_75s.json), preboard only. Every main matches the runtime 60. Keep the 15 sideboard cards as metadata. | [Registration checks](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L92-L123). The offline plan checks the registry, pool and registration hashes. |
+| Opening and priority | Both arms use the ordinary opening, no London, the unmodified priority filter, automatic payment and the same player-only visibility rules. Leave optional flags absent. | [Scheduled episodes](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L125-L148) omit those flags. These are declared choices pending the actual run records. |
+| Architecture | Historical entity port with MageZero ee6876b, 128 channels, 4 heads, feedforward 256, 2 passes and 2 global layers versus historical net-8. No canonical direct-graph substitution. | [Earlier entity definition](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L31-L50). |
+| Representation and regularization | Combat follows each seat's own family. Entity training uses leaf dropout 0.1, no ordinary dropout. Net-8 has no leaf dropout. No dropout during scoring. Grow the entity vocabulary only from training states, count above ten, omit PlayerA and PlayerB. Save ordered rows and counts at publication. | [Per-seat combat](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L96-L108) and the earlier entity definition. This contrast includes regularization. |
+| Optimization | Both arms start fresh. One synchronized 1,620-game collection per block, two PPO passes, 64 whole decisions per minibatch, clip 0.2, Adam at 0.0001, GAE with gamma 1 and lambda 0.9, value weight 0.5, entropy weight 0. | [Matched report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L44-L51). Require effective settings in both server receipts. |
+| Training opponents | Per ordered matchup, repeat numbers 0–2 current, 3–7 previous, 8–9 g115. Previous means the start of the last block. Use the fresh learner in blocks 1 and 2, then the published endpoint of block b − 2. | [Update order](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L231-L271) with the previous-block option on. |
+| Randomness | Use the proposed training seed for fresh initialization and optimization. Derive unit order and deal seeds as in the offline plan. Use the scheduled episode seed with the same qualified engine's native per-seat sampling streams. Preserve RNG and minibatch order on restore. No search or exploration override during evaluation. | Proposed. These are fresh 53-bit seeds. The [historical schedule](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L62-L90) used another derivation. |
+| Fixed opponents | g115, Basilisk 1 and Basilisk 2 from the release digests in the plan. Freeze each input, the checked [rebinding procedure](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/rebind_card_db_v1.py#L39-L71), its actual output and the policy configuration before use. No A48 substitution. | Release hashes verified in RL 06. The historical post-rebinding digests remain unknown. |
+| Endings | Learner perspective at natural terminal. Stop on a failed, capped or unsupported episode. Caps of 100,000 physical decisions and 200,000 policy steps. Exclude no completed pair after results. | [Panel contract](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L205-L238). |
+
+Before exposure, name the operator and device, reserve a comparable allocation,
+and freeze the launcher, effective hyperparameters, optimizer initializers,
+sampling and dropout implementations, model and vocabulary digests, engine,
+versions, worker counts, clocks and replay tolerances in one run manifest.
+Verify the slower arm can fit. Record independent design review and Jack's
+decision. Any change to these choices needs review before a launch.
+The draft grants no launch authority.

@@ -24,9 +24,15 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 POOL_SHA = "68e7602f3a4df6217119406973954630800c358a10fca9f28e6cf9f20fd3b851"
 CARDS_SHA = "ef738001c373076039f211582f5fd07b11903788e70641ec7e23c84ba4f69b14"
+REGISTRATIONS_SHA = "095d66eef513caec81585d554cbd49304d1f5b1daf2e7ea969c5b5c982933104"
+PRIOR_INPUTS = {
+    "g115": "88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1",
+    "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
+    "basilisk2": "a4d9838498dfd9e9be9a2ff166fd3efe40b16787a49d2093518764fb0d6344ab",
+}
 ARMS = ("net8", "entities")
 OPPONENTS = ("basilisk2", "basilisk1", "g115")
-N = 6
+N = 9  # Proposed design only. Freeze one design before any outcomes.
 REPEATS = 12
 BLOCKS = 50
 GAMES = 1620
@@ -76,29 +82,44 @@ def training_identity(training_seed):
 def schedule():
     pool = (ROOT / "data/runtime_decks_v1.json").read_bytes()
     cards = (ROOT / "data/cards_v1.json").read_bytes()
-    require(sha256(pool).hexdigest() == POOL_SHA and sha256(cards).hexdigest() == CARDS_SHA,
+    registration = (ROOT / "docs/research/sideboard_plan_inputs_2026-09/registered_nine_75s.json").read_bytes()
+    require(sha256(pool).hexdigest() == POOL_SHA and sha256(cards).hexdigest() == CARDS_SHA
+            and sha256(registration).hexdigest() == REGISTRATIONS_SHA,
             "the Pauper inputs differ from the proposed design")
-    decks = [d["id"] for d in sorted(json.loads(pool)["decks"], key=lambda d: d["canonical_pool_order"])]
+    registered = json.loads(registration)["decks"]
+    runtime = sorted(json.loads(pool)["decks"], key=lambda d: d["canonical_pool_order"])
+    decks = [d["id"] for d in runtime]
+    require(len(decks) == 9 and set(decks) == registered.keys(), "registration differs")
+    for deck in runtime:
+        row = registered[deck["id"]]
+        main = Counter(c["name"] for c in deck["materialized_mainboard"])
+        require(main == row["main"] and main.total() == 60 and sum(row["side"].values()) == 15,
+                "registered deck differs")
     seeds = [seed("train", i) for i in range(N)]
     return {
         "schema": "kernel-paper-rl06-draft/v1", "approved": False,
+        "required_directional_wins": {6: 6, 9: 8}[N],
+        "require_all_training_before_panel": True, "search_transitions": 0,
         "arms": list(ARMS), "opponents": list(OPPONENTS), "training_seeds": seeds,
         "serial_order": [[s, a] for i, s in enumerate(seeds) for a in (ARMS[::-1] if i % 2 else ARMS)],
         "training_schedule_sha256": [training_identity(s) for s in seeds],
         "scaling_seeds": [seed("scale", i) for i in range(N)],
         "pool_sha256": POOL_SHA, "cards_sha256": CARDS_SHA, "decks": decks,
+        "registrations_sha256": REGISTRATIONS_SHA, "before_rebinding": dict(PRIOR_INPUTS),
         "blocks": BLOCKS, "games_per_block": GAMES, "paired_deals_per_matchup": REPEATS,
         "time_checkpoint_ms": TIME_MS, "max_attempt_ms": LIMIT_MS, "max_total_device_ms": TOTAL_MS,
         "max_physical_decisions": 100000, "max_policy_steps": 200000, "max_void_restarts_per_run": 1,
-        "panel_sha256": {opp: sha256(canonical(list(panel(decks, opp))).encode()).hexdigest() for opp in OPPONENTS},
+        "panel_sha256": {opp: sha256(canonical([opp, list(panel(decks))]).encode()).hexdigest()
+                         for opp in OPPONENTS},
         "primary": {"budget": "games", "opponent": OPPONENTS[0]},
     }
 
 
-def panel(decks, opponent):
+def panel(decks):
     for ai, bi, i in product(range(len(decks)), range(len(decks)), range(REPEATS)):
         a, b = decks[ai], decks[bi]
-        deal = seed("development", opponent, a, b, i)
+        # One development deal panel reused across opponents and both budgets.
+        deal = seed("development", a, b, i)
         for seat in ("p0", "p1"):
             yield a, b, deal, seat, f"p{(i + ai + bi) % 2}"
 
@@ -210,7 +231,8 @@ def attempts(run, index):
     if run["status"] == "complete":
         require(len(run["publications"]) == BLOCKS and
                 history[-1]["elapsed_ms"] >= run["publications"][-1]["elapsed_ms"], "unbilled publication")
-    return [{k: attempt[k] for k in ("elapsed_ms", "receipt_sha256", "status")} for attempt in history]
+    return [{k: attempt[k] for k in ("elapsed_ms", "receipt_sha256", "status", "reason") if k in attempt}
+            for attempt in history]
 
 
 def analyze(data):
@@ -220,7 +242,7 @@ def analyze(data):
     require(data["panel_sha256"] == plan["panel_sha256"][opponent], "panel schedule differs")
     for field in IDENTITIES:
         check_hash(data[field])
-    expected = {(a, b, d, seat): first for a, b, d, seat, first in panel(plan["decks"], opponent)}
+    expected = {(a, b, d, seat): first for a, b, d, seat, first in panel(plan["decks"])}
     runs, failures, ledger = {}, [], {}
     costs = {k: data[k] for k in ("preflight_ms", "evaluation_ms", "replay_ms")}
     require(all(type(x) is int and x >= 0 for x in costs.values()), "invalid study costs")
@@ -288,7 +310,7 @@ def complete_panel(plan, runs, expected, header):
             for arm in ARMS:
                 counts[arm] = {}
                 for seat in ("p0", "p1"):
-                    results = Counter(scores[arm][a, b, seed("development", opponent, a, b, i), seat][1]
+                    results = Counter(scores[arm][a, b, seed("development", a, b, i), seat][1]
                                       for i in range(REPEATS))
                     counts[arm][seat] = {label: results[n] for label, n in HALF_POINTS.items()}
             points = {arm: sum(2 * c["win"] + c["draw"] for c in counts[arm].values()) for arm in ARMS}
@@ -298,6 +320,13 @@ def complete_panel(plan, runs, expected, header):
             total += delta
         observations.append({"training_seed": training_seed, "training_schedule_sha256": training_schedule,
                              "selected": selections,
+                             "by_arm": {
+                                 arm: {
+                                     "mean_score": ratio(sum(v for _, v in scores[arm].values()), 2 * len(expected)),
+                                     "win_rate": ratio(sum(v == 2 for _, v in scores[arm].values()), len(expected)),
+                                 }
+                                 for arm in ARMS
+                             },
                              "delta_half_points": total, "matchups": matchups})
         deltas.append(total)
     histories = [[s, a, runs[s, a]["training_schedule_sha256"], runs[s, a]["publications"]]
@@ -305,6 +334,7 @@ def complete_panel(plan, runs, expected, header):
     primary = (budget, opponent) == ("games", OPPONENTS[0])
     return {**header, "status": "complete", "primary": primary,
             "histories_sha256": sha256(canonical(histories).encode()).hexdigest(),
+            "deals_sha256": sha256(canonical(sorted(reference_deals.items())).encode()).hexdigest(),
             "games_per_arm_per_seed": len(expected), "pairs": observations,
             "summary": summarize(deltas, len(expected), primary)}
 
@@ -318,11 +348,13 @@ def reconcile(reports):
         return {"status": "incomplete", "panels": [
             [r["budget"], r["opponent"], r["status"], r.get("reason")] for r in reports
         ]}
-    for key in ("protocol_sha256", "allocation_sha256", "histories_sha256", "attempts", "device_ms"):
+    for key in ("protocol_sha256", "allocation_sha256", "histories_sha256", "attempts", "device_ms",
+                "deals_sha256"):
         require(all(r[key] == reports[0][key] for r in reports), "study binding differs: " + key)
     for opp in OPPONENTS:
         pair = [r for r in reports if r["opponent"] == opp]
         require(pair[0]["opponent_sha256"] == pair[1]["opponent_sha256"], "opponent changed")
+    require(len({r["opponent_sha256"] for r in reports}) == len(OPPONENTS), "opponent identity reused")
     return {"status": "complete", "panels": sorted(reports, key=lambda r: (r["budget"], r["opponent"]))}
 
 
