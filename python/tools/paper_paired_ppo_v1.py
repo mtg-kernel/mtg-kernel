@@ -1,6 +1,6 @@
-"""Propose the RL 06 schedule, validate one export or analyze all six offline.
+"""Print the RL 06 rerun design, validate one export or analyze all six offline.
 
-With no input, print a small, unapproved design. This tool has no launcher,
+The design confers no execution or spending authority. This tool has no launcher,
 checkpoint reader, device access or holdout inputs. The optional input is a
 JSON object containing the exported records of two arms per training seed.
 Run the two budgets and three opponents separately. See
@@ -32,7 +32,8 @@ PRIOR_INPUTS = {
 }
 ARMS = ("net8", "entities")
 OPPONENTS = ("basilisk2", "basilisk1", "g115")
-N = 9  # Proposed design only. Freeze one design before any outcomes.
+N = 9
+THRESHOLD = 8
 REPEATS = 12
 BLOCKS = 50
 GAMES = 1620
@@ -54,6 +55,7 @@ def canonical(x):
 
 
 def seed(*parts):
+    # Keep the seed namespace of the independently reviewed proposal.
     data = canonical(["kernel-paper-rl06-draft-v1", *parts]).encode()
     # Preserve every bit in readers that parse JSON numbers as doubles.
     return int.from_bytes(sha256(data).digest()[:8], "big") >> 11
@@ -97,8 +99,10 @@ def schedule():
                 "registered deck differs")
     seeds = [seed("train", i) for i in range(N)]
     return {
-        "schema": "kernel-paper-rl06-draft/v1", "approved": False,
-        "required_directional_wins": {6: 6, 9: 8}[N],
+        "schema": "kernel-paper-rl06-rerun/v1", "decision": "design_only",
+        "label": "rerun under declared settings", "launch_authorized": False,
+        "spending_authorized": False, "holdout_exposure_authorized": False,
+        "required_directional_wins": THRESHOLD,
         "require_all_training_before_panel": True, "search_transitions": 0,
         "arms": list(ARMS), "opponents": list(OPPONENTS), "training_seeds": seeds,
         "serial_order": [[s, a] for i, s in enumerate(seeds) for a in (ARMS[::-1] if i % 2 else ARMS)],
@@ -166,9 +170,8 @@ def summarize(deltas, games_per_seed, primary):
         k = pos + neg
         tail = sum(comb(k, i) for i in range(min(pos, neg) + 1))
         summary["two_sided_sign_p"] = ratio(min(2**k, 2 * tail), 2**k)
-        threshold = {6: 6, 9: 8}[N]
-        summary["direction"] = ("support" if pos >= threshold else
-                                "reversed" if neg >= threshold else "inconclusive")
+        summary["direction"] = ("support" if pos >= THRESHOLD else
+                                "reversed" if neg >= THRESHOLD else "inconclusive")
     return summary
 
 

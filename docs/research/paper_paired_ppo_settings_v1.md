@@ -1,12 +1,12 @@
 # RL 06 settings and unresolved inputs
 
-[Draft comparison](paper_paired_ppo_design_v1.md) · [source and model inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1235)
+[Adopted design](paper_paired_ppo_design_v1.md) · [source and model inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1235)
 
 The original command lines, run manifests, starting learners, exact rebound
 models and episode records are missing. Values below separate observations in
-the published code from proposed choices for a new run. Use **rerun under
-declared settings** unless all arm-specific settings are recovered. If the research lead
-requires the original settings, stop until the missing records are available.
+the published code from choices for the **rerun under declared settings**.
+Freeze the remaining gaps before training. Recover the original records
+before calling anything an exact replication.
 
 | Setting | Proposed value and scope | Basis |
 | --- | --- | --- |
@@ -25,15 +25,18 @@ Before exposure, name the operator and device, reserve a comparable allocation,
 and freeze the launcher, effective hyperparameters, optimizer initializers,
 sampling and dropout implementations, model and vocabulary digests, engine,
 versions, worker counts, clocks and replay tolerances in one run manifest.
-Verify the slower arm can fit. Record independent design review and the research
-owner's decision. Any change to these choices needs review before a launch.
-The draft grants no launch authority.
+Verify the slower arm can fit. The research owner selected nine pairs
+after independent review of the sampling unit, sensitivity, settings,
+interruption policy and cost arithmetic. The second review required showing
+moderate-effect sensitivity and freezing all results before analysis. Both
+are in the design. Final implementation and budget still need qualification.
+The decision grants no launch authority.
 
 ## Offline verification
 
-Run `python -I -B python/tools/paper_paired_ppo_v1.py` for the draft plan.
+Run `python -I -B python/tools/paper_paired_ppo_v1.py` for the selected design.
 The SHA-256 of the output without its final newline is
-`6acb82043c0670c6a65e4c4e8c74aa25432e0b7b16d88e53052a561ed0d98fc2`.
+`faaf6fcb867b312faf10eeb0ee0c364c397e50449abb1bda441c3660e985a418`.
 The [synthetic fixture](../../python/tests/test_paper_paired_ppo_v1.py) shows the export shape.
 The order digest covers 50 LF-terminated compact JSON lists of proposed
 training units. Each unit specifies learner deck, opponent deck, deal seed,
@@ -50,12 +53,13 @@ freeze timing and prevent evaluation during training. Digests alone verify
 consistency. Fractions are [numerator, denominator]. Exit 1 means stopped
 or incomplete. Exit 2 means invalid input.
 
-## Scope of the follow-up proposal
+## Follow-up decision
 
-Use all nine public lists for the historical comparison. Before scaling,
-audit both orientations of every held-out matchup across self, previous,
+Use all nine Pauper lists for this rerun. Only in fresh scaling runs,
+hold out whole unordered matchups in both orientations after a separate
+split review. Audit each proposed holdout across self, previous,
 g115, pretraining, vocabularies and rebinding. Defer unseen-list and
-unseen-card tests for independently qualified lists. Compare the same run
+unseen-card claims until there are independently qualified lists. Compare the same run
 at 50 and 100 blocks, width 128 versus 256 at 50, broader eligible pool at
 50, then 0 versus 512 search transitions on identical weights. Freeze each
 primary endpoint, the multiplicity rule and the separate budget before

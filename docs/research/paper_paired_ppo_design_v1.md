@@ -1,10 +1,11 @@
 # Does the historical entities advantage repeat?
 
-**Draft for research review.** Choose a design before observing any results.
-We recommend nine independent training pairs. This proposal authorizes no
-launch, spending, deck split or evaluation.
+**Design decision, 14 December 2026.** Use nine independent training pairs
+and require at least eight positive differences. Label this a **rerun under
+declared settings**. There is no authority to launch, spend or expose held-out
+data. The six-pair alternative was considered and declined.
 
-| Pairs | Positive pairs required | Support if q = 0.90 | If q = 0.75 | Training games | Max eval games | Nominal training GPU-hours | All-in device-hour cap |
+| Pairs | Positive pairs required | Support if q = 0.90 | If q = 0.75 | Training games | Max eval games | Nominal training GPU-hours | Proposed safety ceiling in device-hours |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 9 | 8 | 77.5% | 30.0% | 1,458,000 | 209,952 | 112.5 | 234 |
 | 6 | 6 | 53.1% | 17.8% | 972,000 | 139,968 | 75 | 156 |
@@ -12,16 +13,16 @@ launch, spending, deck split or evaluation.
 Here q is the chance a pair favors entities, illustrated without ties.
 The [original report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L44-L64)
 has one pair, so seed variation is unknown. Nominal hours use its approximate
-block times. The lower-cost option needs its own frozen schedule. Never add
-pairs based on scores.
+block times. The proposed safety ceiling would stop the study. The allocation is zero.
+Never add pairs based on scores.
 
 **Primary question.** Does the historical entities package beat net-8
 against Basilisk 2 at block 50 (81,000 completed training games per arm)?
 Use [historical game score](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L443-L463),
 one for a win and half for a draw. Report outright wins too. The
 [settings](paper_paired_ppo_settings_v1.md) include differences in encoding,
-architecture and regularization. Call this a rerun under declared settings
-unless all arm-specific settings are recovered. The canonical graph is separate.
+architecture and regularization. Exact replication would require the original records. The canonical graph
+is separate.
 
 **Pairing.** Run serially on the same qualified device with fixed cores,
 workers and batching. Alternate first arm by seed, starting with net-8.
@@ -53,9 +54,9 @@ six exports and final costs before analysis. Require independent design and
 result reviews and one deterministic primary-store replay with optimizer
 state. Exclude CP7.
 
-**Next decisions.** For [scaling](https://github.com/mtg-kernel/mtg-kernel/issues/1238)
+**Follow-up decision.** For [scaling](https://github.com/mtg-kernel/mtg-kernel/issues/1238)
 require support and a positive primary mean. Stop this proposal after
 inconclusive or reversed results. Use fresh seeds and separately reviewed
 [matchup holdouts](https://github.com/mtg-kernel/mtg-kernel/issues/1237).
-Defer the [large run](https://github.com/mtg-kernel/mtg-kernel/issues/1239)
-pending same-configuration throughput, recovery and budget evidence.
+The [weeklong run is deferred](paper_large_run_decision_v1.md) until the
+same configuration has throughput, recovery and budget evidence.

@@ -49,9 +49,13 @@ def fixture(budget="games", opponent="basilisk2"):
 class DesignTests(unittest.TestCase):
     def test_development_schedule_is_frozen_and_disjoint(self):
         plan = study.schedule()
-        self.assertFalse(plan["approved"])
+        self.assertEqual(plan["decision"], "design_only")
+        self.assertEqual(plan["required_directional_wins"], 8)
+        self.assertEqual(plan["label"], "rerun under declared settings")
+        for field in ("launch_authorized", "spending_authorized", "holdout_exposure_authorized"):
+            self.assertFalse(plan[field])
         self.assertEqual(sha256(study.canonical(plan).encode()).hexdigest(),
-                         "6acb82043c0670c6a65e4c4e8c74aa25432e0b7b16d88e53052a561ed0d98fc2")
+                         "faaf6fcb867b312faf10eeb0ee0c364c397e50449abb1bda441c3660e985a418")
         values = plan["training_seeds"] + plan["scaling_seeds"]
         self.assertEqual(len(set(plan["panel_sha256"].values())), 3)
         panel = list(study.panel(plan["decks"]))
