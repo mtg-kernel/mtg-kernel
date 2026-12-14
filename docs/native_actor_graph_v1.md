@@ -69,6 +69,14 @@ on them. Use it only when the model can work without those fields.
   separately. Selected trigger occurrences retain order and cease to be legal
   rows. The vocabulary must include the required ordinal labels. Unseen
   labels share the reference scorer's unknown row and can lose order.
+* On an ordinary discard down to seven in cleanup, the target head scores
+  the acting player's remaining hand cards in live menu order. Copies with
+  the same name have distinct nodes. Previously chosen cards stay in the
+  hand until the last pick. Each gets an ordered `DiscardPicked@i` edge and
+  leaves the menu. The graph requires the full private partition, the
+  remaining count and an exact match to the menu. It refuses discards for
+  costs, resolving spells and other interrupted actions. The V5 trigger
+  helper still refuses private discard state.
 
 This profile refuses unknown menus, multiple heads in one menu, duplicate
 candidate rows, incorrect observation versions or database identity,

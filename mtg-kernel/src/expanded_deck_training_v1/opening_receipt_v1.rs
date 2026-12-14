@@ -208,6 +208,7 @@ mod tests {
         let mut measured = Vec::new();
         let mut distinct = std::collections::BTreeSet::new();
         let mut schedule = Vec::new();
+        let mut cleanup = Vec::new();
         let seats = ["p0", "p1"];
         for (ai, &a) in names.iter().enumerate() {
             for (bi, &b) in names.iter().enumerate() {
@@ -237,6 +238,19 @@ mod tests {
                             .unwrap_or_else(|error| panic!("first menu for {}: {error:?}", e.id));
                         assert!(!graph.live_rows.is_empty());
                         assert_eq!(graph.live_rows.len(), d.legal_action_count as usize);
+                        if graph.record.action_type == 3 {
+                            let (v, menu) = live.actor_visible_decision_v4(d).unwrap();
+                            assert_eq!(
+                                v.projection.surface.phase,
+                                crate::rl::ZoneIndependentStepV1::Cleanup
+                            );
+                            assert_eq!(v.own_hand.len(), 8);
+                            assert_eq!(menu.len(), 8);
+                            assert!(menu.iter().all(|a| matches!(a,
+                                crate::rl::ActionSemanticV1::Discard { actor, cards }
+                                if *actor == d.acting_player && cards.len() == 1)));
+                            cleanup.push(measured.len());
+                        }
                         if ai == bi {
                             // Only the requested learner and entry ID changed.
                             let current = (receipt.deal_sha256.clone(), d.acting_player, graph);
@@ -259,6 +273,12 @@ mod tests {
             "798337a2837ea52b1ac421082fd89fd24871559e30c2d2dd1c49492b6e2c5bc9"
         );
         assert_eq!(measured.len(), 1944);
+        // Neither the starter's seven nor the other seat's eight offered
+        // a land, Lotus Petal or the alternate payment for Land Grant.
+        assert_eq!(
+            cleanup,
+            [533, 547, 589, 745, 761, 803, 807, 949, 950, 980, 981, 988, 1067, 1232, 1588, 1845]
+        );
         assert_eq!(distinct.len(), 1836);
         measured.sort_unstable();
         assert_eq!(

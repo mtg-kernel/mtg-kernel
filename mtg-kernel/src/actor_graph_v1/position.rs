@@ -32,7 +32,6 @@ impl Builder {
             || engine.pending_legend_rule.is_some()
             || engine.planeswalkers.is_some()
             || !s.exile_play_permissions.is_empty()
-            || s.surface_context.private_discard.is_some()
             || s.surface_context.private_optional_cost.is_some()
             || s.hand_counts[index(visible.actor)] != visible.own.len()
             || !visible.hand[index(visible.actor)].is_empty()

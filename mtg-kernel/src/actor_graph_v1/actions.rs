@@ -48,7 +48,11 @@ impl Builder {
         prefix: &[usize],
         remaining: &[usize],
     ) -> Result<ActorGraphV1> {
-        let pending = &view.projection.surface.engine_context.pending_triggers;
+        let s = &view.projection.surface;
+        if s.surface_context.private_discard.is_some() {
+            return Err(Error::UnsupportedObservation);
+        }
+        let pending = &s.engine_context.pending_triggers;
         let total = pending
             .iter()
             .take_while(|t| t.controller == view.actor)
@@ -97,12 +101,14 @@ impl Builder {
         let s = &view.projection.surface;
         let ctx = &s.engine_context;
         if !ctx.pending_triggers.is_empty()
-            || ctx.pending_discard.is_some()
             || ctx.pending_optional_cost.is_some()
             || ctx.pending_optional_cost_sacrifice.is_some()
             || ctx.pending_spell_copy.is_some()
         {
             return Err(Error::UnsupportedObservation);
+        }
+        if ctx.pending_discard.is_some() || s.surface_context.private_discard.is_some() {
+            return self.cleanup_discard(view, actions);
         }
         if let Some(pending) = &ctx.pending_cast {
             let node = self.resolve(pending.source.as_ref().ok_or(Error::UnresolvedReference)?)?;
@@ -214,6 +220,89 @@ impl Builder {
             rows.push(row);
         }
         self.finish(head.ok_or(Error::UnsupportedMenu)?, rows)
+    }
+
+    // Both players can miss a land drop before the first non-forced
+    // decision. In that case the first menu can be a cleanup discard.
+    fn cleanup_discard(mut self, view: &Visible<'_>, actions: &[Action]) -> Result<ActorGraphV1> {
+        use crate::rl::{
+            DiscardResumeSemanticV2, EngineDecisionStageV2, SurfaceDecisionStageV2,
+            ZoneIndependentStepV1,
+        };
+        use std::collections::BTreeSet;
+
+        let s = &view.projection.surface;
+        let ctx = &s.engine_context;
+        let surface = &s.surface_context;
+        let (Some(pending), Some(pick)) = (&ctx.pending_discard, &surface.private_discard) else {
+            return Err(Error::UnsupportedObservation);
+        };
+        if s.phase != ZoneIndependentStepV1::Cleanup
+            || s.active_player != view.actor
+            || pending.player != view.actor
+            || pending.resume_stage != DiscardResumeSemanticV2::None
+            || pending.resume_source.is_some()
+            || ctx.current_stage != EngineDecisionStageV2::PendingDiscard
+            || surface.current_stage != SurfaceDecisionStageV2::DiscardPick
+            || !s.stack.is_empty()
+            || ctx.pending_effect.is_some()
+            || ctx.pending_activation.is_some()
+            || ctx.pending_cast.is_some()
+        {
+            return Err(Error::UnsupportedObservation);
+        }
+
+        // The engine keeps the full hand until the last pick. Use only the
+        // acting player's private partition and preserve each occurrence.
+        let total = pending.count as usize;
+        if view.own.len().checked_sub(7) != Some(total)
+            || pick.remaining_needed == 0
+            || total.checked_sub(pick.chosen.len()) != Some(pick.remaining_needed as usize)
+        {
+            return Err(Error::InvalidPrefix);
+        }
+        self.flag(0, "CleanupDiscard")?;
+        self.number(0, "RemainingDiscards", pick.remaining_needed)?;
+        let mut hand = view
+            .own
+            .iter()
+            .map(|c| self.resolve(&c.stable))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for (i, card) in pick.chosen.iter().enumerate() {
+            let n = self.resolve(card)?;
+            if !hand.remove(&n) {
+                return Err(Error::InvalidPrefix);
+            }
+            self.edge(0, n, &format!("DiscardPicked@{i}"))?;
+        }
+        if hand.len() != pick.remaining_choices.len()
+            || hand
+                != pick
+                    .remaining_choices
+                    .iter()
+                    .map(|c| self.resolve(c))
+                    .collect::<Result<BTreeSet<_>>>()?
+        {
+            return Err(Error::InvalidPrefix);
+        }
+        let mut rows = Vec::with_capacity(actions.len());
+        for action in actions {
+            let Action::Discard { actor, cards } = action else {
+                return Err(Error::UnsupportedMenu);
+            };
+            let [card] = cards.as_slice() else {
+                return Err(Error::UnsupportedMenu);
+            };
+            let n = self.resolve(card)?;
+            if *actor != view.actor || !hand.remove(&n) {
+                return Err(Error::InvalidDecision);
+            }
+            rows.push(n);
+        }
+        if !hand.is_empty() {
+            return Err(Error::UnsupportedMenu);
+        }
+        self.finish(Head::Target, rows)
     }
 
     fn ability(&mut self, name: &str, source: &Card) -> Result<usize> {

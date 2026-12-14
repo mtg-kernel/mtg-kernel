@@ -101,6 +101,13 @@ check. It loads no opponent and answers no decisions.
   acting seat and the whole first [player graph](native_actor_graph_v1.md)
   to stay the same when the requested learner seat changes. For every entry,
   require a live graph row for each option on the first menu.
+* Check the 16 positions where the first choice is a cleanup discard.
+  In zero-based entry 533, Spy starts against Affinity. Neither the
+  starter's seven nor the second player's eight after drawing include a
+  land, Lotus Petal or Land Grant. Automatic passes reach the second
+  player's cleanup. All eight hand occurrences must be selectable. The
+  [actor graph](native_actor_graph_v1.md) checks the private hand partition.
+  The trusted opening receipt still covers seven cards per hand.
 
 The graph checks the current Kernel interface. The historical PPO port
 uses a different encoder. The digest excludes model identities and actions.
