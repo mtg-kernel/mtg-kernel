@@ -381,6 +381,16 @@ impl FastActorSessionV1 {
         Ok(session)
     }
 
+    /// In both openings, count only priority decisions added by the native
+    /// Pauper rule. A different seat's action-window rule can add its own.
+    pub(crate) fn added_pauper_priority_seat_v1(&self) -> Option<PlayerId> {
+        use crate::priority_action_windows_v1::SeatPriorityWindowsV1::PauperFullV1;
+        self.surface.engine_window_v1()?;
+        let actor = self.current.as_ref()?.actor;
+        let rules = self.surface.harness_surface().action_window_seats_v1();
+        matches!(rules[actor.index()], PauperFullV1(_)).then_some(actor)
+    }
+
     /// Per-seat modes of a London session; None for every other session.
     pub fn pauper_london_modes_v1(&self) -> Option<[PauperMulliganModeV1; 2]> {
         self.pauper_london_v1.as_ref().map(|london| london.modes)
