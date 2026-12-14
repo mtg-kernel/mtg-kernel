@@ -126,6 +126,12 @@ between-run interval, isolated architecture effect or scaling law here.
   has separate code, vocabulary and numerical checks. No paired XMage
   checkpoint, ordered training vocabulary and reference scores have been
   supplied. The historical PPO result concerns an earlier implementation.
+* The [Burn and Rally check](https://github.com/mtg-kernel/mtg-kernel/blob/dde2fad218b1b9f608b38944aca24d7146e78662/docs/paper_protocol_check_v1.md)
+  replays four natural games under a shared uniform policy across Kernel
+  and gorge. All 1,359 choices checked. These are four deterministic
+  interface tests. The [five XMage recordings](https://github.com/mtg-kernel/mtg-kernel/blob/c762e22b9b5b9efdb15154a12ab13031783533bd/docs/spellbench_trace_eligibility_v1.md)
+  remain excluded. Neither the games nor a common list ID establish that a
+  learned policy can move between engines.
 * The [public inventory](https://github.com/mtg-kernel/mtg-kernel/blob/92b4e06e508d74bbd26fd4022fc25307963ec52a/docs/paper_deck_inventory_v1.md)
   distinguishes list overlap and runtime support. Use all nine Pauper
   decks for development. Reserve any holdout for a fresh, separately
