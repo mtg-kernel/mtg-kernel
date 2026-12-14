@@ -58406,6 +58406,269 @@ mod tests {
         assert_restore_halts(&mut restored, ObjectId(0));
     }
 
+    /// P0 casts Emeritus of Ideation, then the Ancestral Recall it prepared,
+    /// at P0. P1 holds priority and casts two Counterspells at Recall. The
+    /// upper one resolves first, so Recall ceases while the lower one waits
+    /// with a stale target. Returns the game, Recall, the lower Counterspell
+    /// and the index of Recall's departure.
+    #[cfg(feature = "eternal-fixtures")]
+    fn countered_prepared_recall_under_a_second_counterspell(
+    ) -> (GameState, ObjectId, ObjectId, usize) {
+        let mut state = ready_game_in_main1(0);
+        state.eternal_v1.get_or_insert_with(Default::default);
+        let (p0, p1) = (PlayerId::P0, PlayerId::P1);
+        let emeritus = put_in_hand(&mut state, p0, "Emeritus of Ideation");
+        let [lower, upper] = [(); 2].map(|()| put_in_hand(&mut state, p1, "Counterspell"));
+        let counterspell = card_id_by_name("Counterspell").unwrap();
+        assert_eq!(state.objects.get(lower).card_def, counterspell);
+        assert_eq!(state.objects.get(upper).card_def, counterspell);
+        fence_pool(&mut state, p0, &[ManaColor::U, ManaColor::U], 3);
+        fence_pool(&mut state, p1, &[ManaColor::U; 4], 0);
+        issue_and_step_for_test(&mut state, Action::CastSpell(emeritus)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(emeritus).zone, Zone::Battlefield);
+
+        let [(_, recall)] = crate::eternal_vintage_e7b_v1::read_state(&state)
+            .unwrap()
+            .prepared
+            .as_slice()
+        else {
+            panic!("Emeritus of Ideation enters prepared");
+        };
+        let recall = *recall;
+        let source = state.objects.get(recall);
+        assert_eq!(
+            source.card_def,
+            card_id_by_name("Ancestral Recall").unwrap()
+        );
+        assert_eq!((source.zone, source.spell_copy_origin), (Zone::Exile, None));
+        assert!(crate::eternal_vintage_e7b_v1::is_prepare_copy(
+            &state, recall
+        ));
+        fence_pool(&mut state, p0, &[ManaColor::U], 0);
+        issue_and_step_for_test(&mut state, Action::CastSpell(recall)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(p0))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        for counter in [lower, upper] {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P1,
+                    ..
+                }
+            ));
+            issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(recall)))
+                .unwrap();
+        }
+        let _ = advance_until_decision(&mut state);
+        let sources: Vec<_> = state.stack.iter().map(|row| row.source).collect();
+        assert_eq!(sources, [recall, lower, upper]);
+        let recall_id = state.stack[0].v4.stack_item_id;
+        let generation = state.objects.get(recall).zone_change_count;
+        let lower_cast = current_spell_cast_marker(&state, lower).unwrap();
+        assert_restores(&state);
+
+        pass_until_one_stack_item_resolves(&mut state);
+        assert_eq!(state.objects.get(upper).zone, Zone::Graveyard);
+        let sources: Vec<_> = state.stack.iter().map(|row| row.source).collect();
+        assert_eq!(sources, [lower]);
+        let source = state.objects.get(recall);
+        assert_eq!(
+            (source.zone, source.zone_change_count),
+            (Zone::Stack, generation)
+        );
+        assert!(!object_in_any_zone_list(&state, recall));
+        assert!(!crate::eternal_vintage_e7b_v1::is_prepare_copy(
+            &state, recall
+        ));
+        let departures: Vec<_> = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PrepareCopyCeasedV1])
+            .map(|(at, event)| {
+                let exact = matches!(
+                    event,
+                    CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+                        if *stack_item_id == recall_id
+                );
+                (at, exact)
+            })
+            .collect();
+        let [(departed_at, true)] = departures.as_slice() else {
+            panic!("expected one exact Prepare departure: {departures:?}");
+        };
+        assert!(*departed_at > lower_cast);
+        (state, recall, lower, *departed_at)
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_counterspell_at_a_ceased_prepared_recall_resolves_with_an_illegal_target() {
+        let (mut state, recall, lower, _) = countered_prepared_recall_under_a_second_counterspell();
+        let row = state.stack[0].clone();
+        assert_eq!(row.source, lower);
+        assert!(validated_stack_item_target_spec(&row, &state)
+            .unwrap()
+            .is_some());
+        // The target keeps its incarnation but left the stack's rows.
+        assert!(target_contract_matches_live(
+            &state,
+            Target::Object(recall),
+            row.v4.target_contracts[0]
+        ));
+        assert_eq!(stack_target_legalities(&row, &state), Ok(vec![false]));
+        assert_eq!(stack_targets_still_legal(&row, &state), Ok(false));
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(crate::rl::observe_v2(
+            &state,
+            &crate::surface_v2::HarnessSurfaceV2::new(),
+            state.priority_player,
+            0,
+        )
+        .is_ok());
+        assert_restores(&state);
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(validate_restored_cast_receipts_v1(&mut restored), Ok(()));
+
+        let hand = state.players[0].hand.len();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.engine.halted, None);
+        assert!(state.stack.is_empty());
+        assert_eq!(state.objects.get(lower).zone, Zone::Graveyard);
+        assert!(state.players[1].graveyard.contains(&lower));
+        assert_eq!(state.players[0].hand.len(), hand);
+        assert!(!state.players[0].graveyard.contains(&recall));
+        assert_restores(&state);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_ceased_prepared_recall_target_needs_its_exact_departure() {
+        let (state, recall, lower, departed_at) =
+            countered_prepared_recall_under_a_second_counterspell();
+        let missing = Err("physical stack target lost same-incarnation membership".to_string());
+        let check = |altered: &GameState| {
+            validated_stack_item_target_spec(&altered.stack[0], altered).map(|_| ())
+        };
+        assert_eq!(check(&state), Ok(()));
+        let &CommittedEvent::PrepareCopyCeasedV1 {
+            stack_item_id: recall_id,
+        } = &state.engine.event_history[departed_at]
+        else {
+            unreachable!();
+        };
+
+        // An older detached save without a departure stays malformed here.
+        let mut removed = state.clone();
+        removed.engine.event_history.remove(departed_at);
+        assert_eq!(check(&removed), missing);
+
+        let mut wrong = state.clone();
+        let lower_id = wrong.stack[0].v4.stack_item_id;
+        assert_ne!(lower_id, recall_id);
+        wrong.engine.event_history[departed_at] = CommittedEvent::PrepareCopyCeasedV1 {
+            stack_item_id: lower_id,
+        };
+        assert_eq!(check(&wrong), missing);
+
+        let mut duplicate = state.clone();
+        assert!(duplicate
+            .engine
+            .event_history
+            .push(CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id: recall_id,
+            })
+            .is_ok());
+        assert_eq!(
+            check(&duplicate),
+            Err("Prepare copy departure does not follow its exact cast".to_string())
+        );
+
+        // A departure before the targeting spell was announced.
+        let mut early = state.clone();
+        let lower_cast = current_spell_cast_marker(&early, lower).unwrap();
+        let history = &mut early.engine.event_history;
+        let departure = history.remove(departed_at);
+        history.insert(lower_cast - 1, departure).unwrap();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } = &mut history[lower_cast] else {
+            unreachable!();
+        };
+        assert_eq!(receipt.spell, lower);
+        receipt.spell_cast_history_index += 1;
+        assert_eq!(
+            current_spell_cast_marker(&early, lower),
+            Some(lower_cast + 1)
+        );
+        assert_eq!(check(&early), missing);
+
+        let mut forged = state.clone();
+        let published_at = current_spell_cast_marker(&forged, recall).unwrap() - 1;
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut forged.engine.event_history[published_at]
+        else {
+            unreachable!();
+        };
+        assert_eq!(receipt.spell, recall);
+        receipt.controller = PlayerId::P1;
+        assert_eq!(
+            check(&forged),
+            Err("ceased Prepare copy lost its original cast publication".to_string())
+        );
+
+        let mut regenerated = state.clone();
+        let origin = regenerated
+            .objects
+            .get_mut(recall)
+            .v4
+            .spell_cast_origin
+            .as_mut()
+            .unwrap();
+        origin.origin_zone_change_count += 1;
+        assert_eq!(check(&regenerated), missing);
+
+        // A physical Recall that loses its row without moving stays malformed.
+        let mut physical = ready_game_in_main1(0);
+        physical.eternal_v1.get_or_insert_with(Default::default);
+        let card = put_in_hand(&mut physical, PlayerId::P0, "Ancestral Recall");
+        let counter = put_in_hand(&mut physical, PlayerId::P1, "Counterspell");
+        fence_pool(&mut physical, PlayerId::P0, &[ManaColor::U], 0);
+        fence_pool(&mut physical, PlayerId::P1, &[ManaColor::U; 2], 0);
+        issue_and_step_for_test(&mut physical, Action::CastSpell(card)).unwrap();
+        issue_and_step_for_test(
+            &mut physical,
+            Action::ChooseTarget(Target::Player(PlayerId::P0)),
+        )
+        .unwrap();
+        let _ = advance_until_decision(&mut physical);
+        issue_and_step_for_test(&mut physical, Action::Pass).unwrap();
+        let _ = advance_until_decision(&mut physical);
+        issue_and_step_for_test(&mut physical, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut physical, Action::ChooseTarget(Target::Object(card))).unwrap();
+        let _ = advance_until_decision(&mut physical);
+        assert_eq!(check(&physical), Ok(()));
+        assert_eq!(physical.stack.remove(0).source, card);
+        assert_eq!(physical.stack[0].source, counter);
+        assert_eq!(physical.objects.get(card).zone, Zone::Stack);
+        assert_eq!(check(&physical), missing);
+    }
+
     #[test]
     fn a_template_cease_cannot_separate_sibling_copies() {
         let (mut state, [first, second]) = bolt_with_two_ceased_sibling_copies();
