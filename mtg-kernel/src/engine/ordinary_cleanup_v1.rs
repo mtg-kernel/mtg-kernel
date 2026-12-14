@@ -213,14 +213,15 @@ fn needs_fdn_cleanup(state: &GameState) -> bool {
 
 pub(super) fn needs_stages(state: &GameState) -> bool {
     // Check the raw hand size. Even the ability removing the limit can
-    // expire in 514.2. Necromancy can also open priority and require a
-    // fresh 514.1 check after the player has drawn more cards (514.3a).
+    // expire in 514.2. Necromancy's sacrifice or an Aura losing its legal
+    // host when Life or Coating ends can open priority even with seven
+    // cards or fewer. Check the hand limit again after priority (514.3a).
     #[cfg(feature = "eternal-fixtures")]
-    if state
-        .eternal_v1
-        .as_ref()
-        .is_some_and(|eternal| !eternal.c5c.instant_casts.is_empty())
-    {
+    if state.eternal_v1.as_ref().is_some_and(|eternal| {
+        !eternal.c5c.instant_casts.is_empty()
+            || !eternal.p2c.life_lands.is_empty()
+            || !eternal.s1b.artifact_until.is_empty()
+    }) {
         return true;
     }
     if needs_fdn_cleanup(state) {
