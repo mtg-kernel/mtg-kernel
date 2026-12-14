@@ -25,6 +25,32 @@
     },
     "roots": 60,
     "root_rows": 153,
+    "matched_work": {
+      "all": {
+        "roots": 60,
+        "root_rows": 153,
+        "direct_policy_calls": 60,
+        "direct_search_transitions": 0,
+        "replayed_roots": 3,
+        "search_simulations": 17067,
+        "search_transitions": 30720,
+        "search_nodes": 16376,
+        "search_evaluator_calls_min": 16389,
+        "search_evaluator_calls_max": 17127
+      },
+      "full_traces": {
+        "roots": 3,
+        "root_rows": 10,
+        "direct_policy_calls": 3,
+        "direct_search_transitions": 0,
+        "replayed_roots": 3,
+        "search_simulations": 447,
+        "search_transitions": 1536,
+        "search_nodes": 437,
+        "search_evaluator_calls_min": 450,
+        "search_evaluator_calls_max": 450
+      }
+    },
     "ordered_root_sha256": "9d05afe6d8540670ca226e20c4b87347b23a5032517da94f6ab5b911211aba3c",
     "executed_differs_from_policy_sample": [
       "d3",

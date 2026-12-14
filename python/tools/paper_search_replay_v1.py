@@ -126,12 +126,35 @@ def replay(frame):
             "action_rows": sum(map(len, paths)), "executed": frame["executed"]}
 
 
+def work(frames):
+    """Call counts for the pinned capture, after verifying all available replays."""
+    simulations = nodes = transitions = extra = traced = 0
+    for f in frames:
+        s = f["search"]
+        count, size, steps = number(s["simulations"]), number(s["nodes"]), number(s["transitions"])
+        check(1 <= size <= count + 1 and 1 <= count <= steps, "impossible search work")
+        simulations += count
+        nodes += size
+        transitions += steps
+        if s.get("replay") is not None:
+            # replay() only accepts expansion, coverage and budget leaves. All
+            # three call the evaluator. The last two do not create a node.
+            traced += 1
+            extra += count + 1 - size
+    return {"roots": len(frames), "root_rows": sum(len(f["actions"]) for f in frames),
+            "direct_policy_calls": len(frames), "direct_search_transitions": 0,
+            "replayed_roots": traced, "search_simulations": simulations,
+            "search_transitions": transitions, "search_nodes": nodes,
+            "search_evaluator_calls_min": nodes + extra,
+            "search_evaluator_calls_max": len(frames) + simulations}
+
+
 def reconcile(game):
     check(game["schema"] == "mtg-kernel-viewer-recording/v2" and game["complete"] is True
           and game["coverage"] == "every-step" and game["perspective"] == "p0",
           "expected the complete demo")
     frames = game["frames"]
-    roots, traces = [], []
+    roots, traces, searched, replayed = [], [], [], []
     mismatches = []
     for i, f in enumerate(frames):
         check(f["id"] == f"d{i}" and bool(f["terminal"]) == (i == len(frames) - 1),
@@ -140,7 +163,8 @@ def reconcile(game):
         if s is None:
             check(policy is None, "unexpected policy without search")
             continue
-        check(f["key"]["actor"] == "p0" and s["tier"] == "T512" and s["transitions"] == 512,
+        check(f["key"]["actor"] == "p0" and s["tier"] == "T512" and s["transitions"] == 512
+              and s["stabilityHalves"] is False,
               "search profile differs")
         width = len(f["actions"])
         check(all(number(a["index"]) == j for j, a in enumerate(f["actions"])), "bad action order")
@@ -150,11 +174,14 @@ def reconcile(game):
         if number(policy["sampled"], width) != f["executed"]:
             mismatches.append(f["id"])
         roots.append(root_digest(f))
+        searched.append(f)
         if s.get("replay") is not None:
             traces.append(replay(f))
+            replayed.append(f)
     return {"identity": game["identity"], "decks": [p["deck"] for p in game["seats"]],
             "frames": len(frames), "terminal": frames[-1]["terminal"], "roots": len(roots),
-            "root_rows": sum(len(f["actions"]) for f in frames if f["search"]),
+            "root_rows": sum(len(f["actions"]) for f in searched),
+            "matched_work": {"all": work(searched), "full_traces": work(replayed)},
             "ordered_root_sha256": sha256(bytes.fromhex("".join(roots))).hexdigest(),
             "executed_differs_from_policy_sample": mismatches, "replays": traces}
 

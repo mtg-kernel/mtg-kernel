@@ -21,7 +21,7 @@ runtime, database and checkpoint identities. Its release entry is a copy of
 The tool uses that frozen digest before opening the archive, even if the website
 later publishes a different demo. The SHA-256 of the
 compact stdout object **without the line ending** is
-`83cb28b9c8738f1d08a783973c382d40c5809e0280e8fd8e9e8985aed0abb9b6`.
+`5e8ebfdea8d40ba29c87cb21b43e882aaf331449e42d9a991425a339cf589ba8`.
 A mismatched input or table is a failure. This read-only operation can be repeated
 from the start after interruption. No optimizer or checkpoint file is needed.
 
@@ -56,6 +56,37 @@ network nor reconstructs hidden cards, gameplay legality or the search policy.
 The three decisions came from the same game and were chosen for illustration.
 There is no estimate of playing strength, search speedup or sampling uncertainty.
 
+## Search work at identical decision points
+
+The [capture](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/viewer_capture_v1.rs#L231-L246)
+records the direct policy sample **before** [searching the very same position](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/viewer_capture_v1.rs#L318-L332).
+Charge the direct alternative one [policy score](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/sideboard_play_policy_v1.rs#L1519-L1535)
+per root. T512 starts its own root evaluation. It receives no credit for
+reusing the diagnostic sample. Count these as alternative paths. The
+recording process itself did both. Include only the visible P0 roots.
+
+| Same Burn vs Rally roots | Direct calls | Direct simulated steps | T512 evaluator calls | T512 simulations | T512 simulated steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| d1, d15, d44 | 3 | 0 | 450 | 447 | 1,536 |
+| All 60, including those three | 60 | 0 | 16,389–17,127 | 17,067 | 30,720 |
+
+The [root prior](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/model_guided_search_core_v4.rs#L453-L460)
+costs one evaluation. Each [simulation](https://github.com/mtg-kernel/mtg-kernel/blob/bc1a2f03997626a19defd9e4b221699989e63ea4/mtg-kernel/src/model_guided_search_core_v4.rs#L569-L654)
+either reaches a natural ending without another call or evaluates one new
+node or cutoff. Each node costs one call including the root. Revisited
+internal nodes incur transitions without another expansion. The three
+complete traces have 437 nodes and 13 evaluated cutoffs. Their verified
+leaf reasons exclude natural endings. For all 60, add those 13 calls
+to 16,376 nodes for the lower bound. At most one leaf call per simulation
+plus 60 roots gives the upper bound. The range comes from missing leaf
+reasons. A call need not take the same time for every menu.
+
+For [the two-engine protocol](https://github.com/jackmaiorino/spellbench/issues/369)
+report this as a **Kernel-only** policy comparison on fixed positions.
+The two-engine uniform checks have no model or search. They use different
+builds, prompts and deals. Neither cost table predicts a complete game
+after switching policies. Keep both separate from learner wall time.
+
 ## Claim index and boundaries
 
 | Question | Evidence | What remains open |
@@ -63,8 +94,8 @@ There is no estimate of playing strength, search speedup or sampling uncertainty
 | What can a player see and choose? | [Eleven requirements and profile-specific sources](https://github.com/mtg-kernel/mtg-kernel/issues/1231#issuecomment-7700641964) at Kernel `cb349b61e` against [the proposal](https://github.com/WillWroble/MageZero/blob/34de896779b0a610b79df1404dd04be4bda0b0ba/docs/engine-standard-proposal.md). Four supported, seven partial. | [Ordering](https://github.com/mtg-kernel/mtg-kernel/issues/1232), [visible inputs](https://github.com/mtg-kernel/mtg-kernel/issues/1233) and [priority and payment](https://github.com/mtg-kernel/mtg-kernel/issues/1243) need separate qualification by profile. |
 | Does a common engine interface cost throughput? | The [native baseline](https://github.com/mtg-kernel/mtg-kernel/issues/1230#issuecomment-7701302444) and [same-binary control](https://github.com/mtg-kernel/mtg-kernel/blob/5eee10893f9430dd69727151088834546177d6be/tools/native_fixture_bench/README.md) specify a pinned workload and replay checks. | Missing matched costs, occupancy and recovery receipts for this control. Even a measured JSON round trip would cover just that boundary. |
 | Does the same model work in both engines? | [Two different encoder revisions](https://github.com/mtg-kernel/mtg-kernel/issues/1234#issuecomment-7701008395), [deck inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1237#issuecomment-7701186696) and [zero shared server format IDs](https://github.com/jackmaiorino/spellbench/issues/369#issuecomment-7701105822) at Spellbench `676ce9a12`. | No agreed holdout. Every list contains an exclusive nonbasic name. A retrained port can test an architecture. Transfer requires the same weights, vocabulary, inputs, legal row mapping and matched scores. |
-| Does search compute the reported values? | The receipt above checks backups. The [API inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1236#issuecomment-7701167581) identifies refusal cases and alternative search paths. | Recomputing the model's estimates and pricing search on and off on the same profile require separate runs. |
-| Can a larger run be justified? | [Readiness and recovery evidence](https://github.com/mtg-kernel/mtg-kernel/issues/1239) separates the historical CPU trainer from GPU PPO. | Missing representative sustained capacity, recovery on the candidate, operating and spending limits, and a research decision. |
+| Does search compute the reported values? | The receipt checks backups and counts calls at fixed positions. The [API inventory](https://github.com/mtg-kernel/mtg-kernel/issues/1236#issuecomment-7701167581) identifies refusal cases and alternative search paths. | Recomputing the model's estimates and measuring full-game latency with search on and off require separate runs. |
+| Can a larger run be justified? | The [readiness decision](https://github.com/mtg-kernel/mtg-kernel/issues/1239) defers the large run. Historical CPU and GPU PPO measurements use different recipes. | Missing representative sustained capacity, recovery on an eligible candidate, a qualified operator and launch authority. |
 
 ## Historical comparison and uncertainty
 
@@ -84,6 +115,43 @@ limits the comparison. Neither repeated checkpoints nor many games against one
 trained model supply independent training repeats. There is no defensible
 between-run interval, isolated architecture effect or scaling law here.
 
+## Which results can enter a paper?
+
+* Use the [two-seat visibility controls](https://github.com/mtg-kernel/mtg-kernel/blob/1af8cd05f25d43c06f1fd6684f644f512cad6edd/mtg-kernel/src/flat_policy_v3.rs#L674-L745)
+  with the [pending-decision tests](https://github.com/mtg-kernel/mtg-kernel/blob/1af8cd05f25d43c06f1fd6684f644f512cad6edd/python/tests/test_player_visible_inputs_v1.py).
+  A private look by the other player leaves the actor's encoding unchanged.
+  A permitted look changes it until the shuffle. This tests specific inputs,
+  including a Ward occurrence, temporary haste and a partially declared block.
+* The [direct graph reference](https://github.com/mtg-kernel/mtg-kernel/blob/4f8a20e7bc902d2170f36d74b4202fc6613d7348/docs/entity_network_v1.md)
+  has separate code, vocabulary and numerical checks. No paired XMage
+  checkpoint, ordered training vocabulary and reference scores have been
+  supplied. The historical PPO result concerns an earlier implementation.
+* The [public inventory](https://github.com/mtg-kernel/mtg-kernel/blob/92b4e06e508d74bbd26fd4022fc25307963ec52a/docs/paper_deck_inventory_v1.md)
+  distinguishes list overlap and runtime support. Use all nine Pauper
+  decks for development. Reserve any holdout for a fresh, separately
+  reviewed split that keeps both directions of each matchup together.
+  There is no result on unseen cards, lists or matchups.
+* The [nine-pair plan](https://github.com/mtg-kernel/mtg-kernel/blob/c6b6d60e278f09b3f43e0ee0659c95201db11e4e/docs/research/paper_paired_ppo_design_v1.md)
+  and [declared settings](https://github.com/mtg-kernel/mtg-kernel/blob/c6b6d60e278f09b3f43e0ee0659c95201db11e4e/docs/research/paper_paired_ppo_settings_v1.md)
+  record a design decision only. Against Basilisk 2 after 81,000 games per
+  arm, the support rule requires eight of nine paired improvements. Report
+  four hours separately. A single large win cannot substitute for eight
+  pairs. An inconclusive outcome leaves the advantage unresolved.
+  Training, budget release, scaling and the [weeklong run](https://github.com/mtg-kernel/mtg-kernel/blob/c6b6d60e278f09b3f43e0ee0659c95201db11e4e/docs/research/paper_large_run_decision_v1.md)
+  remain on hold.
+
+Independent source checks covered the replay arithmetic, observation
+fixtures, inventory and direct model. Two design reviews addressed the
+paired study and resource accounting. For the review scope and revisions
+see [replay](https://github.com/mtg-kernel/mtg-kernel/pull/1251),
+[visibility](https://github.com/mtg-kernel/mtg-kernel/pull/1247),
+[inventory](https://github.com/mtg-kernel/mtg-kernel/pull/1250),
+[model](https://github.com/mtg-kernel/mtg-kernel/pull/1249) and
+[design](https://github.com/mtg-kernel/mtg-kernel/pull/1258).
+No new training or transfer result has passed result review. The public
+recording suffices for the arithmetic only. Neither model redistribution
+nor replaying training from weights alone follows from these checks.
+
 ## Draft for readers
 
 Imagine seven effects trigger at once. A rules engine can list all 5,040 possible
@@ -91,6 +159,14 @@ orders. A player can also pick the first effect, then the next, all the way down
 to the last. The choices lead to the same orders. The model sees very different
 questions. Which one is faster to learn from, and does the player still see
 everything it needs?
+
+Consider another choice. A player can ask a network for one recommendation
+or use it to explore possible futures. In three recorded decisions the
+player could get a distribution over the current moves with three calls.
+Exploring alternatives took 450 calls. Ten times in one game the search
+picked a different move from the direct sample. We never saw how those
+other moves would have played out. That is why the next question concerns
+the results of many matched games under a fixed budget.
 
 For a technical account, follow one decision through four stages.
 

@@ -39,6 +39,33 @@ def recording():
 
 
 class ReplayTest(unittest.TestCase):
+    def test_cutoff_is_an_evaluation_without_an_extra_node(self):
+        f = recording()
+        audit.replay(f)
+        traced = audit.work([f])
+        self.assertEqual(traced, {"roots": 1, "root_rows": 2, "direct_policy_calls": 1,
+                                  "direct_search_transitions": 0, "replayed_roots": 1,
+                                  "search_simulations": 2, "search_transitions": 3, "search_nodes": 2,
+                                  "search_evaluator_calls_min": 3, "search_evaluator_calls_max": 3})
+        incomplete = copy.deepcopy(f)
+        del incomplete["search"]["replay"]
+        combined = audit.work([f, incomplete])
+        self.assertEqual(combined["direct_policy_calls"], 2)
+        self.assertEqual(combined["replayed_roots"], 1)
+        self.assertEqual(combined["search_evaluator_calls_min"], 5)
+        self.assertEqual(combined["search_evaluator_calls_max"], 6)
+
+    def test_impossible_work_and_unsupported_leaf_rejected(self):
+        for field, x in [("nodes", 0), ("nodes", 4), ("transitions", 1), ("simulations", False)]:
+            f = recording()
+            f["search"][field] = x
+            with self.assertRaises(ValueError):
+                audit.work([f])
+        f = recording()
+        f["search"]["replay"]["simulations"][-1]["reason"] = "natural"
+        with self.assertRaisesRegex(ValueError, "unexpected leaf"):
+            audit.replay(f)
+
     def test_signed_mean_zero_visits_and_expansion(self):
         f = recording()
         self.assertEqual(audit.root_digest(f), f["search"]["digest"])
