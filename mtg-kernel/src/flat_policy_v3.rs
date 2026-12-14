@@ -707,6 +707,12 @@ mod tests {
             let hidden = snapshot(&a);
             assert_eq!(hidden, snapshot(&b));
             assert!(hidden.0.known_library_cards[owner.index()].is_empty());
+            // A private look by the owner must not populate the actor's view.
+            let mut private = a.clone();
+            private.reveal_library_top(owner, owner, 1);
+            assert_eq!(private.known_library_cards(owner, owner).len(), 1);
+            assert_eq!(snapshot(&private), hidden);
+
             for state in [&mut a, &mut b] {
                 state.reveal_library_top(actor, owner, 1);
                 assert!(state.known_library_cards(owner, owner).is_empty());
