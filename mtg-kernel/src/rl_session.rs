@@ -10400,14 +10400,14 @@ impl FastActorSessionV1 {
         selected_index: u32,
         apply_path: FastActorApplyPathV1,
     ) -> Result<FastActorResponseV1, RlSessionError> {
+        self.validate_step_contract_v1()?;
+        self.apply_prechecked_step_v1(episode_id, expected_step, selected_index, apply_path)
+    }
+
+    fn validate_step_contract_v1(&self) -> Result<(), RlSessionError> {
         // Rules-only sessions have no consumer contract to re-check.
         if self.flat_action_contract_mode == FlatActionContractModeV1::RulesOnlyV1 {
-            return self.apply_prechecked_step_v1(
-                episode_id,
-                expected_step,
-                selected_index,
-                apply_path,
-            );
+            return Ok(());
         }
         if !matches!(
             self.flat_action_contract_mode,
@@ -10776,7 +10776,7 @@ impl FastActorSessionV1 {
                 "extra turns require V23 owning transport",
             ));
         }
-        self.apply_prechecked_step_v1(episode_id, expected_step, selected_index, apply_path)
+        Ok(())
     }
 
     /// The binding checks, apply and advance of a step whose contract checks
@@ -10789,6 +10789,20 @@ impl FastActorSessionV1 {
         selected_index: u32,
         apply_path: FastActorApplyPathV1,
     ) -> Result<FastActorResponseV1, RlSessionError> {
+        self.apply_prechecked_action_v1(episode_id, expected_step, selected_index, apply_path)?;
+        self.advance_to_decision_or_terminal();
+        Ok(self.current_response())
+    }
+
+    // Apply only the issued candidate. The Pauper hand-payment driver
+    // needs the staged cast before advancing can pay its cost.
+    fn apply_prechecked_action_v1(
+        &mut self,
+        episode_id: u64,
+        expected_step: u64,
+        selected_index: u32,
+        apply_path: FastActorApplyPathV1,
+    ) -> Result<(), RlSessionError> {
         if episode_id != self.episode_id {
             return Err(session_error(
                 RlSessionErrorCode::EpisodeIdMismatch,
@@ -10916,8 +10930,7 @@ impl FastActorSessionV1 {
         self.environment_revision = next_environment_revision;
         self.policy_step_count = next_policy_step_count;
         self.physical_decision_count = next_physical_decision_count;
-        self.advance_to_decision_or_terminal();
-        Ok(self.current_response())
+        Ok(())
     }
 
     fn advance_to_decision_or_terminal(&mut self) {

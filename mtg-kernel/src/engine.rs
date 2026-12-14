@@ -79,6 +79,7 @@ pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exile
 mod compound_cast_cost_v1;
 #[path = "counter_distribution_v1.rs"]
 mod counter_distribution_v1;
+pub(crate) mod manual_payment_v1;
 #[path = "spell_costs_v1.rs"]
 #[allow(dead_code)]
 mod spell_costs_v1;
@@ -45079,6 +45080,8 @@ fn finish_crew(state: &mut GameState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod manual_payment_v1_tests;
+
     #[test]
     fn nested_source_bound_trigger_objects_reject_redirected_zone_and_generation_bindings() {
         let elf = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
