@@ -8,7 +8,7 @@ use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, Supertype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
-use mtg_kernel::event::{propose_and_commit, ProposedEvent};
+use mtg_kernel::event::{propose_and_commit, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::limited_session_v1::{CustomCardCountV1, CustomDeckV1};
 use mtg_kernel::mana::{ManaColor, Pip};
@@ -1549,6 +1549,134 @@ fn walking_ballista_removing_its_last_counter_still_deals_the_damage() {
     settled(&mut state);
     assert_eq!(zone(&state, ballista), Zone::Graveyard, "a 0/0");
     assert_eq!(life(&state, P1), life_before - 1);
+}
+
+#[test]
+fn walking_ballista_losing_mutagenic_growth_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
+    let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+    let growth = put(&mut state, P0, "Mutagenic Growth", Zone::Hand);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    pool(&mut state, P0, &[], 2);
+    cast_ballista(&mut state, ballista, 1);
+    for spell in [rancor, growth] {
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        cast(&mut state, spell, &[Target::Object(ballista)]);
+        settled(&mut state);
+    }
+    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(counters(&state, ballista), 0);
+    assert_eq!(power_toughness(&state, ballista), (4, 2));
+    assert_eq!(life(&state, P1), 19);
+    assert_eq!(hand_size(&state, P0), 7);
+
+    // No discard is due yet. Losing the bonus kills Ballista, then its
+    // unattached Aura goes to the graveyard and triggers in this cleanup.
+    pass_until(&mut state, |s| {
+        s.step == Step::Cleanup || s.active_player == P1
+    });
+    priority(&mut state);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert_eq!(state.priority_player, P0);
+    assert_eq!(zone(&state, ballista), Zone::Graveyard);
+    assert_eq!(zone(&state, rancor), Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, rancor);
+    settled(&mut state);
+    assert_eq!(zone(&state, rancor), Zone::Hand);
+    assert_eq!(hand_size(&state, P0), 8);
+
+    pass_until(&mut state, |s| {
+        s.engine.pending_discard.is_some() || s.active_player == P1
+    });
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert!(matches!(
+        next(&mut state),
+        Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
+    ));
+    act(&mut state, Action::Discard(vec![rancor]));
+    priority(&mut state);
+    assert_eq!(state.active_player, P1);
+    assert_eq!(hand_size(&state, P0), 7);
+    assert_eq!(zone(&state, rancor), Zone::Graveyard);
+}
+
+#[test]
+fn walking_ballista_losing_basilisk_gates_bonus_gives_priority_even_without_a_trigger() {
+    let mut state = plains();
+    let gate = put(&mut state, P0, "Basilisk Gate", Zone::Battlefield);
+    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
+    pool(&mut state, P0, &[], 2);
+    cast_ballista(&mut state, ballista, 1);
+    pool(&mut state, P0, &[], 2);
+    activate(&mut state, gate, 0, &[Target::Object(ballista)]);
+    settled(&mut state);
+    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(counters(&state, ballista), 0);
+    assert_eq!(power_toughness(&state, ballista), (1, 1));
+
+    pass_until(&mut state, |s| {
+        s.step == Step::Cleanup || s.active_player == P1
+    });
+    priority(&mut state);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert_eq!(zone(&state, ballista), Zone::Graveyard);
+    assert!(state.stack.is_empty());
+    assert_eq!(state.priority_player, P0);
+    act(&mut state, Action::Pass);
+    priority(&mut state);
+    assert_eq!((state.step, state.priority_player), (Step::Cleanup, P1));
+    act(&mut state, Action::Pass);
+    priority(&mut state);
+    assert_eq!(state.active_player, P1);
+}
+
+#[test]
+fn mutagenic_growth_expiring_on_a_survivor_or_an_old_incarnation_gives_no_priority() {
+    for blink in [false, true] {
+        let mut state = plains();
+        let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+        let growth = put(&mut state, P0, "Mutagenic Growth", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        cast(&mut state, growth, &[Target::Object(elves)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, elves), (3, 3));
+        if blink {
+            let before = state.objects.get(elves).zone_change_count;
+            let ephemerate = put(&mut state, P0, "Ephemerate", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::W], 0);
+            cast(&mut state, ephemerate, &[Target::Object(elves)]);
+            settled(&mut state);
+            assert_ne!(state.objects.get(elves).zone_change_count, before);
+            assert_eq!(power_toughness(&state, elves), (1, 1));
+        } else {
+            // The damage and the toughness bonus disappear together.
+            let shock = put(&mut state, P0, "Shock", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::R], 0);
+            cast(&mut state, shock, &[Target::Object(elves)]);
+            settled(&mut state);
+            assert_eq!(state.objects.get(elves).damage, 2);
+        }
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup || s.active_player == P1
+        });
+        assert_eq!(state.active_player, P1);
+        assert_eq!(zone(&state, elves), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, elves), (1, 1));
+        assert_eq!(state.objects.get(elves).damage, 0);
+        if blink {
+            assert!(!state
+                .engine
+                .event_history
+                .iter()
+                .any(|record| matches!(record, CommittedEvent::OrdinaryCleanupStageV1 { .. })));
+        }
+    }
 }
 
 // ---- Noble Hierarch and Ignoble Hierarch ---------------------------------------------
