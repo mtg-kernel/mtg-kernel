@@ -132,8 +132,14 @@ better for all three rates.
 
 The final process's ordered iteration numbers, Adam steps and checkpoint pins
 must match the durable boundaries. For a cold resume the archive also contains
-iteration 0, which ran in the first process. Its counts and wall time are
-excluded. Only timed samples enter the A-B-B-A comparison.
+iteration 0, which ran in the first process. The driver excludes its counts,
+phase times and wall time. Only timed samples enter the A-B-B-A comparison.
+
+Older cold-resume reports summed receipt phases over both processes. When
+reading retained samples, `compare` and `receipt` recompute cold `receipts.*`
+totals from the verified final-process iterations. A missing checkpoint match
+leaves these totals unavailable. A missing duration in that interval leaves
+that phase unavailable. The driver leaves the stored sample rows unchanged.
 
 A missing or invalid count in any included iteration leaves that rate
 unavailable for the sample. Unverified or mismatched receipts cannot supply

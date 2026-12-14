@@ -339,6 +339,42 @@ class FixtureValidationTest(unittest.TestCase):
             with self.subTest(wall=wall), patch.dict(sample["process"], wall_seconds=wall):
                 self.assertEqual(bench.work_rates(sample), {})
 
+    def test_cold_phase_totals_use_only_the_verified_suffix_even_after_pruning(self):
+        longer = self.root / "three"
+        make_fixture(longer, iterations=3)
+        self.case = bench.read_json(longer / "fixture.json")["cases"][0]
+        sample, tree = self.fake_sample("cold_resume")
+        fields = ("collection_elapsed_seconds", "update_elapsed_seconds",
+                  "update_preparation.preparation_elapsed_seconds")
+        rows = sample["iteration_receipts"]
+        for row, seconds in zip(rows, (100.0, 0.25, 0.5), strict=True):
+            row.update(dict.fromkeys(fields, seconds))
+        metrics = bench.sample_metrics(sample)
+        for field in fields:
+            self.assertEqual(metrics["receipts." + field], 0.75)
+        self.assertEqual(metrics["wall_seconds"], 2)
+        self.assertEqual(metrics["scheduler.iteration_wall_seconds"], 0.02)
+
+        # Emulate stored full-tree totals. A v1 row without a checkpoint
+        # cannot establish the suffix, even if its timings look plausible.
+        sample["metrics"].update({"receipts." + field: 100.75 for field in fields})
+        path = self.root / "samples.jsonl"
+        bench.append_jsonl(path, sample)
+        rows[2]["update_elapsed_seconds"] = None
+        bench.append_jsonl(path, sample)
+        rows[1].pop("checkpoint")
+        bench.append_jsonl(path, sample)
+        before = path.read_bytes()
+        shutil.rmtree(tree)
+        valid, partial, legacy = [s["metrics"] for s in bench.read_samples(self.root)]
+        self.assertEqual(path.read_bytes(), before)
+        for field in fields:
+            self.assertEqual(valid["receipts." + field], 0.75)
+        self.assertNotIn("receipts.update_elapsed_seconds", partial)
+        self.assertEqual(partial["receipts.collection_elapsed_seconds"], 0.75)
+        self.assertFalse(any(k.startswith("receipts.") for k in legacy))
+        self.assertEqual(legacy["wall_seconds"], 2)
+
     def test_unpinned_or_crossed_receipts_supply_no_work(self):
         sample, tree = self.fake_sample()
         prefix = self.case["output_directory"]
@@ -669,6 +705,9 @@ class DriverTest(unittest.TestCase):
         for sample in samples:
             # The first process of a cold resume already completed iteration 0.
             counts = (3, 6, 11) if sample["kind"] == "cold_resume" else (5, 10, 18)
+            start = 1 if sample["kind"] == "cold_resume" else 0
+            self.assertEqual(sample["metrics"]["receipts.checkpoint_io_seconds"], sum(
+                r["checkpoint_io_seconds"] for r in sample["iteration_receipts"][start:]))
             wall = sample["processes"][-1]["wall_seconds"]
             for name, count in zip(rates, counts):
                 self.assertAlmostEqual(sample["metrics"][name] * wall, count, msg=name)
@@ -717,7 +756,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(smoke["samples"]), len(samples))
         for sample, values in zip(samples, smoke["samples"]):
             compact = dict(zip(smoke["sample_columns"], values))
-            for name in rates:
+            for name in (*rates, "receipts.checkpoint_io_seconds"):
                 self.assertEqual(compact[name], bench.compact(sample["metrics"][name]))
         row = dict(zip(smoke["sample_columns"], smoke["samples"][2]))
         self.assertEqual((row["kind"], row["position"]), ("timed", "A1"))

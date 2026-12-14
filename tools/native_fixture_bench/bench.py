@@ -95,6 +95,8 @@ PREPARATION_FIELDS = (
     "opponent_loading_seconds",
     "parallel_replay_seconds",
 )
+RECEIPT_FIELDS = COLLECTION_FIELDS + UPDATE_FIELDS + tuple(
+    f"update_preparation.{field}" for field in PREPARATION_FIELDS)
 # Counts are not timings. In particular, summing a subset of receipts can
 # silently compare different workloads.
 WORK_RATES = {
@@ -1133,6 +1135,24 @@ def work_rates(sample: dict) -> dict:
     return rates
 
 
+def receipt_timings(sample: dict) -> dict:
+    """Sum phases over the process whose wall time the sample reports."""
+    cold = sample.get("kind") == "cold_resume"
+    if cold and (sample.get("ok") is not True or sample.get("complete") is not True):
+        return {}
+    rows = timed_receipts(sample) if cold else sample["iteration_receipts"]
+    metrics = {}
+    for field in RECEIPT_FIELDS:
+        values = [row[field] for row in rows if is_number(row.get(field))]
+        # A cold total needs the entire verified suffix. Keep the historical
+        # available-field convention for single-process comparisons.
+        if cold and (len(values) != len(rows) or not all(0 <= v < math.inf for v in values)):
+            continue
+        if values:
+            metrics[f"receipts.{field}"] = sum(values)
+    return metrics
+
+
 def sample_metrics(sample: dict) -> dict:
     """The compared numbers of one completed sample."""
     metrics = {name: sample["process"][name] for name in
@@ -1147,11 +1167,7 @@ def sample_metrics(sample: dict) -> dict:
             metrics[f"scheduler.{field}"] = sum(values)
     if "scheduler.iteration_wall_seconds" in metrics:
         metrics["outside_iterations_seconds"] = wall - metrics["scheduler.iteration_wall_seconds"]
-    for field in COLLECTION_FIELDS + UPDATE_FIELDS + tuple(
-            f"update_preparation.{f}" for f in PREPARATION_FIELDS):
-        values = [row[field] for row in sample["iteration_receipts"] if is_number(row.get(field))]
-        if values:
-            metrics[f"receipts.{field}"] = sum(values)
+    metrics.update(receipt_timings(sample))
     return metrics
 
 
@@ -1412,7 +1428,7 @@ def finish(out: Path, manifest: dict, samples: list[dict]) -> int:
 
 
 def read_samples(out: Path) -> list[dict]:
-    """Rebuild rates from the retained counts, without reopening pruned run trees."""
+    """Rebuild derived metrics without reopening pruned run trees."""
     samples = [json.loads(line)
                for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
     for sample in samples:
@@ -1422,6 +1438,12 @@ def read_samples(out: Path) -> list[dict]:
         # Earlier v1 samples contain only receipt timings. They remain usable
         # without estimating counts from the plan or from another sample.
         metrics.update(work_rates(sample))
+        if sample.get("kind") == "cold_resume":
+            # Older drivers summed both processes. Never carry such a total
+            # into a receipt if the final process cannot be identified.
+            for field in RECEIPT_FIELDS:
+                metrics.pop(f"receipts.{field}", None)
+            metrics.update(receipt_timings(sample))
     return samples
 
 
