@@ -2448,6 +2448,76 @@ fn seasoned_dungeoneers_protection_ends_with_its_controllers_turn() {
     }
 }
 
+#[test]
+fn seasoned_dungeoneers_protection_ends_before_cleanup_priority() {
+    let mut state = islands();
+    let dungeoneer = put(&mut state, P0, "Seasoned Dungeoneer", Zone::Battlefield);
+    let chaplain = put(&mut state, P0, "Beloved Chaplain", Zone::Battlefield);
+    let bowmasters = put(&mut state, P1, "Orcish Bowmasters", Zone::Hand);
+    let inti = put(&mut state, P0, "Inti, Seneschal of the Sun", Zone::Hand);
+    let discard = put(&mut state, P0, "Island", Zone::Hand);
+    for _ in 0..6 {
+        put(&mut state, P0, "Island", Zone::Hand);
+    }
+
+    // Attack before casting Inti. Exploring the top Island adds a card.
+    pass_until_answered(&mut state, |_, d| {
+        matches!(d, Decision::DeclareAttackers { .. })
+    });
+    act(&mut state, Action::DeclareAttackers(vec![dungeoneer]));
+    pass_until_answered(&mut state, |_, d| {
+        matches!(d, Decision::ChooseTargets { .. })
+    });
+    choose_target(&mut state, Target::Object(dungeoneer));
+    pass_until(&mut state, |s| s.step == Step::Main2);
+    assert_eq!(state.players[1].life, 17);
+    pool(&mut state, P0, &[ManaColor::R], 1);
+    cast(&mut state, inti, &[]);
+    settled(&mut state);
+    assert_eq!(state.players[0].hand.len(), 8);
+
+    let check_bowmasters = |s: &GameState, protected: bool| {
+        let mut probe = s.clone();
+        act(&mut probe, Action::Pass);
+        pool(&mut probe, P1, &[ManaColor::B], 1);
+        cast(&mut probe, bowmasters, &[]);
+        let Some(Decision::ChooseTargets { legal_targets, .. }) = settle(&mut probe) else {
+            panic!("expected a Bowmasters target");
+        };
+        assert!(legal_targets.contains(&Target::Object(inti)));
+        assert!(!legal_targets.contains(&Target::Object(chaplain)));
+        assert_eq!(
+            legal_targets.contains(&Target::Object(dungeoneer)),
+            !protected
+        );
+    };
+    check_bowmasters(&state, true);
+    pass_until(&mut state, |s| {
+        s.engine.pending_discard.is_some() || s.active_player == P1
+    });
+    assert!(matches!(
+        next(&mut state),
+        Decision::Discard { player: P0, count: 1, choices } if choices.contains(&discard)
+    ));
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(
+        state
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .vintage
+            .protected_from_creatures
+            .len(),
+        1
+    );
+    act(&mut state, Action::Discard(vec![discard]));
+    priority(&mut state);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, inti);
+    check_bowmasters(&state, false);
+}
+
 // ---- Batch three: planeswalkers -------------------------------------------
 
 fn loyalty(state: &GameState, planeswalker: ObjectId) -> Option<u32> {

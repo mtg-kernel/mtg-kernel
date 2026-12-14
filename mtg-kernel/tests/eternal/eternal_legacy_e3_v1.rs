@@ -926,6 +926,108 @@ fn veil_of_summer_cast_in_the_opponents_turn_ends_before_its_controllers_turn() 
     }
 }
 
+#[test]
+fn veil_of_summer_expires_before_each_cleanup_priority() {
+    let mut state = islands();
+    let inti = put(
+        &mut state,
+        P0,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let scour = put(&mut state, P1, "Thought Scour", Zone::Hand);
+    let push = put(&mut state, P1, "Fatal Push", Zone::Hand);
+    let counter = put(&mut state, P1, "Counterspell", Zone::Hand);
+    let first = put(&mut state, P0, "Veil of Summer", Zone::Hand);
+    let second = put(&mut state, P0, "Veil of Summer", Zone::Hand);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    let recall = put(&mut state, P0, "Ancestral Recall", Zone::Hand);
+    for _ in 0..5 {
+        put(&mut state, P0, "Island", Zone::Hand);
+    }
+
+    // Probe the actual blue and black target menus without advancing the game.
+    let check_targets = |s: &GameState, protected: bool| {
+        for (spell, color, target, other) in [
+            (scour, ManaColor::U, Target::Player(P0), Target::Player(P1)),
+            (
+                push,
+                ManaColor::B,
+                Target::Object(inti),
+                Target::Object(elves),
+            ),
+        ] {
+            let mut probe = s.clone();
+            act(&mut probe, Action::Pass);
+            pool(&mut probe, P1, &[color], 0);
+            cast(&mut probe, spell, &[]);
+            let Decision::ChooseTargets { legal_targets, .. } = next(&mut probe) else {
+                panic!("expected targets for {spell:?}");
+            };
+            assert!(legal_targets.contains(&other));
+            assert_eq!(legal_targets.contains(&target), !protected, "{target:?}");
+        }
+    };
+
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, first, &[]);
+    settled(&mut state);
+    check_targets(&state, true);
+    let turn = state.turn;
+    for repeat in [false, true] {
+        assert_eq!(state.players[0].hand.len(), 8);
+        pass_until(&mut state, |s| {
+            s.engine.pending_discard.is_some() || s.active_player == P1
+        });
+        let Decision::Discard {
+            player: P0,
+            count: 1,
+            choices,
+        } = next(&mut state)
+        else {
+            panic!("expected one cleanup discard");
+        };
+        assert_eq!((state.turn, state.step), (turn, Step::Cleanup));
+        let eternal = state.eternal_v1.as_ref().unwrap();
+        assert_eq!(eternal.e3.as_ref().unwrap().veils.len(), 1);
+        let island_def = card_id_by_name("Island").unwrap();
+        let island = choices
+            .into_iter()
+            .find(|&card| state.objects.get(card).card_def == island_def)
+            .unwrap();
+        act(&mut state, Action::Discard(vec![island]));
+        priority(&mut state);
+        assert_eq!((state.turn, state.step), (turn, Step::Cleanup));
+        assert_eq!(state.priority_player, P0);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, inti);
+        check_targets(&state, false);
+
+        if !repeat {
+            // The first Veil no longer keeps the Bolt from being countered.
+            pool(&mut state, P0, &[ManaColor::R], 0);
+            cast(&mut state, bolt, &[Target::Player(P1)]);
+            act(&mut state, Action::Pass);
+            pool(&mut state, P1, &[ManaColor::U, ManaColor::U], 0);
+            cast(&mut state, counter, &[Target::Object(bolt)]);
+            settled(&mut state);
+            assert_eq!(state.players[1].life, 20);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+
+            // A fresh Veil still sees the blue spell. Recall forces a repeat.
+            let hand = state.players[0].hand.len();
+            pool(&mut state, P0, &[ManaColor::G, ManaColor::U], 0);
+            cast(&mut state, second, &[]);
+            settled(&mut state);
+            assert_eq!(state.players[0].hand.len(), hand);
+            check_targets(&state, true);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
+}
+
 // ---- Storm ---------------------------------------------------------------------------------------
 
 /// One earlier cast earns one copy. P1 changes the original's target while
