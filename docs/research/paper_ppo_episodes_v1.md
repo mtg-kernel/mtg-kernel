@@ -97,8 +97,20 @@ repeats [tables of 31 and 64 words](https://github.com/WillWroble/mtg-kernel/blo
 from the start of each matrix and bias respectively, with a zero padding
 row for the card embedding. Reconstructing the 33 arrays in
 [payload order](../../python/mtg_kernel_rl/common_model_snapshot_v1.py#L135-L169)
-and independently checking the Python model gave the same SHA-256 over
-4,923,976 bytes, `1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1`.
+gave SHA-256 `1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1`
+over 4,923,976 bytes. This identifies the fixed Rust weights.
+
+The [Python fixed initializer](../../python/mtg_kernel_rl/model.py#L220-L229)
+uses `torch.linspace` for biases. It reproduced the Rust bytes on Windows.
+An [Ubuntu run](https://github.com/mtg-kernel/mtg-kernel/actions/runs/49413635275/job/152111327795)
+gave `19490c30801ec090f575d17209d0ccb7ff10f1a88c8632b37b2214f8cf462304`.
+The [regression](../../python/tests/test_paper_ppo_recovery_v1.py)
+reconstructs both payloads by changing only the 14 hidden bias vectors.
+Rounding the product to float32 before adding the endpoint reproduces the
+Rust digest. Rounding once after the addition changes 28 of 64 entries in
+each vector and reproduces the Ubuntu digest. Both are fixed starts.
+The export checker rejects either digest even for a single learner.
+
 The [trainer-seeded initializer](../../python/mtg_kernel_rl/phase1_fresh_initialization_v1.py#L392-L458)
 is the selected net-8 start for the rerun. It uses Xavier weights and random
 biases. On Python 3.14.3 with CPU PyTorch 2.13 the base-seed-zero control

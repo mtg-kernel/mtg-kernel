@@ -284,26 +284,52 @@ class StreamTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty learner"):
             recovery.initial_parameters_sha256(torch.nn.Module())
 
+    def test_fixed_bias_rounding_reproduces_both_complete_payloads(self):
+        from mtg_kernel_rl.model import KernelPolicyValueNet, ModelConfig
+
+        model = KernelPolicyValueNet(ModelConfig(), configure_runtime=False)
+        self.assertIn(recovery.initial_parameters_sha256(model), study.FIXED_NET8_DIGESTS)
+        biases = [p for p in model.parameters() if p.shape == (64,)]
+        self.assertEqual(len(biases), 14)
+
+        # Specify each rounding in software, independently of torch.linspace.
+        def f32(value):
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+
+        left = f32(-0.05)
+        step = f32(-2 * left / 63)
+
+        def fixed_digest(round_product):
+            # Evaluate from the nearer endpoint. A Python float holds the
+            # product of this float32 step and a small integer exactly.
+            half = [f32(left + round_product(i * step)) for i in range(32)]
+            row = torch.tensor(half + [-x for x in reversed(half)], dtype=torch.float32, device="cpu")
+            with torch.no_grad():
+                for bias in biases:
+                    bias.copy_(row)
+            return recovery.initial_parameters_sha256(model)
+
+        self.assertEqual(fixed_digest(f32), study.FIXED_NET8_SHA)
+        self.assertEqual(fixed_digest(float), study.FIXED_NET8_SINGLE_ROUND_SHA)
+
     def test_runner_fixed_is_distinct_from_repeatable_trainer_starts(self):
         from mtg_kernel_rl.determinism import derive_model_init_seed
         from mtg_kernel_rl.model import (
             INITIALIZER_TRAINER_SEEDED_V1, KernelPolicyValueNet, ModelConfig,
         )
-        from paper_paired_ppo_v1 import FIXED_NET8_SHA
-
-        def parameters(**kwargs):
-            model = KernelPolicyValueNet(ModelConfig(), configure_runtime=False, **kwargs)
-            return recovery.initial_parameters_sha256(model)
 
         def fresh(seed):
-            return parameters(initializer=INITIALIZER_TRAINER_SEEDED_V1,
-                              initializer_seed=derive_model_init_seed(seed))
+            model = KernelPolicyValueNet(ModelConfig(), configure_runtime=False,
+                                         initializer=INITIALIZER_TRAINER_SEEDED_V1,
+                                         initializer_seed=derive_model_init_seed(seed))
+            return recovery.initial_parameters_sha256(model)
 
-        self.assertEqual(parameters(), FIXED_NET8_SHA)
         first = fresh(0)
-        self.assertNotEqual(FIXED_NET8_SHA, first)
+        self.assertNotIn(first, study.FIXED_NET8_DIGESTS)
         self.assertEqual(first, fresh(0))
-        self.assertNotEqual(first, fresh(1))
+        second = fresh(1)
+        self.assertNotIn(second, study.FIXED_NET8_DIGESTS)
+        self.assertNotEqual(first, second)
 
     def test_default_generator_reproduces_the_next_dropout_mask(self):
         with torch.random.fork_rng(devices=[]):

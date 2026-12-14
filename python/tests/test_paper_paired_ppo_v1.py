@@ -348,10 +348,11 @@ class DesignTests(unittest.TestCase):
             study.starting_parameters(runs[:-1])
         with self.assertRaisesRegex(ValueError, "duplicate starting learner"):
             study.starting_parameters(runs[:-1] + [runs[0]])
-        fixed = dict(runs[0], initial_parameters_sha256=study.FIXED_NET8_SHA,
-                     regenerated_parameters_sha256=study.FIXED_NET8_SHA)
-        with self.assertRaisesRegex(ValueError, "fixed net-8 fixture"):
-            study.starting_parameters([fixed] + runs[1:])
+        for digest_value in (study.FIXED_NET8_SHA, study.FIXED_NET8_SINGLE_ROUND_SHA):
+            fixed = dict(runs[0], initial_parameters_sha256=digest_value,
+                         regenerated_parameters_sha256=digest_value)
+            with self.subTest(fixed=digest_value), self.assertRaisesRegex(ValueError, "fixed net-8 fixture"):
+                study.starting_parameters([fixed] + runs[1:])
         for arm in study.ARMS:
             first, second = [r for r in runs if r["arm"] == arm][:2]
             original = second["initial_parameters_sha256"]

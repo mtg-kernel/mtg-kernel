@@ -31,6 +31,10 @@ DEVELOPMENT_DEALS_SHA = "462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f
 # The historical xsources command only seeds the entity learner. Its fixed
 # net-8 fixture is a useful control, never a seed-specific starting learner.
 FIXED_NET8_SHA = "1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1"
+# The Python fixed initializer can round the 64-wide bias interpolation
+# once. Its bytes differ from the Rust table above, but it also ignores the seed.
+FIXED_NET8_SINGLE_ROUND_SHA = "19490c30801ec090f575d17209d0ccb7ff10f1a88c8632b37b2214f8cf462304"
+FIXED_NET8_DIGESTS = (FIXED_NET8_SHA, FIXED_NET8_SINGLE_ROUND_SHA)
 PRIOR_INPUTS = {
     "g115": "88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1",
     "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
@@ -286,7 +290,7 @@ def starting_parameters(rows):
         check_hash(row["initial_parameters_sha256"])
         require(row["regenerated_parameters_sha256"] == row["initial_parameters_sha256"],
                 "loaded parameters differ from regenerated start")
-        require(row["initial_parameters_sha256"] != FIXED_NET8_SHA, "fixed net-8 fixture")
+        require(row["initial_parameters_sha256"] not in FIXED_NET8_DIGESTS, "fixed net-8 fixture")
         starts[key] = row["initial_parameters_sha256"]
     require(len(starts) == len(order), "missing starting learner")
     require(len(set(starts.values())) == len(starts), "reused starting parameters")

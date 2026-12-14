@@ -107,9 +107,10 @@ records `initial_parameters_sha256`. Require the loaded values to match a
 separate regeneration, recorded on the run as `regenerated_parameters_sha256`.
 The six panels must agree on every starting identity. A restart uses
 the same start. The eighteen distinct
-learners must have different parameter digests. The checker rejects the
-historical fixed payload even if it appears only once. These checks catch
-reused weights. The trainer must still verify how each seed produced them.
+learners must have different parameter digests. The checker rejects both the
+[fixed Rust weights and the observed Python rounding variant](paper_ppo_episodes_v1.md#check-the-loaded-learner)
+even if either appears only once. The trainer must still verify how each
+seed produced the loaded weights.
 
 ## Check optimizer randomness
 
