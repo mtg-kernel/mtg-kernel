@@ -138,9 +138,16 @@ class DesignTests(unittest.TestCase):
         s = study.summarize([1]*8 + [-1], 1, True)
         self.assertEqual(s["two_sided_sign_p"], [5, 128])
         self.assertEqual(s["direction"], "support")
+        self.assertTrue(s["meets_scaling_score_condition"])
         self.assertEqual(s["resamples"], 387420489)
         for other in ([-1, -1], [0, 0]):
-            self.assertEqual(study.summarize([1]*7 + other, 1, True)["direction"], "inconclusive")
+            s = study.summarize([1]*7 + other, 1, True)
+            self.assertEqual(s["direction"], "inconclusive")
+            self.assertFalse(s["meets_scaling_score_condition"])
+        for reversal in (-8, -9):
+            s = study.summarize([1]*8 + [reversal], 1944, True)
+            self.assertEqual(s["direction"], "support")
+            self.assertFalse(s["meets_scaling_score_condition"])
 
     def test_exact_signs_ties_and_resampling_by_seed(self):
         s = study.summarize([2]*study.N, 1, True)
@@ -185,6 +192,7 @@ class DesignTests(unittest.TestCase):
         report = study.analyze(data)
         self.assertFalse(report["primary"])
         self.assertNotIn("two_sided_sign_p", report["summary"])
+        self.assertNotIn("meets_scaling_score_condition", report["summary"])
         pair = report["pairs"][0]["selected"]
         self.assertEqual([pair[a]["block"] for a in study.ARMS], [40, 26])
         data["runs"][0]["publications"][39]["elapsed_ms"] += 1
@@ -354,3 +362,28 @@ class DesignTests(unittest.TestCase):
             study.reconcile([dict(p, opponent_sha256=digest("same")) for p in panels])
         with self.assertRaises(ValueError):
             study.reconcile(panels[:-1])
+
+    def test_coincident_budgets_match_by_game_even_when_seat_totals_agree(self):
+        def early_finish(budget, opponent, *, swap=False):
+            data = fixture(budget, opponent)
+            run = data["runs"][0]
+            self.assertEqual(run["arm"], "net8")
+            for pub in run["publications"]:
+                pub["elapsed_ms"] = study.TIME_MS * pub["block"] // study.BLOCKS
+            run["attempts"][0]["elapsed_ms"] = study.TIME_MS
+            run["evaluated_checkpoint"] = run["publications"][-1]["checkpoint"]
+            for game in run["games"]:
+                game["checkpoint_sha256"] = run["evaluated_checkpoint"]
+            # Identical matchup and learner seat, different deal seeds.
+            run["games"][2 if swap else 0]["outcome"] = "win"
+            if budget == "time":
+                run["games"].reverse()
+            return study.analyze(data)
+
+        panels = [early_finish(b, o) for b in ("games", "time") for o in study.OPPONENTS]
+        self.assertEqual(study.reconcile(panels)["status"], "complete")
+        changed = early_finish("time", study.OPPONENTS[-1], swap=True)
+        self.assertEqual(changed["pairs"][0]["matchups"], panels[-1]["pairs"][0]["matchups"])
+        self.assertEqual(changed["summary"], panels[-1]["summary"])
+        with self.assertRaisesRegex(ValueError, "different game outcomes"):
+            study.reconcile([changed, *panels[:-1]])

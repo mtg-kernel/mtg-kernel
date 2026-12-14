@@ -58,6 +58,20 @@ freeze timing and prevent evaluation during training. Digests alone verify
 consistency. Fractions are [numerator, denominator]. Exit 1 means stopped
 or incomplete. Exit 2 means invalid input.
 
+If block 50 is recoverable by four hours, both budgets select the same
+checkpoint for that learner. Check every outcome against the other export
+for that opponent. Each arm's `outcomes_sha256` hashes one byte per game
+in the frozen panel order, with loss 0, draw 1 and win 2. Comparing the
+1,944 entries catches swapped wins and losses even within one seat and
+matchup. Reordering the export has no effect. This is a consistency check.
+The primary store still requires deterministic replay.
+
+In the six-panel output, only the primary summary reports
+`meets_scaling_score_condition`. It requires both eight positive pairs
+and a positive mean. Eight narrow wins and a large enough loss can give
+directional support with a zero or negative mean. A true value still
+requires separate result, split, design and budget reviews before scaling.
+
 ## Check the starting weights
 
 The [historical launcher](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L508-L512)

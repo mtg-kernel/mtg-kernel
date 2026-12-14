@@ -186,6 +186,8 @@ def summarize(deltas, games_per_seed, primary):
         summary["two_sided_sign_p"] = ratio(min(2**k, 2 * tail), 2**k)
         summary["direction"] = ("support" if pos >= THRESHOLD else
                                 "reversed" if neg >= THRESHOLD else "inconclusive")
+        # Eight narrow wins can still be outweighed by one large loss.
+        summary["meets_scaling_score_condition"] = pos >= THRESHOLD and sum(deltas) > 0
     return summary
 
 
@@ -368,6 +370,11 @@ def complete_panel(plan, runs, expected, header):
             total += delta
         observations.append({"training_seed": training_seed, "training_schedule_sha256": training_schedule,
                              "selected": selections,
+                             # One half-point count per case in frozen panel order.
+                             "outcomes_sha256": {
+                                 arm: sha256(bytes(scores[arm][key][1] for key in expected)).hexdigest()
+                                 for arm in ARMS
+                             },
                              "by_arm": {
                                  arm: {
                                      "mean_score": ratio(sum(v for _, v in scores[arm].values()), 2 * len(expected)),
@@ -403,6 +410,16 @@ def reconcile(reports):
     for opp in OPPONENTS:
         pair = [r for r in reports if r["opponent"] == opp]
         require(pair[0]["opponent_sha256"] == pair[1]["opponent_sha256"], "opponent changed")
+        # A fast arm can reach block 50 by four hours. Both exports then
+        # describe the same checkpoint playing the same scheduled games.
+        outcomes = {}
+        for report in pair:
+            for row in report["pairs"]:
+                for arm in ARMS:
+                    checkpoint_id = row["selected"][arm]["checkpoint"]
+                    digest = row["outcomes_sha256"][arm]
+                    require(outcomes.setdefault(checkpoint_id, digest) == digest,
+                            "same checkpoint and opponent produced different game outcomes")
     require(len({r["opponent_sha256"] for r in reports}) == len(OPPONENTS), "opponent identity reused")
     return {"status": "complete", "panels": sorted(reports, key=lambda r: (r["budget"], r["opponent"]))}
 
