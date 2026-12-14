@@ -28,9 +28,104 @@ pub(super) struct WorkerTimingV1 {
     episode_seconds: Vec<(usize, f64)>,
 }
 
-struct CollectorV1 {
-    policy: FrozenPlayPolicyV1,
-    opponent_cache: OpponentCacheV1,
+pub(super) struct CollectorV1 {
+    pub(super) policy: FrozenPlayPolicyV1,
+    pub(super) opponent_cache: OpponentCacheV1,
+}
+
+/// What playing one slot needs besides a worker's own policy and opponent
+/// cache. In-process workers and pooled actors build it from the same collect
+/// command, so a slot plays the same game whichever worker plays it.
+pub(super) struct SlotPlayV1<'a> {
+    pub(super) source: &'a ExpandedModelSourceV1,
+    pub(super) learner: &'a ExpandedSeatBehaviorV1,
+    pub(super) episodes: &'a [ExpandedEpisodeV1],
+    pub(super) max_non_natural_episode_fraction: f32,
+    pub(super) ex1: Option<&'a super::ex1_collect_v1::Ex1CollectOptionsV1>,
+    pub(super) trajectory_format: TrajectoryRecordFormatV1,
+}
+
+/// Plays slot `index` on `collector`: the current-self opponent, the opponent
+/// load and the tolerant collection, as the in-process worker always has.
+/// Every attempt's ledger entries come back on success and on failure.
+pub(super) fn play_slot_v1(
+    collector: &mut CollectorV1,
+    play: &SlotPlayV1<'_>,
+    index: usize,
+) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
+    let episode = &play.episodes[index];
+    // Current-self opponents need a private policy, but not another
+    // disk parse and validation of the same learner checkpoint.
+    if episode.opponent.as_ref() == Some(play.source)
+        && !collector.opponent_cache.contains(play.source)
+    {
+        // A frozen opponent keeps its production sampler even when
+        // it shares the learner's source (for example `initial`
+        // at the first update), exactly as the serial loader does.
+        let policy = collector
+            .policy
+            .fork_for_collection_v3()
+            .map_err(|error| (error, Vec::new()))?
+            .with_legacy_collection_sampler_v1();
+        collector.opponent_cache.insert(LoadedOpponentV1 {
+            policy,
+            behavior: play.learner.clone(),
+        });
+    }
+    let opponent = episode
+        .opponent
+        .as_ref()
+        .map(|opponent| collector.opponent_cache.load(opponent))
+        .transpose()
+        .map_err(|error| (error, Vec::new()))?;
+    collect_episode_tolerant_with_options_v1(
+        &mut collector.policy,
+        play.learner,
+        opponent,
+        episode,
+        index,
+        play.max_non_natural_episode_fraction,
+        play.ex1,
+        play.trajectory_format.omits_opponent_tensors(),
+    )
+}
+
+/// The sealed record a played slot publishes: the encoder-checked uniform
+/// counts are checked against the trajectory's rows, then the record is
+/// serialized in the run's format and sealed in its envelope. These are the
+/// exact bytes the slot's file holds, wherever the slot was played.
+pub(super) fn seal_slot_record_v1(
+    collector: &CollectorV1,
+    trajectory: &ExpandedTrajectoryV1,
+    index: usize,
+    trajectory_format: TrajectoryRecordFormatV1,
+    record_envelope: RecordEnvelopeV1,
+) -> Result<SealedSlotRecordV1, String> {
+    // Encoder-checked uniform collection: the published game's own
+    // counts by chair, which must equal its stored rows by actor.
+    let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
+    if let Some(counts) = &uniform {
+        counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
+    }
+    let name = format!("episode-{index:04}.json");
+    let raw_bytes = if trajectory_format.is_binary() {
+        super::trajectory_container_v1::encode_v1(trajectory, trajectory_format)?
+    } else {
+        serialize_json_v1(&name, trajectory)?
+    };
+    let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
+    Ok(SealedSlotRecordV1 {
+        name,
+        bytes,
+        uniform,
+    })
+}
+
+/// One slot's file name, sealed bytes and encoder-checked uniform counts.
+pub(super) struct SealedSlotRecordV1 {
+    pub(super) name: String,
+    pub(super) bytes: std::sync::Arc<Vec<u8>>,
+    pub(super) uniform: Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>,
 }
 
 /// Bounded dynamic scheduling with no shared model lock and no worker left
@@ -174,6 +269,406 @@ where
     })
 }
 
+/// C4's faults for a pooled batch (E3 design v5 §7.8): a second submission for one slot,
+/// made through the commit path as a peer's frame would arrive, keyed by the episode's seed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum C4FaultV1 {
+    /// C1: a divergent record after the slot's own record committed.
+    ConflictAfter,
+    /// C2: a divergent record before the slot's own record.
+    ConflictBefore,
+    /// C3(a): a FAIL from another holder while the slot's record is pending. A FAIL fails an
+    /// open batch from any holder and generation (§7.3 rule 3).
+    FailBefore,
+    /// C3(b): a FAIL from another holder after the slot's record committed, before the seal.
+    FailAfter,
+}
+
+#[cfg(test)]
+impl C4FaultV1 {
+    pub(super) const ALL: [Self; 4] = [
+        Self::ConflictAfter,
+        Self::ConflictBefore,
+        Self::FailBefore,
+        Self::FailAfter,
+    ];
+
+    fn before_v1(self) -> bool {
+        matches!(self, Self::ConflictBefore | Self::FailBefore)
+    }
+
+    /// Submits the second submission for `own`'s slot; returns the batch failure it caused.
+    fn submit_v1(
+        self,
+        committer: &super::pooled_commit_v1::BatchCommitterV1,
+        own: &super::pooled_ingest_v1::SubmissionV1,
+        bytes: &[u8],
+    ) -> Result<Option<String>, String> {
+        use super::pooled_ingest_v1::{
+            IngestDecisionV1, SubmissionKindV1, SubmissionSourceV1, SubmissionV1,
+        };
+        let (kind, sealed) = match (self, &own.kind) {
+            (Self::ConflictAfter | Self::ConflictBefore, SubmissionKindV1::Record(identity)) => {
+                // One byte changed and the digest recomputed (P6's resend): the last digit, so
+                // the record stays well-formed JSON.
+                let mut divergent = bytes.to_vec();
+                let digit = divergent
+                    .iter()
+                    .rposition(u8::is_ascii_digit)
+                    .ok_or("a record without a digit")?;
+                divergent[digit] = b'0' + (divergent[digit] - b'0' + 1) % 10;
+                let mut identity = identity.clone();
+                identity.payload_sha256 = hex(&Sha256::digest(&divergent));
+                (
+                    SubmissionKindV1::Record(identity),
+                    Some(std::sync::Arc::new(divergent)),
+                )
+            }
+            (Self::FailBefore | Self::FailAfter, _) => (
+                SubmissionKindV1::Fail {
+                    ledger_sha256: hex(&Sha256::digest(b"[]")),
+                    reason: "a second holder's FAIL".into(),
+                },
+                None,
+            ),
+            _ => return Err("a C4 fault follows a record submission".into()),
+        };
+        let second = SubmissionV1 {
+            slot: own.slot,
+            generation: own.generation,
+            source: SubmissionSourceV1::Remote {
+                host: "c4-second-holder".into(),
+            },
+            kind,
+        };
+        let outcome = committer.submit_v1(&second, sealed.as_ref(), None, Vec::new())?;
+        Ok(match outcome.decision {
+            IngestDecisionV1::FailBatch { reason } => Some(reason),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+static C4_FAULTS_FOR_TEST_V1: Mutex<std::collections::BTreeMap<u64, C4FaultV1>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Arms (or, with `None`, disarms) a C4 fault for the episode with `seed`. Tests use their
+/// own seeds, so concurrent tests never see each other's faults.
+#[cfg(test)]
+pub(super) fn set_c4_fault_for_test_v1(seed: u64, fault: Option<C4FaultV1>) {
+    let mut faults = C4_FAULTS_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match fault {
+        Some(kind) => faults.insert(seed, kind),
+        None => faults.remove(&seed),
+    };
+}
+
+#[cfg(test)]
+fn c4_fault_for_test_v1(seed: u64) -> Option<C4FaultV1> {
+    C4_FAULTS_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&seed)
+        .copied()
+}
+
+/// What a pooled worker does with a slot it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlotPurposeV1 {
+    /// Play the slot and submit its record.
+    Play,
+    /// Replay a committed slot and submit the replay for comparison (design v5 §9).
+    CrossCheck,
+    /// Replay a slot a remote FAIL failed, for the failure receipt only (§7.3 rule 3).
+    Diagnostic,
+}
+
+/// What remote play gives the pooled runner (M1b revision 4): the local workers' lease claim, the
+/// stop, the REVOKE of a remote holder a local reissue replaced, and the remote FAILs' diagnostic
+/// replays.
+pub(super) struct PooledRunnerRemoteV1<'a> {
+    pub(super) claim: &'a (dyn Fn() -> super::pooled_ingest_v1::LeaseClaimV1 + Sync),
+    pub(super) stop: &'a (dyn Fn() -> Option<String> + Sync),
+    pub(super) on_reissue: &'a (dyn Fn(usize, &str, u64) + Sync),
+    pub(super) diagnostic: &'a (dyn Fn() -> Option<usize> + Sync),
+}
+
+impl PooledRunnerRemoteV1<'static> {
+    /// No remote play: local workers take any slot, nothing stops them from outside.
+    #[cfg(test)]
+    pub(super) fn local_only_v1() -> Self {
+        Self {
+            claim: &|| super::pooled_ingest_v1::LeaseClaimV1::Local,
+            stop: &|| None,
+            on_reissue: &|_, _, _| {},
+            diagnostic: &|| None,
+        }
+    }
+}
+
+/// The pooled backend's job runner (E3, design v5 §7). Local workers lease the earliest gap
+/// from the batch's slot table and submit through its commit path. When no slot is left to
+/// lease, they replay the committed slots whose cross-check the batch still owes. Results come
+/// back by slot (`None` for a slot this host did not play) with per-worker timings, and a failed
+/// or panicking job cancels new dispatch as in `ordered_parallel_jobs_scheduled_v1`. `stop`
+/// cancels it from outside (a batch failed by a remote frame), and while `may_play` is false the
+/// workers lease no slot and only run cross-checks. `C` is a worker's own context (a
+/// [`CollectorV1`] in collection).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runner's inputs, plus remote play's stop and local-play gate"
+)]
+pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
+    contexts: Vec<C>,
+    job_count: usize,
+    committer: &super::pooled_commit_v1::BatchCommitterV1,
+    lease_term: std::time::Duration,
+    work: F,
+    on_idle: I,
+    remote: &PooledRunnerRemoteV1<'_>,
+) -> Result<(Vec<Option<T>>, Vec<WorkerTimingV1>), String>
+where
+    C: Send,
+    T: Send,
+    F: Fn(&mut C, usize, usize, u64, SlotPurposeV1) -> Result<Option<T>, String> + Sync,
+    I: Fn() + Sync,
+{
+    ensure(
+        !contexts.is_empty() && contexts.len() <= job_count,
+        "invalid parallel job dimensions",
+    )?;
+    let cancelled = AtomicBool::new(false);
+    let claimed_checks: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(contexts.len());
+        let mut failure = None;
+        for (worker, mut context) in contexts.into_iter().enumerate() {
+            let cancelled = &cancelled;
+            let claimed_checks = &claimed_checks;
+            let work = &work;
+            let on_idle = &on_idle;
+            let spawned = thread::Builder::new()
+                .name(format!("expanded-collector-{worker}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    #[cfg(feature = "gpu-exact-v1")]
+                    let _gpu = crate::gpu_exact_v1::service::enter_collector_v1();
+                    let holder = format!("local-{worker}");
+                    let mut results = Vec::new();
+                    let mut busy_seconds = 0.0;
+                    let mut episode_seconds = Vec::new();
+                    let mut idle_called = false;
+                    while !cancelled.load(Ordering::Acquire) {
+                        if let Some(reason) = (remote.stop)() {
+                            // A remote FAIL's diagnostic replay runs before the runner stops; it
+                            // never reverses the failure (§7.3 rule 3).
+                            while let Some(slot) = (remote.diagnostic)() {
+                                let _ = catch_unwind(AssertUnwindSafe(|| {
+                                    work(&mut context, worker, slot, 0, SlotPurposeV1::Diagnostic)
+                                }));
+                            }
+                            cancelled.store(true, Ordering::Release);
+                            return Err(reason);
+                        }
+                        let claim = (remote.claim)();
+                        let lease = committer.with_table_v1(|table| {
+                            table.lease_v1(&holder, Instant::now(), lease_term, claim)
+                        });
+                        let (index, generation, purpose) = match lease {
+                            Some(grant) => {
+                                // Every reissue revokes a remote replaced holder (revision 4
+                                // §4.5).
+                                if let Some((replaced, previous)) = &grant.replaced {
+                                    (remote.on_reissue)(grant.slot, replaced, *previous);
+                                }
+                                (grant.slot, grant.generation, SlotPurposeV1::Play)
+                            }
+                            None => {
+                                if !idle_called {
+                                    on_idle();
+                                    idle_called = true;
+                                }
+                                let (pending, every_slot_committed) =
+                                    committer.with_table_v1(|table| {
+                                        let pending: Vec<usize> = table
+                                            .pending_cross_checks_v1(Instant::now())
+                                            .into_iter()
+                                            .map(|(slot, _)| slot)
+                                            .filter(|slot| table.committed_v1(*slot))
+                                            .collect();
+                                        (pending, table.gap_v1().is_none())
+                                    });
+                                let check = {
+                                    let mut claimed = claimed_checks
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    pending.into_iter().find(|slot| claimed.insert(*slot))
+                                };
+                                match check {
+                                    Some(index) => (index, 0, SlotPurposeV1::CrossCheck),
+                                    None if every_slot_committed => break,
+                                    None => {
+                                        // Slots still in play on other workers.
+                                        thread::sleep(std::time::Duration::from_millis(1));
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        let started = Instant::now();
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            work(&mut context, worker, index, generation, purpose)
+                        }));
+                        let seconds = started.elapsed().as_secs_f64();
+                        busy_seconds += seconds;
+                        episode_seconds.push((index, seconds));
+                        match result {
+                            Ok(Ok(Some(value))) => results.push((index, value)),
+                            Ok(Ok(None)) => {}
+                            Ok(Err(error)) => {
+                                cancelled.store(true, Ordering::Release);
+                                return Err(format!(
+                                    "collector {worker}, episode {index}: {error}"
+                                ));
+                            }
+                            Err(_) => {
+                                cancelled.store(true, Ordering::Release);
+                                return Err(format!(
+                                    "collector {worker}, episode {index}: worker panicked"
+                                ));
+                            }
+                        }
+                    }
+                    let timing = WorkerTimingV1 {
+                        worker,
+                        completed_episodes: results.len(),
+                        busy_seconds,
+                        episode_seconds,
+                    };
+                    Ok((results, timing))
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    cancelled.store(true, Ordering::Release);
+                    failure = Some(format!("could not start collector {worker}: {error}"));
+                    break;
+                }
+            }
+        }
+        let mut ordered: Vec<Option<T>> = (0..job_count).map(|_| None).collect();
+        let mut timings = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok((results, timing))) => {
+                    timings.push(timing);
+                    for (index, value) in results {
+                        if ordered[index].replace(value).is_some() && failure.is_none() {
+                            failure = Some("collector produced a duplicate job index".into());
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(_) => {
+                    cancelled.store(true, Ordering::Release);
+                    failure.get_or_insert_with(|| "collector thread panicked".into());
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok((ordered, timings))
+    })
+}
+
+/// What a collection's workers need, built once per collection and the same way on the learner
+/// host and on a pooled actor (E3 design v5 §4): the learner's policy forked per worker, the
+/// learner, its state digest, its input contract and the verified opponent sources.
+pub(super) struct CollectionSetupV1 {
+    pub(super) learner: ExpandedSeatBehaviorV1,
+    pub(super) state_hash: String,
+    pub(super) input_contract: Option<no_state_digest_v1::InputContractRecordV1>,
+    pub(super) verified_sources: Vec<ExpandedModelSourceV1>,
+    pub(super) contexts: Vec<CollectorV1>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the collection command's setup fields"
+)]
+pub(super) fn collection_setup_v1(
+    source: &ExpandedModelSourceV1,
+    episodes: &[ExpandedEpisodeV1],
+    worker_count: usize,
+    collection_sampler: CollectionSamplerV1,
+    training_math: TrainingMathV1,
+    ex1: Option<&super::ex1_collect_v1::Ex1CollectOptionsV1>,
+    carried: Option<&super::CarriedLearnerV1>,
+    refusal_voids: bool,
+) -> Result<CollectionSetupV1, String> {
+    let (policy, learner, state_hash) = if source.s_learner.is_some() {
+        super::s_learner_v1::collection_learner_v1(source, training_math, collection_sampler)?
+    } else if source.w_learner.is_some() {
+        ensure(
+            ex1.is_none(),
+            "a wide learner refuses EX1 and W5 search collection",
+        )?;
+        super::w_learner_v1::collection_learner_v1(source, training_math, collection_sampler)?
+    } else {
+        let (mut policy, identity, transfer) =
+            super::load_collection_policy_and_identity_v1(source, carried)?;
+        super::bind_collection_training_math_v1(
+            source,
+            transfer.as_ref(),
+            training_math,
+            &mut policy,
+        )?;
+        collection_sampler.apply_to_learner_v1(&mut policy)?;
+        if let Some(context) = &transfer {
+            context.validate_batch(episodes)?;
+        }
+        let state_hash = identity.state_sha256.clone();
+        let learner = ExpandedSeatBehaviorV1 {
+            source: source.clone(),
+            identity,
+        };
+        (policy, learner, state_hash)
+    };
+    let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
+    if refusal_voids {
+        // V4 and its FlatV9 successor emit typed encoder refusals. Learner
+        // and opponent generations are checked per episode by the collector.
+        ensure(
+            policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
+            "encoder_refusal_voids requires the V4 feature generation",
+        )?;
+    }
+    let verified_sources = verify_collection_opponent_sources_v1(episodes)?;
+    let contexts = (0..worker_count)
+        .map(|_| {
+            Ok(CollectorV1 {
+                policy: policy.fork_for_collection_v3()?,
+                opponent_cache: OpponentCacheV1::for_collection(verified_sources.clone())
+                    .with_training_math_v1(training_math),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(CollectionSetupV1 {
+        learner,
+        state_hash,
+        input_contract,
+        verified_sources,
+        contexts,
+    })
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the collection command's fields, plus EX1's hook"
@@ -191,6 +686,7 @@ pub(super) fn collect_parallel_v1(
     encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
     carried: Option<&super::CarriedLearnerV1>,
+    pooled: Option<&super::pooled_stream_v1::PooledConfigV1>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     if collection_sampler.is_encoder_checked_uniform_v1() {
@@ -222,6 +718,29 @@ pub(super) fn collect_parallel_v1(
         "learner-only trajectory format refuses EX1 collection",
     )?;
     validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
+    if pooled.is_some() {
+        // The pooled backend's scope (design v5 §14): no EX1 or W5 search, no refusal voids.
+        ensure(
+            ex1.is_none(),
+            "the pooled backend refuses EX1 and W5 search collection",
+        )?;
+        ensure(
+            encoder_refusal_voids.is_none(),
+            "the pooled backend refuses encoder refusal voids",
+        )?;
+        // M1 keeps sealed JSON (2026-12-01): the receiver's typed bound sizes JSON records
+        // (M1b design revision 14 §4.12).
+        ensure(
+            trajectory_format.is_json(),
+            "the pooled backend decodes JSON trajectory records only",
+        )?;
+    }
+    if pooled.is_some_and(|config| config.remote.is_some()) {
+        ensure(
+            !collection_sampler.is_encoder_checked_uniform_v1(),
+            "pooled actors refuse encoder-checked uniform measurement",
+        )?;
+    }
     let mut ids = BTreeSet::new();
     for episode in &episodes {
         episode.configurations()?;
@@ -231,57 +750,47 @@ pub(super) fn collect_parallel_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    let (policy, learner, state_hash) = if source.s_learner.is_some() {
-        super::s_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
-    } else if source.w_learner.is_some() {
-        ensure(
-            ex1.is_none(),
-            "a wide learner refuses EX1 and W5 search collection",
-        )?;
-        super::w_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
-    } else {
-        let (mut policy, identity, transfer) =
-            super::load_collection_policy_and_identity_v1(&source, carried)?;
-        super::bind_collection_training_math_v1(
-            &source,
-            transfer.as_ref(),
-            training_math,
-            &mut policy,
-        )?;
-        collection_sampler.apply_to_learner_v1(&mut policy)?;
-        if let Some(context) = &transfer {
-            context.validate_batch(&episodes)?;
-        }
-        let state_hash = identity.state_sha256.clone();
-        let learner = ExpandedSeatBehaviorV1 {
-            source: source.clone(),
-            identity,
-        };
-        (policy, learner, state_hash)
-    };
-    let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
-    if encoder_refusal_voids.is_some() {
-        // V4 and its FlatV9 successor emit typed encoder refusals. Learner
-        // and opponent generations are checked per episode by the collector.
-        ensure(
-            policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
-            "encoder_refusal_voids requires the V4 feature generation",
-        )?;
-    }
-    let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
-    let worker_count = workers.min(episodes.len());
-    let contexts = (0..worker_count)
-        .map(|_| {
-            Ok(CollectorV1 {
-                policy: policy.fork_for_collection_v3()?,
-                opponent_cache: OpponentCacheV1::for_collection(verified_sources.clone())
-                    .with_training_math_v1(training_math),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    drop(policy);
+    let CollectionSetupV1 {
+        learner,
+        state_hash,
+        input_contract,
+        verified_sources,
+        contexts,
+    } = collection_setup_v1(
+        &source,
+        &episodes,
+        workers.min(episodes.len()),
+        collection_sampler,
+        training_math,
+        ex1.as_ref(),
+        carried,
+        encoder_refusal_voids.is_some(),
+    )?;
+    let worker_count = contexts.len();
     let initialization_seconds = started.elapsed().as_secs_f64();
-    fs::create_dir(&output_directory).map_err(err)?;
+    // The pooled backend opens the batch with every new directory made durable (§7.5).
+    let committer = match pooled {
+        Some(config) => {
+            let batch = super::pooled_stream_v1::batch_of_collect_dir_v1(&output_directory);
+            let audit =
+                super::pooled_ingest_v1::audit_slot_v1(&config.lineage, batch, episodes.len());
+            Some(std::sync::Arc::new(
+                super::pooled_commit_v1::BatchCommitterV1::open_v1(
+                    batch,
+                    &output_directory,
+                    episodes.len(),
+                    audit,
+                    std::sync::Arc::clone(&config.journal),
+                    std::sync::Arc::clone(&config.run_stop),
+                    max_non_natural_episode_fraction,
+                )?,
+            ))
+        }
+        None => {
+            fs::create_dir(&output_directory).map_err(err)?;
+            None
+        }
+    };
     // Side channel, independent of `ordered_parallel_jobs_v1`'s own success/
     // failure return: a worker extends this the moment it has an attempt's
     // ledger entries, whether or not that worker (or a sibling) ultimately
@@ -331,96 +840,376 @@ pub(super) fn collect_parallel_v1(
         });
     }
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
-    let collection_result = ordered_parallel_jobs_scheduled_v1(
-        contexts,
-        &schedule,
-        |collector, index| {
-            let episode = &episodes[index];
-            eprintln!(
-                "collect parallel episode {}/{} {}",
-                index + 1,
-                episodes.len(),
-                episode.id
-            );
-            // Current-self opponents need a private policy, but not another
-            // disk parse and validation of the same learner checkpoint.
-            if episode.opponent.as_ref() == Some(&source)
-                && !collector.opponent_cache.contains(&source)
-            {
-                // A frozen opponent keeps its production sampler even when
-                // it shares the learner's source (for example `initial`
-                // at the first update), exactly as the serial loader does.
-                collector.opponent_cache.insert(LoadedOpponentV1 {
-                    policy: collector
-                        .policy
-                        .fork_for_collection_v3()?
-                        .with_legacy_collection_sampler_v1(),
-                    behavior: learner.clone(),
-                });
+    let play = SlotPlayV1 {
+        source: &source,
+        learner: &learner,
+        episodes: &episodes,
+        max_non_natural_episode_fraction,
+        ex1: ex1.as_ref(),
+        trajectory_format,
+    };
+    let collection_result = if let Some(committer) = &committer {
+        let config = pooled.expect("a committer has its configuration");
+        let ledger_sha256 = |entries: &[NonNaturalLedgerEntryV1]| {
+            hex(&Sha256::digest(
+                serde_json::to_vec(entries).unwrap_or_default(),
+            ))
+        };
+        // Remote play (M1b): the batch is routable, and every live peer confirmed its behavior.
+        let remote = match &config.remote {
+            Some(remote) => {
+                let command = ExpandedTrainingCommandV1::CollectParallel {
+                    source: source.clone(),
+                    episodes: episodes.clone(),
+                    workers,
+                    max_non_natural_episode_fraction,
+                    collection_sampler,
+                    training_math,
+                    ex1: None,
+                    record_envelope,
+                    trajectory_format,
+                    encoder_refusal_voids: None,
+                    output_directory: output_directory.clone(),
+                };
+                let batch = std::sync::Arc::new(super::pooled_receiver_v1::RemoteBatchV1::new_v1(
+                    std::sync::Arc::clone(committer),
+                    episodes.clone(),
+                    state_hash.clone(),
+                    max_non_natural_episode_fraction,
+                    command,
+                    trajectory_format,
+                    &record_envelope,
+                )?);
+                let admitted = remote.receiver.open_batch_v1(&batch, &remote.peers)?;
+                Some((remote, batch, admitted))
             }
-            let opponent = episode
-                .opponent
+            None => None,
+        };
+        // Any stop of the run, local or remote, stops the local workers (revision 4 §4.1).
+        let stop = || committer.run_stop_v1().reason_v1();
+        let claim = || match &remote {
+            Some((remote, _, admitted)) => remote.receiver.claim_v1(admitted, remote.local_play),
+            None => super::pooled_ingest_v1::LeaseClaimV1::Local,
+        };
+        let on_reissue = |slot: usize, holder: &str, generation: u64| {
+            if let Some((remote, batch, _)) = &remote {
+                remote
+                    .receiver
+                    .revoke_v1(batch, slot as u64, holder, generation);
+            }
+        };
+        let diagnostic = || {
+            remote
                 .as_ref()
-                .map(|opponent| collector.opponent_cache.load(opponent))
-                .transpose()?;
-            let (trajectory, entries, ex1_record) = collect_episode_tolerant_with_options_v1(
-                &mut collector.policy,
-                &learner,
-                opponent,
-                episode,
-                index,
-                max_non_natural_episode_fraction,
-                ex1.as_ref(),
-                trajectory_format.omits_opponent_tensors(),
-            )
-            .map_err(|(collection_error, entries)| {
+                .and_then(|(_, batch, _)| batch.next_diagnostic_v1())
+        };
+        let runner_remote = PooledRunnerRemoteV1 {
+            claim: &claim,
+            stop: &stop,
+            on_reissue: &on_reissue,
+            diagnostic: &diagnostic,
+        };
+        let played = std::thread::scope(|scope| {
+            if let Some((remote, batch, admitted)) = &remote {
+                batch.start_workers_v1();
+                let workers = remote.receiver.settings.workers;
+                // R ordinary workers and two gap workers (M1b design revision 10 §4.10).
+                for gap_worker in std::iter::repeat_n(false, workers).chain([true, true]) {
+                    scope.spawn(move || remote.receiver.verify_loop_v1(batch, gap_worker));
+                }
+                for peer in admitted {
+                    scope.spawn(move || remote.receiver.pump_v1(peer, batch, config.lease_term));
+                }
+            }
+            let played = pooled_parallel_jobs_v1(
+                contexts,
+                episodes.len(),
+                committer,
+                config.lease_term,
+                |collector, worker, index, generation, purpose| {
+                    use super::pooled_ingest_v1::{
+                        IngestDecisionV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
+                        SubmissionV1,
+                    };
+                    let episode = &episodes[index];
+                    eprintln!(
+                        "collect pooled episode {}/{} {}{}",
+                        index + 1,
+                        episodes.len(),
+                        episode.id,
+                        if purpose == SlotPurposeV1::CrossCheck {
+                            " (cross-check)"
+                        } else {
+                            ""
+                        }
+                    );
+                    if purpose == SlotPurposeV1::Diagnostic {
+                        // Evidence only: the replay's outcome goes to the failure receipt.
+                        let outcome = match play_slot_v1(collector, &play, index) {
+                            Ok((trajectory, entries, _)) => match seal_slot_record_v1(
+                                collector,
+                                &trajectory,
+                                index,
+                                trajectory_format,
+                                record_envelope,
+                            ) {
+                                Ok(sealed) => json!({"outcome": "record",
+                                    "payload_sha256": hex(&Sha256::digest(sealed.bytes.as_slice())),
+                                    "attempt": entries.len(), "ledger": entries}),
+                                Err(error) => json!({"outcome": "error", "error": error}),
+                            },
+                            Err((reason, entries)) => {
+                                json!({"outcome": "fail", "reason": reason, "ledger": entries})
+                            }
+                        };
+                        committer.journal_v1(&json!({"kind": "diagnostic_replay",
+                            "batch": committer.batch_v1(), "slot": index, "outcome": outcome}))?;
+                        return Ok(None);
+                    }
+                    let source = match purpose {
+                        SlotPurposeV1::CrossCheck => SubmissionSourceV1::CrossCheck { worker },
+                        _ => SubmissionSourceV1::Local { worker },
+                    };
+                    // A replay never adds to the ledger: the slot's entries arrived with its play.
+                    let record_ledger = |entries: &[NonNaturalLedgerEntryV1]| {
+                        if purpose == SlotPurposeV1::Play {
+                            committer.note_local_play_v1(entries);
+                            ledger
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .extend(entries.iter().cloned());
+                        }
+                    };
+                    let (trajectory, entries, _ex1_record) =
+                        match play_slot_v1(collector, &play, index) {
+                            Ok(played) => played,
+                            Err((collection_error, entries)) => {
+                                record_ledger(&entries);
+                                // The failure is also external evidence; the batch fails as in-process.
+                                let fail = SubmissionV1 {
+                                    slot: index,
+                                    generation,
+                                    source,
+                                    kind: SubmissionKindV1::Fail {
+                                        ledger_sha256: ledger_sha256(&entries),
+                                        reason: collection_error.clone(),
+                                    },
+                                };
+                                let _ = committer.submit_v1(&fail, None, None, entries);
+                                return Err(collection_error);
+                            }
+                        };
+                    record_ledger(&entries);
+                    let SealedSlotRecordV1 { bytes, uniform, .. } = seal_slot_record_v1(
+                        collector,
+                        &trajectory,
+                        index,
+                        trajectory_format,
+                        record_envelope,
+                    )?;
+                    let identity = SlotIdentityV1 {
+                        behavior_sha256: state_hash.clone(),
+                        payload_sha256: hex(&Sha256::digest(bytes.as_slice())),
+                        attempt: entries.len() as u32,
+                        ledger_sha256: ledger_sha256(&entries),
+                    };
+                    let submission = SubmissionV1 {
+                        slot: index,
+                        generation,
+                        source,
+                        kind: SubmissionKindV1::Record(identity),
+                    };
+                    let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
+                    #[cfg(test)]
+                    let fault = (purpose == SlotPurposeV1::Play)
+                        .then(|| c4_fault_for_test_v1(episode.seed))
+                        .flatten();
+                    #[cfg(test)]
+                    let mut fault_failure = match fault {
+                        Some(kind) if kind.before_v1() => {
+                            kind.submit_v1(committer, &submission, &bytes)?
+                        }
+                        _ => None,
+                    };
+                    let outcome =
+                        committer.submit_v1(&submission, Some(&bytes), offered, entries)?;
+                    #[cfg(test)]
+                    if let Some(kind) = fault.filter(|kind| !kind.before_v1()) {
+                        fault_failure = kind.submit_v1(committer, &submission, &bytes)?;
+                    }
+                    #[cfg(test)]
+                    if let Some(reason) = fault_failure {
+                        return Err(reason);
+                    }
+                    match outcome.decision {
+                        IngestDecisionV1::Publish => Ok(Some((
+                            outcome.pin.ok_or("a published slot has its pin")?,
+                            None::<PinnedFileV1>,
+                            uniform,
+                        ))),
+                        IngestDecisionV1::AlreadyCommitted => Ok(None),
+                        // The batch already failed; the worker that failed it reports why.
+                        IngestDecisionV1::EvidenceOnly => Ok(None),
+                        other => Err(format!("slot {index}: {other:?}")),
+                    }
+                },
+                trajectory_parse_ahead_v1::start_helper_v1,
+                &runner_remote,
+            );
+            if let Some((remote, batch, _)) = &remote {
+                remote.receiver.close_batch_v1(batch);
+            }
+            played
+        });
+        // Every slot's pin comes from the commit path; a local play adds its uniform counts.
+        played.and_then(|(local, timings)| {
+            let pins = committer
+                .pins_in_slot_order_v1()
+                .ok_or("a pooled batch ended with a slot missing")?;
+            let outputs = pins
+                .into_iter()
+                .zip(local)
+                .map(|(pin, played)| {
+                    (
+                        pin,
+                        None::<PinnedFileV1>,
+                        played.and_then(|(_, _, uniform)| uniform),
+                    )
+                })
+                .collect();
+            Ok((outputs, timings))
+        })
+    } else {
+        ordered_parallel_jobs_scheduled_v1(
+            contexts,
+            &schedule,
+            |collector, index| {
+                let episode = &episodes[index];
+                eprintln!(
+                    "collect parallel episode {}/{} {}",
+                    index + 1,
+                    episodes.len(),
+                    episode.id
+                );
+                let (trajectory, entries, ex1_record) = play_slot_v1(collector, &play, index)
+                    .map_err(|(collection_error, entries)| {
+                        ledger
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(entries);
+                        collection_error
+                    })?;
                 ledger
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(entries);
-                collection_error
-            })?;
-            ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(entries);
-            // Encoder-checked uniform collection: the published game's own
-            // counts by chair, which must equal its stored rows by actor.
-            let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
-            if let Some(counts) = &uniform {
-                counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
-            }
-            // Publish directly from each private worker. The published bytes,
-            // at most one batch of them, are kept with the trajectory they were
-            // serialized from for validation and the update
-            // (`trajectory_parse_ahead_v1`). A record envelope seals exactly
-            // the serialized bytes (`record_envelope_v1`), and the sealed
-            // bytes are the published and offered ones.
-            let name = format!("episode-{index:04}.json");
-            let raw_bytes = if trajectory_format.is_binary() {
-                super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-            } else {
-                serialize_json_v1(&name, &trajectory)?
-            };
-            let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
-            let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
-            let ex1_pin = ex1_record
-                .map(|record| {
-                    let ex1_name = format!("ex1-{index:04}.json");
-                    let ex1_bytes = std::sync::Arc::new(
-                        record_envelope.seal_owned_v1(serialize_json_v1(&ex1_name, &record)?)?,
-                    );
-                    publish_json_shared_v1(&output_directory, &ex1_name, &ex1_bytes)
-                })
-                .transpose()?;
-            Ok((pin, ex1_pin, uniform))
-        },
-        trajectory_parse_ahead_v1::start_helper_v1,
-    );
-    let mut ledger_entries = ledger
+                // Publish directly from each private worker. The published bytes,
+                // at most one batch of them, are kept with the trajectory they were
+                // serialized from for validation and the update
+                // (`trajectory_parse_ahead_v1`). A record envelope seals exactly
+                // the serialized bytes (`record_envelope_v1`), and the sealed
+                // bytes are the published and offered ones.
+                let SealedSlotRecordV1 {
+                    name,
+                    bytes,
+                    uniform,
+                } = seal_slot_record_v1(
+                    collector,
+                    &trajectory,
+                    index,
+                    trajectory_format,
+                    record_envelope,
+                )?;
+                let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
+                trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                let ex1_pin = ex1_record
+                    .map(|record| {
+                        let ex1_name = format!("ex1-{index:04}.json");
+                        let ex1_bytes = std::sync::Arc::new(
+                            record_envelope
+                                .seal_owned_v1(serialize_json_v1(&ex1_name, &record)?)?,
+                        );
+                        publish_json_shared_v1(&output_directory, &ex1_name, &ex1_bytes)
+                    })
+                    .transpose()?;
+                Ok((pin, ex1_pin, uniform))
+            },
+            trajectory_parse_ahead_v1::start_helper_v1,
+        )
+    };
+    let local_entries = ledger
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The collection receipt, given the outputs and the ledger's pin (both backends).
+    let receipt = |outputs: Vec<(
+        PinnedFileV1,
+        Option<PinnedFileV1>,
+        Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>,
+    )>,
+                   worker_timings: Vec<WorkerTimingV1>,
+                   ledger_pin: Option<PinnedFileV1>|
+     -> Result<Value, String> {
+        let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
+        let mut uniform_outputs = Vec::with_capacity(outputs.len());
+        let outputs: Vec<PinnedFileV1> = outputs
+            .into_iter()
+            .map(|(pin, ex1_pin, uniform)| {
+                ex1_outputs.push(ex1_pin);
+                uniform_outputs.push(uniform);
+                pin
+            })
+            .collect();
+        let mut result = json!({
+            "schema":"mtg-kernel-expanded-deck-collection/v1",
+            "complete":true,
+            "source":source,
+            "behavior_state_sha256":state_hash,
+            "trajectories":outputs,
+            "collection_backend":"native-cpu-parallel-episodes-v1",
+            "collection_workers_requested":workers,
+            "collection_workers_started":worker_count,
+            "collection_initialization_seconds":initialization_seconds,
+            "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
+            "collection_worker_timings":worker_timings,
+        });
+        collection_sampler.record_v1(&mut result);
+        if collection_sampler.is_encoder_checked_uniform_v1() {
+            result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
+        }
+        training_math.record_v1(&mut result);
+        if let Some(record) = &input_contract {
+            result["input_contract"] = json!(record);
+        }
+        if let Some(pin) = ledger_pin {
+            result["non_natural_ledger"] = json!(pin);
+        }
+        if let Some(options) = &ex1 {
+            let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
+            result["ex1"] = json!({"options":options,"episodes":episodes});
+        }
+        Ok(result)
+    };
+    if let (Some(committer), Some(config)) = (committer, pooled) {
+        // Pooled (M1b revision 4 §4.8): the batch's ledger is published by exactly one of the
+        // committer's two transitions. A failure goes through the failure transition (frozen
+        // ledger, then the stop); success through the seal transition (ledger, fraction cap,
+        // `collection.json`, seal), after which the batch waits for its commit gate (§7.3).
+        let (outputs, worker_timings) = match collection_result {
+            Ok(done) => done,
+            Err(error) => {
+                committer.fail_with_v1(&error)?;
+                return Err(error);
+            }
+        };
+        let result = committer.seal_with_v1(|ledger_pin| {
+            let result = receipt(outputs, worker_timings, ledger_pin)?;
+            publish_json(&output_directory, "collection.json", &result)?;
+            Ok(result)
+        })?;
+        config.hold_sealed_v1(committer);
+        return Ok(result);
+    }
+    let mut ledger_entries = local_entries;
     ledger_entries.sort_by_key(|entry| (entry.slot, entry.attempt));
     let failed_slots: BTreeSet<usize> = ledger_entries.iter().map(|entry| entry.slot).collect();
     let failed_fraction = failed_slots.len() as f32 / episodes.len() as f32;
@@ -438,16 +1227,6 @@ pub(super) fn collect_parallel_v1(
         None
     };
     let (outputs, worker_timings) = collection_result?;
-    let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
-    let mut uniform_outputs = Vec::with_capacity(outputs.len());
-    let outputs: Vec<PinnedFileV1> = outputs
-        .into_iter()
-        .map(|(pin, ex1_pin, uniform)| {
-            ex1_outputs.push(ex1_pin);
-            uniform_outputs.push(uniform);
-            pin
-        })
-        .collect();
     if max_non_natural_episode_fraction > 0.0 {
         ensure(
             failed_fraction <= max_non_natural_episode_fraction,
@@ -457,34 +1236,7 @@ pub(super) fn collect_parallel_v1(
             ),
         )?;
     }
-    let mut result = json!({
-        "schema":"mtg-kernel-expanded-deck-collection/v1",
-        "complete":true,
-        "source":source,
-        "behavior_state_sha256":state_hash,
-        "trajectories":outputs,
-        "collection_backend":"native-cpu-parallel-episodes-v1",
-        "collection_workers_requested":workers,
-        "collection_workers_started":worker_count,
-        "collection_initialization_seconds":initialization_seconds,
-        "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
-        "collection_worker_timings":worker_timings,
-    });
-    collection_sampler.record_v1(&mut result);
-    if collection_sampler.is_encoder_checked_uniform_v1() {
-        result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
-    }
-    training_math.record_v1(&mut result);
-    if let Some(record) = &input_contract {
-        result["input_contract"] = json!(record);
-    }
-    if let Some(pin) = non_natural_ledger_pin {
-        result["non_natural_ledger"] = json!(pin);
-    }
-    if let Some(options) = &ex1 {
-        let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
-        result["ex1"] = json!({"options":options,"episodes":episodes});
-    }
+    let result = receipt(outputs, worker_timings, non_natural_ledger_pin)?;
     publish_json(&output_directory, "collection.json", &result)?;
     Ok(result)
 }
@@ -802,6 +1554,9 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pooled_test_support_v1::{
+        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1, test_receiver_with_v1,
+    };
     use super::*;
     use std::sync::{Arc, Barrier};
 
@@ -1006,6 +1761,468 @@ mod tests {
         .unwrap();
         let pins = serde_json::from_value(result["trajectories"].clone()).unwrap();
         (root, pins)
+    }
+
+    /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): every open-batch failure
+    /// follows the in-process tolerance rules. Two workers lease slots 0 and 1 first, so slot 1,
+    /// which ends non-natural once at tolerance on and is retried, is always played before slot 2,
+    /// which carries the failure; every worker finishes its slot before the tail publishes, so
+    /// the ledger known at the failure is fixed.
+    /// - **On:** C1, C2, C3(a), C3(b), a retry-exhausted slot and the fraction cap at seal each
+    ///   publish `non-natural.json`, sorted by (slot, attempt), before the error. The cases with
+    ///   an in-process counterpart give its error and its ledger byte for byte, and an admitted
+    ///   batch gives the in-process store.
+    /// - **Off:** C1, C2, C3(a), C3(b) and a first attempt that ends non-natural fail with no
+    ///   ledger. That dispatch stops is the runner's own test,
+    ///   `a_failed_slot_stops_new_leases_in_the_pooled_runner`.
+    #[test]
+    fn c4_pooled_open_batch_failures_follow_the_in_process_tolerance_rules() {
+        use super::super::pooled_journal_v1::read_journal_v1;
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1("pooled-c4", 6, 2_026_120_200);
+        let retried = episodes[1].seed;
+        let failing = episodes[2].clone();
+        let exhausted = [
+            failing.seed,
+            derived_retry_seed_v1(&failing.id, failing.seed, 1),
+            derived_retry_seed_v1(&failing.id, failing.seed, 2),
+        ];
+        let run = |dir: &str, tolerance: f32, pooled: bool| {
+            let (config, journal) =
+                pooled_test_config_v1(&root.join(format!("{dir}.{pooled}.journal")), "pooled-c4");
+            let result = collect_parallel_v1(
+                source.clone(),
+                episodes.clone(),
+                2,
+                tolerance,
+                CollectionSamplerV1::Legacy,
+                TrainingMathV1::PlatformLibm,
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                root.join(dir),
+                None,
+                pooled.then_some(&config),
+            );
+            (result, config, journal)
+        };
+        let both = |label: &str, tolerance: f32| {
+            [("in-process", false), ("pooled", true)]
+                .map(|(backend, pooled)| run(&format!("{label}-{backend}"), tolerance, pooled).0)
+        };
+        let with_fault = |suffix: &str, tolerance: f32| {
+            C4FaultV1::ALL.map(|kind| {
+                set_c4_fault_for_test_v1(failing.seed, Some(kind));
+                let dir = format!("{kind:?}-{suffix}");
+                let (result, _, journal) = run(&dir, tolerance, true);
+                set_c4_fault_for_test_v1(failing.seed, None);
+                (kind, dir, result, journal)
+            })
+        };
+        set_force_non_natural_seeds_for_test_v1([retried]);
+        let (admitted_in_process, ..) = run("collect", 0.5, false);
+        let moved = fs::rename(root.join("collect"), root.join("collect-in-process"));
+        let (admitted_pooled, admitted_config, _) = run("collect", 0.5, true);
+        let capped = both("capped", 0.1);
+        set_force_non_natural_seeds_for_test_v1(exhausted);
+        let retry_exhausted = both("exhausted", 0.5);
+        clear_force_non_natural_seeds_for_test_v1(exhausted);
+        let faulted_on = with_fault("on", 0.5);
+        let first_attempt_off = both("off", 0.0);
+        clear_force_non_natural_seeds_for_test_v1([retried]);
+        let faulted_off = with_fault("off", 0.0);
+
+        let dir = |name: &str| root.join(name);
+        let ledger = |name: &str| fs::read(dir(name).join("non-natural.json")).ok();
+        let entries = |name: &str| -> Vec<(u64, u64)> {
+            let document: Value = serde_json::from_slice(&ledger(name).unwrap()).unwrap();
+            document["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["slot"].as_u64().unwrap(),
+                        entry["attempt"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        // Which worker played the failing slot is scheduling, not identity.
+        let cause = |error: String| match error.strip_prefix("collector ") {
+            Some(rest) => rest
+                .split_once(", ")
+                .map_or(error.clone(), |(_, tail)| tail.into()),
+            None => error,
+        };
+        // Admitted: the pooled store is the in-process one, sealed and committed by the gate.
+        moved.unwrap();
+        admitted_in_process.unwrap();
+        assert!(admitted_pooled.unwrap()["non_natural_ledger"].is_object());
+        let comparison = compare_stores_v1(
+            &StoreV1 {
+                directory: dir("collect-in-process"),
+                provenance: None,
+            },
+            &StoreV1 {
+                directory: dir("collect"),
+                provenance: None,
+            },
+            &dir("collect"),
+        )
+        .unwrap();
+        assert!(comparison.passed(), "{:?}", comparison.differences);
+        admitted_config.publish_complete_v1(0, || Ok(())).unwrap();
+        // The fraction cap at seal and a retry-exhausted slot: the in-process error and ledger.
+        for (label, [in_process, pooled], expected) in [
+            ("capped", capped, vec![(1, 1)]),
+            (
+                "exhausted",
+                retry_exhausted,
+                vec![(1, 1), (2, 1), (2, 2), (2, 3)],
+            ),
+        ] {
+            let error = cause(pooled.unwrap_err());
+            assert_eq!(cause(in_process.unwrap_err()), error, "{label}");
+            let name = format!("{label}-pooled");
+            assert_eq!(
+                ledger(&format!("{label}-in-process")),
+                ledger(&name),
+                "{label}"
+            );
+            assert_eq!(entries(&name), expected, "{label}");
+            assert!(!dir(&name).join("collection.json").exists(), "{label}");
+        }
+        // A first attempt that ends non-natural, at tolerance off: the in-process error at once.
+        let [in_process, pooled] = first_attempt_off;
+        assert_eq!(cause(in_process.unwrap_err()), cause(pooled.unwrap_err()));
+        for name in ["off-in-process", "off-pooled"] {
+            assert!(ledger(name).is_none(), "{name}: no ledger at tolerance off");
+            assert!(!dir(name).join("collection.json").exists(), "{name}");
+        }
+        // C1, C2, C3(a) and C3(b): the ledger by tolerance, the failure receipt and the first
+        // identity standing.
+        let correct = fs::read(dir("collect").join("episode-0002.json")).unwrap();
+        let on_ledger = ledger("capped-in-process");
+        assert!(on_ledger.is_some());
+        for (expected_ledger, runs) in [(on_ledger, faulted_on), (None, faulted_off)] {
+            for (kind, name, result, journal) in runs {
+                let error = result.unwrap_err();
+                let expected_cause = match kind {
+                    C4FaultV1::ConflictAfter | C4FaultV1::ConflictBefore => {
+                        "conflicting identities"
+                    }
+                    C4FaultV1::FailBefore | C4FaultV1::FailAfter => "FAIL from generation",
+                };
+                assert!(error.contains(expected_cause), "{name}: {error}");
+                assert_eq!(
+                    ledger(&name),
+                    expected_ledger,
+                    "{name}: the ledger by tolerance"
+                );
+                let slot_two = fs::read(dir(&name).join("episode-0002.json")).ok();
+                match kind {
+                    C4FaultV1::ConflictAfter | C4FaultV1::FailAfter => {
+                        assert_eq!(slot_two.as_ref(), Some(&correct), "{name}")
+                    }
+                    C4FaultV1::ConflictBefore => assert!(
+                        slot_two.is_some_and(|bytes| bytes != correct),
+                        "{name}: the first identity stands"
+                    ),
+                    C4FaultV1::FailBefore => assert!(
+                        slot_two.is_none(),
+                        "{name}: a record after the FAIL is evidence only"
+                    ),
+                }
+                assert!(!dir(&name).join("collection.json").exists(), "{name}");
+                let (records, _) = read_journal_v1(&journal).unwrap();
+                assert!(
+                    records
+                        .iter()
+                        .any(|r| r["kind"] == "batch_failed" && r["slot"] == 2),
+                    "{name}: the failure receipt"
+                );
+            }
+        }
+    }
+
+    /// C4's "new dispatch stops", at the pooled runner (E3 design v5 §7.8): once a slot fails, no
+    /// worker leases another. Two workers and eight slots of 30 ms each; slot 2 fails at once, so
+    /// only a slot leased before the failure (slot 3 at most) can still be played.
+    #[test]
+    fn a_failed_slot_stops_new_leases_in_the_pooled_runner() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("pooled-runner-dispatch");
+        let (config, _) = pooled_test_config_v1(&root.join("journal"), "pooled-runner-dispatch");
+        let committer = super::super::pooled_commit_v1::BatchCommitterV1::open_v1(
+            0,
+            &root.join("collect"),
+            8,
+            7,
+            std::sync::Arc::clone(&config.journal),
+            std::sync::Arc::clone(&config.run_stop),
+            0.0,
+        )
+        .unwrap();
+        let played = Mutex::new(Vec::new());
+        let result = pooled_parallel_jobs_v1(
+            vec![(), ()],
+            8,
+            &committer,
+            std::time::Duration::from_secs(600),
+            |_context: &mut (),
+             _worker: usize,
+             index: usize,
+             _generation: u64,
+             _purpose: SlotPurposeV1| {
+                played.lock().unwrap().push(index);
+                if index == 2 {
+                    return Err("slot 2 failed".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok(None::<()>)
+            },
+            || {},
+            &PooledRunnerRemoteV1::local_only_v1(),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("episode 2: slot 2 failed"), "{error}");
+        let played = played.into_inner().unwrap();
+        assert!(played.contains(&2));
+        assert!(played.iter().all(|&index| index <= 3), "{played:?}");
+    }
+
+    /// The pooled backend at 0% remote share (E3 design v5 §5.2, the M1a exit): the same
+    /// collection through the pooled runner, at the same logical root, publishes byte-identical
+    /// trajectories and a collection receipt equal to the in-process run's in every deterministic
+    /// member, with every pin resolving, and journals one identity per slot outside the store.
+    #[test]
+    fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share() {
+        pooled_zero_remote_exit_v1("pooled-zero-remote", 5, 2_026_120_100, 2);
+    }
+
+    /// The M1a exit once at B120 (build plan §4), on x86: the desktop, or a CI-built binary on a
+    /// node under its rules.
+    #[test]
+    #[ignore = "root-owned qualification: 240 native games, the M1a exit at B120 on x86"]
+    fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share_b120() {
+        pooled_zero_remote_exit_v1("pooled-zero-remote-b120", 120, 2_026_120_300, 4);
+    }
+
+    fn pooled_zero_remote_exit_v1(label: &str, count: u64, seed_base: u64, workers: usize) {
+        use super::super::pooled_journal_v1::read_journal_v1;
+        use super::super::pooled_stream_v1::PooledConfigV1;
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1(label, count, seed_base);
+        let collect = root.join("collect");
+        let run = |pooled: Option<&PooledConfigV1>| {
+            collect_parallel_v1(
+                source.clone(),
+                episodes.clone(),
+                workers,
+                0.0,
+                CollectionSamplerV1::Legacy,
+                TrainingMathV1::PlatformLibm,
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                collect.clone(),
+                None,
+                pooled,
+            )
+            .unwrap()
+        };
+        run(None);
+        let reference = root.join("collect-in-process");
+        fs::rename(&collect, &reference).unwrap();
+        let (config, journal_path) = pooled_test_config_v1(&root.join("journal"), label);
+        run(Some(&config));
+        let comparison = compare_stores_v1(
+            &StoreV1 {
+                directory: reference,
+                provenance: None,
+            },
+            &StoreV1 {
+                directory: collect.clone(),
+                provenance: None,
+            },
+            &collect,
+        )
+        .unwrap();
+        assert!(comparison.passed(), "{:?}", comparison.differences);
+        let count = count as usize;
+        assert!(
+            comparison.files_compared > count,
+            "every episode and the collection receipt"
+        );
+        assert!(
+            comparison.pins_resolved >= 2 * count,
+            "every trajectory pin, in both stores"
+        );
+        // Sealed as its receipt was published; the commit gate commits it once (§7.3).
+        let mut written = false;
+        config
+            .publish_complete_v1(0, || {
+                written = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(written);
+        assert!(
+            config.publish_complete_v1(0, || Ok(())).is_err(),
+            "a batch commits once"
+        );
+        let (records, torn) = read_journal_v1(&journal_path).unwrap();
+        assert!(!torn);
+        let identities = records.iter().filter(|r| r["kind"] == "identity").count();
+        assert_eq!(
+            identities, count,
+            "one identity per slot; the audit replay matched and wrote none"
+        );
+        let phases: Vec<&str> = records
+            .iter()
+            .filter_map(|r| r["kind"].as_str())
+            .filter(|kind| kind.starts_with("batch_"))
+            .collect();
+        assert_eq!(phases, ["batch_open", "batch_sealed", "batch_committed"]);
+    }
+
+    /// The M1b exit on loopback (E3 design v5 §5.2): with an actor in this process over pipes,
+    /// the pooled store at 50% and at 100% remote share equals the in-process store at the same
+    /// logical root, and the journal shows which slots the actor played.
+    #[test]
+    fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection() {
+        pooled_loopback_exit_v1("pooled-loopback", 6, 2_026_120_400, 2, 2);
+    }
+
+    /// The M1b process run at B120 (M1b design §6), on x86: the same exit over 120 slots, 360
+    /// native games in all (the in-process reference, half and all), in one test process.
+    #[test]
+    #[ignore = "root-owned qualification: 360 native games, the M1b loopback exit at B120 on x86"]
+    fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection_b120() {
+        pooled_loopback_exit_v1("pooled-loopback-b120", 120, 2_026_120_500, 4, 4);
+    }
+
+    fn pooled_loopback_exit_v1(
+        label: &str,
+        count: u64,
+        seed_base: u64,
+        workers: usize,
+        actor_workers: usize,
+    ) {
+        use super::super::pooled_journal_v1::read_journal_v1;
+        use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
+        use super::super::pooled_stream_v1::{PooledConfigV1, RemotePlayV1};
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1(label, count, seed_base);
+        let started = std::time::Instant::now();
+        let run = |config: Option<&PooledConfigV1>| {
+            collect_parallel_v1(
+                source.clone(),
+                episodes.clone(),
+                workers,
+                0.0,
+                CollectionSamplerV1::Legacy,
+                TrainingMathV1::PlatformLibm,
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                root.join("collect"),
+                None,
+                config,
+            )
+        };
+        run(None).unwrap();
+        eprintln!(
+            "{label}: the in-process reference took {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        fs::rename(root.join("collect"), root.join("collect-in-process")).unwrap();
+        for (share, local_play) in [("half", true), ("all", false)] {
+            let share_started = std::time::Instant::now();
+            let (config, journal) =
+                pooled_test_config_v1(&root.join(format!("{share}.journal")), label);
+            // The measured shares (M1b design §6): at half, slot affinity gives the actor exactly
+            // the odd slots and the local workers the even ones; at all, local play is off.
+            let receiver = test_receiver_with_v1(
+                &config,
+                &root.join(format!("{share}.journal")),
+                ReceiverSettingsV1 {
+                    version_wait_ms: 10_000,
+                    ..ReceiverSettingsV1::default()
+                },
+                ReceiverHooksV1 {
+                    slot_affinity: local_play.then_some((2, 1)),
+                    ..ReceiverHooksV1::default()
+                },
+            );
+            let peer = loopback_peer_v1(&receiver, share, actor_workers);
+            let config = config.with_remote_v1(RemotePlayV1 {
+                receiver,
+                peers: vec![std::sync::Arc::clone(&peer)],
+                local_play,
+            });
+            let result = run(Some(&config));
+            peer.close_v1(std::time::Duration::from_secs(5));
+            result.unwrap();
+            eprintln!(
+                "{label} {share}: the pooled collection took {:.1} s",
+                share_started.elapsed().as_secs_f64()
+            );
+            let comparison = compare_stores_v1(
+                &StoreV1 {
+                    directory: root.join("collect-in-process"),
+                    provenance: None,
+                },
+                &StoreV1 {
+                    directory: root.join("collect"),
+                    provenance: None,
+                },
+                &root.join("collect"),
+            )
+            .unwrap();
+            assert!(
+                comparison.passed(),
+                "{label} {share}: {:?}",
+                comparison.differences
+            );
+            let (records, torn) = read_journal_v1(&journal).unwrap();
+            assert!(!torn);
+            let remote = records
+                .iter()
+                .filter(|r| {
+                    r["kind"] == "identity"
+                        && r["source"]
+                            .as_str()
+                            .is_some_and(|source| source.starts_with("Remote"))
+                })
+                .count();
+            let count = count as usize;
+            eprintln!("{label} {share}: {remote} of {count} slots played by the actor");
+            if local_play {
+                assert_eq!(
+                    remote,
+                    count / 2,
+                    "{share}: exactly the actor's affinity slots"
+                );
+            } else {
+                assert_eq!(remote, count, "{share}: every slot is the actor's");
+            }
+            // The commit gate writes a real marker, which the gate then holds to.
+            config
+                .publish_complete_v1(0, || {
+                    publish_json(
+                        &root.join("collect"),
+                        "complete.json",
+                        &json!({"complete": true}),
+                    )
+                })
+                .unwrap();
+            assert!(root.join("collect/complete.json").exists());
+            fs::rename(root.join("collect"), root.join(format!("collect-{share}"))).unwrap();
+        }
     }
 
     /// Parse-ahead end to end: every trajectory a parallel collection

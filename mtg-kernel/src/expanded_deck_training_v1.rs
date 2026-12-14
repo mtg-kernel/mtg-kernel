@@ -163,6 +163,45 @@ pub mod portable_chain_v1;
 pub mod record_envelope_v1;
 pub mod trajectory_container_v1;
 pub use trajectory_container_v1::TrajectoryRecordFormatV1;
+#[cfg(test)]
+mod e3_codec_qualification_tests;
+mod pooled_actor_v1;
+mod pooled_carrier_v1;
+mod pooled_commit_v1;
+#[cfg(test)]
+mod pooled_exit_tests_v1;
+#[cfg(test)]
+mod pooled_fault_tests_v1;
+#[cfg(test)]
+mod pooled_frame_relay_v1;
+mod pooled_frames_v1;
+#[cfg(test)]
+mod pooled_gap_exit_tests_v1;
+mod pooled_ingest_v1;
+mod pooled_journal_v1;
+pub(crate) mod pooled_receiver_v1;
+pub(crate) mod pooled_stream_v1;
+#[cfg(test)]
+pub(crate) mod pooled_test_support_v1;
+mod pooled_typed_bound_v1;
+
+/// Selects the pooled collection backend for this process (E3, design v5 §4): a process
+/// option, never a run-config member, so `run.json` and every command keep their bytes. The
+/// launch receipt goes to the external journal named by the transport file.
+pub fn configure_pooled_stream_v1(transport: &Path, run_output_root: &Path) -> Result<(), String> {
+    let build = json!({
+        "git_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+        "tracked_tree_sha256": env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
+        "crate_version": env!("CARGO_PKG_VERSION"),
+    });
+    pooled_stream_v1::configure_v1(transport, run_output_root, build)
+}
+
+/// Runs this executable as a pooled actor (E3, design v5 §4) with `workers` workers: frames on
+/// stdin and stdout until the learner says BYE or closes the stream. Diagnostics go to stderr.
+pub fn run_pooled_actor_v1(workers: usize) -> Result<(), String> {
+    pooled_actor_v1::run_actor_v1(&mut std::io::stdin(), &mut std::io::stdout(), workers)
+}
 mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
@@ -6303,6 +6342,7 @@ fn execute_command_v1(
             encoder_refusal_voids,
             output_directory,
             carried_collect,
+            pooled_stream_v1::configured_v1(),
         )
         .map(|value| (value, None)),
         ExpandedTrainingCommandV1::Collect {
