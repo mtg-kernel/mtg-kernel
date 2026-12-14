@@ -12,9 +12,26 @@ pub(crate) struct StagedHandCastV1 {
 }
 
 impl FastActorSessionV1 {
-    // The driver has exclusive access to the session from reset. In
-    // particular no edited/redeterminized state can reuse the binding that
-    // advance validated. Apply the *issued* candidate on a disposable copy.
+    // Neither ordinary recorder has a row for an extra payment answer.
+    // A session clone also intentionally drops any armed trace receipt.
+    pub(crate) fn check_hand_recording_v1(&self) -> Result<(), String> {
+        #[cfg(feature = "gameplay-decision-trace-v1")]
+        if self
+            .trace_pending
+            .0
+            .lock()
+            .map_err(|_| "trace unavailable")?
+            .is_some()
+        {
+            return Err("manual payment cannot consume an armed gameplay trace".into());
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        if crate::flat_policy_v6::recorder_v1::recording_v1() {
+            return Err("manual payment does not support the FlatV9 recorder".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn stage_hand_cast_v1(
         &self,
         selected: u32,
@@ -41,9 +58,6 @@ impl FastActorSessionV1 {
             _ => return Ok(None),
         };
         if self.terminal.is_some()
-            || current.environment_revision != self.environment_revision
-            || current.bound_policy_step_count != self.policy_step_count
-            || current.bound_physical_decision_count != self.physical_decision_count
             || current.substep_index != 0
             || current.substep_count != 1
             || self.pauper_london_pending_v1()
@@ -55,34 +69,27 @@ impl FastActorSessionV1 {
 
         // Reserve both policy answers before offering a menu. The cast
         // remains a single physical decision and advances the revision once.
-        let revision = self
-            .environment_revision
-            .checked_add(1)
-            .ok_or("revision exhausted")?;
+        self.check_hand_recording_v1()?;
+        self.validate_step_contract_v1()
+            .map_err(|e| e.to_string())?;
         let steps = self
             .policy_step_count
             .checked_add(2)
             .filter(|n| *n <= self.max_policy_steps)
             .ok_or("manual cast needs two policy steps")?;
-        let physical = self
-            .physical_decision_count
-            .checked_add(1)
-            .filter(|n| *n <= self.max_physical_decisions)
-            .ok_or("physical decision limit reached")?;
+        if self.physical_decision_count >= self.max_physical_decisions {
+            return Err("physical decision limit reached".into());
+        }
 
         let mut actor = Box::new(self.clone());
-        let issued = actor.current.take().ok_or("missing cast decision")?;
-        let proof = FastActorCurrentCandidateProofV1::from_current(
-            &actor.surface,
-            &issued,
-            selected as usize,
-            revision,
-        )
-        .ok_or("missing cast candidate")?;
         actor
-            .surface
-            .apply_fast_actor_current_candidate_in_place(&mut actor.state, proof)
-            .map_err(|_| "could not stage the issued hand cast")?;
+            .apply_prechecked_action_v1(
+                self.episode_id,
+                self.policy_step_count,
+                selected,
+                FastActorApplyPathV1::InPlace,
+            )
+            .map_err(|e| e.to_string())?;
         let pending = actor
             .state
             .engine
@@ -96,11 +103,7 @@ impl FastActorSessionV1 {
         if choices.is_empty() {
             return Err("no supported way to pay for the selected cast".into());
         }
-        actor.flat_action_cache_spare = issued.flat_action_cache;
-        actor.flat_action_cache_spare_v2 = issued.flat_action_cache_v2;
-        actor.environment_revision = revision;
         actor.policy_step_count = steps;
-        actor.physical_decision_count = physical;
         Ok(Some((source, StagedHandCastV1 { actor, choices })))
     }
 }

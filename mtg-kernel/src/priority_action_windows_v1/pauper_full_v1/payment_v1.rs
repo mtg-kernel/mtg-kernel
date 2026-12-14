@@ -1,10 +1,17 @@
 //! Independent per-seat payment for ordinary Pauper hand casts.
 //!
-//! This mode covers an untargeted hand spell with a single ordinary pip
-//! or one generic mana, paid by an unrestricted unit or one source tap.
-//! The engine rejects unsupported casts. It never retries them with the
-//! automatic payer. This is a cast-only control. Activations, other costs
-//! and triggered effects keep their normal rules.
+//! This mode covers an ordinary, untargeted hand spell with one colored
+//! pip or one generic mana. Payment uses an unrestricted floating unit or
+//! one simple, single-yield tap. A restricted pool or a source whose choices
+//! disagree with automatic payment can make the entire cast unsupported.
+//! Activations, triggered effects and other costs keep their normal rules.
+//!
+//! Native action indices stay fixed, including unsupported casts. Before
+//! sampling, use [PauperPaymentSessionV1::payment_options] on the acting
+//! seat's candidates and exclude rows that return an error. The same check
+//! runs on submission. Unsupported casts never fall back to automatic
+//! payment. This control does not support a gameplay trace or the FlatV9
+//! rehearsal recorder.
 //!
 //! Save the exact build and serialized episode, profile digest and ordered
 //! actor inputs. At a payment stop, record the [PaymentAnswerV1] made by
@@ -170,15 +177,27 @@ impl PauperPaymentSessionV1 {
         }
     }
 
-    /// Submit the ordinary actor index. A manual cast returns its own menu
-    /// before the automatic payer can run.
-    pub fn step(
-        &mut self,
+    /// Check an index without submitting an answer or issuing a live menu.
+    /// A manual cast yields its exact payment rows. Other native actions
+    /// yield None. An error rules the index out for this decision.
+    pub fn payment_options(
+        &self,
         profile_sha256: [u8; 32],
         episode_id: u64,
         expected_step: u64,
         selected_index: u32,
-    ) -> Result<PauperResponseV1, String> {
+    ) -> Result<Option<Vec<PaymentRowV1>>, String> {
+        self.propose(profile_sha256, episode_id, expected_step, selected_index)
+            .map(|proposal| proposal.map(|(menu, _)| menu.rows))
+    }
+
+    fn propose(
+        &self,
+        profile_sha256: [u8; 32],
+        episode_id: u64,
+        expected_step: u64,
+        selected_index: u32,
+    ) -> Result<Option<(PaymentMenuV1, StagedHandCastV1)>, String> {
         if self.pending.is_some() {
             return Err("answer the outstanding payment first".into());
         }
@@ -191,48 +210,69 @@ impl PauperPaymentSessionV1 {
         if (episode_id, expected_step) != (d.episode_id, d.step) {
             return Err("stale Pauper episode or step".into());
         }
-        if self.manual_payment[seat(d.acting_player)] {
-            if let Some((spell, staged)) = self.session().stage_hand_cast_v1(selected_index)? {
-                let rows = staged
-                    .choices()
-                    .iter()
-                    .map(|choice| match *choice {
-                        Choice::Floating { color } => Ok(PaymentRowV1::Floating { color }),
-                        Choice::Tap {
-                            source,
-                            zone_change_count,
-                            color,
-                        } => {
-                            let source = crate::rl::card_ref(self.session().game_state(), source)
-                                .map_err(|e| e.to_string())?;
-                            if source.zone != crate::state::Zone::Battlefield
-                                || source.zone_change_count != zone_change_count
-                                || source.controller != d.acting_player
-                            {
-                                return Err(
-                                    "payment source is no longer controlled on the battlefield"
-                                        .to_string(),
-                                );
-                            }
-                            Ok(PaymentRowV1::Tap { source, color })
-                        }
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                let menu = Arc::new(PaymentMenuV1 {
-                    profile_sha256,
-                    episode_id,
-                    step: d.step + 1,
-                    caster: d.acting_player,
-                    spell,
-                    cast_index: selected_index,
-                    rows,
-                });
-                self.pending = Some(Pending {
-                    menu: menu.clone(),
-                    staged,
-                });
-                return Ok(PauperResponseV1::Payment(menu));
-            }
+        if selected_index >= d.legal_action_count {
+            return Err("invalid action index".into());
+        }
+        if !self.manual_payment[seat(d.acting_player)] {
+            return Ok(None);
+        }
+        let Some((spell, staged)) = self.session().stage_hand_cast_v1(selected_index)? else {
+            return Ok(None);
+        };
+        let rows = staged
+            .choices()
+            .iter()
+            .map(|choice| match *choice {
+                Choice::Floating { color } => Ok(PaymentRowV1::Floating { color }),
+                Choice::Tap {
+                    source,
+                    zone_change_count,
+                    color,
+                } => {
+                    let source = crate::rl::card_ref(self.session().game_state(), source)
+                        .map_err(|e| e.to_string())?;
+                    if source.zone != crate::state::Zone::Battlefield
+                        || source.zone_change_count != zone_change_count
+                        || source.controller != d.acting_player
+                    {
+                        return Err(
+                            "payment source is no longer controlled on the battlefield".to_string()
+                        );
+                    }
+                    Ok(PaymentRowV1::Tap { source, color })
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let menu = PaymentMenuV1 {
+            profile_sha256,
+            episode_id,
+            step: d.step + 1,
+            caster: d.acting_player,
+            spell,
+            cast_index: selected_index,
+            rows,
+        };
+        Ok(Some((menu, staged)))
+    }
+
+    /// Submit the ordinary actor index. A manual cast returns its own menu
+    /// before the automatic payer can run.
+    pub fn step(
+        &mut self,
+        profile_sha256: [u8; 32],
+        episode_id: u64,
+        expected_step: u64,
+        selected_index: u32,
+    ) -> Result<PauperResponseV1, String> {
+        if let Some((menu, staged)) =
+            self.propose(profile_sha256, episode_id, expected_step, selected_index)?
+        {
+            let menu = Arc::new(menu);
+            self.pending = Some(Pending {
+                menu: menu.clone(),
+                staged,
+            });
+            return Ok(PauperResponseV1::Payment(menu));
         }
         self.game
             .step(profile_sha256, episode_id, expected_step, selected_index)
@@ -251,6 +291,7 @@ impl PauperPaymentSessionV1 {
         if !Arc::ptr_eq(menu, &pending.menu) || &menu.answer(answer.index)? != answer {
             return Err("foreign menu or stale payment answer".into());
         }
+        self.session().check_hand_recording_v1()?;
         let added = self.session().added_pauper_priority_seat_v1();
         let actor = pending.staged.finish(answer.index as usize)?;
         self.game.session = *actor;

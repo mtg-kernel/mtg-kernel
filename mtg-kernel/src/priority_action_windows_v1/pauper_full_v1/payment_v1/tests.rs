@@ -132,6 +132,12 @@ impl Run {
             .unwrap()
     }
 
+    fn preview(&self, index: u32) -> Result<Option<Vec<PaymentRowV1>>, String> {
+        let d = self.decision();
+        self.session
+            .payment_options(self.session.profile_sha256(), d.episode_id, d.step, index)
+    }
+
     fn payment(&self) -> Arc<PaymentMenuV1> {
         match self.session.current_response() {
             PauperResponseV1::Payment(m) => m,
@@ -387,8 +393,15 @@ fn registered_affinity_keeps_the_chosen_response_for_all_eight_payments() {
                         expected_row(&run, actor, floating[1], B),
                     ];
                     let position_before = run.state().clone();
+                    let cast_index = position(&run.rows(), cast("Nihil Spellbomb"));
+                    let available = run.preview(cast_index).unwrap().unwrap();
+                    assert_eq!(run.decision(), before);
+                    assert_eq!(run.state(), &position_before);
+                    assert_eq!(run.session.submitted_payments()[actor.index()], 1);
                     run.choose(cast("Nihil Spellbomb"));
                     let p = run.payment();
+                    assert_eq!(p.cast_index, cast_index);
+                    assert_eq!(p.rows, available);
                     assert_eq!(p.rows.len(), 2);
                     assert!(choices.iter().all(|c| p.rows.contains(c)));
                     assert_eq!(p.caster, PlayerSeatV1::from(actor));
@@ -454,6 +467,15 @@ fn full_priority_and_payment_are_independent_and_omission_keeps_legacy_bytes() {
                 assert_eq!(control.rows(), chosen.rows());
                 let d = chosen.decision();
                 let index = position(&chosen.rows(), cast("Nihil Spellbomb"));
+                assert_eq!(control.preview(index).unwrap(), None);
+                assert_eq!(
+                    chosen.preview(position(&chosen.rows(), pass)).unwrap(),
+                    None
+                );
+                assert!(chosen
+                    .session
+                    .payment_options(old.profile_sha256(), d.episode_id, d.step, index)
+                    .is_err());
                 assert!(chosen
                     .session
                     .step(old.profile_sha256(), d.episode_id, d.step, index)
@@ -508,12 +530,21 @@ fn only_the_live_menu_can_commit_the_exact_recorded_payment_once() {
         (d.episode_id, d.step + 1, index),
         (d.episode_id, d.step, u32::MAX),
     ] {
+        assert!(run
+            .session
+            .payment_options(profile, id, step, selected)
+            .is_err());
         assert!(run.session.step(profile, id, step, selected).is_err());
         assert_eq!(run.decision(), d);
     }
     run.choose(cast("Nihil Spellbomb"));
     let menu = run.payment();
     let mut replay = run.replay(&config);
+    assert!(run
+        .session
+        .payment_options(profile, d.episode_id, d.step, index)
+        .is_err());
+    assert!(Arc::ptr_eq(&menu, &run.payment()));
     let other = replay.payment();
     assert_eq!(menu, other);
     assert!(!Arc::ptr_eq(&menu, &other));
@@ -573,15 +604,47 @@ fn unsupported_casts_and_insufficient_policy_budget_never_run_the_automatic_paye
         let index = position(&run.rows(), cast(name));
         let before = run.state().clone();
         let counts = run.session.submitted_payments();
+        let unavailable = run.preview(index).unwrap_err();
         let error = run
             .session
             .step(run.session.profile_sha256(), d.episode_id, d.step, index)
             .unwrap_err();
+        assert_eq!(error, unavailable);
         assert!(error.contains("untargeted one-mana"), "{error}");
         assert_eq!(run.state(), &before);
         assert_eq!(run.decision(), d);
         assert_eq!(run.session.submitted_payments(), counts);
     }
+    // Give a copy of the current position a transport the Pauper contract
+    // cannot represent. Both paths must reject it before applying the cast.
+    let index = position(&run.rows(), cast("Nihil Spellbomb"));
+    assert!(run.preview(index).unwrap().is_some());
+    let mut edited = run.session.session().census_edited_clone_v1(|state| {
+        state.extra_turn_v1 = Some(crate::extra_turn_v1::ExtraTurnStateV1 {
+            occurrence: 1,
+            own_turns_started: [1, 1],
+            previous_player: state.active_player.opponent(),
+            next_regular_player: state.active_player.opponent(),
+            current_extra: None,
+            original_first_turn: false,
+            queued: Vec::new(),
+        });
+    });
+    let before = edited.game_state().clone();
+    let native = edited.step(d.episode_id, d.step, index).unwrap_err();
+    assert_eq!(native.code, RlSessionErrorCode::StaleEnvironmentBinding);
+    assert_eq!(edited.game_state(), &before);
+    run.session.game.session = edited;
+    assert_eq!(run.preview(index).unwrap_err(), native.to_string());
+    assert_eq!(
+        run.session
+            .step(run.session.profile_sha256(), d.episode_id, d.step, index)
+            .unwrap_err(),
+        native.to_string()
+    );
+    assert_eq!(run.state(), &before);
+    assert_eq!(run.decision(), d);
+
     config.episode.max_policy_steps = d.step + 1;
     let mut short = to_spellbomb(&config, [true, false]);
     assert_eq!(short.decision().step, d.step);
@@ -592,6 +655,7 @@ fn unsupported_casts_and_insufficient_policy_budget_never_run_the_automatic_paye
         .session
         .step(short.session.profile_sha256(), s.episode_id, s.step, index)
         .unwrap_err();
+    assert_eq!(short.preview(index).unwrap_err(), error);
     assert!(error.contains("two policy steps"), "{error}");
     assert_eq!(short.state(), &before);
     assert_eq!(short.decision(), s);
