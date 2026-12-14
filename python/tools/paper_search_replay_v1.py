@@ -10,7 +10,6 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / "viewer/demo-release.json"
 RECEIPT = ROOT / "docs/reports/paper_search_replay_v1.json"
 MEMBER = "search-game.json"
 
@@ -36,7 +35,7 @@ def redacted(board):
 
 
 def root_digest(frame):
-    """Rebuild viewer/src/recording.ts verifySearchDigests, including the executed action."""
+    """Rebuild the recording's verifySearchDigests result, including the executed action."""
     s = frame["search"]
     width = len(frame["actions"])
     check(len(s["stats"]) == width, "wrong root width")
@@ -162,9 +161,8 @@ def reconcile(game):
 
 def verify(path):
     expected = json.loads(RECEIPT.read_bytes())
-    release = json.loads(MANIFEST.read_bytes())
     data = path.read_bytes()
-    check(release == expected["release"] and sha256(data).hexdigest() == release["sha256"],
+    check(sha256(data).hexdigest() == expected["release"]["sha256"],
           "release archive differs")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         payload = archive.read(MEMBER)

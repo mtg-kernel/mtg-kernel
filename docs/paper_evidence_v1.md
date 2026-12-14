@@ -16,8 +16,10 @@ python -I -B python/tools/paper_search_replay_v1.py path/to/viewer-demo.zip
 
 The [small receipt](reports/paper_search_replay_v1.json) pins the release, the
 `search-game.json` member and the expected object, including the embedded source,
-runtime, database and checkpoint identities. The tool checks the archive against
-[the viewer pin](../viewer/demo-release.json) before opening it. The SHA-256 of the
+runtime, database and checkpoint identities. Its release entry is a copy of
+[the viewer pin at capture](https://github.com/mtg-kernel/mtg-kernel/blob/5eee10893f9430dd69727151088834546177d6be/viewer/demo-release.json).
+The tool uses that frozen digest before opening the archive, even if the website
+later publishes a different demo. The SHA-256 of the
 compact stdout object **without the line ending** is
 `83cb28b9c8738f1d08a783973c382d40c5809e0280e8fd8e9e8985aed0abb9b6`.
 A mismatched input or table is a failure. This read-only operation can be repeated
