@@ -12,6 +12,8 @@
 //! [PauperPrioritySessionV1::step] for each answer. A changed episode or seat
 //! mask fails even when the first menu and step happen to match.
 
+pub mod payment_v1;
+
 use crate::expanded_deck_training_v1::ExpandedEpisodeV1;
 use crate::rl_session::{
     FastActorResponseV1, FastActorSessionV1, RlSessionError, RlSessionErrorCode,

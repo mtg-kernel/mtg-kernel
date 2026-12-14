@@ -20,6 +20,7 @@ use crate::london_mulligan_v1;
 
 #[cfg(test)]
 mod flat_v7_tests;
+pub(crate) mod hand_cast_v1;
 // Binds the Pauper registry (its parity fixture), so the appended-registry
 // builds leave it out.
 #[cfg(all(test, not(feature = "limited-fdn-fixtures")))]

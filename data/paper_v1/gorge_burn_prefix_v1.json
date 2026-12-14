@@ -1,0 +1,235 @@
+{
+  "catalog": {
+    "Burn": {
+      "gorge": "sha256:20e44003dba8100a83d84878c55f6736f1cb033ec76596a740cdbeb558b580c9",
+      "kernel": "sha256:20e44003dba8100a83d84878c55f6736f1cb033ec76596a740cdbeb558b580c9",
+      "only_gorge": {},
+      "only_kernel": {}
+    },
+    "CawGates": {
+      "gorge": "sha256:84aa6f5edec314009ac290881520c308d581a5e04393f75ddb046c6354c46654",
+      "kernel": "sha256:f0e8cf3e17c694372c599791cd8c09855b1fbab70748430f3630af630f02b47f",
+      "only_gorge": {
+        "L\u00f3rien Revealed": 3
+      },
+      "only_kernel": {
+        "Lorien Revealed": 3
+      }
+    },
+    "Rally": {
+      "gorge": "sha256:b1b414074a7081c963838b0b82d91b85ce0c46b324feab0a1f542aaabeca73ea",
+      "kernel": "sha256:b1b414074a7081c963838b0b82d91b85ce0c46b324feab0a1f542aaabeca73ea",
+      "only_gorge": {},
+      "only_kernel": {}
+    },
+    "Spy": {
+      "gorge": "sha256:82b3117c82044353f15f1dc1f32a45614e379f17e6be5b8df267c5e29b59dbb8",
+      "kernel": "sha256:470ff0079c928ed18d2197f9e8d0ed87e5709eeabee9630b962457ba8e3d5490",
+      "only_gorge": {
+        "Sagu Wildling // Roost Seek": 4,
+        "Troll of Khazad-d\u00fbm": 1
+      },
+      "only_kernel": {
+        "Sagu Wildling": 4,
+        "Troll of Khazad-dum": 1
+      }
+    },
+    "Wildfire": {
+      "gorge": "sha256:32d59bef473236ee5861fa4b01932c11fff7ebc7a4fc4b7f189be99d9672e313",
+      "kernel": "sha256:32d59bef473236ee5861fa4b01932c11fff7ebc7a4fc4b7f189be99d9672e313",
+      "only_gorge": {},
+      "only_kernel": {}
+    }
+  },
+  "counts": {
+    "forced": 200,
+    "only_pass": 199,
+    "p0": 151,
+    "p1": 149
+  },
+  "engine": {
+    "card_pool_identity": "forge-95f04e8a04c8/corpus-377204728a927366/catalog-ddaa89bf514cd72d",
+    "name": "gorge",
+    "rules_snapshot_id": "gorge/26257e0eda17/ir-4e081d8104fbe09256edb9fa696ce6f7",
+    "source_revision": null,
+    "version": "gorge-26257e0eda17/spellbench-adapter-0.1.0"
+  },
+  "excluded": "max_steps",
+  "forced_before_main": [
+    [
+      "upkeep",
+      "p0"
+    ],
+    [
+      "upkeep",
+      "p1"
+    ],
+    [
+      "draw",
+      "p0"
+    ],
+    [
+      "draw",
+      "p1"
+    ]
+  ],
+  "game_digest": "sha256:679e0a51dad759f0a1d6c2c228cea659bf6e5c4dff95741a89916979e39b53b2",
+  "groups": 297,
+  "positions": [
+    {
+      "board": [],
+      "hand": [
+        "Mountain",
+        "Grab the Prize",
+        "Mountain",
+        "Faithless Looting",
+        "Guttersnipe",
+        "Mountain"
+      ],
+      "hand_counts": [
+        6,
+        6
+      ],
+      "land_plays": 0,
+      "libraries": [
+        54,
+        54
+      ],
+      "life": [
+        20,
+        20
+      ],
+      "mana": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "menu": [
+        "pass",
+        "play_hand_0",
+        "play_hand_2",
+        "play_hand_5"
+      ],
+      "selected": "play_hand_0"
+    },
+    {
+      "board": [
+        [
+          "Mountain",
+          false,
+          true
+        ]
+      ],
+      "hand": [
+        "Grab the Prize",
+        "Mountain",
+        "Faithless Looting",
+        "Guttersnipe",
+        "Mountain"
+      ],
+      "hand_counts": [
+        5,
+        6
+      ],
+      "land_plays": 1,
+      "libraries": [
+        54,
+        54
+      ],
+      "life": [
+        20,
+        20
+      ],
+      "mana": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "menu": [
+        "pass",
+        "tap_board_0"
+      ],
+      "selected": "tap_board_0"
+    },
+    {
+      "board": [
+        [
+          "Mountain",
+          true,
+          true
+        ]
+      ],
+      "hand": [
+        "Grab the Prize",
+        "Mountain",
+        "Faithless Looting",
+        "Guttersnipe",
+        "Mountain"
+      ],
+      "hand_counts": [
+        5,
+        6
+      ],
+      "land_plays": 1,
+      "libraries": [
+        54,
+        54
+      ],
+      "life": [
+        20,
+        20
+      ],
+      "mana": [
+        [
+          0,
+          0,
+          0,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      "menu": [
+        "pass",
+        "cast_hand_2"
+      ],
+      "selected": "pass"
+    }
+  ],
+  "spellbench": "676ce9a1260d742d914bf62ff3e9c759d5cb231a",
+  "trace_sha256": "e26dd4cb0b741762708e753295bb15af81527503a39c9ce01229f05a16ce7ad6"
+}

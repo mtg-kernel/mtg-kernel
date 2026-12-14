@@ -1,0 +1,140 @@
+{
+  "gorge": {
+    "commitment": "f38729ca53d47c787826dbda61a108efd0e973afadaff156651f61f0c0f6442a",
+    "engine": {
+      "card_pool_identity": "forge-95f04e8a04c8/corpus-377204728a927366/catalog-ddaa89bf514cd72d",
+      "name": "gorge",
+      "rules_snapshot_id": "gorge/26257e0eda17/ir-4e081d8104fbe09256edb9fa696ce6f7",
+      "source_revision": "0be859f989edfc050ace2094f3821a1ac9312c51",
+      "version": "gorge-26257e0eda17/adapter-0.2.0/autopay"
+    },
+    "games": [
+      {
+        "accepted": true,
+        "audit_error": null,
+        "checked": 563,
+        "classification": "natural",
+        "digest": "sha256:fec82c17e23498a30a7244167813dc528199947601cf84bb88471db7bd736ac7",
+        "forced": 416,
+        "groups": 547,
+        "id": "g-4289f9fa279c1cdc",
+        "kinds": {
+          "choice": 43,
+          "priority": 520
+        },
+        "legal": true,
+        "menus_sha256": "f80d84f17e8203140f6fc6cd186bf2c48f06bb68201fe5f3eb01822baea12b3f",
+        "p0": "Burn",
+        "p1": "Rally",
+        "pass_only": 414,
+        "reason": "p0_life_zero",
+        "replayed": true,
+        "rows": 929,
+        "seats": {
+          "p0": 251,
+          "p1": 312
+        },
+        "steps": 563,
+        "violation": false
+      },
+      {
+        "accepted": true,
+        "audit_error": null,
+        "checked": 464,
+        "classification": "natural",
+        "digest": "sha256:fbd6eecdefd7d9fc10cbaa46a37510c46c4b0fa09d25f569d749cf6ac0ed7744",
+        "forced": 313,
+        "groups": 454,
+        "id": "g-b9fd2c2d60a069c5",
+        "kinds": {
+          "choice": 39,
+          "priority": 425
+        },
+        "legal": true,
+        "menus_sha256": "b64f4dab5b78ef483c708d4fc746bfd566618f6ca2a815e20b5fcdb7dad085ae",
+        "p0": "Rally",
+        "p1": "Burn",
+        "pass_only": 309,
+        "reason": "p1_life_zero",
+        "replayed": true,
+        "rows": 780,
+        "seats": {
+          "p0": 253,
+          "p1": 211
+        },
+        "steps": 464,
+        "violation": false
+      }
+    ],
+    "profile_sha256": "807806a3b0b99689d3dd590ec09836ae5e1749301c316d9e0f60e97d6d6ce20c"
+  },
+  "kernel": {
+    "commitment": "cf25d2a5af5b20095799050a3c44a8392afd6dd28a599e53bf42d99a7b173ccf",
+    "engine": {
+      "card_pool_identity": "mtg-kernel-pauper-pool-v1/carddb-064a7c989255ab3c",
+      "name": "mtg-kernel",
+      "rules_snapshot_id": "mtg-kernel-rules/0.0.4-spike/carddb-064a7c989255ab3c:neutral-v2",
+      "source_revision": "92ec2393db34bea805a85991163458b9ff890f57",
+      "version": "pauper-v2.0.0"
+    },
+    "games": [
+      {
+        "accepted": true,
+        "audit_error": null,
+        "checked": 163,
+        "classification": "natural",
+        "digest": "sha256:5077cedef121ce5bbe402333485f354268fd3fae3470d19fc9b43cbf1f750775",
+        "forced": 2,
+        "groups": 151,
+        "id": "g-b8db646e09628beb",
+        "kinds": {
+          "choice": 44,
+          "priority": 119
+        },
+        "legal": true,
+        "menus_sha256": "8e65ba07392957ba1a914ade706ac4d7e05629d56d083c24a1e462cc3f8780c6",
+        "p0": "Burn",
+        "p1": "Rally",
+        "pass_only": 0,
+        "reason": "game_over",
+        "replayed": true,
+        "rows": 690,
+        "seats": {
+          "p0": 40,
+          "p1": 123
+        },
+        "steps": 163,
+        "violation": false
+      },
+      {
+        "accepted": true,
+        "audit_error": null,
+        "checked": 169,
+        "classification": "natural",
+        "digest": "sha256:6d7be7c56e3004cf37cb7e414979a8243ca1cda437144a3a926e1c9376022d2d",
+        "forced": 2,
+        "groups": 144,
+        "id": "g-4c2c56b633f39ff2",
+        "kinds": {
+          "choice": 49,
+          "priority": 120
+        },
+        "legal": true,
+        "menus_sha256": "43983c4c1ea509e0d312c5b39bf4b02f76aa4f674416c1c7ac720d66c07adddc",
+        "p0": "Rally",
+        "p1": "Burn",
+        "pass_only": 0,
+        "reason": "game_over",
+        "replayed": true,
+        "rows": 718,
+        "seats": {
+          "p0": 125,
+          "p1": 44
+        },
+        "steps": 169,
+        "violation": false
+      }
+    ],
+    "profile_sha256": "4ca4e5105ef0b8e7f5349b4e53cf87f35729902c7224d67c6c3124c7c86da50b"
+  }
+}
