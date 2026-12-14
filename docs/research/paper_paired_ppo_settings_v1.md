@@ -58,6 +58,35 @@ freeze timing and prevent evaluation during training. Digests alone verify
 consistency. Fractions are [numerator, denominator]. Exit 1 means stopped
 or incomplete. Exit 2 means invalid input.
 
+## Check the actual openings
+
+Use the [registered lists](../../python/tools/nine_deck_baseline_v1.py#L92-L123)
+in ascending card ID order. The [historical constructor](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/sideboard.rs#L101-L134)
+sorts each zone. For the [ordinary start](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L3693-L3721)
+use the episode seed as the [environment root](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/rl.rs#L2056-L2089).
+The [V2 reference](../../python/tools/environment_randomization_v2_reference.py)
+derives a separate initial shuffle per physical seat with ordinal zero.
+
+In the trusted harness, immediately after the seven draws per seat and
+before any turn actions, compute `deal_sha256` over the actual card definition
+IDs as `[[p0_hand,p0_library],[p1_hand,p1_library]]`. Keep each hand in
+draw order and each remaining library next draw first. Hash UTF-8 compact
+JSON with no whitespace or trailing newline. Export only the digest. Never
+pass the two-seat record to an agent or fill in an expected hash in place
+of a measurement.
+
+For the panel hash, sort `[[learner_deck,opponent_deck,deal_seed,seat],deal_sha256]`
+rows by the four key fields in order, comparing seeds as integers. Hash the
+resulting array in the same encoding. The [offline test](../../python/tests/test_paper_paired_ppo_v1.py)
+reconstructs the expected digest
+`462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539`
+from the registered inputs and checks the draw convention against the
+[reset fixtures](../../data/environment_randomization_v2/reset_physical_trajectory_goldens_v1.json).
+There are 1,944 keys and 1,836 distinct openings. The 108 mirror pairs
+repeat the same physical opening with different learner seats. Using raw
+catalog order instead changes all 1,944 digests even with the same seeds.
+These are reference calculations. Native receipts still need verification.
+
 ## Follow-up decision
 
 Use all nine Pauper lists for this rerun. Only in fresh scaling runs,

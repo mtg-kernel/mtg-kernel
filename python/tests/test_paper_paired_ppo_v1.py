@@ -1,16 +1,43 @@
 """Synthetic cases for the preregistration draft. No games or device code."""
 
+from functools import lru_cache
 from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import environment_randomization_v2_reference as environment
+import nine_deck_baseline_v1 as baseline
 import paper_paired_ppo_v1 as study
 
 
 def digest(*parts):
     return sha256(study.canonical(parts).encode()).hexdigest()
+
+
+def projected_opening(cards, seed, owner):
+    initial = environment.derive_seed(seed, owner, "initial-library-shuffle", 0)
+    ordered = environment.permutation_for(initial, cards)
+    return [ordered[:7], ordered[7:]]
+
+
+@lru_cache(maxsize=2)
+def opening_hashes(*, catalog_order=False):
+    path = study.ROOT / "data/runtime_decks_v1.json"
+    if catalog_order:
+        mains = {d["id"]: [c["card_id"] for c in d["materialized_mainboard"]]
+                 for d in json.loads(path.read_bytes())["decks"]}
+    else:
+        mains = {name: d["mainboard"] for name, d in
+                 zip(baseline.DECK_NAMES, baseline.load_decks(path), strict=True)}
+    hashes = {}
+    for a, b, seed, seat, _ in study.panel(baseline.DECK_NAMES):
+        p0, p1 = (a, b) if seat == "p0" else (b, a)
+        hashes[a, b, seed, seat] = digest(projected_opening(mains[p0], seed, "p0"),
+                                         projected_opening(mains[p1], seed, "p1"))
+    return hashes
 
 
 def published(seed, arm):
@@ -25,7 +52,7 @@ def fixture(budget="games", opponent="basilisk2"):
                     opponent_sha256=digest(opponent), allocation_sha256=digest("allocation"))
     examples = [
         dict(learner_deck=a, opponent_deck=b, deal_seed=d, seat=s, starting_player=first,
-             ending="natural", deal_sha256=digest(a, b, d, s))
+             ending="natural", deal_sha256=opening_hashes()[a, b, d, s])
         for a, b, d, s, first in study.panel(plan["decks"])
     ]
     runs = []
@@ -49,6 +76,36 @@ def fixture(budget="games", opponent="basilisk2"):
 
 
 class DesignTests(unittest.TestCase):
+    def test_registered_deals_follow_the_physical_shuffle_and_both_seats(self):
+        fixture_path = study.ROOT / "data/environment_randomization_v2/reset_physical_trajectory_goldens_v1.json"
+        for case in json.loads(fixture_path.read_bytes())["reset_cases"]:
+            for owner in ("p0", "p1"):
+                raw = case["input"]
+                actual = projected_opening(raw[owner]["source_card_definition_ids"],
+                                           raw["pair_environment_seed"], owner)
+                expected = case["expected_projection"][owner]
+                self.assertEqual(actual, [expected["opening_hand_card_definition_ids"],
+                                          expected["remaining_library_card_definition_ids"]])
+        hands = opening_hashes()
+        self.assertEqual(len(hands), 1944)
+        self.assertEqual(len(set(hands.values())), 1836)
+        for (a, b, seed, seat), value in hands.items():
+            if seat == "p0":
+                self.assertEqual(value == hands[a, b, seed, "p1"], a == b)
+        self.assertEqual(sha256(study.canonical(sorted(hands.items())).encode()).hexdigest(),
+                         study.DEVELOPMENT_DEALS_SHA)
+
+    def test_consistent_catalog_order_across_both_arms_still_refuses(self):
+        wrong = opening_hashes(catalog_order=True)
+        self.assertTrue(set(wrong.values()).isdisjoint(opening_hashes().values()))
+        data = fixture()
+        for run in data["runs"]:
+            for game in run["games"]:
+                game["deal_sha256"] = wrong[game["learner_deck"], game["opponent_deck"],
+                                            game["deal_seed"], game["seat"]]
+        with self.assertRaisesRegex(ValueError, "registered opening"):
+            study.analyze(data)
+
     def test_development_schedule_is_frozen_and_disjoint(self):
         plan = study.schedule()
         self.assertEqual(plan["decision"], "design_only")

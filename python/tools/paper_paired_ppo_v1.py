@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 POOL_SHA = "68e7602f3a4df6217119406973954630800c358a10fca9f28e6cf9f20fd3b851"
 CARDS_SHA = "ef738001c373076039f211582f5fd07b11903788e70641ec7e23c84ba4f69b14"
 REGISTRATIONS_SHA = "095d66eef513caec81585d554cbd49304d1f5b1daf2e7ea969c5b5c982933104"
+# Reproduced independently from the registered mainboards and the Environment V2
+# shuffle in test_paper_paired_ppo_v1. Require actual post-deal receipts in exports.
+DEVELOPMENT_DEALS_SHA = "462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539"
 PRIOR_INPUTS = {
     "g115": "88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1",
     "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
@@ -316,6 +319,8 @@ def complete_panel(plan, runs, expected, header):
             scores[arm] = score(run["games"], expected, selected["checkpoint"], header)
             deals = {k: v[0] for k, v in scores[arm].items()}
             if reference_deals is None:
+                observed = sha256(canonical(sorted(deals.items())).encode()).hexdigest()
+                require(observed == DEVELOPMENT_DEALS_SHA, "unexpected registered opening deals")
                 reference_deals = deals
             require(reference_deals == deals, "initial deals differ")
         require(training_schedule == training_identity(training_seed), "unexpected training schedule")
@@ -350,7 +355,7 @@ def complete_panel(plan, runs, expected, header):
     primary = (budget, opponent) == ("games", OPPONENTS[0])
     return {**header, "status": "complete", "primary": primary,
             "histories_sha256": sha256(canonical(histories).encode()).hexdigest(),
-            "deals_sha256": sha256(canonical(sorted(reference_deals.items())).encode()).hexdigest(),
+            "deals_sha256": observed,
             "games_per_arm_per_seed": len(expected), "pairs": observations,
             "summary": summarize(deltas, len(expected), primary)}
 
