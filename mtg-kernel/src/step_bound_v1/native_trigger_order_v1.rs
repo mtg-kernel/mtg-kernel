@@ -1,12 +1,17 @@
 //! Opt-in, in-process ordering of one already issued group of 2 to 7 triggers.
 //!
-//! Call [`NativeTriggerOrderV1::try_open`] immediately after
-//! [`PolicySurfaceV5::next_decision`], before building any action candidates.
-//! On `Ok(None)` use the existing path. Otherwise give only each [`TriggerMenuV1`]
-//! to the acting policy, pass its selected original index to `pick` and call
-//! `finish` when `menu` returns `None`. Dropping the order abandons its prefix
-//! without answering the physical decision.
+//! After [`PolicySurfaceV5::next_decision`], handle [`PolicyDecisionV5::is_terminal`]
+//! first. A terminal outcome admits no answer. For a live decision call
+//! [`NativeTriggerOrderV1::try_open`] before enumerating action candidates.
+//! Continue on the existing path only for `Ok(None)`. Propagate errors.
 //!
+//! For `Ok(Some(order))`, give only each [`TriggerMenuV1`] to the acting policy.
+//! Pass its selected original index to `pick` and call `finish` when `menu`
+//! returns `None`. Dropping the order abandons its prefix without answering
+//! the physical decision.
+//!
+//! This API uses [`PolicySurfaceV5::apply`] for an in-process decision.
+//! Sessions that manage their own revisions keep their existing routing.
 //! Pass the surface that issued the decision and the counters at its start.
 //! Reserve policy steps for the whole group, including the last forced pick.
 //! Each menu's indices refer to the leading entries of the acting observation's
