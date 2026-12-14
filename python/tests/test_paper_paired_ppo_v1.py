@@ -23,9 +23,9 @@ def fixture(budget="games", opponent="basilisk2"):
     identity = dict(panel_sha256=plan["panel_sha256"][opponent], protocol_sha256=digest("protocol"),
                     opponent_sha256=digest(opponent), allocation_sha256=digest("allocation"))
     examples = [
-        dict(learner_deck=a, opponent_deck=b, deal_seed=d, seat=s, ending="natural",
-             deal_sha256=digest(a, b, d))
-        for a, b, d, s in study.panel(plan["decks"], opponent)
+        dict(learner_deck=a, opponent_deck=b, deal_seed=d, seat=s, starting_player=first,
+             ending="natural", deal_sha256=digest(a, b, d, s))
+        for a, b, d, s, first in study.panel(plan["decks"], opponent)
     ]
     runs = []
     for seed in plan["training_seeds"]:
@@ -34,10 +34,14 @@ def fixture(budget="games", opponent="basilisk2"):
             block = 50 if budget == "games" else (40 if arm == "net8" else 26)
             games = [dict(g, outcome=("win" if g["seat"] == "p0" else "draw")
                           if arm == "entities" else "loss") for g in examples]
+            attempt = dict(status="complete", elapsed_ms=pubs[-1]["elapsed_ms"],
+                           receipt_sha256=digest("attempt", seed, arm))
             runs.append(dict(**identity, training_seed=seed, arm=arm, status="complete",
-                             training_schedule_sha256=digest("cases", seed), publications=pubs,
+                             ordinal=plan["serial_order"].index([seed, arm]), attempts=[attempt],
+                             training_schedule_sha256=study.training_identity(seed), publications=pubs,
                              evaluated_checkpoint=pubs[block-1]["checkpoint"], games=games))
-    return dict(**identity, budget=budget, opponent=opponent, runs=runs)
+    return dict(**identity, budget=budget, opponent=opponent, runs=runs,
+                preflight_ms=60000, evaluation_ms=32000000, replay_ms=24000000)
 
 
 class DesignTests(unittest.TestCase):
@@ -45,29 +49,40 @@ class DesignTests(unittest.TestCase):
         plan = study.schedule()
         self.assertFalse(plan["approved"])
         self.assertEqual(sha256(study.canonical(plan).encode()).hexdigest(),
-                         "4bdf4f9b85a1771068a453258ed52a8a0b7f9d4479815a60464f2a9376f156b6")
+                         "6e6497cd4103c11c122dff05aab27bcac044508d206ffe5fcbe10792548da2b6")
         values = plan["training_seeds"] + plan["scaling_seeds"]
         for opponent in plan["opponents"]:
             panel = list(study.panel(plan["decks"], opponent))
             self.assertEqual(len(set(panel)), 1944)
+            self.assertEqual(sum(row[4] == "p0" for row in panel), 972)
+            self.assertEqual(sum(row[3] == row[4] for row in panel), 972)
             values.extend(row[2] for row in panel if row[3] == "p0")
-        self.assertEqual(len(set(values)), 12 + 3*972)
+        self.assertEqual(len(set(values)), 2*study.N + 3*972)
         self.assertTrue(all(0 <= x < 2**53 for x in values))
+        units = study.training_block(plan["training_seeds"][0], 1)
+        self.assertEqual(len(set(g[2] for g in units)), 810)
+        self.assertEqual(sum(g[3] for g in units), 405)
+        for kind, count in (("current", 243), ("previous", 405), ("g115", 162)):
+            self.assertEqual(sum(g[4] == kind for g in units), count)
 
     def test_exact_signs_ties_and_resampling_by_seed(self):
-        s = study.summarize([2]*6, 1)
-        self.assertEqual(s["two_sided_sign_p"], [1, 32])
-        self.assertEqual(s["bootstrap95"], [[1, 1], [1, 1]])
-        self.assertEqual(s["resamples"], 46656)
-        s = study.summarize([2, 2, 2, 2, 0, -2], 1)
-        self.assertEqual(s["mean_score_delta"], [1, 2])
+        s = study.summarize([2]*study.N, 1, True)
+        self.assertEqual(s["two_sided_sign_p"], [1, 2**(study.N-1)])
+        self.assertEqual(s["direction"], "support")
+        self.assertEqual(s["seed_resample_percentiles_025_975"], [[1, 1], [1, 1]])
+        self.assertEqual(s["resamples"], study.N**study.N)
+        s = study.summarize([2]*4 + [0]*(study.N-5) + [-2], 1, True)
+        self.assertEqual(s["mean_score_delta"], study.ratio(3, study.N))
         self.assertEqual(s["two_sided_sign_p"], [3, 8])
-        self.assertEqual((s["better"], s["worse"], s["tied"]), (4, 1, 1))
-        self.assertEqual(study.summarize([0]*6, 1)["two_sided_sign_p"], [1, 1])
+        self.assertEqual(s["direction"], "inconclusive")
+        self.assertEqual((s["better"], s["worse"], s["tied"]), (4, 1, study.N-5))
+        self.assertEqual(study.summarize([0]*study.N, 1, True)["two_sided_sign_p"], [1, 1])
+        self.assertEqual(study.summarize([-1]*study.N, 1, True)["direction"], "reversed")
         # Each two-point difference contributes 1/6. Quantiles of Bin(6, 1/2) are 1 and 5.
-        self.assertEqual(study.summarize([2]*3 + [0]*3, 1)["bootstrap95"], [[1, 6], [5, 6]])
+        self.assertEqual(study.percentiles([2]*3 + [0]*3), [2, 10])
+        self.assertEqual(study.percentiles(list(range(-4, 5)))[0], -study.percentiles(list(range(-4, 5)))[1])
         with self.assertRaises(ValueError):
-            study.summarize([0]*5, 1)
+            study.summarize([0]*5, 1, True)
 
     def test_primary_report_includes_both_seats_and_replays_after_reordering(self):
         data = fixture()
@@ -75,7 +90,7 @@ class DesignTests(unittest.TestCase):
         self.assertTrue(report["primary"])
         self.assertEqual(report["games_per_arm_per_seed"], 1944)
         self.assertEqual(report["summary"]["mean_score_delta"], [3, 4])
-        self.assertEqual(len(report["pairs"]), 6)
+        self.assertEqual(len(report["pairs"]), study.N)
         for row in report["pairs"]:
             self.assertEqual(row["selected"]["net8"]["games"], 81000)
             self.assertEqual(len(row["matchups"]), 81)
@@ -91,6 +106,7 @@ class DesignTests(unittest.TestCase):
         data = fixture("time", "g115")
         report = study.analyze(data)
         self.assertFalse(report["primary"])
+        self.assertNotIn("two_sided_sign_p", report["summary"])
         pair = report["pairs"][0]["selected"]
         self.assertEqual([pair[a]["block"] for a in study.ARMS], [40, 26])
         data["runs"][0]["publications"][39]["elapsed_ms"] += 1
@@ -119,6 +135,11 @@ class DesignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unpaired"):
             study.analyze(data)
         first["training_schedule_sha256"] = third["training_schedule_sha256"]
+        with self.assertRaisesRegex(ValueError, "unexpected training"):
+            study.analyze(data)
+        first["training_schedule_sha256"] = second["training_schedule_sha256"] = study.training_identity(
+            first["training_seed"])
+        third["training_schedule_sha256"] = first["training_schedule_sha256"]
         with self.assertRaisesRegex(ValueError, "reused"):
             study.analyze(data)
 
@@ -126,6 +147,7 @@ class DesignTests(unittest.TestCase):
         data = fixture()
         data["runs"].pop()
         data["runs"][0]["status"] = "stopped"
+        data["runs"][0]["attempts"][0]["status"] = "stopped"
         report = study.analyze(data)
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual(len(report["missing"]), 1)
@@ -139,7 +161,12 @@ class DesignTests(unittest.TestCase):
         data = fixture()
         run = data["runs"][1]
         cases = run["games"]
-        for changed in (cases[:-1], cases + [cases[0]], [dict(cases[0], ending="forfeit")] + cases[1:],
+        for changed in (cases[:-1], [dict(cases[0], ending="forfeit")] + cases[1:]):
+            run["games"] = changed
+            report = study.analyze(data)
+            self.assertEqual(report["status"], "stopped")
+            self.assertNotIn("summary", report)
+        for changed in (cases + [cases[0]], [dict(cases[0], starting_player="p1")] + cases[1:],
                         [dict(cases[0], deal_seed=False)] + cases[1:],
                         [dict(cases[0], deal_sha256="")] + cases[1:],
                         [dict(cases[0], deal_sha256=digest("wrong"))] + cases[1:],
@@ -147,3 +174,42 @@ class DesignTests(unittest.TestCase):
             run["games"] = changed
             with self.assertRaises(ValueError):
                 study.analyze(data)
+
+    def test_every_attempt_counts_including_environmental_restarts(self):
+        data = fixture()
+        run = data["runs"][0]
+        spent = study.analyze(data)["device_ms"]["total_ms"]
+        void = dict(status="void", reason="environmental", elapsed_ms=42, receipt_sha256=digest("first"))
+        run["attempts"].insert(0, void)
+        self.assertEqual(study.analyze(data)["device_ms"]["total_ms"], spent + 42)
+        data["preflight_ms"] += study.TOTAL_MS - spent
+        self.assertEqual(study.analyze(data)["status"], "stopped")
+        void["reason"] = "low_score"
+        with self.assertRaisesRegex(ValueError, "unauthorized void"):
+            study.analyze(data)
+        run["attempts"].insert(0, void)
+        with self.assertRaisesRegex(ValueError, "wrong attempt"):
+            study.analyze(data)
+
+    def test_no_cross_arm_copy_or_chosen_serial_order(self):
+        data = fixture()
+        first, second = data["runs"][:2]
+        first["ordinal"] = second["ordinal"]
+        with self.assertRaisesRegex(ValueError, "serial order"):
+            study.analyze(data)
+        first["ordinal"] = 0
+        second["publications"] = first["publications"]
+        with self.assertRaisesRegex(ValueError, "duplicate published"):
+            study.analyze(data)
+
+    def test_six_panel_binding_includes_the_entire_publication_history(self):
+        panels = [study.analyze(fixture(b, o)) for b in ("games", "time") for o in study.OPPONENTS]
+        combined = study.reconcile(panels)
+        self.assertEqual(combined["status"], "complete")
+        self.assertEqual(sum(p["primary"] for p in combined["panels"]), 1)
+        self.assertEqual(combined, study.reconcile(panels[::-1]))
+        for key in ("histories_sha256", "allocation_sha256", "protocol_sha256", "opponent_sha256"):
+            with self.assertRaises(ValueError):
+                study.reconcile([dict(panels[0], **{key: digest("other")})] + panels[1:])
+        with self.assertRaises(ValueError):
+            study.reconcile(panels[:-1])

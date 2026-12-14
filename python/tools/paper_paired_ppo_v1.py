@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from fractions import Fraction
+from functools import lru_cache
 from hashlib import sha256
 from itertools import product
 import json
@@ -32,6 +33,7 @@ GAMES = 1620
 HOUR_MS = 3_600_000
 TIME_MS = 4 * HOUR_MS
 LIMIT_MS = 10 * HOUR_MS
+TOTAL_MS = N * (2 * LIMIT_MS + 6 * HOUR_MS)
 HALF_POINTS = {"loss": 0, "draw": 1, "win": 2}
 IDENTITIES = ("panel_sha256", "protocol_sha256", "opponent_sha256", "allocation_sha256")
 
@@ -51,29 +53,54 @@ def seed(*parts):
     return int.from_bytes(sha256(data).digest()[:8], "big") >> 11
 
 
+def training_block(training_seed, block):
+    """One entry per deal. Always play learner p0 then p1. Deck indices are zero based."""
+    require(1 <= block <= BLOCKS, "bad training block")
+    ordered = []
+    for a, b, repeat in product(range(9), range(9), range(10)):
+        key = (training_seed, block, a, b, repeat)
+        opponent = "current" if repeat < 3 else "previous" if repeat < 8 else "g115"
+        case = (a, b, seed("training_deal", *key), (a + b + repeat) % 2, opponent)
+        ordered.append((seed("order", *key), case))
+    return [case for _, case in sorted(ordered)]
+
+
+@lru_cache(maxsize=9)
+def training_identity(training_seed):
+    digest = sha256()
+    for block in range(1, BLOCKS + 1):
+        digest.update(canonical(training_block(training_seed, block)).encode() + b"\n")
+    return digest.hexdigest()
+
+
 def schedule():
     pool = (ROOT / "data/runtime_decks_v1.json").read_bytes()
     cards = (ROOT / "data/cards_v1.json").read_bytes()
     require(sha256(pool).hexdigest() == POOL_SHA and sha256(cards).hexdigest() == CARDS_SHA,
             "the Pauper inputs differ from the proposed design")
-    decks = [d["id"] for d in json.loads(pool)["decks"]]
+    decks = [d["id"] for d in sorted(json.loads(pool)["decks"], key=lambda d: d["canonical_pool_order"])]
+    seeds = [seed("train", i) for i in range(N)]
     return {
         "schema": "kernel-paper-rl06-draft/v1", "approved": False,
-        "arms": list(ARMS), "opponents": list(OPPONENTS), "training_seeds": [seed("train", i) for i in range(N)],
+        "arms": list(ARMS), "opponents": list(OPPONENTS), "training_seeds": seeds,
+        "serial_order": [[s, a] for i, s in enumerate(seeds) for a in (ARMS[::-1] if i % 2 else ARMS)],
+        "training_schedule_sha256": [training_identity(s) for s in seeds],
         "scaling_seeds": [seed("scale", i) for i in range(N)],
         "pool_sha256": POOL_SHA, "cards_sha256": CARDS_SHA, "decks": decks,
         "blocks": BLOCKS, "games_per_block": GAMES, "paired_deals_per_matchup": REPEATS,
-        "time_checkpoint_ms": TIME_MS, "max_training_ms_per_arm": LIMIT_MS,
+        "time_checkpoint_ms": TIME_MS, "max_attempt_ms": LIMIT_MS, "max_total_device_ms": TOTAL_MS,
+        "max_physical_decisions": 100000, "max_policy_steps": 200000, "max_void_restarts_per_run": 1,
         "panel_sha256": {opp: sha256(canonical(list(panel(decks, opp))).encode()).hexdigest() for opp in OPPONENTS},
         "primary": {"budget": "games", "opponent": OPPONENTS[0]},
     }
 
 
 def panel(decks, opponent):
-    for a, b, i in product(decks, decks, range(REPEATS)):
+    for ai, bi, i in product(range(len(decks)), range(len(decks)), range(REPEATS)):
+        a, b = decks[ai], decks[bi]
         deal = seed("development", opponent, a, b, i)
         for seat in ("p0", "p1"):
-            yield a, b, deal, seat
+            yield a, b, deal, seat, f"p{(i + ai + bi) % 2}"
 
 
 def ratio(n, d):
@@ -81,22 +108,51 @@ def ratio(n, d):
     return [f.numerator, f.denominator]
 
 
-def summarize(deltas, games_per_seed):
+def percentiles(deltas):
+    """Convolve integer counts, preserving every ordered resample's multiplicity."""
+    counts = Counter({0: 1})
+    for _ in deltas:
+        combined = Counter()
+        for total, count in counts.items():
+            for value in deltas:
+                combined[total + value] += count
+        counts = combined
+    size = len(deltas) ** len(deltas)
+    require(sum(counts.values()) == size, "incomplete resampling distribution")
+    trim = (size - 1) // 40
+    bounds = []
+    for reverse in (False, True):
+        rank = trim
+        for value in sorted(counts, reverse=reverse):
+            rank -= counts[value]
+            if rank < 0:
+                bounds.append(value)
+                break
+    return bounds
+
+
+def summarize(deltas, games_per_seed, primary):
     """Equal weight per independent training pair. Units are half-points."""
-    require(len(deltas) == N and games_per_seed > 0, "requires six complete pairs")
+    require(len(deltas) == N and games_per_seed > 0, "requires every planned training pair")
     scale = 2 * games_per_seed * N
     pos, neg = sum(d > 0 for d in deltas), sum(d < 0 for d in deltas)
-    k = pos + neg
-    tail = sum(comb(k, i) for i in range(min(pos, neg) + 1))
-    # Enumerate all 6^6 ordered paired resamples, preserving their multiplicities.
-    totals = sorted(map(sum, product(deltas, repeat=N)))
-    low = (len(totals) - 1) // 40
-    return {
+    summary = {
         "mean_score_delta": ratio(sum(deltas), scale),
-        "bootstrap95": [ratio(totals[low], scale), ratio(totals[-low - 1], scale)],
-        "resamples": len(totals), "better": pos, "worse": neg, "tied": N - k,
-        "two_sided_sign_p": ratio(min(2**k, 2 * tail), 2**k),
+        "seed_resample_percentiles_025_975": [ratio(x, scale) for x in percentiles(deltas)],
+        "resamples": N**N, "better": pos, "worse": neg, "tied": N - pos - neg,
     }
+    if primary:
+        k = pos + neg
+        tail = sum(comb(k, i) for i in range(min(pos, neg) + 1))
+        summary["two_sided_sign_p"] = ratio(min(2**k, 2 * tail), 2**k)
+        threshold = {6: 6, 9: 8}[N]
+        summary["direction"] = ("support" if pos >= threshold else
+                                "reversed" if neg >= threshold else "inconclusive")
+    return summary
+
+
+class Stopped(ValueError):
+    """Validly recorded interruption. No panel statistic may be produced."""
 
 
 def checkpoint(publications, budget):
@@ -113,7 +169,8 @@ def checkpoint(publications, budget):
         if budget == "games" or elapsed <= TIME_MS:
             selected = row
         previous = elapsed
-    require(selected is not None, "no checkpoint at the time budget")
+    if selected is None:
+        raise Stopped("no checkpoint at the time budget")
     return {field: selected[field] for field in ("block", "games", "elapsed_ms", "checkpoint")}
 
 
@@ -126,17 +183,34 @@ def score(rows, expected):
     by_key = {}
     for game in rows:
         key = (game["learner_deck"], game["opponent_deck"], game["deal_seed"], game["seat"])
-        require(type(key[2]) is int and key not in by_key, "duplicate or invalid case")
-        require(game["ending"] == "natural" and game["outcome"] in HALF_POINTS, "ineligible ending")
+        require(type(key[2]) is int and key not in by_key and key in expected, "duplicate or invalid case")
+        require(game["starting_player"] == expected[key], "wrong starting seat")
+        if game["ending"] in ("turn_cap", "decision_cap", "policy_cap", "forfeit", "timeout", "halt"):
+            raise Stopped(f"non-natural ending at {key}: {game['ending']}")
+        require(game["ending"] == "natural" and game["outcome"] in HALF_POINTS, "unknown ending or outcome")
         check_hash(game["deal_sha256"])
         by_key[key] = (game["deal_sha256"], HALF_POINTS[game["outcome"]])
-    require(by_key.keys() == expected, "panel differs from the scheduled cases")
-    # Hash the deal in learner/opponent order, before assigning starting seat.
-    for a, b, deal, seat in expected:
-        if seat == "p0":
-            require(by_key[a, b, deal, seat][0] == by_key[a, b, deal, "p1"][0],
-                    "seat swap changed the deal")
+    if len(by_key) != len(expected):
+        raise Stopped(f"missing {len(expected) - len(by_key)} scheduled games")
     return by_key
+
+
+def attempts(run, index):
+    """Charge void attempts too. The harness classifies interruptions when they occur."""
+    require(type(run["ordinal"]) is int and run["ordinal"] == index, "wrong serial order")
+    history = run["attempts"]
+    require(1 <= len(history) <= 2 and history[-1]["status"] == run["status"], "wrong attempt record")
+    if len(history) == 2:
+        require(history[0]["status"] == "void", "restart after non-void attempt")
+    for attempt in history:
+        require(type(attempt["elapsed_ms"]) is int and attempt["elapsed_ms"] > 0, "invalid elapsed time")
+        check_hash(attempt["receipt_sha256"])
+        if attempt["status"] == "void":
+            require(attempt["reason"] == "environmental", "unauthorized void classification")
+    if run["status"] == "complete":
+        require(len(run["publications"]) == BLOCKS and
+                history[-1]["elapsed_ms"] >= run["publications"][-1]["elapsed_ms"], "unbilled publication")
+    return [{k: attempt[k] for k in ("elapsed_ms", "receipt_sha256", "status")} for attempt in history]
 
 
 def analyze(data):
@@ -146,24 +220,45 @@ def analyze(data):
     require(data["panel_sha256"] == plan["panel_sha256"][opponent], "panel schedule differs")
     for field in IDENTITIES:
         check_hash(data[field])
-    expected = set(panel(plan["decks"], opponent))
-    runs, failures = {}, []
+    expected = {(a, b, d, seat): first for a, b, d, seat, first in panel(plan["decks"], opponent)}
+    runs, failures, ledger = {}, [], {}
+    costs = {k: data[k] for k in ("preflight_ms", "evaluation_ms", "replay_ms")}
+    require(all(type(x) is int and x >= 0 for x in costs.values()), "invalid study costs")
+    order = list(map(tuple, plan["serial_order"]))
     for run in data["runs"]:
         key = (run["training_seed"], run["arm"])
         require(type(key[0]) is int and key[0] in plan["training_seeds"] and key[1] in ARMS
                 and key not in runs, "unknown or duplicate training run")
         runs[key] = run
         require(run["status"] in ("complete", "failed", "stopped", "void"), "unknown run status")
+        ledger[key] = attempts(run, order.index(key))
         if run["status"] != "complete":
             failures.append([*key, run["status"]])
     missing = sorted(set(product(plan["training_seeds"], ARMS)) - runs.keys())
+    charges = [attempt for key in order for attempt in ledger.get(key, [])]
+    require(len({a["receipt_sha256"] for a in charges}) == len(charges), "reused attempt receipt")
+    costs["training_ms"] = sum(a["elapsed_ms"] for a in charges)
+    costs["total_ms"] = sum(costs.values())
     header = {k: data[k] for k in ("budget", "opponent", *IDENTITIES)}
+    header["device_ms"] = costs
+    header["attempts"] = [[*key, ledger[key]] for key in order if key in ledger]
+    if costs["total_ms"] > TOTAL_MS or any(a["elapsed_ms"] > LIMIT_MS for a in charges):
+        return {**header, "status": "stopped", "reason": "device time ceiling exceeded",
+                "failed": sorted(failures), "missing": missing}
     if failures or missing:
         return {**header, "status": "incomplete", "failed": sorted(failures), "missing": missing}
+    require(all(v > 0 for v in costs.values()), "missing qualification, evaluation or replay charge")
+    try:
+        return complete_panel(plan, runs, expected, header)
+    except Stopped as exc:
+        return {**header, "status": "stopped", "reason": str(exc)}
 
+
+def complete_panel(plan, runs, expected, header):
+    budget, opponent = header["budget"], header["opponent"]
     observations, deltas = [], []
     reference_deals = None
-    training_schedules = set()
+    training_schedules, checkpoints = set(), set()
     for training_seed in plan["training_seeds"]:
         selections, scores = {}, {}
         training_schedule = runs[training_seed, "net8"]["training_schedule_sha256"]
@@ -172,9 +267,12 @@ def analyze(data):
         training_schedules.add(training_schedule)
         for arm in ARMS:
             run = runs[(training_seed, arm)]
-            require(all(run[k] == data[k] for k in IDENTITIES), "run identity differs")
+            require(all(run[k] == header[k] for k in IDENTITIES), "run identity differs")
             require(run["training_schedule_sha256"] == training_schedule, "unpaired training cases")
             selected = checkpoint(run["publications"], budget)
+            for row in run["publications"]:
+                require(row["checkpoint"] not in checkpoints, "duplicate published checkpoint")
+                checkpoints.add(row["checkpoint"])
             require(selected["checkpoint"] == run["evaluated_checkpoint"], "wrong evaluated checkpoint")
             selections[arm] = selected
             scores[arm] = score(run["games"], expected)
@@ -182,6 +280,7 @@ def analyze(data):
             if reference_deals is None:
                 reference_deals = deals
             require(reference_deals == deals, "initial deals differ")
+        require(training_schedule == training_identity(training_seed), "unexpected training schedule")
         matchups = []
         total = 0
         for a, b in product(plan["decks"], repeat=2):
@@ -203,22 +302,42 @@ def analyze(data):
         deltas.append(total)
     histories = [[s, a, runs[s, a]["training_schedule_sha256"], runs[s, a]["publications"]]
                  for s, a in product(plan["training_seeds"], ARMS)]
-    return {**header, "status": "complete", "primary": (budget, opponent) == ("games", OPPONENTS[0]),
+    primary = (budget, opponent) == ("games", OPPONENTS[0])
+    return {**header, "status": "complete", "primary": primary,
             "histories_sha256": sha256(canonical(histories).encode()).hexdigest(),
             "games_per_arm_per_seed": len(expected), "pairs": observations,
-            "summary": summarize(deltas, len(expected))}
+            "summary": summarize(deltas, len(expected), primary)}
+
+
+def reconcile(reports):
+    """Compare the same completed training history across all six exports."""
+    expected = set(product(("games", "time"), OPPONENTS))
+    seen = {(r["budget"], r["opponent"]) for r in reports}
+    require(len(reports) == len(expected) and seen == expected, "expected each panel exactly once")
+    if any(r["status"] != "complete" for r in reports):
+        return {"status": "incomplete", "panels": [
+            [r["budget"], r["opponent"], r["status"], r.get("reason")] for r in reports
+        ]}
+    for key in ("protocol_sha256", "allocation_sha256", "histories_sha256", "attempts", "device_ms"):
+        require(all(r[key] == reports[0][key] for r in reports), "study binding differs: " + key)
+    for opp in OPPONENTS:
+        pair = [r for r in reports if r["opponent"] == opp]
+        require(pair[0]["opponent_sha256"] == pair[1]["opponent_sha256"], "opponent changed")
+    return {"status": "complete", "panels": sorted(reports, key=lambda r: (r["budget"], r["opponent"]))}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", type=Path, nargs="?")
+    parser.add_argument("panel", type=Path, nargs="*")
     args = parser.parse_args(argv)
     try:
-        result = schedule() if args.panel is None else analyze(json.loads(args.panel.read_bytes()))
+        require(len(args.panel) in (0, 1, 6), "provide a single export or all six")
+        reports = [analyze(json.loads(p.read_bytes())) for p in args.panel]
+        result = (schedule() if not reports else reports[0] if len(reports) == 1 else reconcile(reports))
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(canonical(result))
-    return int(result.get("status") == "incomplete")
+    return int(result.get("status") in ("incomplete", "stopped"))
 
 
 if __name__ == "__main__":
