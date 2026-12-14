@@ -80,7 +80,7 @@ at the native boundary, before v2 serialization. It does not reconstruct
 London choices, a known bottom card from private history, full rules state,
 identical deals or all fields of an observation.
 
-## Unrated seat swaps
+## Common decks and unrated seat swaps
 
 The first shared Standard lists RG and UB have matching contents, but the
 ordinary Kernel v2 server accepts only Pauper. Use the three exact v2 deck
@@ -92,8 +92,9 @@ names and one Troll of Khazad-dûm. Keep both out.
 The [live v2 interface check](paper_protocol_check_v1.md) used Burn and
 Rally in both seat assignments. All four games ended naturally. Their
 ordered menu digests and host game digests replayed exactly within each
-engine. The live gorge adapter added automatic casting while keeping
-triggered payments interactive. The games use independent deals. Only
+engine. The live gorge profile permits automatic casting and retains
+interactive triggered payments. The check verifies the profile without
+assuming those triggers occurred. The games use independent deals. Only
 the fixture above matches a position.
 
 Retraining a common architecture requires comparable observation and

@@ -168,9 +168,11 @@ class Audit:
                 decision = message["seat_decision"]
                 seat = decision["acting_seat"]
                 view = decision["observation"]
+                players = view["players"]
                 require(not decision["extensions"] and seat == view["viewer"] and seat in self.streams
-                        and {p["seat"] for p in view["players"]} == {"p0", "p1"}
-                        and all(p["hand"] is None for p in view["players"] if p["seat"] != seat),
+                        and len(players) == 2 and {p["seat"] for p in players} == {"p0", "p1"}
+                        and all((isinstance(p["hand"], list) and len(p["hand"]) == p["hand_count"])
+                                if p["seat"] == seat else p["hand"] is None for p in players),
                         "unexpected viewer, hand or extension")
                 self.pending = message["step"], decision
             elif message["response_type"] == "terminal":

@@ -16,7 +16,8 @@ of what two menus offer in the same position.
 P1 has the other deck. Each row used a fresh engine and fresh seats, then
 repeated from reset with the same inputs. The host checked 1,359 steps in
 1,296 completed decision groups. All four passed. There were zero caps,
-forfeits, halts, validation violations or replay discrepancies. Each original appears once in the table. Exclude the separate 300-step capped
+forfeits, halts, validation violations or replay discrepancies. Each original
+appears once in the table. Exclude the separate 300-step capped
 minihost recording. There is no model, learned strength estimate, throughput
 measurement or rating here. The pass counts describe these trajectories
 only. Filtering singletons from training can change the state distribution
@@ -62,17 +63,21 @@ For each engine take the SHA-256 bytes of the ASCII string
 a public test vector. Use the [v2 derivation](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/python/spellbench/run_secret.py)
 at index 0 for Burn in P0 and 1 for Rally in P0. The host supplies the
 per-seat seeds, configured bot seed zero. Lists are visible, P0 starts,
-mulligans are off, and there are no extensions or search. The actor sees
-its own hand. The audit checks the viewer and redaction of the other hand
-on every prompt. It cannot rule out all indirect information leaks.
+mulligans are off, and there are no extensions or search. The audit checks
+the viewer, the length of the actor's hand against its count, and redaction
+of the other hand on every prompt. This leaves other zones and indirect
+information leaks outside the hand check.
 
 Each step consumes a SplitMix64 draw, including forced Pass. In addition
 to the [host validator and adjudication](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/python/spellbench/host/game.py),
 check that every selected ID is the expected index and the echoed semantics
-match that row. Hash the step number, actor, context, full ordered candidate
+match that row. This check reuses the bot's random number implementation.
+Hash the step number, actor, context, full ordered candidate
 list and selection together as canonical JSON. Hash the concatenation of
 those 32-byte step hashes for the menu digest. Compare this and the host
-game digest across fresh executions. This checks the protocol boundary.
+game digest across fresh executions. The host checks its own completed
+group count against the terminal message. The [game digest](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/python/spellbench/digests.py)
+covers the terminal outcome and winner. This checks the protocol boundary.
 A bug in a rules engine could still offer an illegal move consistently.
 
 Use 120 s startup and engine response timeouts, 60 s game start and

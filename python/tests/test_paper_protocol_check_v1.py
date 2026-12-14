@@ -27,7 +27,8 @@ def fixture():
                     reason="draw", step_count=1, decision_count=1)
     result = SimpleNamespace(**terminal, decisions_checked=1, game_digest="public", violation=None)
     seat = dict(acting_seat="p1", extensions={}, context={"kind": "priority"},
-                observation=dict(viewer="p1", players=[dict(seat="p0", hand=None), dict(seat="p1", hand=[])]),
+                observation=dict(viewer="p1", players=[dict(seat="p0", hand=None),
+                                                        dict(seat="p1", hand=[], hand_count=0)]),
                 candidates=[dict(candidate_id=0, semantic={"kind": "pass"})])
     events = [
         dict(request_type="reset", request_id="1"),
@@ -58,6 +59,8 @@ class ProtocolTests(unittest.TestCase):
         for mutate in (
             lambda e: e[1]["seat_decision"]["observation"].update(viewer="p0"),
             lambda e: e[1]["seat_decision"]["observation"]["players"][0].update(hand=[]),
+            lambda e: e[1]["seat_decision"]["observation"]["players"][1].update(hand=None),
+            lambda e: e[1]["seat_decision"]["observation"]["players"][1].update(hand_count=1),
             lambda e: e[1]["seat_decision"].update(extensions={"native": {}}),
             lambda e: e[1]["seat_decision"]["candidates"][0].update(candidate_id=False),
             lambda e: e[1]["seat_decision"]["candidates"].append(dict(candidate_id=1, semantic={"kind": "pass"})),
