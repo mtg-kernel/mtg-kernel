@@ -4235,6 +4235,8 @@ fn collect_episode_hooked_with_options_v1(
     }
     let mut decisions = Vec::new();
     let mut search_played = Vec::new();
+    #[cfg(feature = "fixture-flat-v4-json")]
+    let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 attribution, kept only with typed refusals: the last submitted
     // action's source card and seat.
     let mut last_action: Option<(Option<u16>, u8)> = None;
@@ -4273,6 +4275,10 @@ fn collect_episode_hooked_with_options_v1(
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
                 validate_trajectory(&result)?;
+                #[cfg(feature = "fixture-flat-v4-json")]
+                if let Some(fixture) = fixture {
+                    fixture.finish_v1(result.decisions.len())?;
+                }
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {

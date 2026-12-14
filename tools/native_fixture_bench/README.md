@@ -46,6 +46,29 @@ The checked-in release profile (thin LTO, `codegen-units = 1`) needs well over 1
 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
 ```
 
+### Optional FlatV4 transport diagnostic (#1230)
+
+Build a single CPU trainer with the extra Cargo feature
+`--features fixture-flat-v4-json`. Pass the **same executable** to both
+`--baseline` and `--candidate` under different names and add `--flat-v4-json`
+to `bench.py run`. Use shared `--env` settings only. The driver rejects
+`--arm-env` and checks parity as a single build. The usual fixture generation,
+guard, retention and comparison rules still apply.
+
+The driver passes `--fixture-flat-v4 direct` to A and `--fixture-flat-v4 json`
+to B. For each acting seat, B serializes the filled FlatV4 tensor's 13 vectors
+to JSON once in memory and decodes them back into the scorer's tensor slot.
+The existing cache lookup, forward, menu order, seat RNG and trajectory capture
+all use the same code in both arms. The diagnostic excludes IPC and bot selection.
+Leaving the feature off removes the hooks and the native option.
+
+Each process checks its score count against the policy decisions recorded for
+both seats, including cache hits. A must report zero round trips. B must report
+one per decision. The driver retains the stdout-only `fixture_flat_v4` counts
+in sample and receipt order, prefix first on a cold resume, and rejects missing
+or inconsistent evidence. These counts are separate from the learner-only work
+rates. Run files and the timed interval stay unchanged.
+
 ## 2. Generate the fixture
 
 The generator is an ignored lib test of the candidate source, `native_expanded_training_run_v1::fixture_bench_v1::write_native_fixture_v1`.

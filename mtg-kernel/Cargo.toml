@@ -74,6 +74,9 @@ flat-action-diagnostic = []
 # Environment-only microprofile for the production V2 full tensorizer. The
 # feature exposes no trainer or model shortcut and is off in normal builds.
 native-flat-tensorizer-diagnostic = []
+# Native fixture only. The same executable can score directly or round-trip
+# the actor's filled FlatV4 tensor through the existing JSON representation.
+fixture-flat-v4-json = []
 # Measurement-only counters (tensorize-cost lane): cumulative wall time and
 # call counts of tensorizer fill, packet encode and pooled forward, printed by
 # the multirun pilot. Off by default; production builds carry no counters.
