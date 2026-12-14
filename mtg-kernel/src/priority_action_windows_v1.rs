@@ -30,6 +30,15 @@ use crate::engine::{self, Action, Decision};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Step};
 
+/// Session and replay configuration for ordinary Pauper episodes with
+/// explicit per-seat access to all engine priority windows.
+pub mod pauper_full_v1;
+
+/// Only the checked Pauper session builder can issue this rule. The shared
+/// episode and search configuration readers retain their existing vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PauperFullSeatV1(());
+
 /// One seat's priority-window rule. The episode field is absent for today's
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,6 +59,10 @@ pub enum SeatPriorityWindowsV1 {
     /// The shared engine-window mode requires this selection in both seats.
     #[serde(rename = "engine-windows-v1")]
     EngineWindowsV1,
+    /// In memory only. Persist the episode and seat mask through
+    /// [`pauper_full_v1::PauperPriorityEpisodeV1`].
+    #[serde(skip)]
+    PauperFullV1(PauperFullSeatV1),
 }
 
 impl SeatPriorityWindowsV1 {
@@ -106,6 +119,7 @@ pub fn offer_v1(
 ) -> bool {
     match rule {
         SeatPriorityWindowsV1::HarnessV2 | SeatPriorityWindowsV1::EngineWindowsV1 => false,
+        SeatPriorityWindowsV1::PauperFullV1(_) => true,
         SeatPriorityWindowsV1::ActionWindowsV1 => has_action_or_enabling_mana_v1(state, options),
         SeatPriorityWindowsV1::ActionWindowsEndStepV1 => {
             end_step_scope_v1(state, options.player)
@@ -620,6 +634,17 @@ mod tests {
             ])
             .is_ok());
         assert!(flagged.set_engine_window_seats_v1([false, true]).is_err());
+    }
+
+    #[test]
+    fn full_priority_is_not_a_shared_rule_name() {
+        let full = SeatPriorityWindowsV1::PauperFullV1(PauperFullSeatV1(()));
+        assert!(serde_json::to_string(&full).is_err());
+        for name in ["PauperFullV1", "pauper-full-v1", "full-priority-v1"] {
+            assert!(
+                serde_json::from_value::<SeatPriorityWindowsV1>(serde_json::json!(name)).is_err()
+            );
+        }
     }
 
     #[test]
