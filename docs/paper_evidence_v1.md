@@ -29,10 +29,10 @@ Rally game ending naturally with seat 1 winning. The earlier incomplete attempt
 and the earlier two-trace capture are excluded. Only the released three-trace
 recording enters the arithmetic below. No train/test assignment applies.
 
-* **60 recorded seat 0 searches, 153 legal rows.** Recompute every signed mean
+* **60 seat 0 searches, 153 recorded action rows.** Recompute every signed mean
   with truncation toward zero, check the count and action indices, then reconstruct
   the little-endian root digest including the executed move and resource counts.
-  See [the viewer's independent implementation](https://github.com/mtg-kernel/mtg-kernel/blob/5eee10893f9430dd69727151088834546177d6be/viewer/src/recording.ts#L269-L287).
+  See [the viewer's independent implementation](https://github.com/mtg-kernel/mtg-kernel/blob/5eee10893f9430dd69727151088834546177d6be/viewer/src/recording.ts#L268-L286).
   Each visible distribution sums to exactly 2^64. The sample differs from the
   executed action on 10 frames. The alternatives were never played out here.
 * **Three recorded traversals.** Only these frames contain the paths needed to

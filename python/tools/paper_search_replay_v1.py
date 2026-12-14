@@ -45,6 +45,7 @@ def root_digest(frame):
     for i, stat in enumerate(s["stats"]):
         check(number(stat["index"]) == i, "root order differs")
         count, total = number(stat["visits"]), signed(stat["valueSum"])
+        check(-2**63 <= total < 2**63, "root sum out of range")
         visits += count
         check(count or not total, "nonzero value for an unvisited row")
         mean = (abs(total) // count if count else 0) * (-1 if total < 0 else 1)

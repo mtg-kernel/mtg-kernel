@@ -53,6 +53,12 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             audit.root_digest(f)
 
+    def test_root_sum_must_fit_its_wire_width(self):
+        f = recording()
+        f["search"]["stats"][0]["valueSum"] = str(2**63)
+        with self.assertRaisesRegex(ValueError, "root sum"):
+            audit.root_digest(f)
+
     def test_unaltered_root_does_not_excuse_changed_leaf_backup_or_link(self):
         for key, value in (("edgeValueSums", ["-1"]), ("visits", 1), ("children", [[0]])):
             with self.subTest(key=key):
