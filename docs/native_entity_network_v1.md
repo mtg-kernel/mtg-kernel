@@ -26,6 +26,13 @@ There is no change to S, net-8, the default collector or campaign settings.
   authorized player graph and legal targets in an example. For externally
   assembled batches use `scorer.score(&graphs)?` on trusted graphs. The
   column checks cannot verify their provenance or their legal visibility.
+* For a [native trigger menu](../mtg-kernel/src/step_bound_v1/native_trigger_order_v1.rs),
+  form the graph with `trigger_graph_v1(menu.observation(), menu.ordered_prefix(), menu.remaining())`.
+  Score it with `scorer.score(&[&graph])?`. If the policy selects logit
+  position `j`, submit `order.pick(&menu, menu.remaining()[j])?`. Use
+  this mapping again for the forced last pick. After earlier selections,
+  a logit position can differ from the original occurrence index.
+  Call `order.finish()?` once when the group is complete.
 * Each local cache key covers the stage, previous row, and every retained
   child signature with its label row in order. It has no game handle.
   FIFO eviction affects reuse only. A cache belongs to one immutable
@@ -94,4 +101,9 @@ Compare native f32 with absolute tolerance 5e-6 plus 1e-4 times the reference
 magnitude. Within the same native build require exact cached and uncached
 outputs and byte-identical restored state after the second dropout update.
 An additional live test plays one legal step in each seat, including a
-hidden-card control and session replay. The included target is synthetic.
+hidden-card control and session replay. A Pauper test also scores all 28
+rows of seven successive menus with and without caching. Seven simultaneous
+sacrifices give one Gixian Infiltrator seven identical-looking triggers.
+The last menu's only logit is at position zero and selects original index
+one. The full order commits as one rules action. The included training
+target is synthetic.

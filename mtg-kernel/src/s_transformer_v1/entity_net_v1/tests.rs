@@ -345,3 +345,84 @@ fn native_entity_v1_singleton_trains_value_only_and_ignores_absent_features() {
     }
     assert!(grad.iter().any(|&v| v != 0.));
 }
+
+#[cfg(not(feature = "limited-fdn-fixtures"))]
+#[test]
+fn native_entity_v1_seven_equal_triggers_score_live_rows_and_commit_once() {
+    use crate::actor_graph_v1::trigger_graph_v1;
+    use crate::card_def::card_id_by_name;
+    use crate::event::{self, ProposedEvent};
+    use crate::ids::PlayerId;
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::state::{GameState, Step, Zone};
+    use crate::step_bound_v1::native_trigger_order_v1::NativeTriggerOrderV1;
+
+    // Seven equal-looking triggers, all from the same live permanent.
+    let land = card_id_by_name("Swamp").unwrap();
+    let mut deck = [land; 8];
+    deck[0] = card_id_by_name("Gixian Infiltrator").unwrap();
+    let mut state = GameState::new_from_libraries(&deck, &[], crate::rl::card_name, 11);
+    state.step = Step::Main1;
+    let mut moves = Vec::new();
+    for _ in deck {
+        let id = state.draw_card(PlayerId::P0).unwrap();
+        moves.push(ProposedEvent::zone_change(id, Zone::Battlefield));
+    }
+    event::propose_and_commit_batch(&mut state, moves);
+    let lands: Vec<_> = state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&id| state.objects.get(id).card_def == land)
+        .collect();
+    assert_eq!(lands.len(), 7);
+    event::commit_sacrifice_death_group_v1(&mut state, &lands);
+    state.engine.pending_triggers = crate::trigger::collect_and_process(&mut state);
+    let mut surface = PolicySurfaceV5::new();
+    let decision = surface.next_decision(&mut state).unwrap();
+    let mut order =
+        NativeTriggerOrderV1::try_open(&mut state, &mut surface, &decision, Default::default())
+            .unwrap()
+            .unwrap();
+
+    let net = model(recipe(&cases()));
+    let mut cached = net.scorer(1024).unwrap();
+    let mut direct = net.scorer(0).unwrap();
+    let mut original = Vec::new();
+    let mut picked = Vec::new();
+    let mut total = 0;
+    // Replay menu positions. After the first pick a position no longer
+    // necessarily equals the original index required by the live driver.
+    for row in [0, 1, 2, 3, 2, 1, 0] {
+        let menu = order.menu().unwrap().unwrap();
+        assert_eq!(menu.ordered_prefix(), picked.as_slice());
+        let graph =
+            trigger_graph_v1(menu.observation(), menu.ordered_prefix(), menu.remaining()).unwrap();
+        if picked.is_empty() {
+            let triggers = &menu
+                .observation()
+                .projection
+                .surface
+                .engine_context
+                .pending_triggers;
+            assert!(triggers.windows(2).all(|pair| pair[0] == pair[1]));
+            original.clone_from(&graph.live_rows);
+        }
+        let expected: Vec<_> = menu.remaining().iter().map(|&i| original[i]).collect();
+        assert_eq!(graph.live_rows, expected);
+        let out = cached.score(&[&graph]).unwrap();
+        assert_eq!(out, direct.score(&[&graph]).unwrap());
+        assert_eq!(out[0].logits.len(), 7 - picked.len());
+        total += out[0].logits.len();
+        let index = menu.remaining()[row];
+        order.pick(&menu, index).unwrap();
+        picked.push(index);
+    }
+    assert_eq!(total, 28);
+    assert_eq!(picked, [0, 2, 4, 6, 5, 3, 1]);
+    assert!(order.menu().unwrap().is_none());
+    let counts = order.finish().unwrap();
+    assert_eq!(counts.policy_steps, 7);
+    assert_eq!(counts.physical_decisions, 1);
+    assert_eq!(state.stack.len(), 7);
+}
