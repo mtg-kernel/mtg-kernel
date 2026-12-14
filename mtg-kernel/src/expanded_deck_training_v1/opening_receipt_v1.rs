@@ -1,0 +1,199 @@
+//! An opt-in preboard opening receipt for a trusted, in-process collector.
+//! Never send a receipt to a player, encoder, search key or policy. See
+//! docs/native_opening_receipt_v1.md for the hash contract and limitations.
+
+use super::{ensure, err, ExpandedEpisodeV1, FastActorSessionV1, PlayerId};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// Separate from the session, its public observation and any policy snapshot.
+/// Seat assignment is the requested assignment. The caller must bind the
+/// actual policy identities and the responses they generated separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpeningReceiptV1 {
+    pub episode_sha256: String,
+    pub deal_seed: u64,
+    pub starting_player: u8,
+    pub learner_seat: u8,
+    pub deal_sha256: String,
+}
+
+impl ExpandedEpisodeV1 {
+    /// Start the session that produced this receipt. Exact 60/15, ordinary
+    /// keep-seven, no prefix, no variant rules. No policy is loaded or run.
+    pub fn start_with_opening_receipt_v1(
+        &self,
+    ) -> Result<(FastActorSessionV1, OpeningReceiptV1), String> {
+        ensure(
+            !self.postboard
+                && self.deck_format.is_none()
+                && self.opening.is_none()
+                && self.reset.is_none()
+                && self.priority_windows.is_none()
+                && self.runtime_rules.is_none()
+                && self.max_stack_objects.is_none()
+                && !self.cube_flat_action_contract
+                && !self.flat_v9,
+            "opening receipt requires an ordinary preboard 60/15 episode",
+        )?;
+        // Same registration, seat, size, opening and opponent validation
+        // as ordinary collection. The configuration sorts both mainboards.
+        let configs = self.configurations()?;
+        let (session, deal_sha256) = FastActorSessionV1::reset_registered_opening_v1(
+            self.seed,
+            self.max_physical_decisions,
+            self.max_policy_steps,
+            self.selected.each_ref().map(|d| d.label.clone()),
+            configs.each_ref().map(|d| d.mainboard().to_vec()),
+            PlayerId(self.starting_player),
+        )
+        .map_err(err)?;
+        let receipt = OpeningReceiptV1 {
+            episode_sha256: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(self).map_err(err)?)
+            ),
+            deal_seed: self.seed,
+            starting_player: self.starting_player,
+            learner_seat: self.learner_seat,
+            deal_sha256,
+        };
+        Ok((session, receipt))
+    }
+}
+
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
+mod tests {
+    use super::super::{episode_session_for_test_v1, ExpandedDeckListV1};
+    use super::*;
+    use crate::priority_action_windows_v1::SeatPriorityWindowsV1;
+    use crate::rl_session::FastActorResponseV1;
+
+    fn episode(ids: [&str; 2], seed: u64, starter: u8, seat: u8) -> ExpandedEpisodeV1 {
+        let registered = ids.map(|id| {
+            let deck = crate::sideboard::checked_in_pauper_registered_deck_by_id_v1(id).unwrap();
+            let deck = deck.registered_configuration();
+            ExpandedDeckListV1 {
+                label: id.into(),
+                mainboard: deck.mainboard().to_vec(),
+                sideboard: deck.sideboard().to_vec(),
+            }
+        });
+        ExpandedEpisodeV1 {
+            id: "opening".into(),
+            seed,
+            starting_player: starter,
+            learner_seat: seat,
+            opponent: None,
+            opponent_kind: None,
+            opponent_search: None,
+            selected: registered.clone(),
+            registered,
+            postboard: false,
+            max_physical_decisions: 100_000,
+            max_policy_steps: 200_000,
+            cube_flat_action_contract: false,
+            flat_v9: false,
+            max_stack_objects: None,
+            runtime_rules: None,
+            reset: None,
+            opening: None,
+            mulligan_modes: None,
+            priority_windows: None,
+            london_keep_offset: None,
+            deck_format: None,
+        }
+    }
+
+    #[test]
+    fn opening_receipt_v1_matches_independent_deals_and_ordinary_session() {
+        // Burn vs Rally repeats 0 and 1 from the public development schedule.
+        // Generated independently with environment_randomization_v2_reference.
+        for (seed, first, hashes) in [
+            (
+                7_095_852_784_692_750,
+                0,
+                [
+                    "df7a114e74c138c5bb868685fea7d64bdfd4b7b8a137f5ad6dd17c67e6638116",
+                    "d446de3a544b92c30d0d0c1aaae0e2f5386a4a29fca5e93762a35d9f842ac2cc",
+                ],
+            ),
+            (
+                1_590_968_166_637_300,
+                1,
+                [
+                    "9ae8743475035fda5dccc71f29982678ebca2ed54661eb8a6dc679c2cc63ea5f",
+                    "6bc464ddb76b7c53bae3d28db22ef0cec0a69220e2ea8c5c25e7a4b7d60b5c87",
+                ],
+            ),
+        ] {
+            for (seat, expected) in hashes.into_iter().enumerate() {
+                let ids = if seat == 0 {
+                    ["Burn", "Rally"]
+                } else {
+                    ["Rally", "Burn"]
+                };
+                let e = episode(ids, seed, first, seat as u8);
+                let original = episode_session_for_test_v1(&e).unwrap();
+                let (live, receipt) = e.start_with_opening_receipt_v1().unwrap();
+                assert_eq!(receipt.deal_sha256, expected);
+                assert_eq!(receipt.deal_seed, seed);
+                assert_eq!(receipt.starting_player, first);
+                assert_eq!(receipt.learner_seat as usize, seat);
+                assert_eq!(
+                    original.diagnostic_state_hash(),
+                    live.diagnostic_state_hash()
+                );
+                assert_eq!(original.current_response(), live.current_response());
+                let FastActorResponseV1::Decision(d) = live.current_response() else {
+                    panic!("expected a live opening")
+                };
+                assert_eq!(
+                    original.actor_visible_decision_v4(d).unwrap(),
+                    live.actor_visible_decision_v4(d).unwrap()
+                );
+                let again: ExpandedEpisodeV1 =
+                    serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+                assert_eq!(again.start_with_opening_receipt_v1().unwrap().1, receipt);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_receipt_v1_mirror_keeps_the_deal_and_binds_the_requested_seat() {
+        let mut e = episode(["Affinity"; 2], 5_329_499_723_806_235, 0, 0);
+        let (_, a) = e.start_with_opening_receipt_v1().unwrap();
+        assert_eq!(
+            a.deal_sha256,
+            "cd42ffbc9009a0ed53351c6383051589155a9a25b3c53f1c768a0b427fa1b35d"
+        );
+        e.learner_seat = 1;
+        let (_, b) = e.start_with_opening_receipt_v1().unwrap();
+        assert_eq!(a.deal_sha256, b.deal_sha256);
+        assert_ne!(a.episode_sha256, b.episode_sha256);
+        e.seed += 1;
+        let (_, c) = e.start_with_opening_receipt_v1().unwrap();
+        assert_ne!(c.deal_sha256, b.deal_sha256);
+    }
+
+    #[test]
+    fn opening_receipt_v1_preserves_preflight_and_refuses_off_profile_episodes() {
+        let original = episode(["Burn", "Rally"], 17, 0, 0);
+        let reject = |mutate: fn(&mut ExpandedEpisodeV1)| {
+            let mut copy = original.clone();
+            mutate(&mut copy);
+            assert!(copy.start_with_opening_receipt_v1().is_err());
+        };
+        reject(|e| e.postboard = true);
+        reject(|e| e.learner_seat = 2);
+        reject(|e| e.starting_player = 2);
+        reject(|e| e.selected.swap(0, 1));
+        reject(|e| e.max_physical_decisions = 0);
+        reject(|e| e.flat_v9 = true);
+        reject(|e| e.cube_flat_action_contract = true);
+        reject(|e| e.priority_windows = Some([SeatPriorityWindowsV1::HarnessV2; 2]));
+        reject(|e| {
+            e.opening = Some(crate::rl_session::pauper_london_v1::PauperOpeningV1::LondonV1)
+        });
+    }
+}

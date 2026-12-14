@@ -11,6 +11,7 @@ pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
 pub mod exploration_probe_v1;
 pub mod no_state_digest_v1;
+pub mod opening_receipt_v1;
 #[cfg(any(test, feature = "experimental-burn-net8-packed-cuda-v1"))]
 pub mod own_registration;
 pub mod s_learner_v1;

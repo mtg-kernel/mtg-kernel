@@ -1004,7 +1004,61 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            |_| Ok(()),
         )
+        .map(|(session, ())| session)
+    }
+
+    /// Same order as the ordinary explicit V3 reset. Advance under V2,
+    /// then install V3. Only the trusted caller receives the opening hash.
+    pub(crate) fn reset_registered_opening_v1(
+        seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        deck_ids: SessionDeckIdsV1,
+        mainboards: [Vec<u16>; 2],
+        starting_player: PlayerId,
+    ) -> Result<(Self, String), RlSessionError> {
+        let (session, receipt) = Self::reset_explicit_decks_v2_with_contract_v1(
+            1,
+            seed,
+            max_physical_decisions,
+            max_policy_steps,
+            deck_ids,
+            mainboards,
+            Some(starting_player),
+            [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
+            None,
+            FlatActionContractModeV1::V2,
+            |state| {
+                if state.active_player != starting_player
+                    || state
+                        .players
+                        .iter()
+                        .any(|p| p.hand.len() != 7 || p.library.len() != 53)
+                {
+                    return Err(session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "unexpected registered opening",
+                    ));
+                }
+                let cards = state.players.each_ref().map(|p| {
+                    [&p.hand, &p.library].map(|zone| {
+                        zone.iter()
+                            .map(|&id| state.objects.get(id).card_def)
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let bytes = serde_json::to_vec(&cards).map_err(|_| {
+                    session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "opening serialization failed",
+                    )
+                })?;
+                Ok(format!("{:x}", Sha256::digest(bytes)))
+            },
+        )?;
+        Ok((session.into_flat_action_v3(), receipt))
     }
 
     pub fn reset_with_decks_and_limits_flat_action_v3(
