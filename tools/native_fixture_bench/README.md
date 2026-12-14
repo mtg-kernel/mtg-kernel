@@ -94,6 +94,32 @@ For every sample, the driver records:
 - durable completed iterations, the state at each boundary and storage bytes;
 - the cache diagnostics file, from `MTG_KERNEL_CACHE_DIAGNOSTICS_V1`.
 
+### Completed work per second
+
+After the process exits, the driver reads the collection and update receipts
+pinned by each completed iteration. It divides each total below by the final
+process's wall time, including startup, validation and publication. Higher is
+better for all three rates.
+
+| Metric | Work counted |
+|---|---|
+| `games_per_second` | One completed game per trajectory in the collection consumed by the update |
+| `learner_physical_decisions_per_second` | Learner game decisions (`physical_decisions` in the update) |
+| `learner_policy_substeps_per_second` | Learner policy selections (`policy_substeps` in the update). A game decision can require several selections. |
+
+The final process's ordered iteration numbers, Adam steps and checkpoint pins
+must match the durable boundaries. For a cold resume the archive also contains
+iteration 0, which ran in the first process. Its counts and wall time are
+excluded. Only timed samples enter the A-B-B-A comparison.
+
+A missing or invalid count in any included iteration leaves that rate
+unavailable for the sample. Unverified or mismatched receipts cannot supply
+rates. The driver keeps the counts in `samples.jsonl` before pruning. Both
+`compare` and `receipt` use those counts even if the run tree is gone. Older
+samples containing only timings remain readable and supply no inferred rates.
+
+### Cache diagnostics
+
 The driver sets `MTG_KERNEL_CACHE_DIAGNOSTICS_V1` for every sample by default.
 Use `--no-cache-diagnostics` for a matched timing run that excludes diagnostic
 report creation. It also removes an inherited diagnostics path from the sample

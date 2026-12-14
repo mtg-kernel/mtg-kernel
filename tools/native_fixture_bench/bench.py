@@ -24,6 +24,7 @@ import argparse
 import functools
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -94,6 +95,14 @@ PREPARATION_FIELDS = (
     "opponent_loading_seconds",
     "parallel_replay_seconds",
 )
+# Counts are not timings. In particular, summing a subset of receipts can
+# silently compare different workloads.
+WORK_RATES = {
+    "games": "games_per_second",
+    "physical_decisions": "learner_physical_decisions_per_second",
+    "policy_substeps": "learner_policy_substeps_per_second",
+}
+PARITY_OK = ("reference", "identical", "equal_up_to_accounted_fields")
 # Compared metrics: name -> True when lower is better.
 PROCESS_METRICS = {
     "wall_seconds": True,
@@ -101,6 +110,7 @@ PROCESS_METRICS = {
     "sys_seconds": True,
     "max_rss_mib": True,
     "updates_per_hour": False,
+    **dict.fromkeys(WORK_RATES.values(), False),
     "outside_iterations_seconds": True,
 }
 
@@ -724,11 +734,55 @@ def map_pin(path, prefix: str) -> str | None:
     return relative.as_posix() if relative.parts and ".." not in relative.parts else None
 
 
-def mapped_json(tree: Path, prefix: str, pin) -> dict | None:
+def mapped_receipt(tree: Path, prefix: str, pin, directory: Path) -> tuple[dict, Path | None]:
+    """Keep the original timing fields, but count only bytes pinned by this iteration."""
     relative = map_pin(pin.get("path") if isinstance(pin, dict) else None, prefix)
     if relative is None or not (tree / relative).is_file():
-        return None
-    return read_json(tree / relative)
+        return {}, None
+    path = tree / relative
+    data = path.read_bytes()
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        return {}, None
+    if (document.get("complete") is not True or not path.is_relative_to(directory)
+            or hashlib.sha256(data).hexdigest() != pin.get("sha256")):
+        return document, None
+    return document, path.relative_to(tree)
+
+
+def work_counts(prefix: str, identity: dict, collection: dict, collection_path: Path,
+                update: dict, update_path: Path) -> dict:
+    """One game per published trajectory used by the matching learner update."""
+    trajectories = collection.get("trajectories")
+    checkpoint = update.get("checkpoint")
+    if (collection.get("schema") != "mtg-kernel-expanded-deck-collection/v1"
+            or update.get("schema") != "mtg-kernel-expanded-deck-update/v1"
+            or not isinstance(trajectories, list) or not trajectories
+            or update.get("trajectories") != trajectories
+            or not isinstance(checkpoint, dict)
+            or map_pin(checkpoint.get("path"), prefix) != update_path.with_name("checkpoint.json").as_posix()
+            or checkpoint.get("sha256") != identity.get("checkpoint_sha256")
+            or update.get("after_state_sha256") != identity.get("state_sha256")
+            or type(update.get("adam_step")) is not int
+            or update["adam_step"] != identity.get("adam_step")):
+        return {}
+    paths = set()
+    for pin in trajectories:
+        if (not isinstance(pin, dict) or not isinstance(pin.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", pin["sha256"])):
+            return {}
+        name = map_pin(pin.get("path"), prefix)
+        if not name:
+            return {}
+        path = Path(name)
+        if path.parent != collection_path.parent or path in paths:
+            return {}
+        paths.add(path)
+    counts = {"games": len(paths), "checkpoint": checkpoint}
+    for field in ("physical_decisions", "policy_substeps"):
+        if valid_count(update.get(field)):
+            counts[field] = update[field]
+    return counts
 
 
 def boundaries(tree: Path, prefix: str) -> list[dict]:
@@ -758,7 +812,7 @@ def boundaries(tree: Path, prefix: str) -> list[dict]:
 
 
 def iteration_receipts(tree: Path, prefix: str) -> list[dict]:
-    """Phase timings recorded in each completed iteration's receipts."""
+    """Read phase timings and work counts after the process clock has stopped."""
     rows = []
     iterations = tree / "iterations"
     if not iterations.is_dir():
@@ -769,8 +823,11 @@ def iteration_receipts(tree: Path, prefix: str) -> list[dict]:
             continue
         receipt = read_json(complete)
         row = {"iteration": receipt.get("iteration")}
-        collection = mapped_json(tree, prefix, receipt.get("collection")) or {}
-        update = mapped_json(tree, prefix, receipt.get("update")) or {}
+        collection, collect_path = mapped_receipt(tree, prefix, receipt.get("collection"), directory)
+        update, update_path = mapped_receipt(tree, prefix, receipt.get("update"), directory)
+        if collect_path and update_path:
+            row.update(work_counts(prefix, receipt.get("output_identity") or {}, collection, collect_path,
+                                   update, update_path))
         for field in COLLECTION_FIELDS:
             row[field] = collection.get(field)
         for field in UPDATE_FIELDS:
@@ -1004,6 +1061,78 @@ def verdict(baseline: list[float], candidate: list[float], blocks: list[tuple],
     return result
 
 
+def valid_count(value) -> bool:
+    # A native update has at least one learner group, each with at least one
+    # selected substep. JSON booleans and whole-valued floats are not counts.
+    return type(value) is int and 0 < value < 2**64
+
+
+def timed_receipts(sample: dict) -> list[dict]:
+    """Match the final process's stdout to its exact suffix of durable receipts."""
+    def matches(value, expected):
+        return type(value) is int and value == expected
+
+    # A cold resume alone starts with a durable prefix. Its first invocation
+    # is capped at one iteration and has its own clock.
+    start = 1 if sample.get("kind") == "cold_resume" else 0
+    processes = sample.get("processes", [])
+    if (not isinstance(processes, list) or len(processes) != start + 1
+            or processes[-1] != sample.get("process")
+            or (start and not matches(sample.get("first_process_completed"), start))):
+        return []
+    rows = sample.get("iteration_receipts", [])
+    states = sample.get("boundaries", [])
+    lines = sample.get("iterations_stdout", [])
+    if (not lines or not all(isinstance(items, list) for items in (rows, states, lines))
+            or len(rows) != len(states) or len(rows) != start + len(lines)
+            or not matches(sample.get("completed_iterations"), len(rows))
+            or not matches(sample.get("durable_completed_iterations"), len(rows))
+            or not matches(sample.get("newly_completed_iterations"), len(lines))):
+        return []
+    for i, (row, state) in enumerate(zip(rows, states)):
+        if (not isinstance(row, dict) or not isinstance(state, dict)
+                or not matches(row.get("iteration"), i) or not matches(state.get("iteration"), i)):
+            return []
+        if i < start:
+            continue
+        line = lines[i - start]
+        checkpoint = row.get("checkpoint")
+        if (not isinstance(line, dict) or not matches(line.get("completed_iteration"), i)
+                or not matches(line.get("adam_step"), state.get("adam_step"))
+                or not isinstance(checkpoint, dict) or checkpoint != line.get("checkpoint")
+                or not checkpoint.get("sha256") or checkpoint["sha256"] != state.get("checkpoint_sha256")):
+            return []
+    return rows[start:]
+
+
+def work_rates(sample: dict) -> dict:
+    """One missing count invalidates that rate for the whole measured interval."""
+    if (sample.get("ok") is not True or sample.get("complete") is not True
+            or (sample.get("parity") or {}).get("status", "reference") not in PARITY_OK):
+        return {}
+    wall = (sample.get("process") or {}).get("wall_seconds")
+    if not is_number(wall) or not 0 < wall < math.inf:
+        return {}
+    rows = timed_receipts(sample)
+    if not rows:
+        return {}
+
+    # Every native learner decision has at least one selected substep.
+    inconsistent = any(valid_count(row.get("physical_decisions"))
+                       and valid_count(row.get("policy_substeps"))
+                       and row["physical_decisions"] > row["policy_substeps"] for row in rows)
+    rates = {}
+    for field, name in WORK_RATES.items():
+        if field != "games" and inconsistent:
+            continue
+        counts = [row.get(field) for row in rows]
+        if all(map(valid_count, counts)):
+            rate = sum(counts) / wall
+            if math.isfinite(rate):
+                rates[name] = rate
+    return rates
+
+
 def sample_metrics(sample: dict) -> dict:
     """The compared numbers of one completed sample."""
     metrics = {name: sample["process"][name] for name in
@@ -1011,6 +1140,7 @@ def sample_metrics(sample: dict) -> dict:
     completed = sample["newly_completed_iterations"]
     wall = sample["process"]["wall_seconds"]
     metrics["updates_per_hour"] = completed * 3600 / wall if wall > 0 else None
+    metrics.update(work_rates(sample))
     for field in SCHEDULER_FIELDS:
         values = [line.get("scheduler_timing", {}).get(field) for line in sample["iterations_stdout"]]
         if values and all(is_number(value) for value in values):
@@ -1066,8 +1196,7 @@ def compare_case(case: str, samples: list[dict], arms: dict) -> dict:
     cold = [s for s in samples if s["kind"] == "cold_resume"]
     failures = [{"ordinal": s["ordinal"], "arm": s["arm"], "kind": s["kind"], "error": s.get("error")}
                 for s in samples if not s["ok"]]
-    parity_ok = all(p["status"] in ("reference", "identical", "equal_up_to_accounted_fields")
-                    for p in parity)
+    parity_ok = all(p["status"] in PARITY_OK for p in parity)
     provenance = {arms[l]["name"]: sorted({json.dumps(s.get("run_provenance"), sort_keys=True)
                                            for s in by_arm[l]}) for l in "AB"}
     return {"timed_samples": {arms[l]["name"]: len(by_arm[l]) for l in "AB"},
@@ -1217,6 +1346,9 @@ def run(args) -> int:
                                         across_builds=reference["arm_letter"] != entry["arm_letter"])
             sample["parity"] = comparison.summary()
             sample["parity"]["reference_ordinal"] = reference["ordinal"]
+            if sample["parity"]["status"] == "mismatch":
+                for name in WORK_RATES.values():
+                    sample["metrics"].pop(name, None)
         if (args.keep_runs == "reference" and sample["ok"]
                 and references.get(entry["case"]) is not sample
                 and (sample.get("parity") or {}).get("status") in (
@@ -1263,6 +1395,20 @@ def finish(out: Path, manifest: dict, samples: list[dict]) -> int:
     return 0 if comparison["ok"] else 1
 
 
+def read_samples(out: Path) -> list[dict]:
+    """Rebuild rates from the retained counts, without reopening pruned run trees."""
+    samples = [json.loads(line)
+               for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
+    for sample in samples:
+        metrics = sample.get("metrics", {})
+        for name in WORK_RATES.values():
+            metrics.pop(name, None)
+        # Earlier v1 samples contain only receipt timings. They remain usable
+        # without estimating counts from the plan or from another sample.
+        metrics.update(work_rates(sample))
+    return samples
+
+
 def compare(args) -> int:
     """Recomputes comparison.json from a finished run's samples, unchanged."""
     out = Path(args.out).resolve()
@@ -1271,8 +1417,7 @@ def compare(args) -> int:
         raise BenchError(f"{out} holds no complete {BENCH_SCHEMA} run")
     if manifest.get("outputs", {}).get("samples.jsonl") != sha256_file(out / "samples.jsonl"):
         raise BenchError("samples.jsonl changed since the run")
-    samples = [json.loads(line)
-               for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
+    samples = read_samples(out)
     if "binaries_unchanged" not in manifest and (out / "comparison.json").is_file():
         # A run from before the manifest recorded it.
         manifest["binaries_unchanged"] = read_json(out / "comparison.json").get("binaries_unchanged")
@@ -1299,8 +1444,7 @@ def receipt_run(out: Path) -> dict:
         if sha256_file(out / name) != pin:
             raise BenchError(f"{out / name} changed since the run")
     comparison = read_json(out / "comparison.json")
-    samples = [json.loads(line)
-               for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines()]
+    samples = read_samples(out)
     metrics = sorted({name for sample in samples for name in sample.get("metrics", {})})
     rows = []
     for sample in samples:
@@ -1544,7 +1688,7 @@ def run_sample(entry: dict, arm: dict, case: dict, out: Path, shared_env: dict,
 def print_summary(comparison: dict) -> None:
     print(f"\n{comparison['baseline']} (baseline) vs {comparison['candidate']} (candidate); "
           f"ok={comparison['ok']}")
-    shown = ("wall_seconds", "user_seconds", "max_rss_mib", "updates_per_hour",
+    shown = ("wall_seconds", "user_seconds", "max_rss_mib", "updates_per_hour", *WORK_RATES.values(),
              "scheduler.collection_execution_seconds", "scheduler.update_execution_seconds",
              "scheduler.update_validation_seconds", "receipts.checkpoint_io_seconds")
     for case, result in comparison["cases"].items():
