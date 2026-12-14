@@ -1,5 +1,7 @@
 # Cube v1 pool and deal tools
 
+For a local human draft, deck build and three Swiss rounds, see the [Manabrew Cube client](../manabrew_cube/README.md).
+
 Offline input tools for cube self-play training configs:
 
 1. **Export kernel card ids** (requires `eternal-fixtures`):

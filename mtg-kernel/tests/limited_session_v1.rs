@@ -181,12 +181,16 @@ fn custom_reset_is_not_accepted_by_the_catalog_wire_protocol() {
     assert_eq!(result["response_type"], "error");
 }
 
-fn process_smoke(engine_priority: bool) -> (String, Value) {
+fn process_smoke(schema: u32) -> (String, Value) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kernel_limited_env"));
-    if engine_priority {
-        command.arg("--engine-priority-v1");
-    }
+    let flags: &[&str] = match schema {
+        1 => &[],
+        2 => &["--engine-priority-v1"],
+        7 => &["--london-handoff-v1"],
+        _ => panic!("unsupported smoke schema {schema}"),
+    };
     let mut child = command
+        .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -195,12 +199,9 @@ fn process_smoke(engine_priority: bool) -> (String, Value) {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut transcript = Sha256::new();
-    let mut request = reset("reset");
-    if engine_priority {
-        let mut value: Value = serde_json::from_str(&request).unwrap();
-        value["schema_version"] = json!(2);
-        request = value.to_string();
-    }
+    let mut initial: Value = serde_json::from_str(&reset("reset")).unwrap();
+    initial["schema_version"] = json!(schema);
+    let mut request = initial.to_string();
     for index in 0..8192 {
         writeln!(input, "{request}").unwrap();
         input.flush().unwrap();
@@ -211,11 +212,23 @@ fn process_smoke(engine_priority: bool) -> (String, Value) {
         transcript.update(line.as_bytes());
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_ne!(reply["response_type"], "error", "{reply}");
-        assert_eq!(reply["schema_version"], if engine_priority { 2 } else { 1 });
-        if engine_priority {
+        assert_eq!(reply["schema_version"], schema);
+        if schema >= 2 {
             assert_eq!(reply["priority_mode"], "engine_windows_v1");
         } else {
             assert!(reply.get("priority_mode").is_none());
+        }
+        if schema == 7 {
+            assert_eq!(reply["mulligan_rules"], "london_v1");
+            assert_eq!(reply["observation_rules"], "public_shroud_v1");
+            assert_eq!(reply["effect_rows"], "canonical_v1");
+            if index == 0 {
+                assert_eq!(reply["decision"]["schema_version"], 5);
+                assert_eq!(
+                    reply["decision"]["legal_actions"][0]["semantic"]["action_kind"],
+                    "choose_london_mulligan"
+                );
+            }
         }
         if reply["response_type"] == "terminal" {
             drop(input);
@@ -231,8 +244,8 @@ fn process_smoke(engine_priority: bool) -> (String, Value) {
 
 #[test]
 fn complete_40_card_game_replays_bit_identically_through_the_binary() {
-    let first = process_smoke(false);
-    let second = process_smoke(false);
+    let first = process_smoke(1);
+    let second = process_smoke(1);
     assert_eq!(first, second);
     assert_eq!(first.1["terminal"]["terminal_classification"], "natural");
     assert_eq!(first.1["terminal"]["terminal_code"], "natural_game_over");
@@ -240,11 +253,18 @@ fn complete_40_card_game_replays_bit_identically_through_the_binary() {
 
 #[test]
 fn opt_in_complete_game_replays_with_explicit_windows_and_mode_identity() {
-    let first = process_smoke(true);
-    let second = process_smoke(true);
+    let first = process_smoke(2);
+    let second = process_smoke(2);
     assert_eq!(first, second);
     assert_eq!(first.1["terminal"]["terminal_classification"], "natural");
     assert!(first.1["terminal"]["policy_step_count"].as_u64().unwrap() > 200);
+}
+
+#[test]
+fn london_handoff_binary_replays_through_a_natural_terminal() {
+    let first = process_smoke(7);
+    assert_eq!(first, process_smoke(7));
+    assert_eq!(first.1["terminal"]["terminal_classification"], "natural");
 }
 
 #[test]

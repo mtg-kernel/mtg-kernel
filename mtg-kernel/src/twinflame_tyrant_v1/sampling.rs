@@ -6,8 +6,6 @@ use crate::event::{CommittedEvent as E, DamageProposed};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::ObjectId;
 use crate::state::{GameObject, GameState, StackItem, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,7 +227,7 @@ pub(crate) fn capture(
         .push(E::TwinflameDynamicDamageSampleV38 {
             sample: Box::new(sample),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 fn lookup<'a>(

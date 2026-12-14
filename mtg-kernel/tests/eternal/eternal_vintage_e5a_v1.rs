@@ -613,6 +613,167 @@ fn bolas_citadel_casts_from_the_top_paying_life_and_plays_lands_from_it() {
     assert_eq!(state.players[1].life, 10);
 }
 
+#[test]
+fn citadel_life_payment_does_not_offer_a_printed_library_tap_payment() {
+    use mtg_kernel::state::CastMethodV4;
+
+    for (name, payer, color) in [
+        ("Martyr's Soul", "Thraben Inspector", ManaColor::W),
+        ("Kappa Cannoneer", "Voltaic Key", ManaColor::U),
+    ] {
+        let mut state = islands();
+        put(&mut state, P0, "Bolas's Citadel", Zone::Battlefield);
+        let tapper = put(&mut state, P0, payer, Zone::Battlefield);
+        let spell = put(&mut state, P0, name, Zone::Library);
+        // Either printed tap payment would be affordable with an ordinary
+        // permission. The Citadel alone only permits the life payment.
+        pool(&mut state, P0, &[color], 4);
+        let mana_before = state.players[0].mana_pool;
+        let life_after = state.players[0].life - i32::from(def(name).mana_value);
+        cast(&mut state, spell, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack[0].v4.cast_method, Some(CastMethodV4::Normal));
+        assert_eq!(state.players[0].life, life_after);
+        assert_eq!(state.players[0].mana_pool, mana_before);
+        assert!(!state.objects.get(tapper).tapped);
+
+        // Keep the recorded life payment and relabel every live copy of
+        // the method. A printed tap cost cannot justify this cast.
+        let mut changed = state.clone();
+        let item = &mut changed.stack[0].v4;
+        item.cast_method = Some(CastMethodV4::Alternative);
+        let contract = item.source_contract.as_mut().unwrap();
+        contract.cast_method = CastMethodV4::Alternative;
+        contract
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        changed
+            .objects
+            .get_mut(spell)
+            .v4
+            .spell_cast_origin
+            .as_mut()
+            .unwrap()
+            .finalized_method = item.cast_method;
+        assert!(matches!(
+            engine::advance_until_decision(&mut changed),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, spell), Zone::Battlefield);
+        assert_eq!(restored.players[0].mana_pool, mana_before);
+        assert_eq!(restored.players[0].life, life_after);
+    }
+}
+
+#[test]
+fn future_sight_and_citadel_keep_library_convoke_and_life_as_separate_choices() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+    for player in [P0, P1] {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        put(&mut state, player, "Bolas's Citadel", Zone::Battlefield);
+        put(&mut state, player, "Future Sight", Zone::Battlefield);
+        let inspector = put(&mut state, player, "Thraben Inspector", Zone::Battlefield);
+        let soul = put(&mut state, player, "Martyr's Soul", Zone::Library);
+        pool(&mut state, player, &[ManaColor::W], 1);
+        let before = state.players[player.index()].mana_pool;
+        cast(&mut state, soul, &[]);
+        let prompt = next(&mut state);
+        assert!(matches!(&prompt, Decision::ChooseCastMode { options, .. }
+            if options == &[CastMode::Normal, CastMode::Alternative]));
+        let mut normal: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(next(&mut normal), prompt);
+        act(&mut normal, Action::ChooseCastMode(CastMode::Normal));
+        settled(&mut normal);
+        assert_eq!(normal.players[player.index()].life, 17);
+        assert_eq!(normal.players[player.index()].mana_pool, before);
+        assert!(!normal.objects.get(inspector).tapped);
+        assert_eq!(zone(&normal, soul), Zone::Battlefield);
+
+        act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        assert!(matches!(next(&mut state), Decision::ChooseEffectTargets {
+            legal_targets, can_finish: false, ..
+        } if legal_targets.contains(&Target::Object(inspector))));
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(inspector)),
+        );
+        act(&mut state, Action::FinishEffectSelection);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(
+            state.stack[0].v4.cast_method,
+            Some(CastMethodV4::Alternative)
+        );
+        assert!(state.objects.get(inspector).tapped);
+        assert_eq!(state.players[player.index()].life, 20);
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        settled(&mut restored);
+        assert_eq!(zone(&restored, soul), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn future_sight_restores_force_of_will_before_targeting_and_charges_full_mana() {
+    use mtg_kernel::engine::CastMode;
+    use mtg_kernel::state::CastMethodV4;
+
+    for blue_in_hand in [false, true] {
+        let mut state = islands();
+        put(&mut state, P0, "Future Sight", Zone::Battlefield);
+        let force = put(&mut state, P0, "Force of Will", Zone::Library);
+        if blue_in_hand {
+            put(&mut state, P0, "Brainstorm", Zone::Hand);
+        }
+        state.priority_player = P1;
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, P1, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(P0)]);
+        act(&mut state, Action::Pass);
+        pool(&mut state, P0, &[ManaColor::U; 2], 3);
+        cast(&mut state, force, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseTargets { spell, .. } if spell == force)
+        );
+        // The original announcement records None before target selection.
+        assert_eq!(state.engine.pending_cast.as_ref().unwrap().cast_mode, None);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut forged: GameState = serde_json::from_slice(&bytes).unwrap();
+        forged.engine.pending_cast.as_mut().unwrap().cast_mode = Some(CastMode::Alternative);
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { .. }
+        ));
+
+        let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
+        choose_target(&mut restored, Target::Object(bolt));
+        assert!(matches!(
+            next(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            restored.stack.last().unwrap().v4.cast_method,
+            Some(CastMethodV4::Normal)
+        );
+        assert_eq!(restored.players[0].mana_pool, [0; 6]);
+        settled(&mut restored);
+        assert_eq!(zone(&restored, force), Zone::Graveyard);
+        assert_eq!(zone(&restored, bolt), Zone::Graveyard);
+        assert_eq!(restored.players[0].life, 20);
+        assert_eq!(restored.players[0].hand.len(), usize::from(blue_in_hand));
+    }
+}
+
 /// A spell with its own alternative cost (Force of Will) cast from the top
 /// through Bolas's Citadel pays life equal to its mana value, with no cost
 /// choice, and keeps its target through the cast.
@@ -945,6 +1106,394 @@ fn flash_puts_a_creature_onto_the_battlefield_and_sacrifices_it_unless_paid() {
         assert_eq!(zone(&state, raker), expected, "pay {pay}");
         if pay {
             assert_eq!(mana(&state, P0, ManaColor::C), 0, "{{2}}{{C}} less {{2}}");
+        }
+    }
+}
+
+// ---- Flash's sacrifice keeps the creature's entry triggers (#1207) -------------
+
+/// How P0 answers Flash's payment choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashAnswer {
+    /// Pays the reduced cost with mana in the pool.
+    Pay,
+    /// Chooses the sacrifice.
+    Sacrifice,
+    /// Chooses to pay without the mana: the creature is sacrificed.
+    PayUnaffordable,
+}
+
+/// P1, the active player, has just cast a spell. P1 passes, P0 casts Flash
+/// in response and lets it resolve, putting `creature` onto the
+/// battlefield, up to Flash's payment choice. `creature_mana` (colored,
+/// colorless) is added to P0's pool once Flash is on the stack. Checks that no trigger of the
+/// creature was chosen or placed before the payment, then answers it.
+/// Returns Flash and the creature's battlefield generation.
+fn flash_in_response(
+    state: &mut GameState,
+    creature: ObjectId,
+    creature_mana: (&[ManaColor], u8),
+    answer: FlashAnswer,
+    reload: bool,
+) -> (ObjectId, u32) {
+    let flash = put(state, P0, "Flash", Zone::Hand);
+    match next(state) {
+        Decision::CastSpellOrPass { player, .. } => assert_eq!(player, P1),
+        other => panic!("expected P1's priority after its cast, got {other:?}"),
+    }
+    act(state, Action::Pass);
+    pool(state, P0, &[ManaColor::U], 1);
+    cast(state, flash, &[]);
+    pool(state, P0, creature_mana.0, creature_mana.1);
+    let mut chosen = false;
+    let mut offered = false;
+    for _ in 0..12 {
+        match next(state) {
+            Decision::CastSpellOrPass { .. } if !chosen => act(state, Action::Pass),
+            Decision::ChooseEffectTargets {
+                player,
+                source,
+                legal_targets,
+                ..
+            } if !chosen => {
+                assert_eq!((player, source), (P0, flash));
+                assert!(legal_targets.contains(&Target::Object(creature)));
+                act(state, Action::ChooseEffectTarget(Target::Object(creature)));
+                chosen = true;
+            }
+            Decision::ChooseEffectTargets {
+                source,
+                can_finish: true,
+                ..
+            } if chosen && source == flash => act(state, Action::FinishEffectSelection),
+            Decision::ChooseEffectOption {
+                player,
+                source,
+                option_count,
+            } if chosen => {
+                assert_eq!((player, source, option_count), (P0, flash, 2));
+                offered = true;
+                break;
+            }
+            other => panic!("unexpected decision while Flash resolves: {other:?}"),
+        }
+    }
+    assert!(offered, "Flash never offered its payment choice");
+    // The creature is on the battlefield; its entry trigger waits for Flash
+    // to finish: nothing is chosen or placed before the payment choice.
+    assert_eq!(zone(state, creature), Zone::Battlefield);
+    assert_eq!(state.objects.get(creature).controller, P0);
+    assert!(state.engine.pending_triggers.is_empty());
+    assert!(state.stack.iter().all(|row| row.source != creature));
+    let generation = state.objects.get(creature).zone_change_count;
+    if reload {
+        let saved = serde_json::to_vec(&*state).unwrap();
+        *state = serde_json::from_slice(&saved).unwrap();
+    }
+    act(
+        state,
+        Action::ChooseEffectOption(match answer {
+            FlashAnswer::Pay | FlashAnswer::PayUnaffordable => 0,
+            FlashAnswer::Sacrifice => 1,
+        }),
+    );
+    (flash, generation)
+}
+
+/// The stack, bottom first, as (source, controller, kind).
+fn stack_rows(state: &GameState) -> Vec<(ObjectId, PlayerId, StackItemKind)> {
+    state
+        .stack
+        .iter()
+        .map(|row| (row.source, row.controller, row.kind))
+        .collect()
+}
+
+/// After Flash's payment choice, the next decision is P0's target choice
+/// for `source`'s entry trigger: no priority window comes first. Answers
+/// `target`, then checks P1 receives priority with the trigger above
+/// `spell`, keeping its battlefield source incarnation.
+fn entry_trigger_above(
+    state: &mut GameState,
+    source: ObjectId,
+    generation: u32,
+    spell: ObjectId,
+    target: ObjectId,
+) -> Vec<Target> {
+    let legal = match next(state) {
+        Decision::ChooseTargets {
+            player,
+            spell: chooser,
+            legal_targets,
+            ..
+        } => {
+            assert_eq!((player, chooser), (P0, source));
+            legal_targets
+        }
+        other => panic!("expected the entry trigger's target choice, got {other:?}"),
+    };
+    assert!(legal.contains(&Target::Object(target)), "{legal:?}");
+    act(state, Action::ChooseTarget(Target::Object(target)));
+    match next(state) {
+        Decision::CastSpellOrPass { player, .. } => assert_eq!(player, P1),
+        other => panic!("expected the active player's priority, got {other:?}"),
+    }
+    assert_eq!(
+        stack_rows(state),
+        vec![
+            (spell, P1, StackItemKind::Spell),
+            (source, P0, StackItemKind::TriggeredAbility),
+        ]
+    );
+    let trigger = &state.stack[1];
+    assert_eq!(trigger.targets, vec![Target::Object(target)]);
+    let origin = trigger
+        .v4
+        .ability_source_contract
+        .expect("the entry trigger keeps its source incarnation");
+    assert_eq!(
+        (
+            origin.source,
+            origin.controller,
+            origin.zone,
+            origin.zone_change_count
+        ),
+        (source, P0, Zone::Battlefield, generation)
+    );
+    legal
+}
+
+/// P1 casts Reanimate on P0's Dryad Arbor; P0 answers with Flash for
+/// Karmic Guide. Returns Reanimate, the Arbor and the Guide.
+fn reanimate_on_arbor(torpor_orb: bool) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = islands();
+    opponents_main_phase(&mut state);
+    if torpor_orb {
+        put(&mut state, P1, "Torpor Orb", Zone::Battlefield);
+    }
+    let arbor = put(&mut state, P0, "Dryad Arbor", Zone::Graveyard);
+    let guide = put(&mut state, P0, "Karmic Guide", Zone::Hand);
+    let reanimate = put(&mut state, P1, "Reanimate", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::B], 0);
+    cast(&mut state, reanimate, &[Target::Object(arbor)]);
+    (state, reanimate, arbor, guide)
+}
+
+fn karmic_guide_over_reanimate(answer: FlashAnswer, reload: bool) {
+    let label = format!("{answer:?}, reload {reload}");
+    let (mut state, reanimate, arbor, guide) = reanimate_on_arbor(false);
+    // Karmic Guide costs {3}{W}{W}; Flash reduces it by {2}.
+    const WW: [ManaColor; 2] = [ManaColor::W, ManaColor::W];
+    let creature_mana = if answer == FlashAnswer::Pay {
+        (&WW[..], 1)
+    } else {
+        (&WW[..0], 0)
+    };
+    let (flash, generation) = flash_in_response(&mut state, guide, creature_mana, answer, reload);
+    let legal = entry_trigger_above(&mut state, guide, generation, reanimate, arbor);
+    assert_eq!(zone(&state, flash), Zone::Graveyard, "{label}");
+    if answer == FlashAnswer::Pay {
+        // The paid Guide stays, so only the Arbor is a creature card in
+        // P0's graveyard.
+        assert_eq!(zone(&state, guide), Zone::Battlefield, "{label}");
+        assert_eq!(legal, vec![Target::Object(arbor)], "{label}");
+        assert_eq!(mana(&state, P0, ManaColor::W), 0, "{label}");
+        assert_eq!(mana(&state, P0, ManaColor::C), 0, "{label}");
+    } else {
+        // The sacrificed Guide is a newly legal target of its own trigger,
+        // chosen only after Flash finishes.
+        assert_eq!(zone(&state, guide), Zone::Graveyard, "{label}");
+        assert_eq!(legal.len(), 2, "{label}: {legal:?}");
+        assert!(legal.contains(&Target::Object(guide)), "{label}");
+    }
+    settled(&mut state);
+    // The Guide's trigger returns the Arbor to P0, so Reanimate's only
+    // target is gone and it does nothing.
+    assert_eq!(zone(&state, arbor), Zone::Battlefield, "{label}");
+    assert_eq!(state.objects.get(arbor).controller, P0, "{label}");
+    assert_eq!(controls(&state, P1, "Dryad Arbor"), 0, "{label}");
+    assert_eq!(zone(&state, reanimate), Zone::Graveyard, "{label}");
+    let guide_zone = if answer == FlashAnswer::Pay {
+        Zone::Battlefield
+    } else {
+        Zone::Graveyard
+    };
+    assert_eq!(zone(&state, guide), guide_zone, "{label}");
+}
+
+#[test]
+fn flash_sacrifice_keeps_karmic_guides_entry_trigger_above_reanimate() {
+    for reload in [false, true] {
+        karmic_guide_over_reanimate(FlashAnswer::Sacrifice, reload);
+    }
+}
+
+#[test]
+fn flash_unpayable_cost_keeps_karmic_guides_entry_trigger_above_reanimate() {
+    for reload in [false, true] {
+        karmic_guide_over_reanimate(FlashAnswer::PayUnaffordable, reload);
+    }
+}
+
+#[test]
+fn flash_paid_karmic_guide_targets_once_flash_finishes() {
+    for reload in [false, true] {
+        karmic_guide_over_reanimate(FlashAnswer::Pay, reload);
+    }
+}
+
+/// P1 casts Show and Tell; P0 answers with Flash for Karmic Guide and
+/// sacrifices it, by choice or for want of mana. With Show and Tell on top
+/// once Flash leaves the stack, a linked operation is possible, and the
+/// Guide's entry must still trigger: P0 chooses between the Arbor and the
+/// newly dead Guide before any priority, the trigger sits above Show and
+/// Tell and returns the Arbor, and Show and Tell is still waiting.
+#[test]
+fn flash_sacrifice_over_show_and_tell_keeps_karmic_guides_entry_trigger() {
+    for answer in [FlashAnswer::Sacrifice, FlashAnswer::PayUnaffordable] {
+        for reload in [false, true] {
+            let label = format!("{answer:?}, reload {reload}");
+            let mut state = islands();
+            opponents_main_phase(&mut state);
+            let arbor = put(&mut state, P0, "Dryad Arbor", Zone::Graveyard);
+            let guide = put(&mut state, P0, "Karmic Guide", Zone::Hand);
+            let show = put(&mut state, P1, "Show and Tell", Zone::Hand);
+            pool(&mut state, P1, &[ManaColor::U], 2);
+            cast(&mut state, show, &[]);
+            let (flash, generation) =
+                flash_in_response(&mut state, guide, (&[], 0), answer, reload);
+            let legal = entry_trigger_above(&mut state, guide, generation, show, arbor);
+            assert_eq!(legal.len(), 2, "{label}: {legal:?}");
+            assert!(legal.contains(&Target::Object(guide)), "{label}");
+            assert_eq!(zone(&state, guide), Zone::Graveyard, "{label}");
+            assert_eq!(zone(&state, flash), Zone::Graveyard, "{label}");
+            pass_until(&mut state, |s| s.stack.len() == 1);
+            assert_eq!(zone(&state, arbor), Zone::Battlefield, "{label}");
+            assert_eq!(state.objects.get(arbor).controller, P0, "{label}");
+            assert_eq!(
+                stack_rows(&state),
+                vec![(show, P1, StackItemKind::Spell)],
+                "{label}"
+            );
+            assert_eq!(zone(&state, show), Zone::Stack, "{label}");
+        }
+    }
+}
+
+#[test]
+fn torpor_orb_still_stops_the_entry_trigger_of_a_creature_flash_sacrifices() {
+    for answer in [FlashAnswer::Sacrifice, FlashAnswer::PayUnaffordable] {
+        let (mut state, reanimate, arbor, guide) = reanimate_on_arbor(true);
+        flash_in_response(&mut state, guide, (&[], 0), answer, false);
+        match next(&mut state) {
+            Decision::CastSpellOrPass { player, .. } => assert_eq!(player, P1, "{answer:?}"),
+            other => panic!("{answer:?}: expected priority with no trigger, got {other:?}"),
+        }
+        assert_eq!(
+            stack_rows(&state),
+            vec![(reanimate, P1, StackItemKind::Spell)],
+            "{answer:?}"
+        );
+        assert!(state.engine.pending_triggers.is_empty(), "{answer:?}");
+        assert_eq!(zone(&state, guide), Zone::Graveyard, "{answer:?}");
+        settled(&mut state);
+        assert_eq!(zone(&state, arbor), Zone::Battlefield, "{answer:?}");
+        assert_eq!(state.objects.get(arbor).controller, P1, "{answer:?}");
+    }
+}
+
+/// P1 casts Mental Note; P0 answers with Flash for Spellstutter Sprite and
+/// sacrifices it. With another Faerie, the Sprite's trigger counts one
+/// Faerie as its target is chosen after Flash, and counters the one-mana
+/// spell; without one, it counts none and has no legal target.
+#[test]
+fn flash_sacrificed_spellstutter_sprite_counts_the_faeries_that_remain() {
+    for (other_faerie, reload) in [(true, false), (true, true), (false, false), (false, true)] {
+        let label = format!("other Faerie {other_faerie}, reload {reload}");
+        let mut state = islands();
+        opponents_main_phase(&mut state);
+        if other_faerie {
+            put(&mut state, P0, "Spellstutter Sprite", Zone::Battlefield);
+        }
+        let sprite = put(&mut state, P0, "Spellstutter Sprite", Zone::Hand);
+        let note = put(&mut state, P1, "Mental Note", Zone::Hand);
+        pool(&mut state, P1, &[ManaColor::U], 0);
+        cast(&mut state, note, &[]);
+        let draws = state.players[P1.index()].draws_this_turn;
+        // Mental Note mills P1's top two cards, then draws the third.
+        let library = state.players[P1.index()].library.clone();
+        let (milled, drawn) = ([library[0], library[1]], library[2]);
+        let first = usize::from(reload);
+        let (_, generation) =
+            flash_in_response(&mut state, sprite, (&[], 0), FlashAnswer::Sacrifice, reload);
+        if other_faerie {
+            let legal = entry_trigger_above(&mut state, sprite, generation, note, note);
+            assert_eq!(legal, vec![Target::Object(note)], "{label}");
+        } else {
+            match next(&mut state) {
+                Decision::CastSpellOrPass { player, .. } => assert_eq!(player, P1, "{label}"),
+                other => panic!("{label}: expected priority with no trigger, got {other:?}"),
+            }
+            assert_eq!(
+                stack_rows(&state),
+                vec![(note, P1, StackItemKind::Spell)],
+                "{label}"
+            );
+        }
+        assert_eq!(zone(&state, sprite), Zone::Graveyard, "{label}");
+        if !other_faerie {
+            // Mental Note resolves: P1 orders the two milled cards into
+            // the graveyard, the one choice this resolution makes.
+            match settle(&mut state) {
+                Some(Decision::ChooseEffectTargets {
+                    player,
+                    source,
+                    selected_count: 0,
+                    min_targets: 2,
+                    max_targets: 2,
+                    legal_targets,
+                    can_finish: false,
+                }) => {
+                    assert_eq!((player, source), (P1, note), "{label}");
+                    assert_eq!(legal_targets.len(), 2, "{label}: {legal_targets:?}");
+                    for card in milled {
+                        assert!(
+                            legal_targets.contains(&Target::Object(card)),
+                            "{label}: {legal_targets:?}"
+                        );
+                    }
+                }
+                other => panic!("{label}: expected the milled cards' order, got {other:?}"),
+            }
+            // The selection is ordered and the last card is forced, so one
+            // answer orders both: each reload variant picks a different one.
+            choose_target(&mut state, Target::Object(milled[first]));
+        }
+        settled(&mut state);
+        let expected = if other_faerie { draws } else { draws + 1 };
+        assert_eq!(
+            state.players[P1.index()].draws_this_turn,
+            expected,
+            "{label}"
+        );
+        // P1's graveyard starts empty and every Flash card is P0's.
+        let graveyard = &state.players[P1.index()].graveyard;
+        if other_faerie {
+            // Countered: nothing is milled or drawn.
+            assert_eq!(*graveyard, vec![note], "{label}");
+            assert_eq!(state.players[P1.index()].library, library, "{label}");
+        } else {
+            assert_eq!(
+                *graveyard,
+                vec![milled[first], milled[1 - first], note],
+                "{label}"
+            );
+            assert_eq!(zone(&state, drawn), Zone::Hand, "{label}");
+            assert_eq!(
+                state.players[P1.index()].library[..],
+                library[3..],
+                "{label}"
+            );
         }
     }
 }

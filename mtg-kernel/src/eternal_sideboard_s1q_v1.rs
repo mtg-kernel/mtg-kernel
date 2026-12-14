@@ -351,7 +351,7 @@ pub(crate) fn activation_allowed(
     if read_state(state).is_some_and(|s1q| s1q.exhausted.contains(&link)) {
         return false;
     }
-    crate::waterbend_v1::activation_allowed(state, source, ability_index)
+    crate::waterbend_v1::activation_allowed(state, source, name, ability_index)
 }
 
 /// Records that an exhaust payment of the Submersible was made, as the

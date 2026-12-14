@@ -214,6 +214,14 @@ fn try_drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, StopV1
                     state.london_mulligans_v1.as_mut().unwrap().stage = StageV1::Complete;
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_vintage_e7b_v1::statics::end_mulligans(state);
+                    if state.london_handoff_v1 {
+                        // Match Fast's draw reset before any opening-hand actions.
+                        // Keep event_history and the completed London bindings.
+                        for player in &mut state.players {
+                            player.draws_this_turn = 0;
+                        }
+                        state.engine.event_log.clear();
+                    }
                     return Ok(None);
                 }
                 // All announcements are complete before any hand changes.

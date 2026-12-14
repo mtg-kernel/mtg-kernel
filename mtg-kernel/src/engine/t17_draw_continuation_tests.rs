@@ -604,3 +604,108 @@ fn copter_wait_receipt_stops_before_installing_discard() {
         })
     );
 }
+
+#[test]
+fn shanna_payment_crossing_stops_before_dredge_lookup() {
+    use crate::step_bound_v1::{late_charges_v1, late_reads_v1};
+
+    let mut state = world();
+    state.step = Step::Main2;
+    let player = PlayerId::P0;
+    let shanna = put(
+        &mut state,
+        player,
+        "Shanna, Purifying Blade",
+        Zone::Battlefield,
+    );
+    let forest = put(&mut state, player, "Forest", Zone::Battlefield);
+    let thug = put(&mut state, player, "Golgari Thug", Zone::Graveyard);
+    for _ in 0..4 {
+        put(&mut state, player, "Island", Zone::Library);
+    }
+    event::propose_and_commit(&mut state, event::ProposedEvent::life_gain(player, 1));
+    for _ in 0..30 {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::ChooseEffectOption {
+                source,
+                option_count: 2,
+                ..
+            } if source == shanna => break,
+            other => panic!("unexpected Shanna decision: {other:?}"),
+        }
+    }
+    step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    assert!(!state.objects.get(forest).tapped);
+
+    let mut control = state.clone();
+    start_at(&mut control, 0);
+    assert_eq!(resume_owned_pending_effect(&mut control), None);
+    assert_eq!(control.engine.halted, None);
+    assert!(control.objects.get(forest).tapped);
+    assert_eq!(control.players[0].mana_pool, state.players[0].mana_pool);
+    assert!(matches!(
+        control.engine.pending_effect.as_ref().and_then(|pending| pending.choice.as_ref()),
+        Some(PendingEffectChoice::SelectTargets {
+            purpose: EffectTargetSelectionPurpose::EternalV1 { choice }, ..
+        }) if matches!(choice.kind, E3ChoiceKindV1::E7bV1(E7bChoiceV1::DredgeV1))
+            && choice.candidates == [Target::Object(thug)]
+    ));
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - steps_since_decision_v1(&control));
+    assert_eq!(resume_owned_pending_effect(&mut fit), None);
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit, control);
+
+    // The crossing event stands. Mana added by the crossing is still unspent.
+    for (receipt, green) in [
+        (CommittedEvent::Tap { object: forest }, 0),
+        (
+            CommittedEvent::ManaAdded {
+                player,
+                colors: vec![ManaColor::G],
+            },
+            1,
+        ),
+    ] {
+        let (_, (crossed, (decision, reads, writes, charges))) = around_receipt(
+            &state,
+            |state| {
+                late_reads_v1::take();
+                late_writes_v1::take();
+                late_charges_v1::take();
+                let decision = resume_owned_pending_effect(state);
+                (
+                    decision,
+                    late_reads_v1::take(),
+                    late_writes_v1::take(),
+                    late_charges_v1::take(),
+                )
+            },
+            |event| event == &receipt,
+        );
+        assert_eq!(
+            decision,
+            Some(Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: shanna,
+            })
+        );
+        assert_eq!(
+            crossed.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, shanna))
+        );
+        assert_eq!(crossed.engine.event_history.last(), Some(&receipt));
+        assert!(crossed.objects.get(forest).tapped);
+        assert_eq!(
+            crossed.players[0].mana_pool[ManaColor::G.pool_index()],
+            green
+        );
+        assert_eq!(crossed.players[0].library, state.players[0].library);
+        assert!(crossed.engine.pending_effect.is_none());
+        assert!(crossed.eternal_owned_draw_progress_v1.is_none());
+        assert!(reads.is_empty(), "{reads:?}");
+        assert!(writes.is_empty(), "{writes:?}");
+        assert!(charges.is_empty(), "{charges:?}");
+    }
+}

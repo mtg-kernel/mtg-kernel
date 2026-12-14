@@ -1712,6 +1712,132 @@ fn zirda_activated_ability_prevents_blocking_this_turn_only() {
 
 // ---- Absorbing Man -------------------------------------------------------------
 
+/// #945, r1 D104951, D138685 and D182624. The copy pays with itself,
+/// automatically when it is the only creature and by choice otherwise.
+#[test]
+fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
+    use mtg_kernel::event::CommittedEvent;
+
+    fn assert_stale_donor_refused(state: &GameState, model: ObjectId, actor: PlayerId) {
+        // The round advances on P0's turn. P1 has already copied Bombardment
+        // once and let that copy expire before reaching the tested main phase.
+        let item = &state.stack[0];
+        let paid = item.v4.fixed_damage_paid_v3.0.unwrap() as usize;
+        let source = item.v4.ability_source_contract.unwrap();
+        let host = serde_json::json!(ObjectLinkV4 {
+            object: source.source,
+            zone_change_count: source.zone_change_count,
+        });
+        let mut changed = serde_json::to_value(state).unwrap();
+        let mut copies = changed["engine"]["event_history"].as_array_mut().unwrap()[..paid]
+            .iter_mut()
+            .filter_map(|event| {
+                event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied")
+            })
+            .filter(|copy| copy["host"] == host);
+        let active = copies.next_back().expect("copy active at payment");
+        assert_eq!(copies.count(), usize::from(actor == P1));
+        let mut donor = ObjectLinkV4 {
+            object: model,
+            zone_change_count: state.objects.get(model).zone_change_count,
+        };
+        assert_eq!(active["donor"], serde_json::json!(donor));
+        donor.zone_change_count += 1;
+        active["donor"] = serde_json::json!(donor);
+        let mut stale_donor: GameState = serde_json::from_value(changed).unwrap();
+        let before = stale_donor.state_hash();
+        assert!(engine::step(&mut stale_donor, Action::Pass).is_err());
+        assert_eq!(stale_donor.state_hash(), before);
+    }
+
+    for actor in [P0, P1] {
+        let mut start = plains();
+        let source = put(&mut start, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(&mut start, actor, "Goblin Bombardment", Zone::Battlefield);
+        let turn = start.turn;
+        run_until(
+            &mut start,
+            |s| {
+                s.active_player == actor
+                    && s.step == Step::Main1
+                    && s.turn > turn
+                    && s.stack.is_empty()
+                    && s.engine.pending_triggers.is_empty()
+            },
+            |_, decision| match decision {
+                Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(model))),
+                _ => None,
+            },
+        );
+        assert_eq!(start.objects.get(source).card_def, id("Goblin Bombardment"));
+        let generation = start.objects.get(source).zone_change_count;
+        for (target, expected_life) in [
+            (Target::Player(actor.opponent()), 19),
+            (Target::Object(source), 20),
+        ] {
+            let mut state = start.clone();
+            activate(&mut state, source, 0, &[target]);
+            priority(&mut state);
+            assert_eq!(zone(&state, source), Zone::Graveyard);
+            assert_eq!(state.objects.get(source).card_def, id("Absorbing Man"));
+            assert_eq!(zone(&state, model), Zone::Battlefield);
+            let item = &state.stack[0];
+            let origin = item.v4.ability_source_contract.unwrap();
+            assert_eq!(origin.card_def, id("Goblin Bombardment"));
+            assert_eq!(origin.zone_change_count, generation);
+            let cost = item.v4.paid_cost_refs[0];
+            assert_eq!(cost.object, source);
+            assert_eq!(cost.card_def, id("Absorbing Man"));
+            assert_eq!(cost.zone_change_count, generation + 1);
+            let paid = item.v4.fixed_damage_paid_v3.0.unwrap() as usize;
+            let saved = serde_json::to_vec(&state).unwrap();
+            assert_stale_donor_refused(&state, model, actor);
+            for stale in [false, true] {
+                let mut forged: GameState = serde_json::from_slice(&saved).unwrap();
+                if stale {
+                    let marker = forged
+                        .engine
+                        .event_history
+                        .iter_mut()
+                        .find_map(|event| match event {
+                            CommittedEvent::LeftBattlefieldCopyV1 { source, .. } => Some(source),
+                            _ => None,
+                        })
+                        .unwrap();
+                    marker.zone_change_count += 1;
+                } else {
+                    let CommittedEvent::FixedDamagePaidV3 { payment } =
+                        &mut forged.engine.event_history[paid]
+                    else {
+                        panic!("missing Bombardment payment")
+                    };
+                    payment.item.v4.paid_cost_refs[0].card_def = origin.card_def;
+                    forged.stack[0].v4.paid_cost_refs[0].card_def = origin.card_def;
+                }
+                let before = forged.state_hash();
+                assert!(engine::step(&mut forged, Action::Pass).is_err());
+                assert_eq!(forged.state_hash(), before);
+            }
+            state = serde_json::from_slice(&saved).unwrap();
+            engine::step(&mut state, Action::Pass)
+                .expect("the unaltered payment still admits Pass");
+            settled(&mut state);
+            assert_eq!(life(&state, actor.opponent()), expected_life);
+        }
+
+        let other = put(&mut start, actor, "Elvish Mystic", Zone::Battlefield);
+        activate(&mut start, source, 0, &[Target::Object(other)]);
+        assert!(
+            matches!(next(&mut start), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&source) && candidates.contains(&other))
+        );
+        act(&mut start, Action::ChooseCostTarget(source));
+        settled(&mut start);
+        assert_eq!(zone(&start, source), Zone::Graveyard);
+        assert_eq!(zone(&start, other), Zone::Graveyard);
+    }
+}
+
 fn copied_equipment() -> (GameState, ObjectId, ObjectId) {
     let mut state = plains();
     let copy = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);

@@ -20,7 +20,7 @@ fn streamed_observation_categories_match_all_frozen_fixture_bytes() {
                 .step(expected.episode_id, expected.step, selected)
                 .unwrap();
         }
-        let mut owned = OwnedScoringDecisionV2::from_session(&session);
+        let mut owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
         let observation = serde_json::from_value(fixture.observation.clone()).unwrap();
         apply_owned_fixture_transform_v2(&mut owned, &fixture.fixture_transform, &observation);
         let projection = build_object_projection_v2(&owned.objects).unwrap();

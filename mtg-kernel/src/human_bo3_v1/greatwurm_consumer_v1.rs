@@ -246,6 +246,8 @@ fn kind_name(kind: CounterKindV1) -> &'static str {
         CounterKindV1::Time => "time",
         CounterKindV1::Finality => "finality",
         CounterKindV1::Stash => "stash",
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::NamedV1(kind) => kind.label(),
     }
 }
 

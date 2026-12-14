@@ -93,6 +93,16 @@ fn apply(
                     crate::event::add_plus_one_counters(staged, target, ctx.controller, 1)?;
                 }
                 CounterTargetEffectV1::DoubleEachKind => {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    {
+                        let link = crate::eternal_legacy_e9a_v1::live_link(staged, target);
+                        crate::popular_counters_v1::transfer_counters(
+                            staged,
+                            link,
+                            target,
+                            ctx.controller,
+                        )?;
+                    }
                     let live = staged.objects.get(target);
                     // These are CURRENT resolution counts, not announcement or
                     // source-departure LKI. Every native kind keeps its own width.

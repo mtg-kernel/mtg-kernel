@@ -478,6 +478,12 @@ pub enum ProposedEvent {
     Transform(TransformProposed),
     LifeLossWideV59(WideLifeProposedV59),
     LifeGainWideV59(WideLifeProposedV59),
+    #[cfg(feature = "popular-202612-fixtures")]
+    RestrictedManaAdd {
+        player: PlayerId,
+        units: Vec<crate::mana::RestrictedManaUnitV1>,
+        touched_by: Vec<ReplacementId>,
+    },
 }
 
 impl ProposedEvent {
@@ -786,6 +792,8 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &e.touched_by,
             ProposedEvent::Tap(e) => &e.touched_by,
             ProposedEvent::ManaAdd(e) => &e.touched_by,
+            #[cfg(feature = "popular-202612-fixtures")]
+            ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &e.touched_by,
             ProposedEvent::Transform(e) => &e.touched_by,
         }
@@ -803,6 +811,8 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &mut e.touched_by,
             ProposedEvent::Tap(e) => &mut e.touched_by,
             ProposedEvent::ManaAdd(e) => &mut e.touched_by,
+            #[cfg(feature = "popular-202612-fixtures")]
+            ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &mut e.touched_by,
             ProposedEvent::Transform(e) => &mut e.touched_by,
         };
@@ -2354,11 +2364,9 @@ pub enum CommittedEvent {
     },
     /// Issue #1030: an aborted cast returned `restored.object` to its origin
     /// zone, two zone changes (to the stack and back) that commit no
-    /// `ZoneChange` or `SpellCast` event. Written only when a stack item's
-    /// `paid_cost_refs` names that card, so a copy parent's payment check
-    /// (`object_zone_changes_after`) can count those changes; Harvester's
-    /// rollback writes `HarvesterCastReversedV1` instead. `restored` is the
-    /// incarnation the abort produced.
+    /// `ZoneChange` or `SpellCast` event. A live stack payment or retained
+    /// copy-producer publication names that card and needs both moves for
+    /// generation checks. Harvester writes `HarvesterCastReversedV1` instead.
     PaidCostCardCastAbortedV1 {
         restored: crate::effect::EffectObjectBinding,
     },
@@ -2960,6 +2968,8 @@ fn initialize_entry_counters(
     crate::standard_statics_v1::apply_conditional_entry_counters(state, object, counter_input);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::apply_entry_counters(state, object, counter_input);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w02_v1::apply_entry_counters(state, object, counter_input);
 }
 
 pub(crate) fn log_plus_one_counters_added(
@@ -3243,6 +3253,22 @@ fn apply_replacements_inner(
         halt_zone_pt_v1(state, source);
         return None;
     }
+    // Finality and Fiery are destination-only. Defer them when applying
+    // them now would erase a choice of replacement at the batch boundary.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let ProposedEvent::ZoneChange(z) = &proposed {
+        if z.to_zone == Zone::Graveyard
+            && (!state.engine.active_replacements.is_empty()
+                || state.objects.try_get(z.object).is_some_and(|o| {
+                    o.v4.creature_upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.finality > 0)
+                }))
+            && popular_exile_v1::menu(state, &proposed).is_some()
+        {
+            return Some(proposed);
+        }
+    }
     if let ProposedEvent::ZoneChange(change) = &mut proposed {
         if change.to_zone == Zone::Graveyard
             && state.objects.try_get(change.object).is_some_and(|o| {
@@ -3312,9 +3338,16 @@ fn apply_replacements_inner(
         crate::standard_cards_v1::replace_damage(state, damage);
         // Nomads en-Kor's redirection (eternal wave E9a).
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage);
+        if crate::eternal_legacy_e9a_v1::statics::redirect_damage(state, damage).is_err() {
+            return None;
+        }
     }
     if let ProposedEvent::Damage(damage) = &proposed {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(
+            state,
+            "damage prevention after redirection",
+        );
         if crate::effect::crystal_prevention_v1::needs_choice(state, damage) {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -5100,6 +5133,20 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    // A batch has already resolved competing destinations. For a single
+    // commit use the same menu before recording a void counter or a Wolf.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let event = if matches!(&event, ProposedEvent::ZoneChange(z) if z.to_zone == Zone::Graveyard) {
+        let mut replacement = [None];
+        if !popular_exile_v1::select(state, std::slice::from_ref(&event), &mut replacement) {
+            return;
+        }
+        let mut event = event;
+        apply_batch_graveyard_replacement_v1(state, &mut event, replacement[0]);
+        event
+    } else {
+        event
+    };
     let entry_color_proposal = event.clone();
     let source_color = frozen_source_color
         .or_else(|| crate::controlled_creature_grants_v1::capture_departure_color(state, &event));
@@ -5121,11 +5168,9 @@ fn commit_with_entry_batch_and_source_color(
         .is_some_and(|plan| plan.same_library())
     {
         let plan = progenitus_plan.expect("private same-library plan");
-        let input = plan.record_input(state);
-        // The input receipt may be the crossing: the plan is not finished.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
+        let Ok(input) = plan.record_input(state) else {
             return;
-        }
+        };
         if let Some(queue) = progenitus_completions.as_mut() {
             queue.push(crate::progenitus_v1::CompletionV1::new(plan, input, None));
         } else if let Err(error) = plan.finish(state, input, None) {
@@ -5187,6 +5232,8 @@ fn commit_with_entry_batch_and_source_color(
             crate::eternal_cube_c8a_v1::adjust_zone_change(state, &mut probe);
             crate::eternal_e9b_v1::replace_zone_change(state, &mut probe, false);
             crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut probe);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let _ = crate::popular_w07_v1::redirect_death(state, &mut probe);
             probe.to_zone != Zone::Graveyard
         }
         _ => false,
@@ -5350,9 +5397,13 @@ fn commit_with_entry_batch_and_source_color(
         }
         _ => None,
     };
-    let progenitus_input = progenitus_plan
+    let Ok(progenitus_input) = progenitus_plan
         .as_ref()
-        .map(|plan| plan.record_input(state));
+        .map(|plan| plan.record_input(state))
+        .transpose()
+    else {
+        return;
+    };
     let linked_exile_departure = crate::linked_exile_v4::capture_departure(state, &event);
     // Exile does not have the battlefield/stack reveal-on-exit rule. A
     // concealed exiled card can enter a hidden zone without naming itself.
@@ -5464,6 +5515,13 @@ fn commit_with_entry_batch_and_source_color(
             (cause, original)
         }),
         _ => None,
+    };
+    // The enclosing batch freezes all its donors once, before the first entry.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_roster = if donated_entries.is_none() {
+        crate::copy_entry_v1::CreatureRosterV1::capture(state, std::slice::from_ref(&event))
+    } else {
+        None
     };
     let Some(MaterializedEventV1 {
         committed,
@@ -5615,6 +5673,17 @@ fn commit_with_entry_batch_and_source_color(
             crossed.settle_at(state, source);
         }
         return;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(object) = entry_counter_object {
+        if let Err(crossed) = crate::copy_entry_v1::CreatureEntryPlanV1::record(state, object) {
+            crossed.settle_at(state, object);
+            return;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(roster) = creature_roster {
+        roster.publish(state);
     }
     #[cfg(feature = "eternal-fixtures")]
     crate::engine::note_committed_entry_choice_v1(state, decision_log_index);
@@ -5943,35 +6012,18 @@ fn commit_with_entry_batch_and_source_color(
         return;
     }
     if let Some(object) = entry_counter_object {
-        if crate::linked_aura_operation_v1::commit_entry_color(
-            state,
-            &entry_color_proposal,
-            object,
-            entry_history_index,
-        )
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_kinship_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .and_then(|_| {
-            crate::linked_aura_operation_v1::commit_mage_entry(
-                state,
-                &entry_color_proposal,
-                object,
-                entry_history_index,
-            )
-        })
-        .is_err()
-        {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                object,
-            ));
-            return;
+        match commit_linked_entry_v1(state, &entry_color_proposal, object, entry_history_index) {
+            Ok(()) => {}
+            Err(StopV1::Crossed(_)) => return,
+            Err(StopV1::Refused(_)) => {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "linked entry halt");
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    object,
+                ));
+                return;
+            }
         }
     }
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -6226,6 +6278,22 @@ fn commit_with_entry_batch_and_source_color(
             halt_zone_pt_v1(state, source);
         }
     }
+}
+
+/// Classify an entry hook's refusal against the world that appended its
+/// receipt. The caller owns settlement, including carrying a preview's meter.
+fn commit_linked_entry_v1(
+    state: &mut GameState,
+    proposal: &ProposedEvent,
+    object: ObjectId,
+    entry: usize,
+) -> Result<(), StopV1> {
+    use crate::linked_aura_operation_v1 as linked;
+
+    linked::commit_entry_color(state, proposal, object, entry)
+        .and_then(|()| linked::commit_kinship_entry(state, proposal, object, entry))
+        .and_then(|()| linked::commit_mage_entry(state, proposal, object, entry))
+        .map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal))
 }
 
 fn initialize_materialized_entry_v1(
@@ -6594,6 +6662,9 @@ impl FinalZonePtPlanV1 {
                 {
                     return Err(ObjectId(0));
                 }
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::copy_entry_v1::CreatureEntryPlanV1::record(scene, object)
+                    .map_err(|_| object)?;
                 if let Some(copy) = metamorph_mage_copy {
                     crate::eternal_sideboard_s1b_v1::meddling_mage_entry::record_metamorph_copy(
                         scene,
@@ -6602,29 +6673,18 @@ impl FinalZonePtPlanV1 {
                     )
                     .map_err(|_| object)?;
                 }
-                crate::linked_aura_operation_v1::commit_entry_color(
-                    scene,
-                    event,
-                    object,
-                    entry_index,
-                )
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_kinship_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .and_then(|_| {
-                    crate::linked_aura_operation_v1::commit_mage_entry(
-                        scene,
-                        event,
-                        object,
-                        entry_index,
-                    )
-                })
-                .map_err(|_| object)?;
+                match commit_linked_entry_v1(scene, event, object, entry_index) {
+                    Ok(()) => {}
+                    Err(StopV1::Crossed(_)) => return Err(ObjectId(0)),
+                    Err(StopV1::Refused(_)) => {
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                            scene,
+                            "linked entry refusal",
+                        );
+                        return Err(object);
+                    }
+                }
                 if crossed(scene) {
                     return Err(ObjectId(0));
                 }
@@ -7017,6 +7077,12 @@ fn materialize_event_v1(
             // Rest in Peace, Leyline of the Void and Containment Priest.
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(source) = crate::popular_w07_v1::redirect_death(state, &mut z) {
+                if !mode.is_scene() {
+                    crate::popular_w07_v1::note_hunt(state, source);
+                }
+            }
             #[cfg(not(feature = "standard-magezero-fixtures"))]
             let _ = &mut z;
             let from = state.objects.get(z.object).zone;
@@ -7071,6 +7137,8 @@ fn materialize_event_v1(
                 // pruning (Vintage Cube wave C9b).
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_cube_c9b_v1::note_departure(state, z.object, from, z.to_zone);
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::popular_w03_v1::note_move(state, z.object, from, z.to_zone);
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_cube_c6a_v1::note_zone_change(
                     state,
@@ -7140,6 +7208,16 @@ fn materialize_event_v1(
                     } else {
                         #[cfg(feature = "standard-magezero-fixtures")]
                         crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                    }
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if z.to_zone == Zone::Exile
+                        && crate::eternal_legacy_e9a_v1::left_as_creature(
+                            state,
+                            z.object,
+                            state.objects.get(z.object).zone_change_count,
+                        )
+                    {
+                        crate::popular_w08_v1::note_exile(state, controller_before);
                     }
                     crate::ashroot_animist_v1::before_departure_with_power(
                         state,
@@ -7302,6 +7380,8 @@ fn materialize_event_v1(
                     z.battlefield_revival_v1,
                 ),
             );
+            // A nested Aura attachment may have charged the last receipt.
+            crossed_v1(state).ok()?;
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c6b_v1::record_graveyard_entry(state, z.object, from);
             #[cfg(feature = "limited-fdn-fixtures")]
@@ -7438,6 +7518,17 @@ fn materialize_event_v1(
                 colors: m.colors,
             }
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        ProposedEvent::RestrictedManaAdd { player, units, .. } => {
+            // The receipt itself can cross the step bound. Install the units
+            // in their final pool before publishing it, just like ManaAdd.
+            let colors = units.iter().map(|unit| unit.color).collect();
+            state.players[player.index()]
+                .restricted_mana_pool
+                .0
+                .extend(units);
+            CommittedEvent::ManaAdded { player, colors }
+        }
         ProposedEvent::CreateToken(t) => {
             let token_def = &crate::card_def::CARD_DEFS[t.token_def as usize];
             let name = token_def.object_name.to_string();
@@ -7519,6 +7610,10 @@ fn materialize_event_v1(
                 state.objects.get_mut(object).v4.layer_timestamp = Some(timestamp);
             }
             state.players[t.controller.index()].battlefield.push(object);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(init) = &t.initialization_v48 {
+                init.creature_grant_v1.install_on_copy(state, object);
+            }
             // The token is already on the battlefield: every entry rule
             // checks it as it exists there (614.12).
             let enters_tapped = t.entry_tapped
@@ -7557,6 +7652,7 @@ fn materialize_event_v1(
                         ));
                         return None;
                     }
+                    crossed_v1(state).ok()?;
                 }
                 if init.haste_until_end_of_turn {
                     let timestamp = crate::engine::next_timestamp(state);
@@ -7739,6 +7835,19 @@ fn preflight_wide_batch_v59(state: &mut GameState, events: &[ProposedEvent]) -> 
     true
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_exile_v1;
+
+#[cfg(feature = "eternal-fixtures")]
+#[derive(Clone, Copy)]
+struct GraveyardReplacementV1 {
+    object: ObjectId,
+    to_zone: Zone,
+    voided: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    hunt: Option<crate::state::AbilitySourceContractV4>,
+}
+
 /// Where the name-keyed graveyard replacements that `materialize_event_v1`
 /// applies to a single zone change (unearth, Yawgmoth's Will and Suplex,
 /// Lunarch Veteran, Dauthi Voidwalker, Rest in Peace and Leyline of the
@@ -7749,7 +7858,7 @@ fn preflight_wide_batch_v59(state: &mut GameState, events: &[ProposedEvent]) -> 
 fn batch_graveyard_replacement_v1(
     state: &GameState,
     event: &ProposedEvent,
-) -> Option<(ObjectId, Zone, bool)> {
+) -> Option<GraveyardReplacementV1> {
     let ProposedEvent::ZoneChange(change) = event else {
         return None;
     };
@@ -7758,7 +7867,9 @@ fn batch_graveyard_replacement_v1(
     }
     // A finality counter and an exile-if-it-would-die shield (Fiery
     // Annihilation) are general replacements that the engine applies first;
-    // it offers no choice of order (616.1). The state-based death group commits
+    // this pass only computes the default destination. December's competing
+    // effects are selected for the entire roster before any member moves.
+    // The state-based death group commits
     // directly and applies them only at the member's commit, so a member they
     // apply to is left to that path, which then runs the hooks below on its
     // own as for a single event.
@@ -7788,7 +7899,15 @@ fn batch_graveyard_replacement_v1(
         z.to_zone = Zone::Exile;
     }
     crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
-    (z.to_zone != Zone::Graveyard).then_some((z.object, z.to_zone, voided))
+    #[cfg(feature = "popular-202612-fixtures")]
+    let hunt = crate::popular_w07_v1::redirect_death(state, &mut z);
+    (z.to_zone != Zone::Graveyard).then_some(GraveyardReplacementV1 {
+        object: z.object,
+        to_zone: z.to_zone,
+        voided,
+        #[cfg(feature = "popular-202612-fixtures")]
+        hunt,
+    })
 }
 
 /// Applies one member's replacement found by
@@ -7801,9 +7920,16 @@ fn batch_graveyard_replacement_v1(
 fn apply_batch_graveyard_replacement_v1(
     state: &mut GameState,
     event: &mut ProposedEvent,
-    replacement: Option<(ObjectId, Zone, bool)>,
+    replacement: Option<GraveyardReplacementV1>,
 ) {
-    let Some((object, to_zone, voided)) = replacement else {
+    let Some(GraveyardReplacementV1 {
+        object,
+        to_zone,
+        voided,
+        #[cfg(feature = "popular-202612-fixtures")]
+        hunt,
+    }) = replacement
+    else {
         return;
     };
     let ProposedEvent::ZoneChange(change) = event else {
@@ -7813,6 +7939,10 @@ fn apply_batch_graveyard_replacement_v1(
         return;
     }
     change.to_zone = to_zone;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(source) = hunt {
+        crate::popular_w07_v1::note_hunt(state, source);
+    }
     if voided {
         crate::eternal_e9b_v1::record_void(state, object);
     }
@@ -7829,6 +7959,10 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
     {
         chosen.iter().any(|&id| {
             let event = ProposedEvent::zone_change(id, Zone::Graveyard);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if popular_exile_v1::menu(state, &event).is_some() {
+                return true;
+            }
             batch_graveyard_replacement_v1(state, &event).is_some()
         })
     }
@@ -7847,19 +7981,42 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
 /// before any member moves: a Rest in Peace or Dauthi Voidwalker destroyed in
 /// the same batch still exiles the others, whatever their order. Applying it
 /// twice changes nothing. Only the eternal catalog has such replacements.
-fn pre_apply_batch_zone_replacements_v1(state: &mut GameState, events: &mut [ProposedEvent]) {
+fn pre_apply_batch_zone_replacements_v1(
+    state: &mut GameState,
+    events: &mut [ProposedEvent],
+) -> bool {
     #[cfg(feature = "eternal-fixtures")]
     {
-        let replacements = events
-            .iter()
-            .map(|event| batch_graveyard_replacement_v1(state, event))
-            .collect::<Vec<_>>();
+        let Some(replacements) = plan_graveyard_replacements_v1(state, events) else {
+            return false;
+        };
         for (event, replacement) in events.iter_mut().zip(replacements) {
             apply_batch_graveyard_replacement_v1(state, event, replacement);
         }
     }
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = (state, events);
+    true
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn plan_graveyard_replacements_v1(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> Option<Vec<Option<GraveyardReplacementV1>>> {
+    let replacements = events
+        .iter()
+        .map(|event| batch_graveyard_replacement_v1(state, event))
+        .collect::<Vec<_>>();
+    #[cfg(feature = "popular-202612-fixtures")]
+    let replacements = {
+        let mut replacements = replacements;
+        if !popular_exile_v1::select(state, events, &mut replacements) {
+            return None;
+        }
+        replacements
+    };
+    Some(replacements)
 }
 
 #[cfg_attr(test, track_caller)]
@@ -8243,7 +8400,9 @@ fn batch_with_aura_token_hosts_v1(
                     Ok(false) => return Ok(BatchZonePreparationV1::Suspended),
                     Err(_) => return Ok(BatchZonePreparationV1::Refused(ObjectId(0))),
                 }
-                pre_apply_batch_zone_replacements_v1(quote, &mut survivors);
+                if !pre_apply_batch_zone_replacements_v1(quote, &mut survivors) {
+                    return Ok(BatchZonePreparationV1::Suspended);
+                }
                 let inputs = survivors
                     .iter()
                     .map(|event| crate::doubling_season_v48::entry_input(quote, event))
@@ -8411,7 +8570,9 @@ fn commit_batch_survivors(
     context: EntryBatchCommitContextV1,
     prepared_zone_plan: Option<FinalZonePtPlanV1>,
 ) -> ChargeV1 {
-    pre_apply_batch_zone_replacements_v1(state, &mut survivors);
+    if !pre_apply_batch_zone_replacements_v1(state, &mut survivors) {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::begin_departure_batch(state, &survivors);
     commit_batch_survivors_ordered(
@@ -8676,6 +8837,10 @@ fn commit_batch_survivors_native(
         return Ok(());
     }
     crate::linked_aura_operation_v1::begin_batch(state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let creature_roster = crate::copy_entry_v1::CreatureRosterV1::capture(state, &survivors);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &survivors);
     #[cfg(feature = "eternal-fixtures")]
     let exile_batch = crate::eternal_cube_c6a_v1::ExileBatchV1::capture(state, &survivors);
     if cfg!(feature = "limited-fdn-fixtures") {
@@ -8786,8 +8951,16 @@ fn commit_batch_survivors_native(
         }
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(roster) = creature_roster {
+        roster.publish(state);
+        crate::engine::stage_eternal_entry_owner_v1(state);
+        crossed_v1(state)?;
+    }
     #[cfg(feature = "eternal-fixtures")]
     exile_batch.finish(state);
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     if state.engine.halted.is_none() {
         if let Err(error) = crate::progenitus_v1::finish_batch(state, progenitus_completions) {
             return finish_progenitus_error(state, error);
@@ -8942,11 +9115,11 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
     // The group is one event for replacement effects: the name-keyed
     // graveyard replacements are decided before any member moves.
     #[cfg(feature = "eternal-fixtures")]
-    let mut batch_replacements = planned_events
-        .iter()
-        .map(|event| batch_graveyard_replacement_v1(state, event))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let Some(batch_replacements) = plan_graveyard_replacements_v1(state, &planned_events) else {
+        return;
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let mut batch_replacements = batch_replacements.into_iter();
     let mut progenitus_completions = Vec::new();
     let mut blightsteel_shuffles = Vec::new();
     let progenitus_removed = chosen
@@ -9029,6 +9202,8 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
         crate::graveyard_order_v1::halt(state);
         return;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &planned_events);
     for (&id, captures) in chosen.iter().zip(captures) {
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return;
@@ -9082,6 +9257,8 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             }
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     finish_graveyard_order_batch(state, graveyard_batch, None).defer_crossing_v1();
 }
 /// One simultaneous SBA death group. Preserve the existing direct-commit
@@ -9099,11 +9276,11 @@ pub(crate) fn commit_sba_death_batch_v1(
     // The group is one event for replacement effects (704.3): the name-keyed
     // graveyard replacements are decided before any member moves.
     #[cfg(feature = "eternal-fixtures")]
-    let mut batch_replacements = planned_events
-        .iter()
-        .map(|event| batch_graveyard_replacement_v1(state, event))
-        .collect::<Vec<_>>()
-        .into_iter();
+    let Some(batch_replacements) = plan_graveyard_replacements_v1(state, &planned_events) else {
+        return;
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let mut batch_replacements = batch_replacements.into_iter();
     let zone_plan = direct_zone_pt_plan_v1(state, &planned_events, checkpoint_triggers);
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
@@ -9179,6 +9356,8 @@ pub(crate) fn commit_sba_death_batch_v1(
             .collect::<Vec<_>>()
             .into_iter()
     });
+    #[cfg(feature = "popular-202612-fixtures")]
+    let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &planned_events);
     if !crate::creature_death_capture_v1::enabled() {
         for id in dying {
             if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -9228,6 +9407,8 @@ pub(crate) fn commit_sba_death_batch_v1(
                 }
             }
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        ketramose.finish(state);
         if crate::linked_aura_operation_v1::end_batch(state).is_err()
             || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
         {
@@ -9302,6 +9483,8 @@ pub(crate) fn commit_sba_death_batch_v1(
             }
         }
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    ketramose.finish(state);
     if crate::linked_aura_operation_v1::end_batch(state).is_err()
         || finish_graveyard_order_batch(state, graveyard_batch, None).is_err()
     {
@@ -9349,6 +9532,8 @@ pub(crate) fn log_spell_cast_with_targets(
     if state.engine.event_history.push(committed).is_err() {
         return;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w05_v1::note_cast(state, spell, controller);
     let kaito_cast = state.engine.event_history.len() - 1;
     if crate::effect::thousand_year_storm_v1::record_cast(state, spell, storm_targets).is_err() {
         crate::step_bound_v1::establish_halt_v1(
@@ -9646,6 +9831,18 @@ fn enters_tapped_on_battlefield_v1(
     crate::eternal_cube_c3b_v1::enters_tapped(state, object, controller, face_down)
 }
 
+/// Re-evaluate the entry replacements whose answer depends on a creature's
+/// chosen copy characteristics. Leave forced taps from its entry route intact.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn copied_creature_enters_tapped_v1(state: &GameState, object: ObjectId) -> bool {
+    let live = state.objects.get(object);
+    let controller = live.controller;
+    (live.v4.face_index == 0
+        && !printed_entry_rule_removed_v1(state, object)
+        && permanent_enters_battlefield_tapped(state, object, controller, live.card_def))
+        || enters_tapped_on_battlefield_v1(state, object, controller, false)
+}
+
 /// A permanent's own printed entry rule: "This enters tapped" and the
 /// "enters tapped unless" conditions of its definition. The effects of
 /// other permanents are `enters_tapped_on_battlefield_v1`.
@@ -9688,6 +9885,18 @@ fn permanent_enters_battlefield_tapped(
                 !(state.active_player == controller
                     && state.own_turn_count_v1(controller) <= u32::from(turns))
             }
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(first, second) => !state
+                .players[controller.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .any(|id| {
+                id != object
+                    && state.objects.get(id).zone == Zone::Battlefield
+                    && (crate::engine::has_effective_subtype(state, id, first)
+                        || crate::engine::has_effective_subtype(state, id, second))
+            }),
             EntersTappedUnlessControllerDef::ControlsBasicLandV1 => !state.players
                 [controller.index()]
             .battlefield
@@ -10059,6 +10268,17 @@ fn materialize_zone_change_v1(
     if let Some(copy) = &metamorph_mage_copy {
         crate::eternal_vintage_v1::retain_mage_copy_on_entry(state, copy, physical_face);
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if to_zone == Zone::Battlefield {
+        if let Some(plan) =
+            crate::copy_entry_v1::CreatureEntryPlanV1::for_entrant(state, id).cloned()
+        {
+            plan.install(state);
+            if plan.chosen.is_some() && copied_creature_enters_tapped_v1(state, id) {
+                state.objects.get_mut(id).tapped = true;
+            }
+        }
+    }
     #[cfg(feature = "eternal-fixtures")]
     if from_zone == Zone::Battlefield && to_zone != Zone::Battlefield {
         crate::eternal_pauper_pf2c_v1::clear_prototyped(state, id);
@@ -10087,6 +10307,9 @@ fn materialize_zone_change_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         id,
                     ));
+                    return;
+                }
+                if crossed_v1(state).is_err() {
                     return;
                 }
             }
@@ -10566,14 +10789,29 @@ fn remove_from_zone(state: &mut GameState, owner: PlayerId, id: ObjectId, zone: 
         Zone::Stack => {
             let before = state.stack.len();
             let live_generation = state.objects.get(id).zone_change_count;
+            #[cfg(feature = "eternal-fixtures")]
+            let mut legacy_cast = None;
             state.stack.retain(|item| {
-                item.kind != StackItemKind::Spell
-                    || item.source != id
-                    || item
+                let departing = item.kind == StackItemKind::Spell
+                    && item.source == id
+                    && item
                         .v4
                         .source_contract
-                        .is_none_or(|contract| contract.zone_change_count != live_generation)
+                        .is_some_and(|contract| contract.zone_change_count == live_generation);
+                #[cfg(feature = "eternal-fixtures")]
+                if departing {
+                    legacy_cast = crate::eternal_cards_v1::e3::observe_storm_original(
+                        &mut state.eternal_v1,
+                        item,
+                        true,
+                    );
+                }
+                !departing
             });
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(cast) = legacy_cast {
+                crate::engine::retire_unused_storm_cast_v1(state, cast);
+            }
             before != state.stack.len()
         }
     }
@@ -10648,6 +10886,84 @@ mod tests {
 
     fn fresh_state() -> GameState {
         GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6], |c| format!("card-{c}"), 1)
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn step_bound_season_preview_stops_on_nested_attachment_before_entry_receipt() {
+        use crate::doubling_season_v48::{entry_input, EffectXEntryV48, TokenEntryV48};
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::step_bound_v1::{late_charges_v1, STEP_BOUND_V1};
+        for token in [false, true] {
+            let actor = PlayerId::P0;
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Doubling Season", Zone::Battlefield);
+            let creature = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            let host = crate::state::ObjectLinkV4 {
+                object: creature,
+                zone_change_count: state.objects.get(creature).zone_change_count,
+            };
+            // Exercise the shared entry primitives, using a real Aura for both forms.
+            let proposal = if token {
+                let mut proposal = ProposedEvent::create_token(
+                    crate::card_def::card_id_by_name("Witness Protection").unwrap(),
+                    actor,
+                );
+                let ProposedEvent::CreateToken(t) = &mut proposal else {
+                    unreachable!()
+                };
+                t.initialization_v48 = Some(TokenEntryV48 {
+                    copied: true,
+                    attached_to: Some(host),
+                    ..Default::default()
+                });
+                proposal
+            } else {
+                let aura = put(&mut state, actor, "Witness Protection", Zone::Hand);
+                let mut proposal = ProposedEvent::zone_change(aura, Zone::Battlefield);
+                let ProposedEvent::ZoneChange(z) = &mut proposal else {
+                    unreachable!()
+                };
+                z.battlefield_x_v48 = Some(EffectXEntryV48 {
+                    original: 2,
+                    host: Some(host),
+                });
+                proposal
+            };
+            let inputs = [entry_input(&state, &proposal)];
+            let preview = |steps| {
+                let mut branch = state.clone();
+                let mut budget = branch.engine.event_history.step_budget_v1();
+                budget.steps = steps;
+                branch.engine.event_history.set_step_budget_v1(budget);
+                late_charges_v1::take();
+                let result = FinalZonePtPlanV1::capture(
+                    &branch,
+                    std::slice::from_ref(&proposal),
+                    None,
+                    None,
+                    &inputs,
+                    &[],
+                    &[],
+                );
+                assert!(late_charges_v1::take().is_empty());
+                assert_eq!(branch, state);
+                result
+            };
+            // The attachment and the entry are two separate preview charges.
+            let pilot = preview(0);
+            assert!(pilot.plan.is_ok());
+            assert_eq!(pilot.meter.steps, 2);
+            let fit = preview(STEP_BOUND_V1 - pilot.meter.steps);
+            assert!(fit.plan.is_ok());
+            assert_eq!(fit.meter.steps, STEP_BOUND_V1);
+            let crossed = preview(STEP_BOUND_V1);
+            assert!(crossed.plan.is_err());
+            assert_eq!(crossed.meter.steps, STEP_BOUND_V1 + 1);
+        }
     }
 
     #[cfg(all(

@@ -8,7 +8,7 @@ use mtg_kernel::card_def::{
 };
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::eternal_sideboard_s1f_v1::read_state;
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{FaceDownV1, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -885,6 +885,83 @@ fn overencumbered_asks_its_player_to_pay_for_each_artifact_or_not_attack() {
         );
     }
     assert_eq!(p1_attackers(&mut state, None), vec![angler]);
+}
+
+#[test]
+fn overencumbered_pays_255_with_adventurer_and_keeps_the_cubs_green() {
+    let (mut state, aura, angler) = encumbered(0);
+    opponents_main_phase(&mut state);
+    let adventurer = put(
+        &mut state,
+        P1,
+        "Undermountain Adventurer",
+        Zone::Battlefield,
+    );
+    let cub = put(&mut state, P1, "Badgermole Cub", Zone::Battlefield);
+    // The Aura already gave P1 three artifacts. Tapped Junk adds no actions.
+    for _ in TOKENS.len()..255 {
+        let junk = token(&mut state, P1, JUNK);
+        state.objects.get_mut(junk).tapped = true;
+    }
+    pass_until(&mut state, |state| {
+        state.step == Step::BeginCombat && !state.stack.is_empty()
+    });
+    let trigger = state.stack.last().unwrap();
+    assert_eq!((trigger.source, trigger.controller), (aura, P0));
+    assert!(state.players[P1.index()]
+        .dungeon
+        .completed_dungeons
+        .is_empty());
+    assert!(!state.objects.get(adventurer).tapped);
+
+    // Float after the step change. Adding the Adventurer's GG and the Cub's G
+    // to 253 before deducting the cost would overflow the green pool.
+    pool(&mut state, P1, &[ManaColor::G; 253], 0);
+    assert_eq!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption {
+            player: P1,
+            source: aura,
+            option_count: 2,
+        })
+    );
+    let start = state.engine.event_history.len();
+    act(&mut state, Action::ChooseEffectOption(0));
+    settled(&mut state);
+    assert_eq!(state.step, Step::BeginCombat);
+    assert_eq!(state.players[P1.index()].mana_pool, [0, 0, 0, 0, 1, 0]);
+    assert!(state.objects.get(adventurer).tapped);
+    assert!(!state.objects.get(cub).tapped);
+    let payment = state
+        .engine
+        .event_history
+        .range_v2(start..)
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::Tap { .. } | CommittedEvent::ManaAdded { .. }
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        payment,
+        [
+            CommittedEvent::Tap { object: adventurer },
+            CommittedEvent::ManaAdded {
+                player: P1,
+                colors: vec![ManaColor::G; 2]
+            },
+            CommittedEvent::ManaAdded {
+                player: P1,
+                colors: vec![ManaColor::G]
+            },
+        ]
+    );
+    let eligible = p1_attackers(&mut state, None);
+    assert!(eligible.contains(&angler) && eligible.contains(&cub));
+    assert!(!eligible.contains(&adventurer));
 }
 
 #[test]

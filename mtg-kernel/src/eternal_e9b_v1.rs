@@ -37,7 +37,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
-use crate::step_bound_v1::{crossed_v1, StopV1};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -347,17 +347,6 @@ fn battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
 
 fn is_creature(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Creature)
-}
-
-/// Whether `object` is a physical card rather than a token or a spell copy.
-fn is_card(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        !live.v4.is_token
-            && live.spell_copy_origin.is_none()
-            && CARD_DEFS
-                .get(live.card_def as usize)
-                .is_some_and(|def| !def.is_token)
-    })
 }
 
 /// Target `index` if it still names its announced incarnation, in `zone`.
@@ -1091,8 +1080,10 @@ pub(crate) fn execute(op: &E9bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(target) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
-            if state.objects.get(target).zone != Zone::Exile {
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))
+                .is_err()
+                || state.objects.get(target).zone != Zone::Exile
+            {
                 return;
             }
             // "If you do, Thief of Existence gains ...": the Thief is usually
@@ -2069,14 +2060,21 @@ pub(crate) fn replace_zone_change(
 /// a card that would be put into a graveyard while an opponent of its owner
 /// controls a Dauthi Voidwalker other than the card itself.
 pub(crate) fn voids(state: &GameState, change: &event::ZoneChangeProposed) -> bool {
-    if change.to_zone != Zone::Graveyard || !is_card(state, change.object) {
-        return false;
+    void_source(state, change).is_some()
+}
+
+/// A public reference for a replacement choice, including when the card
+/// about to leave a library or hand is hidden from a player.
+pub(crate) fn void_source(
+    state: &GameState,
+    change: &event::ZoneChangeProposed,
+) -> Option<ObjectId> {
+    let live = state.objects.try_get(change.object)?;
+    if change.to_zone != Zone::Graveyard || !live.is_physical_card() {
+        return None;
     }
-    let Some(live) = state.objects.try_get(change.object) else {
-        return false;
-    };
     let owner = live.owner;
-    battlefield(state).any(|object| {
+    battlefield(state).find(|&object| {
         active_named(state, object, DAUTHI_VOIDWALKER)
             && state.objects.get(object).controller != owner
             && object != change.object
@@ -2138,7 +2136,11 @@ pub(crate) fn special_activation(
     {
         return Err("not a special activation".to_string());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+    {
+        return Ok(());
+    }
     if state.objects.get(source).zone != Zone::Exile {
         return Err("Elvish Spirit Guide stayed in its owner's hand".to_string());
     }
@@ -2164,19 +2166,23 @@ pub(crate) fn aura_host_legal(def: &CardDef, host: ObjectId, state: &GameState) 
     })
 }
 
+pub(crate) fn wild_growth_mana(state: &GameState, land: ObjectId) -> usize {
+    if state.objects.get(land).zone != Zone::Battlefield {
+        return 0;
+    }
+    let host = Some(live_link(state, land));
+    battlefield(state)
+        .filter(|&aura| {
+            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
+        })
+        .count()
+}
+
 /// Wild Growth: "Whenever enchanted land is tapped for mana, its controller
 /// adds an additional {G}." A triggered mana ability (605.1b): it resolves at
 /// once. Called after `land` was tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
-    if state.objects.get(land).zone != Zone::Battlefield {
-        return;
-    }
-    let host = Some(live_link(state, land));
-    let growths = battlefield(state)
-        .filter(|&aura| {
-            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
-        })
-        .count();
+    let growths = wild_growth_mana(state, land);
     if growths == 0 {
         return;
     }
@@ -2356,14 +2362,14 @@ pub(crate) mod targets {
 }
 
 // Only the authenticated native copy route retains this serialized predecessor.
-pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(spell) = bound_target_in(ctx, state, 0, Zone::Stack) else {
-        return;
+        return Ok(());
     };
     let Some(player) = spell_controller(state, spell) else {
-        return;
+        return Ok(());
     };
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::Conditional {
             cond: EffectCond::TargetSpellCanBeCountered(0),
             then: Box::new(EffectOp::MoveObject {
@@ -2374,7 +2380,7 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         },
         ctx,
         state,
-    );
+    )?;
     let record = DenialDrawV1 {
         card: ctx.source,
         controller: ctx.controller,
@@ -2383,4 +2389,5 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         active: state.active_player,
     };
     e9b_state(state).denial_draws.push(record);
+    Ok(())
 }

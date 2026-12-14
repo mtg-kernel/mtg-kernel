@@ -795,8 +795,6 @@ fn binding_verdict(manifest_path: &Path, set_dir: &Path) -> ResultBox<()> {
     let census = m5::unique(&entries, "m5_census", |_| true)?.ok_or("no census entry")?;
     m5::census_entry_admits(census)?;
     let baseline: CensusBaselinePin = serde_json::from_value(census["census"].clone())?;
-    let p1 = m5::unique(&entries, "m5_pilot", |entry| entry["role"] == "p1")?.ok_or("no P1")?;
-    let pin = serde_json::from_value(p1["pin"].clone())?;
     let mode = if manifest.kind == ManifestKind::Prep {
         Mode::Prep
     } else {
@@ -811,8 +809,6 @@ fn binding_verdict(manifest_path: &Path, set_dir: &Path) -> ResultBox<()> {
         mode,
         &manifest,
         &baseline,
-        &pin,
-        p1["config_sha256"].as_str().ok_or("no config digest")?,
     )?;
     Ok(())
 }

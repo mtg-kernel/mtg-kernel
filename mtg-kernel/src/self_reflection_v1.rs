@@ -24,12 +24,18 @@ fn copiable_values(state: &GameState, object: crate::ids::ObjectId) -> CopyToken
 
 pub(crate) const ANONYMOUS_BLUEPRINT: &str = "Nameless Creature Copy Token";
 pub(crate) fn anonymous_blueprint_is_exact(card_def: u16) -> bool {
+    CARD_DEFS[card_def as usize].name == ANONYMOUS_BLUEPRINT
+        && has_anonymous_creature_values(card_def, &[CardType::Creature])
+}
+
+/// CR 708.2. Each catalog admits its own blueprint by name. Sharing this
+/// check must not enable Self-Reflection or other FDN copy paths in Eternal.
+pub(crate) fn has_anonymous_creature_values(card_def: u16, types: &[CardType]) -> bool {
     let def = &CARD_DEFS[card_def as usize];
-    def.name == ANONYMOUS_BLUEPRINT
-        && def.object_name.is_empty()
+    def.object_name.is_empty()
         && def.has_full_support()
         && def.is_token
-        && def.types == [CardType::Creature]
+        && def.types == types
         && def.subtypes.is_empty()
         && def.supertypes.is_empty()
         && def.colors.is_empty()
@@ -229,12 +235,20 @@ pub(crate) fn execute(state: &mut GameState, ctx: &ExecCtx) {
                         return;
                     }
                 };
-            if copied_abilities != 0 || copied_nightmare {
+            #[cfg(feature = "popular-202612-fixtures")]
+            let creature_grant_v1 = crate::copy_entry_v1::creature_grant(state, *object);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let has_grant = !creature_grant_v1.is_empty();
+            #[cfg(not(feature = "popular-202612-fixtures"))]
+            let has_grant = false;
+            if copied_abilities != 0 || copied_nightmare || has_grant {
                 if let crate::event::ProposedEvent::CreateToken(token) = &mut proposal {
                     token.initialization_v48 = Some(crate::doubling_season_v48::TokenEntryV48 {
                         copied: true,
                         copied_end_step_sacrifices_v1: copied_abilities,
                         copied_nightmare_v1: copied_nightmare,
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        creature_grant_v1,
                         ..Default::default()
                     });
                 }

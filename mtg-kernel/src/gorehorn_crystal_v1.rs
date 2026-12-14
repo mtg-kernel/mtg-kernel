@@ -1,8 +1,6 @@
 //! Scoped cooperation between original Raid ownership and the Crystal driver.
 use super::*;
 use crate::event_history_v1::EventKindV1;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BeginV1 {
     pub index: u32,
@@ -117,7 +115,7 @@ pub(crate) fn begin_owned(
         .push(CommittedEvent::GorehornCrystalBeginV1 {
             begin: Box::new(begin),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     begin_at(state, index)?;
     Ok(())
 }
@@ -162,7 +160,7 @@ pub(crate) fn prepare_owned(
         return Err("Gorehorn Crystal preparation replayed".into());
     }
     record_preparation(state, owner, ctx)?;
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(crate) fn completed_count(state: &GameState, id: StackItemId) -> usize {
     state.engine.event_history.scan_for_v1(&[EventKindV1::GorehornCrystalCompletionV1]).iter().filter(|e| matches!(e,
@@ -241,7 +239,7 @@ pub(crate) fn finish_owned(
                 item: Box::new(item.clone()),
             }),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     validate(state)
 }
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {

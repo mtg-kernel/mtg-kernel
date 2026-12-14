@@ -974,18 +974,19 @@ fn card_names(ids: &[u16]) -> Vec<&'static str> {
         .collect()
 }
 
-#[test]
 #[cfg(feature = "eternal-fixtures")]
-fn cube_json_limited_fast_engine_windows_parity_v1() {
+mod engine_windows_pair_v1 {
+    use super::*;
     use crate::ids::PlayerId;
     use crate::limited_session_v1::{
         LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedReplyV1,
-        LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+        LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1, LIMITED_LONDON_HANDOFF_SCHEMA_V1,
+        LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
     };
     use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
     use crate::rl::PlayerSeatV1;
     use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
-    use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+    use crate::rl_session::{FastActorResponseV1, FastActorSessionV1, RlSessionDecisionV1};
     use crate::sideboard::DeckFormatV1::Limited40V1;
 
     const LIMIT: u64 = 3000;
@@ -1020,7 +1021,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stopped(
+    pub(super) fn stopped(
         index: usize,
         seed: u64,
         starting_player: usize,
@@ -1051,7 +1052,25 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
         })
     }
 
-    fn play(pool: &CubePoolV1, index: usize, seed: u64) -> Value {
+    pub(super) fn play(pool: &CubePoolV1, index: usize, seed: u64) -> Value {
+        play_until(
+            pool,
+            index,
+            seed,
+            LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+            |_, _, _| false,
+        )
+    }
+
+    // The panel plays to terminal. A regression can inspect both live prompts
+    // before the ordinary comparison and stop at a known decision boundary.
+    fn play_until(
+        pool: &CubePoolV1,
+        index: usize,
+        seed: u64,
+        schema_version: u32,
+        mut stop_before: impl FnMut(u64, &RlSessionDecisionV1, &FastActorSessionV1) -> bool,
+    ) -> Value {
         let starting_seat = index % 2;
         let (starting_player, starter) = if starting_seat == 0 {
             (PlayerId::P0, PlayerSeatV1::P0)
@@ -1105,7 +1124,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
         let episode_id = seed;
         let reset = json!({
             "request_type": "reset",
-            "schema_version": LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+            "schema_version": schema_version,
             "request_id": "reset",
             "episode_id": episode_id,
             "env_seed": seed,
@@ -1117,7 +1136,14 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                 {"cards": deck_rows(1)},
             ],
         });
-        let mut json = LimitedJsonlServerV1::new_with_canonical_effect_rows_v1();
+        let mut json = match schema_version {
+            LIMITED_PUBLIC_SHROUD_SCHEMA_V1 => LimitedJsonlServerV1::new_with_public_shroud_v1(),
+            LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1 => {
+                LimitedJsonlServerV1::new_with_canonical_effect_rows_v1()
+            }
+            LIMITED_LONDON_HANDOFF_SCHEMA_V1 => LimitedJsonlServerV1::new_with_london_handoff_v1(),
+            _ => panic!("unsupported Cube parity schema {schema_version}"),
+        };
         let response = json.handle_line(&reset.to_string());
         let mut reply = match parse_reply(&response) {
             Ok(reply) => reply,
@@ -1252,6 +1278,9 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                     )
                 }
             };
+            if stop_before(decisions, json_decision, &fast) {
+                return json!({"result": "prefix", "decisions_compared": decisions});
+            }
             if json_decision.step != fast_decision.step {
                 return divergence(
                     index,
@@ -1367,7 +1396,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
             }
             let step_request = json!({
                 "request_type": "step",
-                "schema_version": LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+                "schema_version": schema_version,
                 "request_id": format!("step-{}", json_decision.step),
                 "episode_id": episode_id,
                 "expected_step": json_decision.step,
@@ -1406,6 +1435,102 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
             };
         }
     }
+
+    #[test]
+    fn cube_london_handoff_skips_opening_fanatic_miracle_v1() {
+        use crate::rl::{
+            card_ref, ActionSemanticV1,
+            PlayerSeatV1::{P0, P1},
+            ZoneIndependentStepV1,
+        };
+
+        // #1063 used the unfenced panel, regardless of the census environment.
+        let pool = cube_pool_v1(
+            &serde_json::from_slice(&repo_file(CUBE_LIST)).unwrap(),
+            &serde_json::from_slice(&repo_file(CUBE_GAPS)).unwrap(),
+            &BTreeSet::new(),
+            &build_lookup,
+        )
+        .unwrap();
+        let fanatic = crate::card_def::card_id_by_name("Metamorphosis Fanatic").unwrap();
+        for (index, seed, starter, upkeep) in [
+            (113, 13_888_764_959_167_348_849, P1, 2),
+            (216, 13_888_764_959_167_348_952, P0, 4),
+        ] {
+            for schema in [
+                LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+                LIMITED_LONDON_HANDOFF_SCHEMA_V1,
+            ] {
+                let legacy = schema != LIMITED_LONDON_HANDOFF_SCHEMA_V1;
+                // Stop at the bad prompt on 5 and 6. On 7 compare and play
+                // the starter's upkeep priority and two more paired decisions.
+                let end = if legacy { upkeep } else { upkeep + 3 };
+                let row = play_until(&pool, index, seed, schema, |n, decision, fast| {
+                    assert_eq!(decision.step, n, "seed {seed}, schema {schema}");
+                    if n == 0 {
+                        assert_eq!(decision.acting_player, starter);
+                    }
+                    // The starter announces first. Inspect P0's original
+                    // seven in both sessions before any London redraw.
+                    if n == u64::from(starter == P1) {
+                        let state = fast.game_state();
+                        let first = card_ref(state, state.players[0].hand[0]).unwrap();
+                        assert_eq!(first.card_db_id, fanatic);
+                        assert_eq!(decision.acting_player, P0);
+                        assert_eq!(decision.observation.own_hand[0].stable, first);
+                    }
+                    if n == upkeep {
+                        let surface = &decision.observation.projection.surface;
+                        assert_eq!(surface.turn, 1);
+                        assert_eq!(surface.phase, ZoneIndependentStepV1::Upkeep);
+                        assert_eq!(surface.active_player, starter);
+                        assert_eq!(
+                            fast.diagnostic_current_action_semantics().unwrap(),
+                            [ActionSemanticV1::Pass { actor: starter }]
+                        );
+                        if legacy {
+                            assert_eq!(decision.acting_player, P0);
+                            let source = &decision.observation.own_hand[0].stable;
+                            assert_eq!(source.card_db_id, fanatic);
+                            assert_eq!(
+                                decision
+                                    .legal_actions
+                                    .iter()
+                                    .map(|a| a.semantic.clone())
+                                    .collect::<Vec<_>>(),
+                                [0, 1].map(|option_index| ActionSemanticV1::ChooseEffectOption {
+                                    actor: P0,
+                                    source: source.clone(),
+                                    option_index,
+                                    option_count: 2,
+                                })
+                            );
+                        }
+                    }
+                    if !legacy {
+                        assert!(!decision.legal_actions.iter().any(|action| matches!(
+                            &action.semantic,
+                            ActionSemanticV1::ChooseEffectOption { source, .. }
+                                if source.card_db_id == fanatic
+                        )));
+                    }
+                    n == end
+                });
+                assert_eq!(
+                    row["result"], "prefix",
+                    "seed {seed}, schema {schema}: {row}"
+                );
+                assert_eq!(row["decisions_compared"], end);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "eternal-fixtures")]
+fn cube_json_limited_fast_engine_windows_parity_v1() {
+    use engine_windows_pair_v1::{play, stopped};
 
     let env_u64 = |name: &str| {
         std::env::var(name).ok().map(|value| {

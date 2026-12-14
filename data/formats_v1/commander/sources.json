@@ -1,0 +1,72 @@
+{
+  "BreedLethality_C16.json": {
+    "product": "Breed Lethality",
+    "released": "2016-11-11",
+    "reference": "https://magic.wizards.com/en/content/commander-2016-cards",
+    "url": "https://mtgjson.com/api/v5/decks/BreedLethality_C16.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "fa9281c812ccf84a254ffc8461b525af254903adac7e461d88f9aaecbdbda91d",
+    "deck_sha256": "1e0ae996448c6ea3089936f6700f7e0308b155ae54b390b5897f32b23c27f05f"
+  },
+  "DraconicDomination_C17.json": {
+    "product": "Draconic Domination",
+    "released": "2017-08-25",
+    "reference": "https://magic.wizards.com/en/articles/archive/feature/commander-2017-edition-decklists-2017-08-11",
+    "url": "https://mtgjson.com/api/v5/decks/DraconicDomination_C17.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "4786163efc8e6154f0b11b7bec61d75162d7eda666d1d42640343c621d01b2f8",
+    "deck_sha256": "c6cf30f1bf6c779e3a5de250fbf2a1622b442f20ed7ace3f22dbeccaee865200"
+  },
+  "ElvenEmpire_KHC.json": {
+    "product": "Elven Empire",
+    "released": "2021-02-05",
+    "reference": "https://mtg.wiki/wiki/Kaldheim/Commander_decks",
+    "url": "https://mtgjson.com/api/v5/decks/ElvenEmpire_KHC.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "310cec6f6f8b9bdd52aeedca5bb30705aa0db6175ea86adb7dacb1fca6ea63a1",
+    "deck_sha256": "202c4b088d0b5a9fc07a4c4344b5cfd7088ce80b09f6cbd387c338e3fb6aa417"
+  },
+  "HeavenlyInferno_CMD.json": {
+    "product": "Heavenly Inferno",
+    "released": "2011-06-17",
+    "reference": "https://magic.wizards.com/en/articles/archive/arcana/magic-gathering-commander-decklists-2011-06-14",
+    "url": "https://mtgjson.com/api/v5/decks/HeavenlyInferno_CMD.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "f666b4910ad45f264c8eae6b4aa39638726513af01bf2aec6c2b0239e6342d83",
+    "deck_sha256": "79355767b1d91253a8623aca36364f06f85623b37dab34edb6bba4713f5a3ebc"
+  },
+  "ScionsSpellcraftFinalFantasyXiv_FIC.json": {
+    "product": "Scions & Spellcraft (FINAL FANTASY XIV)",
+    "released": "2025-06-13",
+    "reference": "https://magic.wizards.com/en/news/announcements/final-fantasy-commander-decklists",
+    "url": "https://mtgjson.com/api/v5/decks/ScionsSpellcraftFinalFantasyXiv_FIC.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "85787576deb5f8c1e196b954c2fcf6a56fd611641878f21d21b5548a19962160",
+    "deck_sha256": "db09340b48dd4fe594ea2b3a81a4e93217588257b5a90e8cefd5dd26638e5453"
+  },
+  "SultaiArisen_TDC.json": {
+    "product": "Sultai Arisen",
+    "released": "2025-04-11",
+    "reference": "https://magic.wizards.com/en/news/announcements/tarkir-dragonstorm-commander-decklists#Sultai",
+    "url": "https://mtgjson.com/api/v5/decks/SultaiArisen_TDC.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "ca1eaf21924960b1a053c3ac50ed1ba5c9252aedb34027b0a69cd916c02789f3",
+    "deck_sha256": "caaa8d1fdfc7bdd377846c67510501a03082bc5fe8aa9d7f33ce120fa8141a76"
+  },
+  "VampiricBloodlust_C17.json": {
+    "product": "Vampiric Bloodlust",
+    "released": "2017-08-25",
+    "reference": "https://magic.wizards.com/en/articles/archive/feature/commander-2017-edition-decklists-2017-08-11",
+    "url": "https://mtgjson.com/api/v5/decks/VampiricBloodlust_C17.json",
+    "snapshot": "2026-12-10",
+    "version": "5.3.0+20261210",
+    "source_sha256": "ac179ffb567ff5ea74dc29e8dbaaa7a49ffcfaf7b1e8a6f7d29b4fa0685d8671",
+    "deck_sha256": "64b6127e7de51211b963a6d4aa84b114944f2f3ff763e8da099a5050a28fc28c"
+  }
+}

@@ -1425,7 +1425,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 );
             }
         }
-        E7bOpV1::ConsultationV1 { named } => consultation(state, ctx.controller, *named),
+        E7bOpV1::ConsultationV1 { named } => consultation(state, ctx.controller, *named)?,
         E7bOpV1::ExileTargetSpellsV1 => {
             for index in 0..ctx.targets.len() {
                 let Some(spell) = bound_target_in(ctx, state, index, Zone::Stack) else {
@@ -1455,7 +1455,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             let Some(card) = graveyard_ability_source(ctx, state) else {
                 return Ok(());
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if state.objects.get(card).zone == Zone::Exile {
                 crate::effect::execute(&creeping_chill(), ctx, state);
             }
@@ -1488,8 +1488,8 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             if state.players[ctx.controller.index()].life < 1 {
                 return Ok(());
             }
-            event::propose_and_commit(state, ProposedEvent::life_payment(ctx.controller, 1));
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand));
+            event::try_propose_and_commit(state, ProposedEvent::life_payment(ctx.controller, 1))?;
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand))?;
         }
         E7bOpV1::AmalgamScheduleV1 => {
             let Some(contract) = ctx.ability_source_contract else {
@@ -1728,9 +1728,9 @@ fn schedule_end_step_return(
 /// reveal cards from the top of your library until you reveal a card with
 /// the chosen name. Put that card into your hand and exile all other cards
 /// revealed this way."
-fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
+fn consultation(state: &mut GameState, player: PlayerId, named: u16) -> ChargeV1 {
     let Some(named_def) = CARD_DEFS.get(usize::from(named)) else {
-        return;
+        return Ok(());
     };
     let top_six = state.players[player.index()]
         .library
@@ -1739,14 +1739,16 @@ fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
         .copied()
         .collect::<Vec<_>>();
     if !top_six.is_empty() {
-        event::propose_and_commit_batch(
+        event::try_propose_and_commit_batch(
             state,
             top_six
                 .into_iter()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect(),
-        );
+        )?;
     }
+    #[cfg(test)]
+    step_bound_v1::late_reads_v1::note_if_crossed(state, "Demonic Consultation library search");
     let library = state.players[player.index()].library.clone();
     let found = library.iter().position(|&card| {
         definition(state, card).is_some_and(|def| def.object_name == named_def.object_name)
@@ -1763,20 +1765,23 @@ fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
         .filter(|&card| Some(card) != found.map(|position| library[position]))
         .collect::<Vec<_>>();
     if let Some(position) = found {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_preserving_known_identity(library[position], Zone::Hand),
-        );
+        )?;
     }
     if !exiled.is_empty() {
-        event::propose_and_commit_batch(
+        #[cfg(test)]
+        step_bound_v1::late_reads_v1::note_if_crossed(state, "Demonic Consultation exile list");
+        event::try_propose_and_commit_batch(
             state,
             exiled
                 .into_iter()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect(),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Ragavan: a Treasure token, then the top card of the opponent's library
@@ -1922,13 +1927,18 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let returner = state.objects.get(target).controller;
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::Target(0),
                     to_zone: Zone::Hand,
                 },
                 &ctx,
                 state,
+            )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Chain of Vapor sacrifice eligibility",
             );
             if crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
                 state,
@@ -1965,10 +1975,16 @@ pub(crate) fn drive(
             let Some(spell) = bound_target_in(&ctx, state, 0, Zone::Stack) else {
                 return Ok(false);
             };
-            let Some(item) = crate::engine::gain_control_of_spell_v1(state, spell, controller)
-            else {
+            let item = crate::engine::gain_control_of_spell_v1(state, spell, controller);
+            crate::step_bound_v1::crossed_v1(state)?;
+            let Some(item) = item else {
                 return Ok(false);
             };
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Commandeer retarget dispatch",
+            );
             stage_retarget_slot(state, continuation, item, 0, Vec::new(), path)
                 .map_err(StopV1::from)
         }
@@ -2297,14 +2313,24 @@ pub(crate) fn finish_selection(
             {
                 return Err("Chain of Vapor's land left its controller".into());
             }
-            event::log_sacrifice(state, land.object);
-            event::propose_and_commit(
+            event::log_sacrifice_owned(state, land.object, None)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Chain of Vapor land move",
+            );
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(land.object, Zone::Graveyard),
-            );
+            )?;
             // "If the player does, they may copy this spell and may choose a
             // new target for that copy": choosing no target declines the
             // copy, whose only target (the returned permanent) is gone.
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Chain of Vapor copy targets",
+            );
             let candidates = crate::engine::legal_spell_targets_for_v1(
                 state,
                 TargetSpec::NonlandPermanent,
@@ -2379,7 +2405,10 @@ pub(crate) fn finish_selection(
             if !link_live_in(state, binding_link(&card), Zone::Graveyard) {
                 return Ok(false);
             }
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Exile));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Exile),
+            )?;
             if state.objects.get(card.object).zone == Zone::Exile {
                 return_to_battlefield(state, ichorid, false);
             }

@@ -452,7 +452,11 @@ fn eidolon_in_own_graveyard(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId
 /// Exile `object`, then return it to the battlefield under its owner's control
 /// if it is a card still in exile (tokens cease to exist in exile).
 fn flicker_under_owner(state: &mut GameState, object: ObjectId) {
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))
+        .is_err()
+    {
+        return;
+    }
     let live = state.objects.get(object);
     if live.zone != Zone::Exile || live.v4.is_token {
         return;

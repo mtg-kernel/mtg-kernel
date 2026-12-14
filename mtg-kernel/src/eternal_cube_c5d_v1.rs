@@ -874,6 +874,8 @@ fn copy_template(state: &GameState, object: ObjectId) -> Result<CopyTemplateV1, 
             face_index: 0,
             copied_end_step_sacrifices_v1: 0,
             copied_nightmare_v1: false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: Default::default(),
         });
     }
     let def = &CARD_DEFS[usize::from(live.card_def)];
@@ -885,6 +887,8 @@ fn copy_template(state: &GameState, object: ObjectId) -> Result<CopyTemplateV1, 
         face_index: live.v4.face_index,
         copied_end_step_sacrifices_v1: event::copiable_token_abilities_v1(state, object)?,
         copied_nightmare_v1: crate::effect::harvester_v1::copiable_nightmare(state, object)?,
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
     })
 }
 
@@ -897,6 +901,8 @@ fn copy_proposal(template: &CopyTemplateV1, controller: PlayerId) -> ProposedEve
             copied: true,
             copied_end_step_sacrifices_v1: template.copied_end_step_sacrifices_v1,
             copied_nightmare_v1: template.copied_nightmare_v1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: template.creature_grant_v1,
             ..Default::default()
         });
     }

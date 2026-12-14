@@ -216,8 +216,8 @@ fn activations_v1(
                 .any(|(_, blockers)| blockers.contains(&id));
         let source = (state.objects.get(id).card_def, in_combat.then_some(id));
         let mut choices = engine::available_mana_ability_choices(player, id, state);
-        // The engine reads the one-choice action only from a source that
-        // lists exactly one color, whichever of its abilities adds it.
+        // Usually one color means one bare tap. Tablet also has a
+        // restricted double tap in that same color.
         let single_choice = choices.len() == 1;
         // A printed cost of tapping two permanents (`ManaAbilityCostDef::
         // TapTwoControlledPermanentsWithSubtypeV1`, Birchlore Rangers): each
@@ -257,6 +257,20 @@ fn activations_v1(
                 let key = (source, choice, [None, None]);
                 if !seen_keys.contains(&key) {
                     seen_keys.push(key);
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if choice == crate::mana::ManaColor::R
+                        && crate::popular_w07_v1::tablet(state, id)
+                    {
+                        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+                            out.push(ManaActivationV1 {
+                                action: Action::ActivateManaAbility(id),
+                            });
+                        }
+                        out.push(ManaActivationV1 {
+                            action: Action::ActivateManaAbilityChoice(id, choice),
+                        });
+                        continue;
+                    }
                     let action = if single_choice {
                         Action::ActivateManaAbility(id)
                     } else {
@@ -645,6 +659,48 @@ mod tests {
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Main1, &state), Some(PlayerId::P0));
         assert!(ruled.suppressions().is_empty());
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_search_matches_the_legal_taps_at_the_red_pool_limit() {
+        use crate::mana::ManaColor;
+
+        let player = PlayerId::P0;
+        let mut state = game();
+        let tablet = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        at(&mut state, Step::Main1, player, player);
+        for red in [254, 255] {
+            state.players[0].mana_pool[ManaColor::R.pool_index()] = red;
+            let mut menu = Vec::new();
+            crate::rl::for_each_mana_action(&state, player, player.into(), tablet, |_, action| {
+                menu.push(action);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(menu.len(), if red == 254 { 2 } else { 1 });
+            assert_eq!(
+                menu.last(),
+                Some(&Action::ActivateManaAbilityChoice(tablet, ManaColor::R))
+            );
+            for all in [false, true] {
+                let search: Vec<_> = activations_v1(&state, player, &[tablet], all)
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                assert_eq!(search, menu);
+            }
+        }
+        let mut full = state;
+        assert!(
+            engine::issue_and_step_for_test(&mut full, Action::ActivateManaAbility(tablet))
+                .is_err()
+        );
+        assert!(!full.objects.get(tablet).tapped);
+        assert_eq!(
+            full.players[0].mana_pool[ManaColor::R.pool_index()],
+            u8::MAX
+        );
     }
 
     #[test]

@@ -150,6 +150,8 @@ pub(super) fn stage(
                 choice.contracts,
             )
             .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_w04_v1::note_casualty_copy(state, pending, &choice.spell);
         }
         return Ok(false);
     }

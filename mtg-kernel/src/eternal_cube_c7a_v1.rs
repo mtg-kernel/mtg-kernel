@@ -65,9 +65,8 @@ pub struct C7aStateV1 {
     /// receiving its lifelink counter as it enters in `apply_entry_counters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_lifelink_entry: Option<ObjectLinkV4>,
-    /// Metamorphosis Fanatic's returning Phyrexian Metamorph graveyard
-    /// incarnation and chosen copied `card_def`, applied on entry before
-    /// entry observers and copied ETB triggers run.
+    /// Phyrexian Metamorph's pre-entry incarnation and copied definition,
+    /// consumed before entry observers. Only Fanatic also stages lifelink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_metamorph_copy: Option<(ObjectLinkV4, u16)>,
     /// Malcolm's chorus counters, keyed by battlefield incarnation (kept for
@@ -682,7 +681,7 @@ pub(crate) fn restore_aborted_concealed_exile(state: &mut GameState, card: Objec
     }
 }
 
-/// Applies Metamorphosis Fanatic's entry-time Phyrexian Metamorph copy
+/// Applies the entry-time Phyrexian Metamorph copy
 /// modification as the permanent enters the battlefield, before entry-tapped
 /// checks (including Authority of the Consuls and Blood Moon), copied entry
 /// counters, and ETB triggers run. Returns `true` when the copied definition
@@ -1427,7 +1426,15 @@ pub(crate) fn try_finish_selection(
             let copied_def = bindings
                 .first()
                 .map(|chosen| state.objects.get(chosen.object).card_def);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let grant = bindings
+                .first()
+                .map(|chosen| crate::copy_entry_v1::creature_grant(state, chosen.object));
             fanatic_return(state, player, card.object, copied_def)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if let Some(grant) = grant {
+                grant.install_on_copy(state, card.object);
+            }
             Ok(false)
         }
         C7aChoiceV1::IntiAttackDiscardV1 => {

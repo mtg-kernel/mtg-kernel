@@ -272,7 +272,7 @@ pub fn traumatic_critique() -> EffectOp {
 /// (608.2b). The target player's discard is this module's own choice, not
 /// `EffectOp::DiscardCards`, whose resumable form must be a program's last
 /// instruction.
-fn kolaghans_command(first: KolaghanModeV1, second: KolaghanModeV1) -> EffectOp {
+pub(crate) fn kolaghans_command(first: KolaghanModeV1, second: KolaghanModeV1) -> EffectOp {
     let spec = TargetSpec::StandardV1(StandardTargetV1::C1cV1(C1cTargetV1::KolaghanPairV1(
         first, second,
     )));
@@ -628,14 +628,7 @@ fn rivalry(ctx: &ExecCtx, state: &mut GameState) {
                 )
         })
         .collect::<Vec<_>>();
-    let destroyed = crate::effect::without_regenerated_v1(state, victims);
-    event::propose_and_commit_batch(
-        state,
-        destroyed
-            .into_iter()
-            .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-            .collect(),
-    );
+    crate::effect::destroy_batch_with_regeneration_v1(state, victims);
 }
 
 /// Target `index` of the resolving spell, if it is still the incarnation
@@ -682,6 +675,12 @@ fn kolaghan_follow_up(
             player: PlayerRef::Target(slot),
             count: 1,
         }),
+        #[cfg(feature = "popular-202612-fixtures")]
+        (KolaghanModeV1::DestroyEnchantmentV1, Target::Object(_)) => {
+            Some(EffectOp::DestroyObject {
+                object: ObjectRef::Target(slot),
+            })
+        }
         (KolaghanModeV1::DestroyArtifactV1, Target::Object(_)) => Some(EffectOp::DestroyObject {
             object: ObjectRef::Target(slot),
         }),

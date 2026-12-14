@@ -3250,8 +3250,7 @@ fn chandra_variable_loyalty_includes_zero_and_values_above_twenty() {
     }
 }
 
-#[test]
-fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
+fn crew_bankbuster() -> (GameState, ObjectId) {
     let mut state = game();
     let vehicle = put(&mut state, P0, "Reckoner Bankbuster", Zone::Battlefield);
     let pilot = put(&mut state, P0, "Pilot Token", Zone::Battlefield);
@@ -3287,6 +3286,66 @@ fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
     assert!(state.objects.get(pilot).tapped);
     assert!(engine::object_has_type(&state, vehicle, CardType::Creature));
     assert_eq!(engine::effective_power(&state, vehicle), 4);
+    (state, vehicle)
+}
+
+#[test]
+fn cleanup_discard_precedes_bankbuster_crew_and_damage_expiration() {
+    let (mut state, vehicle) = crew_bankbuster();
+    let hand: Vec<_> = (0..8)
+        .map(|_| put(&mut state, P0, "Island", Zone::Hand))
+        .collect();
+    state.objects.get_mut(vehicle).damage = 1;
+    for _ in 0..100 {
+        match next(&mut state) {
+            Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+            Decision::DeclareAttackers { .. } => act(&mut state, Action::DeclareAttackers(vec![])),
+            Decision::Discard {
+                player: P0,
+                count: 1,
+                choices,
+            } => {
+                assert_eq!(choices, hand);
+                break;
+            }
+            other => panic!("unexpected decision before hand-size discard: {other:?}"),
+        }
+    }
+    assert_eq!(state.step, Step::Cleanup);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for current in [&mut state, &mut restored] {
+        assert!(
+            matches!(next(current), Decision::Discard { player: P0, count: 1, choices } if choices == hand)
+        );
+        assert!(engine::object_has_type(
+            current,
+            vehicle,
+            CardType::Creature
+        ));
+        assert_eq!(engine::effective_power(current, vehicle), 4);
+        assert_eq!(current.objects.get(vehicle).damage, 1);
+        act(current, Action::Discard(vec![hand[0]]));
+        assert!(matches!(
+            next(current),
+            Decision::CastSpellOrPass { player: P1, .. }
+        ));
+        assert_eq!(current.active_player, P1);
+        assert_eq!(current.players[0].hand.len(), 7);
+        assert_eq!(current.objects.get(hand[0]).zone, Zone::Graveyard);
+        assert!(!engine::object_has_type(
+            current,
+            vehicle,
+            CardType::Creature
+        ));
+        assert_eq!(current.objects.get(vehicle).damage, 0);
+    }
+    assert_eq!(state, restored);
+}
+
+#[test]
+fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
+    let (mut state, vehicle) = crew_bankbuster();
     for _ in 0..100 {
         if state.step == Step::Untap || state.active_player == P1 {
             break;

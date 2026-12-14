@@ -1452,10 +1452,16 @@ pub(crate) fn mana_abilities_active(
 /// Ending's converge, the sunburst of Engineered Explosives and Pentad Prism,
 /// and Phyrexian Metamorph, which may enter as a copy of a sunburst artifact.
 pub(crate) fn note_colors_spent(state: &mut GameState, spell: ObjectId, colors: u8) {
-    if !matches!(
-        definition_name(state, spell),
-        Some(PRISMATIC_ENDING | "Engineered Explosives" | "Pentad Prism" | "Phyrexian Metamorph")
-    ) {
+    let name = definition_name(state, spell);
+    let converge = cfg!(feature = "popular-202612-fixtures") && name == Some("Together as One");
+    if !converge
+        && !matches!(
+            name,
+            Some(
+                PRISMATIC_ENDING | "Engineered Explosives" | "Pentad Prism" | "Phyrexian Metamorph"
+            )
+        )
+    {
         return;
     }
     let link = live_link(state, spell);

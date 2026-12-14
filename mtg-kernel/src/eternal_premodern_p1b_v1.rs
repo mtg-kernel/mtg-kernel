@@ -509,8 +509,20 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
     if live.zone != Zone::Battlefield || live.controller != player {
         return false;
     }
-    event::log_sacrifice(state, object);
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    // The resolving adapter settles a crossing at the original source.
+    // Neither a marker nor a move that crossed can start a follow-up draw.
+    if event::log_sacrifice_owned(state, object, None).is_err() {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "P1b sacrifice move");
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard))
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "P1b sacrifice destination");
     state.objects.get(object).zone != Zone::Battlefield
 }
 
@@ -1300,6 +1312,12 @@ pub(crate) fn drive(
                 &path,
                 caster.opponent(),
             );
+            // Dredge or Miracle can require a generated-draw receipt here.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill draw frame");
             push_frame(
                 continuation,
                 EffectOp::DrawCards { player, count: 3 },
@@ -1768,7 +1786,7 @@ fn note_entries(state: &mut GameState, events: &[CommittedEvent]) {
 
 /// Permanents leaving the battlefield: Parallax Wave's return.
 fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::ZoneChange {
             object,
             from: Zone::Battlefield,
@@ -1781,14 +1799,32 @@ fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
         let Some(live) = state.objects.try_get(object) else {
             continue;
         };
-        let departed = ObjectLinkV4 {
-            object,
-            zone_change_count: live.zone_change_count.saturating_sub(1),
-        };
         // "When this enchantment leaves the battlefield, each player returns
         // to the battlefield all cards they own exiled with it."
         if definition_name(state, object) == Some(PARALLAX_WAVE) && live.v4.face_index == 0 {
-            let source = AbilitySourceContractV4::capture(state, object);
+            // Control resets on departure and a flicker can already have
+            // returned the Wave. Bind both the trigger and its exile links
+            // to the battlefield incarnation that actually left.
+            let Some(zone_change_count) = crate::trigger::generation_before_move(
+                object,
+                live.zone_change_count,
+                &events[index..],
+            ) else {
+                continue;
+            };
+            let source = AbilitySourceContractV4 {
+                source: object,
+                card_def: live.card_def,
+                owner: live.owner,
+                controller: controller_before,
+                zone: Zone::Battlefield,
+                zone_change_count,
+                attached_to: None,
+            };
+            let departed = ObjectLinkV4 {
+                object,
+                zone_change_count,
+            };
             queue_trigger(
                 state,
                 source,

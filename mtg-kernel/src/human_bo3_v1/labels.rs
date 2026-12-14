@@ -1887,6 +1887,16 @@ fn label_common(
             ..
         } => {
             let def = definition(source)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if def.name == crate::popular_w07_v1::TABLET
+                && *mana_choice == Some(ManaColor::R)
+                && cost_target.is_none()
+            {
+                return Ok(format!(
+                    "Tap {} to add {{R}}{{R}}. Spend this mana only to cast an instant or sorcery spell.",
+                    handles.name(source)?
+                ));
+            }
             let choice = mana_choice
                 .or_else(|| {
                     (def.mana_ability_choices.len() == 1).then(|| def.mana_ability_choices[0])

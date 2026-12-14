@@ -714,6 +714,10 @@ fn standard_target_obj(filter: crate::standard_cards_v1::StandardTargetV1) -> Ob
         S::UpToTwoAnyTargets | S::OneOrTwoAnyTargetsV1 | S::OneToThreeDistinctAnyTargetsV1 => {
             ObjF::PlayerOrPermanent
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => creature(),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => typed(CardType::Land),
         S::NonbasicLandV1 => typed(CardType::Land),
         S::InstantOrSorcerySpellV1 | S::SpellWithSingleTargetV1 => ObjF::Spell,
         S::OpponentSpellOrNonlandPermanentV1 => ObjF::NonlandPermanent,
@@ -775,6 +779,8 @@ fn standard_target_obj(filter: crate::standard_cards_v1::StandardTargetV1) -> Ob
         S::ArtifactOrLandV1 | S::ControlledPermanentV1 => ObjF::Permanent,
         S::PlayerThenUpToTwoOfTheirGraveyardCardsV1 => ObjF::AnyCard,
         S::TwoLandsV1 => typed(CardType::Land),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => ObjF::AnyCard,
         S::C4cV1(_) => ObjF::Permanent,
         S::S1dV1(_)
         | S::C1cV1(_)
@@ -815,6 +821,8 @@ fn standard_target_obj(filter: crate::standard_cards_v1::StandardTargetV1) -> Ob
         S::NonlandPermanentCardInOwnGraveyardManaValueAtMostSourcePowerV1 => ObjF::NonlandPermanent,
         S::CardInOwnGraveyardV1 => ObjF::AnyCard,
         S::ControlledArtifactThenAnotherControlledArtifactOrCreatureV1 => ObjF::Permanent,
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(_) => ObjF::AnyCard,
         S::SpellOrPermanentV1 => ObjF::Permanent,
     }
 }
@@ -849,6 +857,10 @@ pub(super) fn standard_target_origin(
         | S::TwoControlledArtifactsCreaturesOrLandsV1 => {
             (Some(ZoneF::Battlefield), Some(RelF::You))
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => (Some(ZoneF::Battlefield), None),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => (Some(ZoneF::Battlefield), Some(RelF::Opponent)),
         S::OpponentNonlandPermanentManaValueAtMost(_)
         | S::OpponentNonlandPermanent
         | S::OpponentArtifactOrCreature
@@ -958,6 +970,14 @@ pub(super) fn standard_target_origin(
         S::ControlledArtifactThenAnotherControlledArtifactOrCreatureV1 => {
             (Some(ZoneF::Battlefield), Some(RelF::You))
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => (None, None),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(crate::popular_w07_v1::TargetV1::InstantSorceryOrTrigger) => {
+            (Some(ZoneF::Stack), None)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(_) => (Some(ZoneF::Graveyard), Some(RelF::You)),
         S::SpellOrPermanentV1 => (Some(ZoneF::Battlefield), None),
     }
 }
@@ -1141,6 +1161,16 @@ fn standard_target_spec(filter: crate::standard_cards_v1::StandardTargetV1, out:
             object(out, creature(), None, zone);
             object(out, typed(CardType::Planeswalker), None, zone);
             out.target(TargetAtom::MultipleTargets);
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::ArtifactCreatureV1 => {
+            object(out, creature(), relation, zone);
+            out.atoms.push(Atom::Opaque);
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 => {
+            object(out, typed(CardType::Land), relation, zone);
+            out.atoms.push(Atom::Opaque);
         }
         S::NonbasicLandV1 => {
             object(out, typed(CardType::Land), relation, zone);
@@ -1503,6 +1533,10 @@ fn standard_target_spec(filter: crate::standard_cards_v1::StandardTargetV1, out:
             object(out, ObjF::Permanent, relation, zone);
             out.target(TargetAtom::MultipleTargets);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(_) => out.atoms.push(Atom::Opaque),
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(_) => out.atoms.push(Atom::Opaque),
         S::SpellOrPermanentV1 => {
             object(out, ObjF::Permanent, relation, zone);
             object(out, ObjF::Spell, relation, ZoneF::Stack);

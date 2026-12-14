@@ -42,6 +42,9 @@ pub struct ChoiceV1 {
     pub(crate) names_v2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metamorph_copy: Option<MetamorphCopyV1>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) creature_donor_v1: Option<ObjectLinkV4>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -873,6 +876,8 @@ pub(crate) fn choice(
     names_v2: bool,
 ) -> Option<ChoiceV1> {
     let mut metamorph_copy = None;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let mut creature_donor_v1 = None;
     let (controller, card_def, original) = match proposal {
         ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield => {
             let object = state.objects.try_get(change.object)?;
@@ -881,6 +886,16 @@ pub(crate) fn choice(
             let card_def = metamorph_copy
                 .as_ref()
                 .map_or(object.card_def, |copy| copy.copied.card_def);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let card_def = if let Some((donor, values)) =
+                crate::copy_entry_v1::CreatureEntryPlanV1::for_entrant(state, change.object)
+                    .and_then(|plan| plan.chosen.as_ref())
+            {
+                creature_donor_v1 = Some(*donor);
+                values.card_def
+            } else {
+                card_def
+            };
             if object.zone == Zone::Battlefield
                 || !owns_definition(card_def)
                 || change.battlefield_manifested_v1
@@ -924,6 +939,8 @@ pub(crate) fn choice(
         original,
         names_v2,
         metamorph_copy,
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_donor_v1,
         suppressed: crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(
             state,
             original.map(|source| source.source),
@@ -1030,7 +1047,7 @@ enum FaceV1 {
     Back,
 }
 
-pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
+pub(crate) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
     def.name.split_once(" // ").filter(|_| {
         crate::eternal_premodern_p1a_v1::statics::split_card(def.name)
             || crate::standard_cards_v1::room_cast_mana_value(
@@ -1041,7 +1058,7 @@ pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)>
     })
 }
 
-pub(super) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
+pub(crate) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return None;
     }
@@ -1319,6 +1336,12 @@ fn named_copy_matches(
     entrant: AbilitySourceContractV4,
     entry: usize,
 ) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(donor) = choice.creature_donor_v1 {
+        return crate::copy_entry_v1::named_creature_entry_matches(
+            state, choice, entrant, donor, entry,
+        );
+    }
     let Some(copy) = &choice.metamorph_copy else {
         return true;
     };
@@ -1442,20 +1465,23 @@ fn entry_matches(
                 controller_before,
             }),
         ) => {
+            let same_printing = original.card_def == source.card_def;
+            #[cfg(feature = "popular-202612-fixtures")]
+            let same_printing = same_printing || choice.creature_donor_v1.is_some();
             *object == source.source
                 && proposed.object == source.source
                 && proposed.to_zone == Zone::Battlefield
                 && !proposed.battlefield_manifested_v1
                 && original.source == source.source
                 && original.zone == *from
-                && choice.metamorph_copy.as_ref().map_or(
-                    original.card_def == source.card_def,
-                    |copy| {
+                && choice
+                    .metamorph_copy
+                    .as_ref()
+                    .map_or(same_printing, |copy| {
                         copy.physical == original
                             && !choice.suppressed
                             && copy.entrant_matches(source)
-                    },
-                )
+                    })
                 && original.owner == source.owner
                 && original.controller == *controller_before
                 && original.zone_change_count.checked_add(1) == Some(source.zone_change_count)

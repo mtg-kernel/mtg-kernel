@@ -813,6 +813,71 @@ fn headliner_scarlett_haste_etb_cant_block_and_upkeep_concealed_exile() {
 }
 
 #[test]
+fn scarlett_cleanup_keeps_the_grant_through_discard_and_preserves_policy_knowledge() {
+    let mut state = plains();
+    put(&mut state, P0, "Headliner Scarlett", Zone::Battlefield);
+    let land = put(&mut state, P0, "Mountain", Zone::Library);
+    pass_until(&mut state, |s| {
+        s.active_player == P1 && s.step == Step::Main1
+    });
+    pass_until(&mut state, |s| {
+        s.active_player == P0 && s.step == Step::Main1
+    });
+    assert_eq!(zone(&state, land), Zone::Exile);
+    let surface = PolicySurfaceV5::new();
+    let observe =
+        |s: &GameState, viewer| observe_policy_v5(s, &surface, viewer, 0, 0, 0, 1).unwrap();
+    assert_eq!(
+        observe(&state, P0)
+            .projection
+            .surface
+            .exile_play_permissions
+            .len(),
+        1
+    );
+    while state.players[0].hand.len() < 8 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    pass_until(&mut state, |s| s.engine.pending_discard.is_some());
+    let Decision::Discard {
+        player: P0,
+        count: 1,
+        choices,
+    } = next(&mut state)
+    else {
+        panic!("expected a single cleanup discard");
+    };
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(state.engine.exile_play_permissions.len(), 1);
+    assert_eq!(state.engine.exile_play_permissions[0].object, land);
+    for viewer in [P0, P1] {
+        let view = observe(&state, viewer);
+        assert!(view.projection.surface.exile_play_permissions.is_empty());
+        assert_eq!(view.known_face_down_cards.len(), usize::from(viewer == P0));
+    }
+    // A grant that will still be usable after cleanup remains visible.
+    let mut lasting = state.clone();
+    lasting.engine.exile_play_permissions[0].expiry =
+        engine::PlayPermissionExpiry::UntilHoldersNextTurn {
+            holder_turn_started: false,
+        };
+    assert_eq!(
+        observe(&lasting, P0)
+            .projection
+            .surface
+            .exile_play_permissions
+            .len(),
+        1
+    );
+    act(&mut state, Action::Discard(vec![choices[0]]));
+    pass_until(&mut state, |s| {
+        s.active_player == P1 && s.step == Step::Main1
+    });
+    assert!(state.engine.exile_play_permissions.is_empty());
+    assert_eq!(observe(&state, P0).known_face_down_cards.len(), 1);
+}
+
+#[test]
 fn concealed_exile_play_permissions_hide_land_vs_spell_from_opponent_in_v2_and_v5() {
     // Verify BOTH Headliner Scarlett and Gandalf's Flameshape produce
     // bit-identical opponent ObservationV2 and ObservationV5 when exiling a

@@ -431,7 +431,7 @@ pub(super) fn finish_crystal(
         return Err("Chandra Crystal completion lost actual complete execution".into());
     }
     append(state, JournalV74::Completed { publication });
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(crate) fn selected(state: &GameState, item: &StackItem) -> bool {
     item.inline_effect.as_ref().is_some_and(recipe) || rows(state).any(|(_,j)|matches!(j,JournalV74::Published{item:old,..}if old.v4.stack_item_id==item.v4.stack_item_id))
@@ -985,6 +985,8 @@ pub(crate) fn record_not_resolved(
     item: &StackItem,
     countered: bool,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Chandra nonresolution selection");
     if !selected(state, item) {
         return Ok(());
     }
@@ -1331,6 +1333,8 @@ fn copy_proposal(state: &GameState, ctx: &ExecCtx) -> Result<Option<event::Propo
                 .checked_add(1)
                 .ok_or("Chandra copied ability count overflow")?,
             copied_nightmare_v1: harvester_v1::copiable_nightmare(state, object)?,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
             ..Default::default()
         });
     }

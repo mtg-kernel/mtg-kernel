@@ -585,7 +585,7 @@ pub(crate) fn activation_allowed(
     if live.zone != Zone::Battlefield || live.v4.face_index != 0 {
         return false;
     }
-    crate::waterbend_v1::activation_allowed(state, source, ability_index)
+    crate::waterbend_v1::activation_allowed(state, source, name, ability_index)
 }
 
 // ---- Hooks: Badgermole Cub (earthbend & triggered mana ability) ---------------------
@@ -638,32 +638,36 @@ pub(crate) fn base_power_toughness(state: &GameState, object: ObjectId) -> Optio
     earthbent_timestamp(state, object).map(|timestamp| (0, 0, timestamp))
 }
 
+pub(crate) fn badgermole_mana(state: &GameState, source: ObjectId) -> usize {
+    if !cfg!(feature = "eternal-fixtures") {
+        return 0;
+    }
+    let Some(live) = state.objects.try_get(source) else {
+        return 0;
+    };
+    if live.zone != Zone::Battlefield
+        || !crate::engine::object_has_type(state, source, CardType::Creature)
+    {
+        return 0;
+    }
+    state.players[live.controller.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&id| active_named(state, id, BADGERMOLE_CUB))
+        .count()
+}
+
 /// Badgermole Cub: "Whenever you tap a creature for mana, add an additional
 /// {G}." A triggered mana ability (CR 605.1b): resolves immediately without
 /// using the stack. Called after `source` was tapped for mana (both manual
 /// mana activation and automatic payment).
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, source: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
-        return;
-    }
-    let Some(live) = state.objects.try_get(source) else {
-        return;
-    };
-    if live.zone != Zone::Battlefield
-        || !crate::engine::object_has_type(state, source, CardType::Creature)
-    {
-        return;
-    }
-    let controller = live.controller;
-    let cubs = state.players[controller.index()]
-        .battlefield
-        .iter()
-        .copied()
-        .filter(|&id| active_named(state, id, BADGERMOLE_CUB))
-        .count();
+    let cubs = badgermole_mana(state, source);
     if cubs == 0 {
         return;
     }
+    let controller = state.objects.get(source).controller;
     event::propose_and_commit(
         state,
         ProposedEvent::mana_add(controller, vec![ManaColor::G; cubs]),
@@ -1583,6 +1587,11 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             if state.objects.get(creature).tapped {
                 let _ = crate::engine::attempt_untap(state, creature);
+                // A stun counter can replace the untap without preventing
+                // the extra combat. Only a crossed charge ends this effect.
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
             }
             let c9a = c9a_state(state);
             c9a.extra_combat_phases = c9a.extra_combat_phases.saturating_add(1);

@@ -127,11 +127,25 @@ m5_entry!(CensusEntry {
     drafted_games: u64,
     accepted: bool,
 });
+// PR5 (PR5 rulings Q1): Gate 5's `role: "gate"` entry is lead-signed by D0's
+// signature-and-note fields, which are the K2 launch authorization; P1's stays
+// unsigned.
 m5_entry!(PilotEntry {
     role: String,
     pin: PilotPin,
     config_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_sha256: Option<String>,
 });
+
+/// The roles an `m5_pilot` entry may name: P1 (Gate 3) and the gate (Gate 5).
+pub const M5_PILOT_ROLES: [&str; 2] = ["p1", "gate"];
+/// The roles whose `m5_pilot` entry carries the lead's signature.
+pub const M5_SIGNED_PILOT_ROLES: [&str; 1] = ["gate"];
 m5_entry!(SizingEntry {
     q8: Q8Record,
     initial_state_sha256: String,
@@ -237,7 +251,30 @@ fn canonical_m5_entry(kind: &str, entry: &Value) -> Result<String, TrainingDrive
             Ok(())
         }),
         "m5_census" => render::<CensusEntry>(entry),
-        "m5_pilot" => render::<PilotEntry>(entry),
+        // PR5 (rulings Q1): the role is one of the declared roles, and the
+        // gate's entry carries its signature fields whole, P1's none, so an
+        // unsigned gate entry is refused here, never read as Gate 5 absent.
+        "m5_pilot" => render_checked::<PilotEntry>(entry, |pilot| {
+            if !M5_PILOT_ROLES.contains(&pilot.role.as_str()) {
+                return Err(invalid(format!(
+                    "an m5_pilot entry's role is one of {M5_PILOT_ROLES:?}"
+                )));
+            }
+            let fields = [&pilot.signature_line, &pilot.note_path, &pilot.note_sha256];
+            let signed = M5_SIGNED_PILOT_ROLES.contains(&pilot.role.as_str());
+            if signed && fields.iter().any(|field| field.is_none()) {
+                return Err(invalid(
+                    "Gate 5's m5_pilot entry is lead-signed: signature_line, note_path and note_sha256",
+                ));
+            }
+            if !signed && fields.iter().any(|field| field.is_some()) {
+                return Err(invalid(format!(
+                    "the {} m5_pilot entry carries no signature fields",
+                    pilot.role
+                )));
+            }
+            Ok(())
+        }),
         // A digest field requires its path field: note_path and note_sha256 come
         // together or not at all, and a sign-off line needs that note.
         "m5_sizing" => render_checked::<SizingEntry>(entry, |sizing| {
@@ -446,13 +483,20 @@ impl RunConfig {
         let Some(binding) = &self.m5 else {
             return Ok(first);
         };
+        // PR5 (rulings Q4): K2's initial pilot is the gate, whose config digest
+        // the binding records as gate_config_sha256; P1's stays the lineage's.
+        let k2 = m5_run_phase(&self.run).is_some_and(|(phase, _)| phase == M5Phase::K2);
         let (scheduled, bound) = match role {
             super::PilotRole::Initial => (
                 matches!(
                     &self.pilot.initial,
                     super::PilotSelection::Checkpoint { pin: initial } if initial == pin
                 ),
-                Some(binding.pilot_config_sha256.as_str()),
+                if k2 {
+                    binding.gate_config_sha256.as_deref()
+                } else {
+                    Some(binding.pilot_config_sha256.as_str())
+                },
             ),
             super::PilotRole::Gate => (
                 self.pilot
@@ -758,6 +802,24 @@ fn mark_steps(end: u64, step: u64) -> Vec<u64> {
         .collect()
 }
 
+#[cfg(feature = "m5-driver-fixtures")]
+thread_local! {
+    static FIXTURE_PHASES: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Launcher and driver fixtures only (the test-only `m5-driver-fixtures`
+/// feature, never an M5 build; PR5 round 2): on this thread, a Q8 record sizes
+/// B1 and K1 at `phases` updates, each with one dose mark at its end, instead
+/// of from its `f`, so a test can complete B1 and K1 through the launcher's
+/// own checks. The record's exact spread, `f_raw`, `f`, flags and marks are
+/// checked as before; K2 keeps its 256 updates. `None` restores the rule.
+#[cfg(feature = "m5-driver-fixtures")]
+#[doc(hidden)]
+pub fn set_fixture_m5_phases(phases: Option<(u64, u64)>) {
+    FIXTURE_PHASES.with(|cell| cell.set(phases));
+}
+
 impl M5Sizing {
     /// Read the Gate 4 Q8 record. Every integer must match its exact `f`, the
     /// sign-off flags must match the recorded spread and halt share, and the
@@ -825,6 +887,20 @@ impl M5Sizing {
             let product = p.checked_mul(n)?;
             u64::try_from(product.div_ceil(q)).ok()
         };
+        #[cfg(feature = "m5-driver-fixtures")]
+        if let Some((b1, k1)) = FIXTURE_PHASES.with(std::cell::Cell::get) {
+            if !in_range
+                || self.b1_updates != b1
+                || self.k1_updates != k1
+                || self.b1_dose_step != b1
+                || self.k1_dose_step != k1
+                || self.k2_updates != M5_K2_UPDATES
+                || b1.checked_add(k1) != Some(self.switch_update)
+            {
+                return Err(invalid("Q8 sizes differ from the fixture's short phases"));
+            }
+            return Ok(());
+        }
         if !in_range
             || Some(self.b1_updates) != ceil(128)
             || Some(self.k1_updates) != ceil(256)
@@ -1007,6 +1083,31 @@ pub(super) fn validate_m5(config: &RunConfig) -> Result<(), TrainingDriverError>
         || config.marks != binding.sizing.marks(phase)
     {
         return Err(invalid("M5 run plan differs from its run id or Q8 record"));
+    }
+    // PR5 (D11.5 item 3; rulings Q4): no M5 run switches pilots inside itself.
+    // K2 is the gate's run from update 0 and the only one that binds the gate's
+    // config digest; it continues K1 of its own lineage (`continues`), never a
+    // builder, and no other run carries `continues`.
+    let k2 = phase == M5Phase::K2;
+    let continues_ok = match &config.continues {
+        Some(continues) => {
+            k2 && continues.run == m5_run_id(M5Phase::K1, lineage)
+                && is_sha256_hex(&continues.final_state_sha256)
+        }
+        None => true,
+    };
+    if config.pilot.switch.is_some()
+        || k2 != binding.gate_config_sha256.is_some()
+        || !continues_ok
+        || (k2 && config.boundary.is_some())
+        || !matches!(
+            config.pilot.initial,
+            super::PilotSelection::Checkpoint { .. }
+        )
+    {
+        return Err(invalid(
+            "an M5 run plays one checkpoint pilot; only K2, which continues its lineage's K1, binds the gate's",
+        ));
     }
     if config.pod_record_version != PodRecordVersion::V3
         || config.pilot_sample_denom != M5_PILOT_SAMPLE_DENOM

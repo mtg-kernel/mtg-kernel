@@ -392,6 +392,67 @@ mod future_printed {
         }
     }
     #[test]
+    fn copy_publication_crossing_stops_before_fake_creation_lookup() {
+        use crate::event_history_v1::StepBudgetV1;
+        use crate::step_bound_v1::{
+            late_charges_v1, late_reads_v1, late_writes_v1, steps_since_decision_v1,
+            with_resolving_source_v1, STEP_BOUND_V1,
+        };
+
+        let actor = PlayerId::P0;
+        let mut paid = ready(actor);
+        let original = cast(&mut paid, actor);
+        let before = paid.engine.event_history.len();
+        // A paid targetless Faebloom, then the kernel copy producer. The fixture
+        // supplies the resolution scope without claiming a printed copy effect.
+        for crossing in [false, true] {
+            let mut state = paid.clone();
+            let over = u64::from(crossing);
+            state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps: STEP_BOUND_V1 - 2 + over,
+                ..StepBudgetV1::default()
+            });
+            late_charges_v1::take();
+            late_reads_v1::take();
+            late_writes_v1::take();
+            let result = with_resolving_source_v1(&mut state, original.source, |state| {
+                engine::copy_spell_for(state, original.source, actor.opponent())
+            });
+            assert!(late_reads_v1::take().is_empty());
+            assert!(late_writes_v1::take().is_empty());
+            assert!(late_charges_v1::take().is_empty());
+            assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + over);
+
+            let copy = state.stack.last().unwrap();
+            assert!(copy.is_copy);
+            assert_ne!(copy.source, original.source);
+            let history = &state.engine.event_history;
+            assert_eq!(history.len(), before + 2);
+            assert!(matches!(
+                history.get(before),
+                Some(CommittedEvent::SpellCopyCreatedV1 { copy: source, stack_item_id, origin })
+                    if *source == copy.source && *stack_item_id == copy.v4.stack_item_id
+                        && origin.parent == original.source
+            ));
+            assert!(matches!(
+                history.last().and_then(journal),
+                Some(JournalV43::Published { item }) if item.as_ref() == copy
+            ));
+            assert_eq!(
+                result,
+                (!crossing).then_some((copy.source, copy.v4.stack_item_id))
+            );
+            assert_eq!(
+                state.engine.halted,
+                crossing.then_some((
+                    engine::UnsupportedMechanic::StepBoundExceeded,
+                    original.source
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn actual_paid_spell_and_accepted_copy_have_distinct_creation_and_reflexive_controllers() {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let mut state = ready(actor);

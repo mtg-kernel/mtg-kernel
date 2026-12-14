@@ -887,6 +887,15 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
         }
     }
     if let Some(eternal) = &state.eternal_v1 {
+        #[cfg(feature = "popular-202612-fixtures")]
+        for offer in &eternal.c8b.creature_offers_v1 {
+            let host = offer.host.object;
+            ranges.at(host, offer.host.check(ranges, "creature copy entrant"))?;
+            for (donor, values) in &offer.choices {
+                ranges.at(host, donor.check(ranges, "creature copy donor"))?;
+                ranges.at(host, ranges.printing(values.card_def, "creature copy face"))?;
+            }
+        }
         let copies = eternal
             .vintage
             .copies

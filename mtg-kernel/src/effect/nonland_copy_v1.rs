@@ -11,6 +11,12 @@ pub struct CopyTemplateV1 {
     pub copied_end_step_sacrifices_v1: u32,
     #[serde(default, skip_serializing_if = "copy_nightmare_false_v1")]
     pub copied_nightmare_v1: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+    )]
+    pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 fn copy_nightmare_false_v1(value: &bool) -> bool {
     !*value
@@ -30,6 +36,8 @@ impl std::hash::Hash for CopyTemplateV1 {
             std::hash::Hash::hash("copied-nightmare/v1", h);
             std::hash::Hash::hash(&self.copied_nightmare_v1, h);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        std::hash::Hash::hash(&self.creature_grant_v1, h);
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,6 +141,8 @@ fn template(state: &GameState, p: &EffectContinuation) -> Result<Option<CopyTemp
             face_index: 0,
             copied_end_step_sacrifices_v1: 0,
             copied_nightmare_v1: false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: Default::default(),
         }));
     }
     let d = &crate::card_def::CARD_DEFS[live.card_def as usize];
@@ -144,6 +154,8 @@ fn template(state: &GameState, p: &EffectContinuation) -> Result<Option<CopyTemp
         face_index: live.v4.face_index,
         copied_end_step_sacrifices_v1: event::copiable_token_abilities_v1(state, *id)?,
         copied_nightmare_v1: crate::effect::harvester_v1::copiable_nightmare(state, *id)?,
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_grant_v1: crate::copy_entry_v1::creature_grant(state, *id),
     }))
 }
 fn hosts(state: &GameState, t: &CopyTemplateV1) -> Result<Vec<EffectObjectBinding>, String> {
@@ -319,6 +331,8 @@ fn proposal(t: &CopyTemplateV1, controller: PlayerId) -> event::ProposedEvent {
             copied: true,
             copied_end_step_sacrifices_v1: t.copied_end_step_sacrifices_v1,
             copied_nightmare_v1: t.copied_nightmare_v1,
+            #[cfg(feature = "popular-202612-fixtures")]
+            creature_grant_v1: t.creature_grant_v1,
             ..Default::default()
         });
     }

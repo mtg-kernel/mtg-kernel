@@ -1036,14 +1036,16 @@ fn circle_sources(state: &GameState, mask: u8) -> Vec<ObjectLinkV4> {
                 }
             };
             match op {
-                // Wave captures its ability source immediately after departure,
-                // but keys the linked ledger by the preceding incarnation.
+                // Wave now captures the departing permanent. Older saves
+                // used its immediate successor outside the battlefield.
                 EternalOpV1::P1bV1(P1bOpV1::WaveReturnV1 { wave })
                     if wave.object == item.source
                         && source.source == item.source
-                        && source.zone != Zone::Battlefield
-                        && wave.zone_change_count.checked_add(1)
-                            == Some(source.zone_change_count)
+                        && (if source.zone == Zone::Battlefield {
+                            wave.zone_change_count == source.zone_change_count
+                        } else {
+                            wave.zone_change_count.checked_add(1) == Some(source.zone_change_count)
+                        })
                         && crate::engine::validated_stack_item_target_spec(item, state).is_ok() =>
                 {
                     for &(host, card) in &eternal.p1b.wave_exiles {
@@ -1361,19 +1363,7 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                 })
                 .collect::<Vec<_>>();
-            let mut destroyed = Vec::new();
-            for object in candidates {
-                if !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, object) {
-                    destroyed.push(object);
-                }
-            }
-            event::propose_and_commit_batch(
-                state,
-                destroyed
-                    .into_iter()
-                    .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-                    .collect(),
-            );
+            crate::effect::destroy_batch_with_regeneration_v1(state, candidates);
         }
         S1dOpV1::CryptIncursionV1 => {
             let Some(&Target::Player(player)) = ctx.targets.first() else {
@@ -1429,7 +1419,14 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             event::propose_and_commit_batch(state, events);
         }
         S1dOpV1::SagittarsVolleyV1 => {
-            crate::effect::execute(&destroy_target(), ctx, state);
+            if crate::effect::try_execute_v1(&destroy_target(), ctx, state).is_err() {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Sagittars' Volley flier scan",
+            );
             let events = battlefield(state)
                 .filter(|&object| {
                     state.objects.get(object).controller != ctx.controller
@@ -1488,10 +1485,15 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let owner = state.objects.get(target).owner;
-            event::propose_and_commit(
+            // A crossing at the insertion ends the spell before the shuffle.
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(target, event::LibraryPlacement::Top),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.shuffle_library(owner).is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -1924,6 +1926,7 @@ pub(crate) mod statics {
             // Vintage Cube wave C1a's overload cards.
             || name == "Damn"
             || name == "Winds of Abandon"
+            || (cfg!(feature = "popular-202612-fixtures") && name == "Break the Ice")
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
@@ -1995,7 +1998,7 @@ pub(crate) mod statics {
             };
             let granted = if printed_active {
                 let own = def
-                    .primary_mana_ability_choices(live.v4.chosen_color)
+                    .primary_mana_ability_choices(live.mana_choice_color())
                     .contains(&color)
                     || def
                         .additional_mana_abilities
@@ -2117,6 +2120,8 @@ pub(crate) mod targets {
         /// "Target artifact or enchantment" then "up to one other target
         /// artifact or enchantment" (Return to Dust).
         ArtifactOrEnchantmentThenUpToOneOtherV1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        PopularW04V1(crate::popular_w04_v1::TargetV1),
     }
 
     fn kind(target: StandardTargetV1) -> Option<S1dTargetV1> {
@@ -2129,6 +2134,8 @@ pub(crate) mod targets {
     /// How many targets this module's filter takes, and how many at least.
     pub(crate) fn counts(target: StandardTargetV1) -> Option<(u8, u8)> {
         Some(match kind(target)? {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.counts(),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => (2, 0),
             S1dTargetV1::ArtifactOrEnchantmentThenUpToOneOtherV1 => (2, 1),
             _ => (1, 1),
@@ -2142,6 +2149,10 @@ pub(crate) mod targets {
 
     /// Whether this module's filter takes spells on the stack.
     pub(crate) fn on_stack(target: StandardTargetV1) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(S1dTargetV1::PopularW04V1(filter)) = kind(target) {
+            return filter.on_stack();
+        }
         kind(target) == Some(S1dTargetV1::NonFaerieSpellV1)
     }
 
@@ -2205,6 +2216,8 @@ pub(crate) mod targets {
             return Some(false);
         };
         Some(match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.matches(state, controller, object),
             S1dTargetV1::NonFaerieSpellV1 => non_faerie_spell(state, object),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => {
                 graveyard_card(state, controller, object)
@@ -2239,7 +2252,7 @@ pub(crate) mod targets {
             return Some(Vec::new());
         }
         let candidates: Vec<ObjectId> = match kind {
-            S1dTargetV1::NonFaerieSpellV1 => state
+            _ if on_stack(target) => state
                 .stack
                 .iter()
                 .filter(|item| item.kind == StackItemKind::Spell)

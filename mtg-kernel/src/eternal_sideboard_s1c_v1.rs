@@ -353,19 +353,7 @@ pub(crate) fn execute(op: &S1cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                 })
                 .collect::<Vec<_>>();
-            let destroyed = candidates
-                .into_iter()
-                .filter(|&object| {
-                    !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, object)
-                })
-                .collect::<Vec<_>>();
-            event::propose_and_commit_batch(
-                state,
-                destroyed
-                    .into_iter()
-                    .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-                    .collect(),
-            );
+            crate::effect::destroy_batch_with_regeneration_v1(state, candidates);
         }
         S1cOpV1::FeedTheSwarmV1 => {
             let Some(target) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
@@ -560,6 +548,7 @@ pub(crate) fn finish_selection(
                         state,
                         target.object,
                     )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
                 {
                     event::propose_and_commit(
                         state,
@@ -651,7 +640,7 @@ pub(crate) mod statics {
         let live = state.objects.get(object);
         let def = &CARD_DEFS[live.card_def as usize];
         let own_black = def
-            .primary_mana_ability_choices(live.v4.chosen_color)
+            .primary_mana_ability_choices(live.mana_choice_color())
             .contains(&ManaColor::B)
             || def
                 .additional_mana_abilities

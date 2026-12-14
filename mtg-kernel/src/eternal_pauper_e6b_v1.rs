@@ -1679,7 +1679,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     let own = definition(state, object)
         .map(|def| {
             if printed_active {
-                def.primary_mana_ability_choices(live.v4.chosen_color)
+                def.primary_mana_ability_choices(live.mana_choice_color())
             } else {
                 Vec::new()
             }
@@ -1689,6 +1689,31 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         .into_iter()
         .filter(|color| !own.contains(color))
         .collect()
+}
+
+fn sprawl_colors(state: &GameState, land: ObjectId) -> impl Iterator<Item = ManaColor> + '_ {
+    attached_named(state, land, UTOPIA_SPRAWL)
+        .filter_map(move |sprawl| state.objects.get(sprawl).v4.chosen_color)
+}
+
+/// Read-only counterpart of the mana additions below. Depletion lands
+/// leave before Wild Growth, Gemstone Mine leaves after it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn tap_bonus(state: &GameState, land: ObjectId) -> [usize; 6] {
+    let mut bonus = [0; 6];
+    if crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land) {
+        return bonus;
+    }
+    let green = ManaColor::G.pool_index();
+    bonus[green] = crate::eternal_e9b_v1::wild_growth_mana(state, land);
+    if !crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land) {
+        bonus[green] += crate::eternal_cube_c9a_v1::badgermole_mana(state, land)
+            + crate::eternal_cube_c9c_v1::nissa_mana(state, land);
+        for color in sprawl_colors(state, land) {
+            bonus[color.pool_index()] += 1;
+        }
+    }
+    bonus
 }
 
 /// Utopia Sprawl: "Whenever enchanted Forest is tapped for mana, its
@@ -1732,9 +1757,7 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     if state.objects.get(land).zone != Zone::Battlefield {
         return;
     }
-    let colors = attached_named(state, land, UTOPIA_SPRAWL)
-        .filter_map(|sprawl| state.objects.get(sprawl).v4.chosen_color)
-        .collect::<Vec<_>>();
+    let colors = sprawl_colors(state, land).collect::<Vec<_>>();
     if colors.is_empty() {
         return;
     }

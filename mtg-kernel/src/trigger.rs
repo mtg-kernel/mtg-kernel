@@ -1271,6 +1271,10 @@ pub fn unselected_trigger_modes(
     effect: &EffectOp,
 ) -> Option<Vec<(TargetSpec, EffectOp)>> {
     let card = crate::card_def::CARD_DEFS.get(card_def as usize)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(modes) = crate::popular_w01_v1::trigger_modes(card.name, effect) {
+        return Some(modes);
+    }
     #[cfg(feature = "standard-magezero-fixtures")]
     if card.name == "Ertai Resurrected" && *effect == standard_legends_v1::ertai_effect() {
         return Some(standard_legends_v1::ertai_modes());
@@ -5128,6 +5132,14 @@ pub(crate) fn invalid_sba_aura(
     !valid
 }
 
+// A replacement choice leaves the affected permanent on the battlefield.
+// Stop before reporting a departure or starting another sweep. The linked
+// operation will replay this checkpoint once the player answers.
+fn sba_departure_suspended(state: &GameState) -> bool {
+    cfg!(feature = "popular-202612-fixtures")
+        && crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+}
+
 fn sba_fixed_point_with_protected_triggers(
     state: &mut GameState,
     protected_triggers: &[PendingTrigger],
@@ -5170,6 +5182,11 @@ fn sba_fixed_point_with_protected_triggers(
             state,
             protected_triggers,
         );
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return true;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "post-dungeon death scan");
 
         // 704.5g: a creature with toughness 0 or less is put into its
         // owner's graveyard. 704.5h: a creature with lethal damage marked
@@ -5214,14 +5231,15 @@ fn sba_fixed_point_with_protected_triggers(
         // damage regenerates instead when it has a shield.
         #[cfg(feature = "eternal-fixtures")]
         if !dying.is_empty() {
-            let mut regenerated = false;
-            dying.retain(|&id| {
-                let shielded =
-                    crate::eternal_vintage_e7b_v1::statics::regenerate_from_damage(state, id);
-                regenerated |= shielded;
-                !shielded
-            });
-            changed |= regenerated;
+            let before = dying.len();
+            if crate::effect::retain_unregenerated_v1(&mut dying, |id| {
+                crate::eternal_vintage_e7b_v1::statics::regenerate_from_damage(state, id)
+            })
+            .is_err()
+            {
+                return true;
+            }
+            changed |= dying.len() != before;
         }
         let ordered_graveyard = crate::graveyard_order_v1::enabled(state);
         if ordered_graveyard {
@@ -5242,6 +5260,11 @@ fn sba_fixed_point_with_protected_triggers(
                 &dying,
                 protected_triggers,
             );
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "equipment death batch");
             crate::event::commit_sba_death_batch_v1(state, dying, protected_triggers);
             // A departure may be the crossing: the sweep stops there (no
             // counter, attachment, Role, Saga, loss or token step follows);
@@ -5256,6 +5279,9 @@ fn sba_fixed_point_with_protected_triggers(
             }
             if crate::graveyard_order_v1::paused(state) {
                 return true;
+            }
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
             }
             changed = true;
         }
@@ -5320,6 +5346,9 @@ fn sba_fixed_point_with_protected_triggers(
                     state,
                     crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
                 );
+                if sba_departure_suspended(state) {
+                    return any_changed || changed;
+                }
                 changed = true;
                 if crate::step_bound_v1::work_exceeded_v1(state) {
                     return true;
@@ -5373,6 +5402,9 @@ fn sba_fixed_point_with_protected_triggers(
                 state,
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
+            }
             changed = true;
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return true;
@@ -5424,6 +5456,9 @@ fn sba_fixed_point_with_protected_triggers(
                 state,
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
+            if sba_departure_suspended(state) {
+                return any_changed || changed;
+            }
             changed = true;
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return true;
@@ -5685,6 +5720,7 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // the fixed point, then order both batches together under 603.3b.
     let sba_changed = sba_fixed_point_with_protected_triggers(state, &new_triggers);
     if state.engine.halted.is_some()
+        || sba_departure_suspended(state)
         || state.pending_legend_rule_v1.is_some()
         || crate::step_bound_v1::work_exceeded_v1(state)
     {
@@ -5921,10 +5957,12 @@ fn triggers_from_events(
     collect!(crate::fishing_pole_v39::lifecycle::collect);
     collect!(crate::arahbo_v1::collect);
     if events.is_empty() {
-        // Nothing can match an empty batch; only the use-ledger pruning
-        // above is observable. Premodern wave P1a's hooks queue triggers
-        // without an event (Goblin Vandal's "attacks and isn't blocked", as
-        // blockers are declared), so its queue is drained here too.
+        // Guide of Souls pays energy without committing an event. Its
+        // reflexive ability joins this checkpoint before priority (603.12).
+        #[cfg(feature = "eternal-fixtures")]
+        new_triggers.extend(crate::eternal_legacy_e5b_v1::take_queued_triggers(state));
+        // Goblin Vandal queues "attacks and isn't blocked" as blockers
+        // are declared, also without a committed event (Premodern wave P1a).
         #[cfg(feature = "eternal-fixtures")]
         new_triggers.extend(crate::eternal_premodern_p1a_v1::delayed_triggers(
             state, events,
@@ -6551,19 +6589,36 @@ fn triggers_from_events(
                                         def.condition,
                                     )) =>
                             {
-                                let Some(zone_change_count) = obj.zone_change_count.checked_sub(1)
-                                else {
-                                    continue;
+                                let contract = if let Some(source) = copied_departure {
+                                    source
+                                } else {
+                                    let Some(zone_change_count) = generation_before_move(
+                                        id,
+                                        obj.zone_change_count,
+                                        &events[i..],
+                                    ) else {
+                                        continue;
+                                    };
+                                    AbilitySourceContractV4 {
+                                        source: id,
+                                        card_def: obj.card_def,
+                                        owner: obj.owner,
+                                        controller: *controller_before,
+                                        zone: *from,
+                                        zone_change_count,
+                                        attached_to: None,
+                                    }
                                 };
-                                Some(copied_departure.unwrap_or(AbilitySourceContractV4 {
-                                    source: id,
-                                    card_def: obj.card_def,
-                                    owner: obj.owner,
-                                    controller: *controller_before,
-                                    zone: *from,
-                                    zone_change_count,
-                                    attached_to: None,
-                                }))
+                                // Check the counters on the same incarnation that
+                                // supplies the ability, even after a second death.
+                                if def.condition == TriggerCondition::DiesWithoutCounters
+                                    && state
+                                        .counter_lki_for(id, contract.zone_change_count)
+                                        .is_some()
+                                {
+                                    continue;
+                                }
+                                Some(contract)
                             }
                             _ if obj.zone == Zone::Stack => None,
                             _ => {
@@ -7097,6 +7152,29 @@ pub(crate) fn per_turn_trigger_cap(condition: TriggerCondition) -> Option<u16> {
     }
 }
 
+/// Rewind this move and all later moves of the same object in the undrained
+/// batch. A flicker changes zones twice before the next trigger collection.
+/// Draws and casts move the physical card without a separate ZoneChange.
+pub(crate) fn generation_before_move(
+    source: ObjectId,
+    live_generation: u32,
+    from_move: &[CommittedEvent],
+) -> Option<u32> {
+    let moves = from_move
+        .iter()
+        .filter(|event| match event {
+            CommittedEvent::ZoneChange { object, .. }
+            | CommittedEvent::Draw {
+                object: Some(object),
+                ..
+            }
+            | CommittedEvent::SpellCast { spell: object, .. } => *object == source,
+            _ => false,
+        })
+        .count();
+    live_generation.checked_sub(u32::try_from(moves).ok()?)
+}
+
 fn trigger_matches(
     cond: TriggerCondition,
     ev: &CommittedEvent,
@@ -7556,7 +7634,9 @@ fn trigger_matches(
             },
         ) => *player == controller && draws_this_turn_at_event == n,
         (
-            TriggerCondition::LeftBattlefieldToGraveyard,
+            // DiesWithoutCounters checks its counter snapshot when the
+            // source contract for this particular death is built.
+            TriggerCondition::LeftBattlefieldToGraveyard | TriggerCondition::DiesWithoutCounters,
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Battlefield,
@@ -7573,23 +7653,6 @@ fn trigger_matches(
             },
         ) => *object == source,
         (TriggerCondition::DiesUnlessSubtype(_), _) => false,
-        (
-            TriggerCondition::DiesWithoutCounters,
-            CommittedEvent::ZoneChange {
-                object,
-                from: Zone::Battlefield,
-                to: Zone::Graveyard,
-                ..
-            },
-        ) => {
-            *object == source
-                && state
-                    .objects
-                    .get(source)
-                    .zone_change_count
-                    .checked_sub(1)
-                    .is_some_and(|departed| state.counter_lki_for(source, departed).is_none())
-        }
         (
             TriggerCondition::SacrificeAnotherWithSubtype(subtype),
             CommittedEvent::Sacrificed {
@@ -8006,9 +8069,8 @@ pub(crate) fn pending_trigger_frozen_source_v4(
 /// `source_contract` (`PendingTrigger::source_contract`'s doc), including
 /// ordinary triggers whose source never left the battlefield and
 /// leaves-the-battlefield triggers whose frozen contract deliberately
-/// freezes the *departure* zone/generation (`trigger.rs`'s
-/// `uses_leave_lki` triggers capture `zone: from` and `zone_change_count:
-/// live - 1`) even though the source is now public in the graveyard. Only
+/// freezes the zone and generation immediately before that particular
+/// departure even though the source is now public in the graveyard. Only
 /// `pending_triggers[0]` is ever considered, so no previously-succeeding
 /// decision -- an `OrderTriggers` decision, a `ChooseTargets` for a
 /// trigger whose source is still visible on the battlefield or in the

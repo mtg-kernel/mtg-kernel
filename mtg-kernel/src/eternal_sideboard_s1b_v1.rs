@@ -703,6 +703,12 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId, card: ObjectI
 }
 
 pub(crate) fn mage_prohibits(state: &GameState, def: &CardDef, method: CastMethodV4) -> bool {
+    // The selected Fuse mode may have either or both names. The spell
+    // quote checks those names together with the cast origin.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        return false;
+    }
     let Some(spell_name) = selected_spell_name(def, method) else {
         return false;
     };
@@ -1247,11 +1253,14 @@ fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
     for id in objects {
         if state.objects.get(id).zone != Zone::Battlefield
             || crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
-            || crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id)
         {
             continue;
         }
-        events.push(ProposedEvent::zone_change(id, Zone::Graveyard));
+        match crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id) {
+            Ok(true) => {}
+            Ok(false) => events.push(ProposedEvent::zone_change(id, Zone::Graveyard)),
+            Err(_) => return,
+        }
     }
     if !events.is_empty() {
         event::propose_and_commit_batch(state, events);

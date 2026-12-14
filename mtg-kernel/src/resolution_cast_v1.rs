@@ -605,7 +605,7 @@ pub(crate) fn stage(
     state.priority_player = controller;
     if land {
         let def = &card_def::CARD_DEFS[state.objects.get(card.object).card_def as usize];
-        if let Some(excluded_color) = def.as_enters_choose_color_other_than {
+        if let Some(excluded_color) = def.land_play_choice_key() {
             state.engine.pending_land_play = Some(PendingLandPlay {
                 source: card.object,
                 source_zone_change_count: card.expected_zone_change_count,

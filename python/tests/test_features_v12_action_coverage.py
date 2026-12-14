@@ -158,14 +158,6 @@ BASE_DIFFERENCES = {
          "differs: object_features [(2455, 1149239296, 0)]"),
     )
 }
-# Rust refusals the reference encodes: the test-built face-down record (B41's
-# control for a printed ability, which no pool line reaches). While Mother of
-# Runes' ability resolves from its record, every Rust scorer refuses the
-# looker's color choice at base with InvalidReference and this change keeps
-# that refusal (the looker keeps base's outcome); the reference does not make
-# that reference check and encodes it (mtg-kernel/mtg-kernel#1121). Any other
-# encoded Rust refusal fails.
-ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-4" for seat in ("p0", "p1"))
 # The actor's trigger-ordering decision of the waiting-trigger control, after
 # the production Cube reset's two London keeps.
 SHELLDOCK_WAITING_TRIGGER_STEPS = {"p0": 2, "p1": 2}
@@ -842,22 +834,39 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []
-        encoded = []
         for case in self.fixture["refused"]:
             if case["observation"] is None:
                 unreadable.append(case["label"])
                 continue
             result = outcome(case)
             with self.subTest(case=case["label"]):
-                if case["label"] in ENCODED_RUST_REFUSALS:
-                    # Pinned (see ENCODED_RUST_REFUSALS).
-                    self.assertEqual((case["rust"], result), ("Refuses(InvalidReference)", "encodes"))
-                    encoded.append(case["label"])
-                    continue
                 self.assertTrue(result.startswith(("refuses", "raises")), result)
         print(f"{len(unreadable)} refusals without an observation")
-        if not self.recorded:
-            self.assertCountEqual(encoded, ENCODED_RUST_REFUSALS)
+
+    def test_a_looker_choosing_for_a_face_down_pending_source_refuses_as_rust_does(self):
+        """#1121: Mother of Runes' five options name the public source of the
+        pending record. Only the looker's model row carries the real card."""
+        self.fixture_only()
+        cases = [case for case in self.fixture["refused"] if case["label"].startswith("cr-r-face-down-record-")]
+        self.assertCountEqual([case["label"] for case in cases],
+                              [f"cr-r-face-down-record-{seat}/opponent/step-4" for seat in SEATS])
+        for case in cases:
+            with self.subTest(case=case["label"]):
+                self.assertEqual(case["rust"], "Refuses(InvalidReference)")
+                observation = copy.deepcopy(case["observation"])
+                source = observation["projection"]["engine_context"]["pending_effect"]["source"]
+                grant, = observation.pop("known_face_down_cards")
+                self.assertEqual(source, grant["object"])
+                actions = case["legal_actions"]
+                self.assertEqual([a["semantic"]["source"] for a in actions], [source] * 5)
+                self.assertEqual(outcome(case), "refuses: " + v12.PENDING_EFFECT_SOURCE_CARD_ERROR)
+
+                # Synthetic control without the grant. Both sides of the
+                # reference now carry the public sentinel.
+                encoded = v12.encode_decision(observation, actions)
+                self.assertEqual(encoded.action_ref_card_ids.tolist(), [source["card_db_id"] + 1] * 5)
+                self.assertTrue(torch.equal(encoded.action_ref_card_ids,
+                                            encoded.object_card_ids[encoded.action_ref_node_indices]))
 
     def test_a_looker_targeting_its_known_face_down_source_refuses_as_rust_does(self):
         """Round 7, finding 1 (the looker's side): the looker answers its own
@@ -991,6 +1000,34 @@ class FaceDownGrantBoundTests(unittest.TestCase):
         catalogs = ("cards_v1.json", "standard/magezero_v1/cards_v1.json", "eternal_v1/cards_v1.json")
         count = sum(len(json.loads((data / path).read_text(encoding="utf-8"))["cards"]) for path in catalogs)
         self.assertEqual(v12.CUBE_CARD_COUNT, count)
+
+    def test_only_a_menu_using_the_pending_record_checks_its_source_token(self):
+        """A Miracle choice can interrupt an effect from a known face-down
+        source. The Miracle's own Source reference uses the hand card."""
+        from test_features_v10 import in_game
+        from test_features_v12 import with_extension
+
+        obs = in_game()
+        actor = obs["acting_player"]
+        source = obs["projection"]["battlefield"][0][0]["stable"]
+        obs["known_face_down_cards"] = [{"object": source, "card_db_id": source["card_db_id"], "card_name": ""}]
+        source["card_db_id"] = 417
+        engine = obs["projection"]["engine_context"]
+        engine["current_stage"] = "pending_effect"
+        engine["pending_effect"] = {"source": source, "controller": actor,
+                                    "choice": {"choice_kind": "options", "player": actor,
+                                               "structural_path": [0], "option_count": 2}}
+        obs["extensions"]["historical_public_sources"] = [
+            {"context": {"kind": "pending_effect"}, "source": source, "stack_item_kind": "activated_ability"}]
+        obs = with_extension(obs)
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "pending effect.*InvalidReference"):
+            v12.encode_decision(obs, numbered_options(actor, source, 2))
+
+        miracle = obs["own_hand"][0]["stable"]
+        obs["extensions"]["flat_v9"]["interposed_effect_choice"] = {
+            "issuer": "miracle", "source": miracle, "option_count": 2, "evidence": {}}
+        encoded = v12.encode_decision(obs, numbered_options(actor, miracle, 2))
+        self.assertEqual(encoded.action_ref_card_ids.tolist(), [miracle["card_db_id"] + 1] * 2)
 
     def test_the_bound_admits_the_last_card_and_refuses_the_count(self):
         last = v12.CUBE_CARD_COUNT - 1

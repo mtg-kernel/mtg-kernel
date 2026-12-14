@@ -730,7 +730,7 @@ pub(crate) fn launch(
     let plan = plan(args, &inputs, &admitted, lock)?;
     let provider = M5Pilots {
         base: pilots,
-        p1: plan.p1.clone(),
+        bound: plan.p1.clone(),
     };
     let pilot = provider.load_checkpoint(&plan.pin, &plan.config)?;
     let receipt = apply(

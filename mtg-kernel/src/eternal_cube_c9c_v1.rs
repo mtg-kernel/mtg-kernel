@@ -642,27 +642,31 @@ pub(crate) fn characteristic_defining_toughness(state: &GameState, id: ObjectId)
 
 // ---- Nissa, Who Shakes the World: Forest mana trigger, animation & emblem -----------
 
+pub(crate) fn nissa_mana(state: &GameState, land: ObjectId) -> usize {
+    if !cfg!(feature = "eternal-fixtures") {
+        return 0;
+    }
+    let Some(live) = state.objects.try_get(land) else {
+        return 0;
+    };
+    if live.zone != Zone::Battlefield
+        || !crate::engine::has_effective_subtype(state, land, Subtype::Forest)
+    {
+        return 0;
+    }
+    count_active_controlled(state, live.controller, NISSA)
+}
+
 /// Nissa, Who Shakes the World: "Whenever you tap a Forest for mana, add an
 /// additional {G}." Triggered mana ability (CR 605.1b, resolves without the
 /// stack). Called from `eternal_pauper_e6b_v1::after_tapped_for_mana` on both
 /// manual mana activations and automatic mana payments.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
-        return;
-    }
-    let Some(live) = state.objects.try_get(land) else {
-        return;
-    };
-    if live.zone != Zone::Battlefield
-        || !crate::engine::has_effective_subtype(state, land, Subtype::Forest)
-    {
-        return;
-    }
-    let controller = live.controller;
-    let nissas = count_active_controlled(state, controller, NISSA);
+    let nissas = nissa_mana(state, land);
     if nissas == 0 {
         return;
     }
+    let controller = state.objects.get(land).controller;
     event::propose_and_commit(
         state,
         ProposedEvent::mana_add(controller, vec![ManaColor::G; nissas]),
@@ -1125,9 +1129,8 @@ fn resolve_elspeth_minus_three(ctx: &ExecCtx, state: &mut GameState) {
     if crate::engine::has_effective_keyword(state, target, Keywords::INDESTRUCTIBLE) {
         return;
     }
-    let destroyed = crate::effect::without_regenerated_v1(state, vec![target]);
-    if let Some(victim) = destroyed.into_iter().next() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Graveyard));
+    if let Ok(false) = crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, target) {
+        event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Graveyard));
     }
 }
 
@@ -1202,9 +1205,8 @@ fn resolve_grist_minus_two_destroy(ctx: &ExecCtx, state: &mut GameState) {
     if crate::engine::has_effective_keyword(state, target, Keywords::INDESTRUCTIBLE) {
         return;
     }
-    let destroyed = crate::effect::without_regenerated_v1(state, vec![target]);
-    if let Some(victim) = destroyed.into_iter().next() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Graveyard));
+    if let Ok(false) = crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, target) {
+        event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Graveyard));
     }
 }
 

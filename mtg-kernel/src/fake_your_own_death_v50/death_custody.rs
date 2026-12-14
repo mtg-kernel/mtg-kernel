@@ -397,10 +397,17 @@ pub(crate) fn resolve_owned(
         } else {
             crate::effect::execute(&steps[0], &owner.context, state);
         }
+        // The Aura path can cross on its completion record after a legal
+        // return. Stop before looking for the move or capturing replacements.
+        if crate::engine::stop_crossed_at_v1(state, item.source) {
+            return Ok(());
+        }
     }
     if state.engine.halted.is_some() {
         return Err("Fake owned return halted".into());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake return history");
     let start = input as usize + 1;
     let returned = state
         .engine
@@ -436,9 +443,14 @@ pub(crate) fn resolve_owned(
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Fake death Treasure program");
     crate::effect::execute(steps.last().unwrap(), &owner.context, state);
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("Fake owned Treasure creation halted".into());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake Treasure roster");
     let created = token_roster(
         state,
         treasure as usize + 1,

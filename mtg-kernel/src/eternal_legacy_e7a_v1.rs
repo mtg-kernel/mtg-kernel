@@ -1372,10 +1372,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            if state.objects.get(ctx.source).zone == Zone::Battlefield {
-                let aura = live_link(state, ctx.source);
-                e7a_state(state).animating.push((aura, card));
-            }
+            bind_animate_dead_entry(state, ctx.source, card);
         }
         E7aOpV1::AnimateDeadReturnV1 => {
             let Some(aura) = live_ability_source(ctx, state) else {
@@ -1769,7 +1766,9 @@ fn galvanic_relay_effect(ctx: &ExecCtx, state: &mut GameState) {
     let Some(&top) = state.players[player.index()].library.first() else {
         return;
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile)).is_err() {
+        return;
+    }
     let live = state.objects.get(top);
     if live.zone != Zone::Exile {
         return;
@@ -2071,6 +2070,11 @@ pub(crate) fn drive(
             Ok(true)
         }
         E7aOpV1::GambleV1 => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::self_search_blocked(state, controller, controller) {
+                gamble_finish(state, controller, None)?;
+                return Ok(false);
+            }
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 gamble_finish(state, controller, None)?;
@@ -2275,12 +2279,22 @@ fn gamble_finish(
     found: Option<EffectObjectBinding>,
 ) -> Result<(), String> {
     if let Some(card) = found {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        // A crossing at the move ends Gamble before the random discard.
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     match state.random_hand_card_v1(player) {
-        Ok(Some(card)) => crate::engine::commit_discarded_card(state, card),
+        Ok(Some(card)) => {
+            crate::engine::commit_discarded_card(state, card);
+            // A crossing in the discard ends Gamble before either shuffle.
+            crate::step_bound_v1::crossed_v1(state).map_err(BoundCrossedV1::into_native_v1)?;
+        }
         Ok(None) => {}
         Err(error) => return Err(format!("Gamble's random discard failed: {error:?}")),
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+        return Ok(());
     }
     shuffle(state, player)
 }
@@ -3078,7 +3092,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     let live = state.objects.get(object);
     let def = &CARD_DEFS[live.card_def as usize];
     let own_green = def
-        .primary_mana_ability_choices(live.v4.chosen_color)
+        .primary_mana_ability_choices(live.mana_choice_color())
         .contains(&ManaColor::G)
         || def
             .additional_mana_abilities
@@ -3092,6 +3106,15 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         return Vec::new();
     }
     vec![ManaColor::G]
+}
+
+/// The spell and a noncast entry both bind the chosen graveyard incarnation
+/// to the new Aura. The previous Aura's leave trigger owns a separate link.
+pub(crate) fn bind_animate_dead_entry(state: &mut GameState, object: ObjectId, card: ObjectLinkV4) {
+    if state.objects.get(object).zone == Zone::Battlefield {
+        let aura = live_link(state, object);
+        e7a_state(state).animating.push((aura, card));
+    }
 }
 
 /// Animate Dead enchants a creature card in a graveyard until its entry
@@ -3388,8 +3411,12 @@ fn suspend(
         Ok(false) => return Err("suspend's {G} is not payable".to_string()),
         Err(crossed) => return Err(crossed.into_native_v1()),
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
-    if state.objects.get(source).zone != Zone::Exile {
+    // A crossed exile still moved the card. The special-action boundary
+    // settles the charge before suspend can add counters or track the card.
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+        || state.objects.get(source).zone != Zone::Exile
+    {
         return Ok(());
     }
     state.objects.get_mut(source).v4.time_counters_v1 = counters;

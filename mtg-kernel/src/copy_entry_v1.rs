@@ -16,6 +16,27 @@ use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "popular-202612-fixtures")]
+mod creature;
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) use creature::{
+    answer_creature_copy, creature_candidates, creature_grant, creature_observer_waiting,
+    named_creature_entry_matches, precommit_creature_menu, CreatureCopyRuleV1, CreatureEntryPlanV1,
+    CreatureGrantV1, CreatureOfferV1, CreatureRosterV1,
+};
+#[cfg(feature = "popular-202612-fixtures")]
+use creature::{creature_inherited_values, entry_rule_for_link};
+
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn has_creature_copy_rule(name: &str) -> bool {
+    crate::popular_w08_v1::copy_entry_rule(name).is_some()
+}
+
+#[cfg(not(feature = "popular-202612-fixtures"))]
+pub(crate) fn has_creature_copy_rule(_: &str) -> bool {
+    false
+}
+
 /// Only these native resolution paths own a noncast copy menu in this phase.
 /// Selection programs supply their authenticated hand answer. Ordinary resolving
 /// effects are intercepted at the zone proposal, including simultaneous batches.
@@ -239,6 +260,29 @@ pub(crate) fn record_activated_ability(
     Ok(())
 }
 
+fn latest_battlefield_entry(
+    state: &GameState,
+    source: ObjectId,
+    published_at: usize,
+) -> Option<usize> {
+    state
+        .engine
+        .event_history
+        .get_range_v2(..published_at)?
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source && *from != Zone::Battlefield => Some(at),
+            _ => None,
+        })
+}
+
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn record_triggered_ability(
     state: &mut GameState,
@@ -274,19 +318,7 @@ pub(crate) fn record_triggered_ability(
                 })
                 .ok_or("Oath of Druids trigger has no upkeep event")?
         }
-        "Animate Dead" => history
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, event)| match event {
-                CommittedEvent::ZoneChange {
-                    object,
-                    from,
-                    to: Zone::Battlefield,
-                    ..
-                } if *object == source.source && *from != Zone::Battlefield => Some(at),
-                _ => None,
-            })
+        "Animate Dead" => latest_battlefield_entry(state, source.source, history.len())
             .ok_or("Animate Dead trigger has no battlefield entry event")?,
         _ => return Err("unknown copy-producer triggered ability".into()),
     };
@@ -389,24 +421,15 @@ pub(crate) fn ability_publication_evidence_matches(
             };
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
-                && matches!(
-                    history.get(publication.evidence_at),
-                    Some(CommittedEvent::ZoneChange {
-                        object,
-                        from,
-                        to: Zone::Battlefield,
-                        ..
-                    }) if *object == publication.source.source && *from != Zone::Battlefield
-                )
+                && latest_battlefield_entry(state, publication.source.source, published_at)
+                    == Some(publication.evidence_at)
                 && entered_incarnation_matches(state, publication)
         }
         _ => false,
     }
 }
 
-/// Whether an Animate Dead receipt names the battlefield incarnation its
-/// evidenced entry created. Only three events name the card here: a
-/// `ZoneChange` of it, a `Draw` of it and a `SpellCast` of it.
+/// Does the Animate Dead receipt name the incarnation created by its entry?
 ///
 /// - The card's first such event after the entry, if any, is a zone change
 ///   from the battlefield to another zone. With none, the live card still
@@ -417,11 +440,8 @@ pub(crate) fn ability_publication_evidence_matches(
 ///   published identity passes the engine's own validator
 ///   (`cast_identity_v1::checked_printing`) with the receipt's owner and
 ///   names the stack incarnation directly before the receipt's.
-/// - For every entry, the live incarnation minus the receipt's equals the
-///   card's zone changes, draws and finalized casts after the entry, plus one
-///   while a validated pending cast of it is announced and not finalized.
-///
-/// Aborted casts are not counted, as at the merge base (#1107).
+/// - Rewind later movement to the entry, including both moves of a
+///   reversed cast and the one move of a validated pending cast.
 fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicationV1) -> bool {
     let source = publication.source.source;
     let generation = publication.source.zone_change_count;
@@ -442,6 +462,8 @@ fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicati
             ..
         } => *drawn == source,
         CommittedEvent::SpellCast { spell, .. } => *spell == source,
+        CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+        | CommittedEvent::HarvesterCastReversedV1 { restored, .. } => restored.object == source,
         _ => false,
     };
     let later = history.range_v2(publication.evidence_at + 1..);
@@ -471,13 +493,10 @@ fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicati
         }
         _ => true,
     };
-    let counted = u32::try_from(later.iter().filter(|event| names_source(event)).count())
-        .ok()
-        .and_then(|moves| moves.checked_add(u32::from(pending_cast_of(state, source))));
     departed_or_unmoved
         && cast_entry_matches
-        && counted.is_some()
-        && live.zone_change_count.checked_sub(generation) == counted
+        && zone_and_zcc_at(state, source, publication.evidence_at)
+            == Some((Zone::Battlefield, generation))
 }
 
 /// Whether the engine's pending cast is a validated announced cast of
@@ -1391,6 +1410,12 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
             EntryAnswer::RevokerName(_) | EntryAnswer::NeedleName(_) => (PublicStepV1::Name, false),
             EntryAnswer::CreatureType(_) => (PublicStepV1::CreatureType, false),
             EntryAnswer::Discard(_) => (PublicStepV1::Discard, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::CreatureCopy(_) => (PublicStepV1::Copy, true),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EntryAnswer::PeacekeeperGroup(_) | EntryAnswer::PeacekeeperName(_) => {
+                (PublicStepV1::Name, false)
+            }
         };
         return Some(PublicMenuV1 {
             player: choice.player,
@@ -1400,6 +1425,17 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
                     .options
                     .iter()
                     .filter_map(|option| match option {
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperGroup(id) => CARD_DEFS
+                            .get(usize::from(*id))?
+                            .object_name
+                            .chars()
+                            .next()
+                            .map(|initial| initial.to_ascii_uppercase().to_string()),
+                        #[cfg(feature = "popular-202612-fixtures")]
+                        EntryAnswer::PeacekeeperName(id) => CARD_DEFS
+                            .get(usize::from(*id))
+                            .map(|def| def.object_name.to_owned()),
                         EntryAnswer::NeedleName(id) | EntryAnswer::RevokerName(id) => {
                             crate::card_def::CARD_DEFS
                                 .get(usize::from(*id))
@@ -1473,6 +1509,12 @@ pub enum EntryAnswer {
     RevokerName(u16),
     CreatureType(u16),
     Discard(Option<AbilitySourceContractV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    CreatureCopy(Option<ObjectLinkV4>),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperGroup(u16),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PeacekeeperName(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1602,6 +1644,12 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
                 Subtype::from_stable_id(id).expect("validated creature type"),
             )),
         EntryAnswer::Discard(_) => {}
+        #[cfg(feature = "popular-202612-fixtures")]
+        EntryAnswer::CreatureCopy(_)
+        | EntryAnswer::PeacekeeperGroup(_)
+        | EntryAnswer::PeacekeeperName(_) => {
+            // Consumed only by the creature entry owner, never by Metamorph.
+        }
     }
 }
 
@@ -1652,31 +1700,80 @@ fn zone_and_zcc_from(
     start: usize,
 ) -> Option<(crate::state::Zone, u32)> {
     let live = state.objects.try_get(object)?;
-    let after = state.engine.event_history.get(start..)?;
-    if after.iter().any(|ev| {
-        matches!(ev, event::CommittedEvent::CreateToken { object: created, .. } if *created == object)
-    }) {
-        return None;
+    let history = &state.engine.event_history;
+    // The engine parks phased-out permanents in Command. Phasing creates
+    // no zone change, so rewind from their battlefield incarnation.
+    let mut zone =
+        if live.zone == Zone::Command && crate::state::object_is_phased_out(state, object) {
+            Zone::Battlefield
+        } else {
+            live.zone
+        };
+    let mut generation = live.zone_change_count;
+    if pending_cast_of(state, object) {
+        zone = live.v4.spell_cast_origin.as_ref()?.origin_zone;
+        generation = generation.checked_sub(1)?;
     }
-    let mut first_from = None;
-    let mut changes: u32 = 0;
-    for ev in after {
-        if let event::CommittedEvent::ZoneChange {
-            object: moved,
-            from,
-            ..
-        } = ev
-        {
-            if *moved == object {
-                if first_from.is_none() {
-                    first_from = Some(*from);
-                }
-                changes = changes.checked_add(1)?;
+    // Walk backwards so each rollback has to name the exact incarnation
+    // restored at that point, even after another cast or a later draw.
+    for (offset, event) in history.get_range_v2(start..)?.iter().enumerate().rev() {
+        let (from, moves) = match event {
+            CommittedEvent::CreateToken {
+                object: created, ..
+            } if *created == object => return None,
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from,
+                ..
+            } if *moved == object => (*from, 1),
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => (Zone::Library, 1),
+            CommittedEvent::SpellCast { spell, .. } if *spell == object => {
+                let cast = finalized_cast(state, start.checked_add(offset)?, live.owner)?;
+                (cast.origin_zone, 1)
             }
-        }
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+            | CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+                if restored.object == object =>
+            {
+                if restored.expected_zone_change_count != generation
+                    || restored.expected_zone != zone
+                    || !matches!(
+                        zone,
+                        Zone::Hand | Zone::Library | Zone::Graveyard | Zone::Exile
+                    )
+                {
+                    return None;
+                }
+                // The matching Harvester announcement has no separate move.
+                // Madness can restore to a different zone from the origin.
+                let origin =
+                    if let CommittedEvent::HarvesterCastReversedV1 { announcement, .. } = event {
+                        let at = usize::try_from(*announcement).ok()?;
+                        let CommittedEvent::HarvesterCastAnnouncedV1 { cast } = history.get(at)?
+                        else {
+                            return None;
+                        };
+                        if at >= start.checked_add(offset)?
+                            || cast.source != object
+                            || cast.stack_generation.checked_add(1) != Some(generation)
+                        {
+                            return None;
+                        }
+                        cast.origin.origin_zone
+                    } else {
+                        zone
+                    };
+                (origin, 2)
+            }
+            _ => continue,
+        };
+        generation = generation.checked_sub(moves)?;
+        zone = from;
     }
-    let zcc_at = live.zone_change_count.checked_sub(changes)?;
-    Some((first_from.unwrap_or(live.zone), zcc_at))
+    Some((zone, generation))
 }
 
 fn zone_and_zcc_at(
@@ -2071,6 +2168,19 @@ fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before:
         })
 }
 
+/// Payment may be inspected after the host has left. Require a copy that
+/// was still active at payment and validate its original target and form.
+pub(crate) fn absorbing_form_at_payment(
+    state: &GameState,
+    host: ObjectLinkV4,
+    before: usize,
+    card_def: u16,
+) -> bool {
+    before <= state.engine.event_history.len()
+        && has_unexpired_absorbing_before(state, host, before)
+        && donor_def_and_face_match(state, host, before, card_def, 0, 0)
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2166,6 +2276,10 @@ fn donor_def_and_face_match(
         {
             return false;
         }
+    } else if crate::eternal_vintage_v1::anonymous_metamorph_is_exact(card_def)
+        && !anonymous_origin_at_entry(state, donor, card_def, at)
+    {
+        return false;
     }
     let Some(live) = state.objects.try_get(donor.object) else {
         return false;
@@ -2705,7 +2819,7 @@ fn authenticated_mods_for_link(
         return Some(absorbing_mods(*added_artifact));
     }
 
-    // Phantasmal Image or Superior Spider-Man as-enters copy on `link` (token or nontoken).
+    // As-enters copy on `link` (token or nontoken).
     for (at, ev) in history.iter().enumerate().rev() {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             continue;
@@ -2759,6 +2873,25 @@ fn authenticated_mods_for_link(
                     .is_some_and(|c8b| c8b.permanent_copies.iter().any(|s| s.host == *host)))
         {
             return None;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(rule) = entry_rule_for_link(state, link) {
+            if zone_and_zcc_before(state, donor.object, at)
+                != Some((Zone::Battlefield, donor.zone_change_count))
+                || !donor_def_and_face_match(
+                    state,
+                    *donor,
+                    at,
+                    values.card_def,
+                    values.face_index,
+                    depth + 1,
+                )
+            {
+                return None;
+            }
+            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+            rule.grant().apply(&mut expected);
+            return (values.mods == expected).then_some(expected);
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
             if zone_and_zcc_at(state, donor.object, at)
@@ -3215,6 +3348,10 @@ fn authenticated_mods_for_link(
         });
     }
 
+    #[cfg(feature = "popular-202612-fixtures")]
+    if entry_rule_for_link(state, link).is_some() {
+        return None;
+    }
     // Phantasmal Image / Superior Spider-Man that recorded a copy definition
     // must have an `EntryCopyApplied` receipt; only an uncopied instance has
     // empty mods.
@@ -3286,6 +3423,10 @@ fn copy_mods_structurally_valid(
     };
     if mods.illusion_sacrifice {
         expected_subtypes.push(Subtype::Illusion.stable_id());
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(subtype) = mods.creature_grant_v1.subtype() {
+        expected_subtypes.push(subtype.stable_id());
     }
     expected_subtypes.sort_unstable();
     expected_subtypes.dedup();
@@ -3745,6 +3886,46 @@ fn donor_type_granted_at_entry(
     false
 }
 
+/// At the root of an anonymous copy chain, check the physical Metamorph
+/// or the token's own creation. A later Image can inherit the token's
+/// intrinsic artifact type without an added-artifact modifier. Its entry
+/// receipt and exact inherited modifiers are checked along the donor chain
+/// by `authenticated_mods_for_link`.
+fn anonymous_origin_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    card_def: u16,
+    entry: usize,
+) -> bool {
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if !live.v4.is_token {
+        return link_had_name(state, donor, "Phyrexian Metamorph")
+            && (live.zone != Zone::Battlefield
+                || live.zone_change_count != donor.zone_change_count
+                || crate::eternal_vintage_v1::active_copy(state, donor.object));
+    }
+    if donor.zone_change_count != 0
+        || zone_and_zcc_before(state, donor.object, entry) != Some((Zone::Battlefield, 0))
+    {
+        return false;
+    }
+    let Some(history) = state.engine.event_history.get_range_v2(..entry) else {
+        return false;
+    };
+    let mut creations = history.iter().filter_map(|event| match event {
+        CommittedEvent::CreateToken {
+            object,
+            token_def,
+            controller,
+            ..
+        } if *object == donor.object => Some((*token_def, *controller)),
+        _ => None,
+    });
+    creations.next() == Some((card_def, live.owner)) && creations.next().is_none()
+}
+
 /// Authenticates a completed `MetamorphCopyV1` against the copied face's entry
 /// replacement contract, `CopiableValuesV1` bounds and provenance, and donor
 /// artifact/creature legality (CR 614.12, 707.2, 707.9).
@@ -3775,7 +3956,8 @@ pub(crate) fn validate_completed_copy(
     let Some(def) = CARD_DEFS.get(usize::from(copy.copied.card_def)) else {
         return false;
     };
-    if def.object_name.is_empty()
+    if (def.object_name.is_empty()
+        && !crate::eternal_vintage_v1::anonymous_metamorph_is_exact(copy.copied.card_def))
         || !(def.is_executable() || def.is_token)
         || def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT
     {
@@ -3960,6 +4142,10 @@ pub(crate) fn validate_completed_copy(
                 let donor_was_absorbing =
                     link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 if donor_was_absorbing {
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {
+                        return false;
+                    }
                     if mods.override_name != live_vals.mods.override_name
                         || mods.base_pt != live_vals.mods.base_pt
                         || mods.added_subtypes != live_vals.mods.added_subtypes
@@ -4043,6 +4229,10 @@ pub(crate) fn inherited_values(
     source: AbilitySourceContractV4,
     before: usize,
 ) -> Option<&CopiableValuesV1> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(values) = creature_inherited_values(state, source, before) {
+        return Some(values);
+    }
     noncast_entry(state, source, before)?.values.as_ref()
 }
 
@@ -4085,7 +4275,10 @@ fn noncast_entry(
 /// saved record already restores the underlying subtype list. Recover the
 /// underlying ability flags from the entry instead of extending that record.
 pub(crate) fn set_covered_by_saheeli(state: &mut GameState, object: ObjectId, covered: bool) {
-    if !crate::eternal_vintage_v1::active_copy(state, object) {
+    if !(crate::eternal_vintage_v1::active_copy(state, object)
+        || cfg!(feature = "popular-202612-fixtures")
+            && crate::eternal_cube_c8b_v1::active_copy(state, object))
+    {
         return;
     }
     let source = AbilitySourceContractV4::capture(state, object);
@@ -4131,6 +4324,12 @@ pub(crate) fn installed_values_match(
         .map(|values| &values.mods)
         .filter(|mods| !mods.is_empty());
     let installed_answer = match copy.entry_answer {
+        #[cfg(feature = "popular-202612-fixtures")]
+        Some(
+            EntryAnswer::CreatureCopy(_)
+            | EntryAnswer::PeacekeeperGroup(_)
+            | EntryAnswer::PeacekeeperName(_),
+        ) => false,
         None | Some(EntryAnswer::Discard(Some(_))) => true,
         Some(EntryAnswer::Discard(None)) => false,
         Some(EntryAnswer::Color(color)) => live.v4.chosen_color == Some(color),

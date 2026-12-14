@@ -33,6 +33,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_premodern_p1a_v1::destroy_batch;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::{Cost, Pip};
@@ -433,29 +434,6 @@ fn may(op: EffectOp) -> EffectOp {
     EffectOp::Choice {
         controller: PlayerRef::Controller,
         options: vec![nothing(), op],
-    }
-}
-
-/// Destroys `objects` as one simultaneous event: indestructible permanents
-/// stay, and a regeneration shield replaces a destruction.
-fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
-    let events = objects
-        .into_iter()
-        .filter(|&id| {
-            state.objects.get(id).zone == Zone::Battlefield
-                && !crate::engine::has_effective_keyword(
-                    state,
-                    id,
-                    crate::card_def::Keywords::INDESTRUCTIBLE,
-                )
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
-        .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
-        .collect::<Vec<_>>();
-    if !events.is_empty() {
-        event::propose_and_commit_batch(state, events);
     }
 }
 
@@ -876,6 +854,10 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let seat = &mut state.players[player.index()];
             seat.mana_pool = [0; 6];
             seat.restricted_mana_pool.0.clear();
+            // An explicit drain also removes mana that would otherwise
+            // survive a normal step change within this combat.
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_w03_v1::after_payment(state, player);
         }
         P2aOpV1::UpheavalV1 => {
             let permanents = battlefield(state)
@@ -895,7 +877,10 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .copied()
                 .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                 .collect::<Vec<_>>();
-            event::propose_and_commit_batch(state, cards);
+            // A crossing in the batch ends the trigger before the shuffle.
+            if event::try_propose_and_commit_batch(state, cards).is_err() {
+                return;
+            }
             if shuffle(state, owner).is_err() {
                 halt(state, ctx.source);
             }
@@ -1015,7 +1000,11 @@ pub(crate) fn shuffle_target_cards(ctx: &ExecCtx, state: &mut GameState, spec: T
         .into_iter()
         .map(|card| ProposedEvent::zone_change(card, Zone::Library))
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(state, moves);
+    // A crossing in the batch ends the spell before the shuffle (and before
+    // Gaea's Blessing's draw, a later frame).
+    if event::try_propose_and_commit_batch(state, moves).is_err() {
+        return;
+    }
     if shuffle(state, player).is_err() {
         halt(state, ctx.source);
     }

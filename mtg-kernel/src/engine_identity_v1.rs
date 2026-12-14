@@ -18,10 +18,55 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 16 stops an over-limit card move or discard before the effect chooses
+/// a random card or shuffles a library (#1133).
+///
+/// 15 keeps a creature's direct entry triggers when Flash sacrifices it.
+/// Players choose targets after Flash finishes resolving (#1207).
+///
+/// 14 stops six Pauper effects when a tap, zone change, mana addition,
+/// discard or sacrifice exceeds the step limit (#1133).
+///
+/// 13 stops destruction and lethal damage at a regeneration tap overrun
+/// and both Spirit Guide mana abilities at an exile overrun (#1133).
+///
+/// 12 stops Eternal resolution at the first overrun before scheduling a
+/// return, granting an ability, or searching the remaining library (#1133).
+///
+/// 11 stops card effects, linked entry and legacy damage replay on the first
+/// step overrun, before later choices, shuffles or history reads (#1133).
+///
+/// 10 keeps a cast Metamorph's face-down donor anonymous and distinguishes
+/// physical cards from created tokens through copy effects (#945).
+///
+/// 9 resumes spell copies after discard, preserves the departing form and
+/// controller for copied damage sources and Parallax Wave, and checks
+/// granted waterbend payments against available mana sources (#945).
+///
+/// 8 places the reflexive Guide of Souls trigger before priority after
+/// the energy payment, even when that payment emits no event (#1131).
+///
+/// 7 counts each unit spent from a multi-mana tap and makes room for
+/// triggered mana when choosing an ordinary or restricted payment (#1189).
+///
+/// 6 distinguishes Tablet of Discovery's two mana abilities and accounts
+/// for both red units and their spending restriction (#1186).
+///
+/// 5 binds departures, Aura returns and recasts to the correct incarnation
+/// (#1110, #1195, #1107 and #1108).
+///
+/// 4 preserves redirected Storm targets and the immediate parent and owner
+/// of nested Chain copies (#1172 and #1125).
+///
+/// 3 keeps temporary effects active through the hand-size discard and
+/// captures discard triggers before cleanup removes those effects (#1118).
+///
+/// 2 permits printed convoke and improvise with library mana permissions (#1049).
+///
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 1;
+pub const ENGINE_RULES_VERSION_V1: u32 = 16;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

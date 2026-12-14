@@ -150,7 +150,7 @@ fn implicit_entry_host(state: &GameState, object: ObjectId) -> bool {
                     | "Superior Spider-Man"
                     | "Cavern of Souls"
                     | "Secluded Courtyard"
-            )
+            ) || crate::copy_entry_v1::has_creature_copy_rule(card.name)
         })
 }
 
@@ -187,7 +187,7 @@ fn has_latent_entry(state: &GameState) -> bool {
                         matches!(
                             card.name,
                             "Echoing Deeps" | "Phantasmal Image" | "Superior Spider-Man"
-                        )
+                        ) || crate::copy_entry_v1::has_creature_copy_rule(card.name)
                     })
         })
     })

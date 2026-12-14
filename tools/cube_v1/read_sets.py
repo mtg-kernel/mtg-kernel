@@ -62,6 +62,15 @@ def _regular(path: Path) -> None:
         raise SetError(f"{path} is not a regular file")
 
 
+def _set_object(value: Any, path: str, keys: tuple[str, ...]) -> dict[str, Any]:
+    """PR5 (PR4 round B5 advisory): a receipt or execution record's frozen keys, refused as a SetError, as
+    _load_prep_receipt wraps pod_record's RecordError; pod records themselves keep RecordError."""
+    try:
+        return pod_record._object(value, path, keys)
+    except pod_record.RecordError as exc:
+        raise SetError(str(exc)) from exc
+
+
 def _read_regular(path: Path) -> bytes:
     """PR4 round B3: the one read path of a set file or input (pod_record.read_regular's rule), refused as a
     SetError when its own metadata shows no regular file or cannot be read."""
@@ -595,7 +604,7 @@ def _canonical(path: Path, doc: dict[str, Any], where: str) -> None:
 
 def _read_tripwire_record(path: Path, where: str) -> dict[str, Any]:
     """exec-<e>/tripwire.json, typed whole (the Rust ReadTripwireRecord), in its canonical bytes."""
-    doc = pod_record._object(_load(path), where, READ_TRIPWIRE_KEYS)
+    doc = _set_object(_load(path), where, READ_TRIPWIRE_KEYS)
     if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set"))
             and all(_uint(doc[k]) for k in ("execution", "planned_games", "observed_games", "game", "pod_index"))
             and _uint(doc["pod_game"], 0xFFFFFFFF)):
@@ -608,7 +617,7 @@ def _read_tripwire_record(path: Path, where: str) -> dict[str, Any]:
 
 def _read_interruption_record(path: Path, where: str) -> dict[str, Any]:
     """exec-<e>/interruption.json, typed whole (the Rust ReadInterruptionRecord), in its canonical bytes."""
-    doc = pod_record._object(_load(path), where, READ_INTERRUPTION_KEYS)
+    doc = _set_object(_load(path), where, READ_INTERRUPTION_KEYS)
     if not (all(isinstance(doc[k], str) for k in ("schema", "namespace", "run", "set", "kind"))
             and all(_uint(doc[k]) for k in ("execution", "pod_index", "pod_games"))):
         raise SetError(f"{where}: its fields are not typed")
@@ -734,14 +743,14 @@ def _plan_receipt_strict(raw: bytes, what: str) -> dict[str, Any]:
     except ValueError as exc:
         raise SetError(f"{what}: {exc}") from exc
     v3 = not (isinstance(doc, dict) and "platform" in doc)
-    rec = pod_record._object(doc, what, M5_PLAN_RECEIPT_KEYS if v3 else PLAN_RECEIPT_KEYS)
+    rec = _set_object(doc, what, M5_PLAN_RECEIPT_KEYS if v3 else PLAN_RECEIPT_KEYS)
     if (not _is_u64(rec["execution"]) or not read_plans._is_sha(rec["plan_set_sha256"])
             or not read_plans._is_sha(rec["binary"]) or not (v3 or isinstance(rec["platform"], str))
             or rec["ended"] not in ("complete", "watchdog_stop", "interrupted")
             or not isinstance(rec["records"], list)):
         raise SetError(f"{what}: a field is not of its type")
     for index, item in enumerate(rec["records"]):
-        entry = pod_record._object(item, f"{what}.records[{index}]", RECEIPT_RECORD_KEYS)
+        entry = _set_object(item, f"{what}.records[{index}]", RECEIPT_RECORD_KEYS)
         if (not _is_u64(entry["pod_index"]) or not read_plans._is_sha(entry["sha256"])
                 or entry["status"] not in ("complete", "stopped")):
             raise SetError(f"{what}.records[{index}]: a field is not of its type")
@@ -942,7 +951,7 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int, *, m5_rules: bool
         raise SetError(f"exec-{e} has no execution.json")
     # PR4 round A2 (advisory): a dose-m5 receipt names no platform; its manifest entry does.
     m5 = man["namespace"] in read_plans.M5_RESTART_NAMESPACES
-    rec = pod_record._object(_load(path), "execution", M5_PLAN_RECEIPT_KEYS if m5 else PLAN_RECEIPT_KEYS)
+    rec = _set_object(_load(path), "execution", M5_PLAN_RECEIPT_KEYS if m5 else PLAN_RECEIPT_KEYS)
     entry = man["executions"][e]
     mine = (rec["execution"], rec["binary"]) + (() if m5 else (rec["platform"],))
     want = (e, entry["binary"]) + (() if m5 else (entry["platform"],))
@@ -955,7 +964,7 @@ def _plan_receipt(exec_dir: Path, man: dict[str, Any], e: int, *, m5_rules: bool
     pods = {p["pod_index"] for p in man["plans"]}
     names = []
     for item in rec["records"]:
-        pod_record._object(item, "receipt record", RECEIPT_RECORD_KEYS)
+        _set_object(item, "receipt record", RECEIPT_RECORD_KEYS)
         names.append(item["pod_index"])
     if len(set(names)) != len(names) or not set(names) <= pods:
         raise SetError(f"exec-{e}'s receipt names a pod twice or outside the manifest")
@@ -1574,7 +1583,9 @@ M5_ENTRY_KINDS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "m5_build": ({"build_record_sha256": "str", "platform": "str"}, {}),
     "m5_census": ({"census": "census", "scope": "str", "drafted_blocks": "u64", "drafted_games": "u64",
                    "accepted": "bool"}, {}),
-    "m5_pilot": ({"role": "str", "pin": "pin", "config_sha256": "str"}, {}),
+    # PR5 (rulings Q1): Gate 5's gate entry carries D0's signature-and-note fields (its K2 launch authorization).
+    "m5_pilot": ({"role": "str", "pin": "pin", "config_sha256": "str"},
+                 {"signature_line": "str", "note_path": "str", "note_sha256": "str"}),
     "m5_sizing": ({"q8": "q8", "initial_state_sha256": "str"},
                   {"lead_authorization": "str", "note_path": "str", "note_sha256": "str"}),
     "restart": ({"lineage": "u64", "signature_line": "str", "note_path": "str", "note_sha256": "str",
@@ -1589,6 +1600,11 @@ M5_ENTRY_KINDS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "m5_panel": ({"run": "lineage_run", "panel_sha256": "sha"}, {}),
 }
 M5_FILE_ROLES = {"m5_build": ("build_record",), "training_run": ("run.json",)}
+# PR5 (rulings Q1, Q6): the roles an m5_pilot entry names, and those whose entry is lead-signed (the Rust
+# M5_PILOT_ROLES and M5_SIGNED_PILOT_ROLES).
+M5_PILOT_ROLES = ("p1", "gate")
+M5_SIGNED_PILOT_ROLES = ("gate",)
+M5_PILOT_SIGNATURE_FIELDS = ("signature_line", "note_path", "note_sha256")
 PILOT_PIN_KEYS = ("checkpoint_sha256", "after_state_sha256", "card_database_sha256", "table_sha256",
                   "training_math", "source_binary_sha256", "decoding")
 CENSUS_PIN_KEYS = ("run", "summary_sha256", "manifest_sha256", "build_sha256", "fence_sha256",
@@ -1661,6 +1677,15 @@ def check_m5_entry(entry: Any) -> dict[str, Any]:
     if entry["kind"] == "m5_sizing" and (("note_path" in entry) != ("note_sha256" in entry) or (
             "lead_authorization" in entry and "note_path" not in entry)):
         raise SetError(f"{where}: an M5 sizing entry binds a note only by both note_path and note_sha256")
+    if entry["kind"] == "m5_pilot":
+        if entry["role"] not in M5_PILOT_ROLES:
+            raise SetError(f"{where}: an m5_pilot entry's role is one of {list(M5_PILOT_ROLES)}")
+        present = [f in entry for f in M5_PILOT_SIGNATURE_FIELDS]
+        if entry["role"] in M5_SIGNED_PILOT_ROLES and not all(present):
+            raise SetError(f"{where}: Gate 5's m5_pilot entry is lead-signed: signature_line, note_path and "
+                           "note_sha256")
+        if entry["role"] not in M5_SIGNED_PILOT_ROLES and any(present):
+            raise SetError(f"{where}: the {entry['role']} m5_pilot entry carries no signature fields")
     return entry
 
 
@@ -1699,7 +1724,16 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
         raise SetError("M5-MANIFEST.md holds only canonical entries, with no prose")
     if not entries or entries[0]["kind"] != "d11_signed" or not _valid_lead_branch(entries[0]["lead_branch"]):
         raise SetError("M5-MANIFEST.md must begin with d11_signed and a valid lead_branch")
-    if not isinstance(source, bytes):
+    # PR5 round 2 (finding 4): a signed entry (Gate 5's gate entry, a restart, a signed sizing note) is admitted
+    # only with its note, which lies beside the manifest file; bytes alone cannot verify it, so they are refused,
+    # never read as signed (the Rust launcher always reads the notes beside its pinned manifest).
+    if isinstance(source, bytes):
+        signed = [e["seq"] for e in entries if any(k in e for k in ("note_path", "signature_line"))
+                  or (e["kind"] == "m5_pilot" and e["role"] in M5_SIGNED_PILOT_ROLES)]
+        if signed:
+            raise SetError(f"M5-MANIFEST.md entries {signed} are signed: their notes are verified only beside the "
+                           "manifest file, so pass its path, not its bytes")
+    else:
         for entry in entries:
             if "note_path" in entry:
                 if entry["note_path"] != f"entry-{entry['seq']}.note.md":
@@ -1712,6 +1746,11 @@ def m5_manifest_entries(spec: M5ManifestSpec) -> list[dict[str, Any]]:
                     raise SetError(f"the signed note {entry['note_path']} is absent ({exc})") from exc
                 if hashlib.sha256(note).hexdigest() != entry["note_sha256"]:
                     raise SetError("the signed note's sha256 differs from its entry")
+        # PR5 (rulings Q1): the gate's entry is lead-signed (the Rust admit_manifest_bytes); one whose signature
+        # does not hold is refused here, never read as Gate 5 absent.
+        for entry in entries:
+            if entry["kind"] == "m5_pilot" and entry["role"] in M5_SIGNED_PILOT_ROLES:
+                _m5_signed(spec, entry, f"M5-MANIFEST.md entry {entry['seq']} (m5_pilot {entry['role']})")
     _check_m5_panels(entries)
     return entries
 
@@ -1783,12 +1822,43 @@ def _m5_set_mark(entries: list[dict[str, Any]], lineage: int, set_name: str) -> 
     return marks[int(digits)]
 
 
+def m5_plan_identity_ok(pin: dict[str, Any], mark: dict[str, Any] | None, plan: Any) -> bool:
+    """PR5 round 2 (finding 5), the Rust reads.rs plan_identity_ok: a dose plan plays the bound role's pilot (its
+    checkpoint and decoding) and carries the set's Q8 mark (kind dose, label and ordinal), or no mark for a set
+    without one. The shared cases are m5_plan_identity_cases.json."""
+    if not isinstance(plan, dict):
+        return False
+    pilot = {"kind": "checkpoint", "pin": pin["checkpoint_sha256"], "decoding": pin["decoding"]}
+    got = plan.get("mark")
+    if mark is None:
+        mark_ok = got is None
+    else:
+        mark_ok = (isinstance(got, dict) and list(got) == ["kind", "label", "ordinal"] and got["kind"] == "dose"
+                   and got["label"] == mark["label"] and type(got["ordinal"]) is int
+                   and got["ordinal"] == mark["ordinal"])
+    return mark_ok and plan.get("pilot") == pilot
+
+
+def check_m5_plan_identities(spec: M5ManifestSpec | None, man: dict[str, Any], plans: Iterable[Any]) -> None:
+    """PR5 round 2 (finding 5): every plan of an M5 dose plan set, at publication and at reading, plays its
+    admitted binding's pilot and carries its Q8 mark, even when all the plans agree with each other."""
+    if man["kind"] != "plans" or man["namespace"] not in read_plans.M5_RESTART_NAMESPACES:
+        return
+    entry = verify_m5_read_binding(spec, man)
+    mark = _m5_set_mark(m5_manifest_entries(spec), read_plans.run_number(man["run"]), man["set"])
+    for plan in plans:
+        if not m5_plan_identity_ok(entry["pilot"], mark, plan):
+            index = plan.get("pod_index") if isinstance(plan, dict) else None
+            raise SetError(f"{man['namespace']}/{man['run']}/{man['set']}: plan {index} names another pilot or mark "
+                           "than its admitted binding and its Q8 mark")
+
+
 def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> dict[str, Any]:
     """D11.5 and D11.8 (M5 rulings, 2026-12-08 02:11Z item 5) with PR4 round A2 findings 1, 5 and 6, the
     rules the Rust launcher applies at admission and in its read stages: every dose-m5 set, v1 included,
     is bound by exactly one m5_read_set entry of its pinned M5-MANIFEST.md, equal to its manifest, binding
-    Full mode on the Gate 2 census (the m5_census entry) and P1's pin and config digest (the m5_pilot
-    entry); a K2-phase set is refused until PR5 admits the gate pilot; a set that reads the panel carries
+    Full mode on the Gate 2 census (the m5_census entry) and its pilot's pin and config digest (the m5_pilot
+    entry: P1's, or for a K2 mark the gate's, refused without Gate 5's signed entry; PR5); a set that reads the panel carries
     its run's one m5_panel pin, pinned before the set's entry; and dose-m5 v<n> with n >= 2 belongs to
     restart lineage n, whose restart entry is lead-signed. Returns the set's entry."""
     n = read_plans.run_number(man["run"])
@@ -1814,12 +1884,22 @@ def verify_m5_read_binding(spec: M5ManifestSpec | None, man: dict[str, Any]) -> 
             "drafted", M5_CENSUS_DRAFTED_BLOCKS, M5_CENSUS_DRAFTED_GAMES, True):
         raise SetError(f"{where}: the census is incomplete: Gate 2 needs 15 drafted blocks, 200,004 games and an "
                        "accepted summary")
-    p1 = [e for e in entries if e["kind"] == "m5_pilot" and e["role"] == "p1"]
-    if len(p1) != 1 or entry["pilot"] != p1[0]["pin"] or entry["config_sha256"] != p1[0]["config_sha256"]:
-        raise SetError(f"{where}: the m5_read_set entry does not bind P1's pin and config digest")
+    # PR5 (D11:95): a K2 mark plays the gate, admitted by Gate 5's signed entry; every other set plays P1.
     mark = _m5_set_mark(entries, n, man["set"])
-    if mark is not None and mark["phase"] == "k2":
-        raise SetError(f"{where}: a K2-phase read plays the gate pilot, whose admission comes with PR5")
+    # PR5 round 3 (item 3): Gate 3 holds for every read, a gate read included: exactly one P1 entry, as every
+    # M5 launch requires (the Rust p1_entry, in check_read_set_binding and SharedPins::read).
+    if len([e for e in entries if e["kind"] == "m5_pilot" and e["role"] == "p1"]) != 1:
+        raise SetError(f"{where}: M5-MANIFEST.md needs exactly one certified P1 entry (Gate 3)")
+    role = "gate" if mark is not None and mark["phase"] == "k2" else "p1"
+    pilots = [e for e in entries if e["kind"] == "m5_pilot" and e["role"] == role]
+    if len(pilots) > 1:
+        raise SetError(f"{where}: M5-MANIFEST.md has a duplicate m5_pilot {role} entry")
+    if not pilots and role == "gate":
+        raise SetError(f"{where}: a K2-phase read plays the gate pilot, which M5-MANIFEST.md has not admitted "
+                       "(Gate 5's signed gate entry)")
+    if not pilots or entry["pilot"] != pilots[0]["pin"] or entry["config_sha256"] != pilots[0]["config_sha256"]:
+        label = "P1's" if role == "p1" else "the gate's"
+        raise SetError(f"{where}: the m5_read_set entry does not bind {label} pin and config digest")
     panels = [e for e in entries if e.get("kind") == "m5_panel" and e.get("run") == man["run"]]
     if len(panels) > 1:
         raise SetError(f"{where}: dose-m5/{man['run']}'s panel is pinned twice")
@@ -3039,6 +3119,10 @@ def open_plan_set(set_dir: Path, declaration_sha: str, *, pool: tuple[Any, str] 
     if man["namespace"] in read_plans.RESTART_NAMESPACES:
         verify_d8_v3_against_root(root, man, shakedown_manifest=shakedown_manifest)
     plans = load_entries(set_dir, man)
+    # PR5 round 2 (finding 5): each plan's pilot and mark, from the admitted binding.
+    if man["namespace"] in read_plans.M5_RESTART_NAMESPACES:
+        check_m5_plan_identities(shakedown_manifest if isinstance(shakedown_manifest, M5ManifestSpec) else None,
+                                 man, [plan for plan, _ in plans.values()])
     outputs: dict[str, tuple[dict[str, Any], str]] = {}
     requests_by_sha: dict[str, dict[str, Any]] = {}
     if read_plans.FAMILIES[family].get("prep"):

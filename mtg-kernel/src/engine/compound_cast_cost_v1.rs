@@ -883,6 +883,15 @@ impl Payment {
         let mut optional = None;
         for (group, picks) in &self.groups {
             let mut picks = picks.clone();
+            // Ordered escape pays casualty here. Earlier exiles can change
+            // the creature's power, so read it just before the sacrifice.
+            #[cfg(feature = "popular-202612-fixtures")]
+            if matches!(
+                group,
+                Group::OptionalSacrifice(OptionalAdditionalCostDef::Casualty(0))
+            ) {
+                crate::popular_w04_v1::note_casualty(state, source, &picks);
+            }
             ctx.pay(state, *group, &mut picks);
             // A crossing in this group's moves ends the payment there: no
             // capture, receipt or later group (the caller checks the latch).

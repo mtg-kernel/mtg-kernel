@@ -1,7 +1,5 @@
 //! Progenitus native protection and mandatory reveal/shuffle replacement.
 //! Native Partial480 only; no consumer admission or serialized execution permission.
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardType, Keywords},
     effect::{EffectOp, ObjectRef},
@@ -121,16 +119,18 @@ impl PlanV1 {
         change.library_insert_visibility = event::LibraryInsertVisibility::Public;
         ProposedEvent::ZoneChange(change)
     }
-    pub(crate) fn record_input(&self, state: &mut GameState) -> u64 {
+    pub(crate) fn record_input(
+        &self,
+        state: &mut GameState,
+    ) -> Result<u64, crate::step_bound_v1::BoundCrossedV1> {
         let at = state.engine.event_history.len() as u64;
         state
             .engine
             .event_history
             .push(CommittedEvent::ProgenitusInputV1 {
                 input: Box::new(self.input.clone()),
-            })
-            .defer_crossing_v1();
-        at
+            })?;
+        Ok(at)
     }
     pub(crate) fn finish(
         self,

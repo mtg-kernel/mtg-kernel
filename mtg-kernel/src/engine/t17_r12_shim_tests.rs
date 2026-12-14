@@ -683,6 +683,79 @@ fn animate_dead_entry_crossing_leaves_no_animating_record() {
     assert_eq!(crossed.objects.get(elves).zone, Zone::Graveyard);
 }
 
+#[test]
+fn animate_dead_confluence_crossings_stop_at_exile_return_and_first_scion() {
+    let mut state = world();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let aura = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(
+        &mut state,
+        aura,
+        &Answers {
+            target: Some(Target::Object(angler)),
+            ..Answers::default()
+        },
+    );
+    play_until(
+        &mut state,
+        |s, decision| at_priority(decision) && s.stack.is_empty(),
+        &Answers::default(),
+    );
+    assert_eq!(state.objects.get(angler).zone, Zone::Battlefield);
+    let host = put(&mut state, P1, "Llanowar Elves", Zone::Graveyard);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast(
+        &mut state,
+        spell,
+        &Answers {
+            mode: Some(8),
+            target: Some(Target::Object(aura)),
+            ..Answers::default()
+        },
+    );
+    let ((_, prompt), (exiled, _)) = resolve_at_bound(
+        &mut state,
+        spell,
+        moved(aura, Zone::Battlefield, Zone::Exile),
+    );
+    assert!(matches!(prompt, Decision::ChooseEffectTargets { .. }));
+    assert_eq!(exiled.objects.get(aura).zone, Zone::Exile);
+    assert_eq!(records(&exiled, |e| e.e7a.animating.len()), 0);
+
+    // Issue the same prompt in a fresh interval before answering it.
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::ChooseEffectTargets { .. }
+    ));
+    let answer =
+        |s: &mut GameState| answer_and_advance(s, Action::ChooseEffectTarget(Target::Object(host)));
+    let scion = token_def("Eldrazi Scion Token");
+    let count = |s: &GameState| {
+        s.engine
+            .event_history
+            .iter()
+            .filter(|event| token_for(scion, P0)(event))
+            .count()
+    };
+    let ((fit, done), (returned, _)) = at_bound(
+        &state,
+        spell,
+        answer,
+        moved(aura, Zone::Exile, Zone::Battlefield),
+    );
+    assert_eq!(done.0, Ok(()));
+    assert_eq!(records(&fit, |e| e.e7a.animating.len()), 1);
+    assert_eq!(count(&fit), 2);
+    assert_eq!(returned.objects.get(aura).zone, Zone::Battlefield);
+    assert_eq!(records(&returned, |e| e.e7a.animating.len()), 0);
+    assert_eq!(count(&returned), 0);
+    let (_, (once, _)) = at_bound(&state, spell, answer, token_for(scion, P0));
+    assert_eq!(records(&once, |e| e.e7a.animating.len()), 1);
+    assert_eq!(count(&once), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Skyclave Apparition: the Illusion, then the scan and the Illusion record.
 // ---------------------------------------------------------------------------
@@ -919,9 +992,7 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
     state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
     declare_attack(&mut state, vec![angler]);
     // Pay {E}{E}{E}; the reflexive trigger targets the attacking Angler.
-    // The engine places the queued reflexive trigger at its next trigger
-    // collection (the payment commits no event of its own), so the players
-    // pass and declare no blockers until it is on the stack.
+    // Targeting and the counter crossing both happen before blockers.
     let answers = Answers {
         x: Some(0),
         target: Some(Target::Object(angler)),
@@ -944,7 +1015,6 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
             .answer(&decision)
             .unwrap_or_else(|| match &decision {
                 Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
                 Decision::OrderTriggers { pending, .. } => {
                     Action::OrderTriggers((0..pending.len()).collect())
                 }
@@ -961,6 +1031,7 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
         issue_and_step_for_test(&mut state, action).unwrap();
     }
     assert!(reached, "the reflexive trigger never reached the stack");
+    assert_eq!(state.step, Step::DeclareAttackers);
     assert!(state.engine.combat.attackers.contains(&angler));
     let counter = |event: &CommittedEvent| matches!(event, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == angler);
     let angel = |scene: &GameState| {

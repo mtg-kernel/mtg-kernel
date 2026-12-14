@@ -612,6 +612,83 @@ fn eldrazi_temple_pays_two_for_colorless_eldrazi_spells_only() {
 }
 
 #[test]
+fn ordinary_and_wide_ballista_keep_sol_ring_mana_unrestricted_after_a_temple_tap() {
+    for (green, x) in [(1, 2), (255, 129)] {
+        let mut state = islands();
+        let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+        let temple = put(&mut state, P0, "Eldrazi Temple", Zone::Battlefield);
+        let ring = put(&mut state, P0, "Sol Ring", Zone::Battlefield);
+        let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
+        // Ballista is not Eldrazi. Forest and Temple pay one each, then
+        // one of Sol Ring's two units pays the last generic.
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = green;
+        cast(&mut state, ballista, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { option_count, .. } if option_count == x + 1)
+        );
+        act(&mut state, Action::ChooseEffectOption(x));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.last().unwrap().v4.x_value, x);
+        let record = state
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .vintage
+            .cast_mana
+            .iter()
+            .find(|record| record.spell.object == ballista)
+            .unwrap();
+        assert_eq!(record.total, 2 * x);
+        for source in [forest, temple, ring] {
+            assert!(state.objects.get(source).tapped);
+        }
+        assert_eq!(state.players[0].mana_pool, [0, 0, 0, 0, 0, 1]);
+        assert!(state.players[0].restricted_mana_pool.0.is_empty());
+        settled(&mut state);
+        assert_eq!(zone(&state, ballista), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn thought_knot_seer_keeps_only_the_last_double_taps_spare_unit() {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    for temple_first in [false, true] {
+        let mut state = islands();
+        let mut names = ["Sol Ring", "Eldrazi Temple"];
+        if temple_first {
+            names.reverse();
+        }
+        let [first, last] = names.map(|name| put(&mut state, P0, name, Zone::Battlefield));
+        let seer = put(&mut state, P0, "Thought-Knot Seer", Zone::Hand);
+        // The first double pays the colorless pip and one generic. The
+        // green pays another generic. Only the second double leaves mana.
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        cast(&mut state, seer, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert!(state.objects.get(first).tapped && state.objects.get(last).tapped);
+        let seat = &state.players[0];
+        assert_eq!(seat.mana_pool, [0, 0, 0, 0, 0, u8::from(temple_first)]);
+        assert_eq!(
+            seat.restricted_mana_pool.0.len(),
+            usize::from(!temple_first)
+        );
+        if !temple_first {
+            let unit = &seat.restricted_mana_pool.0[0];
+            assert_eq!(unit.source.object, last);
+            assert_eq!(
+                unit.source.zone_change_count,
+                state.objects.get(last).zone_change_count
+            );
+            assert_eq!(unit.color, ManaColor::C);
+            assert_eq!(
+                unit.restriction,
+                ManaSpendRestrictionDef::ColorlessEldraziSpellV1
+            );
+        }
+    }
+}
+
+#[test]
 fn eye_of_ugin_discounts_colorless_eldrazi_and_finds_colorless_creatures() {
     let mut state = game(&["Island", "Reality Smasher", "Lightning Bolt"]);
     let smasher = state.players[0].library[1];
@@ -2429,6 +2506,107 @@ fn guide_of_souls_gains_life_and_energy_and_makes_an_angel() {
         Subtype::Angel
     ));
     assert_eq!(zone(&state, guide), Zone::Battlefield);
+}
+
+#[test]
+fn guide_of_souls_targets_before_priority_after_paying_energy() {
+    let mut state = islands();
+    let guide = put(&mut state, P0, "Guide of Souls", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let stifle = put(&mut state, P1, "Stifle", Zone::Hand);
+    put(&mut state, P1, "Island", Zone::Battlefield);
+    state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    act(&mut state, Action::DeclareAttackers(vec![angler]));
+    assert_eq!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption {
+            player: P0,
+            source: guide,
+            option_count: 2,
+        })
+    );
+
+    let mut declined = restored(&state);
+    act(&mut declined, Action::ChooseEffectOption(1));
+    assert!(matches!(
+        next(&mut declined),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(energy(&declined, P0), 3);
+    assert!(declined.stack.is_empty());
+    assert!(declined.engine.pending_triggers.is_empty());
+
+    act(&mut state, Action::ChooseEffectOption(0));
+    // Do not pass priority or declare blockers to make the target prompt appear.
+    let target = Target::Object(angler);
+    let prompt = Decision::ChooseTargets {
+        player: P0,
+        spell: guide,
+        remaining: 1,
+        legal_targets: vec![target],
+        can_finish: false,
+    };
+    assert_eq!(next(&mut state), prompt);
+    assert_eq!(energy(&state, P0), 0);
+    let mut replay = restored(&state);
+    assert_eq!(next(&mut replay), prompt);
+
+    // The opponent can counter the new ability after its target is chosen.
+    // Countering it does not refund the energy or grant any upgrades.
+    let mut countered = restored(&state);
+    act(&mut countered, Action::ChooseTarget(target));
+    assert!(matches!(
+        next(&mut countered),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    let ability = top_trigger(&countered).unwrap();
+    act(&mut countered, Action::Pass);
+    assert!(matches!(
+        next(&mut countered),
+        Decision::CastSpellOrPass { player: P1, .. }
+    ));
+    cast(&mut countered, stifle, &[ability]);
+    settled(&mut countered);
+    assert_eq!(countered.step, Step::DeclareAttackers);
+    assert_eq!(zone(&countered, stifle), Zone::Graveyard);
+    assert_eq!(energy(&countered, P0), 0);
+    assert_eq!(countered.objects.get(angler).counters.plus1_plus1, 0);
+    assert!(!engine::has_effective_keyword(
+        &countered,
+        angler,
+        Keywords::FLYING
+    ));
+    assert!(!engine::has_effective_subtype(
+        &countered,
+        angler,
+        Subtype::Angel
+    ));
+
+    for game in [&mut state, &mut replay] {
+        act(game, Action::ChooseTarget(target));
+        assert!(matches!(
+            next(game),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        assert_eq!(game.step, Step::DeclareAttackers);
+        assert_eq!(game.stack.len(), 1);
+        let trigger = game.stack.last().unwrap();
+        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+        assert_eq!(trigger.source, guide);
+        assert_eq!(trigger.targets, vec![target]);
+        assert_eq!(game.objects.get(angler).counters.plus1_plus1, 0);
+        settled(game);
+        assert_eq!(game.step, Step::DeclareAttackers);
+        assert_eq!(game.objects.get(angler).counters.plus1_plus1, 2);
+        assert!(engine::has_effective_keyword(
+            game,
+            angler,
+            Keywords::FLYING
+        ));
+        assert!(engine::has_effective_subtype(game, angler, Subtype::Angel));
+    }
+    assert_eq!(state.state_hash(), replay.state_hash());
 }
 
 #[test]

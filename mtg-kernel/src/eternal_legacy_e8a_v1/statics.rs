@@ -493,8 +493,12 @@ pub(crate) fn special_activation(
     if live.zone != Zone::Battlefield || live.controller != player || !rain_granted(state, land) {
         return Err("Rain of Filth's ability is not available on that land".to_string());
     }
-    event::log_sacrifice(state, land);
-    event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
+    if event::log_sacrifice_owned(state, land, None).is_err()
+        || event::try_propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard))
+            .is_err()
+    {
+        return Ok(());
+    }
     event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]));
     Ok(())
 }

@@ -1384,13 +1384,13 @@ impl FastActorSessionV1 {
     /// `encode_current_flat_action_slice_v4` first, which already proved it
     /// (via `validate_origin_decision_against_reordered_candidates_v4`).
     /// This is the observation the V4 scorer family (FlatV4, V7, V8)
-    /// encodes: the raw observation with an unread per-turn attack count
-    /// omitted ([`attack_count_v1`], #454).
+    /// encodes, preserving the Pauper cleanup view (#1118) and omitting
+    /// the unread per-turn attack count ([`attack_count_v1`], #454).
     pub(crate) fn flat_policy_observation_v4(
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<crate::policy_observation_v6::ObservationV6, FlatActionDecisionSliceErrorV1> {
-        let mut observation = self.flat_policy_observation_raw_v4(expected)?;
+        let mut observation = self.flat_policy_observation_inner_v4(expected, true)?;
         // FlatV9 (`flat_policy_v6.rs`): only inside its relaxed scope, which
         // clears the attack count itself.
         if crate::flat_policy_v6::relaxed_v1() {
@@ -1410,35 +1410,21 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<crate::policy_observation_v6::ObservationV6, FlatActionDecisionSliceErrorV1> {
+        self.flat_policy_observation_inner_v4(expected, false)
+    }
+
+    fn flat_policy_observation_inner_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        scoring: bool,
+    ) -> Result<crate::policy_observation_v6::ObservationV6, FlatActionDecisionSliceErrorV1> {
         let current = self
             .current
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
         flat_validate_current_binding_staleness_v4(self, current)?;
         flat_validate_expected_decision_v1(self, current, expected)?;
-        let observation = if self.is_cube_v1() {
-            crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
-                &self.state,
-                &self.surface,
-                current.actor,
-                self.policy_step_count,
-                current.physical_decision_id,
-                current.substep_index,
-                current.substep_count,
-            )
-        } else {
-            crate::rl::observe_policy_v6_unhashed_for_flat_policy(
-                &self.state,
-                &self.surface,
-                current.actor,
-                self.policy_step_count,
-                current.physical_decision_id,
-                current.substep_index,
-                current.substep_count,
-            )
-        };
-        let observation =
-            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        let observation = self.observe_validated_flat_decision(current, scoring)?;
         // FlatV9's copy entry (C/R addendum v3 B38): an admitted checkpoint's
         // menu must be exactly the decision recomputed from its choice, for
         // its chooser; anything else refuses as base refused the checkpoint.

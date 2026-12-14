@@ -293,8 +293,11 @@ pub(crate) fn entry_loyalty_amount(
     state: &GameState,
     input: Option<&ReplacementInputV48>,
     controller: PlayerId,
-    amount: u16,
+    amount: impl Into<i32>,
 ) -> Result<u32, String> {
+    // Printed loyalty is u16. A spell copy can instead start with the
+    // sacrificed creature's effective power, which is an i32.
+    let amount = amount.into();
     let original =
         if requires_successor(state) || input.is_some_and(|input| !input.seasons.is_empty()) {
             let doublings = input
@@ -302,16 +305,17 @@ pub(crate) fn entry_loyalty_amount(
                 .unwrap_or_else(|| {
                     crate::standard_cards_v1::counter_modifier_doublings_v48(state, controller)
                 });
-            (0..doublings).try_fold(u32::from(amount), |amount, _| {
-                amount
-                    .checked_mul(2)
-                    .ok_or("starting loyalty modifier overflow")
-            })?
+            (0..doublings).try_fold(
+                u32::try_from(amount).map_err(|_| "negative starting loyalty")?,
+                |amount, _| {
+                    amount
+                        .checked_mul(2)
+                        .ok_or("starting loyalty modifier overflow")
+                },
+            )?
         } else {
             u32::try_from(crate::standard_cards_v1::scale_counters(
-                state,
-                controller,
-                i32::from(amount),
+                state, controller, amount,
             ))
             .map_err(|_| "negative starting loyalty")?
         };
@@ -725,6 +729,12 @@ pub struct TokenEntryV48 {
     pub copied_end_step_sacrifices_v1: u32,
     #[serde(default, skip_serializing_if = "copied_nightmare_false_v1")]
     pub copied_nightmare_v1: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+    )]
+    pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
 fn copied_nightmare_false_v1(value: &bool) -> bool {
@@ -750,6 +760,8 @@ impl std::hash::Hash for TokenEntryV48 {
             std::hash::Hash::hash("copied-nightmare/v1", h);
             std::hash::Hash::hash(&self.copied_nightmare_v1, h);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        std::hash::Hash::hash(&self.creature_grant_v1, h);
     }
 }
 
@@ -1015,6 +1027,10 @@ pub(crate) fn preflight_token_initialization(
         };
         if (init.copied_end_step_sacrifices_v1 != 0 || init.copied_nightmare_v1) && !init.copied {
             return Err("copiable token ability exceptions require a copied template".into());
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if !init.creature_grant_v1.is_empty() && !init.copied {
+            return Err("creature copy exception requires a copied template".into());
         }
         let def = CARD_DEFS
             .get(usize::from(token.token_def))

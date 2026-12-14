@@ -470,7 +470,7 @@ pub(crate) fn record_descended_zone_change_v1(state: &mut GameState, object: Obj
     ]
     .into_iter()
     .any(|card_type| def.has_type(card_type));
-    if to == Zone::Graveyard && !def.is_token && permanent_card {
+    if to == Zone::Graveyard && live.is_physical_card() && permanent_card {
         let owner = live.owner;
         let stamp = CreatureDeathTurnV1 {
             turn: state.turn_key_v1(),
@@ -539,6 +539,10 @@ pub(crate) fn unearth_exile_instead(
 /// index. Spree cards are modeled as one printed mode per legal mode set,
 /// so the surcharge is the sum of the chosen modes' `+` costs.
 pub(crate) fn spree_extra_generic(card_name: &str, mode: u8) -> Option<u8> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(extra) = crate::popular_w06_v1::mode_generic(card_name, mode) {
+        return Some(extra);
+    }
     match (card_name, mode) {
         // Spirit only, counter only, both.
         ("Phantom Interference", 0) => Some(3),

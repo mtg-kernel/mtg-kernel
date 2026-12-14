@@ -10212,6 +10212,44 @@ mod tests {
 
     impl OwnedScoringDecisionV2 {
         pub(super) fn from_session(session: &FastActorSessionV1) -> Self {
+            Self::try_from_session(session).unwrap()
+        }
+
+        // The Burn/Rally fixtures predate the per-turn attack record. The
+        // expanded catalogs write it even for these decks, and production
+        // FlatV2 must refuse that observation. Exercise the refusal first,
+        // then compare the original fixture on a copy of this decision.
+        // The real game (including its attack history) drives every step.
+        fn from_base_deck_replay(session: &FastActorSessionV1) -> Self {
+            #[cfg(feature = "standard-magezero-fixtures")]
+            {
+                let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                    panic!("expected a live decision");
+                };
+                let mut observation = session.flat_policy_observation_v2(expected).unwrap();
+                if let Some(count) = observation.projection.creatures_attacked_this_turn.take() {
+                    assert!(count > 0);
+                    assert!(matches!(
+                        Self::try_from_session(session),
+                        Err(crate::flat_policy_v2::FlatDecisionErrorV2::ObservationContract)
+                    ));
+                    let mut fixture = session.clone();
+                    fixture
+                        .kernel_search_state_mut_for_test_v1()
+                        .creatures_attacked_turn_v1 = None;
+                    assert_eq!(
+                        fixture.flat_policy_observation_v2(expected).unwrap(),
+                        observation
+                    );
+                    return Self::from_session(&fixture);
+                }
+            }
+            Self::from_session(session)
+        }
+
+        fn try_from_session(
+            session: &FastActorSessionV1,
+        ) -> Result<Self, crate::flat_policy_v2::FlatDecisionErrorV2> {
             let FastActorResponseV1::Decision(expected) = session.current_response() else {
                 panic!("expected a live decision");
             };
@@ -10229,26 +10267,24 @@ mod tests {
                 actions: Vec::new(),
                 action_refs: Vec::new(),
             };
-            let encoded = session
-                .encode_current_flat_scoring_decision_owned_v2(
-                    expected,
-                    &mut encoder,
-                    &mut FlatScoringOwnedBuffersV2 {
-                        objects: &mut owned.objects,
-                        relations: &mut owned.relations,
-                        object_subtypes: &mut owned.object_subtypes,
-                        ability_uses: &mut owned.ability_uses,
-                        goads: &mut owned.goads,
-                        completed_dungeons: &mut owned.completed_dungeons,
-                        effect_subtype_changes: &mut owned.effect_subtype_changes,
-                        context_path_elements: &mut owned.context_path_elements,
-                        actions: &mut owned.actions,
-                        action_refs: &mut owned.action_refs,
-                    },
-                )
-                .unwrap();
+            let encoded = session.encode_current_flat_scoring_decision_owned_v2(
+                expected,
+                &mut encoder,
+                &mut FlatScoringOwnedBuffersV2 {
+                    objects: &mut owned.objects,
+                    relations: &mut owned.relations,
+                    object_subtypes: &mut owned.object_subtypes,
+                    ability_uses: &mut owned.ability_uses,
+                    goads: &mut owned.goads,
+                    completed_dungeons: &mut owned.completed_dungeons,
+                    effect_subtype_changes: &mut owned.effect_subtype_changes,
+                    context_path_elements: &mut owned.context_path_elements,
+                    actions: &mut owned.actions,
+                    action_refs: &mut owned.action_refs,
+                },
+            )?;
             owned.globals = encoded.globals;
-            owned
+            Ok(owned)
         }
 
         pub(super) fn view(&self) -> FlatScoringDecisionViewV1<'_> {
@@ -10466,7 +10502,19 @@ mod tests {
                 .step(expected.episode_id, expected.step, selected_index)
                 .unwrap();
         }
-        let mut malformed_blocked_order = OwnedScoringDecisionV2::from_session(&session);
+        #[cfg(feature = "standard-magezero-fixtures")]
+        {
+            let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                panic!("expected a combat decision");
+            };
+            assert!(session
+                .flat_policy_observation_v2(expected)
+                .unwrap()
+                .projection
+                .creatures_attacked_this_turn
+                .is_some());
+        }
+        let mut malformed_blocked_order = OwnedScoringDecisionV2::from_base_deck_replay(&session);
         let attacker = malformed_blocked_order
             .relations
             .iter_mut()
@@ -10522,7 +10570,7 @@ mod tests {
                 let FastActorResponseV1::Decision(expected) = session.current_response() else {
                     break;
                 };
-                let owned = OwnedScoringDecisionV2::from_session(&session);
+                let owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
                 seen_relation_roles.extend(owned.relations.iter().map(|row| row.role as u8));
                 seen_object_groups.extend(owned.objects.iter().map(|row| row.group as u8));
                 seen_engine_stages.insert(owned.globals.engine.current_stage);
@@ -10632,7 +10680,7 @@ mod tests {
                 let FastActorResponseV1::Decision(expected) = session.current_response() else {
                     break;
                 };
-                let owned = OwnedScoringDecisionV2::from_session(&session);
+                let owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
                 let (reference, reference_json) = encode_full_decision_reference_v2(owned.view())
                     .unwrap_or_else(|error| {
                         panic!("reference episode {episode_id} step {step}: {error:?}")
@@ -10873,7 +10921,7 @@ mod tests {
             }
             let transformed_observation: ObservationV5 =
                 serde_json::from_value(fixture.observation.clone()).unwrap();
-            let mut owned = OwnedScoringDecisionV2::from_session(&session);
+            let mut owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
             apply_owned_fixture_transform_v2(
                 &mut owned,
                 &fixture.fixture_transform,

@@ -880,11 +880,7 @@ impl PreparedBatchV1 {
                 .objects
                 .try_get(change.object)
                 .ok_or("graveyard batch member does not exist")?;
-            if live.zone == Zone::Graveyard
-                || live.v4.is_token
-                || live.spell_copy_origin.is_some()
-                || crate::card_def::CARD_DEFS[usize::from(live.card_def)].is_token
-            {
+            if live.zone == Zone::Graveyard || !live.is_physical_card() {
                 continue;
             }
             let binding = EffectObjectBinding {

@@ -520,9 +520,11 @@ pub(crate) fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
                 && !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
         })
         .collect::<Vec<_>>();
+    let Ok(destroyed) = crate::effect::without_regenerated_v1(state, destroyed) else {
+        return;
+    };
     let events = destroyed
         .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
         .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
         .collect::<Vec<_>>();
     if !events.is_empty() {
@@ -1049,8 +1051,8 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P1aOpV1::FireV1 => fire_damage(ctx, state),
         P1aOpV1::IceV1 => {
-            if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AnyPermanent) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
+            if tap_ice_target(ctx, state).is_err() {
+                return;
             }
             crate::effect::execute(
                 &EffectOp::DrawCards {
@@ -1075,7 +1077,10 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let before = state.engine.event_history.len();
-            event::propose_and_commit(state, event::damage_from_exec_ctx_v1(ctx, target, 3));
+            let damage = event::damage_from_exec_ctx_v1(ctx, target, 3);
+            if event::try_propose_and_commit(state, damage).is_err() {
+                return;
+            }
             if let Target::Object(creature) = target {
                 let dealt = state.engine.event_history.iter().skip(before).any(|event| {
                     matches!(
@@ -1205,7 +1210,11 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(contract) = ctx.ability_source_contract else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             let live = state.objects.get(source);
             if live.zone != Zone::Exile || live.v4.is_token {
                 return;
@@ -1456,6 +1465,13 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | P1aOpV1::SylvanLibraryV1
         | P1aOpV1::SylvanDrawV1 => halt(state, ctx.source),
     }
+}
+
+fn tap_ice_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AnyPermanent) {
+        event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
+    }
+    Ok(())
 }
 
 /// Fire's divided damage: each target still legal on resolution is dealt
@@ -1787,7 +1803,7 @@ pub(crate) fn drive(
                 })
                 .collect::<Vec<_>>();
             if !goblins.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     goblins
                         .iter()
@@ -1796,7 +1812,8 @@ pub(crate) fn drive(
                             ProposedEvent::zone_change_preserving_known_identity(card, Zone::Hand)
                         })
                         .collect(),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             let rest = top
                 .into_iter()
@@ -1892,10 +1909,8 @@ pub(crate) fn drive(
         // Draws as frames, so each can be dredged; frames run last pushed
         // first, so a later instruction is pushed before the draw.
         P1aOpV1::IceV1 => {
-            let ctx = continuation.ctx.clone();
-            if let Some(object) = legal_object_target(&ctx, state, 0, TargetSpec::AnyPermanent) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
-            }
+            tap_ice_target(&continuation.ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             push_draw_then_lose(continuation, 1, 0, path);
             Ok(false)
         }

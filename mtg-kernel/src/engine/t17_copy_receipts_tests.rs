@@ -234,6 +234,96 @@ fn oath_metamorph_prepared_receipt_stops_before_milling_revealed_prefix() {
     );
 }
 
+/// An aborted Lurrus recast records the Aura's return before collecting
+/// triggers and checking state-based actions, then resets priority.
+#[test]
+fn animate_dead_abort_receipt_stops_before_priority_reset() {
+    use crate::step_bound_v1::{
+        late_charges_v1, late_writes_v1, receipt_tests_v1::start_at, steps_since_decision_v1,
+        STEP_BOUND_V1,
+    };
+
+    let mut state = world();
+    let p = PlayerId::P0;
+    let black = crate::mana::ManaColor::B.pool_index();
+    let generic = crate::mana::ManaColor::C.pool_index();
+    put(&mut state, p, "Lurrus of the Dream-Den", Zone::Battlefield);
+    let animate = put(&mut state, p, "Animate Dead", Zone::Hand);
+    let corpse = put(&mut state, p, "Llanowar Elves", Zone::Graveyard);
+    let announce = |state: &mut GameState| {
+        state.players[0].mana_pool[black] = 1;
+        state.players[0].mana_pool[generic] = 1;
+        issue_and_step_for_test(state, Action::CastSpell(animate)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(corpse))).unwrap();
+    };
+    let resolve = |state: &mut GameState| {
+        for _ in 0..2 {
+            issue_and_step_for_test(state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass { .. }
+        ));
+    };
+    announce(&mut state);
+    resolve(&mut state);
+    resolve(&mut state);
+    assert_eq!(state.objects.get(corpse).zone, Zone::Battlefield);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    resolve(&mut state);
+    assert_eq!(state.objects.get(corpse).zone, Zone::Graveyard);
+
+    announce(&mut state);
+    state.players[0].mana_pool[black] = 0;
+    state.engine.priority_passes = [true, false];
+    let abort = |state: &mut GameState| finalize_cast(state, Vec::new()).unwrap();
+    let receipt = |event: &CommittedEvent| {
+        matches!(event, CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+            if restored.object == animate && restored.expected_zone == Zone::Graveyard)
+    };
+    let ((receipt_fit, ()), (crossed, ())) = around_receipt(
+        &state,
+        |state| {
+            late_charges_v1::take();
+            late_writes_v1::take();
+            abort(state);
+            assert!(late_charges_v1::take().is_empty());
+            assert!(late_writes_v1::take().is_empty());
+        },
+        receipt,
+    );
+    // If the receipt fits exactly, the following SBA sweep crosses instead.
+    // Neither crossing grants priority.
+    for stopped in [&crossed, &receipt_fit] {
+        assert_eq!(steps_since_decision_v1(stopped), STEP_BOUND_V1 + 1);
+        assert_eq!(
+            stopped.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, animate))
+        );
+        assert!(stopped.engine.event_history.last().is_some_and(receipt));
+        assert_eq!(stopped.objects.get(animate).zone, Zone::Graveyard);
+        assert_eq!(stopped.engine.priority_passes, [true, false]);
+        assert_eq!(stopped.engine.priority_round, state.engine.priority_round);
+    }
+
+    // Budget the entire abort, including the checkpoint after the receipt.
+    let mut pilot = state.clone();
+    start_at(&mut pilot, 0);
+    abort(&mut pilot);
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - steps_since_decision_v1(&pilot));
+    abort(&mut fit);
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+    assert!(fit.engine.event_history.last().is_some_and(receipt));
+    assert_eq!(fit.objects.get(animate).zone, Zone::Graveyard);
+    assert_eq!(fit.engine.priority_passes, [false, false]);
+    assert_eq!(fit.engine.priority_round, state.engine.priority_round + 1);
+}
+
 /// A1 row A49 (Animate Dead): its entry trigger's publication commits the
 /// copy-entry receipt in the trigger publication tail. Made the crossing
 /// (step 65,537), placement stops at Animate Dead's source; at step 65,536

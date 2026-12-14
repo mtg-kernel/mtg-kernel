@@ -48,6 +48,10 @@ pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64
 /// Dress Down (Aura override, Standard creature removal, or Oko Elk).
 #[cfg_attr(not(feature = "standard-magezero-fixtures"), allow(dead_code))]
 pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: ObjectId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w07_v1::removal_timestamp(state, host).is_some() {
+        return true;
+    }
     creature_override(state, host)
         .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
         || crate::standard_creatures_v1::removal_timestamp(state, host).is_some()
@@ -93,7 +97,7 @@ fn removal_timestamp_with(
     host: ObjectId,
     land_type_setters: bool,
 ) -> Option<u64> {
-    creature_override(state, host)
+    let removals = creature_override(state, host)
         .filter(|(characteristics, _)| characteristics.loses_abilities)
         .map(|(_, timestamp)| timestamp)
         .into_iter()
@@ -136,7 +140,10 @@ fn removal_timestamp_with(
         } else {
             None
         })
-        .max()
+        .max();
+    #[cfg(feature = "popular-202612-fixtures")]
+    let removals = removals.max(crate::popular_w07_v1::removal_timestamp(state, host));
+    removals
 }
 
 /// Moon uses the same exact two-way incarnation link as other Auras. Do not

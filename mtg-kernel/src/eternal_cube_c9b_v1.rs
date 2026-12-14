@@ -1265,6 +1265,8 @@ pub(crate) fn begin_graveyard_land_play(
         || crate::eternal_vintage_e7b_v1::statics::extra_land_candidates(state, player)
             .contains(&card)
         || crate::eternal_cube_c5b_v1::extra_land_candidates(state, player).contains(&card);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let other_covers = other_covers || crate::popular_w07_v1::granted_land(state, player, card);
     if other_covers {
         return None;
     }

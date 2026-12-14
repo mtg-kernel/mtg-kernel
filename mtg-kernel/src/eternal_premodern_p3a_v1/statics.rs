@@ -101,12 +101,17 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
 /// casting `definition` as `method`'s form: {2} for each Chill whose ability
 /// applies, when that form is red. It joins the spell's other increases, so
 /// it also applies to a spell cast without paying its mana cost.
-pub(crate) fn chill_tax(state: &GameState, definition: &CardDef, method: CastMethodV4) -> u32 {
+pub(crate) fn chill_tax(
+    state: &GameState,
+    definition: &CardDef,
+    method: CastMethodV4,
+    mode: u8,
+) -> u32 {
     let mut chills = active_with_id(state, static_ids().chill, CHILL, None).peekable();
     if chills.peek().is_none() {
         return 0;
     }
-    let colors = form_colors(state, definition, method);
+    let colors = form_colors(state, definition, method, mode);
     if colors == 0 {
         return 0;
     }
@@ -122,7 +127,12 @@ pub(crate) fn chill_tax(state: &GameState, definition: &CardDef, method: CastMet
 /// The colors of the spell `definition` becomes when cast as `method`'s form
 /// (601.2a): a split half's or an Adventure's own cost's, none face down
 /// (disguise and morph), with the applicable layer 5 effects.
-pub(crate) fn form_colors(state: &GameState, definition: &CardDef, method: CastMethodV4) -> u8 {
+pub(crate) fn form_colors(
+    state: &GameState,
+    definition: &CardDef,
+    method: CastMethodV4,
+    _mode: u8,
+) -> u8 {
     if let Some(lattice) = crate::eternal_sideboard_s1f_v1::lattice_timestamp(state) {
         return crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, Some(lattice));
     }
@@ -150,6 +160,12 @@ pub(crate) fn form_colors(state: &GameState, definition: &CardDef, method: CastM
         cost_colors(definition.cost)
     } else {
         crate::card_def::mana_colors_mask(definition.colors)
+    };
+    #[cfg(feature = "popular-202612-fixtures")]
+    let own = if crate::popular_w04_v1::has_fuse(definition) {
+        crate::popular_w04_v1::mode_colors(_mode)
+    } else {
+        own
     };
     own | crate::eternal_legacy_e9a_v1::statics::painter_mask(state)
 }

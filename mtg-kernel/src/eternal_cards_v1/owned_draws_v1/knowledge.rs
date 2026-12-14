@@ -8,6 +8,7 @@ use crate::effect::{EffectContinuation, EffectFrame, EffectOp};
 use crate::event::{self, CommittedEvent};
 use crate::ids::StackItemId;
 use crate::state::{GameState, StackItem, StackItemKind, StackSourceContractV4, Zone};
+use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -85,11 +86,11 @@ fn digest(item: &StackItem) -> Option<[u8; 32]> {
     Some(Sha256::digest(serde_json::to_vec(item).ok()?).into())
 }
 /// This hook runs only after the native cast has paid and published its final row.
-pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<(), String> {
+pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<(), StopV1> {
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
-    crate::step_bound_v1::crossed_native_v1(state)?;
+    crate::step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Knowledge cast dispatch");
     let live = state
@@ -104,14 +105,14 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
         return Err("Knowledge cast changed its physical source".into());
     }
     let stack_sha256 = digest(live).ok_or("Knowledge cast could not bind its paid row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Paid {
+        DrawJournal::KnowledgeV1(JournalV1::Paid {
             item,
             source,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 
@@ -186,7 +187,9 @@ fn binding(
 }
 
 /// Rebinds the originally paid row after native spell control changes.
-pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), String> {
+pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), StopV1> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Knowledge rebind dispatch");
     let Some(original) = source(before) else {
         return Ok(());
     };
@@ -214,16 +217,16 @@ pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result
         return Err("Knowledge control change changed more than the controller".into());
     }
     let stack_sha256 = digest(live).ok_or("Knowledge control change could not bind its row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Rebound {
+        DrawJournal::KnowledgeV1(JournalV1::Rebound {
             paid_at,
             previous_at,
             item,
             source: next,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 

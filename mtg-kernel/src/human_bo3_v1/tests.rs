@@ -896,6 +896,44 @@ fn human_current_binding_remains_valid_for_direct_supported_mana_choice() {
     );
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn tablet_human_labels_select_the_matching_red_ability() {
+    use crate::mana::ManaColor;
+    use crate::popular_w07_v1::TABLET;
+
+    let mut state = basic_state(PlayerId::P0, false, false);
+    put(&mut state, PlayerId::P0, TABLET, Zone::Battlefield);
+    for (label, red, restricted) in [("add 1 {R}", 1, 0), ("add {R}{R}", 0, 2)] {
+        let mut session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        let mut adapter = HumanDecisionProjectorV1::new(PlayerSeatV1::P0);
+        let prompt = adapter
+            .project_current(&session, decision(&session))
+            .unwrap();
+        let choice = prompt
+            .actions
+            .iter()
+            .find(|action| action.label.contains(TABLET) && action.label.contains(label))
+            .unwrap();
+        assert_eq!(
+            choice.label.contains("only to cast an instant or sorcery"),
+            restricted == 2
+        );
+        adapter
+            .submit(
+                &mut session,
+                HumanActionRequestV1 {
+                    prompt_seq: prompt.prompt_seq,
+                    action_index: choice.action_index,
+                },
+            )
+            .unwrap();
+        let seat = &session.game_state().players[0];
+        assert_eq!(seat.mana_pool[ManaColor::R.pool_index()], red);
+        assert_eq!(seat.restricted_mana_pool.0.len(), restricted);
+    }
+}
+
 #[test]
 fn human_equipment_synthetic_timestamps_do_not_reveal_allocation_order() {
     fn state(reverse: bool) -> GameState {

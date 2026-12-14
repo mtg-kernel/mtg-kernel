@@ -1131,14 +1131,20 @@ pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             crate::engine::attempt_untap(state, creature);
-            crate::effect::execute(
+            // An untap can cross the bound even when it succeeds. The
+            // keyword grant checks that charge before changing the creature.
+            if crate::effect::try_execute_v1(
                 &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                     object: ObjectRef::Target(0),
                     keyword: Keywords(Keywords::REACH.0 | Keywords::HEXPROOF.0),
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.objects.get(creature).zone != Zone::Battlefield {
                 return;
             }
@@ -1570,6 +1576,10 @@ pub(crate) fn drive(
         }
         E9aOpV1::GreenSunsZenithV1 => {
             note_zenith(state, continuation.ctx.source);
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                return Ok(false);
+            }
             let maximum = continuation.ctx.x_value;
             let cards = state.players[controller.index()]
                 .library
@@ -1921,10 +1931,11 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
                 casts.push(link);
             }
         }
-        if !item.is_copy
-            && item.v4.cast_method == Some(CastMethodV4::Escape)
-            && name == Some(OX_OF_AGONAS)
-        {
+        let counter_on_escape = name == Some(OX_OF_AGONAS);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let counter_on_escape =
+            counter_on_escape || crate::popular_w01_v1::escapes_with_counter(name);
+        if !item.is_copy && item.v4.cast_method == Some(CastMethodV4::Escape) && counter_on_escape {
             let link = live_link(state, spell);
             let casts = &mut e9a_state(state).escape_casts;
             if !casts.contains(&link) {

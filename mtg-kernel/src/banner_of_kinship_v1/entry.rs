@@ -132,7 +132,7 @@ pub(crate) fn choice(
         }
         _ => return Ok(None),
     };
-    let mut counts = vec![0i32; CreatureTypeV60::ALL.len()];
+    let mut counts = vec![0i32; CreatureTypeV60::ENGINE_CHOICES.len()];
     for (id, live) in state.objects.iter() {
         if owns_courtyard(card_def)
             || live.zone != Zone::Battlefield
@@ -140,7 +140,7 @@ pub(crate) fn choice(
         {
             continue;
         }
-        for chosen in CreatureTypeV60::ALL {
+        for chosen in CreatureTypeV60::ENGINE_CHOICES {
             if creature_types_v60::matches_effective_creature(state, id, *chosen)
                 .map_err(|e| format!("Kinship pre-entry type: {e:?}"))?
             {
@@ -165,7 +165,7 @@ pub(crate) fn choice(
 }
 
 pub(crate) fn amount(choice: &ChoiceV1, chosen: CreatureTypeV60) -> Result<i32, String> {
-    if choice.counts.len() != CreatureTypeV60::ALL.len()
+    if choice.counts.len() != CreatureTypeV60::ENGINE_CHOICES.len()
         || choice.counts.iter().any(|n| *n < 0)
         || choice.replacement.controller != choice.controller
     {
@@ -443,7 +443,7 @@ pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {
                 if *operation as usize >= at
                     || !matches!(journal(state, *operation), Some(JournalV1::Started { .. }))
                     || !owns_entry_definition(choice.card_def)
-                    || choice.counts.len() != CreatureTypeV60::ALL.len()
+                    || choice.counts.len() != CreatureTypeV60::ENGINE_CHOICES.len()
                     || choice.counts.iter().any(|n| *n < 0)
                     || choice.replacement.controller != choice.controller
                 {

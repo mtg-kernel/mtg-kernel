@@ -80,6 +80,10 @@ pub fn surgical_search_look_v1(
     state: &GameState,
     viewer: PlayerId,
 ) -> Result<Option<SurgicalSearchLookV1>, String> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(look) = crate::popular_w04_v1::vendetta_look(state, viewer)? {
+        return Ok(Some(look));
+    }
     search_look(state, viewer, ExtractionV1::Surgical)
 }
 
@@ -120,10 +124,18 @@ fn search_look(
         result.sort_unstable();
         result
     };
+    let library = seat.library.as_slice();
+    #[cfg(feature = "popular-202612-fixtures")]
+    let library =
+        if crate::popular_w09_v1::self_search_blocked(state, pending.ctx.controller, owner) {
+            &[]
+        } else {
+            library
+        };
     Ok(Some(SurgicalSearchLookV1 {
         owner: owner.into(),
         hand_printings: printings(&seat.hand),
-        library_printings: printings(&seat.library),
+        library_printings: printings(library),
     }))
 }
 
@@ -163,6 +175,12 @@ fn search(state: &GameState, ctx: &ExecCtx) -> Result<Option<SearchV1>, String> 
         (Zone::Hand, &seat.hand),
         (Zone::Library, &seat.library),
     ] {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if zone == Zone::Library
+            && crate::popular_w09_v1::self_search_blocked(state, ctx.controller, owner)
+        {
+            continue;
+        }
         for &object in cards {
             let card = state
                 .objects
@@ -250,6 +268,10 @@ pub(crate) fn validate_continuation(
     state: &GameState,
     pending: &EffectContinuation,
 ) -> Result<(), String> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::validate_vendetta_search(state, pending)? {
+        return Ok(());
+    }
     let item = &pending.resolving_item;
     let extraction = item
         .v4
@@ -332,7 +354,9 @@ pub(crate) fn finish(
     let shuffle = state
         .preflight_library_shuffle(owner)
         .map_err(|e| e.to_string())?;
-    event::propose_and_commit_batch(
+    // A crossing in the exile batch ends the search before its shuffle and
+    // before any self-search record.
+    event::try_propose_and_commit_batch(
         state,
         original
             .bindings
@@ -340,11 +364,16 @@ pub(crate) fn finish(
             .filter(|card| extraction.mandatory(card) || picked.contains(card))
             .map(|card| ProposedEvent::zone_change(card.object, Zone::Exile))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     state
         .commit_library_shuffle(owner, shuffle)
         .map_err(|e| e.to_string())?;
     if owner == choice.player {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w09_v1::self_search_blocked(state, choice.player, owner) {
+            return Ok(false);
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c8c_v1::note_library_searched(state, owner);
     }

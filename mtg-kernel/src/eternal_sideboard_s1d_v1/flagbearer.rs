@@ -178,7 +178,17 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
     use StandardTargetV1 as S;
     use TargetShape::*;
     match filter {
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW06V1(filter) => {
+            if filter.stack_only() {
+                NoPermanentSlot
+            } else {
+                IndependentSlots
+            }
+        }
         S::S1dV1(filter) => match filter {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => if filter.on_stack() { NoPermanentSlot } else { Single },
             S1dTargetV1::CreaturePowerAtMostV1(_)
             | S1dTargetV1::CreatureWithFlyingV1
             | S1dTargetV1::NonFaerieSpellV1
@@ -277,6 +287,8 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
         | S::OpponentThenUpToOneTheirCreatureV1
         | S::ControlledCreatureThenUpToOneOpponentCreatureV1
         | S::ControlledArtifactThenAnotherControlledArtifactOrCreatureV1 => DependentSlots,
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::PopularW07V1(_) => NoPermanentSlot,
         S::CreatureThenGraveyardCardsV1 => LeadingPermanentSlot,
         S::PlayerThenPlayerV1
         | S::PlayerThenGraveyardCardsV1
@@ -284,6 +296,8 @@ fn standard_shape(filter: StandardTargetV1) -> TargetShape {
         | S::AnyNumberOfSpellsV1
         | S::PlayerThenUpToThreeOfTheirGraveyardCardsV1
         | S::PlayerThenUpToTwoOfTheirGraveyardCardsV1 => NoPermanentSlot,
+        #[cfg(feature = "popular-202612-fixtures")]
+        S::OpponentNonbasicLandV1 | S::ArtifactCreatureV1 => Single,
         S::OpponentNonlandPermanentManaValueAtMost(_)
         | S::OpponentNonlandPermanent
         | S::OpponentArtifactOrCreature

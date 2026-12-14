@@ -46,16 +46,20 @@ for line in sys.stdin:
             raise RuntimeError("schema-4 request required")
     if mode == "earlier-with-mulligans":
         reply["mulligan_rules"] = "london_v1"
-    if mode.startswith("shroud"):
-        reply["schema_version"] = 5
+    if mode.startswith(("shroud", "handoff")):
+        reply["schema_version"] = 7 if mode.startswith("handoff") else 5
         reply["priority_mode"] = "engine_windows_v1"
         reply["combat_rules"] = "foundations_v1"
         reply["mulligan_rules"] = "london_v1"
         reply["observation_rules"] = "wrong" if mode == "shroud-wrong" else "public_shroud_v1"
-        if mode == "shroud-missing":
+        if mode in ("shroud-missing", "handoff-no-shroud"):
             reply.pop("observation_rules")
-        if request["schema_version"] != 5:
-            raise RuntimeError("schema-5 request required")
+        if mode.startswith("handoff") and mode != "handoff-no-rows":
+            reply["effect_rows"] = "wrong" if mode == "handoff-wrong-rows" else "canonical_v1"
+        if request["schema_version"] != reply["schema_version"]:
+            raise RuntimeError("wrong requested schema")
+        if mode == "handoff-old-version":
+            reply["schema_version"] = 6
     if mode == "london-with-observation-rules":
         reply["observation_rules"] = "public_shroud_v1"
     if request["request_type"] == "reset":
@@ -176,6 +180,20 @@ class LimitedClientTest(unittest.TestCase):
                 options = {"public_shroud": True} if enabled else {"london_mulligans": True}
                 with LimitedClientV1(self.command(mode), **options) as client:
                     with self.assertRaises(LimitedSessionError):
+                        client.reset(self.decks)
+                    self.assertTrue(client.closed)
+
+    def test_london_handoff_requires_schema_seven_and_canonical_rows(self) -> None:
+        result = smoke(self.command("handoff"), self.decks, london_handoff=True)
+        self.assertEqual(result["schema"], "kernel_limited_smoke/v7")
+        self.assertEqual(result["terminal"]["terminal_classification"], "natural")
+        for mode, message in (("handoff-old-version", "protocol identity"),
+                              ("handoff-no-shroud", "observation rules"),
+                              ("handoff-no-rows", "effect rows"),
+                              ("handoff-wrong-rows", "effect rows")):
+            with self.subTest(mode=mode):
+                with LimitedClientV1(self.command(mode), london_handoff=True) as client:
+                    with self.assertRaisesRegex(LimitedSessionError, message):
                         client.reset(self.decks)
                     self.assertTrue(client.closed)
 

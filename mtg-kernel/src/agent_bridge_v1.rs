@@ -1836,7 +1836,7 @@ fn private_v2_support(game: &SpellbenchBridgeGameV1) -> Value {
         if let ActionSemanticV1::ActivateManaAbility {
             actor: owner,
             source,
-            mana_choice: Some(choice),
+            mana_choice,
             ..
         } = &action.semantic
         {
@@ -1844,9 +1844,20 @@ fn private_v2_support(game: &SpellbenchBridgeGameV1) -> Value {
                 support["projection_error"] = json!("foreign mana ability row");
                 continue;
             }
-            let object = state.objects.get(crate::ids::ObjectId(source.arena_id));
-            let definition = &crate::card_def::CARD_DEFS[object.card_def as usize];
-            match definition.mana_ability_index(*choice, object.v4.chosen_color) {
+            let id = crate::ids::ObjectId(source.arena_id);
+            let object = state.objects.get(id);
+            let index = match mana_choice {
+                // Tablet's bare tap adds one red. The explicit red choice
+                // selects its second ability, even though the color is the same.
+                #[cfg(feature = "popular-202612-fixtures")]
+                None | Some(ManaColor::R) if crate::popular_w07_v1::tablet(state, id) => {
+                    Some(u16::from(mana_choice.is_some()))
+                }
+                Some(choice) => CARD_DEFS[object.card_def as usize]
+                    .mana_ability_index(*choice, object.v4.chosen_color),
+                None => continue,
+            };
+            match index {
                 Some(index) => {
                     mana_indices.insert(action.selected_index.to_string(), json!(index));
                 }
@@ -2755,6 +2766,80 @@ mod tests {
         assert_eq!(fnv1a64_utf8_v1(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64_utf8_v1("g-0001"), 0xdfeb_5eb2_d13b_a7ae);
         assert_eq!(spellbench_episode_id_v1("g-0001"), 0xdfeb_5eb2_d13b_a7ae);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_bridge_indices_match_the_ability_used_for_each_red_tap() {
+        use crate::card_def::card_id_by_name;
+        use crate::ids::PlayerId;
+        use crate::state::{AbilityKindV4, GameState, Step};
+        use crate::surface_v2::PriorityModeV1;
+
+        const TABLET: &str = "Tablet of Discovery";
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut board = GameState::new_from_libraries(
+            &[card_id_by_name(TABLET).unwrap(), mountain, mountain],
+            &[mountain; 3],
+            |id| CARD_DEFS[id as usize].object_name.into(),
+            1186,
+        );
+        board.step = Step::Main1;
+        let tablet = board.draw_card(PlayerId::P0).unwrap();
+        assert!(board.move_hand_to_battlefield(PlayerId::P0, tablet));
+        let land = board.draw_card(PlayerId::P0).unwrap();
+        assert!(board.move_hand_to_battlefield(PlayerId::P0, land));
+
+        for (choice, expected) in [(Value::Null, 0_u16), (json!("R"), 1)] {
+            let mut server = test_server();
+            server.options.private_v2_support = true;
+            let reset = parse_line(&server.handle_line(&reset_line("reset", "tablet", 7)));
+            assert_eq!(reset["response_type"], "decision");
+            let game = server.game.as_mut().unwrap();
+            game.session
+                .install_fixture_state_preserving_limits_for_test(
+                    board.clone(),
+                    PriorityModeV1::EngineWindowsV1,
+                );
+            game.history_cursor = (0, 0, 0);
+            let response = game.session.current_response();
+            let support = private_v2_support_with_history(game);
+            let WireResponseV1::Decision(menu) = server.session_response_to_wire(
+                "menu",
+                "tablet",
+                response,
+                (0, 0),
+                None,
+                Some(support),
+            ) else {
+                panic!("expected a mana menu");
+            };
+            let support = &menu["extensions"]["x_kernel_v2_support"];
+            assert!(support.get("projection_error").is_none());
+            let indices = support["mana_ability_indices"].as_object().unwrap();
+            assert_eq!(indices.len(), 3);
+            let rows = menu["candidates"].as_array().unwrap();
+            let row = |name: &str, color: &Value| {
+                rows.iter()
+                    .position(|candidate| {
+                        let action = &candidate["semantic"];
+                        action["kind"] == "activate_mana_ability"
+                            && action["source"]["card_name"] == name
+                            && action.get("mana_choice") == Some(color)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(indices[&row("Mountain", &json!("R")).to_string()], 0);
+            let selected = row(TABLET, &choice);
+            assert_eq!(indices[&selected.to_string()], expected);
+            let next = parse_line(&server.handle_line(&step_line_for("tap", &menu, selected)));
+            assert_eq!(next["response_type"], "decision");
+            let state = server.game.as_ref().unwrap().session.game_state();
+            let uses = &state.objects.get(tablet).v4.ability_uses_this_turn;
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].ability_kind, AbilityKindV4::Mana);
+            assert_eq!(uses[0].ability_index, expected);
+        }
     }
 
     #[test]

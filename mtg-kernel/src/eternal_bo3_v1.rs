@@ -865,8 +865,10 @@ fn resolve_rows(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, EternalBo3ErrorV
                 name: row.name.clone(),
             });
         }
-        let id = card_id_by_name(&row.name).ok_or_else(|| EternalBo3ErrorV1::UnknownCard {
-            name: row.name.clone(),
+        let id = crate::card_def::imported_deck_card_id(&row.name).ok_or_else(|| {
+            EternalBo3ErrorV1::UnknownCard {
+                name: row.name.clone(),
+            }
         })?;
         ids.extend(std::iter::repeat_n(id, row.count as usize));
     }

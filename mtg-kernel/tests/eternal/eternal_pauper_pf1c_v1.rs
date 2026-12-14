@@ -6538,3 +6538,150 @@ fn ordinary_convoke_from_the_graveyard_uses_bilbo_and_trinisphere_totals() {
         assert_eq!(zone(&state, soul), Zone::Battlefield);
     }
 }
+
+/// Pay the top card's printed cost with one tap and the remaining mana.
+/// The first priority decision after payment used to halt on this route.
+fn library_cast_with_one_tap(
+    state: &mut GameState,
+    spell: ObjectId,
+    grant: ObjectId,
+    tapper: ObjectId,
+    total: u16,
+) {
+    use mtg_kernel::state::{CastMethodV4, SpellCastRouteV4};
+
+    assert_eq!(state.players[0].library.first(), Some(&spell));
+    let generation = state.objects.get(spell).zone_change_count;
+    let life_before = life(state, P0);
+    let Decision::ChooseEffectTargets {
+        source,
+        min_targets,
+        max_targets,
+        can_finish,
+        legal_targets,
+        ..
+    } = ordinary_convoke_cast(state, spell)
+    else {
+        unreachable!()
+    };
+    assert_eq!(source, spell);
+    assert_eq!((min_targets, max_targets), (1, total));
+    assert!(!can_finish);
+    assert!(legal_targets.contains(&Target::Object(tapper)));
+    tap_menu_action(state, Action::ChooseEffectTarget(Target::Object(tapper)));
+    assert!(!state.objects.get(tapper).tapped);
+    tap_menu_action(state, Action::FinishEffectSelection);
+
+    let priority = next(state);
+    assert!(matches!(
+        priority,
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert!(state.engine.pending_cast.is_none());
+    assert!(state.objects.get(tapper).tapped);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+    assert_eq!(life(state, P0), life_before);
+    assert_eq!(zone(state, spell), Zone::Stack);
+    assert!(!state.players[0].library.contains(&spell));
+    assert_eq!(state.stack.len(), 1);
+    let item = &state.stack[0];
+    assert_eq!(item.source, spell);
+    assert_eq!(item.v4.cast_method, Some(CastMethodV4::Alternative));
+    let contract = item.v4.source_contract.unwrap();
+    assert_eq!(contract.cast_method, CastMethodV4::Alternative);
+    let origin = contract.spell_cast_origin.unwrap();
+    assert_eq!(origin.origin_zone, Zone::Library);
+    assert_eq!(origin.origin_zone_change_count, generation);
+    assert_eq!(origin.finalized_method, Some(CastMethodV4::Alternative));
+    assert_eq!(
+        origin.route,
+        SpellCastRouteV4::LibraryPermissionV1 {
+            holder: P0,
+            permission_zone_change_count: generation,
+        }
+    );
+
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut restored), priority);
+    assert_eq!(restored.stack, state.stack);
+    assert_eq!(
+        public_observation(&restored).unwrap(),
+        public_observation(state).unwrap()
+    );
+    // A completed cast retains its original permission if the permanent
+    // leaves. A missing or mismatched announcement must still fail.
+    let mut departed = state.clone();
+    mtg_kernel::event::propose_and_commit(
+        &mut departed,
+        mtg_kernel::event::ProposedEvent::zone_change(grant, Zone::Graveyard),
+    );
+    let mut departed: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&departed).unwrap()).unwrap();
+    for change in 0..3 {
+        let mut invalid = departed.clone();
+        let casts = &mut invalid.eternal_v1.as_mut().unwrap().e5a.library_casts;
+        let index = casts
+            .iter()
+            .position(|cast| cast.card.object == spell)
+            .unwrap();
+        match change {
+            0 => {
+                casts.remove(index);
+            }
+            1 => casts[index].card.zone_change_count += 1,
+            _ => casts[index].holder = P1,
+        }
+        assert!(matches!(
+            engine::advance_until_decision(&mut invalid),
+            Decision::Halted { .. }
+        ));
+    }
+    settled(&mut departed);
+    assert_eq!(zone(&departed, grant), Zone::Graveyard);
+    assert_eq!(zone(&departed, spell), Zone::Battlefield);
+    settled(state);
+    settled(&mut restored);
+    assert_eq!(zone(state, spell), Zone::Battlefield);
+    assert_eq!(*state, restored);
+}
+
+#[test]
+fn future_sight_convokes_martyrs_soul_from_the_library_and_restores_on_stack() {
+    let mut state = plains();
+    mtg_kernel::rl::enable_public_shroud_v1(&mut state);
+    let soul = put(&mut state, P0, "Martyr's Soul", Zone::Library);
+    let bilbo = put(
+        &mut state,
+        P0,
+        "Bilbo, Thief in the Night",
+        Zone::Battlefield,
+    );
+    let inspector = put(&mut state, P0, "Thraben Inspector", Zone::Battlefield);
+    let sight = put(&mut state, P0, "Future Sight", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U; 3], 2);
+    cast(&mut state, sight, &[]);
+    settled(&mut state);
+
+    // Bilbo reduces {2}{W} to {1}{W}. Only the Inspector needs to tap.
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    library_cast_with_one_tap(&mut state, soul, sight, inspector, 2);
+    assert!(!state.objects.get(bilbo).tapped);
+    assert_eq!(power_toughness(&state, soul), (5, 4), "no tapped lands");
+}
+
+#[test]
+fn mystic_forge_improvises_kappa_cannoneer_from_the_library_and_restores_on_stack() {
+    let mut state = plains();
+    mtg_kernel::rl::enable_public_shroud_v1(&mut state);
+    let kappa = put(&mut state, P0, "Kappa Cannoneer", Zone::Library);
+    let forge = put(&mut state, P0, "Mystic Forge", Zone::Hand);
+    pool(&mut state, P0, &[], 4);
+    cast(&mut state, forge, &[]);
+    settled(&mut state);
+
+    // The Forge itself is the only artifact available to pay the last {1}.
+    pool(&mut state, P0, &[ManaColor::U], 4);
+    library_cast_with_one_tap(&mut state, kappa, forge, forge, 6);
+    assert_eq!(power_toughness(&state, kappa), (5, 5), "its own entry");
+}
