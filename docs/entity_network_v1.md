@@ -43,7 +43,9 @@ optimizer.step()
 collector.refresh(model)  # publish only after the complete synchronous update
 ```
 
-This example uses the supervised search objective, mean legal visit KL plus value MSE, with no policy loss for a singleton. It does not reproduce the historical PPO run. Training drops shared leaf nodes with probability 0.05 by default and always keeps the decision marker. Save the complete model, Adam moments and step, RNG states and batch order for replay. Discard gradients on failure. Keep the same chunk boundaries for exact replay with dropout.
+This example uses the supervised search objective, mean legal visit KL plus value MSE, with no policy loss for a singleton. It does not reproduce the historical PPO run. Training drops shared leaf nodes with probability 0.05 by default and always keeps the decision marker. Save the complete model, Adam moments and step, RNG states and batch order for replay. Discard gradients on failure. Keep the same chunk boundaries for replay with dropout. The exact two-update check covers CPU only. CUDA reductions over shared neighbors can accumulate gradients in different orders. A GPU run needs its own deterministic execution check.
+
+Use one scorer per synchronous collector. A cache hit may reuse a row computed in a different-sized batch. Compare scores within the tolerances below. For a bitwise collection check, preserve call order, batch composition and starting cache state or disable caching with `cache_rows=0` in both runs.
 
 `Limits` bounds state count, nodes, edges and padded global attention pairs per head, including CLS. Both training and collection preflight every singleton. They preserve order when splitting. Gradients for all chunks share the original denominator. These limits bound input shapes, not device bytes. Account separately for weights, optimizer, frozen copy and local cache. Each refresh discards the previous cache, including when only the vocabulary changes. Global attention always reruns.
 

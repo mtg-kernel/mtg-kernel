@@ -39,6 +39,8 @@ def graph(**options):
 
 class GraphTests(unittest.TestCase):
     def test_xmage_v2_golden_names(self):
+        # Independently checked with Java 23 long arithmetic and UTF-8 byte
+        # packing per WillWroble/mage 9a2bcee5, StateEncoder.java:823-850.
         for name, expected in (("DecisionSource", 2010485505), ("CandidateChoice", 2129764260),
                                ("TriggerOrderOptionPile", 1349562452), ("TARGET@0", 1247051105),
                                ("StopChoosing", 2144963772), ("Lórien Revealed", 1452262886),
