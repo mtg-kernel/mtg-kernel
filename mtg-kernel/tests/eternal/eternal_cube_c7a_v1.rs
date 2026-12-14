@@ -1352,6 +1352,239 @@ fn inti_attack_reflexive_trigger_and_batched_discard_impulse_draw() {
     assert!(!playable_land(&mut cleanup, exiled_land));
 }
 
+// Teferi lets us cast Reanimate in response to Inti's discard trigger.
+// Check the actual copy choice and answer it after resuming the game.
+fn check_cleanup_copy_menu(
+    mut state: GameState,
+    reanimate: ObjectId,
+    metamorph: ObjectId,
+    forest: ObjectId,
+    seat: ObjectId,
+    forest_eligible: bool,
+) {
+    assert_eq!(state.step, Step::Cleanup);
+    pool(&mut state, P0, &[ManaColor::B], 0);
+    cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+    let choice = settle(&mut state).expect("Reanimate offers Metamorph a copy");
+    let Decision::ChooseEffectTargets {
+        source,
+        player: P0,
+        min_targets: 0,
+        max_targets: 1,
+        ref legal_targets,
+        ..
+    } = choice
+    else {
+        panic!("unexpected copy choice {choice:?}");
+    };
+    assert_eq!(source, metamorph);
+    assert!(legal_targets.contains(&Target::Object(seat)));
+    assert_eq!(
+        legal_targets.contains(&Target::Object(forest)),
+        forest_eligible
+    );
+    let mut resumed: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(next(&mut resumed), choice);
+    let model = if forest_eligible { forest } else { seat };
+    act(
+        &mut resumed,
+        Action::ChooseEffectTarget(Target::Object(model)),
+    );
+    settled(&mut resumed);
+    assert_eq!(zone(&resumed, metamorph), Zone::Battlefield);
+    assert_eq!(
+        resumed.objects.get(metamorph).card_def,
+        resumed.objects.get(model).card_def
+    );
+}
+
+fn check_land_grant_at_cleanup(granted: CardType) {
+    let mut state = plains();
+    let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+    let generation = state.objects.get(forest).zone_change_count;
+    let seat = put(&mut state, P0, "Seat of the Synod", Zone::Battlefield);
+    let inti = put(
+        &mut state,
+        P0,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    let teferi = put(&mut state, P0, "Teferi, Time Raveler", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, teferi, &[]);
+    settled(&mut state);
+    activate(&mut state, teferi, 0, &[]);
+    settled(&mut state);
+    assert_eq!(loyalty(&state, teferi), Some(5));
+
+    let (name, from) = match granted {
+        CardType::Artifact => ("Liquimetal Coating", Zone::Battlefield),
+        CardType::Creature => ("Life // Death", Zone::Hand),
+        _ => unreachable!(),
+    };
+    let first = put(&mut state, P0, name, from);
+    let second = put(&mut state, P0, name, from);
+    let apply = |s: &mut GameState, source| {
+        if granted == CardType::Artifact {
+            activate(s, source, 0, &[Target::Object(forest)]);
+            settled(s);
+        } else {
+            pool(s, P0, &[ManaColor::G], 0);
+            cast(s, source, &[]);
+            settle_first(s); // Life is the first half.
+            assert_eq!(zone(s, source), Zone::Graveyard);
+        }
+    };
+    let check_land = |s: &GameState, active: bool| {
+        assert_eq!(s.objects.get(forest).zone_change_count, generation);
+        assert!(engine::object_has_type(s, forest, CardType::Land));
+        assert!(engine::object_has_type(s, seat, CardType::Artifact));
+        assert_eq!(engine::object_has_type(s, forest, granted), active);
+        let base = (active && granted == CardType::Creature).then_some(1);
+        assert_eq!(engine::effective_base_power(s, forest), base);
+        assert_eq!(engine::effective_base_toughness(s, forest), base);
+    };
+    check_land(&state, false);
+    apply(&mut state, first);
+    let metamorph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Hand);
+    let reanimate = put(&mut state, P0, "Reanimate", Zone::Hand);
+    let recall = put(&mut state, P0, "Ancestral Recall", Zone::Hand);
+    while state.players[0].hand.len() < 8 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+
+    // The first cleanup discards Metamorph. A new grant and Recall during
+    // priority force another discard and expiration in the very same turn.
+    let turn = state.turn;
+    for repeat in [false, true] {
+        pass_until(&mut state, |s| s.engine.pending_discard.is_some());
+        let Decision::Discard {
+            player: P0,
+            count,
+            choices,
+        } = next(&mut state)
+        else {
+            panic!("expected cleanup discard");
+        };
+        assert_eq!((state.step, state.turn), (Step::Cleanup, turn));
+        check_land(&state, true);
+        let discard = if repeat {
+            choices
+                .into_iter()
+                .filter(|&card| state.objects.get(card).card_def == id("Plains"))
+                .take(count as usize)
+                .collect()
+        } else {
+            assert_eq!(count, 1);
+            assert!(choices.contains(&metamorph));
+            vec![metamorph]
+        };
+        act(&mut state, Action::Discard(discard));
+        priority(&mut state);
+        assert_eq!((state.step, state.turn), (Step::Cleanup, turn));
+        assert_eq!(state.priority_player, P0);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, inti);
+        check_land(&state, false);
+        check_cleanup_copy_menu(state.clone(), reanimate, metamorph, forest, seat, false);
+        if !repeat {
+            apply(&mut state, second);
+            check_land(&state, true);
+            check_cleanup_copy_menu(state.clone(), reanimate, metamorph, forest, seat, true);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+            assert!(state.players[0].hand.len() > 7);
+        }
+    }
+}
+
+#[test]
+fn liquimetal_coating_expires_after_discard_before_each_cleanup_copy_choice() {
+    check_land_grant_at_cleanup(CardType::Artifact);
+}
+
+#[test]
+fn life_expires_after_discard_before_each_cleanup_copy_choice() {
+    check_land_grant_at_cleanup(CardType::Creature);
+}
+
+// Ending a type grant can make an Aura fall off even without a discard.
+// Its trigger belongs to this cleanup, before the turn changes.
+fn check_aura_falls_in_cleanup(state: &mut GameState, forest: ObjectId, aura: ObjectId) {
+    cast(state, aura, &[Target::Object(forest)]);
+    settled(state);
+    assert!(state.objects.get(forest).attachments.contains(&aura));
+    assert!(state.players[0].hand.len() <= 7);
+    pass_until(state, |s| s.step == Step::Cleanup || s.active_player == P1);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    priority(state);
+    assert_eq!(zone(state, aura), Zone::Graveyard);
+    assert!(!state.objects.get(forest).attachments.contains(&aura));
+    assert!(!engine::object_has_type(state, forest, CardType::Creature));
+    assert!(!engine::object_has_type(state, forest, CardType::Artifact));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, aura);
+}
+
+#[test]
+fn coating_expiration_puts_zoetic_glyphs_trigger_in_cleanup_without_a_discard() {
+    let mut state = plains();
+    let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+    let coating = put(&mut state, P0, "Liquimetal Coating", Zone::Battlefield);
+    activate(&mut state, coating, 0, &[Target::Object(forest)]);
+    settled(&mut state);
+    let glyph = put(&mut state, P0, "Zoetic Glyph", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 2);
+    check_aura_falls_in_cleanup(&mut state, forest, glyph);
+}
+
+#[test]
+fn life_expiration_returns_rancor_as_card_eight_and_repeats_cleanup() {
+    let mut state = plains();
+    let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+    let coating = put(&mut state, P0, "Liquimetal Coating", Zone::Battlefield);
+    let inti = put(
+        &mut state,
+        P0,
+        "Inti, Seneschal of the Sun",
+        Zone::Battlefield,
+    );
+    let life = put(&mut state, P0, "Life // Death", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, life, &[]);
+    settle_first(&mut state);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    check_aura_falls_in_cleanup(&mut state, forest, rancor);
+    assert_eq!(state.players[0].hand.len(), 7);
+
+    // The new grant survives Rancor's return and the next discard.
+    activate(&mut state, coating, 0, &[Target::Object(forest)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, rancor), Zone::Hand);
+    assert_eq!(state.players[0].hand.len(), 8);
+    pass_until(&mut state, |s| {
+        s.engine.pending_discard.is_some() || s.active_player == P1
+    });
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert!(matches!(
+        next(&mut state),
+        Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
+    ));
+    assert!(engine::object_has_type(&state, forest, CardType::Artifact));
+    act(&mut state, Action::Discard(vec![rancor]));
+    priority(&mut state);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, inti);
+    assert!(!engine::object_has_type(&state, forest, CardType::Artifact));
+}
+
 // ---- Malcolm, Alluring Scoundrel -----------------------------------------------
 
 #[test]
