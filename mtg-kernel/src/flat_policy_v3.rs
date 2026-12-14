@@ -685,7 +685,7 @@ mod tests {
                 let mut state = ready_state_for(actor);
                 put(&mut state, actor, "Forest", Zone::Hand);
                 put(&mut state, owner, top, Zone::Library);
-                put(&mut state, owner, "Plains", Zone::Library);
+                put(&mut state, owner, "Swamp", Zone::Library);
                 state
             };
             let snapshot = |state: &GameState| {
