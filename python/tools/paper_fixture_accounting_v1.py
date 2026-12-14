@@ -150,8 +150,14 @@ def read(data, label=None):
         label = "ab"
     doc = json.loads(data)
     require(doc["schema"] == "mtg-kernel-native-fixture-receipt/v1", "wrong receipt schema")
+    run = doc["runs"][label]
+    # The driver hoists identical settings across runs into the common section.
+    policies = [section["policy"] for section in (run, doc.get("common", {})) if "policy" in section]
+    require(len(policies) == 1, "missing or conflicting run policy")
+    diagnostics = policies[0]["cache_diagnostics"]
+    require(type(diagnostics) is bool, "unknown cache diagnostics setting")
     return {"source_sha256": digest, "run": label, "population": "timed",
-            "cases": account(doc["runs"][label], historical)}
+            "cache_diagnostics": diagnostics, "cases": account(run, historical)}
 
 
 def main():

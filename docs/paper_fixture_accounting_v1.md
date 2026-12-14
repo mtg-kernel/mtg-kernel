@@ -17,7 +17,7 @@ python -I -B python/tools/paper_fixture_accounting_v1.py
 The input SHA-256 is
 `43535c4959dbdbbf9330239bbcfb4f72f304ddfe9cf51933ffabec162b9f579c`.
 Python 3.13.14 and 3.14.3 gave the same compact JSON, SHA-256
-`f2170335387a4a4eb5ab1557cf15e2663f48b91d4d39da178f7a447ca56f525b`
+`2d46e899f8b5d605c8f6d5f4039d1811bf6c2d78db6ecb33ab5ab43a37125023`
 before the line ending. Other platforms may round the last digit differently.
 
 Take arm A of run `ab`, binary SHA-256
@@ -83,7 +83,11 @@ cannot establish a sustainable production rate.
 
 For [#1230](https://github.com/mtg-kernel/mtg-kernel/issues/1230), use a
 verified two-update receipt from the [same-binary driver](../tools/native_fixture_bench/README.md#optional-flatv4-transport-diagnostic-1230).
-Use the run label given to its receipt command.
+Use the run label given to its receipt command. The historical timing run
+set `--no-cache-diagnostics`. Use that setting on both arms for a similar
+control. The JSON output reports `cache_diagnostics` even if the receipt
+stores the setting in the shared policy. When enabled, diagnostics add work
+to the timed path. Keep any such comparison separate.
 
 ```sh
 python -I -B python/tools/paper_fixture_accounting_v1.py --receipt path/to/receipt.json --run matched

@@ -36,7 +36,8 @@ def example():
     arms = {role: dict(letter=letter, name=letter, binary="test", sha256="b" * 64, env={},
                        fixture_flat_v4=mode)
             for role, letter, mode in (("baseline", "A", "direct"), ("candidate", "B", "json"))}
-    return dict(ok=True, binaries_unchanged=True, arms=arms, sample_columns=list(samples[0]),
+    return dict(ok=True, binaries_unchanged=True, policy={"cache_diagnostics": False},
+                arms=arms, sample_columns=list(samples[0]),
                 cases={"fresh": dict(parity_ok=True, failures=[], timed_samples={"A": 2, "B": 2})},
                 samples=[list(row.values()) for row in samples])
 
@@ -50,6 +51,7 @@ class AccountingTest(unittest.TestCase):
     def test_historical_uses_only_the_timed_control(self):
         data = phases.HISTORICAL.read_bytes()
         cases = phases.read(data)["cases"]
+        self.assertIs(phases.read(data)["cache_diagnostics"], False)
         self.assertEqual(set(cases), {"fresh", "warm", "pool2"})
         for name, total in (("fresh", 9.6274), ("warm", 10.08382), ("pool2", 12.24669)):
             self.assertEqual(set(cases[name]), {"historical_A"})
@@ -88,6 +90,24 @@ class AccountingTest(unittest.TestCase):
         self.assertNotIn("games_per_second", case["json"]["median_rates"])
         self.assertIn("learner_policy_substeps_per_second", case["json"]["median_rates"])
         self.assertEqual(case["direct"]["median_rates"]["games_per_second"], 0.2)
+
+    def test_diagnostics_cannot_silently_change_or_disappear(self):
+        run = example()
+        doc = {"schema": "mtg-kernel-native-fixture-receipt/v1", "runs": {"match": run}}
+        run["policy"]["cache_diagnostics"] = True
+        self.assertIs(phases.read(json.dumps(doc).encode(), "match")["cache_diagnostics"], True)
+        doc["common"] = {"policy": run.pop("policy")}
+        self.assertIs(phases.read(json.dumps(doc).encode(), "match")["cache_diagnostics"], True)
+        run["policy"] = {"cache_diagnostics": False}
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            phases.read(json.dumps(doc).encode(), "match")
+        del run["policy"]
+        doc["common"]["policy"]["cache_diagnostics"] = 0
+        with self.assertRaisesRegex(ValueError, "diagnostics"):
+            phases.read(json.dumps(doc).encode(), "match")
+        del doc["common"]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            phases.read(json.dumps(doc).encode(), "match")
 
     def test_refuse_mixed_samples_and_overlapping_clocks(self):
         for field, value in (("parity", "mismatch"), ("ok", False), ("arm", "A"),
