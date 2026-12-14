@@ -1,0 +1,92 @@
+{
+  "schema": "kernel-paper-search-replay/v1",
+  "release": {
+    "tag": "viewer-spy-cache-demo-v1",
+    "asset": "viewer-demo.zip",
+    "sha256": "c090e6a0b56e84675c2d9913bf26aac19129cbc2aa3fb714b6b67b8e4fd4859d"
+  },
+  "member_sha256": "b0939fcb6341b72a9fc26a969aeff1aa4ef062a2e87349186e14e258033aaced",
+  "result": {
+    "identity": {
+      "source": "bc1a2f03997626a19defd9e4b221699989e63ea4",
+      "runtime": "cbba28b37ab2d4f24ca2673df551eabf226adc3a776d749a34845a5af477f6aa",
+      "checkpoint": "5c104b0d5bb532568549e9b2bdf6f787d32e51652b7154a148ffc94213c1a50b",
+      "cardDatabase": "064a7c989255ab3c",
+      "sourceSha256": "897813e23ad78a73def68633036c2084d73e8087472609e7f1868fed7c752015"
+    },
+    "decks": [
+      "Burn",
+      "Rally"
+    ],
+    "frames": 113,
+    "terminal": {
+      "kind": "Natural terminal",
+      "winner": "p1"
+    },
+    "roots": 60,
+    "root_rows": 153,
+    "ordered_root_sha256": "9d05afe6d8540670ca226e20c4b87347b23a5032517da94f6ab5b911211aba3c",
+    "executed_differs_from_policy_sample": [
+      "d3",
+      "d4",
+      "d28",
+      "d34",
+      "d42",
+      "d44",
+      "d51",
+      "d60",
+      "d83",
+      "d87"
+    ],
+    "replays": [
+      {
+        "id": "d1",
+        "key": {
+          "episode": 1,
+          "step": 1,
+          "physical": 1,
+          "substep": 0,
+          "actor": "p0"
+        },
+        "digest": "37517bef765f983d0ddce60950e22a1de495a989068eb00b72300e7e668d233d",
+        "simulations": 114,
+        "transitions": 512,
+        "nodes": 111,
+        "action_rows": 339,
+        "executed": 2
+      },
+      {
+        "id": "d15",
+        "key": {
+          "episode": 1,
+          "step": 15,
+          "physical": 15,
+          "substep": 0,
+          "actor": "p0"
+        },
+        "digest": "f68e57d8edc7160be78bd4fb20474bd9f0551911855ccf9d0759b7588d24a149",
+        "simulations": 110,
+        "transitions": 512,
+        "nodes": 106,
+        "action_rows": 765,
+        "executed": 0
+      },
+      {
+        "id": "d44",
+        "key": {
+          "episode": 1,
+          "step": 44,
+          "physical": 42,
+          "substep": 0,
+          "actor": "p0"
+        },
+        "digest": "b57abd57493eec54c28c24eda6af3a8914c5502b1f1f9bc1c2ef46a22fc4cfd4",
+        "simulations": 223,
+        "transitions": 512,
+        "nodes": 220,
+        "action_rows": 694,
+        "executed": 0
+      }
+    ]
+  }
+}
