@@ -814,6 +814,58 @@ mod tests {
         values
     }
     #[test]
+    fn v4_search_prediction_cache_follows_the_observers_library_knowledge() {
+        use crate::inference_cache_v1::{CallOutcomeV1, InferenceCacheV1};
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let owner = actor.opponent();
+            let mut a = state(actor);
+            let mut b = a.clone();
+            b.players[owner.index()].library.swap(0, 1);
+
+            let cache = InferenceCacheV1::shared(8 << 20);
+            let mut cached = FrozenPlayPolicyV1::training_fixture_v4();
+            cached.attach_inference_cache_v1(&cache).unwrap();
+            cached.set_inference_probe_v1(true).unwrap();
+            let mut plain = FrozenPlayPolicyV1::training_fixture_v4();
+            let mut score = |world: &GameState, expected: CallOutcomeV1| {
+                let s = FastActorSessionV1::from_v3_fixture_state(world.clone());
+                let actual = cached.score_fast_session_v1(&s).unwrap();
+                let event = cached.take_inference_call_v1().unwrap().unwrap();
+                assert_eq!(event.outcome, expected);
+                let reference = plain.score_fast_session_v1(&s).unwrap();
+                assert_eq!(actual.value.to_bits(), reference.value.to_bits());
+                assert!(actual
+                    .logits
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference.logits.iter().map(|x| x.to_bits())));
+                event.input
+            };
+
+            let hidden = score(&a, CallOutcomeV1::Miss);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), hidden);
+            b.reveal_library_top(owner, owner, 1);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), hidden);
+
+            a.reveal_library_top(actor, owner, 1);
+            b.reveal_library_top(actor, owner, 1);
+            let revealed = score(&a, CallOutcomeV1::Miss);
+            let other = score(&b, CallOutcomeV1::Miss);
+            assert_ne!(revealed, other);
+            assert_eq!(score(&a, CallOutcomeV1::Hit), revealed);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), other);
+            for world in [&mut a, &mut b] {
+                world.shuffle_library(owner).unwrap();
+                assert!(world.known_library_cards(actor, owner).is_empty());
+                assert_eq!(score(world, CallOutcomeV1::Hit), hidden);
+            }
+            let stats = cache.lock().unwrap().stats().clone();
+            assert_eq!((stats.requests, stats.hits, stats.forwards), (9, 6, 3));
+        }
+    }
+
+    #[test]
     fn v4_search_clone_preserves_information_both_seats_and_known_cards() {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let mut s = state(actor);
