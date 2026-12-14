@@ -159,25 +159,52 @@ fn rules_only_closed_list_game(decks: [Vec<u16>; 2], starting: PlayerId) -> Fast
     session
 }
 
+// Standard and Eternal replace the Foundations catalog. Even decks of
+// fully supported basic lands must fail the rules-only catalog check.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn closed_list_v2_rejects_rules_only_reset_outside_foundations() {
+    let plains = card_id_by_name("Plains").unwrap();
+    let basic = &CARD_DEFS[usize::from(plains)];
+    assert!(!basic.is_token && basic.has_full_support());
+    for starting in [PlayerId::P0, PlayerId::P1] {
+        let Err(error) = FastActorSessionV1::reset_rules_only_v1(
+            31,
+            31,
+            (4_000, 1 << 20),
+            ["first".into(), "second".into()],
+            [vec![plains; 40], vec![plains; 40]],
+            starting,
+            |id| id == plains,
+        ) else {
+            panic!("rules-only reset accepted a non-Foundations catalog");
+        };
+        assert_eq!(
+            error.code,
+            crate::rl_session::RlSessionErrorCode::UnsupportedDeck
+        );
+        assert_eq!(
+            error.message,
+            "the rules-only session requires the Foundations catalog"
+        );
+    }
+}
+
+// ClosedListV2 samples only rules-only sessions. Keep the full search
+// and hand-knowledge checks on their owning Foundations catalog.
+#[cfg(not(feature = "standard-magezero-fixtures"))]
 #[test]
 fn closed_list_v2_ignores_hidden_definitions_reveal_copy_and_future_rng() {
     let forest = card_id_by_name("Forest").unwrap();
     let plains = card_id_by_name("Plains").unwrap();
     let swamp = card_id_by_name("Swamp").unwrap();
     let island = card_id_by_name("Island").unwrap();
-    // Standard and Eternal replace the FDN extension. Keep four copies of
-    // a castable Equipment among the lands in the actor's hidden library.
-    let equipment = card_id_by_name(if cfg!(feature = "standard-magezero-fixtures") {
-        "Basilisk Collar"
-    } else {
-        "Leyline Axe"
-    })
-    .unwrap();
+    let axe = card_id_by_name("Leyline Axe").unwrap();
 
     for starting in [PlayerId::P0, PlayerId::P1] {
         let mut decks = [vec![plains; 40], vec![plains; 40]];
         decks[starting.index()][..18].fill(forest);
-        decks[starting.index()][18..22].fill(equipment);
+        decks[starting.index()][18..22].fill(axe);
         let session = rules_only_closed_list_game(decks, starting);
         let FastActorResponseV1::Decision(decision) = session.current_response() else {
             panic!("expected a London decision");
