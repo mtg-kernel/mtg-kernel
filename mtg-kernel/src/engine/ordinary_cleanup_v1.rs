@@ -228,7 +228,13 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         return true;
     }
     if state.players[state.active_player.index()].hand.len() <= 7 {
-        return false;
+        // Crew and printed animations on either side can expire in 514.2.
+        // Check for illegal attachments and their triggers in 514.3a.
+        return cfg!(feature = "standard-magezero-fixtures")
+            && (crate::standard_cards_v1::has_expiring_crew(state)
+                || battlefield_objects(state)
+                    .filter_map(|id| state.objects.try_get(id))
+                    .any(animation_expires_at_cleanup));
     }
     // Standard and its successors also keep temporary effects and
     // discard observers in catalog-specific records (Crew, Woodland).

@@ -6715,6 +6715,21 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
             })
     })
 }
+/// Only a resolved Crew effect on this battlefield incarnation can
+/// change an attachment's legality when it ends.
+pub(crate) fn has_expiring_crew(state: &GameState) -> bool {
+    let Some(standard) = &state.standard_v1 else {
+        return false;
+    };
+    standard
+        .crewed_creatures
+        .iter()
+        .any(|&(object, generation)| {
+            state.objects.try_get(object).is_some_and(|live| {
+                live.zone == Zone::Battlefield && live.zone_change_count == generation
+            })
+        })
+}
 pub(crate) fn source_type_crew_input(state: &GameState) -> Vec<(ObjectId, u32)> {
     state
         .standard_v1

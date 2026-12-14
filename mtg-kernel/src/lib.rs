@@ -176,6 +176,9 @@ compile_error!(
 pub mod eaten_observation_v46;
 pub mod eaten_public_v46;
 
+/// Opt-in direct entity records for an acting player. No trainer selects this implicitly.
+pub mod actor_graph_v1;
+
 // Spellbench `spellbench/v1` environment-role bridge (spec authority:
 // SPELLBENCH_PROTOCOL_V1.md; adapter contract: docs/contracts/AGENT_BRIDGE_V1.md).
 // In-process server over RlEpisodeSessionV1 plus the strict NDJSON stdio
@@ -706,6 +709,7 @@ pub(crate) mod native_policy_value_net_v1;
 // Native S, the W5 XS arm's object transformer (forward, backward, Adam,
 // checkpoint) and its receipt tools. Opt-in: nothing else calls it yet.
 pub mod s_transformer_v1;
+pub use s_transformer_v1::entity_net_v1;
 #[cfg(feature = "saved-input-scalar-diagnostic")]
 pub mod saved_input_scalar_diagnostic;
 // Shared cfg(test) helper: gates tests that read machine-local sealed

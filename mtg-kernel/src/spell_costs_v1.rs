@@ -2341,6 +2341,20 @@ pub(super) fn prepare_final_spell_payment_v1(
     discarded: &[ObjectId],
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<PreparedSpellPaymentV1> {
+    prepare_with_selection_v1(state, pending, method, discarded, meter, None)
+}
+
+// Only the opt-in hand-cast caller supplies a selection. Its source and
+// debit alternatives use the actual selected total, before the common
+// spending checks, receipts and one synchronous commit.
+pub(super) fn prepare_with_selection_v1(
+    state: &GameState,
+    pending: &super::PendingCast,
+    method: CastMethodV4,
+    discarded: &[ObjectId],
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+    selection: Option<&mut super::manual_payment_v1::Selection>,
+) -> Option<PreparedSpellPaymentV1> {
     if super::sphinx_lore_cast_v1::waiting(pending) || meter.crossed() {
         return None;
     }
@@ -2520,7 +2534,7 @@ pub(super) fn prepare_final_spell_payment_v1(
             None,
         )
     };
-    let mana = if selected.convoke || selected.teamwork.is_some() {
+    let mut mana = if selected.convoke || selected.teamwork.is_some() {
         if !pending.convoke_finished {
             return None;
         }
@@ -2528,6 +2542,9 @@ pub(super) fn prepare_final_spell_payment_v1(
     } else {
         mana
     };
+    if let Some(selection) = selection {
+        selection.choose(resources, player, &selected, modifiers, &mut mana.mana)?;
+    }
     let spent = super::checked_spell_mana_plan_v59(resources, player, &mana.mana)?;
     if definition.records_mana_spent && u16::try_from(spent).is_err() {
         return None;
