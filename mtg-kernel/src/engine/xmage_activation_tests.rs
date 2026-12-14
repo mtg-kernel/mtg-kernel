@@ -102,6 +102,7 @@ fn pass_pair(s: &mut GameState) {
 
 fn prefix(hidden: &str, expected: &Value) -> (GameState, [ObjectId; 3], ObjectId) {
     let mut s = ready_state();
+    FastActorSessionV1::enable_limited_native_modes_v1(&mut s, LimitedAppendixV1::FullPool);
     let first = put(&mut s, P, "Island", Zone::Battlefield);
     let host = put(&mut s, P, "Mountain", Zone::Battlefield);
     let second = put(&mut s, P, "Island", Zone::Battlefield);
