@@ -106,6 +106,8 @@ impl Builder {
         }
         if let Some(pending) = &ctx.pending_cast {
             let node = self.resolve(pending.source.as_ref().ok_or(Error::UnresolvedReference)?)?;
+            self.flag(node, &format!("CastFrom@{:?}", pending.origin_zone))?;
+            self.flag(self.player(pending.controller), "Casting")?;
             self.targets(node, &s.stack, &pending.chosen_targets)?;
             if let Some(mode) = pending.mode_chosen {
                 self.number(node, "Mode", mode)?;
@@ -128,6 +130,7 @@ impl Builder {
         }
         if let Some(pending) = &ctx.pending_activation {
             let node = self.resolve(pending.source.as_ref().ok_or(Error::UnresolvedReference)?)?;
+            self.flag(self.player(pending.controller), "Activating")?;
             self.grant(node, pending.granted_ability.as_ref())?;
             self.number(node, "ActivationIndex", pending.ability_index)?;
             self.targets(node, &s.stack, &pending.chosen_targets)?;
@@ -140,13 +143,65 @@ impl Builder {
             }
         }
         if let Some(pending) = &ctx.pending_effect {
-            if let Some(PendingEffectChoiceSemanticV4::Targets {
-                selected_targets, ..
-            }) = &pending.choice
-            {
-                let source =
-                    self.resolve(pending.source.as_ref().ok_or(Error::UnresolvedReference)?)?;
-                self.targets(source, &s.stack, selected_targets)?;
+            self.flag(self.player(pending.controller), "ResolvingEffect")?;
+            if let Some(choice) = &pending.choice {
+                use PendingEffectChoiceSemanticV4::*;
+                let (player, path) = match choice {
+                    Targets {
+                        player,
+                        structural_path,
+                        selected_targets,
+                        ordered,
+                        purpose,
+                        ..
+                    } => {
+                        let source = self
+                            .resolve(pending.source.as_ref().ok_or(Error::UnresolvedReference)?)?;
+                        self.targets(source, &s.stack, selected_targets)?;
+                        self.flag(0, &format!("Purpose@{purpose:?}"))?;
+                        if *ordered {
+                            self.flag(0, "OrderedTargets")?;
+                        }
+                        (player, structural_path)
+                    }
+                    Boolean {
+                        player,
+                        structural_path,
+                        default,
+                        purpose,
+                    } => {
+                        self.flag(0, &format!("Purpose@{purpose:?}"))?;
+                        if let Some(value) = default {
+                            self.number(0, "Default", u8::from(*value))?;
+                        }
+                        (player, structural_path)
+                    }
+                    Options {
+                        creature_options: Some(_),
+                        ..
+                    } => return Err(Error::UnsupportedObservation),
+                    Options {
+                        player,
+                        structural_path,
+                        ..
+                    }
+                    | Color {
+                        player,
+                        structural_path,
+                        ..
+                    }
+                    | Number {
+                        player,
+                        structural_path,
+                        ..
+                    } => (player, structural_path),
+                };
+                if *player != view.actor {
+                    return Err(Error::InvalidDecision);
+                }
+                for (i, &part) in path.iter().enumerate() {
+                    self.number(0, &format!("EffectBranch@{i}"), part)?;
+                }
             }
         }
         let mut rows = Vec::with_capacity(actions.len());

@@ -16,7 +16,7 @@ fn state(actor: PlayerId, top: &str) -> GameState {
     let mut state = ready_state_for(actor);
     put(&mut state, actor, "Forest", Zone::Hand);
     put(&mut state, actor.opponent(), top, Zone::Library);
-    put(&mut state, actor.opponent(), "Plains", Zone::Library);
+    put(&mut state, actor.opponent(), "Swamp", Zone::Library);
     state
 }
 

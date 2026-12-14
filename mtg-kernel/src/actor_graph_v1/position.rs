@@ -70,6 +70,19 @@ impl Builder {
             if engine.priority_passes[i] {
                 self.flag(player, "PassedPriority")?;
             }
+            let status = &s.player_status[i];
+            if status.has_lost || status.drew_from_empty {
+                return Err(Error::UnsupportedObservation);
+            }
+            if let Some(dungeon) = status.dungeon.dungeon_id {
+                self.number(player, "Dungeon", dungeon)?;
+            }
+            if let Some(room) = status.dungeon.room_id {
+                self.number(player, "Room", room)?;
+            }
+            for id in &status.dungeon.completed_dungeons {
+                self.number(player, "CompletedDungeon", *id)?;
+            }
             self.number(player, "LifeTotal", s.life_totals[i])?;
             self.number(player, "LibrarySize", s.library_counts[i])?;
             self.number(player, "HandSize", s.hand_counts[i])?;
@@ -176,8 +189,21 @@ impl Builder {
             }
         }
         self.combat(visible)?;
+        let mut times = s
+            .continuous_effects
+            .iter()
+            .map(|e| e.timestamp)
+            .collect::<Vec<_>>();
+        times.sort_unstable();
+        times.dedup();
         for effect in &s.continuous_effects {
             let node = self.entity("ABILITY", "ContinuousEffect")?;
+            // Only relative order within the visible effects can enter the model.
+            let order = times
+                .binary_search(&effect.timestamp)
+                .map_err(|_| Error::UnsupportedObservation)?;
+            self.number(node, "EffectOrder", order)?;
+            self.number(node, "Layers", effect.layers)?;
             self.flag(node, &format!("{:?}", effect.duration))?;
             if effect.grants_haste {
                 self.flag(node, "GrantsHaste")?;
@@ -189,6 +215,38 @@ impl Builder {
             self.number(node, "ToughnessDelta", effect.toughness_delta)?;
             self.number(node, "AddedKeywords", effect.add_keyword_mask)?;
             self.number(node, "RemovedKeywords", effect.remove_keyword_mask)?;
+            if let Some(power) = effect.set_power {
+                self.number(node, "SetPower", power)?;
+            }
+            if let Some(toughness) = effect.set_toughness {
+                self.number(node, "SetToughness", toughness)?;
+            }
+            if let Some(minimum) = effect.minimum_blockers {
+                self.number(node, "MinimumBlockers", minimum)?;
+            }
+            for (name, mask) in [
+                ("AddColor", effect.add_color_mask),
+                ("RemoveColor", effect.remove_color_mask),
+                ("AddLandwalk", effect.add_landwalk_mask),
+                ("RemoveLandwalk", effect.remove_landwalk_mask),
+                ("PreventDamageFrom", effect.prevent_damage_from_color_mask),
+            ] {
+                if mask != 0 {
+                    self.number(node, name, mask)?;
+                }
+            }
+            if effect.damage_cannot_be_prevented {
+                self.flag(node, "UnpreventableDamage")?;
+            }
+            if effect.ward_generic_delta != 0 {
+                self.number(node, "WardDelta", effect.ward_generic_delta)?;
+            }
+            for id in &effect.add_subtype_ids {
+                self.number(node, "AddSubtype", *id)?;
+            }
+            for id in &effect.remove_subtype_ids {
+                self.number(node, "RemoveSubtype", *id)?;
+            }
             if let Some(source) = &effect.source {
                 self.edge(node, self.resolve(source)?, "source")?;
             }
@@ -225,6 +283,9 @@ impl Builder {
             self.number(node, "Kicks", u8::from(item.kicked))?;
             if item.is_copy {
                 self.flag(node, "Copy")?;
+            }
+            if item.madness_offer {
+                self.flag(node, "MadnessOffer")?;
             }
             if item.is_flashback {
                 self.flag(node, "Flashback")?;
@@ -344,6 +405,21 @@ impl Builder {
             }
         }
         self.number(n, "Damage", c.damage)?;
+        if let Some(color) = c.chosen_color {
+            self.flag(n, &format!("ChosenColor@{color:?}"))?;
+        }
+        if let Some(turn) = c.plotted_turn {
+            self.number(n, "PlottedTurn", turn)?;
+        }
+        if let Some(turn) = c.entered_battlefield_turn {
+            self.number(n, "EnteredBattlefieldTurn", turn)?;
+        }
+        for goad in &c.goaded_by {
+            let node = self.entity("ABILITY", "Goad")?;
+            self.edge(n, node, "GoadedBy")?;
+            self.edge(node, self.player(goad.player), "controller")?;
+            self.number(node, "Expires", goad.expires_at_turn)?;
+        }
         self.number(n, "Face", c.face_index)?;
         self.number(n, "ColorMask", stats.effective_color_mask)?;
         self.number(n, "WardGeneric", k.ward_generic)?;
@@ -385,15 +461,25 @@ impl Builder {
 
     fn combat(&mut self, v: &Visible<'_>) -> Result<()> {
         let p = &v.projection.surface;
+        if p.combat.attackers_declared {
+            self.flag(0, "AttackersDeclared")?;
+        }
+        if p.combat.blockers_declared {
+            self.flag(0, "BlockersDeclared")?;
+        }
         for card in &p.combat.ordered_attackers {
             self.flag(self.resolve(card)?, "Attacking")?;
         }
         for (attacker, blockers) in &p.combat.attacker_to_ordered_blockers {
-            for blocker in blockers {
-                self.edge(self.resolve(blocker)?, self.resolve(attacker)?, "blocked")?;
+            for (i, blocker) in blockers.iter().enumerate() {
+                self.edge(
+                    self.resolve(blocker)?,
+                    self.resolve(attacker)?,
+                    &format!("Blocked@{i}"),
+                )?;
             }
         }
-        let mut pair = |blocker: &Card, attacker: &Card| {
+        let pair = |b: &mut Self, blocker: &Card, attacker: &Card| {
             if blocker.controller != v.actor
                 || attacker.controller == v.actor
                 || blocker.zone != Zone::Battlefield
@@ -401,22 +487,23 @@ impl Builder {
             {
                 return Err(Error::UnresolvedReference);
             }
-            self.edge(
-                self.resolve(blocker)?,
-                self.resolve(attacker)?,
-                "PendingBlock",
-            )
+            b.edge(b.resolve(blocker)?, b.resolve(attacker)?, "PendingBlock")
         };
         if let Some(context) = &p.surface_context.private_blockers {
             // Native order is (blocker, attacker), even for earlier attackers.
             for (blocker, attacker) in &context.accumulated {
-                pair(blocker, attacker)?;
+                pair(self, blocker, attacker)?;
             }
         }
         if let Some(scan) = &v.projection.policy_surface_context.private_combat_selection {
+            self.number(0, "CombatCandidate", scan.candidate_index)?;
+            self.number(0, "CombatCandidates", scan.candidate_count)?;
+            for (i, upcoming) in scan.remaining_after_current.iter().enumerate() {
+                self.edge(0, self.resolve(upcoming)?, &format!("UpcomingCombat@{i}"))?;
+            }
             if let Some(attacker) = &scan.attacker {
                 for blocker in &scan.selected {
-                    pair(blocker, attacker)?;
+                    pair(self, blocker, attacker)?;
                 }
             } else {
                 for card in &scan.selected {
