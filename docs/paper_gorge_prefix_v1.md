@@ -80,7 +80,7 @@ at the native boundary, before v2 serialization. It does not reconstruct
 London choices, a known bottom card from private history, full rules state,
 identical deals or all fields of an observation.
 
-## Next unrated check
+## Unrated seat swaps
 
 The first shared Standard lists RG and UB have matching contents, but the
 ordinary Kernel v2 server accepts only Pauper. Use the three exact v2 deck
@@ -89,29 +89,12 @@ expands The Modern Age to its two faces. The remaining CawGates difference
 is three copies of Lórien Revealed. Spy differs on four Sagu Wildling
 names and one Troll of Khazad-dûm. Keep both out.
 
-For a small check fix Burn versus Rally, two games per engine with decks
-swapped across seats and P0 starting. Use independent committed game
-identities under v2 §11.6. A numeric seed is insufficient to match positions.
-Use the same [arena uniform v2.0.0](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/python/spellbench/builtins/uniform.py)
-on both seats with configured seed 0, no model, no search and no extensions.
-That implementation uses SplitMix64. Use visible opposing lists, actor-only
-views, host-assigned starts and no mulligans. Pin the ordinary
-[Kernel v2 adapter](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/integrations/mtg_kernel/kernel_engine_v2.py)
-with engine autopay and the
-[gorge adapter](https://github.com/jackmaiorino/spellbench/blob/676ce9a1260d742d914bf62ff3e9c759d5cb231a/engines/gorge/README.md)
-with `-auto-pay`. This adds ordinary atomic casts, while triggered payments
-remain interactive. Record that asymmetry and keep counts by prompt kind.
-
-Before running, bind both binary hashes, the licensed corpus and registry,
-engine and bot profiles, run commitment and qualified host. Use one worker,
-120 s for startup and engine step, 60 s for game start and each decision,
-600 s bank and 2 s increment. Stop at 10,000 groups, 100,000 steps, 500
-seat decisions per turn, 4,999 decisions or 49,999 steps per seat per game.
-Retain four attempts including any failure, with both ordered menus, selected
-semantics, observed endings and per-engine digests. Replay each same-engine
-transcript. Count only natural outcomes with legal steps and matching digests.
-Separate caps, forfeits, projection refusals, timeouts and replay failures.
-Any exclusion leaves an incomplete check. No ratings or strength estimate.
+The [live v2 interface check](paper_protocol_check_v1.md) used Burn and
+Rally in both seat assignments. All four games ended naturally. Their
+ordered menu digests and host game digests replayed exactly within each
+engine. The live gorge adapter added automatic casting while keeping
+triggered payments interactive. The games use independent deals. Only
+the fixture above matches a position.
 
 Retraining a common architecture requires comparable observation and
 decision coverage and matched training budgets. Identical checkpoint
