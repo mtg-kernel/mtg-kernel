@@ -25,7 +25,7 @@ pub const ACTOR_GRAPH_PROFILE_V1: &str = "kernel-direct-actor-graph/v1";
 
 /// Only these columns and live_rows enter the model. No arena identifiers,
 /// private action tokens, persistent object handles or state hashes.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct DirectRecordV1 {
     pub action_type: u8,
     pub indices: Vec<i32>,
@@ -151,7 +151,7 @@ fn int(value: impl TryInto<i32>) -> Result<i32> {
 
 // XMage feature hash v2. The arithmetic wraps in Java long, including
 // abs(Long.MIN_VALUE). Hash the exact bytes (no locale or case folding).
-fn feature(name: &str) -> i32 {
+pub(crate) fn feature(name: &str) -> i32 {
     const GOLDEN: u64 = 0x9e37_79b1_85eb_ca87;
     fn mix(mut x: u64) -> u64 {
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
