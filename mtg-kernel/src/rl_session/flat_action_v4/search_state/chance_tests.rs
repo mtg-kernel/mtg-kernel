@@ -157,6 +157,7 @@ fn v4_search_key_and_scores_track_the_observer_not_the_private_order() {
         assert_ne!(known_tensor, other_tensor);
         for s in [&hidden, &swapped, &known, &other] {
             let expected = inputs(s);
+            let mut reassigned = false;
             for seed in [81, 999] {
                 let sample = s
                     .kernel_search_redeterminized_clone_mode_v4(
@@ -164,6 +165,9 @@ fn v4_search_key_and_scores_track_the_observer_not_the_private_order() {
                         V4SearchSampleMode::FutureChanceV3,
                     )
                     .unwrap();
+                let prior = &s.state.players[owner.index()];
+                let after = &sample.state.players[owner.index()];
+                reassigned |= after.hand != prior.hand || after.library != prior.library;
                 assert_eq!(key(&sample), key(s));
                 assert_eq!(inputs(&sample), expected);
                 assert_eq!(
@@ -171,6 +175,7 @@ fn v4_search_key_and_scores_track_the_observer_not_the_private_order() {
                     s.state.known_library_cards(actor, owner)
                 );
             }
+            assert!(reassigned, "changing only future RNG is insufficient");
         }
     }
 }
@@ -205,11 +210,11 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
                 FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
             let initial = root.state.clone();
             let expected = visible(&root);
-            let sample = || {
-                root.kernel_search_redeterminized_clone_mode_v4(81, mode)
+            let sample = |seed| {
+                root.kernel_search_redeterminized_clone_mode_v4(seed, mode)
                     .unwrap()
             };
-            let mut branch = sample();
+            let mut branch = sample(81);
             let sibling = branch.clone();
             let saved = sibling.state.clone();
             assert_eq!(visible(&branch), expected);
@@ -258,13 +263,13 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
 
             // Recreate the sampled world from the original, not from the
             // advanced session. No menu lookup may substitute a new index.
-            let mut replay = sample();
+            let mut replay = sample(81);
             assert_eq!(replay.state, saved);
-            for (d, token, menu, index, response) in prefix {
-                assert_eq!(decision(&replay), d);
-                assert_eq!(replay.diagnostic_current_action_semantics().unwrap(), menu);
+            for (d, token, menu, index, response) in &prefix {
+                assert_eq!(decision(&replay), *d);
+                assert_eq!(&replay.diagnostic_current_action_semantics().unwrap(), menu);
                 assert_eq!(
-                    replay.kernel_search_consume_v4(d, token, index).unwrap(),
+                    &replay.kernel_search_consume_v4(*d, *token, *index).unwrap(),
                     response
                 );
             }
@@ -273,6 +278,25 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
             assert_eq!(branch.state.draw_card(actor), Some(top));
             assert_eq!(replay.state.draw_card(actor), Some(top));
             assert_eq!(branch.state, replay.state);
+            // Hold the actual game seed and choice prefix fixed. A different
+            // sampled world must be able to produce a different card name.
+            let top_def = branch.state.objects.get(top).card_def;
+            assert!((1..=32).any(|seed| {
+                let mut alternate = sample(seed);
+                if alternate.state.players[actor.index()].library
+                    == initial.players[actor.index()].library
+                {
+                    return false;
+                }
+                assert_eq!(alternate.state.known_library_cards(actor, actor), known);
+                for (d, token, _, index, _) in &prefix {
+                    alternate
+                        .kernel_search_consume_v4(*d, *token, *index)
+                        .unwrap();
+                }
+                let drawn = alternate.state.draw_card(actor).unwrap();
+                alternate.state.objects.get(drawn).card_def != top_def
+            }));
             assert_eq!(root.state, initial);
             assert_eq!(sibling.state, saved);
         }
