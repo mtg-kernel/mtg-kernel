@@ -467,8 +467,8 @@ impl Builder {
         if p.combat.blockers_declared {
             self.flag(0, "BlockersDeclared")?;
         }
-        for card in &p.combat.ordered_attackers {
-            self.flag(self.resolve(card)?, "Attacking")?;
+        for (i, card) in p.combat.ordered_attackers.iter().enumerate() {
+            self.number(self.resolve(card)?, "Attacking", i)?;
         }
         for (attacker, blockers) in &p.combat.attacker_to_ordered_blockers {
             for (i, blocker) in blockers.iter().enumerate() {
@@ -479,7 +479,10 @@ impl Builder {
                 )?;
             }
         }
-        let pair = |b: &mut Self, blocker: &Card, attacker: &Card| {
+        // Pending and committed order both matter in the Pauper damage
+        // assignment. Continue per attacker across both views of the prefix.
+        let mut pending = BTreeMap::<usize, std::collections::BTreeSet<usize>>::new();
+        let mut pair = |b: &mut Self, blocker: &Card, attacker: &Card| {
             if blocker.controller != v.actor
                 || attacker.controller == v.actor
                 || blocker.zone != Zone::Battlefield
@@ -487,7 +490,13 @@ impl Builder {
             {
                 return Err(Error::UnresolvedReference);
             }
-            b.edge(b.resolve(blocker)?, b.resolve(attacker)?, "PendingBlock")
+            let (from, to) = (b.resolve(blocker)?, b.resolve(attacker)?);
+            let seen = pending.entry(to).or_default();
+            let ordinal = seen.len();
+            if seen.insert(from) {
+                b.edge(from, to, &format!("PendingBlock@{ordinal}"))?;
+            }
+            Ok(())
         };
         if let Some(context) = &p.surface_context.private_blockers {
             // Native order is (blocker, attacker), even for earlier attackers.
@@ -506,8 +515,8 @@ impl Builder {
                     pair(self, blocker, attacker)?;
                 }
             } else {
-                for card in &scan.selected {
-                    self.flag(self.resolve(card)?, "SelectedAttacker")?;
+                for (i, card) in scan.selected.iter().enumerate() {
+                    self.number(self.resolve(card)?, "SelectedAttacker", i)?;
                 }
             }
         }

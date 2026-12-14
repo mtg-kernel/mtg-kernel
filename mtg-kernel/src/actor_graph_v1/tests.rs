@@ -344,6 +344,162 @@ fn actor_graph_v1_ward_tracks_stack_occurrences_and_rejects_a_reentered_source()
 }
 
 #[test]
+fn actor_graph_v1_keeps_blocker_order_across_pending_and_committed_assignments() {
+    use crate::rl::{PrivateBlockersContextV2, PrivateCombatSelectionV5};
+    let mut game = ready_state_for(PlayerId::P0);
+    put(
+        &mut game,
+        PlayerId::P1,
+        "Goblin Bushwhacker",
+        Zone::Battlefield,
+    );
+    for name in ["Elvish Mystic", "Timberwatch Elf", "Quirion Ranger"] {
+        put(&mut game, PlayerId::P0, name, Zone::Battlefield);
+    }
+    let mut v = view(&game);
+    let field = &v.projection.surface.battlefield;
+    let attacker = field[1][0].stable.clone();
+    let [a, b, c] = [0, 1, 2].map(|i| field[0][i].stable.clone());
+    let menu = [false, true].map(|include| Action::ChooseBlockerInclusion {
+        actor: Seat::P0,
+        blocker: c.clone(),
+        attacker: attacker.clone(),
+        include,
+    });
+    let pending = |first: &Card, second: &Card, overlap: bool| {
+        let mut input = v.clone();
+        input.projection.surface.surface_context.private_blockers =
+            Some(PrivateBlockersContextV2 {
+                current_attacker: Some(attacker.clone()),
+                accumulated: vec![(first.clone(), attacker.clone())],
+                remaining: vec![],
+            });
+        input
+            .projection
+            .policy_surface_context
+            .private_combat_selection = Some(PrivateCombatSelectionV5 {
+            attacker: Some(attacker.clone()),
+            candidate_index: 2,
+            candidate_count: 3,
+            selected: if overlap {
+                vec![first.clone(), second.clone()]
+            } else {
+                vec![second.clone()]
+            },
+            current_candidate: c.clone(),
+            remaining_after_current: vec![],
+        });
+        encode(&input, &menu).unwrap()
+    };
+    let ab = pending(&a, &b, false);
+    assert_eq!(ab, pending(&a, &b, true));
+    assert!(ab.record.edge_label.contains(&feature("PendingBlock@1")));
+    let ba = pending(&b, &a, false);
+    // Sorting both edge lists must still distinguish which permanent goes first.
+    let sorted = |graph: &ActorGraphV1| {
+        let r = &graph.record;
+        let mut edges = (0..r.edge_label.len())
+            .map(|i| (r.edge_parent[i], r.edge_child[i], r.edge_label[i]))
+            .collect::<Vec<_>>();
+        edges.sort_unstable();
+        edges
+    };
+    assert_ne!(sorted(&ab), sorted(&ba));
+    let mut committed = |blockers| {
+        v.projection.surface.combat.attacker_to_ordered_blockers =
+            vec![(attacker.clone(), blockers)];
+        sorted(&encode(&v, &[Action::Pass { actor: Seat::P0 }]).unwrap())
+    };
+    assert_ne!(committed(vec![a.clone(), b.clone()]), committed(vec![b, a]));
+}
+
+#[test]
+fn actor_graph_v1_prevention_dungeon_choices_and_ability_context() {
+    use crate::rl::{
+        ContinuousEffectPublicV2, EffectDurationV2, GoadPublicV4, PendingEffectChoiceSemanticV4,
+        PendingEffectSemanticV4,
+    };
+    let mut state = ready_state_for(PlayerId::P0);
+    put(
+        &mut state,
+        PlayerId::P0,
+        "Timberwatch Elf",
+        Zone::Battlefield,
+    );
+    let mut v = view(&state);
+    let score = |input| encode(input, &[Action::Pass { actor: Seat::P0 }]).unwrap();
+    let base = score(&v);
+    v.projection
+        .surface
+        .continuous_effects
+        .push(ContinuousEffectPublicV2 {
+            source: None,
+            controller: None,
+            affected_objects: vec![],
+            affected_players: vec![],
+            global: true,
+            layers: 0,
+            timestamp: 402,
+            duration: EffectDurationV2::EndOfTurn,
+            power_delta: 0,
+            toughness_delta: 0,
+            grants_haste: false,
+            set_power: None,
+            set_toughness: None,
+            add_color_mask: 0,
+            remove_color_mask: 0,
+            add_subtype_ids: vec![],
+            remove_subtype_ids: vec![],
+            add_keyword_mask: 0,
+            remove_keyword_mask: 0,
+            ward_generic_delta: 0,
+            minimum_blockers: None,
+            add_landwalk_mask: 0,
+            remove_landwalk_mask: 0,
+            prevent_damage_from_color_mask: 1,
+            damage_cannot_be_prevented: false,
+        });
+    let white = score(&v);
+    v.projection.surface.continuous_effects[0].prevent_damage_from_color_mask = 8;
+    let red = score(&v);
+    assert_ne!(white, red);
+    v.projection.surface.continuous_effects[0].damage_cannot_be_prevented = true;
+    assert_ne!(red, score(&v));
+    v.projection.surface.continuous_effects.clear();
+    v.projection.surface.player_status[0].dungeon.room_id = Some(1);
+    let room = score(&v);
+    assert_ne!(room, base);
+    v.projection.surface.player_status[0].dungeon.room_id = Some(2);
+    assert_ne!(room, score(&v));
+    v.projection.surface.player_status[0].dungeon.room_id = None;
+    v.projection.surface.battlefield[0][0]
+        .goaded_by
+        .push(GoadPublicV4 {
+            player: Seat::P1,
+            expires_at_turn: 2,
+        });
+    assert_ne!(base, score(&v));
+    let card = v.projection.surface.battlefield[0][0].stable.clone();
+    v.projection.surface.engine_context.pending_effect = Some(PendingEffectSemanticV4 {
+        source: Some(card.clone()),
+        controller: Seat::P0,
+        choice: Some(PendingEffectChoiceSemanticV4::Options {
+            player: Seat::P0,
+            structural_path: vec![4],
+            option_count: 2,
+            creature_options: Some(vec![]),
+        }),
+    });
+    let menu = [0, 1].map(|option_index| Action::ChooseEffectOption {
+        actor: Seat::P0,
+        source: card.clone(),
+        option_index,
+        option_count: 2,
+    });
+    assert_eq!(encode(&v, &menu), Err(Error::UnsupportedObservation));
+}
+
+#[test]
 #[cfg(not(feature = "limited-fdn-fixtures"))]
 fn actor_graph_v1_real_blocker_prefixes_and_temporary_haste() {
     let data: serde_json::Value = serde_json::from_slice(include_bytes!(
@@ -386,7 +542,7 @@ fn actor_graph_v1_real_blocker_prefixes_and_temporary_haste() {
                 .record
                 .edge_label
                 .iter()
-                .filter(|&&x| x == feature("PendingBlock"))
+                .filter(|&&x| x == feature("PendingBlock@0"))
                 .count(),
             1
         );
@@ -407,7 +563,7 @@ fn actor_graph_v1_real_blocker_prefixes_and_temporary_haste() {
             .clear();
         let clean = encode(&v, &menu).unwrap();
         assert_ne!(clean, first);
-        assert!(!clean.record.edge_label.contains(&feature("PendingBlock")));
+        assert!(!clean.record.edge_label.contains(&feature("PendingBlock@0")));
         if let Some(effect) = v
             .projection
             .surface

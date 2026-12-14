@@ -29,6 +29,8 @@ an original occurrence even when two abilities look alike. The returned rows
 follow the supplied remaining list. Each pick changes the prefix in the caller.
 Only the producer can validate the menu against the live game and commit an
 order. This helper cannot intercept or shrink the legacy permutation menu.
+The V5 trigger input lacks the V6 queued Ward bindings. Do not use it where
+those relations are required by the model.
 
 ## What the graph can represent
 
@@ -59,19 +61,24 @@ order. This helper cannot intercept or shrink the legacy permutation menu.
 * Priority abilities, target and cost picks, amounts, option and color choices,
   Boolean choices and inclusion scans have separate mappings. A selected
   blocker points to its attacker, including assignments made on earlier
-  attackers. The current pair is marked separately. Selected trigger
+  attackers. The edge carries the blocker's ordinal for that attacker.
+  Repeated facts across the two partial views count once. Committed blockers
+  also retain their order for damage assignment. The current pair is marked
+  separately. Selected trigger
   occurrences retain order and cease to be legal rows.
 
 This profile refuses unknown menus, multiple heads in one menu, duplicate
 candidate rows, incorrect observation versions or database identity,
 unresolvable references, conflicting labels on one ordered pair and integer
 overflow. It also rejects decision-local library searches, known face-down
-identities, stale historical sources, selected-creature costs and unsupported
+identities, stale historical sources, structured creature options, selected-creature costs and unsupported
 extensions such as staged Escape, restricted mana, public shroud, alternate
 turn schedules and planeswalker ledgers. See the checks in
 [position.rs](../mtg-kernel/src/actor_graph_v1/position.rs) and
 [actions.rs](../mtg-kernel/src/actor_graph_v1/actions.rs) for the full admitted
-subset. Engine scheduler bookkeeping and a complete history of previous turns
+subset. Even a legitimate stack source or target can be refused after a zone
+change, for example when an ability sacrifices its source. Engine scheduler
+bookkeeping and a complete history of previous turns
 are outside the input. A collector should report refusals with profile and
 decision kind before proposing a training pool. Do not silently discard
 unsupported games or fill in hidden facts.
