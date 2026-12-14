@@ -62,6 +62,13 @@ singleton Pass. Keep the four other singleton prompts in both streams.
 
 Here a game decision is one complete per-seat group. A group can span multiple
 prompts. The final two columns count only prompts with multiple options.
+Four recordings share game index 0 and the same two agent seeds. Only Library
+bottom uses game index 3. These counts describe this fixed set of menus.
+
+Once a seat skips its first forced Pass, its two streams use different draw
+positions for the rest of the recording. That affects 80 of the 90 multi-option
+prompts (17, 21, 8, 21 and 13 in table order), regardless of the initial seeds.
+The draws happen to select the same index on 38 of those 80 prompts.
 Different indices can select identical-looking copies. A change of action kind
 is a stricter distinction. These are hypothetical samples from fixed menus.
 The archive used scripted bots. Neither hypothetical trajectory was played and
