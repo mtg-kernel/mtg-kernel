@@ -74,9 +74,12 @@ on them. Use it only when the model can work without those fields.
   the same name have distinct nodes. Previously chosen cards stay in the
   hand until the last pick. Each gets an ordered `DiscardPicked@i` edge and
   leaves the menu. The graph requires the full private partition, the
-  remaining count and an exact match to the menu. It refuses discards for
-  costs, resolving spells and other interrupted actions. The V5 trigger
-  helper still refuses private discard state.
+  remaining count and an exact match to the menu. It refuses any visible
+  resume source, nonempty stack or pending cast, activation or effect.
+  `CleanupDiscard` describes the visible decision. The [observation](../mtg-kernel/src/rl.rs)
+  maps several resume cases to `None`. An effect that leaves the same
+  empty-stack cleanup position and discard count can therefore look like
+  a hand-limit discard. The V5 trigger helper still refuses private picks.
 
 This profile refuses unknown menus, multiple heads in one menu, duplicate
 candidate rows, incorrect observation versions or database identity,
