@@ -1103,7 +1103,18 @@ fn become_absorbing_copy(
     let copied_face = target_live.v4.face_index;
     let copied_card = &CARD_DEFS[usize::from(copied_def)];
     let copied_color_mask = mana_colors_mask(copied_card.colors_for_face(copied_face));
-    let copied_adds_artifact = crate::eternal_cube_c8b_v1::adds_artifact(state, target)
+    let target_link = live_link(state, target);
+    // The grant recorded here is the one `copy_entry_v1` proves from the
+    // target's history, which reads the target's stored C8b copy
+    // modifications. So this reads the stored ones too, also beneath a newer
+    // Assimilation Aegis copy that hides them from `adds_artifact`, until
+    // the proof and this reader change together (#1173).
+    let copied_c8b_artifact = cfg!(feature = "eternal-fixtures")
+        && target_live.zone == Zone::Battlefield
+        && !is_absorbing_copy(state, target)
+        && crate::eternal_cube_c8b_v1::current_copy_mods(state, target_link)
+            .is_some_and(|mods| mods.added_artifact);
+    let copied_adds_artifact = copied_c8b_artifact
         || crate::eternal_vintage_v1::active_copy(state, target)
         || absorbing_copy_adds_artifact(state, target);
     let mut copied_subtypes: Vec<u16> = copied_card
@@ -1127,7 +1138,6 @@ fn become_absorbing_copy(
     copied_subtypes.dedup();
     let copied_ward = ObjectStateV4::from_card_def(copied_def).ward_generic;
 
-    let target_link = live_link(state, target);
     let link = live_link(state, host);
     let own_def = state.objects.get(host).card_def;
     let existing = absorbing_copy_index(state, host);

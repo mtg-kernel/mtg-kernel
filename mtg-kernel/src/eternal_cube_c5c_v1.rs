@@ -421,6 +421,14 @@ pub(crate) fn invalid_necromancy_aura(state: &GameState, id: ObjectId) -> Option
     Some(!valid)
 }
 
+/// A later indefinite copy on this incarnation has replaced Woodland's
+/// temporary copy. Cleanup no longer has a Woodland effect to end there.
+pub(crate) fn retire_woodland_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        eternal.c5c.woodland_copies.retain(|&link| link != host);
+    }
+}
+
 /// The beginning of a cleanup step: Shifting Woodland copies end ("until end
 /// of turn"), and a Necromancy cast at instant speed this turn is sacrificed
 /// by a trigger ("at the beginning of the next cleanup step").

@@ -306,6 +306,9 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
 }
 
 /// Whether `object` on the battlefield is currently a prototyped permanent.
+/// This is the prototype mark itself, which stays beneath an Assimilation
+/// Aegis copy, or a copy made by Curie's ability, applied over it.
+/// `shows_prototype` tells whether it shows.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
@@ -320,6 +323,29 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
         && pf2c
             .prototyped_permanents
             .contains(&live_link(state, object))
+}
+
+/// Whether `object` on the battlefield shows its prototype mark. A permanent
+/// whose newest copy effect is an Assimilation Aegis copy has the exiled
+/// card's own values (707.2), so it does not, even when that card is the same
+/// printing. Neither does one whose newest copy effect made it a copy of a
+/// card through Curie's ability. The mark stays beneath the copy for when it
+/// ends.
+pub(crate) fn shows_prototype(state: &GameState, object: ObjectId) -> bool {
+    is_prototyped_permanent(state, object)
+        && !crate::standard_cards_v1::overwriting_copy_on_top(state, live_link(state, object))
+}
+
+/// Whether `object`'s current incarnation carries the prototype mark, shown
+/// or beneath a copy effect.
+fn has_prototype_mark(state: &GameState, object: ObjectId) -> bool {
+    state.objects.try_get(object).is_some_and(|live| {
+        let link = ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        };
+        read_state(state).is_some_and(|pf2c| pf2c.prototyped_permanents.contains(&link))
+    })
 }
 
 /// Records that `object` just entered the battlefield as a prototyped spell
@@ -353,10 +379,12 @@ pub(crate) fn clear_prototyped(state: &mut GameState, object: ObjectId) {
     }
 }
 
-/// Saves `object`'s current prototype status before a temporary Saheeli copy
-/// overwrites it (only when not already saved for this incarnation).
+/// Saves `object`'s prototype mark before a temporary Saheeli copy overwrites
+/// it (only when not already saved for this incarnation). The mark is saved
+/// whether or not it shows: an Assimilation Aegis copy beneath Saheeli's
+/// hides it without removing it.
 pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
-    if !is_prototyped_permanent(state, object) {
+    if !has_prototype_mark(state, object) {
         return;
     }
     let link = live_link(state, object);
@@ -366,8 +394,11 @@ pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
     }
 }
 
-/// Restores `object`'s pre-Saheeli prototype status when a temporary Saheeli
-/// copy ends at cleanup or on departure.
+/// Restores `object`'s pre-Saheeli prototype mark when a temporary Saheeli
+/// copy ends at cleanup or on departure. Only the mark returns, also for a
+/// phased-out permanent: the colors are those of whatever the permanent shows
+/// now, which is an Assimilation Aegis copy when one was applied after
+/// Saheeli's.
 pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId) {
     let Some(live) = state.objects.try_get(object) else {
         return;
@@ -389,10 +420,9 @@ pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId)
             false
         }
     });
+    clear_prototyped(state, object);
     if was_prototyped {
-        note_prototyped_entry(state, object);
-    } else {
-        clear_prototyped(state, object);
+        pf2c_state(state).prototyped_permanents.push(link);
     }
 }
 
@@ -417,7 +447,7 @@ pub(crate) fn apply_pending_token_prototyped(state: &mut GameState, object: Obje
 /// Prototype mana value of a battlefield permanent (4 for a prototyped
 /// Boulderbranch Golem). Stack spells read `prototype_stack_mana_value`.
 pub(crate) fn prototype_battlefield_mana_value(state: &GameState, object: ObjectId) -> Option<u16> {
-    if !is_prototyped_permanent(state, object) {
+    if !shows_prototype(state, object) {
         return None;
     }
     definition(state, object)
@@ -443,7 +473,7 @@ pub(crate) fn prototype_stack_mana_value(
 /// Prototype color mask of a spell on the stack or a permanent on the
 /// battlefield (CR 718.3b-c).
 pub(crate) fn prototype_color_mask(state: &GameState, object: ObjectId) -> Option<u8> {
-    if !is_prototyped_stack_spell(state, object) && !is_prototyped_permanent(state, object) {
+    if !is_prototyped_stack_spell(state, object) && !shows_prototype(state, object) {
         return None;
     }
     definition(state, object)
@@ -454,7 +484,7 @@ pub(crate) fn prototype_color_mask(state: &GameState, object: ObjectId) -> Optio
 /// Prototype base power and toughness of a permanent on the battlefield (or a
 /// spell on the stack, if queried).
 pub(crate) fn prototype_base_pt(state: &GameState, object: ObjectId) -> Option<(i32, i32)> {
-    if !is_prototyped_permanent(state, object) && !is_prototyped_stack_spell(state, object) {
+    if !shows_prototype(state, object) && !is_prototyped_stack_spell(state, object) {
         return None;
     }
     definition(state, object)

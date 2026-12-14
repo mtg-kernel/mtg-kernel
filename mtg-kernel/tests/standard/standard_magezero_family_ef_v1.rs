@@ -3620,6 +3620,11 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     resolve_stack(&mut state);
     assert_eq!(battlefield_named(&state, P0, "Gnome Soldier").len(), 2);
     assert!(state.players[0].restricted_mana_pool.0.is_empty());
+
+    // The Barracks has no front-face transform trigger on the next turn.
+    to_main_of(&mut state, P0);
+    assert_eq!(state.objects.get(smithy).v4.face_index, 1);
+    assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
 }
 
 #[test]
@@ -3958,6 +3963,24 @@ fn aegis_controller_chooses_among_exiled_cards_at_resolution() {
             Decision::ChooseEffectOption { option_count, .. } => {
                 assert_eq!(option_count, 2, "mandatory copy has no decline option");
                 let serialized = serde_json::to_string(&state).unwrap();
+                // The raw marker survives in both altered saves. Losing the
+                // first Aegis link must not remap the old answer 0 to the
+                // other card, even if a different ability holds a link.
+                for wrong_ability in [false, true] {
+                    let mut changed: GameState = serde_json::from_str(&serialized).unwrap();
+                    assert!(changed.objects.get(elves).v4.exiled_by.is_some());
+                    let links = &mut changed.engine.linked_exile_records;
+                    let index = links.iter().position(|row| row.exiled == elves).unwrap();
+                    if wrong_ability {
+                        links[index].source.card_def =
+                            card_id_by_name("Agatha's Soul Cauldron").unwrap();
+                    } else {
+                        links.remove(index);
+                    }
+                    let before = changed.state_hash();
+                    assert!(engine::step(&mut changed, Action::ChooseEffectOption(0)).is_err());
+                    assert_eq!(changed.state_hash(), before);
+                }
                 state = serde_json::from_str(&serialized).unwrap();
                 act(&mut state, Action::ChooseEffectOption(1));
                 break;

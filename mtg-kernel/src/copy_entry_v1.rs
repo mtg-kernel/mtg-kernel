@@ -1316,7 +1316,7 @@ pub(crate) fn capture_battlefield_copiable_values(
         event::copiable_token_abilities_v1(state, object).unwrap_or(0);
     let copied_nightmare_v1 =
         crate::effect::harvester_v1::copiable_nightmare(state, object).unwrap_or(false);
-    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object);
+    let prototyped = crate::eternal_pauper_pf2c_v1::shows_prototype(state, object);
     Some(CopiableValuesV1 {
         card_def: live.card_def,
         face_index: live.v4.face_index,
@@ -2181,6 +2181,1162 @@ pub(crate) fn absorbing_form_at_payment(
         && donor_def_and_face_match(state, host, before, card_def, 0, 0)
 }
 
+/// Equip and the Aegis entry trigger publish no source on Targeted. A
+/// surviving stack item, a spell or a recorded *other* ability cannot be
+/// that resolved ability. A different unrecorded ability may be ambiguous.
+fn possible_aegis_target(state: &GameState, item: StackItemId) -> bool {
+    use crate::drakuseth_damage_source_v76::JournalV76;
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent as Event;
+
+    stack_item_in_bounds(state, item)
+        && !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[
+                EventKindV1::PublishedCastIdentityV1,
+                EventKindV1::SpellCopyCreatedV1,
+                EventKindV1::StormCopiesCreatedV1,
+                EventKindV1::StormTriggerPlacedV1,
+                EventKindV1::StormCopyTargetsFinalizedV1,
+                EventKindV1::CopyEntryProvenanceV1,
+                EventKindV1::CopyProducerAbilityPublishedV1,
+                EventKindV1::BanishingPublishedV1,
+                EventKindV1::SourcePowerActivationCommittedV1,
+                EventKindV1::TemporaryControlResolutionV1,
+                EventKindV1::SowerRestrictionResolutionV1,
+                EventKindV1::FixedDamagePaidV3,
+                EventKindV1::EquipmentDamagePublishedV4,
+                EventKindV1::GorehornPublishedV1,
+                EventKindV1::RaidEntryPublishedV1,
+                EventKindV1::FrenziedGoblinPublishedV1,
+                EventKindV1::ZulAshurPublishedV1,
+                EventKindV1::DrakusethDamageSourceV76,
+                EventKindV1::EternalOwnedDrawV1,
+            ])
+            .any(|(_, event)| match event {
+                Event::PublishedCastIdentityV1 { .. }
+                | Event::StormCopiesCreatedV1 { .. }
+                | Event::StormTriggerPlacedV1 { .. }
+                | Event::StormCopyTargetsFinalizedV1 { .. }
+                | Event::CopyProducerAbilityPublishedV1 { .. }
+                | Event::CopyEntryProvenanceV1 { .. } => event_uses_stack_item(event, item, true),
+                Event::SpellCopyCreatedV1 { stack_item_id, .. } => *stack_item_id == item,
+                Event::BanishingPublishedV1 { item: published }
+                | Event::SourcePowerActivationCommittedV1 {
+                    item: published, ..
+                }
+                | Event::TemporaryControlResolutionV1 {
+                    item: published, ..
+                }
+                | Event::SowerRestrictionResolutionV1 {
+                    item: published, ..
+                } => published.v4.stack_item_id == item,
+                Event::FixedDamagePaidV3 { payment } => payment.item.v4.stack_item_id == item,
+                Event::EquipmentDamagePublishedV4 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::GorehornPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::RaidEntryPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::FrenziedGoblinPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::ZulAshurPublishedV1 { publication } => {
+                    publication.item.v4.stack_item_id == item
+                }
+                Event::DrakusethDamageSourceV76 { journal } => matches!(
+                    journal.as_ref(), JournalV76::Published { item: published }
+                        if published.v4.stack_item_id == item
+                ),
+                Event::EternalOwnedDrawV1 { journal } => matches!(
+                    journal.as_ref(), JournalV1::MinscTarget(publication)
+                        if publication.stack_item_id() == item
+                ),
+                _ => false,
+            })
+}
+
+/// Phasing preserves the attachment timestamp. A directly phased
+/// attachment stores its host in the phasing record until it phases in.
+/// An indirectly phased attachment keeps the ordinary link.
+fn attachment_for_timestamp(state: &GameState, link: ObjectLinkV4) -> Option<ObjectLinkV4> {
+    let live = state.objects.try_get(link.object)?;
+    live.v4.attached_to.or_else(|| {
+        if live.zone != Zone::Command {
+            return None;
+        }
+        crate::eternal_e5a_v1::read_state(state)?
+            .phased_out
+            .iter()
+            .find(|row| row.object == link)?
+            .attached_to
+    })
+}
+
+/// Changing hosts updates the attachment's timestamp, even after a later
+/// detach. Use the recipient as a clock only while this is its original
+/// battlefield incarnation and none of its forms could have attached.
+fn unchanged_entry_timestamp(state: &GameState, entry: usize) -> Option<u64> {
+    let CommittedEvent::ZoneChange {
+        object,
+        to: Zone::Battlefield,
+        ..
+    } = state.engine.event_history.get(entry)?
+    else {
+        return None;
+    };
+    let live = state.objects.try_get(*object)?;
+    let can_attach = |id: u16| {
+        CARD_DEFS.get(usize::from(id)).is_none_or(|def| {
+            def.equipment.is_some()
+                || def.attachment.is_some()
+                || [0, 1].into_iter().any(|face| {
+                    let subtypes = def.subtypes_for_face(face);
+                    subtypes.contains(&Subtype::Equipment) || subtypes.contains(&Subtype::Aura)
+                })
+        })
+    };
+    let recipient = ObjectLinkV4 {
+        object: *object,
+        zone_change_count: live.zone_change_count,
+    };
+    if !crate::state::battlefield_incarnation_holds(state, recipient)
+        || attachment_for_timestamp(state, recipient).is_some()
+        || can_attach(live.card_def)
+        || crate::standard_cards_v1::had_card_def_matching(
+            state,
+            *object,
+            live.zone_change_count,
+            can_attach,
+        )
+        || zone_and_zcc_at(state, *object, entry)
+            != Some((Zone::Battlefield, live.zone_change_count))
+    {
+        return None;
+    }
+    live.v4.layer_timestamp
+}
+
+/// Targeted records name the exact target but do not preserve the source
+/// of an ordinary equip activation. Use them only to constrain the window.
+fn could_be_aegis_target(state: &GameState, link: ObjectLinkV4, event: &CommittedEvent) -> bool {
+    matches!(event, CommittedEvent::Targeted {
+        target,
+        target_zone_change_count,
+        targeting_stack_item,
+        ..
+    } if *target == link.object
+        && *target_zone_change_count == link.zone_change_count
+        && possible_aegis_target(state, *targeting_stack_item))
+}
+
+/// An entry copy or a paid token can itself be the prototyped Golem.
+/// The caller has already checked the donor's definition and modifiers.
+/// For this same-printing mismatch require the earlier receipt on this
+/// incarnation, in addition to the live prototype and the Aegis evidence.
+fn copied_prototype_origin(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    entry: usize,
+    printing: u16,
+) -> bool {
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    let is_prototype = |values: &CopiableValuesV1| {
+        values.card_def == printing && values.face_index == 0 && values.prototyped
+    };
+    let history = &state.engine.event_history;
+    if crate::eternal_vintage_v1::active_copy(state, donor.object) {
+        if let Some(copy) = noncast_entry_link(state, donor, entry) {
+            return copy.values.as_ref().is_some_and(is_prototype);
+        }
+        // A cast Metamorph retains its physical copy record and the
+        // prototype mark, but no separate noncast values.
+        let Some(metamorph) = card_id_by_name("Phyrexian Metamorph") else {
+            return false;
+        };
+        return crate::standard_cards_v1::archived_copy_printing(state, donor, printing)
+            == Some(metamorph)
+            && history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .take_while(|(at, _)| *at < entry)
+                .any(|(at, event)| matches!(event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == donor.object
+                        && receipt.stack_zone_change_count.checked_add(1) == Some(donor.zone_change_count)
+                        && crate::cast_identity_v1::checked_printing(state, at, receipt, live.owner)
+                            == Ok(Some(metamorph))));
+    }
+    history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < entry)
+        .any(|(_, event)| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return false;
+            };
+            match journal.as_ref() {
+                ProvenanceV1::TokenCopyCreated { token, values, .. } => {
+                    live.v4.is_token && *token == donor && is_prototype(values)
+                }
+                ProvenanceV1::EntryCopyApplied { host, values, .. } => {
+                    !live.v4.is_token && *host == donor && is_prototype(values)
+                }
+                _ => false,
+            }
+        })
+}
+
+/// A returned card loses its exile link, and moving the Aegis removes the
+/// active copy. Check the evidence that survives both moves. Only a physical
+/// prototype can explain a different printing here. For the same printing
+/// also check whether the host entered as a copy of that prototype.
+fn aegis_over_prototype_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    entry: usize,
+    borrowed: u16,
+    face: u8,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    let Some(live) = state.objects.try_get(donor.object) else {
+        return false;
+    };
+    if face != 0
+        || live.v4.face_index != 0
+        || live.zone_change_count != donor.zone_change_count
+        || !crate::eternal_pauper_pf2c_v1::shows_prototype(state, donor.object)
+        || !had_card_def(state, donor.object, donor.zone_change_count, live.card_def)
+        || !had_card_def(state, donor.object, donor.zone_change_count, borrowed)
+        || CARD_DEFS
+            .get(usize::from(live.card_def))
+            .and_then(crate::eternal_pauper_pf2c_v1::prototype_profile)
+            .is_none()
+        || !CARD_DEFS
+            .get(usize::from(borrowed))
+            .is_some_and(crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def)
+        || zone_and_zcc_before(state, donor.object, entry)
+            != Some((Zone::Battlefield, donor.zone_change_count))
+    {
+        return false;
+    }
+    let physical = !live.v4.is_token
+        && archived_copy_printing(state, donor, live.card_def) == Some(live.card_def);
+    let same_printing_copy =
+        || live.card_def == borrowed && copied_prototype_origin(state, donor, entry, borrowed);
+    if !physical && !same_printing_copy() {
+        return false;
+    }
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .take_while(|(at, _)| *at < entry)
+        .any(|(at, event)| {
+            let CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Exile,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            *object != donor.object
+                && aegis_exile_at_choice(state, donor, *object, at, entry, borrowed)
+        })
+}
+
+/// A Banishing Light or Fiend/Journey exile can retain independent
+/// evidence after the card and source both moved (CR 607.2a).
+fn foreign_exile(state: &GameState, exile: usize, object: ObjectId, generation: u32) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::BanishingLinkInstalledV1,
+            EventKindV1::LinkedExileDepartureV1,
+        ])
+        .any(|(_, event)| match event {
+            CommittedEvent::BanishingLinkInstalledV1 {
+                exile_history_index,
+                ..
+            } => *exile_history_index == exile as u64,
+            CommittedEvent::LinkedExileDepartureV1 { exiled, .. } => {
+                exiled.object == object && exiled.zone_change_count == generation
+            }
+            _ => false,
+        })
+}
+
+/// Woodland can become an Aegis without another -2. Its graveyard
+/// target is not journaled. A second physical Aegis must nevertheless
+/// have been available between becoming Woodland and the possible equip.
+fn woodland_had_aegis_model(
+    state: &GameState,
+    source: ObjectId,
+    aegis: u16,
+    since: usize,
+    equip: usize,
+) -> bool {
+    use crate::standard_cards_v1::{archived_copy_printing, had_card_def};
+    state.objects.iter().any(|(object, live)| {
+        if object == source
+            || live.v4.is_token
+            || (live.card_def != aegis
+                && !had_card_def(state, object, live.zone_change_count, aegis))
+        {
+            return false;
+        }
+        let current = ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        };
+        if archived_copy_printing(state, current, live.card_def).is_some_and(|def| def != aegis) {
+            return false;
+        }
+        matches!(
+            zone_and_zcc_at(state, object, since),
+            Some((Zone::Graveyard, _))
+        ) || state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::ZoneChange])
+            .take_while(|(at, _)| *at < equip)
+            .any(|(at, event)| {
+                at > since
+                    && matches!(event, CommittedEvent::ZoneChange {
+                    object: moved, to: Zone::Graveyard, ..
+                } if *moved == object)
+            })
+    })
+}
+
+/// Becoming an Aegis in play cannot give the source an earlier entry
+/// trigger. Check the model when an entry copy identifies it. A cast
+/// Metamorph saves its definitions but no ordinary model link, so require
+/// that another permanent could have supplied the Aegis at its entry.
+fn could_enter_as_aegis(
+    state: &GameState,
+    source: ObjectLinkV4,
+    printed: Option<u16>,
+    token: bool,
+    exile: usize,
+    aegis: u16,
+) -> bool {
+    if printed == Some(aegis) {
+        return true;
+    }
+    if !crate::standard_cards_v1::had_card_def(
+        state,
+        source.object,
+        source.zone_change_count,
+        aegis,
+    ) {
+        return false;
+    }
+    if let Some(copy) = noncast_entry_link(state, source, exile) {
+        return copy.copied.card_def == aegis;
+    }
+    for (_, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+        .take_while(|(at, _)| *at < exile)
+    {
+        let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+            continue;
+        };
+        if let ProvenanceV1::EntryCopyApplied { host, values, .. } = journal.as_ref() {
+            if *host == source {
+                return values.card_def == aegis && values.face_index == 0;
+            }
+        }
+    }
+    if token {
+        // A token made by a spell copy can have a stack move instead.
+        // For a created token the creation event records the printing.
+        return !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CreateToken])
+            .take_while(|(at, _)| *at < exile)
+            .any(|(_, event)| {
+                matches!(event, CommittedEvent::CreateToken { object, token_def, .. }
+                if *object == source.object && *token_def != aegis)
+            });
+    }
+    printed.is_none()
+        || printed == card_id_by_name("Phyrexian Metamorph")
+            && latest_battlefield_entry(state, source.object, exile).is_some_and(|entered| {
+                any_permanent_named_on_battlefield_at(
+                    state,
+                    "Assimilation Aegis",
+                    Some(source.object),
+                    entered,
+                )
+            })
+}
+
+/// A different host rules out this borrow only when we can date that
+/// attachment before entry. After the equipment leaves, a move in
+/// either order can leave the same records.
+fn aegis_source_at_entry(
+    state: &GameState,
+    source: ObjectLinkV4,
+    host: ObjectLinkV4,
+    card: ObjectLinkV4,
+    exile: usize,
+    entry: usize,
+    aegis: u16,
+) -> bool {
+    let Some(equipment) = state.objects.try_get(source.object) else {
+        return false;
+    };
+    let current = ObjectLinkV4 {
+        object: source.object,
+        zone_change_count: equipment.zone_change_count,
+    };
+    if crate::state::battlefield_incarnation_holds(state, source)
+        && attachment_for_timestamp(state, source).is_some_and(|other| other != host)
+        && equipment
+            .v4
+            .layer_timestamp
+            .zip(unchanged_entry_timestamp(state, entry))
+            .is_some_and(|(attached, entered)| attached < entered)
+    {
+        return false;
+    }
+    let printed =
+        crate::standard_cards_v1::archived_copy_printing(state, current, equipment.card_def);
+    if !could_enter_as_aegis(state, source, printed, equipment.v4.is_token, exile, aegis) {
+        return false;
+    }
+    // Track possible equips in order. Being able to stay attached is
+    // different from being able to start a borrow. Later unrelated aims
+    // cannot erase an earlier equip, but a forced detachment does.
+    let mut form = None;
+    let mut equipped = false;
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::UpkeepBegan,
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::Transformed,
+            EventKindV1::Targeted,
+        ])
+        .take_while(|(at, _)| *at < entry)
+    {
+        match event {
+            CommittedEvent::Targeted { .. } => {
+                if !equipped
+                    && at > exile
+                    && could_be_aegis_target(state, host, event)
+                    && zone_and_zcc_before(state, card.object, at)
+                        == Some((Zone::Exile, card.zone_change_count))
+                    && form.is_none_or(|(def, face, since)| {
+                        face == 0
+                            && (def == aegis
+                                || (Some(def) == card_id_by_name("Shifting Woodland")
+                                    && woodland_had_aegis_model(
+                                        state,
+                                        source.object,
+                                        aegis,
+                                        since,
+                                        at,
+                                    )))
+                    })
+                {
+                    equipped = true;
+                }
+                continue;
+            }
+            CommittedEvent::UpkeepBegan { .. } => form = None,
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => {
+                let ProvenanceV1::SaheeliApplied {
+                    source: walker,
+                    stack_item,
+                    host,
+                    model,
+                    values,
+                } = journal.as_ref()
+                else {
+                    continue;
+                };
+                if *host != source
+                    || !validate_saheeli_provenance(
+                        state,
+                        at,
+                        *walker,
+                        *stack_item,
+                        *host,
+                        *model,
+                        values,
+                        0,
+                    )
+                {
+                    continue;
+                }
+                form = Some((values.card_def, values.face_index, at));
+            }
+            CommittedEvent::Transformed { object, face_index } if *object == source.object => {
+                let Some((def, old, since)) = form else {
+                    continue;
+                };
+                if *face_index > 1 || old == *face_index {
+                    return false;
+                }
+                form = Some((def, *face_index, since));
+            }
+            _ => continue,
+        }
+        if form.is_some_and(|(card, face, _)| !can_stay_attached(card, face)) {
+            equipped = false;
+        }
+    }
+    equipped
+}
+
+/// Reconfigure can keep a printed creature attached. A legal Aura also
+/// keeps its host and timestamp through a change of form.
+fn can_stay_attached(card: u16, face: u8) -> bool {
+    CARD_DEFS.get(usize::from(card)).is_some_and(|def| {
+        let subtypes = def.subtypes_for_face(face);
+        def.equipment.is_some()
+            || subtypes.contains(&Subtype::Equipment)
+            || def.attachment.is_some()
+            || def.bestow.is_some()
+            || subtypes.contains(&Subtype::Aura)
+            || crate::standard_cards_v1::is_aura(def)
+    })
+}
+
+/// A Prepare copy keeps its last stack zone when it ceases. Its cast
+/// ends at the matching departure, even without a ZoneChange.
+fn cast_still_on_stack_before(
+    state: &GameState,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    published: usize,
+    before: usize,
+) -> bool {
+    if zone_and_zcc_before(state, receipt.spell, before)
+        != Some((Zone::Stack, receipt.stack_zone_change_count))
+    {
+        return false;
+    }
+    receipt.origin_zone != Zone::Exile
+        || !state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PrepareCopyCeasedV1])
+            .take_while(|(at, _)| *at < before)
+            .any(|(at, event)| {
+                at > published
+                    && matches!(event, CommittedEvent::PrepareCopyCeasedV1 { stack_item_id }
+                        if *stack_item_id == receipt.stack_item_id)
+            })
+}
+
+/// A spell copy gets its own stack item. Countering the original leaves
+/// the copy in place. The copy can cease or move off the stack, as when
+/// a copy of Sage of the Skies enters the battlefield as a token.
+fn spell_copy_still_on_stack_before(
+    state: &GameState,
+    object: ObjectId,
+    item: StackItemId,
+    created: usize,
+    before: usize,
+) -> bool {
+    // A concealed template can stand for several copies in an export.
+    // Only a distinct copy object can be dated by its zone change alone.
+    let distinct = state
+        .objects
+        .try_get(object)
+        .is_some_and(|source| source.spell_copy_origin.is_some());
+    let exit = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1, EventKindV1::ZoneChange])
+        .skip_while(|(at, _)| *at <= created)
+        .find_map(|(at, event)| match event {
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } if *copy == object && *stack_item_id == item => Some(at),
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Stack,
+                ..
+            } if distinct && *moved == object => Some(at),
+            _ => None,
+        });
+    // The arena can retain Zone::Stack after a copy has ceased. Without
+    // a dated exit, require the exact live row to establish overlap.
+    if let Some(at) = exit {
+        return at > before;
+    }
+    state.stack.iter().any(|row| {
+        row.kind == StackItemKind::Spell
+            && row.is_copy
+            && row.source == object
+            && row.v4.stack_item_id == item
+    })
+}
+
+const AEGIS_WINDOW_EVENTS: &[EventKindV1] = &[
+    EventKindV1::ZoneChange,
+    EventKindV1::Targeted,
+    EventKindV1::PublishedCastIdentityV1,
+    EventKindV1::SpellCopyCreatedV1,
+    EventKindV1::SpellCopyCeasedV1,
+    EventKindV1::PrepareCopyCeasedV1,
+    EventKindV1::UpkeepBegan,
+    EventKindV1::BeginningPrecombatMainV1,
+    EventKindV1::BeginningOfCombat,
+    EventKindV1::DeclaredAttacker,
+    EventKindV1::ControllerAttacked,
+    EventKindV1::CombatDamageToPlayer,
+    EventKindV1::BeginningEndStep,
+];
+
+/// The same empty-stack boundaries used by engine::needs_empty_stack_v1.
+fn empty_stack_step(event: &CommittedEvent) -> bool {
+    matches!(
+        event,
+        CommittedEvent::UpkeepBegan { .. }
+            | CommittedEvent::BeginningPrecombatMainV1 { .. }
+            | CommittedEvent::BeginningOfCombat { .. }
+            | CommittedEvent::DeclaredAttacker { .. }
+            | CommittedEvent::ControllerAttacked { .. }
+            | CommittedEvent::CombatDamageToPlayer { .. }
+            | CommittedEvent::BeginningEndStep { .. }
+    )
+}
+
+/// A return from linked exile can interrupt the payment of a spell.
+/// Check the departing permanent and the printed cost together. The
+/// optional-cost marker used by trigger collection is transient.
+fn returned_during_cast_payment(
+    state: &GameState,
+    entered: usize,
+    published: usize,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+) -> bool {
+    use crate::card_def::{CostComponent as Cost, OptionalAdditionalCostDef as Optional};
+
+    let history = &state.engine.event_history;
+    // Multiple linked cards may have returned from the same departure.
+    let Some((left, object, Zone::Battlefield, to)) = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .take_while(|(at, _)| *at < entered)
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                from: Zone::Exile,
+                to: Zone::Battlefield,
+                ..
+            } => None,
+            CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } => Some((at, *object, *from, *to)),
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    // A previous sacrifice of this card stops counting once it changes
+    // zones. A replacement may have changed the destination of this one.
+    let sacrificed = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::Sacrificed])
+        .take_while(|(at, _)| *at < left)
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::Sacrificed {
+                object: paid,
+                controller_before,
+                ..
+            } if *paid == object => Some(*controller_before == receipt.controller),
+            CommittedEvent::ZoneChange { object: moved, .. } if *moved == object => Some(false),
+            _ => None,
+        })
+        .last()
+        == Some(true);
+    if !sacrificed && to != Zone::Hand {
+        return false;
+    }
+    let Some(spell) = state.objects.try_get(receipt.spell) else {
+        return false;
+    };
+    let printing =
+        crate::cast_identity_v1::checked_printing(state, published, receipt, spell.owner);
+    let def = match printing {
+        Ok(Some(id)) => &CARD_DEFS[usize::from(id)],
+        Ok(None) => return true,
+        Err(()) => return false,
+    };
+    if sacrificed
+        && (matches!(
+            def.optional_additional_cost,
+            Some(Optional::Bargain | Optional::Casualty(_))
+        ) || crate::eternal_cost_choice_v1::applies(def))
+    {
+        return true;
+    }
+    let costs = [
+        def.additional_cost,
+        def.alt_cost.as_ref().map(|alt| alt.components),
+        def.flashback.as_ref().map(|flashback| flashback.cost),
+        def.escape.as_ref().map(|escape| escape.cost),
+    ];
+    costs
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|cost| match cost {
+            Cost::SacrificeControlled { .. }
+            | Cost::SacrificeLands(_)
+            | Cost::SacrificeOtherControlledCreatures(_)
+            | Cost::SacrificeCreatureOrPayMana(_) => sacrificed,
+            Cost::ReturnControlledPermanentToOwnersHand(_)
+            | Cost::ReturnControlledPermanentsToOwnersHandV1 { .. } => {
+                !sacrificed && to == Zone::Hand
+            }
+            _ => false,
+        })
+}
+
+/// A permanent spell that entered the battlefield from *below* the
+/// Aegis has already waited out its trigger. Require the same cast or
+/// copy. A later response can itself enter before the trigger resolves.
+fn permanent_spell_below_aegis(
+    state: &GameState,
+    spell: ObjectId,
+    entered: usize,
+    resolved: usize,
+) -> bool {
+    let Some((Zone::Stack, generation)) = zone_and_zcc_before(state, spell, resolved) else {
+        return false;
+    };
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .take_while(|(at, _)| *at < entered)
+        .any(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                receipt.spell == spell && receipt.stack_zone_change_count == generation
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => {
+                *copy == spell
+                    && spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, entered)
+            }
+            _ => false,
+        })
+}
+
+/// Etali can cast a second child while the Aegis that returned during
+/// Beseech's payment still awaits placement. Alternatively, a resolving
+/// spell can cast a child, but it must finish before the Aegis can exile.
+fn may_defer_aegis_placement(
+    state: &GameState,
+    entered: usize,
+    origin: Option<Zone>,
+    published: usize,
+    exile: usize,
+) -> bool {
+    if origin == Some(Zone::Stack) {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    if origin == Some(Zone::Exile)
+        && matches!(history.get(published), Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+            if returned_during_cast_payment(state, entered, published, receipt))
+    {
+        return true;
+    }
+    history
+        .of_kinds_v2(&[
+            EventKindV1::PublishedCastIdentityV1,
+            EventKindV1::SpellCopyCreatedV1,
+        ])
+        .take_while(|(at, _)| *at < entered)
+        .any(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                cast_still_on_stack_before(state, receipt, at, published)
+                    && !cast_still_on_stack_before(state, receipt, at, exile)
+            }
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => {
+                spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, published)
+                    && !spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile)
+            }
+            _ => false,
+        })
+}
+
+/// The supported batch (Etali) casts a card from each player's exile
+/// under one controller. A later spell from hand cannot be its second
+/// child, even if the first spell really did pay with a permanent.
+fn second_exiled_cast(state: &GameState, first: usize, event: &CommittedEvent) -> bool {
+    matches!(
+        (state.engine.event_history.get(first), event),
+        (
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt: a }),
+            CommittedEvent::PublishedCastIdentityV1 { receipt: b }
+        ) if a.origin_zone == Zone::Exile
+            && b.origin_zone == Zone::Exile
+            && a.controller == b.controller
+            && a.owner != b.owner
+    )
+}
+
+/// An Aegis trigger targets during placement, before priority. Bound
+/// that choice by the source's last battlefield entry and the spells
+/// which were above or below the trigger. Test every aim in the window:
+/// a later response may have targeted the very same creature.
+fn aegis_target_in_entry_window(
+    state: &GameState,
+    source: ObjectId,
+    entry: usize,
+    creature: ObjectLinkV4,
+    exile: usize,
+) -> bool {
+    // The caller knows the source is on the battlefield at the receiver's
+    // entry. Its most recent entry identifies that exact incarnation.
+    let history = &state.engine.event_history;
+    let Some((entered, origin)) = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::CreateToken])
+        .take_while(|(at, _)| *at < entry)
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *object == source => Some((at, Some(*from))),
+            CommittedEvent::CreateToken { object, .. } if *object == source => Some((at, None)),
+            _ => None,
+        })
+        .last()
+    else {
+        return false;
+    };
+    if entered >= exile {
+        return false;
+    }
+    let mut after = entered;
+    let mut before = exile;
+    // Placement can be deferred through the cast being paid for and,
+    // for an exile batch, one more cast by the same player.
+    enum Placement {
+        Open,
+        PossibleSecondCast,
+        Closed,
+    }
+    let mut placement = Placement::Open;
+    let mut aim = None;
+    for (at, event) in history
+        .of_kinds_v2(AEGIS_WINDOW_EVENTS)
+        .skip_while(|(at, _)| *at <= entered)
+        .take_while(|(at, _)| *at < exile)
+    {
+        let (item, waiting) = match event {
+            event if empty_stack_step(event) => return false,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } if permanent_spell_below_aegis(state, *object, entered, at) => return false,
+            CommittedEvent::ZoneChange {
+                from: Zone::Stack, ..
+            }
+            | CommittedEvent::SpellCopyCeasedV1 { .. }
+            | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
+                // A resolving parent (Show and Tell) can leave before
+                // placement. After placement, a later aim is too late.
+                if matches!(placement, Placement::Closed) || aim.is_some() {
+                    before = before.min(at);
+                }
+                placement = Placement::Closed;
+                continue;
+            }
+            CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            } => {
+                // A spell records its own targets immediately before its
+                // publication. A different aim already closes that window.
+                if aim
+                    .replace(*targeting_stack_item)
+                    .is_some_and(|item| item != *targeting_stack_item)
+                {
+                    placement = Placement::Closed;
+                }
+                continue;
+            }
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => (
+                receipt.stack_item_id,
+                cast_still_on_stack_before(state, receipt, at, exile),
+            ),
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            } => (
+                *stack_item_id,
+                spell_copy_still_on_stack_before(state, *copy, *stack_item_id, at, exile),
+            ),
+            _ => continue,
+        };
+        if aim.take().is_none_or(|targeting| targeting == item)
+            && match placement {
+                Placement::Open => may_defer_aegis_placement(state, entered, origin, at, exile),
+                Placement::PossibleSecondCast => second_exiled_cast(state, after, event),
+                Placement::Closed => false,
+            }
+        {
+            // A counter can remove a spell *below* the trigger after
+            // placement. A later exit does not date the original choice.
+            placement = match placement {
+                Placement::Open => Placement::PossibleSecondCast,
+                _ => Placement::Closed,
+            };
+            after = at;
+        } else {
+            // A response above the trigger must finish before it can exile
+            // its target. Later abilities cannot supply that missing target.
+            if waiting {
+                return false;
+            }
+            placement = Placement::Closed;
+            before = before.min(at);
+        }
+    }
+    history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .take_while(|(at, _)| *at < before)
+        .any(|(at, event)| at > after && could_be_aegis_target(state, creature, event))
+}
+
+/// Date only the first move of this card out of its linked exile. A card
+/// taken by Karn is no longer owed a return, even if it is later exiled again.
+fn aegis_exile_exit(state: &GameState, card: ObjectLinkV4, exile: usize) -> Option<(usize, Zone)> {
+    let (at, to) = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .skip_while(|(at, _)| *at <= exile)
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Exile,
+                to,
+                ..
+            } if *object == card.object => Some((at, *to)),
+            _ => None,
+        })?;
+    (zone_and_zcc_before(state, card.object, at) == Some((Zone::Exile, card.zone_change_count)))
+        .then_some((at, to))
+}
+
+/// The source's departure commits first. Its immediate return can have
+/// intervening receipts or other linked returns, but cannot wait through
+/// another spell, step or battlefield departure. Containment Priest can
+/// turn this move into Exile -> Exile, starting a new incarnation.
+fn aegis_return_matches(
+    state: &GameState,
+    source: ObjectLinkV4,
+    entry: usize,
+    card: ObjectLinkV4,
+    exit: Option<(usize, Zone)>,
+    printing: u16,
+) -> bool {
+    let history = &state.engine.event_history;
+    let left = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .skip_while(|(at, _)| *at <= entry)
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                ..
+            } if *object == source.object => Some(at),
+            _ => None,
+        });
+    if let Some((at, Zone::Battlefield)) = exit {
+        if left.is_none_or(|departure| at < departure)
+            && !CARD_DEFS[usize::from(printing)].has_type(crate::card_def::CardType::Land)
+        {
+            return false;
+        }
+    }
+    let Some(left) = left else {
+        return crate::state::battlefield_incarnation_holds(state, source);
+    };
+    if zone_and_zcc_before(state, source.object, left)
+        != Some((Zone::Battlefield, source.zone_change_count))
+    {
+        return false;
+    }
+    let Some(when_source_left) = zone_and_zcc_before(state, card.object, left) else {
+        return false;
+    };
+    if when_source_left != (Zone::Exile, card.zone_change_count) {
+        return true;
+    }
+    let Some((returned, to)) = exit else {
+        return false;
+    };
+    if returned <= left {
+        return false;
+    }
+    match to {
+        Zone::Battlefield => {}
+        Zone::Exile
+            if any_permanent_named_on_battlefield_at(
+                state,
+                crate::eternal_sideboard_s1a_v1::CONTAINMENT_PRIEST,
+                None,
+                returned,
+            ) => {}
+        _ => return false,
+    }
+    !history
+        .of_kinds_v2(AEGIS_WINDOW_EVENTS)
+        .skip_while(|(at, _)| *at <= left)
+        .take_while(|(at, _)| *at < returned)
+        .any(|(_, event)| match event {
+            CommittedEvent::ZoneChange { from, .. } => {
+                matches!(from, Zone::Battlefield | Zone::Stack)
+            }
+            CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCopyCreatedV1 { .. }
+            | CommittedEvent::SpellCopyCeasedV1 { .. }
+            | CommittedEvent::PrepareCopyCeasedV1 { .. }
+            | CommittedEvent::Targeted { .. } => true,
+            _ => empty_stack_step(event),
+        })
+}
+
+fn aegis_exile_at_choice(
+    state: &GameState,
+    host: ObjectLinkV4,
+    object: ObjectId,
+    exile: usize,
+    entry: usize,
+    borrowed: u16,
+) -> bool {
+    use crate::standard_cards_v1::archived_copy_printing;
+    let Some(card) = state.objects.try_get(object) else {
+        return false;
+    };
+    let current = ObjectLinkV4 {
+        object,
+        zone_change_count: card.zone_change_count,
+    };
+    if card.v4.is_token {
+        return false;
+    }
+    let Some((Zone::Exile, generation)) = zone_and_zcc_at(state, object, exile) else {
+        return false;
+    };
+    let printing = archived_copy_printing(state, current, card.card_def).or_else(|| {
+        crate::standard_cards_v1::stacked_printing_after_exile(state, current, generation)
+    });
+    if printing != Some(borrowed) || foreign_exile(state, exile, object, generation) {
+        return false;
+    }
+    // This battlefield-to-exile move advances the incarnation once.
+    let Some(prior) = generation.checked_sub(1) else {
+        return false;
+    };
+    let creature = ObjectLinkV4 {
+        object,
+        zone_change_count: prior,
+    };
+    let Some(aegis) = card_id_by_name("Assimilation Aegis") else {
+        return false;
+    };
+    let exiled = ObjectLinkV4 {
+        object,
+        zone_change_count: generation,
+    };
+    let exit = aegis_exile_exit(state, exiled, exile);
+
+    // A nontoken's link survives Karn taking the card out of exile.
+    // Only the departure of this incarnation of the equipment removes it.
+    // Phasing or copying a different permanent preserves the link.
+    let link =
+        state.engine.linked_exile_records.iter().find(|record| {
+            record.exiled == object && record.exiled_zone_change_count == generation
+        });
+    // The same Aegis must have been present from targeting through entry.
+    // A later copy can obscure its printing or the returned card's.
+    let source_matches = |id: ObjectId, pinned: Option<u32>| {
+        if id == host.object || id == object {
+            return false;
+        }
+        let Some((Zone::Battlefield, zcc)) = zone_and_zcc_before(state, id, entry) else {
+            return false;
+        };
+        let source = ObjectLinkV4 {
+            object: id,
+            zone_change_count: zcc,
+        };
+        pinned.is_none_or(|generation| generation == zcc)
+            && (link.is_some() || !crate::state::battlefield_incarnation_holds(state, source))
+            && aegis_return_matches(state, source, entry, exiled, exit, borrowed)
+            && aegis_target_in_entry_window(state, id, entry, creature, exile)
+            && aegis_source_at_entry(state, source, host, exiled, exile, entry, aegis)
+    };
+    if let Some(record) = link {
+        let source = record.source;
+        return source.zone == Zone::Battlefield
+            && source.card_def == aegis
+            && record.exiled_card_def == borrowed
+            && record.exiled_owner == card.owner
+            && (card.zone_change_count != generation
+                || card.v4.exiled_by
+                    == Some(ObjectLinkV4 {
+                        object: source.source,
+                        zone_change_count: source.zone_change_count,
+                    }))
+            && source_matches(source.source, Some(source.zone_change_count));
+    }
+    if card.zone_change_count == generation {
+        return card
+            .v4
+            .exiled_by
+            .is_some_and(|link| source_matches(link.object, Some(link.zone_change_count)));
+    }
+    // A Metamorph that entered as the Aegis can already be in a new
+    // zone. Use saved printings to find candidates, then check the exact
+    // battlefield incarnation above, never the graveyard incarnation.
+    state
+        .objects
+        .iter()
+        .any(|(id, live)| live.card_def == aegis && source_matches(id, None))
+        || state.standard_v1.as_ref().is_some_and(|standard| {
+            standard
+                .saved_copy_printings_v1()
+                .any(|(id, _, printing)| printing == aegis && source_matches(id, None))
+        })
+}
+
 fn donor_def_and_face_match(
     state: &GameState,
     donor: ObjectLinkV4,
@@ -2188,6 +3344,18 @@ fn donor_def_and_face_match(
     card_def: u16,
     face_index: u8,
     depth: u8,
+) -> bool {
+    donor_matches_at_entry(state, donor, at, card_def, face_index, depth, false)
+}
+
+fn donor_matches_at_entry(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    card_def: u16,
+    face_index: u8,
+    depth: u8,
+    nonprototype_metamorph: bool,
 ) -> bool {
     if depth > 8 || face_index > 1 {
         return false;
@@ -2334,7 +3502,9 @@ fn donor_def_and_face_match(
             {
                 return false;
             }
-        } else if live.card_def != card_def
+        } else if (live.card_def != card_def
+            && !(nonprototype_metamorph
+                && aegis_over_prototype_at_entry(state, donor, at, card_def, face_index)))
             || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
                 != Some(face_index)
         {
@@ -4071,13 +5241,14 @@ pub(crate) fn validate_completed_copy(
             return false;
         }
     } else {
-        if !donor_def_and_face_match(
+        if !donor_matches_at_entry(
             state,
             donor_link,
             entry,
             copy.copied.card_def,
             face_index,
             0,
+            !prototyped,
         ) {
             return false;
         }
@@ -4136,7 +5307,16 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
-                if prototyped != live_vals.prototyped {
+                if prototyped != live_vals.prototyped
+                    && (prototyped
+                        || !aegis_over_prototype_at_entry(
+                            state,
+                            donor_link,
+                            entry,
+                            copy.copied.card_def,
+                            face_index,
+                        ))
+                {
                     return false;
                 }
                 let donor_was_absorbing =

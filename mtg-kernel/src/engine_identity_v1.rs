@@ -18,6 +18,21 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 17 preserves the order of copy effects from Assimilation Aegis, Saheeli
+/// and abilities such as Curie's. When a copy ends, the newest remaining
+/// effect determines which abilities, copy modifications and prototype
+/// characteristics the permanent shows (#1211). A resolving Curie or
+/// Thespian's Stage ability grants its copy the specified ability even if
+/// the source has changed form since activation (#1213). Curie records
+/// departing power only for a draw still waiting to count its cards,
+/// including one awaiting placement during lethal combat.
+/// Copying a permanent takes the prototype characteristics it shows.
+/// A reanimated Metamorph keeps the borrowed form after the Aegis moves.
+/// Aegis may lend only a card its own linked entry ability exiled.
+/// Woodland's expiration does not end a later Curie or Stage copy.
+/// Absorbing Man and Thousand Moons Smithy trigger at precombat main
+/// only while their printed ability is active on the battlefield.
+///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).
 ///
@@ -66,7 +81,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 16;
+pub const ENGINE_RULES_VERSION_V1: u32 = 17;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
