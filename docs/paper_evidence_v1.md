@@ -90,6 +90,12 @@ The two-engine uniform checks have no model or search. They use different
 builds, prompts and deals. Neither cost table predicts a complete game
 after switching policies. Keep both separate from learner wall time.
 
+The [Spy versus Wildfire replay](paper_uct_cache_replay_v1.md) checks
+another question with another algorithm. Could a cache skip identical
+scoring requests while persistent UCT kept the same moves and backups?
+In these two recorded searches, enabling a 64 MiB prediction cache saved
+1,224 of 180,859 calls. The public archive measures no wall time.
+
 ## Claim index and boundaries
 
 | Question | Evidence | What remains open |
@@ -169,13 +175,21 @@ to the last. The choices lead to the same orders. The model sees very different
 questions. Which one is faster to learn from, and does the player still see
 everything it needs?
 
-Consider another choice. A player can ask a network for one recommendation
-or use it to explore possible futures. In three recorded decisions the
-player could get a distribution over the current moves with three calls.
-Exploring alternatives took 450 calls. Ten times in one game the search
-picked a different move from the direct sample. We never saw how those
-other moves would have played out. That is why the next question concerns
-the results of many matched games under a fixed budget.
+Now imagine picking Lotleth Giant from a graveyard. The search found it
+at row 28. When it came time to play, that row contained Sagu Wildling.
+The player had to find the Giant again, at row 19. That happened at
+[decision 192](paper_uct_cache_replay_v1.md) in a recorded game. Even
+when two menus offer the same target, remembering a number can send
+the wrong creature back to the battlefield.
+
+In another game, Burn faced a choice on turn three. The network sampled
+“pass.” Search explored several futures and began casting Lava Dart
+instead. That was one of ten disagreements in the game. We can reconstruct
+the 149 visits to the spell and the 73 visits to passing at d44.
+We cannot see how the game would have ended had Burn passed.
+Across three recorded decisions, direct sampling took three network calls
+and search took 450. To ask whether the extra work pays off, we need
+results from many matched games under a fixed budget.
 
 For a technical account, follow one decision through four stages.
 
