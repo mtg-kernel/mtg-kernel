@@ -8802,11 +8802,21 @@ fn ceased_prepare_cast_v1(
 /// copy's unique recorded departure after its own cast and, when the
 /// targeting spell's announcement is on record, after that announcement. A
 /// copied spell can inherit a target chosen before the departure.
+///
+/// Once its targeting is final, an original item also needs its own marker
+/// naming this incarnation, which the targeting writer records for stack
+/// targets. It first chose the copy while that was still on the stack, and
+/// with one target it never names it again, since a changed target replaces
+/// it. A redirected multi-target item may name it again after the
+/// departure. A spell copy records its targets only after any choice of new
+/// ones, and may name an inherited target after the departure. Every marker
+/// falls after the Prepare copy's cast.
 fn ceased_prepare_stack_target_v1(
     state: &GameState,
     item: &StackItem,
     object: ObjectId,
     live: &crate::state::GameObject,
+    require_targeting_events: bool,
 ) -> Result<bool, String> {
     if live.zone != Zone::Stack
         || state.stack.iter().any(|row| row.source == object)
@@ -8822,7 +8832,45 @@ fn ceased_prepare_stack_target_v1(
     let announced_later = item.kind == StackItemKind::Spell
         && !item.is_copy
         && current_spell_cast_marker(state, item.source).is_some_and(|at| at >= departed_at);
-    Ok(departed_at as u64 > receipt.spell_cast_history_index && !announced_later)
+    if departed_at as u64 <= receipt.spell_cast_history_index || announced_later {
+        return Ok(false);
+    }
+    if !require_targeting_events || !cfg!(feature = "standard-magezero-fixtures") {
+        return Ok(true);
+    }
+    let generation = live.zone_change_count;
+    let targeted = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *target == object
+                && *target_zone_change_count == generation
+                && *targeting_stack_item == item.v4.stack_item_id =>
+            {
+                Some(at)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let (Some(&first), Some(&last)) = (targeted.first(), targeted.last()) else {
+        if item.is_copy {
+            return Ok(true);
+        }
+        return Err("ceased Prepare target lacks its targeting record".into());
+    };
+    if first as u64 <= receipt.spell_cast_history_index
+        || (!item.is_copy && first >= departed_at)
+        || (!item.is_copy && item.targets.len() == 1 && last >= departed_at)
+    {
+        return Err("ceased Prepare target was not chosen during its stack lifetime".into());
+    }
+    Ok(true)
 }
 
 /// The native offers recorded for the stack incarnation `stack_item_id`,
@@ -30151,7 +30199,13 @@ fn validated_stack_item_target_metadata(
                 // the stack without a zone transition is malformed.
                 if live.zone_change_count == zone_change_count {
                     let Some(origin) = spell_copy_origin else {
-                        if ceased_prepare_stack_target_v1(state, item, object, live)? {
+                        if ceased_prepare_stack_target_v1(
+                            state,
+                            item,
+                            object,
+                            live,
+                            require_targeting_events,
+                        )? {
                             continue;
                         }
                         return Err(
