@@ -9,7 +9,7 @@ use crate::rl::{
 };
 use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1 as Session};
 use crate::runtime_decks::RUNTIME_DECKS;
-use crate::state::{GameState, Zone};
+use crate::state::{GameState, Step, Zone};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -205,7 +205,7 @@ fn gorge_burn_prefix_replays_by_occurrence_in_two_hidden_worlds() {
 }
 
 #[test]
-fn gorge_burn_extra_direct_cast_and_explicit_tap_both_pay_once() {
+fn gorge_burn_direct_cast_and_explicit_tap_spend_the_same_red_in_main() {
     let w = witness();
     let mut s = session(&w.positions[0].hand, false);
     play(&mut s, &w.positions[0].selected);
@@ -217,7 +217,16 @@ fn gorge_burn_extra_direct_cast_and_explicit_tap_both_pay_once() {
         }
         // An alternative Kernel continuation. Gorge's recorded answer was Pass.
         play(&mut s, "cast_hand_2");
+        assert!(matches!(
+            s.current_response(),
+            FastActorResponseV1::Decision(_)
+        ));
         let state = s.game_state();
+        assert_eq!(
+            state.step,
+            Step::Main1,
+            "mana could have emptied across a step"
+        );
         let p = &state.players[0];
         assert_eq!(p.mana_pool, [0; 6]);
         assert_eq!(p.battlefield.len(), 1);

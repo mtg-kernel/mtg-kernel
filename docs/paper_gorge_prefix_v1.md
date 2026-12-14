@@ -50,11 +50,13 @@ and there is no stack or battlefield.
 
 The [Kernel test](../mtg-kernel/src/agent_bridge_v1/gorge_prefix_tests.rs) starts at Untap with both
 compiled 60-card Burn lists, P0's six visible cards and two different private
-fillings of the other hand and libraries. It uses FastActorSessionV1 with
-the ordinary Pauper priority rules and the actor's V6 observation through
-FlatV4. The first delivered policy row is in Main1. Compare the hand,
+fillings of the other hand and libraries. It uses a FastActorSessionV1
+V3 fixture with the default priority filter, reading P0's V6 observation
+and legal menu through the V4 encoder. The first policy step is in Main1.
+Compare the hand,
 battlefield, tapped and summoning status, life, mana, land use, zone counts,
-active and priority seats, empty zones and known cards. Resolve a source
+active and priority seats and empty zones. Both views report no known
+cards. Neither carries the private London bottom-card history. Resolve a source
 against the entire current object reference before comparing zone and ordinal.
 The test checks all rows independent of their order and replays the first two
 choices from a saved session. The hand indices below start at zero.
@@ -66,7 +68,8 @@ choices from a saved session. The hand indices below start at zero.
 | 12 | Pass or cast Faithless Looting with the floating red | Pass | none |
 
 The separate Kernel branches take the direct cast and the tap-then-cast
-route and check one tapped Mountain, no mana left and the spell committed.
+route and check one tapped Mountain, no mana left and the spell committed
+while still in the first main phase.
 The recorded gorge player passed at step 12. An automatic cast on gorge is
 outside this recording. A source's zone change retires its earlier reference.
 The only mana choice is red. The gorge activation leaves the color field
