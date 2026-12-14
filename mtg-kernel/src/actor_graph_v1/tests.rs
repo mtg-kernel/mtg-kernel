@@ -158,6 +158,67 @@ fn actor_graph_v1_golden_columns_and_reverse_policy_order() {
 }
 
 #[test]
+fn actor_graph_v1_target_rows_keep_repeated_source_stack_occurrences_distinct() {
+    use crate::rl::{StackItemKindV2, StackItemPublicV2};
+    let mut v = view(&state(PlayerId::P0, "Island"));
+    let actor = Seat::P0;
+    let source = v.own_hand[0].stable.clone();
+    // Shape fixture. As in the numeric menu, these are synthetic actions.
+    let origin = Card {
+        arena_id: 919,
+        zone: Zone::Stack,
+        ..source.clone()
+    };
+    let kind = StackItemKindV2::ActivatedAbility;
+    v.projection.surface.stack = (0..2)
+        .map(|stack_index| StackItemPublicV2 {
+            stack_index,
+            controller: actor,
+            source: origin.clone(),
+            targets: vec![],
+            stack_item_kind: kind,
+            is_copy: false,
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            cast_method: None,
+            face_index: 0,
+            x_value: 0,
+            paid_cost_refs: vec![],
+            counter_distribution: None,
+            counter_transfer: None,
+            granted_ability: None,
+            thornscape_kickers_v1: None,
+        })
+        .collect();
+    let candidates = |index: Option<u32>, id| Action::ChooseTarget {
+        actor,
+        source: source.clone(),
+        remaining: 1,
+        target: TargetRefV1::StackItem {
+            stack_item_id: id,
+            stack_index: index,
+            source: origin.clone(),
+            controller: actor,
+            kind,
+        },
+    };
+    let graph = encode(&v, &[candidates(Some(1), 13), candidates(Some(0), 14)]).unwrap();
+    assert_eq!(
+        graph,
+        encode(&v, &[candidates(Some(1), 44), candidates(Some(0), 45)]).unwrap()
+    );
+    check_case("stack_targets", graph);
+    for index in [None, Some(2)] {
+        assert_eq!(
+            encode(&v, &[candidates(index, 13)]),
+            Err(Error::UnresolvedReference)
+        );
+    }
+}
+
+#[test]
 fn actor_graph_v1_one_node_per_duplicate_trigger_and_ordered_prefix() {
     let game = state(PlayerId::P0, "Island");
     let mut v =
@@ -297,6 +358,28 @@ fn actor_graph_v1_real_blocker_prefixes_and_temporary_haste() {
             serde_json::from_value(case["legal_actions"].clone()).unwrap();
         let menu = actions.into_iter().map(|a| a.semantic).collect::<Vec<_>>();
         let first = encode(&v, &menu).unwrap();
+        if cases == 0 {
+            // Preserve just the three public combatants in the first V8
+            // position for the shared graph. Test the intact inputs below.
+            let mut reduced = v.clone();
+            let p = &mut reduced.projection;
+            let scan = p
+                .policy_surface_context
+                .private_combat_selection
+                .as_ref()
+                .unwrap();
+            let attacker = scan.attacker.as_ref().unwrap();
+            let trio = [attacker, &scan.selected[0], &scan.current_candidate];
+            let s = &mut p.surface;
+            for side in &mut s.battlefield {
+                side.retain(|c| trio.contains(&&c.stable));
+            }
+            s.combat.ordered_attackers = vec![attacker.clone()];
+            s.graveyards = [vec![], vec![]];
+            reduced.own_hand.clear();
+            s.hand_counts[index(reduced.acting_player)] = 0;
+            check_case("partial_block", encode(&reduced, &menu).unwrap());
+        }
         assert_eq!(first.live_rows, [0, 1]);
         assert_eq!(
             first
@@ -337,6 +420,11 @@ fn actor_graph_v1_real_blocker_prefixes_and_temporary_haste() {
             assert_ne!(without, clean);
             assert!(clean.record.indices.contains(&feature("GrantsHaste")));
             assert!(!without.record.indices.contains(&feature("GrantsHaste")));
+            let effect = &mut v.projection.surface.continuous_effects[0];
+            effect.timestamp = u64::MAX;
+            assert_eq!(without, encode(&v, &menu).unwrap());
+            v.projection.surface.continuous_effects[0].set_power = Some(0);
+            assert_ne!(without, encode(&v, &menu).unwrap());
             with_haste += 1;
         }
         cases += 1;
