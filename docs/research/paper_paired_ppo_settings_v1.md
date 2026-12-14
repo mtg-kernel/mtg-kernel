@@ -10,16 +10,16 @@ before calling anything an exact replication.
 
 | Setting | Proposed value and scope | Basis |
 | --- | --- | --- |
-| Engine and launcher | Use one reviewed, qualified implementation for both arms. Reconcile it against fork 440881b7c, including both two-pass servers, before freezing executable and source hashes. | [Comparison driver](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L116-L149). The older encoder revision alone lacks two-pass net-8. |
-| Pool | The [registered nine lists](sideboard_plan_inputs_2026-09/registered_nine_75s.json), preboard only. Every main matches the runtime 60. Keep the 15 sideboard cards as metadata. | [Registration checks](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L92-L123). The offline plan checks the registry, pool and registration hashes. |
-| Opening and priority | Both arms use the ordinary opening, no London, the unmodified priority filter, automatic payment and the same player-only visibility rules. Leave optional flags absent. | [Scheduled episodes](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L125-L148) omit those flags. These are declared choices pending the actual run records. |
-| Architecture | Historical entity port with MageZero ee6876b, 128 channels, 4 heads, feedforward 256, 2 passes and 2 global layers versus historical net-8. No canonical direct-graph substitution. | [Earlier entity definition](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L31-L50). |
+| Engine and launcher | Use one reviewed, qualified implementation for both arms. Reconcile it against fork 440881b7c, including both two-pass servers, before freezing executable and source hashes. | [Comparison driver](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L118-L158). The older encoder revision alone lacks two-pass net-8. |
+| Pool | The [registered nine lists](sideboard_plan_inputs_2026-09/registered_nine_75s.json), preboard only. Every main matches the runtime 60. Keep the 15 sideboard cards as metadata. | [Registration checks](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L103-L135). The offline plan checks the registry, pool and registration hashes. |
+| Opening and priority | Both arms use the ordinary opening, no London, the unmodified priority filter, automatic payment and the same player-only visibility rules. Leave optional flags absent. | [Scheduled episodes](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L138-L161) omit those flags. These are declared choices pending the actual run records. |
+| Architecture | Historical entity port with MageZero ee6876b, 128 channels, 4 heads, feedforward 256, 2 passes and 2 global layers versus historical net-8. No canonical direct-graph substitution. | [Earlier entity definition](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entity_net_gpu_v1/entity_net.py#L41-L51). |
 | Representation and regularization | Combat follows each seat's own family. Entity training uses leaf dropout 0.1, no ordinary dropout. Net-8 has no leaf dropout. No dropout during scoring. Grow the entity vocabulary only from training states, count above ten, omit PlayerA and PlayerB. Save ordered rows and counts at publication. | [Per-seat combat](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L96-L108) and the earlier entity definition. This contrast includes regularization. |
-| Optimization | Both arms start fresh. One synchronized 1,620-game collection per block, two PPO passes, 64 whole decisions per minibatch, clip 0.2, Adam at 0.0001, GAE with gamma 1 and lambda 0.9, value weight 0.5, entropy weight 0. | [Matched report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L44-L51). Require effective settings in both server receipts. |
-| Training opponents | Per ordered matchup, repeat numbers 0–2 current, 3–7 previous, 8–9 g115. Previous means the start of the last block. Use the fresh learner in blocks 1 and 2, then the published endpoint of block b − 2. | [Update order](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L231-L271) with the previous-block option on. |
+| Optimization | Both arms start fresh. One synchronized 1,620-game collection per block, two PPO passes, 64 whole decisions per minibatch, clip 0.2, Adam at 0.0001, GAE with gamma 1 and lambda 0.9, value weight 0.5, entropy weight 0. | [Matched report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L55-L64). Require effective settings in both server receipts. |
+| Training opponents | Per ordered matchup, repeat numbers 0–2 current, 3–7 previous, 8–9 g115. Previous means the start of the last block. Use the fresh learner in blocks 1 and 2, then the published endpoint of block b − 2. | [Update order](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L248-L288) with the previous-block option on. |
 | Randomness | Use the proposed training seed for fresh initialization and optimization. Derive unit order and deal seeds as in the offline plan. Use the scheduled episode seed with the same qualified engine's native per-seat sampling streams. Preserve RNG and minibatch order on restore. No search or exploration override during evaluation. | Proposed. These are fresh 53-bit seeds. The [historical schedule](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L62-L90) used another derivation. |
 | Fixed opponents | g115, Basilisk 1 and Basilisk 2 from the release digests in the plan. Freeze each input, the checked [rebinding procedure](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/rebind_card_db_v1.py#L39-L71), its actual output and the policy configuration before use. No A48 substitution. | Release hashes verified in RL 06. The historical post-rebinding digests remain unknown. |
-| Endings | Learner perspective at natural terminal. Stop on a failed, capped or unsupported episode. Caps of 100,000 physical decisions and 200,000 policy steps. Set no additional turn limit. Any unexpected engine turn cap also stops the study. Exclude no completed pair after results. | [Panel contract](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L205-L238). |
+| Endings | Learner perspective at natural terminal. Stop on a failed, capped or unsupported episode. Caps of 100,000 physical decisions and 200,000 policy steps. Set no additional turn limit. Any unexpected engine turn cap also stops the study. Exclude no completed pair after results. | [Panel contract](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/nine_deck_baseline_v1.py#L231-L263). |
 
 Before exposure, name the operator and device, reserve a comparable allocation,
 and freeze the launcher, effective hyperparameters, optimizer initializers,
@@ -60,10 +60,10 @@ or incomplete. Exit 2 means invalid input.
 
 ## Check the actual openings
 
-Use the [registered lists](../../python/tools/nine_deck_baseline_v1.py#L92-L123)
-in ascending card ID order. The [historical constructor](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/sideboard.rs#L101-L134)
-sorts each zone. For the [ordinary start](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L3693-L3721)
-use the episode seed as the [environment root](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/rl.rs#L2056-L2089).
+Use the [registered lists](../../python/tools/nine_deck_baseline_v1.py#L103-L135)
+in ascending card ID order. The [historical constructor](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/sideboard.rs#L106-L145)
+sorts each zone. For the [ordinary start](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L3861-L3895)
+use the episode seed as the [environment root](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/rl.rs#L2176-L2209).
 The [V2 reference](../../python/tools/environment_randomization_v2_reference.py)
 derives a separate initial shuffle per physical seat with ordinal zero.
 
@@ -75,9 +75,18 @@ JSON with no whitespace or trailing newline. Export only the digest. Never
 pass the two-seat record to an agent or fill in an expected hash in place
 of a measurement.
 
+Capture this digest inside the [native reset boundary](../../mtg-kernel/src/environment_randomization_v2/reset_physical_trajectory_goldens_v1.rs#L4-L24),
+on the game state returned by `build_preflighted_deck_pair_environment_v2`.
+The [session constructor](https://github.com/mtg-kernel/mtg-kernel/blob/10f9640cb981548562bca4a7ec5174ad067d9b7b/mtg-kernel/src/rl_session.rs#L8737-L8749)
+advances before it returns. A first-decision snapshot can already contain
+different cards. The current launcher still needs a trusted receipt at this
+boundary. Also record which policy controlled each physical seat and who
+started. The card digest alone cannot verify either fact.
+
 For the panel hash, sort `[[learner_deck,opponent_deck,deal_seed,seat],deal_sha256]`
-rows by the four key fields in order, comparing seeds as integers. Hash the
-resulting array in the same encoding. The [offline test](../../python/tests/test_paper_paired_ppo_v1.py)
+rows by the four key fields in order, comparing ASCII names lexically and
+seeds as integers. Hash the resulting array in the same encoding.
+The [offline test](../../python/tests/test_paper_paired_ppo_v1.py)
 reconstructs the expected digest
 `462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539`
 from the registered inputs and checks the draw convention against the

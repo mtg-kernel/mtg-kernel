@@ -11,14 +11,14 @@ data. The six-pair alternative was considered and declined.
 | 6 | 6 | 53.1% | 17.8% | 972,000 | 139,968 | 75 | 156 |
 
 Here q is the chance a pair favors entities, illustrated without ties.
-The [original report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L44-L64)
+The [original report](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/docs/entities-matched-ppo-findings.md#L55-L64)
 has one pair, so seed variation is unknown. Nominal hours use its approximate
 block times. The proposed safety ceiling would stop the study. The allocation is zero.
 Never add pairs based on scores.
 
 **Primary question.** Does the historical entities package beat net-8
 against Basilisk 2 at block 50 (81,000 completed training games per arm)?
-Use [historical game score](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L443-L463),
+Use [historical game score](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/entities_compare_v1.py#L472-L491),
 one for a win and half for a draw. Report outright wins too. The
 [settings](paper_paired_ppo_settings_v1.md) include differences in encoding,
 architecture and regularization. Exact replication would require the original records. The canonical graph

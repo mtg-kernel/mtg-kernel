@@ -2,9 +2,9 @@
 
 [RL 06](paper_paired_ppo_design_v1.md) uses three released opponents.
 A rules change can change Kernel's card database hash even with the
-same 192 registry rows. The [comparison launcher](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L218-L235)
+same 192 registry rows. The [comparison launcher](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L218-L245)
 reads the target from a fresh net-8 initialization.
-Both the [historical fork](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/card_def.rs#L4171-L4181)
+Both the [historical fork](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/card_def.rs#L4278-L4288)
 and [Kernel](https://github.com/mtg-kernel/mtg-kernel/blob/c6b6d60e278f09b3f43e0ee0659c95201db11e4e/mtg-kernel/src/card_def.rs#L4374-L4384)
 pin the default Pauper build to `0777a48028de38d7`. The released models
 start at `064a7c989255ab3c`.
@@ -44,7 +44,7 @@ an initialization file. Its SHA-256 changes from
 `766f884845801d3f1b115c7bc1e0b331f2ed532bc6304e2e37f84144d6ad700c`
 to `37203d80c4aabfd02999dbac52ebefa268c94ae9b215b2ee953bd78c9e63aa8e`.
 
-Reproduce the [published serialization](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/rebind_card_db_v1.py#L34-L66).
+Reproduce the [published serialization](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/python/tools/rebind_card_db_v1.py#L39-L71).
 Change the target hash in the sorted initialization manifest with its final
 LF. Change both database references and the manifest digest in the compact
 checkpoint in field order. Independently substitute only those bytes into
