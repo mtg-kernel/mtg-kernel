@@ -210,6 +210,24 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
                 FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
             let initial = root.state.clone();
             let expected = visible(&root);
+            // Resolving the Hawk in Foundations records even an unobserved
+            // battlefield entry. Frozen V4 refuses to sample across that
+            // journal. Require the precise refusal on both RNG paths.
+            if crate::garruks_uprising_v1::records_entry_observations() {
+                assert!(initial
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(crate::garruks_uprising_v1::is_history));
+                assert_eq!(
+                    root.kernel_search_redeterminized_clone_mode_v4(81, mode)
+                        .err(),
+                    Some(Error::HiddenReferenceConflict)
+                );
+                assert_eq!(root.state, initial);
+                assert_eq!(visible(&root), expected);
+                continue;
+            }
             let sample = |seed| {
                 root.kernel_search_redeterminized_clone_mode_v4(seed, mode)
                     .unwrap()
