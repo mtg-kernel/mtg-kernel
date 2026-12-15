@@ -487,22 +487,45 @@ fn mixed_combat_uses_only_the_declaring_seats_mode() {
 
 #[test]
 fn fast_actor_attack_graph_tracks_each_live_pick() {
-    use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+    use crate::rl::PlayerSeatV1;
+    use crate::rl_session::{FastActorDecisionKindV1, FastActorResponseV1, FastActorSessionV1};
+    let (mut state, attackers) = attack_state(2);
+    // step() advances through forced choices. Give P1 a real block so we
+    // inspect the declaration before the end of combat clears it.
+    let defender = creature(&mut state, PlayerId::P1);
     let mut session = FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
-        attack_state(2).0,
+        state,
         CombatDecisionsV1::Xmage,
     );
     for pick in [1, 0] {
         let FastActorResponseV1::Decision(d) = session.current_response() else {
             panic!("expected an attacker");
         };
+        assert_eq!(d.acting_player, PlayerSeatV1::P0);
+        assert_eq!(d.decision_kind, FastActorDecisionKindV1::AttackerInclusion);
         let graph = session.xmage_graph_v1(false).unwrap();
         assert_eq!(d.legal_action_count, 2);
         assert_eq!(graph.candidates.len(), 2);
         assert_ne!(graph.candidates[0], graph.candidates[1]);
         session.step(d.episode_id, d.step, pick).unwrap();
     }
-    assert_eq!(session.game_state().engine.combat.attackers.len(), 1);
+    let FastActorResponseV1::Decision(d) = session.current_response() else {
+        panic!("expected a blocker");
+    };
+    assert_eq!(d.acting_player, PlayerSeatV1::P1);
+    assert_eq!(d.decision_kind, FastActorDecisionKindV1::BlockerInclusion);
+    assert_eq!(session.game_state().engine.combat.attackers, [attackers[0]]);
+    let actions = session.diagnostic_current_action_semantics().unwrap();
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            ActionSemanticV1::ChooseBlockerInclusion { include: false, .. },
+            ActionSemanticV1::ChooseBlockerInclusion { attacker, blocker, include: true, .. }
+        ] if attacker.arena_id == attackers[0].0 && blocker.arena_id == defender.0
+    ));
+    let graph = session.xmage_graph_v1(false).unwrap();
+    assert_eq!(graph.candidates.len(), 2);
+    assert_ne!(graph.candidates[0], graph.candidates[1]);
     assert!(session
         .set_combat_decisions_by_player_v1([CombatDecisionsV1::Legacy; 2])
         .is_err());
