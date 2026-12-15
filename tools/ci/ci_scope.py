@@ -119,7 +119,7 @@ DISPATCH_SCOPES = ["trainer", "tools", "python", "rules-limited"]
 # differential tests, the tensorizers and replay caches, the keep-lean and pass-lean offsets, which live in
 # expanded_deck_training_v1, the checkpoint container and receipt code).
 TRAINER_FILTERS = [
-    "policy_surface_v5::", "xmage_graph_v1::",
+    "policy_surface_v5::", "xmage_graph_v1::", "ids::",
     "expanded_deck_training_v1::", "native_policy_train_step_v1::", "native_expanded_training_run_v1::",
     "native_policy_value_net_v1::", "training_math_v1::", "native_flat_tensorizer_v", "inference_cache_v1::",
     "native_train_state_payload_v1::", "native_trainer_schedule_v", "native_trainer_v1::", "native_training_",
@@ -154,7 +154,7 @@ TRAINER_SHARDS = [
      "vector_tanh_v1::"],
 ]
 # Filters added after the timing run go to the first shard (its measured share was the larger only by 26 s).
-TRAINER_SHARDS[0] += ["policy_surface_v5::", "xmage_graph_v1::",
+TRAINER_SHARDS[0] += ["policy_surface_v5::", "xmage_graph_v1::", "ids::",
                       "native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
                       "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::",
                       "encoder_checked_uniform_v1::"]
