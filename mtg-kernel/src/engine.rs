@@ -33786,13 +33786,15 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     #[cfg(feature = "eternal-fixtures")]
     if let Some(eternal) = state.eternal_v1.as_mut() {
         // The turn key stays the same through cleanup priority. Expire the
-        // current grants here so new ones last until the next cleanup.
+        // current effects here so new ones last until the next cleanup.
         eternal.s1b.artifact_until.clear();
         eternal.p2c.life_lands.clear();
         if let Some(e3) = eternal.e3.as_deref_mut() {
             e3.veils.clear();
         }
         eternal.vintage.protected_from_creatures.clear();
+        eternal.lurrus.flashback_grants.clear();
+        eternal.e9a.cast_bans.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);

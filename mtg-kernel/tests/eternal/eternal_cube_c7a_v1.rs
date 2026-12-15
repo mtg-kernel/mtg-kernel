@@ -1352,6 +1352,159 @@ fn inti_attack_reflexive_trigger_and_batched_discard_impulse_draw() {
     assert!(!playable_land(&mut cleanup, exiled_land));
 }
 
+// After each discard Inti gives both players a chance to cast instants.
+// Spending two cards and drawing three with Recall forces another cleanup.
+fn prepare_inti_cleanup(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let inti = put(state, P0, "Inti, Seneschal of the Sun", Zone::Hand);
+    pool(state, P0, &[ManaColor::R], 1);
+    cast(state, inti, &[]);
+    settled(state);
+    let recall = put(state, P0, "Ancestral Recall", Zone::Hand);
+    while state.players[0].hand.len() < 8 {
+        put(state, P0, "Plains", Zone::Hand);
+    }
+    (inti, recall)
+}
+
+fn discard_for_inti(state: &mut GameState, inti: ObjectId, before_expiry: impl FnOnce(&GameState)) {
+    let turn = state.turn;
+    assert_eq!(state.players[0].hand.len(), 8);
+    pass_until(state, |s| {
+        s.engine.pending_discard.is_some() || s.active_player == P1
+    });
+    let Decision::Discard {
+        player: P0,
+        count: 1,
+        choices,
+    } = next(state)
+    else {
+        panic!("expected one cleanup discard");
+    };
+    assert_eq!((state.turn, state.step), (turn, Step::Cleanup));
+    before_expiry(state);
+    let land = choices
+        .into_iter()
+        .find(|&card| state.objects.get(card).card_def == id("Plains"))
+        .unwrap();
+    act(state, Action::Discard(vec![land]));
+    priority(state);
+    assert_eq!((state.turn, state.step), (turn, Step::Cleanup));
+    assert_eq!((state.active_player, state.priority_player), (P0, P0));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, inti);
+}
+
+fn give_bolt_flashback(state: &mut GameState, mage: ObjectId, bolt: ObjectId) {
+    pool(state, P0, &[ManaColor::U], 1);
+    cast(state, mage, &[]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(state, Target::Object(bolt));
+    settled(state);
+}
+
+#[test]
+fn snapcaster_flashback_expires_before_each_cleanup_priority() {
+    let mut state = plains();
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Graveyard);
+    let gaze = put(&mut state, P0, "Otherworldly Gaze", Zone::Graveyard);
+    let first = put(&mut state, P0, "Snapcaster Mage", Zone::Hand);
+    let second = put(&mut state, P0, "Snapcaster Mage", Zone::Hand);
+    give_bolt_flashback(&mut state, first, bolt);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+
+    // Cast on a branch so the same Bolt can receive a fresh grant.
+    let check_flashback = |s: &GameState, granted: bool| {
+        let mut probe = s.clone();
+        pool(&mut probe, P0, &[ManaColor::R, ManaColor::U], 1);
+        let spells = priority(&mut probe).0;
+        assert!(spells.contains(&gaze), "printed flashback");
+        assert_eq!(spells.contains(&bolt), granted, "Snapcaster's flashback");
+        if granted {
+            cast(&mut probe, bolt, &[Target::Player(P1)]);
+            settled(&mut probe);
+            assert_eq!(zone(&probe, bolt), Zone::Exile);
+            assert_eq!(life(&probe, P1), 17);
+        }
+    };
+    for repeat in [false, true] {
+        check_flashback(&state, true);
+        discard_for_inti(&mut state, inti, |s| {
+            assert_eq!(
+                s.eternal_v1.as_ref().unwrap().lurrus.flashback_grants.len(),
+                1
+            );
+        });
+        check_flashback(&state, false);
+        if !repeat {
+            give_bolt_flashback(&mut state, second, bolt);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
+}
+
+fn chant_at_opponent(state: &mut GameState, chant: ObjectId) {
+    pool(state, P0, &[ManaColor::W], 0);
+    cast(state, chant, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(P1)),
+        other => first_answer(other),
+    });
+}
+
+fn check_cast_restriction_at_cleanup(mut state: GameState) {
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    let chant = put(&mut state, P0, "Orim's Chant", Zone::Hand);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    for repeat in [false, true] {
+        let mut blocked = state.clone();
+        act(&mut blocked, Action::Pass);
+        assert_eq!(blocked.priority_player, P1);
+        pool(&mut blocked, P1, &[ManaColor::R], 0);
+        assert!(!castable(&mut blocked, bolt));
+
+        discard_for_inti(&mut state, inti, |s| {
+            assert_eq!(s.eternal_v1.as_ref().unwrap().e9a.cast_bans.len(), 1);
+        });
+        let mut response = state.clone();
+        act(&mut response, Action::Pass);
+        assert_eq!(response.priority_player, P1);
+        pool(&mut response, P1, &[ManaColor::R], 0);
+        cast(&mut response, bolt, &[Target::Player(P0)]);
+        settled(&mut response);
+        assert_eq!(life(&response, P0), 17);
+
+        if !repeat {
+            chant_at_opponent(&mut state, chant);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
+}
+
+#[test]
+fn orims_chant_expires_before_each_cleanup_priority() {
+    let mut state = plains();
+    let chant = put(&mut state, P0, "Orim's Chant", Zone::Hand);
+    chant_at_opponent(&mut state, chant);
+    check_cast_restriction_at_cleanup(state);
+}
+
+#[test]
+fn xantid_swarm_allows_the_defending_player_to_cast_again_at_cleanup() {
+    let mut state = plains();
+    let swarm = put(&mut state, P0, "Xantid Swarm", Zone::Battlefield);
+    pass_until(&mut state, |s| s.step == Step::DeclareAttackers);
+    act(&mut state, Action::DeclareAttackers(vec![swarm]));
+    pass_until(&mut state, |s| s.step == Step::Main2);
+    check_cast_restriction_at_cleanup(state);
+}
+
 // Teferi lets us cast Reanimate in response to Inti's discard trigger.
 // Check the actual copy choice and answer it after resuming the game.
 fn check_cleanup_copy_menu(
