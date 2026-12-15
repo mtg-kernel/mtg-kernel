@@ -254,6 +254,19 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         !eternal.c5c.instant_casts.is_empty()
             || !eternal.p2c.life_lands.is_empty()
             || !eternal.s1b.artifact_until.is_empty()
+            // A temporary copy can stop being a creature under Rancor.
+            // A phased-out copy still expires, but its Aura phases with it.
+            || eternal
+                .c5c
+                .woodland_copies
+                .iter()
+                .chain(eternal.c8b.saheeli_copies.iter().map(|copy| &copy.host))
+                .any(|link| {
+                    state.objects.try_get(link.object).is_some_and(|host| {
+                        host.zone == Zone::Battlefield
+                            && host.zone_change_count == link.zone_change_count
+                    })
+                })
             // Inside Out can keep a creature alive. Pairs of switches
             // on the same incarnation cancel.
             || (!eternal.pf2c.pt_switches.is_empty()
