@@ -19,8 +19,9 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 27 ends the effects of Yawgmoth's Will, Gaea's Will, Suplex, Ethereal
-/// Haze, Emry and Rain of Filth before cleanup priority and checks for
-/// illegal attachments when The Fantasticar stops being a creature (#1284).
+/// Haze, Emry, Shadowspear and Rain of Filth before cleanup priority and
+/// checks for illegal attachments when The Fantasticar stops being a
+/// creature (#1284).
 ///
 /// 26 ends Abeyance, Apostle's Blessing and the graveyard cast permission
 /// from Jace, Telepath Unbound before cleanup priority (#1280).
