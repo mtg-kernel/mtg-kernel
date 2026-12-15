@@ -19219,9 +19219,8 @@ fn castable_spells_metered(
     Ok(out)
 }
 
-/// Tests: the castable spells on a detached meter (no driver call).
-#[cfg(test)]
-fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+/// Detached query for tests and actor-only paper features.
+pub(crate) fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     castable_spells_metered(
         player,
         state,
@@ -19373,7 +19372,7 @@ fn is_plotted_castable_now(
 }
 
 /// Hand cards `player` can currently afford to Plot (`CardDef::plot_cost`).
-fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+pub(crate) fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     if !sorcery_speed_timing_ok(player, state) {
         return Vec::new();
     }
@@ -19391,7 +19390,7 @@ fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> 
         .collect()
 }
 
-fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+pub(crate) fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     state.players[player.index()]
         .battlefield
         .iter()
@@ -21220,7 +21219,10 @@ fn turn_face_up_scoped(
     Ok(())
 }
 
-fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(ObjectId, u8)> {
+pub(crate) fn available_activatable_abilities(
+    player: PlayerId,
+    state: &GameState,
+) -> Vec<(ObjectId, u8)> {
     let mut out = Vec::new();
     // Preserve the historical battlefield and hand ordering, then append
     // graveyard actions in graveyard order. A definition's activation zone
@@ -21455,7 +21457,7 @@ fn land_play_limit(state: &GameState, player: PlayerId) -> usize {
     effect::loot_v1::land_allowance(state, player).saturating_add(usize::from(additional))
 }
 
-fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+pub(crate) fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     if player != state.active_player
         || (usize::from(state.players[player.index()].lands_played_this_turn)
             >= land_play_limit(state, player)
@@ -33365,6 +33367,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             crate::standard_cards_v1::release_untapped_locks(state);
             state.players[0].draws_this_turn = 0;
             state.players[1].draws_this_turn = 0;
+            for player in &mut state.players {
+                if player.turn_tallies_v1.enabled {
+                    player.turn_tallies_v1 = crate::state::TurnTalliesV1 {
+                        enabled: true,
+                        ..Default::default()
+                    };
+                }
+            }
             #[cfg(feature = "standard-magezero-fixtures")]
             let previous_active = state
                 .extra_turn_v1
@@ -44848,6 +44858,9 @@ fn pay_spell_plan_wide_v59(
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w03_v1::after_payment(state, player);
@@ -44949,6 +44962,9 @@ fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::Payme
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     let pool_spent: u16 = plan.pool_used.iter().map(|&amount| u16::from(amount)).sum();
     u16::try_from(plan.spent_from_taps() + plan.restricted_pool_used.len())

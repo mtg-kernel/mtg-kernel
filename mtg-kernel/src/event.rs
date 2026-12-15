@@ -7035,6 +7035,9 @@ fn materialize_event_v1(
                             state.record_life_loss_v1(p);
                         }
                         state.players[p.index()].life -= lost;
+                        state.players[p.index()]
+                            .turn_tallies_v1
+                            .note_life(0, i64::from(lost));
                         #[cfg(feature = "standard-magezero-fixtures")]
                         crate::standard_cards_v1::record_life(state, p, 0, lost);
                     }
@@ -7410,6 +7413,9 @@ fn materialize_event_v1(
                 state.record_life_loss_v1(l.player);
             }
             state.players[l.player.index()].life -= amount;
+            state.players[l.player.index()]
+                .turn_tallies_v1
+                .note_life(0, i64::from(amount));
             #[cfg(feature = "standard-magezero-fixtures")]
             crate::standard_cards_v1::record_life(state, l.player, 0, amount);
             CommittedEvent::LifeLoss {
@@ -7424,6 +7430,9 @@ fn materialize_event_v1(
                 false,
             )
             .expect("preflighted wide loss");
+            state.players[l.player.index()]
+                .turn_tallies_v1
+                .note_life(0, i64::from(l.amount));
             CommittedEvent::LifeLossWideV59 {
                 player: l.player,
                 amount: l.amount,
@@ -7436,6 +7445,9 @@ fn materialize_event_v1(
                 true,
             )
             .expect("preflighted wide gain");
+            state.players[g.player.index()]
+                .turn_tallies_v1
+                .note_life(i64::from(g.amount), 0);
             CommittedEvent::LifeGainWideV59 {
                 player: g.player,
                 amount: g.amount,
@@ -7457,6 +7469,9 @@ fn materialize_event_v1(
                 return None;
             }
             state.players[g.player.index()].life += g.amount;
+            state.players[g.player.index()]
+                .turn_tallies_v1
+                .note_life(i64::from(g.amount), 0);
             #[cfg(feature = "standard-magezero-fixtures")]
             crate::standard_cards_v1::record_life(state, g.player, g.amount, 0);
             CommittedEvent::LifeGain {
@@ -7613,6 +7628,10 @@ fn materialize_event_v1(
             #[cfg(feature = "popular-202612-fixtures")]
             if let Some(init) = &t.initialization_v48 {
                 init.creature_grant_v1.install_on_copy(state, object);
+            }
+            let tallies = &mut state.players[t.controller.index()].turn_tallies_v1;
+            if tallies.enabled {
+                tallies.tokens_created = tallies.tokens_created.saturating_add(1);
             }
             // The token is already on the battlefield: every entry rule
             // checks it as it exists there (614.12).
