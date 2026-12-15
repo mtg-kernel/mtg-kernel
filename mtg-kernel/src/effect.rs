@@ -1302,9 +1302,8 @@ pub enum EffectCond {
     /// Metalcraft (Galvanic Blast): true iff `ctx.controller` currently
     /// controls at least `n` permanents with `CardType::Artifact` (Great
     /// Furnace, Clockwork Percussionist, and Experimental Synthesizer are
-    /// this pool's artifacts). A plain board-state count, not persisted
-    /// anywhere -- recomputed fresh every time it's checked, same as
-    /// `LandfallThisTurn`.
+    /// this pool's artifacts). Recount them on the battlefield each
+    /// time the condition is checked.
     ControlsArtifactCount(u8),
     /// True iff `ctx.controller` currently controls at least `minimum_count`
     /// battlefield permanents with `subtype`, excluding this effect's exact

@@ -2764,7 +2764,7 @@ pub struct GameState {
     /// answers only when the land-play counters cannot represent them.
     /// Ordinary plays keep their existing save bytes and state hashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    land_entries_this_turn_v1: Option<[bool; 2]>,
+    pub(crate) land_entries_this_turn_v1: Option<[bool; 2]>,
     /// Creatures that can't attack or block while a source stays under
     /// someone's control. Only `standard-magezero-fixtures` builds record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
