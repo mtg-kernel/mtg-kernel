@@ -1405,6 +1405,22 @@ fn give_bolt_flashback(state: &mut GameState, mage: ObjectId, bolt: ObjectId) {
     settled(state);
 }
 
+// Both Snapcaster's flashback and Jace's permission exile the cast Bolt.
+// Cast on a branch so the original card stays in the graveyard for cleanup.
+fn check_graveyard_bolt(state: &GameState, bolt: ObjectId, gaze: ObjectId, granted: bool) {
+    let mut probe = state.clone();
+    pool(&mut probe, P0, &[ManaColor::R, ManaColor::U], 1);
+    let spells = priority(&mut probe).0;
+    assert!(spells.contains(&gaze), "printed flashback");
+    assert_eq!(spells.contains(&bolt), granted, "temporary permission");
+    if granted {
+        cast(&mut probe, bolt, &[Target::Player(P1)]);
+        settled(&mut probe);
+        assert_eq!(zone(&probe, bolt), Zone::Exile);
+        assert_eq!(life(&probe, P1), 17);
+    }
+}
+
 #[test]
 fn snapcaster_flashback_expires_before_each_cleanup_priority() {
     let mut state = plains();
@@ -1415,29 +1431,15 @@ fn snapcaster_flashback_expires_before_each_cleanup_priority() {
     give_bolt_flashback(&mut state, first, bolt);
     let (inti, recall) = prepare_inti_cleanup(&mut state);
 
-    // Cast on a branch so the same Bolt can receive a fresh grant.
-    let check_flashback = |s: &GameState, granted: bool| {
-        let mut probe = s.clone();
-        pool(&mut probe, P0, &[ManaColor::R, ManaColor::U], 1);
-        let spells = priority(&mut probe).0;
-        assert!(spells.contains(&gaze), "printed flashback");
-        assert_eq!(spells.contains(&bolt), granted, "Snapcaster's flashback");
-        if granted {
-            cast(&mut probe, bolt, &[Target::Player(P1)]);
-            settled(&mut probe);
-            assert_eq!(zone(&probe, bolt), Zone::Exile);
-            assert_eq!(life(&probe, P1), 17);
-        }
-    };
     for repeat in [false, true] {
-        check_flashback(&state, true);
+        check_graveyard_bolt(&state, bolt, gaze, true);
         discard_for_inti(&mut state, inti, |s| {
             assert_eq!(
                 s.eternal_v1.as_ref().unwrap().lurrus.flashback_grants.len(),
                 1
             );
         });
-        check_flashback(&state, false);
+        check_graveyard_bolt(&state, bolt, gaze, false);
         if !repeat {
             give_bolt_flashback(&mut state, second, bolt);
             pool(&mut state, P0, &[ManaColor::U], 0);
@@ -1445,6 +1447,33 @@ fn snapcaster_flashback_expires_before_each_cleanup_priority() {
             settled(&mut state);
         }
     }
+}
+
+#[test]
+fn jaces_graveyard_permission_expires_before_cleanup_priority() {
+    let mut state = plains();
+    let jace = put(&mut state, P0, "Jace, Vryn's Prodigy", Zone::Battlefield);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Graveyard);
+    let gaze = put(&mut state, P0, "Otherworldly Gaze", Zone::Graveyard);
+    for _ in 0..2 {
+        put(&mut state, P0, "Plains", Zone::Graveyard);
+    }
+    // Jace draws and discards the fifth card, then returns transformed.
+    activate(&mut state, jace, 0, &[]);
+    settle_first(&mut state);
+    assert_eq!(loyalty(&state, jace), Some(5));
+    activate(&mut state, jace, 2, &[Target::Object(bolt)]);
+    settled(&mut state);
+    assert_eq!(loyalty(&state, jace), Some(2));
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    check_graveyard_bolt(&state, bolt, gaze, true);
+    discard_for_inti(&mut state, inti, |s| {
+        let grants = &s.eternal_v1.as_ref().unwrap().c8a.jace_graveyard_casts;
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].card.object, bolt);
+    });
+    assert_eq!(zone(&state, bolt), Zone::Graveyard);
+    check_graveyard_bolt(&state, bolt, gaze, false);
 }
 
 fn chant_at_opponent(state: &mut GameState, chant: ObjectId) {
@@ -1506,6 +1535,44 @@ fn xantid_swarm_allows_the_defending_player_to_cast_again_at_cleanup() {
 }
 
 #[test]
+fn abeyance_allows_instants_and_nonmana_abilities_again_at_cleanup() {
+    let mut state = plains();
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    let seal = put(&mut state, P1, "Seal of Fire", Zone::Battlefield);
+    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let abeyance = put(&mut state, P0, "Abeyance", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 1);
+    cast(&mut state, abeyance, &[Target::Player(P1)]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+
+    let response = |s: &GameState| {
+        let mut probe = s.clone();
+        act(&mut probe, Action::Pass);
+        assert_eq!(probe.priority_player, P1);
+        act(&mut probe, Action::ActivateManaAbility(elves));
+        assert_eq!(probe.players[1].mana_pool[ManaColor::G.pool_index()], 1);
+        pool(&mut probe, P1, &[ManaColor::R], 0);
+        probe
+    };
+    let mut blocked = response(&state);
+    assert!(!castable(&mut blocked, bolt));
+    assert!(!activatable(&mut blocked, seal, 0));
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().p3d.abeyances.len(), 1);
+    });
+    let mut instant = response(&state);
+    cast(&mut instant, bolt, &[Target::Player(P0)]);
+    settled(&mut instant);
+    assert_eq!(life(&instant, P0), 17);
+    let mut ability = response(&state);
+    activate(&mut ability, seal, 0, &[Target::Player(P0)]);
+    settled(&mut ability);
+    assert_eq!(zone(&ability, seal), Zone::Graveyard);
+    assert_eq!(life(&ability, P0), 18);
+}
+
+#[test]
 fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
     let mut state = plains();
     let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
@@ -1552,6 +1619,69 @@ fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
             assert_eq!(e9a.protections.len() + e9a.timed_protections.len(), 1);
         });
         check_bolt(&restored, true);
+    }
+}
+
+#[test]
+fn apostles_blessing_expires_before_each_cleanup_priority_for_color_and_artifacts() {
+    let mut state = plains();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    let spellbomb = put(&mut state, P1, "Aether Spellbomb", Zone::Battlefield);
+    let first = put(&mut state, P0, "Apostle's Blessing", Zone::Hand);
+    let second = put(&mut state, P0, "Apostle's Blessing", Zone::Hand);
+    let bless = |s: &mut GameState, spell: ObjectId, choice: u16| {
+        pool(s, P0, &[ManaColor::W], 1);
+        cast(s, spell, &[Target::Object(elves)]);
+        assert!(matches!(
+            settle(s),
+            Some(Decision::ChooseEffectOption {
+                option_count: 6,
+                ..
+            })
+        ));
+        act(s, Action::ChooseEffectOption(choice));
+        settled(s);
+    };
+    bless(&mut state, first, 4); // Red.
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    let check_targets = |s: &GameState, blocked: Option<ObjectId>| {
+        for (source, destination) in [(bolt, Zone::Graveyard), (spellbomb, Zone::Hand)] {
+            let mut probe = s.clone();
+            act(&mut probe, Action::Pass);
+            assert_eq!(probe.priority_player, P1);
+            if source == bolt {
+                pool(&mut probe, P1, &[ManaColor::R], 0);
+                cast(&mut probe, bolt, &[]);
+            } else {
+                pool(&mut probe, P1, &[ManaColor::U], 0);
+                activate(&mut probe, spellbomb, 0, &[]);
+            }
+            let Decision::ChooseTargets { legal_targets, .. } = next(&mut probe) else {
+                panic!("expected a target choice");
+            };
+            assert!(legal_targets.contains(&Target::Object(inti)));
+            let legal = Some(source) != blocked;
+            assert_eq!(legal_targets.contains(&Target::Object(elves)), legal);
+            if legal {
+                choose_target(&mut probe, Target::Object(elves));
+                settled(&mut probe);
+                assert_eq!(zone(&probe, elves), destination);
+            }
+        }
+    };
+    for blocked in [bolt, spellbomb] {
+        check_targets(&state, Some(blocked));
+        discard_for_inti(&mut state, inti, |s| {
+            assert_eq!(s.eternal_v1.as_ref().unwrap().s1n.blessings.len(), 1);
+        });
+        check_targets(&state, None);
+        if blocked == bolt {
+            bless(&mut state, second, 0); // Artifacts.
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
     }
 }
 
