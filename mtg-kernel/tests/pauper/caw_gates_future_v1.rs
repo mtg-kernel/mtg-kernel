@@ -427,6 +427,14 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(engine::effective_power(&state, target), 1);
     assert_eq!(engine::effective_toughness(&state, target), 1);
+    // The released Pauper export includes the history of quiet cleanups.
+    // A surviving Gate target must keep the short path (#751, #1270).
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
+    assert!(!state
+        .engine
+        .event_history
+        .iter()
+        .any(|record| matches!(record, event::CommittedEvent::OrdinaryCleanupStageV1 { .. })));
 }
 
 #[test]
