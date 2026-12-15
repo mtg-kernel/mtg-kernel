@@ -20,8 +20,9 @@ use serde_json::{json, Value};
 ///
 /// 28 expires regeneration shields, Incinerate's restriction, Devoted
 /// Caretaker's protection, Circle of Protection shields, Wild Mongrel's
-/// color and Vision Charm's land types before cleanup priority. It also
-/// checks Utopia Sprawl when its land stops being a Forest (#1286).
+/// color and land types from Vision Charm and Navigator's Compass before
+/// cleanup priority. It also checks Utopia Sprawl when its land stops
+/// being a Forest (#1286).
 ///
 /// 27 ends the effects of Yawgmoth's Will, Gaea's Will, Suplex, Ethereal
 /// Haze, Emry, Shadowspear and Rain of Filth before cleanup priority and

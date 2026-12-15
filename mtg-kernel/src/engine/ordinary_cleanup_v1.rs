@@ -255,7 +255,8 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
             || !eternal.p2c.life_lands.is_empty()
             || !eternal.s1b.artifact_until.is_empty()
             // Rancor can lose its creature when a copy or animation ends.
-            // Utopia Sprawl can lose its Forest when Vision Charm ends.
+            // Utopia Sprawl can lose its Forest when Vision Charm or
+            // Navigator's Compass wears off.
             // A phased-out host takes its Aura with it.
             || eternal
                 .c5c
@@ -267,6 +268,10 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
                 }))
                 .chain(eternal.p1a.land_types.iter().filter_map(|change| {
                     (change.turn == crate::eternal_legacy_e9a_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .chain(eternal.s1d.extra_land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_sideboard_s1d_v1::TurnV1::now(state))
                         .then_some(&change.land)
                 }))
                 .any(|link| {

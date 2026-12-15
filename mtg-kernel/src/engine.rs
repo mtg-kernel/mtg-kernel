@@ -33816,6 +33816,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         eternal.s1d.cop_shields.clear();
         eternal.p1a.colors.clear();
         eternal.p1a.land_types.clear();
+        eternal.s1d.extra_land_types.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);

@@ -1841,6 +1841,58 @@ fn vision_charm_ending_drops_utopia_sprawl_and_opens_priority_without_a_discard(
     let island = put(&mut state, P0, "Island", Zone::Battlefield);
     let charm = put(&mut state, P0, "Vision Charm", Zone::Hand);
     turn_islands_into_forests(&mut state, charm);
+    check_sprawl_on_temporary_forest(state, island);
+}
+
+fn island_with_compass_forest() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let island = put(&mut state, P0, "Island", Zone::Battlefield);
+    let compass = put(&mut state, P0, "Navigator's Compass", Zone::Battlefield);
+    activate(&mut state, compass, 0, &[Target::Object(island)]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(4), // Forest
+        other => first_answer(other),
+    });
+    (state, island)
+}
+
+#[test]
+fn navigators_compass_loses_only_the_added_mana_ability_after_the_cleanup_discard() {
+    let (mut state, island) = island_with_compass_forest();
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let mut before = state.clone();
+    act(
+        &mut before,
+        Action::ActivateManaAbilityChoice(island, ManaColor::G),
+    );
+    assert_eq!(mana(&before, P0, ManaColor::G), 1);
+    discard_for_inti(&mut state, inti, |s| {
+        assert!(engine::has_effective_subtype(s, island, Subtype::Island));
+        assert!(engine::has_effective_subtype(s, island, Subtype::Forest));
+    });
+    assert!(!engine::has_effective_subtype(
+        &state,
+        island,
+        Subtype::Forest
+    ));
+    // The single-choice action succeeds only when blue is the sole option.
+    act(&mut state, Action::ActivateManaAbility(island));
+    assert_eq!(mana(&state, P0, ManaColor::U), 1);
+    assert_eq!(mana(&state, P0, ManaColor::G), 0);
+}
+
+#[test]
+fn navigators_compass_ending_drops_utopia_sprawl_and_opens_priority_without_a_discard() {
+    let (state, island) = island_with_compass_forest();
+    check_sprawl_on_temporary_forest(state, island);
+}
+
+fn check_sprawl_on_temporary_forest(mut state: GameState, island: ObjectId) {
+    assert!(engine::has_effective_subtype(
+        &state,
+        island,
+        Subtype::Forest
+    ));
     for _ in 0..7 {
         put(&mut state, P0, "Plains", Zone::Hand);
     }
@@ -1863,6 +1915,11 @@ fn vision_charm_ending_drops_utopia_sprawl_and_opens_priority_without_a_discard(
         &state,
         island,
         Subtype::Island
+    ));
+    assert!(!engine::has_effective_subtype(
+        &state,
+        island,
+        Subtype::Forest
     ));
     assert_eq!(zone(&state, sprawl), Zone::Graveyard);
     assert!(!state.objects.get(island).attachments.contains(&sprawl));
