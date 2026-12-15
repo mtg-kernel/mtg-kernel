@@ -274,7 +274,11 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
                 || crate::standard_cards_v1::has_expiring_crew(state)
                 || battlefield_objects(state)
                     .filter_map(|id| state.objects.try_get(id))
-                    .any(animation_expires_at_cleanup));
+                    // Vinestalk's 3/3 effect can outlast the attacking land.
+                    .any(|object| {
+                        object.v4.temporary_base_pt_v1.is_some()
+                            || animation_expires_at_cleanup(object)
+                    }));
     }
     // Standard and its successors also keep temporary effects and
     // discard observers in catalog-specific records (Crew, Woodland).

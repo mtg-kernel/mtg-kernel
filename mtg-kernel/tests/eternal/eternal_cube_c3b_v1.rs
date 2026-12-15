@@ -1687,15 +1687,66 @@ fn walking_ballista_losing_basilisk_gates_bonus_gives_priority_even_without_a_tr
     assert_eq!(state.active_player, P1);
 }
 
+/// Remove the attacking land after its trigger has resolved. Its own
+/// animation would otherwise cause cleanup to check state-based actions.
+fn exile_vinestalk_after_its_trigger(state: &mut GameState, target: ObjectId) {
+    let land = put(state, P0, "Restless Vinestalk", Zone::Battlefield);
+    let swords = put(state, P1, "Swords to Plowshares", Zone::Hand);
+    pool(state, P0, &[ManaColor::G, ManaColor::U], 3);
+    activate(state, land, 0, &[]);
+    settled(state);
+    assert!(!tapped(state, land));
+    attack_until_trigger_on_stack(state, vec![land], Some(target));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, land);
+    assert_eq!(state.stack[0].targets, vec![Target::Object(target)]);
+    settled(state);
+
+    assert_eq!(state.step, Step::DeclareAttackers);
+    pool(state, P1, &[ManaColor::W], 0);
+    act(state, Action::Pass);
+    cast(state, swords, &[Target::Object(land)]);
+    pass_until(state, second_main_settled);
+    assert_eq!(zone(state, land), Zone::Exile);
+    assert_eq!(life(state, P1), 20);
+}
+
+#[test]
+fn ballista_dies_in_cleanup_after_vinestalk_leaves_combat() {
+    let mut state = plains();
+    let (ballista, rancor) = ballista_with_rancor(&mut state);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    exile_vinestalk_after_its_trigger(&mut state, ballista);
+    // Rancor and the counter apply on top of the temporary 3/3.
+    assert_eq!(power_toughness(&state, ballista), (6, 4));
+    activate(&mut state, ballista, 1, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, ballista), (5, 3));
+    check_rancor_returns_in_cleanup(&mut state, ballista, rancor);
+}
+
+#[test]
+fn vinestalk_expiring_on_a_survivor_or_an_old_incarnation_gives_no_priority() {
+    check_elves_survive_cleanup(exile_vinestalk_after_its_trigger);
+}
+
 #[test]
 fn mutagenic_growth_expiring_on_a_survivor_or_an_old_incarnation_gives_no_priority() {
+    check_elves_survive_cleanup(|state, elves| {
+        let growth = put(state, P0, "Mutagenic Growth", Zone::Hand);
+        pool(state, P0, &[ManaColor::G], 0);
+        cast(state, growth, &[Target::Object(elves)]);
+        settled(state);
+    });
+}
+
+fn check_elves_survive_cleanup(make_three_three: impl Fn(&mut GameState, ObjectId)) {
     for blink in [false, true] {
         let mut state = plains();
         let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
-        let growth = put(&mut state, P0, "Mutagenic Growth", Zone::Hand);
-        pool(&mut state, P0, &[ManaColor::G], 0);
-        cast(&mut state, growth, &[Target::Object(elves)]);
-        settled(&mut state);
+        make_three_three(&mut state, elves);
         assert_eq!(power_toughness(&state, elves), (3, 3));
         if blink {
             let before = state.objects.get(elves).zone_change_count;
@@ -1706,7 +1757,7 @@ fn mutagenic_growth_expiring_on_a_survivor_or_an_old_incarnation_gives_no_priori
             assert_ne!(state.objects.get(elves).zone_change_count, before);
             assert_eq!(power_toughness(&state, elves), (1, 1));
         } else {
-            // The damage and the toughness bonus disappear together.
+            // Damage disappears as the Elves return to 1/1.
             let shock = put(&mut state, P0, "Shock", Zone::Hand);
             pool(&mut state, P0, &[ManaColor::R], 0);
             cast(&mut state, shock, &[Target::Object(elves)]);
