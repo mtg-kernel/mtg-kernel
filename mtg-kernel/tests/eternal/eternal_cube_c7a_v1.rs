@@ -1505,6 +1505,129 @@ fn xantid_swarm_allows_the_defending_player_to_cast_again_at_cleanup() {
     check_cast_restriction_at_cleanup(state);
 }
 
+#[test]
+fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
+    let mut state = plains();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let steppe = put(&mut state, P0, "Sejiri Steppe", Zone::Hand);
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    act(&mut state, Action::PlayLand(steppe));
+    // The Elves are the only creature. Pick red from the five colors.
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(3),
+        other => first_answer(other),
+    });
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+
+    let check_bolt = |s: &GameState, can_target: bool| {
+        let mut probe = s.clone();
+        act(&mut probe, Action::Pass);
+        assert_eq!(probe.priority_player, P1);
+        pool(&mut probe, P1, &[ManaColor::R], 0);
+        cast(&mut probe, bolt, &[]);
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut probe) else {
+            panic!("expected Lightning Bolt targets");
+        };
+        assert!(legal_targets.contains(&Target::Object(inti)));
+        assert_eq!(legal_targets.contains(&Target::Object(elves)), can_target);
+        if can_target {
+            choose_target(&mut probe, Target::Object(elves));
+            settled(&mut probe);
+            assert_eq!(zone(&probe, elves), Zone::Graveyard);
+        }
+    };
+    for legacy in [false, true] {
+        let mut branch = state.clone();
+        if legacy {
+            // Older saves stored the same grant without its timestamp.
+            let e9a = &mut branch.eternal_v1.as_mut().unwrap().e9a;
+            let grant = e9a.timed_protections.pop().unwrap();
+            e9a.protections.push((grant.host, grant.color, grant.turn));
+        }
+        let saved = serde_json::to_vec(&branch).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+        check_bolt(&restored, false);
+        discard_for_inti(&mut restored, inti, |s| {
+            let e9a = &s.eternal_v1.as_ref().unwrap().e9a;
+            assert_eq!(e9a.protections.len() + e9a.timed_protections.len(), 1);
+        });
+        check_bolt(&restored, true);
+    }
+}
+
+#[test]
+fn nomads_en_kor_loses_the_unused_redirect_at_cleanup_and_can_make_another() {
+    let mut state = plains();
+    let nomads = put(&mut state, P0, "Nomads en-Kor", Zone::Battlefield);
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let dart = put(&mut state, P0, "Lava Dart", Zone::Hand);
+    let redirect = |s: &mut GameState| {
+        activate(s, nomads, 0, &[Target::Object(elves)]);
+        settled(s);
+    };
+    // Spend the shield only on the branch that deals the damage.
+    let check_dart = |s: &GameState, killed: ObjectId, survivor: ObjectId| {
+        let mut probe = s.clone();
+        pool(&mut probe, P0, &[ManaColor::R], 0);
+        cast(&mut probe, dart, &[Target::Object(nomads)]);
+        settled(&mut probe);
+        assert_eq!(zone(&probe, killed), Zone::Graveyard);
+        assert_eq!(zone(&probe, survivor), Zone::Battlefield);
+    };
+    redirect(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    check_dart(&state, elves, nomads);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().e9a.redirects.len(), 1);
+    });
+    check_dart(&state, nomads, elves);
+    redirect(&mut state);
+    check_dart(&state, elves, nomads);
+}
+
+#[test]
+fn legolas_quick_reflexes_tap_trigger_expires_with_reach_before_each_cleanup_priority() {
+    let mut state = plains();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let target = put(&mut state, P1, "Monastery Swiftspear", Zone::Battlefield);
+    let first = put(&mut state, P0, "Legolas's Quick Reflexes", Zone::Hand);
+    let second = put(&mut state, P0, "Legolas's Quick Reflexes", Zone::Hand);
+    let grant = |s: &mut GameState, spell: ObjectId| {
+        pool(s, P0, &[ManaColor::G], 0);
+        cast(s, spell, &[Target::Object(elves)]);
+        settled(s);
+    };
+    let check_tap = |s: &GameState, granted: bool| {
+        assert_eq!(keyword(s, elves, Keywords::REACH), granted);
+        assert_eq!(keyword(s, elves, Keywords::HEXPROOF), granted);
+        let mut probe = s.clone();
+        act(&mut probe, Action::ActivateManaAbility(elves));
+        assert!(probe.objects.get(elves).tapped);
+        let prompt = settle(&mut probe);
+        assert_eq!(prompt.is_some(), granted, "damage trigger: {prompt:?}");
+        if granted {
+            choose_target(&mut probe, Target::Object(target));
+            settle_first(&mut probe);
+        }
+        assert_eq!(probe.objects.get(target).damage, u32::from(granted));
+    };
+    grant(&mut state, first);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    for repeat in [false, true] {
+        check_tap(&state, true);
+        discard_for_inti(&mut state, inti, |s| {
+            assert_eq!(s.eternal_v1.as_ref().unwrap().e9a.reflexes.len(), 1);
+        });
+        check_tap(&state, false);
+        if !repeat {
+            grant(&mut state, second);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
+}
+
 // Teferi lets us cast Reanimate in response to Inti's discard trigger.
 // Check the actual copy choice and answer it after resuming the game.
 fn check_cleanup_copy_menu(
