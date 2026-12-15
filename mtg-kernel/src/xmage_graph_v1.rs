@@ -6,18 +6,17 @@
 //! `WillWroble/mage` branch `graph-encoder`) onto the kernel's `GameState`.
 //!
 //! [`encode_decision_v1`] builds, for the state in which one policy decision is
-//! encoded, exactly what `LabeledStateWriter` writes for one state: node ids
+//! encoded, the arrays corresponding to one `LabeledStateWriter` state: node ids
 //! (`indexFor(hash64(name))`), node values, child/parent edges in local indices
 //! with hashed labels, and the candidate node of every legal action in the
 //! order the policy scores them, plus the decision type (`ActionEncoder.
 //! ActionType` ordinal). See docs/research/paper_ppo_trainer_v1.md.
 //!
-//! The Java semantics kept exactly: one node per UUID key; an entity node is a
-//! type-named node with a `name` leaf; a leaf is shared by name
-//! (`stringToUUID(name)`) and a numeric leaf by `name@num`; one label per
-//! (parent, child), a later put overwriting the earlier; local indices follow
-//! sorted UUID order (`UUID.compareTo`, signed). The order of the `addNode` /
-//! `addFeature` calls follows the Java methods, so label overwrites agree.
+//! As in Java each UUID key identifies one node. Entities have a `name`
+//! leaf. Leaves are shared by name and numeric leaves by `name@num`.
+//! The last label on a (parent, child) pair wins. Local indices follow
+//! visible insertion order so a private change of copy cannot be inferred
+//! from the sort position of an arena-derived UUID.
 //!
 //! Where the kernel has XMage's concept the string is XMage's (types, step
 //! names, counter names, mana symbols, keyword rule texts, card names,
@@ -256,7 +255,6 @@ impl std::hash::Hasher for UuidHasher {
 type UuidMap<V> = HashMap<JavaUuid, V, std::hash::BuildHasherDefault<UuidHasher>>;
 
 struct Node {
-    key: JavaUuid,
     id: i32,
     value: i32,
     /// `HashMap<UUID, String>` in Java: one label per child (node index,
@@ -295,7 +293,6 @@ impl Builder {
         let i = self.nodes.len() as u32;
         self.index.insert(key, i);
         self.nodes.push(Node {
-            key,
             id,
             value,
             children: Vec::new(),
@@ -2417,7 +2414,7 @@ impl<'a> Enc<'a> {
     }
 
     /// `processStack` / `processStackObject`, top of the stack first.
-    fn process_stack(&mut self) {
+    fn process_stack(&mut self) -> Option<()> {
         let s = self.s;
         let stack_zone = JavaUuid::of("StackId");
         self.g
@@ -2459,7 +2456,47 @@ impl<'a> Enc<'a> {
             });
             let targets: Vec<Target> =
                 pending.map_or_else(|| item.targets.clone(), |c| c.targets_chosen.clone());
+            if pending.is_none() && targets.len() != item.v4.target_contracts.len() {
+                return None;
+            }
             for (i, &t) in targets.iter().enumerate() {
+                if pending.is_none() {
+                    let contract = item.v4.target_contracts[i];
+                    if contract.target() != t {
+                        return None;
+                    }
+                    if let crate::state::StackTargetContractV4::Object {
+                        object,
+                        card_def,
+                        zone,
+                        zone_change_count,
+                        ..
+                    } = contract
+                    {
+                        let current = s.objects.try_get(object).is_some_and(|o| {
+                            o.zone == zone
+                                && o.zone_change_count == zone_change_count
+                                && o.card_def == card_def
+                                && !matches!(zone, Zone::Hand | Zone::Library)
+                        });
+                        if !current {
+                            // A second copy can be cast after a bounce. Neither
+                            // the target edge nor its type may identify the copy.
+                            let id = key_fmt(format_args!(
+                                "stack-target:{}:{i}",
+                                item.v4.stack_item_id.0
+                            ));
+                            self.g.node(
+                                NodeType::Card,
+                                CARD_DEFS.get(card_def as usize)?.name,
+                                id,
+                                k,
+                                &format!("TARGET@{i}"),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 self.process_target(TargetKey::from(t), self.decider, k, &format!("TARGET@{i}"));
             }
             self.g.numeric("Kicks", i32::from(item.kicked), k);
@@ -2488,6 +2525,7 @@ impl<'a> Enc<'a> {
             };
             self.g.numeric("XValue", x, k);
         }
+        Some(())
     }
 }
 
@@ -2899,7 +2937,7 @@ pub(crate) fn encode_decision_v1(
         root,
         "NONE",
     );
-    enc.process_stack();
+    enc.process_stack()?;
 
     // candidates; library cards offered by a choice are XMage's option pile
     let keys: Vec<CandKey> = candidates
@@ -2978,18 +3016,12 @@ pub(crate) fn encode_decision_v1(
         });
     }
 
-    // GraphArrays: sorted UUID order
+    // Preserve visible traversal order. UUIDs are lookup keys only.
     let g = &enc.g;
-    let mut order: Vec<u32> = (0..g.nodes.len() as u32).collect();
-    order.sort_unstable_by_key(|&i| g.nodes[i as usize].key);
-    let mut local = vec![0i32; order.len()];
-    for (position, &i) in order.iter().enumerate() {
-        local[i as usize] = position as i32;
-    }
     let edges: usize = g.nodes.iter().map(|n| n.children.len()).sum();
     let mut out = XmageGraphV1 {
-        ids: Vec::with_capacity(order.len()),
-        values: Vec::with_capacity(order.len()),
+        ids: Vec::with_capacity(g.nodes.len()),
+        values: Vec::with_capacity(g.nodes.len()),
         edge_child: Vec::with_capacity(edges),
         edge_parent: Vec::with_capacity(edges),
         edge_label: Vec::with_capacity(edges),
@@ -2999,16 +3031,15 @@ pub(crate) fn encode_decision_v1(
     };
     let mut names = Vec::new();
     let mut labels = Vec::new();
-    for (position, &i) in order.iter().enumerate() {
-        let node = &g.nodes[i as usize];
+    for (position, node) in g.nodes.iter().enumerate() {
         out.ids.push(node.id);
         out.values.push(node.value);
         if let Some((node_names, label_text)) = &g.names {
-            names.push(node_names[i as usize].clone());
+            names.push(node_names[position].clone());
             labels.extend(node.children.iter().map(|(_, l)| label_text[l].clone()));
         }
         for &(child, label) in &node.children {
-            out.edge_child.push(local[child as usize]);
+            out.edge_child.push(child as i32);
             out.edge_parent.push(position as i32);
             out.edge_label.push(label);
         }
@@ -3016,9 +3047,7 @@ pub(crate) fn encode_decision_v1(
     for key in &resolved {
         out.candidates.push(match key {
             CandidateKey::Use(answer) => *answer,
-            CandidateKey::Node(k) => {
-                CandidateV1::Node(u32::try_from(local[*g.index.get(k)? as usize]).ok()?)
-            }
+            CandidateKey::Node(k) => CandidateV1::Node(*g.index.get(k)?),
         });
     }
     if debug {
@@ -3181,6 +3210,41 @@ mod tests {
     }
 
     #[test]
+    fn historical_targets_do_not_identify_which_copy_came_back() {
+        use crate::policy_observation_v6::tests::{put, ward_multi_targeter_state};
+        let (mut state, _, first) = ward_multi_targeter_state();
+        let second = put(&mut state, PlayerId::P1, "Tolarian Terror", Zone::Hand);
+        let d = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+            engine::advance_until_decision(&mut state),
+        ));
+        let encode = |s: &GameState| {
+            encode_decision_v1(s, &PolicySurfaceV5::new(), PlayerId::P0, &d, &[], true)
+        };
+        let original = encode(&state).unwrap();
+        // The spells targeted the original battlefield incarnation. In
+        // either private world the owner now has one copy in each zone.
+        state.objects.get_mut(first).zone_change_count += 2;
+        let recast = encode(&state).unwrap();
+        assert_ne!(original.edge_child, recast.edge_child);
+        state.players[1].battlefield[0] = second;
+        state.players[1].hand[0] = first;
+        state.objects.get_mut(first).zone = Zone::Hand;
+        state.objects.get_mut(first).zone_change_count -= 1;
+        state.objects.get_mut(second).zone = Zone::Battlefield;
+        state.objects.get_mut(second).zone_change_count += 1;
+        assert_eq!(encode(&state).unwrap(), recast);
+        state
+            .stack
+            .iter_mut()
+            .find(|item| !item.targets.is_empty())
+            .unwrap()
+            .v4
+            .target_contracts
+            .clear();
+        assert!(encode(&state).is_none());
+    }
+
+    #[test]
     fn historical_trigger_does_not_follow_a_private_brainstorm_choice() {
         use crate::policy_observation_v6::tests::{
             put, ready_state_for, ward_same_source_abilities_state,
@@ -3203,6 +3267,7 @@ mod tests {
             item.kind = StackItemKind::TriggeredAbility;
             item.source = hawk;
             item.targets.clear();
+            item.v4.target_contracts.clear();
             item.v4.source_contract = None;
             item.v4.ability_source_contract = Some(AbilitySourceContractV4 {
                 zone: Zone::Battlefield,

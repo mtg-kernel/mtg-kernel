@@ -130,6 +130,76 @@ fn results(n: usize) -> Vec<Option<ResultRow>> {
 }
 
 #[test]
+fn synthetic_empty_library_binds_terminal_to_each_learner_seat() {
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for learner in 0..=1 {
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Forest", Zone::Hand);
+            let mut session = FastActorSessionV1::from_v3_fixture_state(state);
+            session.enable_hand_knowledge_by_name_v2().unwrap();
+            let mut modes = [Legacy; 2];
+            modes[usize::from(learner)] = Xmage;
+            session.set_combat_decisions_by_player_v1(modes).unwrap();
+            let mut game = Game {
+                ordinal: 0,
+                session,
+                rng: paired_policy_seeds_v1(1).map(SplitMix64::seed),
+                receipt: GameReceipt {
+                    opening: OpeningReceiptV1 {
+                        episode_sha256: String::new(),
+                        deal_seed: 1,
+                        starting_player: actor.0,
+                        learner_seat: learner,
+                        deal_sha256: String::new(),
+                    },
+                    steps: [0; 2],
+                    decisions: [0; 2],
+                    reward: 0,
+                },
+                values: Vec::new(),
+            };
+            let mut sampler = WideCategoricalScratchV1::default();
+            let first = game.decision().unwrap();
+            assert_eq!(seat(first), actor.0);
+            assert!(game
+                .answer(
+                    Score {
+                        logits: vec![],
+                        value: 0.25
+                    },
+                    &mut sampler
+                )
+                .is_err());
+            assert_eq!(game.receipt.steps, [0; 2]);
+            for _ in 0..16 {
+                let current = game.decision().unwrap();
+                let score = Score {
+                    logits: vec![0.; current.legal_action_count as usize],
+                    value: 0.25,
+                };
+                if game.answer(score, &mut sampler).unwrap().1 {
+                    break;
+                }
+            }
+            // The other player loses on their first draw.
+            assert!(matches!(
+                game.session.current_response(),
+                FastActorResponseV1::Terminal(_)
+            ));
+            assert_eq!(game.receipt.reward, if learner == actor.0 { 1 } else { -1 });
+            assert!(game.receipt.steps[actor.index()] > 0);
+            assert_eq!(
+                game.receipt.decisions[usize::from(learner)],
+                game.values.len() as u64
+            );
+        }
+    }
+}
+
+#[test]
 fn one_normalization_across_1620_and_none_on_development_or_failure() {
     let job = first().job;
     assert!(finish(job, results(1024)).is_err());
