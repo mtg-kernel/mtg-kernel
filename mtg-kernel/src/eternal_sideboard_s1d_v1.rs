@@ -95,7 +95,7 @@ pub struct TurnV1 {
 }
 
 impl TurnV1 {
-    fn now(state: &GameState) -> Self {
+    pub(crate) fn now(state: &GameState) -> Self {
         Self {
             turn: state.turn_key_v1(),
             active: state.active_player,

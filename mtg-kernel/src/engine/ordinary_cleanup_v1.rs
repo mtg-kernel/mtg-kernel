@@ -254,8 +254,10 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         !eternal.c5c.instant_casts.is_empty()
             || !eternal.p2c.life_lands.is_empty()
             || !eternal.s1b.artifact_until.is_empty()
-            // A temporary copy or The Fantasticar can stop being a creature
-            // under Rancor. A phased-out host takes its Aura with it.
+            // Rancor can lose its creature when a copy or animation ends.
+            // Utopia Sprawl can lose its Forest when Vision Charm or
+            // Navigator's Compass wears off.
+            // A phased-out host takes its Aura with it.
             || eternal
                 .c5c
                 .woodland_copies
@@ -263,6 +265,14 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
                 .chain(eternal.c8b.saheeli_copies.iter().map(|copy| &copy.host))
                 .chain(eternal.e5a.animated.iter().filter_map(|(host, effect)| {
                     effect.current(state).then_some(host)
+                }))
+                .chain(eternal.p1a.land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_legacy_e9a_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .chain(eternal.s1d.extra_land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_sideboard_s1d_v1::TurnV1::now(state))
+                        .then_some(&change.land)
                 }))
                 .any(|link| {
                     state.objects.try_get(link.object).is_some_and(|host| {
