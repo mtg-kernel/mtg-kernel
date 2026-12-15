@@ -2626,6 +2626,47 @@ fn check_rancor_returns_and_forces_discard(state: &mut GameState, rancor: Object
     assert_eq!(zone(state, rancor), Zone::Graveyard);
 }
 
+fn check_bare_artifact_cleanup(state: &GameState, artifact: ObjectId) {
+    assert_eq!(state.players[0].hand.len(), 7);
+    assert!(engine::object_has_type(state, artifact, CardType::Creature));
+    let mut bare = state.clone();
+    pass_until(&mut bare, |s| {
+        s.step == Step::Cleanup || s.active_player == P1
+    });
+    assert_eq!(bare.active_player, P1);
+    assert!(!engine::object_has_type(
+        &bare,
+        artifact,
+        CardType::Creature
+    ));
+    assert!(engine::object_has_type(&bare, artifact, CardType::Artifact));
+}
+
+#[test]
+fn tough_cookie_animation_ending_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let cookie = put(&mut state, P0, "Tough Cookie", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 1);
+    cast(&mut state, cookie, &[]);
+    settled(&mut state);
+    let food = named(&state, P0, "Food Token")[0];
+    pool(&mut state, P0, &[ManaColor::G], 2);
+    activate(&mut state, cookie, 0, &[Target::Object(food)]);
+    settled(&mut state);
+    assert_eq!(power_toughness(&state, food), (4, 4));
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    check_bare_artifact_cleanup(&state, food);
+
+    let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    check_aura_falls_in_cleanup(&mut state, food, rancor);
+    assert_eq!(zone(&state, food), Zone::Battlefield);
+    assert!(engine::object_has_type(&state, food, CardType::Artifact));
+    check_rancor_returns_and_forces_discard(&mut state, rancor);
+}
+
 #[test]
 fn fantasticar_losing_its_animation_returns_rancor_and_repeats_cleanup() {
     let mut state = plains();
@@ -2634,17 +2675,10 @@ fn fantasticar_losing_its_animation_returns_rancor_and_repeats_cleanup() {
     pool(&mut state, P0, &[], 1);
     cast(&mut state, key, &[]);
     settle_first(&mut state);
-    assert!(engine::object_has_type(&state, car, CardType::Creature));
     for _ in 0..7 {
         put(&mut state, P0, "Plains", Zone::Hand);
     }
-
-    let mut bare = state.clone();
-    pass_until(&mut bare, |s| {
-        s.step == Step::Cleanup || s.active_player == P1
-    });
-    assert_eq!(bare.active_player, P1);
-    assert!(!engine::object_has_type(&bare, car, CardType::Creature));
+    check_bare_artifact_cleanup(&state, car);
 
     let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::G], 0);
