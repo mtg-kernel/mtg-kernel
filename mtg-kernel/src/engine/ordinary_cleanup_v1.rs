@@ -266,13 +266,12 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         return true;
     }
     if state.players[state.active_player.index()].hand.len() <= 7 {
-        if has_expiring_toughness_bonus(state) {
-            return true;
-        }
-        // Crew and printed animations on either side can expire in 514.2.
-        // Check for illegal attachments and their triggers in 514.3a.
+        // In Standard and later catalogs, check for deaths and illegal
+        // attachments in 514.3a after bonuses and animations expire. Keep
+        // the base Pauper history unchanged for Basilisk Gate.
         return cfg!(feature = "standard-magezero-fixtures")
-            && (crate::standard_cards_v1::has_expiring_crew(state)
+            && (has_expiring_toughness_bonus(state)
+                || crate::standard_cards_v1::has_expiring_crew(state)
                 || battlefield_objects(state)
                     .filter_map(|id| state.objects.try_get(id))
                     .any(animation_expires_at_cleanup));

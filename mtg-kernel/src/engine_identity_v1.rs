@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 21 checks for state-based actions and triggers when a toughness bonus or
-/// a power/toughness switch ends in cleanup without a hand-size discard (#1270).
+/// 21 checks for deaths and triggers when toughness bonuses or power/toughness
+/// switches expire without a hand-size discard in Standard and later catalogs
+/// (#1270).
 ///
 /// 20 ends the effects of Veil of Summer and the protection granted by
 /// Seasoned Dungeoneer before players get priority in cleanup (#1268).
