@@ -1510,7 +1510,7 @@ fn life_expires_after_discard_before_each_cleanup_copy_choice() {
     check_land_grant_at_cleanup(CardType::Creature);
 }
 
-// Ending a type grant can make an Aura fall off even without a discard.
+// Ending a type grant or copy can make an Aura fall off even without a discard.
 // Its trigger belongs to this cleanup, before the turn changes.
 fn check_aura_falls_in_cleanup(state: &mut GameState, host: ObjectId, aura: ObjectId) {
     cast(state, aura, &[Target::Object(host)]);
@@ -1523,9 +1523,13 @@ fn check_aura_falls_in_cleanup(state: &mut GameState, host: ObjectId, aura: Obje
     assert_eq!(zone(state, aura), Zone::Graveyard);
     assert!(!state.objects.get(host).attachments.contains(&aura));
     assert!(!engine::object_has_type(state, host, CardType::Creature));
-    assert!(!engine::object_has_type(state, host, CardType::Artifact));
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, aura);
+}
+
+fn check_aura_falls_from_land(state: &mut GameState, land: ObjectId, aura: ObjectId) {
+    check_aura_falls_in_cleanup(state, land, aura);
+    assert!(!engine::object_has_type(state, land, CardType::Artifact));
 }
 
 #[test]
@@ -1537,7 +1541,7 @@ fn coating_expiration_puts_zoetic_glyphs_trigger_in_cleanup_without_a_discard() 
     settled(&mut state);
     let glyph = put(&mut state, P0, "Zoetic Glyph", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::U], 2);
-    check_aura_falls_in_cleanup(&mut state, forest, glyph);
+    check_aura_falls_from_land(&mut state, forest, glyph);
 }
 
 #[test]
@@ -1560,7 +1564,7 @@ fn life_expiration_returns_rancor_as_card_eight_and_repeats_cleanup() {
     }
     let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::G], 0);
-    check_aura_falls_in_cleanup(&mut state, forest, rancor);
+    check_aura_falls_from_land(&mut state, forest, rancor);
     assert_eq!(state.players[0].hand.len(), 7);
 
     // The new grant survives Rancor's return and the next discard.
@@ -1612,7 +1616,7 @@ fn foundry_animation_ending_on_either_side_returns_rancor_and_repeats_cleanup() 
         }
         let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
         pool(&mut state, P0, &[ManaColor::G], 0);
-        check_aura_falls_in_cleanup(&mut state, foundry, rancor);
+        check_aura_falls_from_land(&mut state, foundry, rancor);
         assert_eq!(state.players[0].hand.len(), 7);
         settled(&mut state);
         assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
@@ -1669,6 +1673,113 @@ fn land_animations_without_an_illegal_aura_give_no_cleanup_priority() {
         if let Some(rancor) = aura {
             assert_eq!(zone(&state, rancor), Zone::Battlefield);
             assert!(state.objects.get(land).attachments.contains(&rancor));
+        }
+    }
+}
+
+fn woodland_as_angler(state: &mut GameState) -> ObjectId {
+    let land = put(state, P0, "Shifting Woodland", Zone::Battlefield);
+    let angler = put(state, P0, "Gurmag Angler", Zone::Graveyard);
+    for name in ["Lightning Bolt", "Mind Stone", "Island"] {
+        put(state, P0, name, Zone::Graveyard);
+    }
+    pool(state, P0, &[ManaColor::G, ManaColor::G], 2);
+    activate(state, land, 0, &[Target::Object(angler)]);
+    settled(state);
+    assert_eq!(engine::effective_name(state, land), "Gurmag Angler");
+    land
+}
+
+fn sol_ring_as_elves(state: &mut GameState) -> ObjectId {
+    let saheeli = put(state, P0, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(state, P0, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, saheeli, &[]);
+    settled(state);
+    let ring = put(state, P0, "Sol Ring", Zone::Battlefield);
+    let elves = put(state, P0, "Llanowar Elves", Zone::Battlefield);
+    activate(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(ring), Target::Object(elves)],
+    );
+    settled(state);
+    assert_eq!(engine::effective_name(state, ring), "Llanowar Elves");
+    ring
+}
+
+fn check_rancor_on_temporary_copy(state: &mut GameState, host: ObjectId, original: &str) {
+    let incarnation = state.objects.get(host).zone_change_count;
+    for _ in 0..7 {
+        put(state, P0, "Plains", Zone::Hand);
+    }
+    let rancor = put(state, P0, "Rancor", Zone::Hand);
+    pool(state, P0, &[ManaColor::G], 0);
+    check_aura_falls_in_cleanup(state, host, rancor);
+    assert_eq!(state.objects.get(host).zone_change_count, incarnation);
+    assert_eq!(engine::effective_name(state, host), original);
+    assert_eq!(state.players[0].hand.len(), 7);
+    settled(state);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert_eq!(zone(state, rancor), Zone::Hand);
+    assert_eq!(state.players[0].hand.len(), 8);
+    pass_until(state, |s| {
+        s.engine.pending_discard.is_some() || s.active_player == P1
+    });
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    assert!(matches!(
+        next(state),
+        Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
+    ));
+    act(state, Action::Discard(vec![rancor]));
+    priority(state);
+    assert_eq!(state.active_player, P1);
+    assert_eq!(state.players[0].hand.len(), 7);
+    assert_eq!(zone(state, rancor), Zone::Graveyard);
+}
+
+#[test]
+fn woodland_copy_ending_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let land = woodland_as_angler(&mut state);
+    check_rancor_on_temporary_copy(&mut state, land, "Shifting Woodland");
+    assert!(engine::object_has_type(&state, land, CardType::Land));
+}
+
+#[test]
+fn saheeli_copy_ending_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let ring = sol_ring_as_elves(&mut state);
+    check_rancor_on_temporary_copy(&mut state, ring, "Sol Ring");
+    assert!(engine::object_has_type(&state, ring, CardType::Artifact));
+}
+
+#[test]
+fn unenchanted_and_departed_copies_give_no_cleanup_priority() {
+    for make_copy in [woodland_as_angler, sol_ring_as_elves] {
+        for exile in [false, true] {
+            let mut state = plains();
+            let host = make_copy(&mut state);
+            if exile {
+                let swords = put(&mut state, P0, "Swords to Plowshares", Zone::Hand);
+                pool(&mut state, P0, &[ManaColor::W], 0);
+                cast(&mut state, swords, &[Target::Object(host)]);
+                settled(&mut state);
+                assert_eq!(zone(&state, host), Zone::Exile);
+            }
+            pass_until(&mut state, |s| {
+                s.step == Step::Cleanup || s.active_player == P1
+            });
+            assert_eq!(state.active_player, P1);
+            if exile {
+                assert!(!state.engine.event_history.iter().any(|record| matches!(
+                    record,
+                    mtg_kernel::event::CommittedEvent::OrdinaryCleanupStageV1 { .. }
+                )));
+            } else {
+                assert_eq!(zone(&state, host), Zone::Battlefield);
+                assert!(!engine::object_has_type(&state, host, CardType::Creature));
+            }
         }
     }
 }
