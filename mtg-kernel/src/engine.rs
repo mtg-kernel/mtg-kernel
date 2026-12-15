@@ -33795,6 +33795,11 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         eternal.vintage.protected_from_creatures.clear();
         eternal.lurrus.flashback_grants.clear();
         eternal.e9a.cast_bans.clear();
+        // Older saves store the same protection grants without timestamps.
+        eternal.e9a.protections.clear();
+        eternal.e9a.timed_protections.clear();
+        eternal.e9a.redirects.clear();
+        eternal.e9a.reflexes.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
