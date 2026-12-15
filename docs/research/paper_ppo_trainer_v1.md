@@ -38,8 +38,10 @@ After the last natural ending Rust orders the designated learner's decisions
 by game and then by physical decision. It computes GAE separately within
 games and normalizes the advantages once across the block. Python keeps the
 selected substeps together, sums their log probabilities, and uses the
-first value of each decision. A current-policy opponent contributes no
-training rows. The policy loss uses the floating softmax of the issued
+first value of each decision. Net-8 and the reference opponents return raw
+finite values that may fall outside [−1, 1]. Only the entity model bounds
+its value with tanh. A current-policy opponent contributes no training
+rows. The policy loss uses the floating softmax of the issued
 logits, an approximation to the native quantized sampler. Both passes use
 the [registered settings](paper_paired_ppo_settings_v1.md). Each pass
 keeps its own final minibatch. The two arms share shuffle keys, with

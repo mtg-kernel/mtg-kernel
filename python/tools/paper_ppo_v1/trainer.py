@@ -43,7 +43,7 @@ def _code_identity():
         "paper_ppo_bindings_v1.py", "environment_randomization_v2_reference.py", "nine_deck_baseline_v1.py")]
     sources.extend(study.ROOT / "python/mtg_kernel_rl" / name for name in (
         "model.py", "determinism.py", "features_v7.py", "features.py", "common_model_snapshot_v1.py",
-        "phase1_fresh_initialization_v1.py"))
+        "entity_graph_v1.py", "phase1_fresh_initialization_v1.py"))
     rows = [(p.relative_to(study.ROOT).as_posix(), store.file_digest(p)) for p in sorted(sources)]
     return sha256(canonical(rows).encode()).hexdigest()
 

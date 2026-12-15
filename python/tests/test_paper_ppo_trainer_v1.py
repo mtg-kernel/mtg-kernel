@@ -105,6 +105,29 @@ class Learners(unittest.TestCase):
             torch.testing.assert_close(torch.tensor(row["logits"]), torch.tensor(alone["logits"]))
             self.assertAlmostEqual(row["value"], alone["value"], places=5)
 
+    def test_raw_net8_values_survive_scoring_and_update(self):
+        model = Learner("net8", SEED, "cpu")
+        head = model.net.value_head[-1]
+        with torch.no_grad():
+            head.weight.zero_()
+            for value in (-1.25, 1.25):
+                head.bias.fill_(value)
+                self.assertEqual(model.score([flat()])[0]["value"], value)
+        update(model, decisions(model, count=2))
+        self.assertEqual((model.block, model.step), (1, 2))
+
+        with torch.no_grad():
+            for invalid in (float("nan"), float("inf")):
+                head.bias.fill_(invalid)
+                with self.assertRaisesRegex(ValueError, "invalid policy output"):
+                    model.score([flat()])
+
+    def test_entity_value_still_has_a_tanh_bound(self):
+        model = Learner("entities", SEED, "cpu")
+        with patch.object(model, "predict", return_value=([torch.zeros(2)], torch.tensor([1.25]))):
+            with self.assertRaisesRegex(ValueError, "invalid policy output"):
+                model.score([graph()])
+
     def test_joint_ratio_clips_once_and_only_the_first_value_trains(self):
         # New joint 1/4 vs old 1/8. First policy term -1.2, second +1,
         # value terms (0-1)^2 and (0+1)^2. Forced row has log-probability zero.

@@ -1606,9 +1606,7 @@ impl Activations {
                 Action::ActivateManaAbility(id)
                 | Action::ActivateManaAbilityChoice(id, _)
                 | Action::ActivateManaAbilityWithCostTarget(id, _, _)
-                | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, _, _, _) => {
-                    menu.mana.push(*id)
-                }
+                | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, _, _) => menu.mana.push(*id),
                 Action::ActivateAbility(id, i) => menu.activated.push((*id, *i)),
                 _ => {}
             }

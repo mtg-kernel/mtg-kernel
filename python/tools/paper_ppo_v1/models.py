@@ -64,8 +64,11 @@ class Policy:
         require(not self.net.training, "collection requires frozen evaluation mode")
         parts, values = self.predict(states)
         packed = torch.cat([values.view(-1), *parts]).float().cpu()
+        # The net-8 learner and reference opponents use a linear value head.
+        # Preserve its raw baseline for GAE. Only the entity head uses tanh.
         require(len(parts) == len(states) == values.numel() and packed.isfinite().all()
-                and (packed[:len(parts)].abs() <= 1).all(), "invalid policy output")
+                and (self.arm == "net8" or (packed[:len(parts)].abs() <= 1).all()),
+                "invalid policy output")
         scores = []
         offset = len(parts)
         for value, logits in zip(packed[:offset].tolist(), parts, strict=True):
