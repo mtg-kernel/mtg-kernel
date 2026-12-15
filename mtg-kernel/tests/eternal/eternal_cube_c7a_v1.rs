@@ -1421,22 +1421,27 @@ fn check_blaze_damage(state: &mut GameState, blaze: ObjectId, creature: ObjectId
 #[test]
 fn searing_blaze_sees_a_fetch_in_response_without_spending_a_land_play() {
     let mut state = plains();
-    let wilds = put(&mut state, P0, "Evolving Wilds", Zone::Battlefield);
+    let passage = put(&mut state, P0, "Fabled Passage", Zone::Battlefield);
     let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
     let blaze = put(&mut state, P0, "Searing Blaze", Zone::Hand);
     let first = put(&mut state, P0, "Island", Zone::Hand);
     let second = put(&mut state, P0, "Mountain", Zone::Hand);
     let basic = state.players[0].library[0];
     cast_blaze(&mut state, blaze, angler);
-    activate(&mut state, wilds, 0, &[]);
+    activate(&mut state, passage, 0, &[]);
     assert!(matches!(
         settle(&mut state),
-        Some(Decision::ChooseEffectTargets { .. })
+        Some(Decision::ChooseEffectTargets {
+            can_finish: true,
+            ..
+        })
     ));
+    assert_eq!(zone(&state, passage), Zone::Graveyard);
 
     let mut miss = state.clone();
     act(&mut miss, Action::FinishEffectSelection);
     settled(&mut miss);
+    assert_eq!(zone(&miss, basic), Zone::Library);
     assert_eq!((life(&miss, P1), miss.objects.get(angler).damage), (19, 1));
 
     choose_target(&mut state, Target::Object(basic));
