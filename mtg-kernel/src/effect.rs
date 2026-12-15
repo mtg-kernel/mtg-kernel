@@ -1276,10 +1276,8 @@ pub enum EffectCond {
     /// before pushing the spell onto the stack.
     DiscardedNonLandForCost,
     /// True iff `ctx.controller` had a land enter the battlefield under
-    /// their control this turn (Searing Blaze's landfall clause). Reads
-    /// `PlayerState::lands_played_this_turn`, which only tracks land
-    /// *drops* -- an accurate proxy for this pool, since nothing in it puts
-    /// a land onto the battlefield any other way.
+    /// their control this turn (Searing Blaze's landfall clause), including
+    /// lands put onto the battlefield by effects before resolution.
     LandfallThisTurn,
     /// True iff `ctx.targets[idx]` is `Target::Object(id)` and that
     /// object is currently in `zone`. `false` for a `Target::Player` (no
@@ -27624,9 +27622,7 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
             let def_idx = state.objects.get(id).card_def;
             !crate::card_def::CARD_DEFS[def_idx as usize].is_land
         }),
-        EffectCond::LandfallThisTurn => {
-            state.players[ctx.controller.index()].lands_played_this_turn > 0
-        }
+        EffectCond::LandfallThisTurn => state.land_entries_this_turn_v1()[ctx.controller.index()],
         EffectCond::TargetInZone(idx, zone)
             if !ctx.target_incarnation_matches(*idx as usize, state) =>
         {

@@ -1497,10 +1497,37 @@ fn wildfire_counts_for_the_recipient_even_after_the_land_leaves_but_only_this_tu
 }
 
 #[test]
+fn landfall_uses_the_entering_controller_and_survives_the_other_players_land_play() {
+    use mtg_kernel::event::{propose_and_commit, ProposedEvent};
+
+    let mut state = plains();
+    let island = put(&mut state, P0, "Island", Zone::Graveyard);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Hand);
+    let own = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let mine = put(&mut state, P0, "Searing Blaze", Zone::Hand);
+    let theirs = put(&mut state, P1, "Searing Blaze", Zone::Hand);
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change_to_battlefield_under_controller(island, P1),
+    );
+    assert_eq!(state.objects.get(island).controller, P1);
+    check_blaze_damage(&mut state.clone(), mine, other, 1);
+    act(&mut state, Action::PlayLand(mountain));
+    check_blaze_damage(&mut state.clone(), mine, other, 3);
+    act(&mut state, Action::Pass);
+    check_blaze_damage(&mut state, theirs, own, 3);
+}
+
+#[test]
 fn a_played_land_counts_for_searing_blaze_through_repeat_cleanup() {
     let mut state = plains();
     let mountain = put(&mut state, P0, "Mountain", Zone::Hand);
     act(&mut state, Action::PlayLand(mountain));
+    // An ordinary play still fits the original save format.
+    let saved = serde_json::to_value(&state).unwrap();
+    assert!(saved.get("land_entries_this_turn_v1").is_none());
+    let mut state: GameState = serde_json::from_value(saved).unwrap();
     let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
     let first = put(&mut state, P0, "Searing Blaze", Zone::Hand);
     let second = put(&mut state, P0, "Searing Blaze", Zone::Hand);

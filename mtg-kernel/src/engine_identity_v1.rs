@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 30 counts lands entering under Searing Blaze's controller this turn,
+/// including entries from effects and landfall through cleanup priority
+/// (#1290).
+///
 /// 29 checks for illegal attachments when Tough Cookie's animation ends,
 /// even if no hand-size discard was required (#1288).
 ///
@@ -111,7 +115,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 29;
+pub const ENGINE_RULES_VERSION_V1: u32 = 30;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

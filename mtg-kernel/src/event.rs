@@ -5674,6 +5674,18 @@ fn commit_with_entry_batch_and_source_color(
         }
         return;
     }
+    // Observe only a committed battlefield entry (including a token).
+    // Its effective face and receiving controller can both change later.
+    if let Some(object) = entry_counter_object {
+        let seat = state.objects.get(object).controller.index();
+        let mut entries = state.land_entries_this_turn_v1();
+        if !entries[seat]
+            && crate::engine::object_has_type(state, object, crate::card_def::CardType::Land)
+        {
+            entries[seat] = true;
+            state.set_land_entries_this_turn_v1(entries);
+        }
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(object) = entry_counter_object {
         if let Err(crossed) = crate::copy_entry_v1::CreatureEntryPlanV1::record(state, object) {
