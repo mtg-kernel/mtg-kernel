@@ -1366,7 +1366,11 @@ fn prepare_inti_cleanup(state: &mut GameState) -> (ObjectId, ObjectId) {
     (inti, recall)
 }
 
-fn discard_for_inti(state: &mut GameState, inti: ObjectId, before_expiry: impl FnOnce(&GameState)) {
+fn discard_for_inti(
+    state: &mut GameState,
+    inti: ObjectId,
+    before_expiry: impl FnOnce(&GameState),
+) -> ObjectId {
     let turn = state.turn;
     assert_eq!(state.players[0].hand.len(), 8);
     pass_until(state, |s| {
@@ -1392,6 +1396,7 @@ fn discard_for_inti(state: &mut GameState, inti: ObjectId, before_expiry: impl F
     assert_eq!((state.active_player, state.priority_player), (P0, P0));
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].source, inti);
+    land
 }
 
 fn give_bolt_flashback(state: &mut GameState, mage: ObjectId, bolt: ObjectId) {
@@ -1405,7 +1410,7 @@ fn give_bolt_flashback(state: &mut GameState, mage: ObjectId, bolt: ObjectId) {
     settled(state);
 }
 
-// Both Snapcaster's flashback and Jace's permission exile the cast Bolt.
+// Snapcaster, Jace and Yawgmoth's Will all exile the cast Bolt.
 // Cast on a branch so the original card stays in the graveyard for cleanup.
 fn check_graveyard_bolt(state: &GameState, bolt: ObjectId, gaze: ObjectId, granted: bool) {
     let mut probe = state.clone();
@@ -1474,6 +1479,143 @@ fn jaces_graveyard_permission_expires_before_cleanup_priority() {
     });
     assert_eq!(zone(&state, bolt), Zone::Graveyard);
     check_graveyard_bolt(&state, bolt, gaze, false);
+}
+
+#[test]
+fn yawgmoths_will_exiles_the_discard_but_not_the_response_to_inti() {
+    let mut state = plains();
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Graveyard);
+    let gaze = put(&mut state, P0, "Otherworldly Gaze", Zone::Graveyard);
+    let will = put(&mut state, P0, "Yawgmoth's Will", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 2);
+    cast(&mut state, will, &[]);
+    settled(&mut state);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    check_graveyard_bolt(&state, bolt, gaze, true);
+    let discarded = discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().e5a.wills.len(), 1);
+    });
+    assert_eq!(zone(&state, discarded), Zone::Exile);
+    check_graveyard_bolt(&state, bolt, gaze, false);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, recall, &[Target::Player(P1)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, recall), Zone::Graveyard);
+}
+
+#[test]
+fn suplex_stops_exiling_the_survivor_when_its_damage_wears_off() {
+    let mut state = plains();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let suplex = put(&mut state, P0, "Suplex", Zone::Hand);
+    let removal = put(&mut state, P0, "Go for the Throat", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 1);
+    cast(&mut state, suplex, &[Target::Object(angler)]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let destroy = |s: &mut GameState| {
+        pool(s, P0, &[ManaColor::B], 1);
+        cast(s, removal, &[Target::Object(angler)]);
+        settled(s);
+        zone(s, angler)
+    };
+    assert_eq!(destroy(&mut state.clone()), Zone::Exile);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.objects.get(angler).damage, 3);
+    });
+    assert_eq!(state.objects.get(angler).damage, 0);
+    assert_eq!(destroy(&mut state), Zone::Graveyard);
+}
+
+#[test]
+fn ethereal_haze_stops_preventing_ballista_damage_at_cleanup() {
+    let mut state = plains();
+    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Hand);
+    pool(&mut state, P0, &[], 4);
+    cast(&mut state, ballista, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(2),
+        other => first_answer(other),
+    });
+    let haze = put(&mut state, P0, "Ethereal Haze", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, haze, &[]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    // Leave a counter on Ballista so the damage source is still a creature.
+    let ping = |s: &mut GameState| {
+        activate(s, ballista, 1, &[Target::Player(P1)]);
+        settled(s);
+        assert_eq!(zone(s, ballista), Zone::Battlefield);
+        assert_eq!(s.objects.get(ballista).counters.plus1_plus1, 1);
+        life(s, P1)
+    };
+    assert_eq!(ping(&mut state.clone()), 20);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().e6a.fogs.len(), 1);
+    });
+    assert_eq!(ping(&mut state), 19);
+}
+
+#[test]
+fn emry_stops_offering_a_flash_artifact_in_the_graveyard_at_cleanup() {
+    let mut state = plains();
+    let emry = put(
+        &mut state,
+        P0,
+        "Emry, Lurker of the Loch",
+        Zone::Battlefield,
+    );
+    let grave = put(&mut state, P0, "Sewer-veillance Cam", Zone::Graveyard);
+    let hand = put(&mut state, P0, "Sewer-veillance Cam", Zone::Hand);
+    activate(&mut state, emry, 0, &[Target::Object(grave)]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let check = |s: &mut GameState, granted: bool| {
+        pool(s, P0, &[ManaColor::U], 0);
+        let spells = priority(s).0;
+        assert!(spells.contains(&hand));
+        assert_eq!(spells.contains(&grave), granted);
+    };
+    pass_until(&mut state, |s| s.step == Step::End);
+    check(&mut state, true);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().e7a.emry_permissions.len(), 1);
+    });
+    assert_eq!(zone(&state, grave), Zone::Graveyard);
+    check(&mut state, false);
+}
+
+#[test]
+fn rain_of_filth_expires_after_each_cleanup_discard() {
+    let mut state = plains();
+    let island = put(&mut state, P0, "Island", Zone::Battlefield);
+    let first = put(&mut state, P0, "Rain of Filth", Zone::Hand);
+    let second = put(&mut state, P0, "Rain of Filth", Zone::Hand);
+    let index = u8::try_from(def("Island").activated_abilities.len()).unwrap();
+    let rain = |s: &mut GameState, spell: ObjectId| {
+        pool(s, P0, &[ManaColor::B], 0);
+        cast(s, spell, &[]);
+        settled(s);
+    };
+    rain(&mut state, first);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    for repeat in [false, true] {
+        let mut probe = state.clone();
+        activate(&mut probe, island, index, &[]);
+        assert_eq!(zone(&probe, island), Zone::Graveyard);
+        assert_eq!(mana(&probe, P0, ManaColor::B), 1);
+        discard_for_inti(&mut state, inti, |s| {
+            assert_eq!(s.eternal_v1.as_ref().unwrap().e8a.rain_lands.len(), 1);
+        });
+        assert!(!activatable(&mut state, island, index));
+        if !repeat {
+            rain(&mut state, second);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
 }
 
 fn chant_at_opponent(state: &mut GameState, chant: ObjectId) {
@@ -1921,6 +2063,10 @@ fn life_expires_after_discard_before_each_cleanup_copy_choice() {
 fn check_aura_falls_in_cleanup(state: &mut GameState, host: ObjectId, aura: ObjectId) {
     cast(state, aura, &[Target::Object(host)]);
     settled(state);
+    check_attached_aura_falls_in_cleanup(state, host, aura);
+}
+
+fn check_attached_aura_falls_in_cleanup(state: &mut GameState, host: ObjectId, aura: ObjectId) {
     assert!(state.objects.get(host).attachments.contains(&aura));
     assert!(state.players[0].hand.len() <= 7);
     pass_until(state, |s| s.step == Step::Cleanup || s.active_player == P1);
@@ -2124,6 +2270,10 @@ fn check_rancor_on_temporary_copy(state: &mut GameState, host: ObjectId, origina
     check_aura_falls_in_cleanup(state, host, rancor);
     assert_eq!(state.objects.get(host).zone_change_count, incarnation);
     assert_eq!(engine::effective_name(state, host), original);
+    check_rancor_returns_and_forces_discard(state, rancor);
+}
+
+fn check_rancor_returns_and_forces_discard(state: &mut GameState, rancor: ObjectId) {
     assert_eq!(state.players[0].hand.len(), 7);
     settled(state);
     assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
@@ -2142,6 +2292,36 @@ fn check_rancor_on_temporary_copy(state: &mut GameState, host: ObjectId, origina
     assert_eq!(state.active_player, P1);
     assert_eq!(state.players[0].hand.len(), 7);
     assert_eq!(zone(state, rancor), Zone::Graveyard);
+}
+
+#[test]
+fn fantasticar_losing_its_animation_returns_rancor_and_repeats_cleanup() {
+    let mut state = plains();
+    let car = put(&mut state, P0, "The Fantasticar", Zone::Battlefield);
+    let key = put(&mut state, P0, "Voltaic Key", Zone::Hand);
+    pool(&mut state, P0, &[], 1);
+    cast(&mut state, key, &[]);
+    settle_first(&mut state);
+    assert!(engine::object_has_type(&state, car, CardType::Creature));
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+
+    let mut bare = state.clone();
+    pass_until(&mut bare, |s| {
+        s.step == Step::Cleanup || s.active_player == P1
+    });
+    assert_eq!(bare.active_player, P1);
+    assert!(!engine::object_has_type(&bare, car, CardType::Creature));
+
+    let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, rancor, &[Target::Object(car)]);
+    // Rancor itself gives us another chance to animate the Vehicle.
+    settle_first(&mut state);
+    check_attached_aura_falls_in_cleanup(&mut state, car, rancor);
+    assert!(engine::object_has_type(&state, car, CardType::Artifact));
+    check_rancor_returns_and_forces_discard(&mut state, rancor);
 }
 
 #[test]
