@@ -112,7 +112,7 @@ impl TurnEffectV1 {
         }
     }
 
-    fn current(&self, state: &GameState) -> bool {
+    pub(crate) fn current(&self, state: &GameState) -> bool {
         self.turn == state.turn_key_v1() && self.active == state.active_player
     }
 }

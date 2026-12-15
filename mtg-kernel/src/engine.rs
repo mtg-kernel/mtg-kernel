@@ -33803,6 +33803,13 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         eternal.p3d.abeyances.clear();
         eternal.s1n.blessings.clear();
         eternal.c8a.jace_graveyard_casts.clear();
+        eternal.e5a.wills.clear();
+        eternal.e5a.exile_if_dies.clear();
+        eternal.e5a.animated.clear();
+        eternal.e6a.fogs.clear();
+        eternal.e7a.emry_permissions.clear();
+        eternal.e7a.stripped.clear();
+        eternal.e8a.rain_lands.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);

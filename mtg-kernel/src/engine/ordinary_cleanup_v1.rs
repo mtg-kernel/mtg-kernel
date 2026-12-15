@@ -254,13 +254,16 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
         !eternal.c5c.instant_casts.is_empty()
             || !eternal.p2c.life_lands.is_empty()
             || !eternal.s1b.artifact_until.is_empty()
-            // A temporary copy can stop being a creature under Rancor.
-            // A phased-out copy still expires, but its Aura phases with it.
+            // A temporary copy or The Fantasticar can stop being a creature
+            // under Rancor. A phased-out host takes its Aura with it.
             || eternal
                 .c5c
                 .woodland_copies
                 .iter()
                 .chain(eternal.c8b.saheeli_copies.iter().map(|copy| &copy.host))
+                .chain(eternal.e5a.animated.iter().filter_map(|(host, effect)| {
+                    effect.current(state).then_some(host)
+                }))
                 .any(|link| {
                     state.objects.try_get(link.object).is_some_and(|host| {
                         host.zone == Zone::Battlefield
