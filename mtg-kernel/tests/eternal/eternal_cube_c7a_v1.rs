@@ -1513,18 +1513,114 @@ fn suplex_stops_exiling_the_survivor_when_its_damage_wears_off() {
     cast(&mut state, suplex, &[Target::Object(angler)]);
     settled(&mut state);
     let (inti, _) = prepare_inti_cleanup(&mut state);
-    let destroy = |s: &mut GameState| {
-        pool(s, P0, &[ManaColor::B], 1);
-        cast(s, removal, &[Target::Object(angler)]);
-        settled(s);
-        zone(s, angler)
-    };
-    assert_eq!(destroy(&mut state.clone()), Zone::Exile);
+    assert_eq!(
+        destroy_with_throat(&mut state.clone(), removal, angler),
+        Zone::Exile
+    );
     discard_for_inti(&mut state, inti, |s| {
         assert_eq!(s.objects.get(angler).damage, 3);
     });
     assert_eq!(state.objects.get(angler).damage, 0);
-    assert_eq!(destroy(&mut state), Zone::Graveyard);
+    assert_eq!(
+        destroy_with_throat(&mut state, removal, angler),
+        Zone::Graveyard
+    );
+}
+
+fn destroy_with_throat(state: &mut GameState, removal: ObjectId, creature: ObjectId) -> Zone {
+    pool(state, P0, &[ManaColor::B], 1);
+    cast(state, removal, &[Target::Object(creature)]);
+    settled(state);
+    zone(state, creature)
+}
+
+fn shield_with_hollow(state: &mut GameState, hollow: ObjectId, creature: ObjectId) {
+    pool(state, P0, &[ManaColor::G], 0);
+    activate(state, hollow, 0, &[Target::Object(creature)]);
+    settled(state);
+    assert_eq!(state.eternal_v1.as_ref().unwrap().e7b.shields.len(), 1);
+}
+
+#[test]
+fn yavimaya_hollows_unused_regeneration_shield_expires_before_cleanup_priority() {
+    let mut state = plains();
+    let hollow = put(&mut state, P0, "Yavimaya Hollow", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let removal = put(&mut state, P0, "Go for the Throat", Zone::Hand);
+    shield_with_hollow(&mut state, hollow, angler);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let mut before = state.clone();
+    assert_eq!(
+        destroy_with_throat(&mut before, removal, angler),
+        Zone::Battlefield
+    );
+    assert!(before.objects.get(angler).tapped);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().e7b.shields.len(), 1);
+    });
+    assert_eq!(
+        destroy_with_throat(&mut state, removal, angler),
+        Zone::Graveyard
+    );
+}
+
+#[test]
+fn incinerate_allows_a_fresh_regeneration_shield_when_its_damage_wears_off() {
+    let mut state = plains();
+    let hollow = put(&mut state, P0, "Yavimaya Hollow", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let burn = put(&mut state, P0, "Incinerate", Zone::Hand);
+    let removal = put(&mut state, P0, "Go for the Throat", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 1);
+    cast(&mut state, burn, &[Target::Object(angler)]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let mut before = state.clone();
+    shield_with_hollow(&mut before, hollow, angler);
+    assert_eq!(
+        destroy_with_throat(&mut before, removal, angler),
+        Zone::Graveyard
+    );
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.objects.get(angler).damage, 3);
+        assert_eq!(s.eternal_v1.as_ref().unwrap().p1a.no_regeneration.len(), 1);
+    });
+    assert_eq!(state.objects.get(angler).damage, 0);
+    shield_with_hollow(&mut state, hollow, angler);
+    assert_eq!(state.step, Step::Cleanup);
+    assert_eq!(
+        destroy_with_throat(&mut state, removal, angler),
+        Zone::Battlefield
+    );
+    assert!(state.objects.get(angler).tapped);
+}
+
+#[test]
+fn circle_of_protection_stops_preventing_seal_of_fire_damage_at_cleanup() {
+    let mut state = plains();
+    let circle = put(
+        &mut state,
+        P0,
+        "Circle of Protection: Red",
+        Zone::Battlefield,
+    );
+    let seal = put(&mut state, P0, "Seal of Fire", Zone::Battlefield);
+    // Before Inti enters, the Seal is the only red source.
+    pool(&mut state, P0, &[], 1);
+    activate(&mut state, circle, 0, &[]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let fire = |s: &mut GameState| {
+        activate(s, seal, 0, &[Target::Player(P0)]);
+        settled(s);
+        assert_eq!(zone(s, seal), Zone::Graveyard);
+        life(s, P0)
+    };
+    assert_eq!(fire(&mut state.clone()), 20);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().s1d.cop_shields.len(), 1);
+    });
+    assert_eq!(fire(&mut state), 18);
 }
 
 #[test]
@@ -1664,6 +1760,115 @@ fn rain_of_filth_expires_after_each_cleanup_discard() {
     }
 }
 
+#[test]
+fn wild_mongrels_color_expires_with_its_bonus_before_cleanup_priority() {
+    let mut state = plains();
+    let mongrel = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
+    put(&mut state, P0, "Plains", Zone::Hand);
+    activate(&mut state, mongrel, 0, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1), // blue
+        other => first_answer(other),
+    });
+    let blast = put(&mut state, P0, "Pyroblast", Zone::Hand);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let pyroblast = |s: &mut GameState| {
+        pool(s, P0, &[ManaColor::R], 0);
+        cast_mode(s, blast, 1, &[Target::Object(mongrel)]);
+        settled(s);
+        zone(s, mongrel)
+    };
+    assert_eq!(pyroblast(&mut state.clone()), Zone::Graveyard);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(power_toughness(s, mongrel), (3, 3));
+        assert_eq!(
+            engine::object_color_mask(s, mongrel),
+            mtg_kernel::card_def::mana_color_mask(ManaColor::U)
+        );
+    });
+    assert_eq!(power_toughness(&state, mongrel), (2, 2));
+    assert_eq!(pyroblast(&mut state), Zone::Battlefield);
+}
+
+fn turn_islands_into_forests(state: &mut GameState, charm: ObjectId) {
+    pool(state, P0, &[ManaColor::U], 0);
+    cast_mode(state, charm, 1, &[]);
+    for option in [1, 4] {
+        // Island, then Forest
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectOption { .. })
+        ));
+        act(state, Action::ChooseEffectOption(option));
+    }
+    settled(state);
+}
+
+#[test]
+fn vision_charm_restores_island_mana_after_each_cleanup_discard() {
+    let mut state = plains();
+    let island = put(&mut state, P0, "Island", Zone::Battlefield);
+    let first = put(&mut state, P0, "Vision Charm", Zone::Hand);
+    let second = put(&mut state, P0, "Vision Charm", Zone::Hand);
+    turn_islands_into_forests(&mut state, first);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    let tap = |s: &GameState| {
+        let mut probe = s.clone();
+        act(&mut probe, Action::ActivateManaAbility(island));
+        (
+            mana(&probe, P0, ManaColor::G),
+            mana(&probe, P0, ManaColor::U),
+        )
+    };
+    for repeat in [false, true] {
+        assert_eq!(tap(&state), (1, 0));
+        discard_for_inti(&mut state, inti, |s| {
+            assert!(engine::has_effective_subtype(s, island, Subtype::Forest));
+        });
+        assert_eq!(tap(&state), (0, 1));
+        if !repeat {
+            turn_islands_into_forests(&mut state, second);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, recall, &[Target::Player(P0)]);
+            settled(&mut state);
+        }
+    }
+}
+
+#[test]
+fn vision_charm_ending_drops_utopia_sprawl_and_opens_priority_without_a_discard() {
+    let mut state = plains();
+    let island = put(&mut state, P0, "Island", Zone::Battlefield);
+    let charm = put(&mut state, P0, "Vision Charm", Zone::Hand);
+    turn_islands_into_forests(&mut state, charm);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    let mut bare = state.clone();
+    let cleanup_or_next_turn = |s: &GameState| s.step == Step::Cleanup || s.active_player == P1;
+    pass_until(&mut bare, cleanup_or_next_turn);
+    assert_eq!(bare.active_player, P1);
+
+    let sprawl = put(&mut state, P0, "Utopia Sprawl", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::G], 0);
+    cast(&mut state, sprawl, &[Target::Object(island)]);
+    settle_first(&mut state);
+    assert!(state.objects.get(island).attachments.contains(&sprawl));
+    assert_eq!(state.players[0].hand.len(), 7);
+    pass_until(&mut state, cleanup_or_next_turn);
+    assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+    priority(&mut state);
+    assert!(state.stack.is_empty());
+    assert!(engine::has_effective_subtype(
+        &state,
+        island,
+        Subtype::Island
+    ));
+    assert_eq!(zone(&state, sprawl), Zone::Graveyard);
+    assert!(!state.objects.get(island).attachments.contains(&sprawl));
+    pass_until(&mut state, |s| s.active_player == P1);
+}
+
 fn chant_at_opponent(state: &mut GameState, chant: ObjectId) {
     pool(state, P0, &[ManaColor::W], 0);
     cast(state, chant, &[]);
@@ -1760,20 +1965,13 @@ fn abeyance_allows_instants_and_nonmana_abilities_again_at_cleanup() {
     assert_eq!(life(&ability, P0), 18);
 }
 
-#[test]
-fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
-    let mut state = plains();
-    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
-    let steppe = put(&mut state, P0, "Sejiri Steppe", Zone::Hand);
-    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
-    act(&mut state, Action::PlayLand(steppe));
-    // The Elves are the only creature. Pick red from the five colors.
-    settle_with(&mut state, |_, decision| match decision {
-        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(3),
-        other => first_answer(other),
-    });
-    let (inti, _) = prepare_inti_cleanup(&mut state);
-
+fn check_bolt_after_protection(
+    state: &mut GameState,
+    inti: ObjectId,
+    bolt: ObjectId,
+    elves: ObjectId,
+    before_expiry: impl FnOnce(&GameState),
+) {
     let check_bolt = |s: &GameState, can_target: bool| {
         let mut probe = s.clone();
         act(&mut probe, Action::Pass);
@@ -1791,6 +1989,39 @@ fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
             assert_eq!(zone(&probe, elves), Zone::Graveyard);
         }
     };
+    check_bolt(state, false);
+    discard_for_inti(state, inti, before_expiry);
+    check_bolt(state, true);
+}
+
+#[test]
+fn devoted_caretaker_allows_spell_targets_again_at_cleanup() {
+    let mut state = plains();
+    let caretaker = put(&mut state, P0, "Devoted Caretaker", Zone::Battlefield);
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    activate(&mut state, caretaker, 0, &[Target::Object(elves)]);
+    settled(&mut state);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    check_bolt_after_protection(&mut state, inti, bolt, elves, |s| {
+        assert_eq!(s.eternal_v1.as_ref().unwrap().p2d.spell_protection.len(), 1);
+    });
+}
+
+#[test]
+fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
+    let mut state = plains();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let steppe = put(&mut state, P0, "Sejiri Steppe", Zone::Hand);
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+    act(&mut state, Action::PlayLand(steppe));
+    // The Elves are the only creature. Pick red from the five colors.
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(3),
+        other => first_answer(other),
+    });
+    let (inti, _) = prepare_inti_cleanup(&mut state);
     for legacy in [false, true] {
         let mut branch = state.clone();
         if legacy {
@@ -1801,12 +2032,10 @@ fn sejiri_steppe_allows_red_targets_again_at_cleanup_in_both_save_formats() {
         }
         let saved = serde_json::to_vec(&branch).unwrap();
         let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
-        check_bolt(&restored, false);
-        discard_for_inti(&mut restored, inti, |s| {
+        check_bolt_after_protection(&mut restored, inti, bolt, elves, |s| {
             let e9a = &s.eternal_v1.as_ref().unwrap().e9a;
             assert_eq!(e9a.protections.len() + e9a.timed_protections.len(), 1);
         });
-        check_bolt(&restored, true);
     }
 }
 
