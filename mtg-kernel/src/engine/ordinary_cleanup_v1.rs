@@ -304,6 +304,10 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
                     .any(|object| {
                         object.v4.temporary_base_pt_v1.is_some()
                             || animation_expires_at_cleanup(object)
+                            // Tough Cookie stores its animation on the target artifact.
+                            || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                                upgrade.temporary_creature.is_some()
+                            })
                     }));
     }
     // Standard and its successors also keep temporary effects and
