@@ -28,6 +28,13 @@ REGISTRATIONS_SHA = "095d66eef513caec81585d554cbd49304d1f5b1daf2e7ea969c5b5c9829
 # Reproduced independently from the registered mainboards and the Environment V2
 # shuffle in test_paper_paired_ppo_v1. Require actual post-deal receipts in exports.
 DEVELOPMENT_DEALS_SHA = "462aa796a243c7c4971cd010cfecce737df8ff1becee7c5d388188f3688aa539"
+# The historical xsources command only seeds the entity learner. Its fixed
+# net-8 fixture is a useful control, never a seed-specific starting learner.
+FIXED_NET8_SHA = "1f3db2782b8e76405a929f5b3974011c2bddbf9d3aee3b2ea4fa99a6cf5264c1"
+# The Python fixed initializer can round the 64-wide bias interpolation
+# once. Its bytes differ from the Rust table above, but it also ignores the seed.
+FIXED_NET8_SINGLE_ROUND_SHA = "19490c30801ec090f575d17209d0ccb7ff10f1a88c8632b37b2214f8cf462304"
+FIXED_NET8_DIGESTS = (FIXED_NET8_SHA, FIXED_NET8_SINGLE_ROUND_SHA)
 PRIOR_INPUTS = {
     "g115": "88c0b997708c2b5156b44f3940ad9d5d682f78ac24d346978bb3c9f34c59e8d1",
     "basilisk1": "8a52be51b92d9f7bbca211c5f0a20c7f291c1c78a74f1dd83fb71c1cb27c8837",
@@ -72,6 +79,21 @@ def seed(*parts):
     return int.from_bytes(sha256(data).digest()[:8], "big") >> 11
 
 
+TRAINING_SEEDS = tuple(seed("train", i) for i in range(N))
+
+
+def shuffle_seeds(training_seed, block):
+    """Use the same two streams for the paired arms, regardless of Adam step."""
+    require(type(training_seed) is int and training_seed in TRAINING_SEEDS, "unknown training seed")
+    require(type(block) is int and 1 <= block <= BLOCKS, "wrong optimizer block")
+    return [seed("ppo_minibatch", training_seed, block, epoch) for epoch in (0, 1)]
+
+
+def dropout_seed(training_seed):
+    require(type(training_seed) is int and training_seed in TRAINING_SEEDS, "unknown training seed")
+    return seed("entity_leaf_dropout", training_seed)
+
+
 def training_block(training_seed, block):
     """One entry per deal. Always play learner p0 then p1. Deck indices are zero based."""
     require(1 <= block <= BLOCKS, "bad training block")
@@ -108,7 +130,7 @@ def schedule():
         main = Counter(c["name"] for c in deck["materialized_mainboard"])
         require(main == row["main"] and main.total() == 60 and sum(row["side"].values()) == 15,
                 "registered deck differs")
-    seeds = [seed("train", i) for i in range(N)]
+    seeds = list(TRAINING_SEEDS)
     return {
         "schema": "kernel-paper-rl06-rerun/v1", "decision": "design_only",
         "label": "rerun under declared settings", "launch_authorized": False,
@@ -183,6 +205,8 @@ def summarize(deltas, games_per_seed, primary):
         summary["two_sided_sign_p"] = ratio(min(2**k, 2 * tail), 2**k)
         summary["direction"] = ("support" if pos >= THRESHOLD else
                                 "reversed" if neg >= THRESHOLD else "inconclusive")
+        # Eight narrow wins can still be outweighed by one large loss.
+        summary["meets_scaling_score_condition"] = pos >= THRESHOLD and sum(deltas) > 0
     return summary
 
 
@@ -211,6 +235,66 @@ def checkpoint(publications, budget):
 
 def check_hash(x):
     require(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x), "expected a SHA-256 digest")
+
+
+def check_optimizer(run, orders, first_streams):
+    """Reconcile the trusted server's measured order and stream receipts."""
+    training_seed = run["training_seed"]
+    step, last_rng = 0, None
+    for block, row in enumerate(run["publications"], 1):
+        item = row["optimizer"]
+        n = item["decisions"]
+        require(type(n) is int and n > 0, "invalid optimizer decision count")
+        step += 2 * ((n + 63) // 64)
+        require(type(item["adam_step"]) is int and item["adam_step"] == step,
+                "wrong cumulative minibatch count")
+        require(item["shuffle_seeds"] == shuffle_seeds(training_seed, block)
+                and all(type(s) is int for s in item["shuffle_seeds"]), "wrong shuffle seeds")
+        digest = item["orders_sha256"]
+        check_hash(digest)
+        # The same shuffle seed need not give the same order at different widths.
+        key = training_seed, block, n
+        require(orders.setdefault(key, digest) == digest, "paired decision orders differ")
+        if run["arm"] == "entities":
+            require(type(item["dropout_seed"]) is int
+                    and item["dropout_seed"] == dropout_seed(training_seed), "wrong dropout seed")
+            before, after = item["rng_before_sha256"], item["rng_after_sha256"]
+            check_hash(before)
+            check_hash(after)
+            require(before != after and (last_rng is None or last_rng == before),
+                    "interrupted entity generator stream")
+            if block == 1:
+                require(before not in first_streams, "reused initial entity stream")
+                first_streams.add(before)
+            last_rng = after
+        else:
+            require(not {"dropout_seed", "rng_before_sha256", "rng_after_sha256"}.intersection(item),
+                    "net-8 has no dropout stream")
+
+
+def starting_parameters(rows):
+    """Check actual learner weights in schedule order, independently of file metadata."""
+    order = list(map(tuple, schedule()["serial_order"]))
+    starts = {}
+    for row in rows:
+        key = row["training_seed"], row["arm"]
+        require(type(key[0]) is int and key in order and key not in starts,
+                "unknown or duplicate starting learner")
+        require(type(row["initialization_seed"]) is int and row["initialization_seed"] == key[0],
+                "wrong initialization seed")
+        if key[1] == "entities":
+            require(type(row["entity_embedding_seed"]) is int and row["entity_embedding_seed"] == key[0],
+                    "wrong entity embedding seed")
+        else:
+            require("entity_embedding_seed" not in row, "unexpected entity embedding seed")
+        check_hash(row["initial_parameters_sha256"])
+        require(row["regenerated_parameters_sha256"] == row["initial_parameters_sha256"],
+                "loaded parameters differ from regenerated start")
+        require(row["initial_parameters_sha256"] not in FIXED_NET8_DIGESTS, "fixed net-8 fixture")
+        starts[key] = row["initial_parameters_sha256"]
+    require(len(starts) == len(order), "missing starting learner")
+    require(len(set(starts.values())) == len(starts), "reused starting parameters")
+    return [[*key, starts[key]] for key in order]
 
 
 def score(rows, expected, checkpoint_sha256, header):
@@ -297,9 +381,14 @@ def analyze(data):
 
 def complete_panel(plan, runs, expected, header):
     budget, opponent = header["budget"], header["opponent"]
+    starts = starting_parameters(runs.values())
+    for seed_id, arm, digest in starts:
+        for attempt in runs[seed_id, arm]["attempts"]:
+            require(attempt["initial_parameters_sha256"] == digest, "starting parameters changed")
     observations, deltas = [], []
     reference_deals = None
     training_schedules, checkpoints = set(), set()
+    orders, first_streams = {}, set()
     for training_seed in plan["training_seeds"]:
         selections, scores = {}, {}
         training_schedule = runs[training_seed, "net8"]["training_schedule_sha256"]
@@ -314,6 +403,7 @@ def complete_panel(plan, runs, expected, header):
             for row in run["publications"]:
                 require(row["checkpoint"] not in checkpoints, "duplicate published checkpoint")
                 checkpoints.add(row["checkpoint"])
+            check_optimizer(run, orders, first_streams)
             require(selected["checkpoint"] == run["evaluated_checkpoint"], "wrong evaluated checkpoint")
             selections[arm] = selected
             scores[arm] = score(run["games"], expected, selected["checkpoint"], header)
@@ -341,6 +431,11 @@ def complete_panel(plan, runs, expected, header):
             total += delta
         observations.append({"training_seed": training_seed, "training_schedule_sha256": training_schedule,
                              "selected": selections,
+                             # One half-point count per case in frozen panel order.
+                             "outcomes_sha256": {
+                                 arm: sha256(bytes(scores[arm][key][1] for key in expected)).hexdigest()
+                                 for arm in ARMS
+                             },
                              "by_arm": {
                                  arm: {
                                      "mean_score": ratio(sum(v for _, v in scores[arm].values()), 2 * len(expected)),
@@ -354,6 +449,7 @@ def complete_panel(plan, runs, expected, header):
                  for s, a in product(plan["training_seeds"], ARMS)]
     primary = (budget, opponent) == ("games", OPPONENTS[0])
     return {**header, "status": "complete", "primary": primary,
+            "starting_parameters": starts,
             "histories_sha256": sha256(canonical(histories).encode()).hexdigest(),
             "deals_sha256": observed,
             "games_per_arm_per_seed": len(expected), "pairs": observations,
@@ -370,11 +466,21 @@ def reconcile(reports):
             [r["budget"], r["opponent"], r["status"], r.get("reason")] for r in reports
         ]}
     for key in ("protocol_sha256", "allocation_sha256", "histories_sha256", "attempts", "device_ms",
-                "deals_sha256"):
+                "starting_parameters", "deals_sha256"):
         require(all(r[key] == reports[0][key] for r in reports), "study binding differs: " + key)
     for opp in OPPONENTS:
         pair = [r for r in reports if r["opponent"] == opp]
         require(pair[0]["opponent_sha256"] == pair[1]["opponent_sha256"], "opponent changed")
+        # A fast arm can reach block 50 by four hours. Both exports then
+        # describe the same checkpoint playing the same scheduled games.
+        outcomes = {}
+        for report in pair:
+            for row in report["pairs"]:
+                for arm in ARMS:
+                    checkpoint_id = row["selected"][arm]["checkpoint"]
+                    digest = row["outcomes_sha256"][arm]
+                    require(outcomes.setdefault(checkpoint_id, digest) == digest,
+                            "same checkpoint and opponent produced different game outcomes")
     require(len({r["opponent_sha256"] for r in reports}) == len(OPPONENTS), "opponent identity reused")
     return {"status": "complete", "panels": sorted(reports, key=lambda r: (r["budget"], r["opponent"]))}
 

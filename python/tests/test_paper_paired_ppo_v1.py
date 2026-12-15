@@ -41,8 +41,17 @@ def opening_hashes(*, catalog_order=False):
 
 
 def published(seed, arm):
+    def optimizer(i):
+        item = dict(decisions=65, adam_step=4*i, shuffle_seeds=study.shuffle_seeds(seed, i),
+                    orders_sha256=digest("orders", seed, i))
+        if arm == "entities":
+            item.update(dropout_seed=study.dropout_seed(seed),
+                        rng_before_sha256=digest("stream", seed, i-1),
+                        rng_after_sha256=digest("stream", seed, i))
+        return item
+
     return [dict(block=i, games=1620*i, elapsed_ms=i*60_000*(6 if arm == "net8" else 9),
-                 checkpoint=digest("ckpt", seed, arm, i)) for i in range(1, 51)]
+                 checkpoint=digest("ckpt", seed, arm, i), optimizer=optimizer(i)) for i in range(1, 51)]
 
 
 def fixture(budget="games", opponent="basilisk2"):
@@ -65,12 +74,18 @@ def fixture(budget="games", opponent="basilisk2"):
                           opponent_checkpoint_sha256=identity["opponent_checkpoint_sha256"],
                           outcome=("win" if g["seat"] == "p0" else "draw")
                           if arm == "entities" else "loss") for g in examples]
+            initial = digest("initial_parameters", seed, arm)
             attempt = dict(status="complete", elapsed_ms=pubs[-1]["elapsed_ms"],
+                           initial_parameters_sha256=initial,
                            receipt_sha256=digest("attempt", seed, arm))
             runs.append(dict(**identity, training_seed=seed, arm=arm, status="complete",
+                             initialization_seed=seed, initial_parameters_sha256=initial,
+                             regenerated_parameters_sha256=initial,
                              ordinal=plan["serial_order"].index([seed, arm]), attempts=[attempt],
                              training_schedule_sha256=study.training_identity(seed), publications=pubs,
                              evaluated_checkpoint=pubs[block-1]["checkpoint"], games=games))
+            if arm == "entities":
+                runs[-1]["entity_embedding_seed"] = seed
     return dict(**identity, budget=budget, opponent=opponent, runs=runs,
                 preflight_ms=60000, evaluation_ms=32000000, replay_ms=24000000)
 
@@ -134,9 +149,56 @@ class DesignTests(unittest.TestCase):
         s = study.summarize([1]*8 + [-1], 1, True)
         self.assertEqual(s["two_sided_sign_p"], [5, 128])
         self.assertEqual(s["direction"], "support")
+        self.assertTrue(s["meets_scaling_score_condition"])
         self.assertEqual(s["resamples"], 387420489)
         for other in ([-1, -1], [0, 0]):
-            self.assertEqual(study.summarize([1]*7 + other, 1, True)["direction"], "inconclusive")
+            s = study.summarize([1]*7 + other, 1, True)
+            self.assertEqual(s["direction"], "inconclusive")
+            self.assertFalse(s["meets_scaling_score_condition"])
+        for reversal in (-8, -9):
+            s = study.summarize([1]*8 + [reversal], 1944, True)
+            self.assertEqual(s["direction"], "support")
+            self.assertFalse(s["meets_scaling_score_condition"])
+
+    def test_pair_specific_optimization_seeds_are_frozen_and_disjoint(self):
+        table = [[s, [study.shuffle_seeds(s, b) for b in range(1, 51)], study.dropout_seed(s)]
+                 for s in study.schedule()["training_seeds"]]
+        self.assertEqual(sha256(study.canonical(table).encode()).hexdigest(),
+                         "9a3f92178c891c9a51f59e3c512cbe0ad732979f921261957356d0d670104123")
+        values = [n for s, rows, stream in table for n in [s, stream] + sum(rows, [])]
+        self.assertEqual(len(values), 918)
+        self.assertEqual(len(set(n & 0xffffffff for n in values)), len(values))
+        for bad in (0, True, 51):
+            with self.assertRaises(ValueError):
+                study.shuffle_seeds(table[0][0], bad)
+        with self.assertRaises(ValueError):
+            study.dropout_seed(study.seed("scale", 0))
+
+    def test_optimizer_receipts_check_effective_streams_counts_and_order(self):
+        net, entity, _, other = fixture()["runs"][:4]
+        first = entity["publications"][0]["optimizer"]
+        following = entity["publications"][1]["optimizer"]
+        second_pair = other["publications"][0]["optimizer"]
+        for record, key, bad, reason in (
+                (first, "shuffle_seeds", [0, 1], "shuffle seeds"),
+                (first, "dropout_seed", second_pair["dropout_seed"], "dropout seed"),
+                (first, "rng_before_sha256", second_pair["rng_before_sha256"], "reused initial"),
+                (first, "orders_sha256", digest("unpaired"), "orders differ"),
+                (following, "adam_step", 2, "minibatch count"),
+                (following, "rng_before_sha256", first["rng_before_sha256"], "interrupted")):
+            orders, starts = {}, set()
+            study.check_optimizer(net, orders, starts)
+            study.check_optimizer(other, orders, starts)
+            original = record[key]
+            record[key] = bad
+            with self.assertRaisesRegex(ValueError, reason):
+                study.check_optimizer(entity, orders, starts)
+            record[key] = original
+        # Different games can produce different widths and orders for the same seed.
+        first.update(decisions=66, orders_sha256=digest("66"))
+        orders = {}
+        study.check_optimizer(net, orders, set())
+        study.check_optimizer(entity, orders, set())
 
     def test_exact_signs_ties_and_resampling_by_seed(self):
         s = study.summarize([2]*study.N, 1, True)
@@ -181,6 +243,7 @@ class DesignTests(unittest.TestCase):
         report = study.analyze(data)
         self.assertFalse(report["primary"])
         self.assertNotIn("two_sided_sign_p", report["summary"])
+        self.assertNotIn("meets_scaling_score_condition", report["summary"])
         pair = report["pairs"][0]["selected"]
         self.assertEqual([pair[a]["block"] for a in study.ARMS], [40, 26])
         data["runs"][0]["publications"][39]["elapsed_ms"] += 1
@@ -188,7 +251,7 @@ class DesignTests(unittest.TestCase):
             study.analyze(data)
 
     def test_incomplete_history_invalid_cost_and_wrong_budget_refuse(self):
-        rows = published(7, "net8")
+        rows = published(study.TRAINING_SEEDS[0], "net8")
         for bad in (rows[:-1], rows[::-1], [dict(rows[0], games=True)] + rows[1:],
                     rows[:-1] + [dict(rows[-1], elapsed_ms=study.LIMIT_MS + 1)],
                     [dict(r, elapsed_ms=r["elapsed_ms"] + study.TIME_MS) for r in rows]):
@@ -274,12 +337,50 @@ class DesignTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 study.analyze(data)
 
+    def test_reused_weights_fail_even_with_different_seeds_and_publications(self):
+        data = fixture()
+        runs = data["runs"]
+        starts = study.starting_parameters(reversed(runs))
+        self.assertEqual([row[:2] for row in starts], study.schedule()["serial_order"])
+        with self.assertRaisesRegex(ValueError, "entity embedding seed"):
+            study.starting_parameters([runs[0], dict(runs[1], entity_embedding_seed=0), *runs[2:]])
+        with self.assertRaisesRegex(ValueError, "missing starting learner"):
+            study.starting_parameters(runs[:-1])
+        with self.assertRaisesRegex(ValueError, "duplicate starting learner"):
+            study.starting_parameters(runs[:-1] + [runs[0]])
+        for digest_value in (study.FIXED_NET8_SHA, study.FIXED_NET8_SINGLE_ROUND_SHA):
+            fixed = dict(runs[0], initial_parameters_sha256=digest_value,
+                         regenerated_parameters_sha256=digest_value)
+            with self.subTest(fixed=digest_value), self.assertRaisesRegex(ValueError, "fixed net-8 fixture"):
+                study.starting_parameters([fixed] + runs[1:])
+        for arm in study.ARMS:
+            first, second = [r for r in runs if r["arm"] == arm][:2]
+            original = second["initial_parameters_sha256"]
+            second["initialization_seed"] = first["training_seed"]
+            with self.assertRaisesRegex(ValueError, "initialization seed"):
+                study.analyze(data)
+            second["initialization_seed"] = second["training_seed"]
+            for record in (second, second["attempts"][0]):
+                record["initial_parameters_sha256"] = first["initial_parameters_sha256"]
+            with self.assertRaisesRegex(ValueError, "loaded parameters"):
+                study.analyze(data)
+            second["regenerated_parameters_sha256"] = first["initial_parameters_sha256"]
+            with self.assertRaisesRegex(ValueError, "reused starting parameters"):
+                study.analyze(data)
+            second["regenerated_parameters_sha256"] = original
+            for record in (second, second["attempts"][0]):
+                record["initial_parameters_sha256"] = original
+
     def test_every_attempt_counts_including_environmental_restarts(self):
         data = fixture()
         run = data["runs"][0]
         spent = study.analyze(data)["device_ms"]["total_ms"]
-        void = dict(status="void", reason="environmental", elapsed_ms=42, receipt_sha256=digest("first"))
+        void = dict(status="void", reason="environmental", elapsed_ms=42, receipt_sha256=digest("first"),
+                    initial_parameters_sha256=digest("different start"))
         run["attempts"].insert(0, void)
+        with self.assertRaisesRegex(ValueError, "starting parameters changed"):
+            study.analyze(data)
+        void["initial_parameters_sha256"] = run["initial_parameters_sha256"]
         self.assertEqual(study.analyze(data)["device_ms"]["total_ms"], spent + 42)
         data["preflight_ms"] += study.TOTAL_MS - spent
         self.assertEqual(study.analyze(data)["status"], "stopped")
@@ -308,10 +409,35 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(sum(p["primary"] for p in combined["panels"]), 1)
         self.assertEqual(combined, study.reconcile(panels[::-1]))
         for key in ("histories_sha256", "allocation_sha256", "protocol_sha256", "opponent_sha256",
-                    "deals_sha256"):
+                    "deals_sha256", "starting_parameters"):
             with self.assertRaises(ValueError):
                 study.reconcile([dict(panels[0], **{key: digest("other")})] + panels[1:])
         with self.assertRaisesRegex(ValueError, "opponent identity reused"):
             study.reconcile([dict(p, opponent_sha256=digest("same")) for p in panels])
         with self.assertRaises(ValueError):
             study.reconcile(panels[:-1])
+
+    def test_coincident_budgets_match_by_game_even_when_seat_totals_agree(self):
+        def early_finish(budget, opponent, *, swap=False):
+            data = fixture(budget, opponent)
+            run = data["runs"][0]
+            self.assertEqual(run["arm"], "net8")
+            for pub in run["publications"]:
+                pub["elapsed_ms"] = study.TIME_MS * pub["block"] // study.BLOCKS
+            run["attempts"][0]["elapsed_ms"] = study.TIME_MS
+            run["evaluated_checkpoint"] = run["publications"][-1]["checkpoint"]
+            for game in run["games"]:
+                game["checkpoint_sha256"] = run["evaluated_checkpoint"]
+            # Identical matchup and learner seat, different deal seeds.
+            run["games"][2 if swap else 0]["outcome"] = "win"
+            if budget == "time":
+                run["games"].reverse()
+            return study.analyze(data)
+
+        panels = [early_finish(b, o) for b in ("games", "time") for o in study.OPPONENTS]
+        self.assertEqual(study.reconcile(panels)["status"], "complete")
+        changed = early_finish("time", study.OPPONENTS[-1], swap=True)
+        self.assertEqual(changed["pairs"][0]["matchups"], panels[-1]["pairs"][0]["matchups"])
+        self.assertEqual(changed["summary"], panels[-1]["summary"])
+        with self.assertRaisesRegex(ValueError, "different game outcomes"):
+            study.reconcile([changed, *panels[:-1]])
