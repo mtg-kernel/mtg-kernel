@@ -18,6 +18,11 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 28 expires regeneration shields, Incinerate's restriction, Devoted
+/// Caretaker's protection, Circle of Protection shields, Wild Mongrel's
+/// color and Vision Charm's land types before cleanup priority. It also
+/// checks Utopia Sprawl when its land stops being a Forest (#1286).
+///
 /// 27 ends the effects of Yawgmoth's Will, Gaea's Will, Suplex, Ethereal
 /// Haze, Emry, Shadowspear and Rain of Filth before cleanup priority and
 /// checks for illegal attachments when The Fantasticar stops being a
@@ -102,7 +107,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 27;
+pub const ENGINE_RULES_VERSION_V1: u32 = 28;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
