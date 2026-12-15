@@ -1776,9 +1776,9 @@ mod tests {
         blocker_count: usize,
         earlier_attacker: bool,
     ) -> (GameState, ObjectId, Vec<ObjectId>, Option<ObjectId>) {
-        use crate::policy_observation_v6::tests::{put, ready_state};
-        let mut state = ready_state();
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         let attacking_player = defender.opponent();
+        let mut state = ready_state_with_turn_authority(attacking_player);
         let earlier = earlier_attacker.then(|| {
             put(
                 &mut state,
@@ -1808,7 +1808,6 @@ mod tests {
         put(&mut state, attacking_player, "Lightning Bolt", Zone::Hand);
         state.players[attacking_player.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] =
             1;
-        state.active_player = attacking_player;
         state.priority_player = defender;
         state.step = crate::state::Step::DeclareBlockers;
         state.engine.combat.attackers_declared = true;
@@ -1972,6 +1971,9 @@ mod tests {
         for defender in [PlayerId::P0, PlayerId::P1] {
             let (state, attacker, mut blockers, earlier) =
                 blocker_prefix_fixture(2, defender, 3, true);
+            assert_eq!(state.active_player, defender.opponent());
+            crate::life_loss_turn_v1::validate(&state)
+                .expect("the Limited turn history must belong to the attacker");
             blockers.sort_unstable();
             let attackers = [earlier.unwrap(), attacker];
             let mut oracle = BTreeSet::new();
@@ -1997,8 +1999,10 @@ mod tests {
             ];
             let mut actual = BTreeSet::new();
             while let Some(session) = pending.pop() {
+                let decision = expected(&session);
+                assert_eq!(decision.acting_player, PlayerSeatV1::from(defender));
                 assert_eq!(
-                    expected(&session).decision_kind,
+                    decision.decision_kind,
                     FastActorDecisionKindV1::BlockerInclusion
                 );
                 let current = session.current.as_ref().unwrap();
