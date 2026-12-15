@@ -1399,6 +1399,128 @@ fn discard_for_inti(
     land
 }
 
+fn cast_blaze(state: &mut GameState, blaze: ObjectId, creature: ObjectId) {
+    let target = state.objects.get(creature).controller;
+    pool(state, target.opponent(), &[ManaColor::R, ManaColor::R], 0);
+    cast(
+        state,
+        blaze,
+        &[Target::Player(target), Target::Object(creature)],
+    );
+}
+
+fn check_blaze_damage(state: &mut GameState, blaze: ObjectId, creature: ObjectId, amount: u32) {
+    let target = state.objects.get(creature).controller;
+    let before = life(state, target);
+    cast_blaze(state, blaze, creature);
+    settled(state);
+    assert_eq!(before - life(state, target), amount as i32);
+    assert_eq!(state.objects.get(creature).damage, amount);
+}
+
+#[test]
+fn searing_blaze_sees_a_fetch_in_response_without_spending_a_land_play() {
+    let mut state = plains();
+    let wilds = put(&mut state, P0, "Evolving Wilds", Zone::Battlefield);
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let blaze = put(&mut state, P0, "Searing Blaze", Zone::Hand);
+    let first = put(&mut state, P0, "Island", Zone::Hand);
+    let second = put(&mut state, P0, "Mountain", Zone::Hand);
+    let basic = state.players[0].library[0];
+    cast_blaze(&mut state, blaze, angler);
+    activate(&mut state, wilds, 0, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+
+    let mut miss = state.clone();
+    act(&mut miss, Action::FinishEffectSelection);
+    settled(&mut miss);
+    assert_eq!((life(&miss, P1), miss.objects.get(angler).damage), (19, 1));
+
+    choose_target(&mut state, Target::Object(basic));
+    settled(&mut state);
+    assert_eq!(zone(&state, basic), Zone::Battlefield);
+    assert_eq!(
+        (life(&state, P1), state.objects.get(angler).damage),
+        (17, 3)
+    );
+    assert_eq!(state.players[0].lands_played_this_turn, 0);
+    assert!(playable_land(&mut state, first));
+    act(&mut state, Action::PlayLand(first));
+    assert_eq!(state.players[0].lands_played_this_turn, 1);
+    assert!(!playable_land(&mut state, second));
+}
+
+#[test]
+fn wildfire_counts_for_the_recipient_even_after_the_land_leaves_but_only_this_turn() {
+    let mut state = plains();
+    let island = put(&mut state, P1, "Island", Zone::Battlefield);
+    let basic = state.players[1].library[0];
+    let own = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let mine = put(&mut state, P0, "Searing Blaze", Zone::Hand);
+    let theirs = put(&mut state, P1, "Searing Blaze", Zone::Hand);
+    // P0 casts both spells. Only P1 receives a land, then declines
+    // the second search. No land remains on either battlefield.
+    for (land, search) in [(island, true), (basic, false)] {
+        let wildfire = put(&mut state, P0, "Cleansing Wildfire", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 1);
+        cast(&mut state, wildfire, &[Target::Object(land)]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectBoolean { player: P1, .. })
+        ));
+        act(&mut state, Action::ChooseEffectBoolean(search));
+        if search {
+            choose_target(&mut state, Target::Object(basic));
+        }
+        settled(&mut state);
+        assert_eq!(zone(&state, land), Zone::Graveyard);
+        if search {
+            assert_eq!(zone(&state, basic), Zone::Battlefield);
+        }
+    }
+    assert!(state.players.iter().all(|p| p.lands_played_this_turn == 0));
+    check_blaze_damage(&mut state.clone(), mine, other, 1);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(state.state_hash(), restored.state_hash());
+    act(&mut restored, Action::Pass);
+    check_blaze_damage(&mut restored, theirs, own, 3);
+
+    pass_until(&mut state, |s| {
+        s.active_player == P1 && s.step == Step::Main1
+    });
+    check_blaze_damage(&mut state, theirs, own, 1);
+}
+
+#[test]
+fn a_played_land_counts_for_searing_blaze_through_repeat_cleanup() {
+    let mut state = plains();
+    let mountain = put(&mut state, P0, "Mountain", Zone::Hand);
+    act(&mut state, Action::PlayLand(mountain));
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
+    let first = put(&mut state, P0, "Searing Blaze", Zone::Hand);
+    let second = put(&mut state, P0, "Searing Blaze", Zone::Hand);
+    let (inti, recall) = prepare_inti_cleanup(&mut state);
+    check_blaze_damage(&mut state.clone(), first, angler, 3);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.players[0].lands_played_this_turn, 1)
+    });
+    check_blaze_damage(&mut state, first, angler, 3);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, recall, &[Target::Player(P0)]);
+    settled(&mut state);
+    discard_for_inti(&mut state, inti, |s| {
+        assert_eq!(s.objects.get(angler).damage, 3)
+    });
+    assert_eq!(state.objects.get(angler).damage, 0);
+    check_blaze_damage(&mut state, second, angler, 3);
+    assert_eq!(life(&state, P1), 14);
+}
+
 fn give_bolt_flashback(state: &mut GameState, mage: ObjectId, bolt: ObjectId) {
     pool(state, P0, &[ManaColor::U], 1);
     cast(state, mage, &[]);
