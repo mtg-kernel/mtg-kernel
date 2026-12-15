@@ -50,41 +50,6 @@ pub enum CombatDecisionsV1 {
     Xmage,
 }
 
-/// An episode's combat question style: one for both players (serialized as
-/// its name, as before), or one per player by `PlayerId` index (a pair of
-/// names), so each policy is asked combat in the style it reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum EpisodeCombatDecisionsV1 {
-    Both(CombatDecisionsV1),
-    ByPlayer([CombatDecisionsV1; 2]),
-}
-
-impl Default for EpisodeCombatDecisionsV1 {
-    fn default() -> Self {
-        Self::Both(CombatDecisionsV1::Legacy)
-    }
-}
-
-impl EpisodeCombatDecisionsV1 {
-    pub fn is_legacy(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub fn by_player(self) -> [CombatDecisionsV1; 2] {
-        match self {
-            Self::Both(mode) => [mode; 2],
-            Self::ByPlayer(modes) => modes,
-        }
-    }
-}
-
-impl CombatDecisionsV1 {
-    pub fn is_legacy(&self) -> bool {
-        *self == Self::Legacy
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrivateCombatSelectionIdsV5 {
     pub attacker: Option<ObjectId>,

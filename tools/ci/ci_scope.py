@@ -119,6 +119,7 @@ DISPATCH_SCOPES = ["trainer", "tools", "python", "rules-limited"]
 # differential tests, the tensorizers and replay caches, the keep-lean and pass-lean offsets, which live in
 # expanded_deck_training_v1, the checkpoint container and receipt code).
 TRAINER_FILTERS = [
+    "policy_surface_v5::", "xmage_graph_v1::",
     "expanded_deck_training_v1::", "native_policy_train_step_v1::", "native_expanded_training_run_v1::",
     "native_policy_value_net_v1::", "training_math_v1::", "native_flat_tensorizer_v", "inference_cache_v1::",
     "native_train_state_payload_v1::", "native_trainer_schedule_v", "native_trainer_v1::", "native_training_",
@@ -153,7 +154,8 @@ TRAINER_SHARDS = [
      "vector_tanh_v1::"],
 ]
 # Filters added after the timing run go to the first shard (its measured share was the larger only by 26 s).
-TRAINER_SHARDS[0] += ["native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
+TRAINER_SHARDS[0] += ["policy_surface_v5::", "xmage_graph_v1::",
+                      "native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
                       "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::",
                       "encoder_checked_uniform_v1::"]
 TRAINER_SHARDS.append(["experimental_burn_net8_packed_v1::", "gpu_exact_v1::",
@@ -166,6 +168,7 @@ TRAINER_SHARD_FEATURES = ["", "", "experimental-burn-net8-packed-cuda-v1,gpu-exa
 # leave out, each with its reason. The trainer-tests job fails on any referenced module that is neither filtered
 # nor listed here, so a new backend is examined before it can skip its tests.
 TRAINING_REFERENCE_EXCLUSIONS = {
+    "paired_bo1_harness_v1": "physical-seat seed derivation only, covered by the paper collector tests",
     "async_flat_scored_rollout_v1": "self-play rollout collection, not update arithmetic",
     "async_flat_scored_rollout_v2": "self-play rollout collection, not update arithmetic",
     "async_rollout": "self-play rollout collection, not update arithmetic",

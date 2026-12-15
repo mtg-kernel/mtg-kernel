@@ -19219,8 +19219,9 @@ fn castable_spells_metered(
     Ok(out)
 }
 
-/// Detached query for tests and actor-only paper features.
-pub(crate) fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+/// Tests: the castable spells on a detached meter (no driver call).
+#[cfg(test)]
+fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     castable_spells_metered(
         player,
         state,
@@ -19372,7 +19373,7 @@ fn is_plotted_castable_now(
 }
 
 /// Hand cards `player` can currently afford to Plot (`CardDef::plot_cost`).
-pub(crate) fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     if !sorcery_speed_timing_ok(player, state) {
         return Vec::new();
     }
@@ -19390,7 +19391,7 @@ pub(crate) fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec
         .collect()
 }
 
-pub(crate) fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     state.players[player.index()]
         .battlefield
         .iter()
@@ -21219,10 +21220,7 @@ fn turn_face_up_scoped(
     Ok(())
 }
 
-pub(crate) fn available_activatable_abilities(
-    player: PlayerId,
-    state: &GameState,
-) -> Vec<(ObjectId, u8)> {
+fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(ObjectId, u8)> {
     let mut out = Vec::new();
     // Preserve the historical battlefield and hand ordering, then append
     // graveyard actions in graveyard order. A definition's activation zone
@@ -21457,7 +21455,7 @@ fn land_play_limit(state: &GameState, player: PlayerId) -> usize {
     effect::loot_v1::land_allowance(state, player).saturating_add(usize::from(additional))
 }
 
-pub(crate) fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+fn land_drop_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     if player != state.active_player
         || (usize::from(state.players[player.index()].lands_played_this_turn)
             >= land_play_limit(state, player)

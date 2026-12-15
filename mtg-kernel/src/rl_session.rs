@@ -9562,14 +9562,14 @@ impl FastActorSessionV1 {
         debug_names: bool,
     ) -> Option<crate::xmage_graph_v1::XmageGraphV1> {
         let current = self.current.as_ref()?;
-        Some(crate::xmage_graph_v1::encode_decision_v1(
+        crate::xmage_graph_v1::encode_decision_v1(
             &self.state,
             &self.surface,
             current.actor,
             &current.origin_decision,
             &current.candidates,
             debug_names,
-        ))
+        )
     }
 
     pub(crate) fn enable_spellbench_neutral_choices(&mut self) {
@@ -9710,11 +9710,13 @@ impl FastActorSessionV1 {
         &mut self,
         modes: [crate::policy_surface_v5::CombatDecisionsV1; 2],
     ) -> Result<(), String> {
+        if self.policy_step_count != 0 {
+            return Err("paper combat decisions must be set at reset".into());
+        }
         self.surface.set_combat_decisions_by_player_v1(modes)?;
-        if modes.contains(&crate::policy_surface_v5::CombatDecisionsV1::Xmage) {
-            for p in &mut self.state.players {
-                p.turn_tallies_v1.enabled = true;
-            }
+        let enabled = modes.contains(&crate::policy_surface_v5::CombatDecisionsV1::Xmage);
+        for p in &mut self.state.players {
+            p.turn_tallies_v1.enabled = enabled;
         }
         Ok(())
     }

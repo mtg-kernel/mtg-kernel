@@ -1584,8 +1584,8 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
     }
 }
 
-/// What each player could activate right now (`canActivate`), from the
-/// engine's own priority-action lists.
+/// Activation flags come only from the acting player's issued menu.
+/// A fresh affordability query could read private costs or repeat unmetered work.
 #[derive(Default)]
 struct Activations {
     castable: Vec<ObjectId>,
@@ -1596,14 +1596,27 @@ struct Activations {
 }
 
 impl Activations {
-    fn of(state: &GameState, p: PlayerId) -> Self {
-        Activations {
-            castable: engine::castable_spells(p, state),
-            lands: engine::land_drop_candidates(p, state),
-            plots: engine::plot_action_candidates(p, state),
-            mana: engine::available_mana_abilities(p, state),
-            activated: engine::available_activatable_abilities(p, state),
+    fn of(candidates: &[CorePolicyActionCandidateV1]) -> Self {
+        let mut menu = Self::default();
+        for c in candidates {
+            let PolicyActionV5::Surface(SurfaceAction::Action(action)) = &c.policy_action else {
+                continue;
+            };
+            match action {
+                Action::CastSpell(id) => menu.castable.push(*id),
+                Action::PlayLand(id) => menu.lands.push(*id),
+                Action::PlotSpell(id) => menu.plots.push(*id),
+                Action::ActivateManaAbility(id)
+                | Action::ActivateManaAbilityChoice(id, _)
+                | Action::ActivateManaAbilityWithCostTarget(id, _, _)
+                | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, _, _, _) => {
+                    menu.mana.push(*id)
+                }
+                Action::ActivateAbility(id, i) => menu.activated.push((*id, *i)),
+                _ => {}
+            }
         }
+        menu
     }
 }
 
@@ -2003,7 +2016,7 @@ impl<'a> Enc<'a> {
                 let name = card_name(s, attached);
                 self.g.node(
                     NodeType::Permanent,
-                    &name,
+                    name,
                     object_key(attached),
                     parent,
                     "attachment",
@@ -2075,7 +2088,7 @@ impl<'a> Enc<'a> {
                     let name = card_name(s, blocker);
                     self.g.node(
                         NodeType::Permanent,
-                        &name,
+                        name,
                         object_key(blocker),
                         parent,
                         "blocker",
@@ -2135,7 +2148,7 @@ impl<'a> Enc<'a> {
         for &c in cards {
             let name = card_name(self.s, c);
             self.g
-                .node(NodeType::Card, &name, object_key(c), parent, "NONE");
+                .node(NodeType::Card, name, object_key(c), parent, "NONE");
             self.process_card_in_zone(c, Zone::Exile, object_key(c));
         }
     }
@@ -2271,7 +2284,7 @@ impl<'a> Enc<'a> {
             .numeric("GraveyardSize", ps.graveyard.len() as i32, gy);
         for &c in &ps.graveyard {
             self.g
-                .node(NodeType::Card, &card_name(s, c), object_key(c), gy, "NONE");
+                .node(NodeType::Card, card_name(s, c), object_key(c), gy, "NONE");
             self.process_card_in_zone(c, Zone::Graveyard, object_key(c));
         }
 
@@ -2282,13 +2295,8 @@ impl<'a> Enc<'a> {
         // removed later in Python could leave shared nodes, indices or counts.
         if p == self.decider {
             for &c in &ps.hand {
-                self.g.node(
-                    NodeType::Card,
-                    &card_name(s, c),
-                    object_key(c),
-                    hand,
-                    "NONE",
-                );
+                self.g
+                    .node(NodeType::Card, card_name(s, c), object_key(c), hand, "NONE");
                 self.process_card_in_zone(c, Zone::Hand, object_key(c));
             }
         }
@@ -2302,7 +2310,7 @@ impl<'a> Enc<'a> {
                 {
                     self.g.node(
                         NodeType::Card,
-                        &card_name(s, c),
+                        card_name(s, c),
                         object_key(c),
                         k,
                         "revealed",
@@ -2317,13 +2325,8 @@ impl<'a> Enc<'a> {
             if ps.library.get(entry.position as usize) == Some(&c)
                 && s.objects.get(c).zone_change_count == entry.zone_change_count
             {
-                self.g.node(
-                    NodeType::Card,
-                    &card_name(s, c),
-                    object_key(c),
-                    k,
-                    "library",
-                );
+                self.g
+                    .node(NodeType::Card, card_name(s, c), object_key(c), k, "library");
                 self.process_card_in_zone(c, Zone::Library, object_key(c));
                 self.g
                     .numeric("LibraryPosition", entry.position as i32, object_key(c));
@@ -2363,7 +2366,7 @@ impl<'a> Enc<'a> {
         for id in permanents {
             self.g.node(
                 NodeType::Permanent,
-                &card_name(s, id),
+                card_name(s, id),
                 object_key(id),
                 bf,
                 "NONE",
@@ -2428,17 +2431,24 @@ impl<'a> Enc<'a> {
             if item.controller == self.decider {
                 self.g.feat(lit!("isController"), k, "NONE");
             }
-            if s.objects.try_get(item.source).is_some()
-                && self.g.node(
-                    NodeType::Card,
-                    &card_name(s, item.source),
-                    object_key(item.source),
-                    k,
-                    "NONE",
-                )
-            {
-                let zone = s.objects.get(item.source).zone;
-                self.process_card_in_zone(item.source, zone, object_key(item.source));
+            if let Some(live) = s.objects.try_get(item.source) {
+                // An ability survives its source changing zones. Keep the public
+                // identity on the stack, without linking to a later incarnation
+                // or inspecting its current abilities (e.g. Snap + Brainstorm).
+                let current = item.v4.ability_source_contract.is_some_and(|a| {
+                    a.zone_change_count == live.zone_change_count && a.zone == live.zone
+                }) || item.v4.source_contract.as_ref().is_some_and(|a| {
+                    a.zone_change_count == live.zone_change_count && live.zone == Zone::Stack
+                });
+                if current && !matches!(live.zone, Zone::Hand | Zone::Library) {
+                    let id = object_key(item.source);
+                    if self.g.node(NodeType::Card, &live.name, id, k, "NONE") {
+                        self.process_card_in_zone(item.source, live.zone, id);
+                    }
+                } else {
+                    let id = key_fmt(format_args!("stack-source:{}", item.v4.stack_item_id.0));
+                    self.g.node(NodeType::Card, &live.name, id, k, "NONE");
+                }
             }
             self.g.feature(&stack_rule_sub(s, item), k);
             // a spell being cast shows the targets chosen so far
@@ -2503,6 +2513,7 @@ fn stack_object_name(s: &GameState, item: &StackItem) -> String {
 /// The candidate a legal action is scored on, as a graph key, a use answer,
 /// or an option node of a choice decision.
 enum CandKey {
+    Invalid,
     Key(JavaUuid),
     UseFalse,
     UseTrue,
@@ -2637,7 +2648,7 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
                 Some(Action::ChooseOptionalCost(choice)) => {
                     use_cand(*choice != engine::OptionalCostChoice::Decline)
                 }
-                _ => CandKey::UseFalse,
+                _ => CandKey::Invalid,
             },
         },
         _ => CandKey::Option(option_leaves(state, &c.semantic)),
@@ -2811,7 +2822,7 @@ pub(crate) fn encode_decision_v1(
     decision: &PolicyDecisionV5,
     candidates: &[CorePolicyActionCandidateV1],
     debug: bool,
-) -> XmageGraphV1 {
+) -> Option<XmageGraphV1> {
     let mut micro = Micro::default();
     let mut overlay = CombatOverlay::default();
     pending_micro(state, surface, actor, &mut micro);
@@ -2840,7 +2851,7 @@ pub(crate) fn encode_decision_v1(
         // Opponent affordability can depend on unobserved cards.
         can: std::array::from_fn(|i| {
             if i == actor.index() {
-                Activations::of(state, actor)
+                Activations::of(candidates)
             } else {
                 Activations::default()
             }
@@ -2903,7 +2914,7 @@ pub(crate) fn encode_decision_v1(
                     .find(|&o| object_key(o) == *k)
                 {
                     let name = card_name(state, id);
-                    if enc.g.node(NodeType::Card, &name, *k, root, "OptionPile") {
+                    if enc.g.node(NodeType::Card, name, *k, root, "OptionPile") {
                         enc.process_card(id, *k);
                     }
                 }
@@ -2913,7 +2924,7 @@ pub(crate) fn encode_decision_v1(
     if let Some(source) = info.source.filter(|&s| state.objects.try_get(s).is_some()) {
         enc.g.node(
             NodeType::Card,
-            &card_name(state, source),
+            card_name(state, source),
             object_key(source),
             root,
             "DecisionSource",
@@ -2942,6 +2953,7 @@ pub(crate) fn encode_decision_v1(
     let mut resolved = Vec::with_capacity(keys.len());
     for (i, key) in keys.into_iter().enumerate() {
         resolved.push(match key {
+            CandKey::Invalid => return None,
             CandKey::Key(k) => CandidateKey::Node(k),
             CandKey::UseFalse => CandidateKey::Use(CandidateV1::UseFalse),
             CandKey::UseTrue => CandidateKey::Use(CandidateV1::UseTrue),
@@ -3004,12 +3016,9 @@ pub(crate) fn encode_decision_v1(
     for key in &resolved {
         out.candidates.push(match key {
             CandidateKey::Use(answer) => *answer,
-            // every key was given a node above; a miss would be an encoder bug
-            CandidateKey::Node(k) => CandidateV1::Node(
-                g.index
-                    .get(k)
-                    .map_or(u32::MAX, |&i| local[i as usize] as u32),
-            ),
+            CandidateKey::Node(k) => {
+                CandidateV1::Node(u32::try_from(local[*g.index.get(k)? as usize]).ok()?)
+            }
         });
     }
     if debug {
@@ -3022,7 +3031,7 @@ pub(crate) fn encode_decision_v1(
                 .collect(),
         });
     }
-    out
+    Some(out)
 }
 
 fn decision_source(d: &Decision) -> Option<ObjectId> {
@@ -3169,6 +3178,55 @@ mod tests {
         assert!(serde_json::to_string(&player)
             .unwrap()
             .contains("turn_tallies_v1"));
+    }
+
+    #[test]
+    fn historical_trigger_does_not_follow_a_private_brainstorm_choice() {
+        use crate::policy_observation_v6::tests::{
+            put, ready_state_for, ward_same_source_abilities_state,
+        };
+        use crate::state::AbilitySourceContractV4;
+        let (template, _) = ward_same_source_abilities_state();
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            // Isolate the stack projection after a Hawk was returned by Snap.
+            // Both private worlds have identical public counts and trigger.
+            let owner = actor.opponent();
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Forest", Zone::Hand);
+            let d = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                engine::advance_until_decision(&mut state),
+            ));
+            let hawk = put(&mut state, owner, "Squadron Hawk", Zone::Hand);
+            let other = put(&mut state, owner, "Island", Zone::Library);
+            let mut item = template.stack[0].clone();
+            item.controller = owner;
+            item.kind = StackItemKind::TriggeredAbility;
+            item.source = hawk;
+            item.targets.clear();
+            item.v4.source_contract = None;
+            item.v4.ability_source_contract = Some(AbilitySourceContractV4 {
+                zone: Zone::Battlefield,
+                ..AbilitySourceContractV4::capture(&state, hawk)
+            });
+            state.objects.get_mut(hawk).zone_change_count += 1;
+            state.stack.push(item);
+            let encode = |s: &GameState| {
+                encode_decision_v1(s, &PolicySurfaceV5::new(), actor, &d, &[], true).unwrap()
+            };
+            let mut back = state.clone();
+            back.players[owner.index()].hand[0] = other;
+            back.players[owner.index()].library[0] = hawk;
+            back.objects.get_mut(hawk).zone = Zone::Library;
+            back.objects.get_mut(hawk).zone_change_count += 1;
+            back.objects.get_mut(other).zone = Zone::Hand;
+            back.objects.get_mut(other).zone_change_count += 1;
+            assert_eq!(encode(&state), encode(&back));
+            back.reveal_library_top(actor, owner, 1);
+            assert_ne!(encode(&state).ids, encode(&back).ids);
+            let visible = encode(&state);
+            state.stack.clear();
+            assert_ne!(encode(&state).ids, visible.ids);
+        }
     }
 
     #[test]

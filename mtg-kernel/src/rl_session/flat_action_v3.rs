@@ -2008,6 +2008,8 @@ mod tests {
                 else {
                     panic!("expected an XMage blocker decision");
                 };
+                let graph = session.xmage_graph_v1(false).unwrap();
+                assert_eq!(graph.candidates.len(), options.len());
                 let ordinal = blockers.binary_search(blocker).unwrap();
                 assert_eq!(current.substep_index as usize, ordinal);
                 assert_eq!(current.candidates.len(), options.len());

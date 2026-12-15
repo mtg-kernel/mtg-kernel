@@ -465,6 +465,50 @@ fn xmage_attacks_ask_each_attacker_by_id_and_declare_the_same_aggregate() {
 }
 
 #[test]
+fn mixed_combat_uses_only_the_declaring_seats_mode() {
+    use CombatDecisionsV1::{Legacy, Xmage};
+    for modes in [[Xmage, Legacy], [Legacy, Xmage]] {
+        let mut surface = PolicySurfaceV5::new();
+        surface.set_combat_decisions_by_player_v1(modes).unwrap();
+        let attack = surface.next_decision(&mut attack_state(2).0).unwrap();
+        assert_eq!(
+            matches!(attack, PolicyDecisionV5::AttackerTarget { .. }),
+            modes[0] == Xmage
+        );
+        let mut surface = PolicySurfaceV5::new();
+        surface.set_combat_decisions_by_player_v1(modes).unwrap();
+        let block = surface.next_decision(&mut block_state(&[1], 2).0).unwrap();
+        assert_eq!(
+            matches!(block, PolicyDecisionV5::BlockerTarget { .. }),
+            modes[1] == Xmage
+        );
+    }
+}
+
+#[test]
+fn fast_actor_attack_graph_tracks_each_live_pick() {
+    use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+    let mut session = FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
+        attack_state(2).0,
+        CombatDecisionsV1::Xmage,
+    );
+    for pick in [1, 0] {
+        let FastActorResponseV1::Decision(d) = session.current_response() else {
+            panic!("expected an attacker");
+        };
+        let graph = session.xmage_graph_v1(false).unwrap();
+        assert_eq!(d.legal_action_count, 2);
+        assert_eq!(graph.candidates.len(), 2);
+        assert_ne!(graph.candidates[0], graph.candidates[1]);
+        session.step(d.episode_id, d.step, pick).unwrap();
+    }
+    assert_eq!(session.game_state().engine.combat.attackers.len(), 1);
+    assert!(session
+        .set_combat_decisions_by_player_v1([CombatDecisionsV1::Legacy; 2])
+        .is_err());
+}
+
+#[test]
 fn legacy_combat_decisions_keep_the_inclusion_scans() {
     let (mut state, _, _) = block_state(&[1], 2);
     let mut surface = PolicySurfaceV5::new();

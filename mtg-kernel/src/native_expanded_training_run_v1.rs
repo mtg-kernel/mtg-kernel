@@ -1,6 +1,8 @@
 //! Resumable training with CPU V3 collection and an explicit update backend.
 //! This successor owns its checkpoints; it does not reinterpret legacy Stores.
 
+pub mod paper_ppo_v1;
+
 use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
 use crate::expanded_deck_training_v1::cache_diagnostics_v1;
 use crate::expanded_deck_training_v1::e_supported_teacher_v1::{
