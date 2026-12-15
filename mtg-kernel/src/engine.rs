@@ -33800,6 +33800,9 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         eternal.e9a.timed_protections.clear();
         eternal.e9a.redirects.clear();
         eternal.e9a.reflexes.clear();
+        eternal.p3d.abeyances.clear();
+        eternal.s1n.blessings.clear();
+        eternal.c8a.jace_graveyard_casts.clear();
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
