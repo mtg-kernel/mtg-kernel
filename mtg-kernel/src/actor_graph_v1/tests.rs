@@ -83,6 +83,77 @@ fn check_case(name: &str, graph: ActorGraphV1) {
 }
 
 #[test]
+fn actor_graph_v1_cleanup_keeps_the_private_prefix_and_duplicate_card_occurrences() {
+    use crate::rl::{
+        DiscardResumeSemanticV2, EngineDecisionStageV2, PendingDiscardSemanticV2,
+        PrivateDiscardContextV2, SurfaceDecisionStageV2, ZoneIndependentStepV1,
+    };
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut game = ready_state_for(actor);
+        for _ in 0..9 {
+            put(&mut game, actor, "Forest", Zone::Hand);
+        }
+        let mut v = observe_policy_v6(&game, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let cards = v
+            .own_hand
+            .iter()
+            .map(|c| c.stable.clone())
+            .collect::<Vec<_>>();
+        let seat = v.acting_player;
+        let s = &mut v.projection.surface;
+        s.phase = ZoneIndependentStepV1::Cleanup;
+        s.engine_context.current_stage = EngineDecisionStageV2::PendingDiscard;
+        s.engine_context.pending_discard = Some(PendingDiscardSemanticV2 {
+            player: seat,
+            count: 2,
+            resume_stage: DiscardResumeSemanticV2::None,
+            resume_source: None,
+        });
+        s.surface_context.current_stage = SurfaceDecisionStageV2::DiscardPick;
+        s.surface_context.private_discard = Some(PrivateDiscardContextV2 {
+            chosen: vec![cards[0].clone()],
+            remaining_choices: cards[1..].to_vec(),
+            remaining_needed: 1,
+        });
+        let discard = |c: &Card| Action::Discard {
+            actor: seat,
+            cards: vec![c.clone()],
+        };
+        let mut menu = cards[1..].iter().map(discard).collect::<Vec<_>>();
+        let g = encode(&v, &menu).unwrap();
+        assert_eq!(g.record.action_type, 3);
+        let picked = links(&g, 0, "DiscardPicked@0");
+        assert_eq!(picked.len(), 1);
+        assert!(!g.live_rows.contains(&picked[0]));
+        assert_eq!(g.record.policy_node.len(), 8);
+        menu.reverse();
+        let reversed = encode(&v, &menu).unwrap();
+        assert_eq!(g.record, reversed.record);
+        assert!(g.live_rows.iter().rev().eq(&reversed.live_rows));
+
+        assert_eq!(encode(&v, &menu[1..]), Err(Error::UnsupportedMenu));
+        let mut illegal = menu.clone();
+        illegal[0] = discard(&cards[0]);
+        assert_eq!(encode(&v, &illegal), Err(Error::InvalidDecision));
+        let mut wrong = v.clone();
+        wrong.projection.surface.phase = ZoneIndependentStepV1::Main1;
+        assert_eq!(encode(&wrong, &menu), Err(Error::UnsupportedObservation));
+        let mut stale = v.clone();
+        stale
+            .projection
+            .surface
+            .surface_context
+            .private_discard
+            .as_mut()
+            .unwrap()
+            .remaining_choices[0] = cards[0].clone();
+        assert_eq!(encode(&stale, &menu), Err(Error::InvalidPrefix));
+        v.projection.surface.surface_context.private_discard = None;
+        assert_eq!(encode(&v, &menu), Err(Error::UnsupportedObservation));
+    }
+}
+
+#[test]
 fn actor_graph_v1_reveal_and_shuffle_in_both_live_seats() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut a = state(actor, "Island");

@@ -79,9 +79,10 @@ Capture this digest inside the [native reset boundary](../../mtg-kernel/src/envi
 on the game state returned by `build_preflighted_deck_pair_environment_v2`.
 The [session constructor](https://github.com/mtg-kernel/mtg-kernel/blob/10f9640cb981548562bca4a7ec5174ad067d9b7b/mtg-kernel/src/rl_session.rs#L8737-L8749)
 advances before it returns. A first-decision snapshot can already contain
-different cards. The current launcher still needs a trusted receipt at this
-boundary. Also record which policy controlled each physical seat and who
-started. The card digest alone cannot verify either fact.
+different cards. The [native opening receipt](../native_opening_receipt_v1.md)
+measures the actual opening and checks the starter. The launcher must keep
+that session and record which policy controlled each physical seat. The card
+digest alone cannot verify either the starter or the policy assignment.
 
 For the panel hash, sort `[[learner_deck,opponent_deck,deal_seed,seat],deal_sha256]`
 rows by the four key fields in order, comparing ASCII names lexically and
@@ -94,7 +95,8 @@ from the registered inputs and checks the draw convention against the
 There are 1,944 keys and 1,836 distinct openings. The 108 mirror pairs
 repeat the same physical opening with different learner seats. Using raw
 catalog order instead changes all 1,944 digests even with the same seeds.
-These are reference calculations. Native receipts still need verification.
+These are reference calculations. The [native regression](../native_opening_receipt_v1.md#check-every-public-development-opening)
+checks all public starts against them. Verify the actual game receipts separately.
 
 ## Follow-up decision
 

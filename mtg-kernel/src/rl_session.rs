@@ -8693,11 +8693,13 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::V2,
+            |_| Ok(()),
         )
+        .map(|(session, ())| session)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn reset_explicit_decks_v2_with_contract_v1(
+    fn reset_explicit_decks_v2_with_contract_v1<T>(
         episode_id: u64,
         pair_environment_seed: u64,
         max_physical_decisions: u64,
@@ -8708,13 +8710,17 @@ impl FastActorSessionV1 {
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
-    ) -> Result<Self, RlSessionError> {
+        record: impl FnOnce(&crate::state::GameState) -> Result<T, RlSessionError>,
+    ) -> Result<(Self, T), RlSessionError> {
         let (deck_hashes, state) = build_session_deck_pair_state_from_explicit_decks(
             &mainboards,
             pair_environment_seed,
             starting_player,
             deck_format,
         )?;
+        // The first policy advance can change the hand or library. Observe
+        // the actual deal once here. Ordinary and Cube callers request ().
+        let receipt = record(&state)?;
         let mut surface = PolicySurfaceV5::new_for_session();
         surface
             .set_action_window_seats_v1(windows)
@@ -8745,7 +8751,7 @@ impl FastActorSessionV1 {
             terminal: None,
         };
         session.advance_to_decision_or_terminal();
-        Ok(session)
+        Ok((session, receipt))
     }
 
     /// Tests: each seat's priority-window rule on this session's surface.
