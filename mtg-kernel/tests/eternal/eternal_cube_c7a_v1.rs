@@ -1587,6 +1587,52 @@ fn emry_stops_offering_a_flash_artifact_in_the_graveyard_at_cleanup() {
 }
 
 #[test]
+fn shadowspear_stops_removing_hexproof_and_indestructible_at_cleanup() {
+    let mut state = plains();
+    let spear = put(&mut state, P0, "Shadowspear", Zone::Battlefield);
+    let bogle = put(&mut state, P1, "Slippery Bogle", Zone::Battlefield);
+    let bridge = put(&mut state, P1, "Razortide Bridge", Zone::Battlefield);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    let disenchant = put(&mut state, P0, "Disenchant", Zone::Hand);
+    let (inti, _) = prepare_inti_cleanup(&mut state);
+    let strip = |s: &mut GameState| {
+        pool(s, P0, &[], 1);
+        activate(s, spear, 0, &[]);
+        settled(s);
+    };
+    let check = |s: &GameState, stripped: bool| {
+        let mut targets = s.clone();
+        pool(&mut targets, P0, &[ManaColor::R], 0);
+        cast(&mut targets, bolt, &[]);
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut targets) else {
+            panic!("expected Lightning Bolt targets");
+        };
+        assert!(legal_targets.contains(&Target::Object(inti)));
+        assert_eq!(legal_targets.contains(&Target::Object(bogle)), stripped);
+
+        let mut destroy = s.clone();
+        pool(&mut destroy, P0, &[ManaColor::W], 1);
+        cast(&mut destroy, disenchant, &[Target::Object(bridge)]);
+        settled(&mut destroy);
+        let expected = if stripped {
+            Zone::Graveyard
+        } else {
+            Zone::Battlefield
+        };
+        assert_eq!(zone(&destroy, bridge), expected);
+    };
+    strip(&mut state);
+    check(&state, true);
+    discard_for_inti(&mut state, inti, |s| {
+        assert!(!keyword(s, bogle, Keywords::HEXPROOF));
+        assert!(!keyword(s, bridge, Keywords::INDESTRUCTIBLE));
+    });
+    check(&state, false);
+    strip(&mut state);
+    check(&state, true);
+}
+
+#[test]
 fn rain_of_filth_expires_after_each_cleanup_discard() {
     let mut state = plains();
     let island = put(&mut state, P0, "Island", Zone::Battlefield);
