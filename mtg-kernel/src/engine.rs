@@ -58992,6 +58992,7 @@ mod tests {
         assert_eq!(player, p1);
         assert!(can_finish);
         assert!(!legal_targets.contains(&Target::Object(recall)));
+        assert_restores(&state);
         issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -59031,6 +59032,24 @@ mod tests {
         assert_restores(&state);
         let mut restored = serde_round_trip(&state);
         assert_eq!(validate_restored_cast_receipts_v1(&mut restored), Ok(()));
+
+        // With one target, the copy cannot name Recall a second time after
+        // the departure.
+        let mut duplicate = state.clone();
+        let record = duplicate.engine.event_history[records[0]].clone();
+        assert!(duplicate.engine.event_history.push(record).is_ok());
+        assert_eq!(
+            targeted_records_v1(&duplicate, copy.v4.stack_item_id, recall).len(),
+            2
+        );
+        assert_eq!(
+            validated_stack_item_target_spec(&copy, &duplicate).map(|_| ()),
+            Err("ceased Prepare target was not chosen during its stack lifetime".to_string())
+        );
+        assert_eq!(
+            validated_stack_item_target_spec(&kept, &duplicate).map(|_| ()),
+            Ok(())
+        );
 
         let hand = state.players[0].hand.len();
         assert!(matches!(
