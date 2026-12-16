@@ -40,6 +40,11 @@ TARGET_CPUS = ("default", "x86-64-v3-no-fma", "x86-64-v3", "znver5", "znver3")
 TARGET_CPU = os.environ.get("PINNED_TARGET_CPU", "default")
 if TARGET_CPU not in TARGET_CPUS:
     raise SystemExit("unknown PINNED_TARGET_CPU")
+# PR 1283 compares these two ordinary trainers within each of the two production targets.
+REPLAY_1283_SOURCES = (
+    "c0f96cda9c77bc84b478f75c11b993269b9a70f0",  # main
+    "cc21fca315dc37360dd56d2de242302f84b49604",  # candidate
+)
 SOURCES = (
     SOURCE,
     PRE_FIX_SOURCE,
@@ -48,6 +53,7 @@ SOURCES = (
     LONDON_VECTOR_SOURCE_B,
     LONDON_VECTOR_SOURCE_MERGED,
     ANNOUNCE_STEP_SOURCE_MERGED,
+    *REPLAY_1283_SOURCES,
 )
 IMAGE = "mirror.gcr.io/library/python@sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93"
 GIB = 2**30
@@ -80,6 +86,14 @@ def validate_examples(examples):
         if features:
             names = features.split(",")
             require(len(names) == len(set(names)), f"duplicate feature for example: {name}")
+    return specs
+
+
+def validate_request(source, examples):
+    specs = validate_examples(examples)
+    if source in REPLAY_1283_SOURCES:
+        require(not specs, "PR 1283 replay sources do not accept examples")
+        require(TARGET_CPU in ("default", "znver5"), "PR 1283 replay sources require default or znver5")
     return specs
 
 
@@ -252,7 +266,7 @@ def remove_container(docker, env, log, receipt):
 
 
 def run(root, source, wall, examples=()):
-    examples = validate_examples(examples)
+    examples = validate_request(source, examples)
     resources = Resources(root, wall)
     started = time.monotonic()
     daemon = builder = None
@@ -395,13 +409,13 @@ def main(argv=None):
     parser.add_argument("--wall-seconds", type=int, default=MAX_WALL)
     parser.add_argument("--examples", default="", help="space-separated name[:feature1,feature2] entries")
     args = parser.parse_args(argv)
-    if args.examples == "":
-        # The receipt pins both scripts by content. Execute the original pair for bin-only requests.
+    if args.examples == "" and args.source_commit not in REPLAY_1283_SOURCES:
+        # Keep the original script hashes in historical bin-only receipts.
         original = Path(__file__).with_name("bin-only") / "hosted.py"
         os.execv(sys.executable, [sys.executable, "-B", str(original), "--work-root", str(args.work_root),
                                  "--source-commit", args.source_commit, "--wall-seconds", str(args.wall_seconds)])
     try:
-        examples = validate_examples(args.examples.split(" "))
+        examples = validate_request(args.source_commit, args.examples.split(" ") if args.examples else [])
         require(0 < args.wall_seconds <= MAX_WALL, f"wall limit must be 1 to {MAX_WALL} seconds")
         require(sys.platform.startswith("linux") and platform.machine() == "x86_64" and os.geteuid() == 0,
                 "run the hosted guard as root on Linux x86-64")

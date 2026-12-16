@@ -105,6 +105,71 @@ class TargetVariantTests(unittest.TestCase):
         self.assertNotEqual(PORTABLE_SCHEMA, VARIANT_SCHEMA)
 
 
+class ReplayDispatchTests(unittest.TestCase):
+    pair = ("c0f96cda9c77bc84b478f75c11b993269b9a70f0", "cc21fca315dc37360dd56d2de242302f84b49604")
+
+    def setUp(self):
+        self.enterContext(patch.object(hosted.sys, "platform", "linux"))
+        self.enterContext(patch.object(hosted.platform, "machine", return_value="x86_64"))
+        self.enterContext(patch.object(hosted.os, "geteuid", return_value=0, create=True))
+        self.enterContext(patch.object(hosted.os, "umask"))
+        self.enterContext(patch.object(hosted.signal, "signal"))
+        self.enterContext(patch.object(sys, "stdout", new_callable=io.StringIO))
+        self.enterContext(patch.object(sys, "stderr", new_callable=io.StringIO))
+        self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
+        self.launch = self.enterContext(patch.object(hosted.os, "execv", side_effect=SystemExit))
+        self.create = self.enterContext(patch.object(hosted, "create_root"))
+        self.guarded_run = self.enterContext(patch.object(hosted, "run", return_value={"pass": True, "error": None}))
+
+    def test_original_sources_still_use_the_pinned_binary_guard(self):
+        legacy = (hosted.SOURCE, hosted.PRE_FIX_SOURCE, hosted.KEEP_OFFSET_SOURCE, hosted.LONDON_VECTOR_SOURCE,
+                  hosted.LONDON_VECTOR_SOURCE_B, hosted.LONDON_VECTOR_SOURCE_MERGED, hosted.ANNOUNCE_STEP_SOURCE_MERGED)
+        self.assertEqual(hosted.SOURCES, (*legacy, *self.pair))
+        guard = HERE / "bin-only/hosted.py"
+        for source in legacy:
+            cli = ["--work-root", "root", "--source-commit", source, "--wall-seconds", "321"]
+            for cpu in hosted.TARGET_CPUS:
+                for extra in ([], ["--examples="]):
+                    with self.subTest(source=source, cpu=cpu, extra=extra), patch.object(hosted, "TARGET_CPU", cpu):
+                        with self.assertRaises(SystemExit):
+                            hosted.main(cli + extra)
+                        self.launch.assert_called_once_with(sys.executable, [sys.executable, "-B", str(guard), *cli])
+                        self.launch.reset_mock()
+        self.create.assert_not_called()
+        self.guarded_run.assert_not_called()
+
+    def test_replay_uses_outer_guard_without_examples(self):
+        for source in self.pair:
+            cli = ["--work-root", "root", "--source-commit", source, "--wall-seconds", "321"]
+            for cpu in ("default", "znver5"):
+                for extra in ([], ["--examples="]):
+                    with self.subTest(source=source, cpu=cpu, extra=extra), patch.object(hosted, "TARGET_CPU", cpu):
+                        self.assertEqual(hosted.main(cli + extra), 0)
+                        self.create.assert_called_once_with(Path("root"))
+                        self.guarded_run.assert_called_once_with(Path("root"), source, 321, [])
+                        self.create.reset_mock()
+                        self.guarded_run.reset_mock()
+        self.launch.assert_not_called()
+
+    def test_replay_refuses_examples_other_targets_and_invalid_wall_before_admission(self):
+        for source in self.pair:
+            cli = ["--work-root", "root", "--source-commit", source]
+            for cpu in hosted.TARGET_CPUS:
+                invalid = [["--examples=" + raw] for raw in ("plain", "name:f", " ", "a  b", "bad:")]
+                if cpu not in ("default", "znver5"):
+                    invalid.extend([[], ["--examples="]])
+                else:
+                    invalid.extend([["--wall-seconds", "0"], ["--wall-seconds", str(hosted.MAX_WALL + 1)]])
+                for extra in invalid:
+                    with self.subTest(source=source, cpu=cpu, extra=extra), patch.object(hosted, "TARGET_CPU", cpu):
+                        with self.assertRaises(SystemExit) as caught:
+                            hosted.main(cli + extra)
+                        self.assertEqual(caught.exception.code, 2)
+        self.launch.assert_not_called()
+        self.create.assert_not_called()
+        self.guarded_run.assert_not_called()
+
+
 class ExampleTests(unittest.TestCase):
     cli = ["--work-root", "root", "--source-commit", hosted.SOURCE]
 
@@ -148,6 +213,14 @@ class ExampleTests(unittest.TestCase):
             for request in (["bad name"], ["name:f", "name"], "plain"):
                 with self.subTest(request=request), self.assertRaises(ValueError):
                     hosted.run(Path("root"), hosted.SOURCE, 1, request)
+
+    def test_direct_replay_requests_also_enforce_scope_before_admission(self):
+        with patch.object(hosted, "Resources", side_effect=AssertionError("unexpected admission")):
+            for source in hosted.REPLAY_1283_SOURCES:
+                for cpu, specs in (("default", ["plain"]), ("znver5", ["bad:"]), ("znver3", [])):
+                    with self.subTest(source=source, cpu=cpu, specs=specs), patch.object(hosted, "TARGET_CPU", cpu):
+                        with self.assertRaises(ValueError):
+                            hosted.run(Path("root"), source, 1, specs)
 
     @unittest.skipUnless(BASH, "requires Bash")
     def test_helper_validates_both_check_only_and_normal_invocations(self):
