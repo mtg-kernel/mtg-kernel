@@ -2134,7 +2134,14 @@ fn reload(state: &GameState) -> GameState {
 fn resolve_stomp(state: &mut GameState, actor: PlayerId) -> ObjectId {
     let giant = put(state, actor, "Bonecrusher Giant", Zone::Hand);
     pool(state, actor, &[ManaColor::R], 1);
-    cast(state, giant, &[Target::Player(actor.opponent())]);
+    cast(state, giant, &[]);
+    // Untapped artifacts such as Bonder's Ornament can pay for the
+    // creature as well. With only the floating mana, Stomp is forced.
+    if let Decision::ChooseSpellMode { legal_modes, .. } = next(state) {
+        assert!(legal_modes.contains(&1));
+        act(state, Action::ChooseSpellMode(1));
+    }
+    choose_target(state, Target::Player(actor.opponent()));
     settle_first(state);
     assert_eq!(zone(state, giant), Zone::Exile);
     assert!(state.objects.get(giant).v4.on_adventure);
@@ -2314,6 +2321,46 @@ fn council_and_fantasticar_count_metamorph_as_cast_even_after_it_copies_an_artif
             assert_eq!(zone(&game, car), Zone::Graveyard);
             assert_eq!(controls(&game, actor, "Fantasticar Construct Token"), 4);
         }
+    }
+}
+
+#[test]
+fn fantasticar_counts_stomp_while_saheeli_has_made_it_a_copy() {
+    for actor in [P0, P1] {
+        let mut state = first_main(actor);
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        to_main(&mut state, actor);
+
+        let car = put(&mut state, actor, "The Fantasticar", Zone::Battlefield);
+        let key = put(&mut state, actor, "Voltaic Key", Zone::Battlefield);
+        activate(
+            &mut state,
+            saheeli,
+            0,
+            &[Target::Object(car), Target::Object(key)],
+        );
+        settled(&mut state);
+        assert_eq!(name_of(&state, car), "Voltaic Key");
+        resolve_stomp(&mut state, actor);
+        let mut state = reload(&state);
+
+        let chain = put(&mut state, actor, "Chain of Vapor", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 0);
+        cast(&mut state, chain, &[Target::Object(car)]);
+        settle_first(&mut state);
+        assert_eq!(zone(&state, car), Zone::Hand);
+        assert_eq!(name_of(&state, car), "The Fantasticar");
+        pool(&mut state, actor, &[], 3);
+        cast(&mut state, car, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, car), Zone::Battlefield);
+        // Stomp, Chain, The Fantasticar, then a fourth noncreature spell.
+        resolve_key(&mut state, actor);
+        assert_eq!(zone(&state, car), Zone::Graveyard);
+        assert_eq!(controls(&state, actor, "Fantasticar Construct Token"), 4);
     }
 }
 

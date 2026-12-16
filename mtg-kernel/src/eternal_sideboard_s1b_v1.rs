@@ -778,16 +778,34 @@ fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static s
     Some(def.object_name)
 }
 
-fn in_game_or_outside(state: &GameState, name: &str) -> bool {
-    card_id_by_name(name).is_some_and(|card| {
-        state
-            .objects
-            .iter()
-            .any(|(_, object)| object.card_def == card)
-            || [PlayerId::P0, PlayerId::P1].into_iter().any(|player| {
-                crate::eternal_outside_game_v1::outside_the_game(state, player).contains(&card)
-            })
-    })
+fn in_game_or_outside(state: &GameState, card: u16) -> bool {
+    state
+        .objects
+        .iter()
+        .any(|(_, object)| object.card_def == card)
+        || [PlayerId::P0, PlayerId::P1].into_iter().any(|player| {
+            crate::eternal_outside_game_v1::outside_the_game(state, player).contains(&card)
+        })
+}
+
+fn e5a_can_count_casts(state: &GameState) -> bool {
+    use crate::eternal_e5a_v1::{COUNCIL_OF_REEDS, THE_FANTASTICAR};
+    [COUNCIL_OF_REEDS, THE_FANTASTICAR]
+        .into_iter()
+        .filter_map(card_id_by_name)
+        .any(|card| {
+            // Saheeli can cover the only Fantasticar while an Adventure
+            // is cast. It can return to hand and be cast again this turn.
+            in_game_or_outside(state, card)
+                || battlefield(state).any(|id| {
+                    crate::standard_cards_v1::had_card_def(
+                        state,
+                        id,
+                        state.objects.get(id).zone_change_count,
+                        card,
+                    )
+                })
+        })
 }
 
 /// In a game with Deafening Silence every noncreature cast is tracked,
@@ -796,17 +814,15 @@ fn counts_before_noncreature_cast(state: &GameState, spell: ObjectId) -> Option<
     if let Some(counts) = recorded_noncreature_counts(state) {
         return Some(counts);
     }
-    if in_game_or_outside(state, DEAFENING_SILENCE) {
+    if card_id_by_name(DEAFENING_SILENCE).is_some_and(|card| in_game_or_outside(state, card)) {
         return Some([0; 2]);
     }
     // Council and The Fantasticar need a stored count only once a
     // creature card is cast as a noncreature spell. Recover the earlier
     // ordinary casts for both seats, excluding the cast being processed.
     let def = &CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
-    (crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
-        && (in_game_or_outside(state, crate::eternal_e5a_v1::COUNCIL_OF_REEDS)
-            || in_game_or_outside(state, crate::eternal_e5a_v1::THE_FANTASTICAR)))
-    .then(|| crate::eternal_e5a_v1::printed_noncreature_counts(state, true))
+    (crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) && e5a_can_count_casts(state))
+        .then(|| crate::eternal_e5a_v1::printed_noncreature_counts(state, true))
 }
 
 pub(crate) fn delayed_triggers(
