@@ -679,27 +679,16 @@ fn noncreature_casts(state: &GameState, player: PlayerId) -> u8 {
         .map_or(0, |s1b| s1b.noncreature_casts[player.index()])
 }
 
-/// Cast prohibitions of this module: Deafening Silence ("Each player can't
-/// cast more than one noncreature spell each turn."), Gaddock Teeg
-/// ("Noncreature spells with mana value 4 or greater can't be cast.
-/// Noncreature spells with {X} in their mana costs can't be cast.").
-/// Meddling Mage is checked after selecting the spell's form.
-pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
-    let Some(def) = definition(state, card) else {
-        return false;
-    };
-    let noncreature = !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def);
-    if noncreature && noncreature_casts(state, player) >= 1 && any_active(state, DEAFENING_SILENCE)
-    {
-        return true;
-    }
-    if noncreature
-        && (def.mana_value >= 4 || def.cost.x_count > 0)
-        && any_active(state, GADDOCK_TEEG)
-    {
-        return true;
-    }
-    false
+/// The quote has already selected a noncreature spell. Teeg bars X in
+/// its mana cost even when the player would announce zero.
+pub(crate) fn noncreature_cast_prohibited(
+    state: &GameState,
+    player: PlayerId,
+    mana_value: usize,
+    has_x: bool,
+) -> bool {
+    (noncreature_casts(state, player) >= 1 && any_active(state, DEAFENING_SILENCE))
+        || ((mana_value >= 4 || has_x) && any_active(state, GADDOCK_TEEG))
 }
 
 pub(crate) fn mage_prohibits(state: &GameState, def: &CardDef, method: CastMethodV4) -> bool {
@@ -801,11 +790,20 @@ pub(crate) fn delayed_triggers(
         let CommittedEvent::SpellCast { spell, controller } = *event else {
             continue;
         };
+        // Adventure and bestow can make a creature card a noncreature
+        // spell. Count the finalized form while it is still on the stack.
+        let Some(item) =
+            state.stack.iter().rev().find(|item| {
+                item.kind == crate::state::StackItemKind::Spell && item.source == spell
+            })
+        else {
+            continue;
+        };
         if state
             .objects
             .try_get(spell)
             .is_none_or(|live| live.zone != Zone::Stack)
-            || is_creature(state, spell)
+            || crate::engine::stack_spell_has_type(state, item, CardType::Creature)
         {
             continue;
         }
