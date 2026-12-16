@@ -33151,6 +33151,9 @@ fn advance_step(state: &mut GameState) {
                 break;
             }
         }
+        // Landfall survives every cleanup priority window (CR 514.3a).
+        // Clear both players' entries even for consecutive turns of one player.
+        state.set_land_entries_this_turn_v1([false; 2]);
         // FlatV9 history: the turn now beginning (a skipped turn is not).
         crate::flat_v9_history_v1::on_turn_begin_v1(state);
         next_idx = 0;
@@ -33736,7 +33739,7 @@ fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
                 | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
         )
     });
-    state.players[state.active_player.index()].lands_played_this_turn = 0;
+    state.set_lands_played_this_turn_v1(state.active_player, 0);
 }
 
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
@@ -38115,7 +38118,8 @@ pub(crate) fn step_without_linked_aura_v1(
                     crossed.settle_at(state, id);
                     return Ok(());
                 }
-                state.players[p.index()].lands_played_this_turn += 1;
+                let next_land_count = state.players[p.index()].lands_played_this_turn + 1;
+                state.set_lands_played_this_turn_v1(p, next_land_count);
                 crate::eternal_cards_v1::e3::note_land_played(state, p, id);
                 crate::eternal_e5a_v1::note_land_played(state, p);
                 step_bound_v1::with_processing_object_v1(state, id, collect_and_queue_triggers);
@@ -41962,7 +41966,7 @@ fn try_play_land(
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
     tinybones_v72::record_land(state, tinybones_land, id)?;
     state.objects.get_mut(id).v4.chosen_color = chosen_color;
-    state.players[player.index()].lands_played_this_turn = next_land_count;
+    state.set_lands_played_this_turn_v1(player, next_land_count);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_land_played(state, player, id);
     #[cfg(feature = "eternal-fixtures")]

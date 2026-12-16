@@ -2376,6 +2376,19 @@ fn export_versioned(
         out.hand_departures_by_name_v1 = false;
         out.hand_knowledge_by_name_v2 = false;
     }
+    // The pinned W1 pool audited for damage history also has no Searing
+    // Blaze or way to introduce it. Keep its released export bytes by
+    // dropping the unused override only on the canonical copy. The live
+    // game and exports for unrecognized lists retain both entry facts.
+    if out.land_entries_this_turn_v1.is_some()
+        && input.decklists.iter().all(|deck| !deck.is_empty())
+        && damage_pool_audited_v3(
+            input.decklists,
+            crate::runtime_decks::RUNTIME_DECK_CATALOG_FILE_SHA256,
+        )
+    {
+        out.land_entries_this_turn_v1 = None;
+    }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     static_assertions(&out, &handles, v)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
