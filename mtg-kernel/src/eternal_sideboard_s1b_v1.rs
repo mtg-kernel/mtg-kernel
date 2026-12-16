@@ -40,7 +40,7 @@ pub use crate::eternal_sideboard_s1a_v1::surgical::{
 #[serde(deny_unknown_fields)]
 pub struct S1bStateV1 {
     /// The turn (its key and active player) the noncreature spell counts
-    /// below belong to (Deafening Silence).
+    /// below belong to (Deafening Silence, Council of Reeds, The Fantasticar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_turn: Option<(u32, PlayerId)>,
     /// Noncreature spells each player has cast this turn.
@@ -672,11 +672,11 @@ fn turn_now(state: &GameState) -> (u32, PlayerId) {
     (state.turn_key_v1(), state.active_player)
 }
 
-/// Noncreature spells `player` has cast this turn.
-fn noncreature_casts(state: &GameState, player: PlayerId) -> u8 {
+/// An absent count leaves E5a's ordinary cast history authoritative.
+pub(crate) fn recorded_noncreature_counts(state: &GameState) -> Option<[u8; 2]> {
     read_state(state)
         .filter(|s1b| s1b.cast_turn == Some(turn_now(state)))
-        .map_or(0, |s1b| s1b.noncreature_casts[player.index()])
+        .map(|s1b| s1b.noncreature_casts)
 }
 
 /// The quote has already selected a noncreature spell. Teeg bars X in
@@ -687,7 +687,8 @@ pub(crate) fn noncreature_cast_prohibited(
     mana_value: usize,
     has_x: bool,
 ) -> bool {
-    (noncreature_casts(state, player) >= 1 && any_active(state, DEAFENING_SILENCE))
+    (recorded_noncreature_counts(state).is_some_and(|counts| counts[player.index()] >= 1)
+        && any_active(state, DEAFENING_SILENCE))
         || ((mana_value >= 4 || has_x) && any_active(state, GADDOCK_TEEG))
 }
 
@@ -777,8 +778,53 @@ fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static s
     Some(def.object_name)
 }
 
-/// Counts noncreature spells as they are cast (Deafening Silence counts
-/// those cast before it entered, too).
+fn in_game_or_outside(state: &GameState, card: u16) -> bool {
+    state
+        .objects
+        .iter()
+        .any(|(_, object)| object.card_def == card)
+        || [PlayerId::P0, PlayerId::P1].into_iter().any(|player| {
+            crate::eternal_outside_game_v1::outside_the_game(state, player).contains(&card)
+        })
+}
+
+fn e5a_can_count_casts(state: &GameState) -> bool {
+    use crate::eternal_e5a_v1::{COUNCIL_OF_REEDS, THE_FANTASTICAR};
+    [COUNCIL_OF_REEDS, THE_FANTASTICAR]
+        .into_iter()
+        .filter_map(card_id_by_name)
+        .any(|card| {
+            // Saheeli can cover the only Fantasticar while an Adventure
+            // is cast. It can return to hand and be cast again this turn.
+            in_game_or_outside(state, card)
+                || battlefield(state).any(|id| {
+                    crate::standard_cards_v1::had_card_def(
+                        state,
+                        id,
+                        state.objects.get(id).zone_change_count,
+                        card,
+                    )
+                })
+        })
+}
+
+/// In a game with Deafening Silence every noncreature cast is tracked,
+/// even before it enters. No count this turn therefore means zero.
+fn counts_before_noncreature_cast(state: &GameState, spell: ObjectId) -> Option<[u8; 2]> {
+    if let Some(counts) = recorded_noncreature_counts(state) {
+        return Some(counts);
+    }
+    if card_id_by_name(DEAFENING_SILENCE).is_some_and(|card| in_game_or_outside(state, card)) {
+        return Some([0; 2]);
+    }
+    // Council and The Fantasticar need a stored count only once a
+    // creature card is cast as a noncreature spell. Recover the earlier
+    // ordinary casts for both seats, excluding the cast being processed.
+    let def = &CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
+    (crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) && e5a_can_count_casts(state))
+        .then(|| crate::eternal_e5a_v1::printed_noncreature_counts(state, true))
+}
+
 pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
@@ -807,27 +853,15 @@ pub(crate) fn delayed_triggers(
         {
             continue;
         }
-        let Some(silence) = card_id_by_name(DEAFENING_SILENCE) else {
+        let Some(mut counts) = counts_before_noncreature_cast(state, spell) else {
             continue;
         };
-        let can_enter = state
-            .objects
-            .iter()
-            .any(|(_, object)| object.card_def == silence)
-            || [PlayerId::P0, PlayerId::P1].into_iter().any(|player| {
-                crate::eternal_outside_game_v1::outside_the_game(state, player).contains(&silence)
-            });
-        if !can_enter {
-            continue;
-        }
+        let count = &mut counts[controller.index()];
+        *count = count.saturating_add(1);
         let now = turn_now(state);
         let s1b = s1b_state(state);
-        if s1b.cast_turn != Some(now) {
-            s1b.cast_turn = Some(now);
-            s1b.noncreature_casts = [0, 0];
-        }
-        let count = &mut s1b.noncreature_casts[controller.index()];
-        *count = count.saturating_add(1);
+        s1b.cast_turn = Some(now);
+        s1b.noncreature_casts = counts;
     }
     stage3_triggers(state, events)
 }
