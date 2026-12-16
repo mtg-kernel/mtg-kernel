@@ -2113,6 +2113,8 @@ fn selected_spell_quote_branch_grant_v1(
 /// Complete ephemeral payment, prepared before any real discard or mana use.
 /// The engine must consume it synchronously with the same player/source/state.
 pub(super) struct PreparedSpellPaymentV1 {
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) paid_with_cavern: bool,
     greatwurm: Option<super::greatwurm_cast_v1::PaymentV1>,
     mana: SpellManaPaymentV1,
     compound: Option<super::compound_cast_cost_v1::Payment>,
@@ -2550,6 +2552,14 @@ pub(super) fn prepare_with_selection_v1(
         return None;
     }
     let mut prepared = PreparedSpellPaymentV1 {
+        #[cfg(feature = "eternal-fixtures")]
+        paid_with_cavern: selected.types.contains(&CardType::Creature)
+            && crate::eternal_cards_v1::e3::paid_with_cavern(
+                resources,
+                player,
+                &mana.mana,
+                &selected.spell_subtypes,
+            ),
         greatwurm: if pending
             .greatwurm_v1
             .as_ref()

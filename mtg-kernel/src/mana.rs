@@ -399,6 +399,8 @@ fn spell_floating_pool(
     for (index, unit) in seat.restricted_mana_pool.0.iter().enumerate() {
         if authenticated_restricted_unit_v60(state, unit)
             && restriction_permits(
+                state,
+                unit.source,
                 unit.restriction,
                 creature_spell,
                 legendary_spell,
@@ -1427,6 +1429,8 @@ pub fn gather_sources_for_spell(
 
 #[allow(clippy::too_many_arguments)]
 fn restriction_permits(
+    state: &GameState,
+    source: crate::state::ObjectLinkV4,
     restriction: crate::card_def::ManaSpendRestrictionDef,
     creature_spell: bool,
     legendary_spell: bool,
@@ -1457,8 +1461,11 @@ fn restriction_permits(
                     }))
         }
         crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(None) => false,
-        // Offered only while paying a spell of the chosen type; never floats.
-        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => false,
+        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => {
+            creature_spell
+                && crate::eternal_cards_v1::e3::cavern_type_at_entry(state, source)
+                    .is_some_and(|ty| ty.is_in_subtype_ids(spell_subtypes))
+        }
         crate::card_def::ManaSpendRestrictionDef::ArtifactSpellV1 => artifact_spell,
         crate::card_def::ManaSpendRestrictionDef::ColorlessEldraziSpellV1 => {
             colorless_eldrazi_spell
@@ -1593,33 +1600,38 @@ fn gather_sources_for_spell_restrictions_v1(
                 else {
                     continue;
                 };
-                let permitted = if restriction
-                    == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
-                {
-                    // Cavern of Souls: a creature spell of the chosen type.
-                    creature_spell
-                        && crate::eternal_cards_v1::e3::cavern_permits(state, id, spell_subtypes)
-                } else {
-                    restriction_permits(
-                        restriction,
-                        creature_spell,
-                        legendary_spell,
-                        spell_subtypes,
-                        all_creature_types,
-                        artifact_spell,
-                        colorless_eldrazi_spell,
-                        false,
-                        #[cfg(feature = "popular-202612-fixtures")]
-                        instant_or_sorcery,
-                    )
+                let source = crate::state::ObjectLinkV4 {
+                    object: id,
+                    zone_change_count: obj.zone_change_count,
                 };
-                if !permitted {
+                if !restriction_permits(
+                    state,
+                    source,
+                    restriction,
+                    creature_spell,
+                    legendary_spell,
+                    spell_subtypes,
+                    all_creature_types,
+                    artifact_spell,
+                    colorless_eldrazi_spell,
+                    false,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    instant_or_sorcery,
+                ) {
                     continue;
                 }
                 for &color in restricted.colors {
                     if !choices.contains(&color) {
                         choices.push(color);
                     }
+                }
+                // Generic payment takes the first choice. Use Cavern's
+                // restricted ability whenever possible, keeping ordinary
+                // colorless available for an explicit {C} pip.
+                if def.name == crate::eternal_cards_v1::e3::CAVERN_OF_SOULS
+                    && choices.first() == Some(&ManaColor::C)
+                {
+                    choices.rotate_left(1);
                 }
             }
         }

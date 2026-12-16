@@ -2354,18 +2354,17 @@ pub(crate) fn cavern_chosen_type(state: &GameState, cavern: ObjectId) -> Option<
         object: cavern,
         zone_change_count: live.zone_change_count,
     };
+    cavern_type_at_entry(state, entry)
+}
+
+/// Floating mana belongs to the entry that produced it, even after the
+/// land leaves or returns with a different choice.
+pub(crate) fn cavern_type_at_entry(state: &GameState, entry: ObjectLinkV4) -> Option<Subtype> {
     e3(state)?
         .cavern_types
         .iter()
         .find(|(cavern, _)| *cavern == entry)
         .map(|(_, subtype)| *subtype)
-}
-
-/// Whether `cavern`'s restricted mana may pay for a creature spell with
-/// these effective subtype ids.
-pub(crate) fn cavern_permits(state: &GameState, cavern: ObjectId, spell_subtypes: &[u16]) -> bool {
-    cavern_chosen_type(state, cavern)
-        .is_some_and(|subtype| subtype.is_in_subtype_ids(spell_subtypes))
 }
 
 /// The as-enters choices still owed by permanents that have just entered
@@ -2709,35 +2708,55 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
         .get(usize::from(option))
         .ok_or("creature type option is out of range")?;
     let entry = link(state, cavern);
+    let floating: Vec<_> = state
+        .players
+        .iter()
+        .flat_map(|seat| &seat.restricted_mana_pool.0)
+        .filter(|unit| unit.source.object == cavern)
+        .map(|unit| unit.source)
+        .collect();
     let e3 = e3_mut(state);
     e3.cavern_types
-        .retain(|(entry_link, _)| entry_link.object != cavern);
+        .retain(|(old, _)| old.object != cavern || floating.contains(old));
     e3.cavern_types.push((entry, subtype));
     Ok(())
 }
 
-/// Marks a creature spell paid with a Cavern of Souls of its type as
-/// uncounterable (the controller uses Cavern's restricted ability whenever
-/// it may).
-pub(crate) fn note_spell_payment(
-    state: &mut GameState,
-    spell: ObjectId,
-    taps: &[(ObjectId, ManaColor)],
-) {
+/// Inspect the selected creature spell and its final payment before pool
+/// indices disappear or a nonmana cost moves the source. A granted mana
+/// ability may supply a color even when Cavern's own ability cannot.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn paid_with_cavern(
+    state: &GameState,
+    player: PlayerId,
+    plan: &crate::mana::PaymentPlan,
+    spell_subtypes: &[u16],
+) -> bool {
     let Some(cavern) = card_id_by_name(CAVERN_OF_SOULS) else {
-        return;
+        return false;
     };
-    if !crate::engine::object_has_type(state, spell, CardType::Creature) {
-        return;
-    }
-    let subtypes = state.objects.get(spell).v4.effective_subtype_ids.clone();
-    let paid_with_cavern = taps.iter().any(|&(source, _)| {
-        state.objects.get(source).card_def == cavern && cavern_permits(state, source, &subtypes)
-    });
-    if paid_with_cavern {
-        let spell = link(state, spell);
-        e3_mut(state).uncounterable_spells.push(spell);
-    }
+    plan.taps.iter().any(|&(source, color)| {
+        color != ManaColor::C
+            && state.objects.get(source).card_def == cavern
+            && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+            && crate::standard_cards_v1::mana_abilities_active(
+                state,
+                source,
+                &CARD_DEFS[cavern as usize],
+            )
+            && cavern_chosen_type(state, source)
+                .is_some_and(|ty| ty.is_in_subtype_ids(spell_subtypes))
+    }) || plan.restricted_pool_used.iter().any(|&index| {
+        state.players[player.index()]
+            .restricted_mana_pool
+            .0
+            .get(index)
+            .is_some_and(|unit| {
+                unit.source_card_def == cavern
+                    && unit.restriction
+                        == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
+            })
+    })
 }
 
 /// Marks the spell `spell` on the stack as one that can't be countered, as a
