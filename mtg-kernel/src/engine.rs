@@ -42892,7 +42892,7 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     let delve_exiled = payment.delve_exiled().to_vec();
     #[cfg(feature = "eternal-fixtures")]
-    let mana_taps = payment.mana_taps().to_vec();
+    let paid_with_cavern = payment.paid_with_cavern;
     #[cfg(feature = "eternal-fixtures")]
     let colored_mana_spent = payment.spends_colored_mana(state, pending.controller);
     #[cfg(feature = "eternal-fixtures")]
@@ -42916,7 +42916,7 @@ fn finalize_owned_cast_in_scope(
         pending.controller,
         pending.spell,
         payment.restricted_pool_used(),
-        &mana_taps,
+        payment.mana_taps(),
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
@@ -42989,7 +42989,9 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::note_delve_exile(state, pending.spell, &delve_exiled);
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cards_v1::e3::note_spell_payment(state, pending.spell, &mana_taps);
+    if paid_with_cavern {
+        crate::eternal_cards_v1::e3::mark_spell_uncounterable(state, pending.spell);
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::note_cast_mana(
         state,

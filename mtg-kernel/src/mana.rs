@@ -399,6 +399,8 @@ fn spell_floating_pool(
     for (index, unit) in seat.restricted_mana_pool.0.iter().enumerate() {
         if authenticated_restricted_unit_v60(state, unit)
             && restriction_permits(
+                state,
+                unit.source,
                 unit.restriction,
                 creature_spell,
                 legendary_spell,
@@ -878,7 +880,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         return None;
     }
     let mana_life_budget = (life - i64::from(additional_life)).max(0);
-    let sources = gather_sources_for_spell_restrictions_v1(
+    let (mut sources, caverns) = gather_sources_for_spell_restrictions_v1(
         player,
         state,
         creature_spell,
@@ -889,10 +891,8 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         colorless_eldrazi_spell,
         #[cfg(feature = "popular-202612-fixtures")]
         instant_or_sorcery,
-    )
-    .into_iter()
-    .filter(|source| !excluded.contains(&source.id))
-    .collect::<Vec<_>>();
+    );
+    sources.retain(|source| !excluded.contains(&source.id));
     let pool = spell_floating_pool(
         state,
         player,
@@ -918,6 +918,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         mana_life_budget,
         colorless_eldrazi_spell,
         PipManaPolicyV72::for_spell(state, grant, any_type_mana),
+        &caverns,
     )?;
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
     (total_life == 0 || total_life <= i64::from(state.players[player.index()].life)).then_some(plan)
@@ -1113,7 +1114,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         source_choices.aliases.push(creature);
         source_choices.convoke.push(true);
     }
-    for mut source in gather_sources_for_spell_restrictions_v1(
+    let (mana_sources, caverns) = gather_sources_for_spell_restrictions_v1(
         player,
         state,
         creature_spell,
@@ -1124,7 +1125,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         colorless_eldrazi_spell,
         #[cfg(feature = "popular-202612-fixtures")]
         instant_or_sorcery,
-    ) {
+    );
+    for mut source in mana_sources {
         if excluded.contains(&source.id) {
             continue;
         }
@@ -1159,6 +1161,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         (life - i64::from(additional_life)).max(0),
         colorless_eldrazi_spell,
         PipManaPolicyV72::for_spell(state, grant, any_type_mana),
+        &caverns,
     )
 }
 
@@ -1174,6 +1177,7 @@ fn solve_spell_sources(
     life_budget: i64,
     _colorless_eldrazi_spell: bool,
     policy: PipManaPolicyV72,
+    caverns: &[ObjectId],
 ) -> Option<(PaymentPlan, Vec<ObjectId>)> {
     solve_with_tap_bonuses(state, player, sources, choices, |sources| {
         let mut plan = PaymentPlan::default();
@@ -1190,6 +1194,7 @@ fn solve_spell_sources(
             Some(generic),
             choices,
             policy,
+            caverns,
         ) {
             return None;
         }
@@ -1423,10 +1428,13 @@ pub fn gather_sources_for_spell(
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
 fn restriction_permits(
+    state: &GameState,
+    source: crate::state::ObjectLinkV4,
     restriction: crate::card_def::ManaSpendRestrictionDef,
     creature_spell: bool,
     legendary_spell: bool,
@@ -1457,8 +1465,11 @@ fn restriction_permits(
                     }))
         }
         crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(None) => false,
-        // Offered only while paying a spell of the chosen type; never floats.
-        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => false,
+        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => {
+            creature_spell
+                && crate::eternal_cards_v1::e3::cavern_type_at_entry(state, source)
+                    .is_some_and(|ty| ty.is_in_subtype_ids(spell_subtypes))
+        }
         crate::card_def::ManaSpendRestrictionDef::ArtifactSpellV1 => artifact_spell,
         crate::card_def::ManaSpendRestrictionDef::ColorlessEldraziSpellV1 => {
             colorless_eldrazi_spell
@@ -1474,6 +1485,8 @@ fn restriction_permits(
     }
 }
 
+/// Also return the physical Caverns whose restricted mana can pay this
+/// spell. Keep that information local to planning, including Convoke aliases.
 #[allow(clippy::too_many_arguments)]
 fn gather_sources_for_spell_restrictions_v1(
     player: PlayerId,
@@ -1485,8 +1498,9 @@ fn gather_sources_for_spell_restrictions_v1(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
-) -> Vec<ManaSource> {
+) -> (Vec<ManaSource>, Vec<ObjectId>) {
     let mut sources = Vec::new();
+    let mut caverns = Vec::new();
     for &id in &state.players[player.index()].battlefield {
         let obj = state.objects.get(id);
         if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, id) {
@@ -1593,33 +1607,39 @@ fn gather_sources_for_spell_restrictions_v1(
                 else {
                     continue;
                 };
-                let permitted = if restriction
-                    == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
-                {
-                    // Cavern of Souls: a creature spell of the chosen type.
-                    creature_spell
-                        && crate::eternal_cards_v1::e3::cavern_permits(state, id, spell_subtypes)
-                } else {
-                    restriction_permits(
-                        restriction,
-                        creature_spell,
-                        legendary_spell,
-                        spell_subtypes,
-                        all_creature_types,
-                        artifact_spell,
-                        colorless_eldrazi_spell,
-                        false,
-                        #[cfg(feature = "popular-202612-fixtures")]
-                        instant_or_sorcery,
-                    )
+                let source = crate::state::ObjectLinkV4 {
+                    object: id,
+                    zone_change_count: obj.zone_change_count,
                 };
-                if !permitted {
+                if !restriction_permits(
+                    state,
+                    source,
+                    restriction,
+                    creature_spell,
+                    legendary_spell,
+                    spell_subtypes,
+                    all_creature_types,
+                    artifact_spell,
+                    colorless_eldrazi_spell,
+                    false,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    instant_or_sorcery,
+                ) {
                     continue;
                 }
                 for &color in restricted.colors {
                     if !choices.contains(&color) {
                         choices.push(color);
                     }
+                }
+                // Generic payment takes the first choice. Use Cavern's
+                // restricted ability whenever possible, keeping ordinary
+                // colorless available for an explicit {C} pip.
+                if def.name == crate::eternal_cards_v1::e3::CAVERN_OF_SOULS
+                    && choices.first() == Some(&ManaColor::C)
+                {
+                    caverns.push(id);
+                    choices.rotate_left(1);
                 }
             }
         }
@@ -1672,7 +1692,7 @@ fn gather_sources_for_spell_restrictions_v1(
             source.yield_per_tap = 1;
         }
     }
-    sources
+    (sources, caverns)
 }
 
 /// Solves a mana cost while reserving permanents for other components of the
@@ -1835,6 +1855,7 @@ fn solve_pips(
         None,
         None,
         policy,
+        &[],
     )
 }
 
@@ -1864,6 +1885,7 @@ fn solve_pips_with_life_budget_v1(
         generic_needed,
         source_choices,
         PipManaPolicyV72::Ordinary,
+        &[],
     )
 }
 
@@ -1915,6 +1937,7 @@ fn solve_pips_with_mana_policy_v72(
     generic_needed: Option<u32>,
     source_choices: Option<&SpellSourceChoicesV1>,
     policy: PipManaPolicyV72,
+    caverns: &[ObjectId],
 ) -> bool {
     if let Some(generic) = generic_needed.filter(|_| idx == 0) {
         // Reject an impossible total before permuting interchangeable pip
@@ -1992,6 +2015,7 @@ fn solve_pips_with_mana_policy_v72(
                 generic_needed,
                 source_choices,
                 policy,
+                caverns,
             ) {
                 return true;
             }
@@ -1999,15 +2023,34 @@ fn solve_pips_with_mana_policy_v72(
         }
     }
 
-    // Try tapping each untapped source capable of one of the candidate
-    // colors. This is the branch that requires real backtracking: a wrong
-    // choice here can strand a later pip.
-    for i in 0..sources.len() {
+    // Reserve an eligible Cavern for colored or generic payment when
+    // another source can pay {C}. Keep its ordinary tap as a fallback
+    // in the same backtracking search, without disturbing generic order.
+    let cavern_can_protect = |i: usize| {
+        if let Some(choices) = source_choices {
+            !choices.convoke[i] && caverns.contains(&choices.aliases[i])
+        } else {
+            caverns.contains(&sources[i].id)
+        }
+    };
+    let order = (!caverns.is_empty() && mana_colors == [ManaColor::C]).then(|| {
+        let mut order = (0..sources.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| cavern_can_protect(i));
+        order
+    });
+    for i in (0..sources.len()).map(|i| order.as_ref().map_or(i, |order| order[i])) {
         if used[i] {
             continue;
         }
         let colors = if source_choices.is_some_and(|choices| choices.convoke[i]) {
             &candidate_colors[..]
+        } else if !caverns.is_empty()
+            && mana_colors == GENERIC_POOL_PAYMENT_ORDER
+            && cavern_can_protect(i)
+        {
+            // When any mana can pay this pip, use Cavern's colored-first
+            // order just as we do for generic payment.
+            &sources[i].choices[..]
         } else {
             mana_colors
         };
@@ -2040,6 +2083,7 @@ fn solve_pips_with_mana_policy_v72(
                 generic_needed,
                 source_choices,
                 policy,
+                caverns,
             ) {
                 return true;
             }
@@ -2066,6 +2110,7 @@ fn solve_pips_with_mana_policy_v72(
             generic_needed,
             source_choices,
             policy,
+            caverns,
         ) {
             return true;
         }
@@ -2211,8 +2256,34 @@ fn pay_generic_with_source_choices_v1(
     needed == 0
 }
 
-/// Creature-card activations may spend Gwenna mana, including from the hand
-/// and graveyard. Other restricted pools remain unavailable.
+/// Additional floating mana a creature source can spend on its abilities,
+/// including activations from hand or graveyard.
+fn permits_creature_ability(
+    state: &GameState,
+    source: ObjectId,
+    unit: &RestrictedManaUnitV1,
+) -> bool {
+    use crate::card_def::ManaSpendRestrictionDef as Restriction;
+    match unit.restriction {
+        Restriction::CreatureSpellOrCreatureAbility => true,
+        Restriction::ChosenCreatureTypeV60(Some(chosen)) => {
+            authenticated_restricted_unit_v60(state, unit)
+                && crate::creature_types_v60::matches_effective_creature(state, source, chosen)
+                    == Ok(true)
+        }
+        // The Eternal lands share their spell restriction. Only Courtyard
+        // also pays for abilities of creatures of the chosen type.
+        Restriction::CreatureSpellOfChosenTypeV1 => {
+            crate::eternal_e9b_v1::chooses_creature_type(unit.source_card_def)
+                && crate::eternal_cards_v1::e3::cavern_type_at_entry(state, unit.source)
+                    .is_some_and(|chosen| {
+                        crate::engine::has_effective_subtype(state, source, chosen)
+                    })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn plan_activation_mana_v1(
     cost: &Cost,
     x: u8,
@@ -2253,12 +2324,7 @@ pub(crate) fn plan_activation_mana_v1(
         .enumerate()
         .filter(|(_, unit)| {
             noncast_payment_admits_v1(unit)
-                || (eligible
-                    && (unit.restriction == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility
-                        || matches!(unit.restriction,
-                            crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(Some(chosen))
-                            if authenticated_restricted_unit_v60(state, unit)
-                                && crate::creature_types_v60::matches_effective_creature(state, source, chosen) == Ok(true))))
+                || (eligible && permits_creature_ability(state, source, unit))
         })
         .map(|(index, unit)| (index, unit.color))
         .collect::<Vec<_>>();
@@ -2987,6 +3053,45 @@ mod tests {
     }
 
     #[test]
+    fn cavern_uses_a_color_for_a_colorless_symbol_only_with_any_type_permission() {
+        // The planner's second token is the physical Cavern. The green
+        // convoker must pay the generic cost and cannot supply {C}.
+        let sources = [
+            src(0, &[ManaColor::G]),
+            src(1, &[ManaColor::W, ManaColor::C]),
+        ];
+        let choices = SpellSourceChoicesV1 {
+            aliases: vec![ObjectId(5), ObjectId(6)],
+            convoke: vec![true, false],
+            require_convoke: true,
+        };
+        for (policy, color) in [
+            (PipManaPolicyV72::Ordinary, ManaColor::C),
+            (PipManaPolicyV72::AnyColor, ManaColor::C),
+            (PipManaPolicyV72::AnyType, ManaColor::W),
+        ] {
+            let mut plan = PaymentPlan::default();
+            assert!(solve_pips_with_mana_policy_v72(
+                &[Pip::Colored(ManaColor::C)],
+                0,
+                &sources,
+                &mut [false; 2],
+                &mut [0; 6],
+                &mut plan,
+                0,
+                Some(1),
+                Some(&choices),
+                policy,
+                &[ObjectId(6)],
+            ));
+            assert_eq!(
+                plan.taps,
+                [(ObjectId(1), color), (ObjectId(0), ManaColor::G)]
+            );
+        }
+    }
+
+    #[test]
     fn any_type_mana_matching_primitive_preserves_convoke_colors_and_phyrexian_life() {
         let solve = |pips: &[Pip],
                      generic,
@@ -3010,6 +3115,7 @@ mod tests {
                 Some(generic),
                 choices,
                 policy,
+                &[],
             ) {
                 return None;
             }
