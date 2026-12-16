@@ -460,11 +460,13 @@ fn cast_printing(
     }
 }
 
-/// A departed spell's chosen form cannot be recovered from its printing.
-/// S1b retains the count starting with the first form that needs it.
-pub(crate) fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
-    let mut counts = [0u8; 2];
-    let casts = state
+/// Public printings since the start of this turn, newest first. Skip the
+/// cast being processed before filtering out concealed identities.
+pub(crate) fn cast_printings_this_turn(
+    state: &GameState,
+    skip_latest_cast: bool,
+) -> impl Iterator<Item = (PlayerId, &'static CardDef)> + '_ {
+    state
         .engine
         .event_history
         .iter()
@@ -474,11 +476,19 @@ pub(crate) fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bo
         .filter_map(|(at, event)| match event {
             CommittedEvent::SpellCast { spell, controller } => Some((at, *spell, *controller)),
             _ => None,
-        });
-    for (at, spell, controller) in casts.skip(usize::from(skip_latest_cast)) {
-        if cast_printing(state, at, spell, controller)
-            .is_some_and(|def| !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def))
-        {
+        })
+        .skip(usize::from(skip_latest_cast))
+        .filter_map(move |(at, spell, controller)| {
+            cast_printing(state, at, spell, controller).map(|def| (controller, def))
+        })
+}
+
+/// A departed spell's chosen form cannot be recovered from its printing.
+/// S1b retains the count starting with the first form that needs it.
+pub(crate) fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
+    let mut counts = [0u8; 2];
+    for (controller, def) in cast_printings_this_turn(state, skip_latest_cast) {
+        if !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
             let count = &mut counts[controller.index()];
             *count = count.saturating_add(1);
         }
