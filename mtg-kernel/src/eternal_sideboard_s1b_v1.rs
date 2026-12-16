@@ -790,18 +790,23 @@ fn in_game_or_outside(state: &GameState, name: &str) -> bool {
     })
 }
 
-/// Deafening Silence counts spells cast before it enters. Council and
-/// The Fantasticar can use history until the first noncreature spell
-/// cast from a creature card. Then keep counting for both players.
-fn needs_noncreature_count(state: &GameState, spell: ObjectId) -> bool {
-    if recorded_noncreature_counts(state).is_some() || in_game_or_outside(state, DEAFENING_SILENCE)
-    {
-        return true;
+/// In a game with Deafening Silence every noncreature cast is tracked,
+/// even before it enters. No count this turn therefore means zero.
+fn counts_before_noncreature_cast(state: &GameState, spell: ObjectId) -> Option<[u8; 2]> {
+    if let Some(counts) = recorded_noncreature_counts(state) {
+        return Some(counts);
     }
+    if in_game_or_outside(state, DEAFENING_SILENCE) {
+        return Some([0; 2]);
+    }
+    // Council and The Fantasticar need a stored count only once a
+    // creature card is cast as a noncreature spell. Recover the earlier
+    // ordinary casts for both seats, excluding the cast being processed.
     let def = &CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
-    crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
+    (crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
         && (in_game_or_outside(state, crate::eternal_e5a_v1::COUNCIL_OF_REEDS)
-            || in_game_or_outside(state, crate::eternal_e5a_v1::THE_FANTASTICAR))
+            || in_game_or_outside(state, crate::eternal_e5a_v1::THE_FANTASTICAR)))
+    .then(|| crate::eternal_e5a_v1::printed_noncreature_counts(state, true))
 }
 
 pub(crate) fn delayed_triggers(
@@ -829,11 +834,14 @@ pub(crate) fn delayed_triggers(
             .try_get(spell)
             .is_none_or(|live| live.zone != Zone::Stack)
             || crate::engine::stack_spell_has_type(state, item, CardType::Creature)
-            || !needs_noncreature_count(state, spell)
         {
             continue;
         }
-        let counts = crate::eternal_e5a_v1::noncreature_counts_including_cast(state, controller);
+        let Some(mut counts) = counts_before_noncreature_cast(state, spell) else {
+            continue;
+        };
+        let count = &mut counts[controller.index()];
+        *count = count.saturating_add(1);
         let now = turn_now(state);
         let s1b = s1b_state(state);
         s1b.cast_turn = Some(now);

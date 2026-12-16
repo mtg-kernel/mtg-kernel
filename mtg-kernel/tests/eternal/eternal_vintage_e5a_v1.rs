@@ -2247,6 +2247,76 @@ fn resolve_key(state: &mut GameState, actor: PlayerId) {
     assert_eq!(zone(state, key), Zone::Battlefield);
 }
 
+fn copy_ornament_with_metamorph(state: &mut GameState, actor: PlayerId) {
+    let donor = put(state, actor, "Bonder's Ornament", Zone::Battlefield);
+    let metamorph = put(state, actor, "Phyrexian Metamorph", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 3);
+    cast(state, metamorph, &[]);
+    assert!(
+        matches!(settle(state), Some(Decision::ChooseEffectTargets { legal_targets, .. })
+            if legal_targets.contains(&Target::Object(donor)))
+    );
+    act(state, Action::ChooseEffectTarget(Target::Object(donor)));
+    settled(state);
+    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+    assert_eq!(name_of(state, metamorph), "Bonder's Ornament");
+}
+
+#[test]
+fn silence_allows_a_first_noncreature_after_metamorph_copies_an_artifact_and_the_opponent_casts() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = first_main(actor);
+        put(&mut state, actor, "Deafening Silence", Zone::Battlefield);
+        copy_ornament_with_metamorph(&mut state, actor);
+        let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::R], 0);
+        act(&mut state, Action::Pass);
+        cast(&mut state, bolt, &[Target::Player(actor)]);
+        settled(&mut state);
+
+        let mut state = reload(&state);
+        let counts = state.eternal_v1.as_ref().unwrap().s1b.noncreature_casts;
+        assert_eq!(counts[opponent.index()], 1);
+        assert_eq!(counts[actor.index()], 0);
+        resolve_key(&mut state, actor);
+        let second = put(&mut state, actor, "Voltaic Key", Zone::Hand);
+        pool(&mut state, actor, &[], 1);
+        assert!(!castable(&mut state, second));
+    }
+}
+
+#[test]
+fn council_and_fantasticar_count_metamorph_as_cast_even_after_it_copies_an_artifact() {
+    for actor in [P0, P1] {
+        let mut state = first_main(actor);
+        put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
+        let car = put(&mut state, actor, "The Fantasticar", Zone::Battlefield);
+        copy_ornament_with_metamorph(&mut state, actor);
+        let mut state = reload(&state);
+        pass_until(&mut state, |state| state.step == Step::Main2);
+        assert_eq!(controls(&state, actor, "Council of Reeds"), 1);
+
+        // Exercise both ordinary history and the transition to a saved
+        // count after a noncreature Adventure.
+        for adventure in [false, true] {
+            let mut game = state.clone();
+            if adventure {
+                resolve_stomp(&mut game, actor);
+            } else {
+                resolve_key(&mut game, actor);
+            }
+            resolve_key(&mut game, actor);
+            resolve_key(&mut game, actor);
+            assert_eq!(zone(&game, car), Zone::Battlefield);
+            assert_eq!(controls(&game, actor, "Fantasticar Construct Token"), 0);
+            resolve_key(&mut game, actor);
+            assert_eq!(zone(&game, car), Zone::Graveyard);
+            assert_eq!(controls(&game, actor, "Fantasticar Construct Token"), 4);
+        }
+    }
+}
+
 #[test]
 fn fantasticar_counts_stomp_as_first_third_or_fourth_without_counting_the_giant() {
     for actor in [P0, P1] {

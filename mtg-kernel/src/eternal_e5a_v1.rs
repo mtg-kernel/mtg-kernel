@@ -430,23 +430,53 @@ pub(crate) fn is_colorless(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_color_mask(state, object) & WUBRG_MASK == 0
 }
 
-/// Ordinary casts are recoverable from history, including in older saves
-/// without a turn count. A departed spell's chosen form cannot be recovered
-/// from its printing. Start retaining the count as soon as those disagree.
-fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
+/// Metamorph can be an artifact copy by the time we count its cast. Read
+/// the public printing attached to that cast, even if the object has since
+/// changed zones or been cast again. A face-down spell is a creature.
+fn cast_printing(
+    state: &GameState,
+    at: usize,
+    spell: ObjectId,
+    controller: PlayerId,
+) -> Option<&'static CardDef> {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+        at.checked_sub(1).and_then(|prev| history.get(prev))
+    else {
+        // Legacy histories predate the adjacent cast identity.
+        return definition(state, spell);
+    };
+    if receipt.spell != spell
+        || receipt.controller != controller
+        || usize::try_from(receipt.spell_cast_history_index) != Ok(at)
+    {
+        return None;
+    }
+    match receipt.public_identity {
+        crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => {
+            CARD_DEFS.get(usize::from(card_def))
+        }
+        crate::cast_identity_v1::PublicIdentityV1::Concealed { .. } => None,
+    }
+}
+
+/// A departed spell's chosen form cannot be recovered from its printing.
+/// S1b retains the count starting with the first form that needs it.
+pub(crate) fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
     let mut counts = [0u8; 2];
     let casts = state
         .engine
         .event_history
         .iter()
+        .enumerate()
         .rev()
-        .take_while(|event| !matches!(event, CommittedEvent::UpkeepBegan { .. }))
-        .filter_map(|event| match event {
-            CommittedEvent::SpellCast { spell, controller } => Some((*spell, *controller)),
+        .take_while(|(_, event)| !matches!(event, CommittedEvent::UpkeepBegan { .. }))
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::SpellCast { spell, controller } => Some((at, *spell, *controller)),
             _ => None,
         });
-    for (spell, controller) in casts.skip(usize::from(skip_latest_cast)) {
-        if definition(state, spell)
+    for (at, spell, controller) in casts.skip(usize::from(skip_latest_cast)) {
+        if cast_printing(state, at, spell, controller)
             .is_some_and(|def| !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def))
         {
             let count = &mut counts[controller.index()];
@@ -461,15 +491,12 @@ fn noncreature_spells_cast_this_turn(state: &GameState, player: PlayerId) -> u8 
         .unwrap_or_else(|| printed_noncreature_counts(state, false))[player.index()]
 }
 
-/// Each cast captures its triggers before the next cast. The current
-/// SpellCast is already in history, but S1b records the count only after
-/// matching printed triggers. Use the same total for both operations.
-pub(crate) fn noncreature_counts_including_cast(state: &GameState, caster: PlayerId) -> [u8; 2] {
-    let mut counts = crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
-        .unwrap_or_else(|| printed_noncreature_counts(state, true));
-    let count = &mut counts[caster.index()];
-    *count = count.saturating_add(1);
-    counts
+/// The current SpellCast is already in history, but S1b records it after
+/// matching printed triggers. Count only the three earlier spells here.
+fn is_fourth_noncreature_cast(state: &GameState, caster: PlayerId) -> bool {
+    crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
+        .unwrap_or_else(|| printed_noncreature_counts(state, true))[caster.index()]
+        == 3
 }
 
 // ---- Programs named by the card database -------------------------------------------

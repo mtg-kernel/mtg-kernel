@@ -313,7 +313,7 @@ pub(crate) fn trigger_matches(
             };
             caster == controller
                 && !crate::trigger::selected_spell_types(state, spell).contains(&CardType::Creature)
-                && super::noncreature_counts_including_cast(state, caster)[caster.index()] == 4
+                && super::is_fourth_noncreature_cast(state, caster)
         }
     }
 }
