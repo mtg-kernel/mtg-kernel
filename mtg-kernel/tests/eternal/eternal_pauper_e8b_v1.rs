@@ -1342,6 +1342,33 @@ fn eye_and_temple_each_require_a_colorless_eldrazi_after_painter_and_lattice() {
 }
 
 #[test]
+fn eye_and_temple_recognize_a_colorless_changeling_as_an_eldrazi() {
+    for caster in [P0, P1] {
+        for land in ["Eldrazi Temple", "Eye of Ugin"] {
+            let mut state = discount_game(caster);
+            let source = put(&mut state, caster, land, Zone::Battlefield);
+            // Both creatures cost {5}. Only the Percher has every creature type.
+            let percher = put(&mut state, caster, "Rooftop Percher", Zone::Hand);
+            let other = put(&mut state, caster, "Argentum Masticore", Zone::Hand);
+            pool(&mut state, caster, &[], 2);
+            assert!(!castable(&mut state, percher));
+            pool(&mut state, caster, &[], 1);
+            assert!(!castable(&mut state, other));
+            let mut full = state.clone();
+            pool(&mut full, caster, &[], 2);
+            assert!(castable(&mut full, other));
+
+            cast(&mut state, percher, &[]);
+            check_paid_spell(&mut state, percher, &[]);
+            assert_eq!(state.objects.get(source).tapped, land == "Eldrazi Temple");
+            assert!(state.players[caster.index()]
+                .restricted_mana_pool
+                .is_empty());
+        }
+    }
+}
+
+#[test]
 fn herald_uses_the_color_and_mana_value_of_the_selected_golem() {
     for caster in [P0, P1] {
         let mut state = painter_and_lattice(caster, false);
