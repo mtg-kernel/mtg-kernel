@@ -1163,6 +1163,38 @@ fn familiars_discount_only_the_cast_half_of_fire_and_ice_across_reload() {
 }
 
 #[test]
+fn overloaded_damn_stays_black_under_thornscape_familiar_or_gloom() {
+    for caster in [P0, P1] {
+        // Keep the discount and tax independent. Neither applies to a black spell.
+        for (owner, modifier) in [
+            (caster, "Thornscape Familiar"),
+            (caster.opponent(), "Gloom"),
+        ] {
+            let mut state = discount_game(caster);
+            put(&mut state, owner, modifier, Zone::Battlefield);
+            let victim = put(
+                &mut state,
+                caster.opponent(),
+                "Gurmag Angler",
+                Zone::Battlefield,
+            );
+            let damn = put(&mut state, caster, "Damn", Zone::Hand);
+            pool(&mut state, caster, &[ManaColor::W, ManaColor::W], 1);
+            assert!(!castable(&mut state, damn), "{caster:?} {modifier}");
+            pool(&mut state, caster, &[], 1);
+            // With no black mana, only the untargeted overload is payable.
+            cast(&mut state, damn, &[]);
+            check_paid_spell(&mut state, damn, &[ManaColor::B]);
+            assert!(state.stack.last().unwrap().targets.is_empty());
+            assert_eq!(engine::object_mana_value(&state, damn), 2);
+            settled(&mut state);
+            assert_eq!(zone(&state, victim), Zone::Graveyard);
+            assert_eq!(zone(&state, damn), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
 fn anarchomancer_discounts_the_green_knight_but_not_its_black_adventure() {
     for caster in [P0, P1] {
         let mut state = discount_game(caster);

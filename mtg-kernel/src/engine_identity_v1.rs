@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 37 prices the chosen spell using its effective colors for reductions
-/// and colorless Eldrazi mana, including Painter and Lattice (#1304).
+/// 37 uses the chosen spell's effective colors for reductions, taxes and
+/// colorless Eldrazi mana. Overload keeps the printed spell colors when
+/// quoted and on the stack, subject to Painter and Lattice (#1304).
 ///
 /// 36 ties Cavern of Souls protection to the selected creature spell and
 /// the restricted mana spent on it, including floated mana (#1302).

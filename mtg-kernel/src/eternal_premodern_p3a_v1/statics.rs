@@ -147,13 +147,10 @@ pub(crate) fn form_colors(
             || crate::card_def::mana_colors_mask(definition.colors),
             |profile| profile.color_mask,
         )
-    } else if method == CastMethodV4::Omen {
-        definition.omen_spell_form().map_or_else(
-            || crate::card_def::mana_colors_mask(definition.colors),
-            |(cost, _)| cost_colors(cost),
-        )
-    } else if crate::eternal_premodern_p1a_v1::statics::split_card(definition.name) {
-        cost_colors(definition.cost)
+    } else if method == CastMethodV4::Omen
+        || crate::eternal_premodern_p1a_v1::statics::split_card(definition.name)
+    {
+        split_or_omen_colors(definition, method == CastMethodV4::Omen)
     } else {
         crate::card_def::mana_colors_mask(definition.colors)
     };
@@ -164,6 +161,22 @@ pub(crate) fn form_colors(
         own
     };
     own | crate::eternal_legacy_e9a_v1::statics::painter_mask(state)
+}
+
+/// Intrinsic colors for the quote and the spell on the stack. Overload
+/// shares the second-form machinery but keeps the printed mana cost
+/// (118.9c). Damn stays black even when cast for {2}{W}{W}.
+pub(crate) fn split_or_omen_colors(definition: &CardDef, second: bool) -> u8 {
+    if crate::eternal_sideboard_s1d_v1::statics::is_overload(definition.name) {
+        crate::card_def::mana_colors_mask(definition.colors)
+    } else if second {
+        definition.omen_spell_form().map_or_else(
+            || crate::card_def::mana_colors_mask(definition.colors),
+            |(cost, _)| cost_colors(cost),
+        )
+    } else {
+        cost_colors(definition.cost)
+    }
 }
 
 /// The colors of `cost`'s mana symbols (202.2), as a mask.
