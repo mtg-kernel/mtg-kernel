@@ -318,6 +318,41 @@ pub(crate) fn cast_prohibited(
     if types.contains(CardType::Creature) || crate::eternal_cube_c9c_v1::is_grist_card(def.name) {
         return false;
     }
+    let Some((base, x_count)) = spell_mana_value_parts(def, method, mode) else {
+        return true;
+    };
+    let mana_value = base + usize::from(x) * usize::from(x_count);
+    crate::eternal_sideboard_s1b_v1::noncreature_cast_prohibited(
+        state,
+        player,
+        mana_value,
+        x_count != 0,
+    ) || (!active_controlled_by(state, LAVINIA, player.opponent()).is_empty()
+        && mana_value > lands_controlled_by(state, player))
+}
+
+/// Mana value before substituting X, and the number of X symbols in the
+/// chosen spell's mana cost. Cost reductions and prohibitions both need
+/// these characteristics before the stack item is finalized.
+pub(crate) fn spell_mana_value_parts(
+    def: &crate::card_def::CardDef,
+    method: CastMethodV4,
+    _mode: u8,
+) -> Option<(usize, u8)> {
+    if method == CastMethodV4::Alternative {
+        if def
+            .alt_cost
+            .is_some_and(|alt| alt.condition == crate::card_def::AltCostCondition::DisguiseFromHand)
+        {
+            return Some((0, 0));
+        }
+        if let Some(value) =
+            crate::eternal_pauper_pf2c_v1::prototype_stack_mana_value(def, Some(method))
+                .or_else(|| crate::eternal_cube_c8a_v1::back_face_mana_value(def.name))
+        {
+            return Some((usize::from(value), 0));
+        }
+    }
     // Overload uses the second-form machinery, but its printed mana cost
     // stays unchanged. Genuine split halves and Omen/Adventure use their own.
     let (base, x_count) = if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
@@ -325,9 +360,7 @@ pub(crate) fn cast_prohibited(
     } else if let Some(value) = crate::standard_cards_v1::room_cast_mana_value(def, method) {
         (usize::from(value), 0)
     } else if method == CastMethodV4::Omen {
-        let Some((cost, _)) = def.omen_spell_form() else {
-            return true;
-        };
+        let (cost, _) = def.omen_spell_form()?;
         (usize::from(cost.generic) + cost.pips.len(), cost.x_count)
     } else if crate::eternal_premodern_p1a_v1::statics::split_card(def.name) {
         (
@@ -338,16 +371,9 @@ pub(crate) fn cast_prohibited(
         (usize::from(def.mana_value), def.cost.x_count)
     };
     #[cfg(feature = "popular-202612-fixtures")]
-    let base = crate::popular_w04_v1::split_cost(def, mode)
+    let base = crate::popular_w04_v1::split_cost(def, _mode)
         .map_or(base, |cost| usize::from(cost.generic) + cost.pips.len());
-    let mana_value = base + usize::from(x) * usize::from(x_count);
-    crate::eternal_sideboard_s1b_v1::noncreature_cast_prohibited(
-        state,
-        player,
-        mana_value,
-        x_count != 0,
-    ) || (!active_controlled_by(state, LAVINIA, player.opponent()).is_empty()
-        && mana_value > lands_controlled_by(state, player))
+    Some((base, x_count))
 }
 
 /// Lavinia, Azorius Renegade: records that `spell` was cast with no mana

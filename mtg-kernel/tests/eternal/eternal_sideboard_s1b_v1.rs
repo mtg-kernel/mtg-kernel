@@ -2029,6 +2029,30 @@ fn meddling_mage_checks_ice_by_name_through_breach() {
 }
 
 #[test]
+fn ice_through_breach_gets_only_the_blue_discount_and_skips_chill() {
+    for actor in [P0, P1] {
+        for (name, discounted) in [("Thornscape Familiar", false), ("Sunscape Familiar", true)] {
+            let mut state = restricted_main(actor, "Chill");
+            let familiar = put(&mut state, actor, name, Zone::Battlefield);
+            let spell = breach_spell(&mut state, actor, "Fire // Ice");
+            pool(&mut state, actor, &[ManaColor::U], 0);
+            if !discounted {
+                check_breach_refused(&mut state, spell);
+                pool(&mut state, actor, &[], 1);
+            }
+            cast_only_breach_form(
+                &mut state,
+                spell,
+                &[Target::Object(familiar)],
+                CastMethodV4::Omen,
+            );
+            assert!(state.objects.get(familiar).tapped);
+            assert_eq!(zone(&state, spell), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
 fn meddling_mage_checks_roost_seek_by_name_through_breach() {
     for actor in [P0, P1] {
         let wildling = "Sagu Wildling";

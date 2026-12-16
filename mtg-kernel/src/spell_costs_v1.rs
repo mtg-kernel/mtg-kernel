@@ -922,10 +922,7 @@ fn selected_spell_mana_costs_with_escape(
         // Splice onto Arcane packs (Rituals, Through the Breaches) in `x`.
         replicate,
         splice,
-        // Painter's Servant colors every spell (eternal wave E9a).
-        colorless_eldrazi: definition.colors.is_empty()
-            && definition.subtypes.contains(&card_def::Subtype::Eldrazi)
-            && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0,
+        colorless_eldrazi: false,
         teamwork: None,
         no_mana: cfg!(feature = "eternal-fixtures")
             && crate::eternal_legacy_e8a_v1::statics::no_mana_spell(definition.name),
@@ -1032,24 +1029,8 @@ fn selected_spell_mana_costs_with_escape(
     }
     selected.spell_subtypes.sort_unstable();
     selected.spell_subtypes.dedup();
-    // Goblin Anarchomancer and the Familiars: spells of their colors cost
-    // {1} less, whichever cost is paid.
     #[cfg(feature = "eternal-fixtures")]
     {
-        let color_method = if escape_second_form {
-            CastMethodV4::Omen
-        } else {
-            method
-        };
-        selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
-            crate::eternal_pauper_e8b_v1::spell_cost_reduction(
-                state,
-                definition,
-                color_method,
-                player,
-                mode,
-            ),
-        );
         #[cfg(feature = "popular-202612-fixtures")]
         {
             selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
@@ -1319,15 +1300,39 @@ fn selected_spell_mana_costs_for_source_grant_v1(
         selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
             crate::eternal_cards_v1::outside_hand_cast_reduction(state, source, player),
         );
-        // Anointed Peacekeeper: spells with the chosen name cost {2} more.
-        // Disruptor Flute: spells with the chosen name cost {3} more. Chill:
-        // red spells, by the cast form's color, cost {2} more. Gloom: white
-        // spells cost {3} more.
-        let tax_method = if selected.escape_second_form {
+        // Quote the same form for reductions, taxes and restricted mana.
+        // Breach pays its escape cost even when casting the second form.
+        let form = if selected.escape_second_form {
             CastMethodV4::Omen
         } else {
             method
         };
+        let colors =
+            crate::eternal_premodern_p3a_v1::statics::form_colors(state, definition, form, mode);
+        selected.colorless_eldrazi = colors == 0
+            && selected
+                .spell_subtypes
+                .contains(&card_def::Subtype::Eldrazi.stable_id());
+        let colorless_base_value = if colors == 0 {
+            let (base, _) = crate::eternal_sideboard_s1a_v1::statics::spell_mana_value_parts(
+                definition, form, mode,
+            )?;
+            Some(base)
+        } else {
+            None
+        };
+        selected.own_generic_reduction = selected
+            .own_generic_reduction
+            .saturating_add(crate::eternal_pauper_e8b_v1::spell_cost_reduction(
+                state, player, colors,
+            ))
+            .saturating_add(crate::eternal_legacy_e5b_v1::spell_cost_reduction(
+                state,
+                definition,
+                player,
+                selected.colorless_eldrazi,
+                colorless_base_value,
+            ));
         selected.own_generic_increase =
             crate::eternal_vintage_v1::spell_tax(state, definition.object_name, player)
                 .saturating_add(crate::eternal_sideboard_s1a_v1::statics::flute_spell_tax(
@@ -1335,11 +1340,11 @@ fn selected_spell_mana_costs_for_source_grant_v1(
                     definition.object_name,
                 ))
                 .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
-                    state, definition, tax_method, mode,
+                    state, colors,
                 ))
-                .saturating_add(crate::eternal_premodern_p3b_v1::statics::gloom_spell_tax(
-                    state, definition, tax_method, mode,
-                ))
+                .saturating_add(
+                    crate::eternal_premodern_p3b_v1::statics::gloom_matching_tax(state, colors),
+                )
                 // Kaervek's Torch: spells that target it cost {2} more
                 // (Pauper field wave Pf1c).
                 .saturating_add(crate::eternal_pauper_pf1c_v1::torch_target_tax(
@@ -1369,10 +1374,6 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             selected.components(RETRACE_COST);
             selected.retrace = true;
         }
-        // Eye of Ugin, It That Heralds the End, Leyline Binding's domain.
-        selected.own_generic_reduction = selected.own_generic_reduction.saturating_add(
-            crate::eternal_legacy_e5b_v1::spell_cost_reduction(state, definition, player),
-        );
     }
     if granted {
         selected.component_groups.insert(0, &[]);
