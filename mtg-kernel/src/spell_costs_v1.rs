@@ -869,6 +869,7 @@ fn selected_spell_mana_costs_with_escape(
         && mode == 1
         && super::escape_supports_second_form_v1(definition);
     let second_form_spell = method == CastMethodV4::Omen || escape_second_form;
+    let back = crate::eternal_cards_v1::e3::spell_back_face(definition, method);
     let grist_cda = cfg!(feature = "eternal-fixtures")
         && crate::eternal_cube_c9c_v1::is_grist_card(definition.name)
         && !second_form_spell
@@ -899,8 +900,8 @@ fn selected_spell_mana_costs_with_escape(
                 && definition
                     .alt_cost
                     .is_some_and(|a| a.condition == card_def::AltCostCondition::DisguiseFromHand)),
-        spell_subtypes: definition
-            .subtypes
+        spell_subtypes: back
+            .map_or(definition.subtypes, |face| face.subtypes)
             .iter()
             .map(|subtype| subtype.stable_id())
             .collect(),
@@ -909,7 +910,7 @@ fn selected_spell_mana_costs_with_escape(
         types: if grist_cda {
             &[CardType::Planeswalker, CardType::Creature]
         } else {
-            definition.types
+            back.map_or(definition.types, |face| face.types)
         },
         own_generic_reduction: 0,
         own_generic_increase: 0,

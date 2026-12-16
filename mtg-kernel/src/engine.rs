@@ -36306,6 +36306,10 @@ fn effective_subtype_ids_inner(
         .map(|(_, timestamp)| *timestamp)
         .or_else(|| override_effect.map(|(_, timestamp)| timestamp));
     let mut subtype_ids = upgrade.map(|(types, _)| types).unwrap_or_else(|| {
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(back) = crate::eternal_cards_v1::e3::stack_spell_back_face(state, id, object) {
+            return back.subtypes.iter().map(|ty| ty.stable_id()).collect();
+        }
         if crate::standard_cards_v1::kaito_is_creature(state, id)
             && override_effect
                 .is_none_or(|(_, timestamp)| object.v4.layer_timestamp.unwrap_or(0) > timestamp)

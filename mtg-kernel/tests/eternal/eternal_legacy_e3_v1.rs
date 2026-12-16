@@ -616,6 +616,182 @@ fn cavern_of_souls_colored_mana_pays_only_for_its_chosen_type() {
     assert_eq!(mana(&state, P0, ManaColor::C), 1, "{{T}}: Add {{C}}");
 }
 
+fn choose_she_hulk(state: &mut GameState) {
+    use engine::CastMode::{Alternative, Normal};
+    assert!(
+        matches!(next(state), Decision::ChooseCastMode { options, .. }
+        if options == [Normal, Alternative])
+    );
+    act(state, Action::ChooseCastMode(Alternative));
+    priority(state);
+}
+
+fn check_paid_creature(state: &mut GameState, land: ObjectId, spell: ObjectId, destination: Zone) {
+    assert!(state.objects.get(land).tapped);
+    let seat = &state.players[state.active_player.index()];
+    assert_eq!(seat.mana_pool, [0; 6]);
+    assert!(seat.restricted_mana_pool.is_empty());
+    check_counterspell(state, spell, destination);
+}
+
+#[test]
+fn jennifer_and_she_hulk_use_only_the_chosen_faces_creature_types_for_mana_and_protection() {
+    for caster in [P0, P1] {
+        for (name, destination) in [
+            ("Cavern of Souls", Zone::Battlefield),
+            ("Secluded Courtyard", Zone::Graveyard),
+        ] {
+            for chosen in [Subtype::Human, Subtype::Gamma, Subtype::Hero] {
+                let mut state = first_main(caster);
+                let spell = put(&mut state, caster, "Jennifer Walters", Zone::Hand);
+                let land = play_land_naming(&mut state, name, chosen);
+                let start = state.engine.event_history.len();
+                for float in [false, true] {
+                    let mut front = state.clone();
+                    pool(&mut front, caster, &[], 1);
+                    if float {
+                        act(
+                            &mut front,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::W),
+                        );
+                    }
+                    assert_eq!(castable(&mut front, spell), chosen != Subtype::Gamma);
+                    if chosen != Subtype::Gamma {
+                        cast(&mut front, spell, &[]);
+                        priority(&mut front);
+                        assert!(engine::has_effective_subtype(&front, spell, Subtype::Human));
+                        assert!(!engine::has_effective_subtype(
+                            &front,
+                            spell,
+                            Subtype::Gamma
+                        ));
+                        check_paid_creature(&mut front, land, spell, destination);
+                    }
+
+                    // Only the land can supply the green pip. Human therefore
+                    // leaves Jennifer as the sole affordable form.
+                    let mut back = state.clone();
+                    pool(&mut back, caster, &[ManaColor::W, ManaColor::W], 3);
+                    if float {
+                        act(
+                            &mut back,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::G),
+                        );
+                    }
+                    cast(&mut back, spell, &[]);
+                    if chosen == Subtype::Human {
+                        priority(&mut back);
+                        assert_eq!(engine::object_mana_value(&back, spell), 2);
+                        assert!(engine::has_effective_subtype(&back, spell, Subtype::Human));
+                        continue;
+                    }
+                    choose_she_hulk(&mut back);
+                    if !float {
+                        assert_eq!(tap_color(&back, start, land), ManaColor::G);
+                    }
+                    let saved = serde_json::to_vec(&back).unwrap();
+                    let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+                    assert_eq!(back.state_hash(), restored.state_hash());
+                    for game in [&mut back, &mut restored] {
+                        assert_eq!(engine::object_mana_value(game, spell), 6);
+                        assert!(engine::has_effective_subtype(game, spell, Subtype::Gamma));
+                        assert!(engine::has_effective_subtype(game, spell, Subtype::Hero));
+                        assert!(!engine::has_effective_subtype(game, spell, Subtype::Human));
+                        assert!(!engine::has_effective_subtype(
+                            game,
+                            spell,
+                            Subtype::Advisor
+                        ));
+                        check_paid_creature(game, land, spell, destination);
+                        if destination == Zone::Battlefield {
+                            assert_eq!(game.objects.get(spell).v4.face_index, 1);
+                        }
+                    }
+                    assert_eq!(back.state_hash(), restored.state_hash());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn human_lands_can_pay_colorless_for_she_hulk_without_protection() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            let mut state = first_main(caster);
+            let spell = put(&mut state, caster, "Jennifer Walters", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Human);
+            pool(
+                &mut state,
+                caster,
+                &[ManaColor::G, ManaColor::W, ManaColor::W],
+                2,
+            );
+            let start = state.engine.event_history.len();
+            cast(&mut state, spell, &[]);
+            choose_she_hulk(&mut state);
+            assert_eq!(tap_color(&state, start, land), ManaColor::C);
+            check_paid_creature(&mut state, land, spell, Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn disturb_pays_for_a_spirit_cleric_while_lunarch_veteran_needs_a_human_or_cleric() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            for chosen in [Subtype::Human, Subtype::Spirit, Subtype::Cleric] {
+                let mut state = first_main(caster);
+                let veteran = put(&mut state, caster, "Lunarch Veteran", Zone::Hand);
+                let phantom = put(&mut state, caster, "Lunarch Veteran", Zone::Graveyard);
+                let land = play_land_naming(&mut state, name, chosen);
+                for float in [false, true] {
+                    let mut game = state.clone();
+                    if float {
+                        act(
+                            &mut game,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::W),
+                        );
+                    }
+                    assert_eq!(castable(&mut game, veteran), chosen != Subtype::Spirit);
+                    pool(&mut game, caster, &[], 1);
+                    assert_eq!(castable(&mut game, phantom), chosen != Subtype::Human);
+                    if chosen == Subtype::Human {
+                        continue;
+                    }
+                    cast(&mut game, phantom, &[]);
+                    priority(&mut game);
+                    assert!(engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Spirit
+                    ));
+                    assert!(engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Cleric
+                    ));
+                    assert!(!engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Human
+                    ));
+                    // Disturb exiles the spell if Counterspell succeeds.
+                    let destination = if name == "Cavern of Souls" {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Exile
+                    };
+                    check_paid_creature(&mut game, land, phantom, destination);
+                    if destination == Zone::Battlefield {
+                        assert_eq!(game.objects.get(phantom).v4.face_index, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn cavern_naming_giant_protects_the_creature_but_stomp_can_be_countered() {
     for caster in [P0, P1] {

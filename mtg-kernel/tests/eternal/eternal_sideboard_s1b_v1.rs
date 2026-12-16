@@ -2786,6 +2786,67 @@ fn show_and_tell_noncast_metamorph_copies_only_preexisting_mind_stone() {
 }
 
 #[test]
+fn copied_cavern_keeps_the_choosers_back_face_menu_and_gamma_answer_across_reload() {
+    use mtg_kernel::card_def::Subtype;
+
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        state.public_shroud_v1 = true;
+        let donor = put(&mut state, actor, "Cavern of Souls", Zone::Battlefield);
+        settle_first(&mut state);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        activate(&mut state, coating, 0, &[Target::Object(donor)]);
+        settled(&mut state);
+        put(&mut state, actor, "Jennifer Walters", Zone::Hand);
+        put(&mut state, actor.opponent(), "Lunarch Veteran", Zone::Hand);
+        // The opponent owns Metamorph. The player reanimating it chooses
+        // from their own types, with Hero shared by both castable faces.
+        let metamorph = reanimate_copy(&mut state, actor);
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        assert!(matches!(next(&mut state),
+            Decision::ChooseEffectOption { player, source, option_count: 4, .. }
+                if player == actor && source == metamorph));
+        let options = [
+            Subtype::Hero,
+            Subtype::Human,
+            Subtype::Advisor,
+            Subtype::Gamma,
+        ]
+        .map(|ty| serde_json::json!({"CreatureType": ty.stable_id()}));
+        assert_eq!(
+            shroud_copy_menu(&state, actor)["options"],
+            serde_json::json!(options)
+        );
+        assert!(shroud_copy_menu(&state, actor.opponent())
+            .get("options")
+            .is_none());
+
+        let saved = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectOption(3));
+            settled(game);
+            let copy = game.objects.get(metamorph);
+            assert_eq!(copy.zone, Zone::Battlefield);
+            assert_eq!(copy.card_def, id("Cavern of Souls"));
+            let e3 = game.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+            assert!(e3
+                .cavern_types
+                .iter()
+                .any(|(host, ty)| host.object == metamorph
+                    && host.zone_change_count == copy.zone_change_count
+                    && *ty == Subtype::Gamma));
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
 fn copied_entry_requirements_are_answered_before_reanimate_moves_the_card() {
     for actor in [P0, P1] {
         for (name, step) in [
