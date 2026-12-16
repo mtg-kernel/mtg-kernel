@@ -272,16 +272,16 @@ pub(crate) fn islands_controlled_by(state: &GameState, player: PlayerId) -> u8 {
     u8::try_from(count).unwrap_or(u8::MAX)
 }
 
-/// Shared quote and payment restriction for Lavinia, Meddling Mage and
-/// Abeyance. Lavinia checks the selected form and announced X. Alternative
-/// costs and additional payments do not change mana value.
+/// Shared quote and payment restrictions. Lavinia, Deafening Silence and
+/// Gaddock Teeg see the selected spell. Alternative costs and additional
+/// payments do not change its mana value.
 pub(crate) fn cast_prohibited(
     state: &GameState,
     player: PlayerId,
     card: ObjectId,
     method: CastMethodV4,
     x: u16,
-    _mode: u8,
+    mode: u8,
 ) -> bool {
     let Some(def) = state
         .objects
@@ -301,13 +301,20 @@ pub(crate) fn cast_prohibited(
     if crate::eternal_premodern_p3d_v1::abeyance_prohibits_cast(state, player, def, method) {
         return true;
     }
-    if active_controlled_by(state, LAVINIA, player.opponent()).is_empty() {
-        return false;
-    }
+    // Breach quotes the second form as Escape before the finalized cast
+    // records it as Omen. The alternative payment does not change its type.
+    let method = if method == CastMethodV4::Escape
+        && mode == 1
+        && crate::engine::escape_supports_second_form_v1(def)
+    {
+        CastMethodV4::Omen
+    } else {
+        method
+    };
     let Ok(types) = crate::source_type_hexproof_v1::spell_types(def, method) else {
         return true;
     };
-    if types.contains(CardType::Creature) {
+    if types.contains(CardType::Creature) || crate::eternal_cube_c9c_v1::is_grist_card(def.name) {
         return false;
     }
     // Overload uses the second-form machinery, but its printed mana cost
@@ -330,10 +337,16 @@ pub(crate) fn cast_prohibited(
         (usize::from(def.mana_value), def.cost.x_count)
     };
     #[cfg(feature = "popular-202612-fixtures")]
-    let base = crate::popular_w04_v1::split_cost(def, _mode)
+    let base = crate::popular_w04_v1::split_cost(def, mode)
         .map_or(base, |cost| usize::from(cost.generic) + cost.pips.len());
     let mana_value = base + usize::from(x) * usize::from(x_count);
-    mana_value > lands_controlled_by(state, player)
+    crate::eternal_sideboard_s1b_v1::noncreature_cast_prohibited(
+        state,
+        player,
+        mana_value,
+        x_count != 0,
+    ) || (!active_controlled_by(state, LAVINIA, player.opponent()).is_empty()
+        && mana_value > lands_controlled_by(state, player))
 }
 
 /// Lavinia, Azorius Renegade: records that `spell` was cast with no mana
