@@ -2118,6 +2118,170 @@ fn council_of_reeds_copies_itself_after_a_noncreature_spell_and_ignores_the_lege
     assert!(engine::object_has_type(&state, copy, CardType::Creature));
 }
 
+fn first_main(actor: PlayerId) -> GameState {
+    let mut state = islands();
+    state.active_player = actor;
+    state.priority_player = actor;
+    state
+}
+
+fn reload(state: &GameState) -> GameState {
+    let restored: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(state.state_hash(), restored.state_hash());
+    restored
+}
+
+fn resolve_stomp(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let giant = put(state, actor, "Bonecrusher Giant", Zone::Hand);
+    pool(state, actor, &[ManaColor::R], 1);
+    cast(state, giant, &[Target::Player(actor.opponent())]);
+    settle_first(state);
+    assert_eq!(zone(state, giant), Zone::Exile);
+    assert!(state.objects.get(giant).v4.on_adventure);
+    giant
+}
+
+#[test]
+fn council_counts_stomp_before_entry_even_after_the_giant_is_cast_again() {
+    for actor in [P0, P1] {
+        let mut state = first_main(actor);
+        let council = put(&mut state, actor, "Council of Reeds", Zone::Hand);
+        let giant = resolve_stomp(&mut state, actor);
+        let mut state = reload(&state);
+        pool(&mut state, actor, &[ManaColor::R], 2);
+        cast(&mut state, giant, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, giant), Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, council, &[]);
+        settled(&mut state);
+        pass_until(&mut state, |state| state.step == Step::Main2);
+        assert_eq!(controls(&state, actor, "Council of Reeds"), 2);
+        to_main(&mut state, actor);
+        pass_until(&mut state, |state| state.step == Step::Main2);
+        assert_eq!(controls(&state, actor, "Council of Reeds"), 2);
+    }
+}
+
+#[test]
+fn council_counts_each_player_separately_across_an_opponents_stomp() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        for earlier_key in [false, true] {
+            let mut state = first_main(actor);
+            for player in [actor, opponent] {
+                put(&mut state, player, "Council of Reeds", Zone::Battlefield);
+            }
+            if earlier_key {
+                resolve_key(&mut state, actor);
+            }
+            act(&mut state, Action::Pass);
+            resolve_stomp(&mut state, opponent);
+            pass_until(&mut state, |state| state.step == Step::Main2);
+            assert_eq!(
+                controls(&state, actor, "Council of Reeds"),
+                1 + usize::from(earlier_key)
+            );
+            to_main(&mut state, opponent);
+            pass_until(&mut state, |state| state.step == Step::Main2);
+            assert_eq!(controls(&state, opponent, "Council of Reeds"), 1);
+        }
+    }
+}
+
+#[test]
+fn stomp_records_a_count_only_when_a_card_can_use_it() {
+    let mut ordinary = islands();
+    let mut outside = ordinary.clone();
+    mtg_kernel::eternal_outside_game_v1::set_outside_the_game(
+        &mut outside,
+        [vec![], vec![id("Council of Reeds")]],
+    );
+    resolve_stomp(&mut ordinary, P0);
+    resolve_stomp(&mut outside, P0);
+    assert!(ordinary
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.s1b.cast_turn.is_none()));
+    assert_eq!(
+        outside.eternal_v1.as_ref().unwrap().s1b.noncreature_casts,
+        [1, 0]
+    );
+}
+
+#[test]
+fn council_counts_an_omen_shuffled_away_and_a_bestowed_creature_card() {
+    for actor in [P0, P1] {
+        let mut state = first_main(actor);
+        let council = put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
+        let mut omen = state.clone();
+        let wildling = put(&mut omen, actor, "Sagu Wildling", Zone::Hand);
+        pool(&mut omen, actor, &[ManaColor::G], 0);
+        cast(&mut omen, wildling, &[]);
+        settle_first(&mut omen);
+        assert_eq!(zone(&omen, wildling), Zone::Library);
+
+        let hydra = put(&mut state, actor, "Nyxborn Hydra", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        cast(&mut state, hydra, &[]);
+        act(&mut state, Action::ChooseSpellMode(1));
+        choose_target(&mut state, Target::Object(council));
+        act(&mut state, Action::ChooseEffectOption(2));
+        settled(&mut state);
+        assert_eq!(
+            state.objects.get(hydra).v4.attached_to.unwrap().object,
+            council
+        );
+        for game in [&mut state, &mut omen] {
+            pass_until(game, |state| state.step == Step::Main2);
+            assert_eq!(controls(game, actor, "Council of Reeds"), 2);
+        }
+    }
+}
+
+fn resolve_key(state: &mut GameState, actor: PlayerId) {
+    let key = put(state, actor, "Voltaic Key", Zone::Hand);
+    pool(state, actor, &[], 1);
+    cast(state, key, &[]);
+    settle_first(state);
+    assert_eq!(zone(state, key), Zone::Battlefield);
+}
+
+#[test]
+fn fantasticar_counts_stomp_as_first_third_or_fourth_without_counting_the_giant() {
+    for actor in [P0, P1] {
+        for keys_before in [0, 2, 3] {
+            let mut state = first_main(actor);
+            let car = put(&mut state, actor, "The Fantasticar", Zone::Battlefield);
+            for _ in 0..keys_before {
+                resolve_key(&mut state, actor);
+            }
+            // Ordinary casts have the same saved shape as older games
+            // without Deafening Silence. Recover these from cast history.
+            assert!(state
+                .eternal_v1
+                .as_ref()
+                .is_none_or(|e| e.s1b.cast_turn.is_none()));
+            let mut state = reload(&state);
+            let giant = resolve_stomp(&mut state, actor);
+            let mut state = reload(&state);
+            if keys_before < 3 {
+                pool(&mut state, actor, &[ManaColor::R], 2);
+                cast(&mut state, giant, &[]);
+                settled(&mut state);
+                assert_eq!(zone(&state, giant), Zone::Battlefield);
+                for _ in keys_before..3 {
+                    assert_eq!(zone(&state, car), Zone::Battlefield);
+                    assert_eq!(controls(&state, actor, "Fantasticar Construct Token"), 0);
+                    resolve_key(&mut state, actor);
+                }
+            }
+            assert_eq!(zone(&state, car), Zone::Graveyard);
+            assert_eq!(controls(&state, actor, "Fantasticar Construct Token"), 4);
+        }
+    }
+}
+
 #[test]
 fn the_fantasticar_becomes_a_creature_and_turns_into_four_constructs() {
     let mut state = islands();

@@ -430,25 +430,46 @@ pub(crate) fn is_colorless(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_color_mask(state, object) & WUBRG_MASK == 0
 }
 
-/// How many noncreature spells `player` has cast this turn, including one
-/// whose cast was just committed. The turn begins at its `UpkeepBegan`
-/// marker; no spell is cast earlier.
-fn noncreature_spells_cast_this_turn(state: &GameState, player: PlayerId) -> usize {
-    let mut count = 0;
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::UpkeepBegan { .. } => break,
-            CommittedEvent::SpellCast { spell, controller } if *controller == player => {
-                if definition(state, *spell).is_some_and(|def| {
-                    !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
-                }) {
-                    count += 1;
-                }
-            }
-            _ => {}
+/// Ordinary casts are recoverable from history, including in older saves
+/// without a turn count. A departed spell's chosen form cannot be recovered
+/// from its printing. Start retaining the count as soon as those disagree.
+fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
+    let mut counts = [0u8; 2];
+    let casts = state
+        .engine
+        .event_history
+        .iter()
+        .rev()
+        .take_while(|event| !matches!(event, CommittedEvent::UpkeepBegan { .. }))
+        .filter_map(|event| match event {
+            CommittedEvent::SpellCast { spell, controller } => Some((*spell, *controller)),
+            _ => None,
+        });
+    for (spell, controller) in casts.skip(usize::from(skip_latest_cast)) {
+        if definition(state, spell)
+            .is_some_and(|def| !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def))
+        {
+            let count = &mut counts[controller.index()];
+            *count = count.saturating_add(1);
         }
     }
-    count
+    counts
+}
+
+fn noncreature_spells_cast_this_turn(state: &GameState, player: PlayerId) -> u8 {
+    crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
+        .unwrap_or_else(|| printed_noncreature_counts(state, false))[player.index()]
+}
+
+/// Each cast captures its triggers before the next cast. The current
+/// SpellCast is already in history, but S1b records the count only after
+/// matching printed triggers. Use the same total for both operations.
+pub(crate) fn noncreature_counts_including_cast(state: &GameState, caster: PlayerId) -> [u8; 2] {
+    let mut counts = crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
+        .unwrap_or_else(|| printed_noncreature_counts(state, true));
+    let count = &mut counts[caster.index()];
+    *count = count.saturating_add(1);
+    counts
 }
 
 // ---- Programs named by the card database -------------------------------------------
