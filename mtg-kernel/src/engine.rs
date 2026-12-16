@@ -8805,11 +8805,13 @@ fn ceased_prepare_cast_v1(
 ///
 /// Once its targeting is final, an original item also needs its own marker
 /// naming this incarnation, which the targeting writer records for stack
-/// targets. It first chose the copy while that was still on the stack, and
-/// with one target it never names it again, since a changed target replaces
-/// it. A redirected multi-target item may name it again after the
-/// departure. A spell copy records its targets only after any choice of new
-/// ones, and may name an inherited target after the departure. Every marker
+/// targets. It first chose the copy while that was still on the stack. A
+/// spell copy records its targets only after any choice of new ones, so its
+/// first marker may name an inherited target after the departure.
+///
+/// An item with one target names it again only when a changed target returns
+/// to it, which needs the Prepare copy still on the stack. A redirected
+/// multi-target item may name it again after the departure. Every marker
 /// falls after the Prepare copy's cast.
 fn ceased_prepare_stack_target_v1(
     state: &GameState,
@@ -8866,7 +8868,7 @@ fn ceased_prepare_stack_target_v1(
     };
     if first as u64 <= receipt.spell_cast_history_index
         || (!item.is_copy && first >= departed_at)
-        || (!item.is_copy && item.targets.len() == 1 && last >= departed_at)
+        || (item.targets.len() == 1 && first < last && last >= departed_at)
     {
         return Err("ceased Prepare target was not chosen during its stack lifetime".into());
     }
