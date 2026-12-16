@@ -1838,7 +1838,7 @@ fn mai_triggers(state: &mut GameState, spell: ObjectId, caster: PlayerId) {
         .objects
         .try_get(spell)
         .is_none_or(|live| live.zone != Zone::Stack)
-        || is_creature(state, spell)
+        || crate::trigger::selected_spell_types(state, spell).contains(&CardType::Creature)
     {
         return;
     }
