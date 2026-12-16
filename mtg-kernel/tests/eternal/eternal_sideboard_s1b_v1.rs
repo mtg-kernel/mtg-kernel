@@ -9,7 +9,7 @@ use mtg_kernel::card_def::{
 use mtg_kernel::engine::{self, Action, CastMode, Decision, OptionalCostChoice};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -1485,16 +1485,21 @@ fn deafening_silence_after_bolt_leaves_only_the_creature_form() {
     }
 }
 
+fn breach_spell(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    mtg_kernel::rl::enable_public_shroud_v1(state);
+    put(state, actor, "Underworld Breach", Zone::Battlefield);
+    let spell = put(state, actor, name, Zone::Graveyard);
+    for fuel in ["Island", "Swamp", "Forest"] {
+        put(state, actor, fuel, Zone::Graveyard);
+    }
+    spell
+}
+
 #[test]
 fn deafening_silence_checks_the_adventure_quoted_through_breach() {
     for actor in [P0, P1] {
         let mut state = restricted_main(actor, "Deafening Silence");
-        mtg_kernel::rl::enable_public_shroud_v1(&mut state);
-        put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
-        let giant = put(&mut state, actor, "Bonecrusher Giant", Zone::Graveyard);
-        for name in ["Island", "Swamp", "Forest"] {
-            put(&mut state, actor, name, Zone::Graveyard);
-        }
+        let giant = breach_spell(&mut state, actor, "Bonecrusher Giant");
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         pool(&mut state, actor, &[ManaColor::R], 1);
         assert!(castable(&mut state, giant), "only Stomp is affordable");
@@ -1921,6 +1926,154 @@ fn paid_meddling_against(actor: PlayerId, name: &str, library: &[&str]) -> GameS
     state.priority_player = actor;
     state.engine.priority_passes = [false; 2];
     state
+}
+
+fn check_breach_refused(state: &mut GameState, spell: ObjectId) {
+    assert!(!castable(state, spell));
+    let before = state.state_hash();
+    assert!(engine::step(state, Action::CastSpell(spell)).is_err());
+    assert_eq!(state.state_hash(), before);
+    assert_eq!(zone(state, spell), Zone::Graveyard);
+    assert!(state.exile.is_empty());
+}
+
+// A single legal form skips the mode menu. Its escape payment and origin
+// survive even when the finalized spell is an Adventure, Omen or split half.
+fn cast_only_breach_form(
+    state: &mut GameState,
+    spell: ObjectId,
+    targets: &[Target],
+    method: CastMethodV4,
+) {
+    cast(state, spell, targets);
+    // The last card is selected automatically if it is the only one left.
+    for _ in 0..3 {
+        let Decision::ChooseCostTargets {
+            cost_kind: engine::CostKind::ExileFromGraveyard,
+            candidates,
+            ..
+        } = next(state)
+        else {
+            break;
+        };
+        act(state, Action::ChooseCostTarget(candidates[0]));
+    }
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    assert_eq!(item.v4.cast_method, Some(method));
+    assert_eq!(state.players[item.controller.index()].mana_pool, [0; 6]);
+    assert_eq!(
+        state.objects.get(spell).v4.spell_cast_origin.unwrap().route,
+        mtg_kernel::state::SpellCastRouteV4::GraveyardEscape
+    );
+    assert_eq!(state.exile.len(), 3);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    settle_first(state);
+    settle_first(&mut restored);
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+// Only the second form is affordable. Naming it prevents even starting
+// the cast. Naming the first form must still let the second one resolve.
+fn breach_against_mage(
+    actor: PlayerId,
+    printing: &str,
+    first: &str,
+    second: &str,
+    color: ManaColor,
+    generic: u8,
+) -> (GameState, ObjectId) {
+    let prepare = |name| {
+        let mut state = paid_meddling_against(actor, name, &["Island"; 20]);
+        let spell = breach_spell(&mut state, actor, printing);
+        pool(&mut state, actor, &[color], generic);
+        (state, spell)
+    };
+    let (mut blocked, spell) = prepare(second);
+    check_breach_refused(&mut blocked, spell);
+    prepare(first)
+}
+
+#[test]
+fn meddling_mage_checks_stomp_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let giant = "Bonecrusher Giant";
+        let (mut state, spell) = breach_against_mage(actor, giant, giant, "Stomp", ManaColor::R, 1);
+        let target = Target::Player(actor.opponent());
+        cast_only_breach_form(&mut state, spell, &[target], CastMethodV4::Omen);
+        assert_eq!(life(&state, actor.opponent()), 18);
+        assert_eq!(zone(&state, spell), Zone::Exile);
+        assert!(state.objects.get(spell).v4.on_adventure);
+    }
+}
+
+#[test]
+fn meddling_mage_checks_ice_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let (mut state, spell) =
+            breach_against_mage(actor, "Fire // Ice", "Fire", "Ice", ManaColor::U, 1);
+        let mage = state.players[actor.opponent().index()].battlefield[0];
+        let before = state.players[actor.index()].hand.len();
+        cast_only_breach_form(
+            &mut state,
+            spell,
+            &[Target::Object(mage)],
+            CastMethodV4::Omen,
+        );
+        assert!(state.objects.get(mage).tapped);
+        assert_eq!(state.players[actor.index()].hand.len(), before + 1);
+        assert_eq!(zone(&state, spell), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn meddling_mage_checks_roost_seek_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let wildling = "Sagu Wildling";
+        let (mut state, spell) =
+            breach_against_mage(actor, wildling, wildling, "Roost Seek", ManaColor::G, 0);
+        cast_only_breach_form(&mut state, spell, &[], CastMethodV4::Omen);
+        assert_eq!(zone(&state, spell), Zone::Library);
+    }
+}
+
+fn check_only_giant_escapes(state: &mut GameState, actor: PlayerId) {
+    let giant = breach_spell(state, actor, "Bonecrusher Giant");
+    pool(state, actor, &[ManaColor::R], 1);
+    check_breach_refused(state, giant);
+    // Now both forms are affordable, but only the creature is legal.
+    pool(state, actor, &[], 1);
+    cast_only_breach_form(state, giant, &[], CastMethodV4::Escape);
+    assert_eq!(zone(state, giant), Zone::Battlefield);
+}
+
+#[test]
+fn abeyance_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn ranger_captain_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Ranger-Captain of Eos");
+        let captain = state.players[actor.opponent().index()].battlefield[0];
+        act(&mut state, Action::Pass);
+        activate(&mut state, captain, 0, &[]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
 }
 
 #[test]

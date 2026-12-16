@@ -272,9 +272,9 @@ pub(crate) fn islands_controlled_by(state: &GameState, player: PlayerId) -> u8 {
     u8::try_from(count).unwrap_or(u8::MAX)
 }
 
-/// Shared quote and payment restrictions. Lavinia, Deafening Silence and
-/// Gaddock Teeg see the selected spell. Alternative costs and additional
-/// payments do not change its mana value.
+/// Shared quote and payment restrictions use the selected spell's name,
+/// types and mana value. Alternative costs and additional payments do not
+/// change those characteristics.
 pub(crate) fn cast_prohibited(
     state: &GameState,
     player: PlayerId,
@@ -290,6 +290,17 @@ pub(crate) fn cast_prohibited(
     else {
         return false;
     };
+    // Breach quotes its second form as Escape with mode 1. Read the same
+    // spell as the finalized cast for every restriction, keeping Escape
+    // as the payment method in the caller.
+    let method = if method == CastMethodV4::Escape
+        && mode == 1
+        && crate::engine::escape_supports_second_form_v1(def)
+    {
+        CastMethodV4::Omen
+    } else {
+        method
+    };
     if crate::eternal_sideboard_s1b_v1::mage_prohibits(state, def, method) {
         return true;
     }
@@ -301,16 +312,6 @@ pub(crate) fn cast_prohibited(
     if crate::eternal_premodern_p3d_v1::abeyance_prohibits_cast(state, player, def, method) {
         return true;
     }
-    // Breach quotes the second form as Escape before the finalized cast
-    // records it as Omen. The alternative payment does not change its type.
-    let method = if method == CastMethodV4::Escape
-        && mode == 1
-        && crate::engine::escape_supports_second_form_v1(def)
-    {
-        CastMethodV4::Omen
-    } else {
-        method
-    };
     let Ok(types) = crate::source_type_hexproof_v1::spell_types(def, method) else {
         return true;
     };
