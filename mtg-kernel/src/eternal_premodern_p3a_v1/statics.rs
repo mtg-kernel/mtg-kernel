@@ -97,25 +97,13 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
 
 // ---- Chill -------------------------------------------------------------------------------
 
-/// Chill: "Red spells cost {2} more to cast." The generic increase for
-/// casting `definition` as `method`'s form: {2} for each Chill whose ability
-/// applies, when that form is red. It joins the spell's other increases, so
-/// it also applies to a spell cast without paying its mana cost.
-pub(crate) fn chill_tax(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-    mode: u8,
-) -> u32 {
-    let mut chills = active_with_id(state, static_ids().chill, CHILL, None).peekable();
-    if chills.peek().is_none() {
-        return 0;
-    }
-    let colors = form_colors(state, definition, method, mode);
+/// Chill adds {2} for each matching color word, including on a spell cast
+/// without paying its mana cost.
+pub(crate) fn chill_tax(state: &GameState, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }
-    let matching = chills
+    let matching = active_with_id(state, static_ids().chill, CHILL, None)
         .filter(|&chill| {
             let color = crate::text_color_change_v1::text_color(state, chill, ManaColor::R);
             colors & crate::card_def::mana_color_mask(color) != 0
@@ -142,6 +130,14 @@ pub(crate) fn form_colors(
             .is_some_and(|alt| alt.condition == AltCostCondition::DisguiseFromHand);
     let own = if face_down {
         0
+    } else if method == CastMethodV4::Alternative
+        && (definition.name == crate::eternal_cube_c8a_v1::JENNIFER_WALTERS
+            || definition
+                .alt_cost
+                .is_some_and(|alt| alt.condition == AltCostCondition::DisturbV1))
+    {
+        let face = definition.transform_face.as_ref();
+        crate::card_def::mana_colors_mask(face.map_or(definition.colors, |back| back.colors))
     } else if method == CastMethodV4::Alternative
         && definition
             .alt_cost

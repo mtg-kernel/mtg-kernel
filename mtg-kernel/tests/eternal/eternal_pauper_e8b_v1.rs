@@ -1099,6 +1099,250 @@ fn thornscape_familiar_makes_red_and_white_spells_cost_one_less() {
     assert!(!castable(&mut state, oracle), "blue is not reduced");
 }
 
+fn discount_game(caster: PlayerId) -> GameState {
+    let mut state = plains();
+    state.active_player = caster;
+    state.priority_player = caster;
+    state
+}
+
+fn check_paid_spell(state: &mut GameState, spell: ObjectId, colors: &[ManaColor]) {
+    priority(state);
+    assert_eq!(zone(state, spell), Zone::Stack);
+    assert_eq!(state.players[state.active_player.index()].mana_pool, [0; 6]);
+    assert_eq!(
+        engine::object_color_mask(state, spell),
+        mtg_kernel::card_def::mana_colors_mask(colors)
+    );
+}
+
+#[test]
+fn familiars_discount_only_the_cast_half_of_fire_and_ice_across_reload() {
+    for caster in [P0, P1] {
+        for (name, discounted) in [
+            ("Sunscape Familiar", ManaColor::U),
+            ("Thornscape Familiar", ManaColor::R),
+        ] {
+            for color in [ManaColor::R, ManaColor::U] {
+                let mut state = discount_game(caster);
+                let familiar = put(&mut state, caster, name, Zone::Battlefield);
+                let split = put(&mut state, caster, "Fire // Ice", Zone::Hand);
+                pool(&mut state, caster, &[color], 0);
+                assert_eq!(castable(&mut state, split), color == discounted);
+                if color != discounted {
+                    pool(&mut state, caster, &[], 1);
+                }
+                // Only one half has its colored pip. Save at target selection,
+                // before the engine collects payment.
+                cast(&mut state, split, &[]);
+                assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+                let bytes = serde_json::to_vec(&state).unwrap();
+                let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
+                for game in [&mut state, &mut restored] {
+                    if color == ManaColor::R {
+                        let target = Target::Player(caster.opponent());
+                        choose_target(game, target);
+                        choose_target(game, target);
+                    } else {
+                        choose_target(game, Target::Object(familiar));
+                    }
+                    check_paid_spell(game, split, &[color]);
+                    settled(game);
+                    assert_eq!(zone(game, split), Zone::Graveyard);
+                    if color == ManaColor::R {
+                        assert_eq!(game.players[caster.opponent().index()].life, 18);
+                    } else {
+                        assert!(game.objects.get(familiar).tapped);
+                        assert_eq!(game.players[caster.index()].hand.len(), 1);
+                    }
+                }
+                assert_eq!(state.state_hash(), restored.state_hash());
+            }
+        }
+    }
+}
+
+#[test]
+fn anarchomancer_discounts_the_green_knight_but_not_its_black_adventure() {
+    for caster in [P0, P1] {
+        let mut state = discount_game(caster);
+        put(
+            &mut state,
+            caster,
+            "Goblin Anarchomancer",
+            Zone::Battlefield,
+        );
+        let knight = put(&mut state, caster, "Mosswood Dreadknight", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::B], 0);
+        assert!(!castable(&mut state, knight));
+        pool(&mut state, caster, &[], 1);
+        cast(&mut state, knight, &[]);
+        check_paid_spell(&mut state, knight, &[ManaColor::B]);
+        settled(&mut state);
+        assert_eq!(zone(&state, knight), Zone::Exile);
+        assert_eq!(state.players[caster.index()].life, 19);
+        pool(&mut state, caster, &[ManaColor::G], 0);
+        cast(&mut state, knight, &[]);
+        check_paid_spell(&mut state, knight, &[ManaColor::G]);
+        settled(&mut state);
+        assert_eq!(zone(&state, knight), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn thornscape_familiar_does_not_discount_a_face_down_exalted_angel() {
+    for caster in [P0, P1] {
+        let mut state = discount_game(caster);
+        put(&mut state, caster, "Thornscape Familiar", Zone::Battlefield);
+        let angel = put(&mut state, caster, "Exalted Angel", Zone::Hand);
+        pool(&mut state, caster, &[], 2);
+        assert!(!castable(&mut state, angel));
+        pool(&mut state, caster, &[], 1);
+        cast(&mut state, angel, &[]);
+        if matches!(next(&mut state), Decision::ChooseCastMode { .. }) {
+            act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        }
+        check_paid_spell(&mut state, angel, &[]);
+        settled(&mut state);
+        assert!(state.objects.get(angel).v4.face_down_v1.is_some());
+    }
+}
+
+#[test]
+fn sunscape_familiar_discounts_the_green_white_back_face_of_jennifer_walters() {
+    for caster in [P0, P1] {
+        let mut state = discount_game(caster);
+        put(&mut state, caster, "Sunscape Familiar", Zone::Battlefield);
+        let modal = put(&mut state, caster, "Jennifer Walters", Zone::Hand);
+        pool(
+            &mut state,
+            caster,
+            &[ManaColor::G, ManaColor::W, ManaColor::W],
+            2,
+        );
+        cast(&mut state, modal, &[]);
+        act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        check_paid_spell(&mut state, modal, &[ManaColor::G, ManaColor::W]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(modal).v4.face_index, 1);
+    }
+}
+
+fn painter_and_lattice(caster: PlayerId, painter_last: bool) -> GameState {
+    let mut state = discount_game(caster);
+    for painter in [!painter_last, painter_last] {
+        let (name, cost) = if painter {
+            ("Painter's Servant", 2)
+        } else {
+            ("Mycosynth Lattice", 6)
+        };
+        let spell = put(&mut state, caster, name, Zone::Hand);
+        pool(&mut state, caster, &[], cost);
+        cast(&mut state, spell, &[]);
+        if painter {
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectOption {
+                    option_count: 5,
+                    ..
+                })
+            ));
+            act(&mut state, Action::ChooseEffectOption(4)); // green
+        }
+        settled(&mut state);
+        assert_eq!(zone(&state, spell), Zone::Battlefield);
+    }
+    state
+}
+
+#[test]
+fn painter_and_lattice_set_the_color_used_by_anarchomancer_and_familiar() {
+    for caster in [P0, P1] {
+        for painter_last in [false, true] {
+            let start = painter_and_lattice(caster, painter_last);
+            for reducer in ["Goblin Anarchomancer", "Sunscape Familiar"] {
+                let mut state = start.clone();
+                put(&mut state, caster, reducer, Zone::Battlefield);
+                let song = put(&mut state, caster, "Seething Song", Zone::Hand);
+                // Lattice lets any mana pay the red pip in either order.
+                pool(&mut state, caster, &[], 2);
+                assert_eq!(castable(&mut state, song), painter_last);
+                if !painter_last {
+                    pool(&mut state, caster, &[], 1);
+                }
+                cast(&mut state, song, &[]);
+                check_paid_spell(
+                    &mut state,
+                    song,
+                    if painter_last { &[ManaColor::G] } else { &[] },
+                );
+                settled(&mut state);
+                assert_eq!(mana(&state, caster, ManaColor::R), 5);
+            }
+        }
+    }
+}
+
+#[test]
+fn eye_and_temple_each_require_a_colorless_eldrazi_after_painter_and_lattice() {
+    for caster in [P0, P1] {
+        for painter_last in [false, true] {
+            let start = painter_and_lattice(caster, painter_last);
+            for land in ["Eldrazi Temple", "Eye of Ugin"] {
+                let mut state = start.clone();
+                let source = put(&mut state, caster, land, Zone::Battlefield);
+                let seer = put(&mut state, caster, "Thought-Knot Seer", Zone::Hand);
+                // Eye reduces {3}{C} by two. In the other game Temple
+                // supplies two mana. Neither suffices for a green Seer.
+                pool(&mut state, caster, &[], 2);
+                assert_eq!(castable(&mut state, seer), !painter_last, "{land}");
+                if !painter_last {
+                    cast(&mut state, seer, &[]);
+                    check_paid_spell(&mut state, seer, &[]);
+                    assert_eq!(state.objects.get(source).tapped, land == "Eldrazi Temple");
+                    assert!(state.players[caster.index()]
+                        .restricted_mana_pool
+                        .is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn herald_uses_the_color_and_mana_value_of_the_selected_golem() {
+    for caster in [P0, P1] {
+        let mut state = painter_and_lattice(caster, false);
+        put(
+            &mut state,
+            caster,
+            "It That Heralds the End",
+            Zone::Battlefield,
+        );
+        let golem = put(&mut state, caster, "Boulderbranch Golem", Zone::Hand);
+        // Both forms are colorless. The prototype still has mana value 4.
+        pool(&mut state, caster, &[], 3);
+        assert!(!castable(&mut state, golem));
+        let mut prototype = state.clone();
+        pool(&mut prototype, caster, &[], 1);
+        cast(&mut prototype, golem, &[]);
+        if matches!(next(&mut prototype), Decision::ChooseCastMode { .. }) {
+            act(
+                &mut prototype,
+                Action::ChooseCastMode(CastMode::Alternative),
+            );
+        }
+        check_paid_spell(&mut prototype, golem, &[]);
+        assert_eq!(engine::object_mana_value(&prototype, golem), 4);
+
+        pool(&mut state, caster, &[], 3);
+        cast(&mut state, golem, &[]);
+        act(&mut state, Action::ChooseCastMode(CastMode::Normal));
+        check_paid_spell(&mut state, golem, &[]);
+        assert_eq!(engine::object_mana_value(&state, golem), 7);
+    }
+}
+
 #[test]
 fn goliath_paladin_takes_the_initiative() {
     let mut state = plains();

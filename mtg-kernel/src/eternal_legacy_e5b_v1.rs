@@ -1598,15 +1598,16 @@ pub(crate) fn spell_cost_reduction(
     state: &GameState,
     definition: &CardDef,
     player: PlayerId,
+    colorless_eldrazi: bool,
+    colorless_base_value: Option<usize>,
 ) -> u32 {
-    // Painter's Servant colors every spell (wave E9a).
-    let colorless = definition.colors.is_empty()
-        && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0;
     let mut reduction = 0;
-    if colorless && definition.subtypes.contains(&Subtype::Eldrazi) {
+    if colorless_eldrazi {
         reduction += 2 * active_permanents(state, EYE_OF_UGIN, Some(player)).count() as u32;
     }
-    if colorless && definition.mana_value >= 7 {
+    // The total substitutes X after this selection. Its effect on the threshold and
+    // on the set of payable X choices is tracked in #1306.
+    if colorless_base_value.is_some_and(|value| value >= 7) {
         reduction += active_permanents(state, IT_THAT_HERALDS, Some(player)).count() as u32;
     }
     if definition.name == LEYLINE_BINDING {
