@@ -834,6 +834,163 @@ fn personal_tutor_puts_a_revealed_sorcery_on_top() {
 
 // ---- Veil of Summer ------------------------------------------------------------------------------
 
+fn veil_main(caster: PlayerId) -> GameState {
+    let mut state = islands();
+    state.active_player = caster;
+    state.priority_player = caster;
+    state
+}
+
+/// Resolve Veil on a branch so the same game can continue without its
+/// protection or the cast of Veil itself affecting the next check.
+fn check_veil_draw(state: &GameState, player: PlayerId, draw: bool) {
+    let mut game = state.clone();
+    if game.priority_player != player {
+        act(&mut game, Action::Pass);
+    }
+    let veil = put(&mut game, player, "Veil of Summer", Zone::Hand);
+    let library = game.players[player.index()].library.len();
+    pool(&mut game, player, &[ManaColor::G], 0);
+    cast(&mut game, veil, &[]);
+    settled(&mut game);
+    assert_eq!(game.objects.get(veil).zone, Zone::Graveyard);
+    assert_eq!(
+        game.players[player.index()].library.len(),
+        library - usize::from(draw),
+        "Veil for {player:?}"
+    );
+    let e3 = game.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+    assert!(e3.veils.iter().any(|shield| shield.player == player));
+}
+
+fn cast_fire_or_ice(state: &mut GameState, ice: bool) -> ObjectId {
+    let caster = state.active_player;
+    let split = put(state, caster, "Fire // Ice", Zone::Hand);
+    let elves = put(state, caster, "Llanowar Elves", Zone::Battlefield);
+    let color = if ice { ManaColor::U } else { ManaColor::R };
+    pool(state, caster, &[color], 1);
+    cast(state, split, &[]);
+    if matches!(next(state), Decision::ChooseSpellMode { .. }) {
+        act(state, Action::ChooseSpellMode(u8::from(ice)));
+    }
+    if ice {
+        choose_target(state, Target::Object(elves));
+    } else {
+        choose_target(state, Target::Player(caster.opponent()));
+        choose_target(state, Target::Player(caster.opponent()));
+    }
+    priority(state);
+    assert_eq!(state.objects.get(split).zone, Zone::Stack);
+    assert_eq!(
+        engine::object_color_mask(state, split),
+        mtg_kernel::card_def::mana_color_mask(color)
+    );
+    split
+}
+
+#[test]
+fn veil_checks_only_the_cast_half_on_the_stack_and_after_reload() {
+    for caster in [P0, P1] {
+        for ice in [false, true] {
+            let mut state = veil_main(caster);
+            let split = cast_fire_or_ice(&mut state, ice);
+            check_veil_draw(&state, caster.opponent(), ice);
+            settled(&mut state);
+            assert_eq!(state.objects.get(split).zone, Zone::Graveyard);
+            let e3 = state.eternal_v1.as_ref().and_then(|e| e.e3.as_deref());
+            let encoded = serde_json::to_value(e3).unwrap();
+            if ice {
+                assert!(encoded.get("veil_casts").is_none());
+            } else {
+                assert_eq!(encoded["veil_casts"], serde_json::json!([false, false]));
+            }
+            let saved = serde_json::to_vec(&state).unwrap();
+            let restored: GameState = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(state.state_hash(), restored.state_hash());
+            check_veil_draw(&restored, caster.opponent(), ice);
+        }
+    }
+}
+
+#[test]
+fn veil_ignores_the_hidden_black_printing_of_a_face_down_spell() {
+    for caster in [P0, P1] {
+        let mut state = veil_main(caster);
+        let bane = put(&mut state, caster, "Bane of the Living", Zone::Hand);
+        pool(&mut state, caster, &[], 3);
+        cast(&mut state, bane, &[]);
+        if matches!(next(&mut state), Decision::ChooseCastMode { .. }) {
+            act(
+                &mut state,
+                Action::ChooseCastMode(engine::CastMode::Alternative),
+            );
+        }
+        settled(&mut state);
+        assert!(state.objects.get(bane).v4.face_down_v1.is_some());
+        check_veil_draw(&state, caster.opponent(), false);
+    }
+}
+
+#[test]
+fn veil_keeps_both_players_earlier_casts_and_tracks_later_ones_after_fire() {
+    for caster in [P0, P1] {
+        for earlier in [caster, caster.opponent()] {
+            let mut state = veil_main(caster);
+            let ritual = |state: &mut GameState, player: PlayerId| {
+                if state.priority_player != player {
+                    act(state, Action::Pass);
+                }
+                let spell = put(state, player, "Dark Ritual", Zone::Hand);
+                pool(state, player, &[ManaColor::B], 0);
+                cast(state, spell, &[]);
+                settled(state);
+            };
+            ritual(&mut state, earlier);
+            cast_fire_or_ice(&mut state, false);
+            settled(&mut state);
+            check_veil_draw(&state, earlier, false);
+            check_veil_draw(&state, earlier.opponent(), true);
+            ritual(&mut state, earlier.opponent());
+            check_veil_draw(&state, earlier, true);
+        }
+    }
+}
+
+#[test]
+fn veil_remembers_a_black_spell_after_painter_dies_through_cleanup_only() {
+    for caster in [P0, P1] {
+        let mut state = veil_main(caster);
+        let painter = paid_black_painter(&mut state, caster);
+        // The Servant was colorless when cast. The Bolt that kills it is black.
+        check_veil_draw(&state, caster.opponent(), false);
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Object(painter)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(painter).zone, Zone::Graveyard);
+        check_veil_draw(&state, caster.opponent(), true);
+
+        let inti = put(
+            &mut state,
+            caster,
+            "Inti, Seneschal of the Sun",
+            Zone::Battlefield,
+        );
+        for _ in 0..8 {
+            put(&mut state, caster, "Island", Zone::Hand);
+        }
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup && !s.stack.is_empty()
+        });
+        assert_eq!(state.stack[0].source, inti);
+        check_veil_draw(&state, caster.opponent(), true);
+        pass_until(&mut state, |s| {
+            s.active_player == caster.opponent() && s.step == Step::Main1
+        });
+        check_veil_draw(&state, caster.opponent(), false);
+    }
+}
+
 #[test]
 fn veil_of_summer_draws_after_a_blue_spell_and_protects_its_controllers_spells() {
     let mut state = islands();

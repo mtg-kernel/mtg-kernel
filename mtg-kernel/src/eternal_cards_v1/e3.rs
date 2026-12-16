@@ -75,6 +75,10 @@ pub struct E3StateV1 {
     /// Veil of Summer effects, each for the turn it resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub veils: Vec<VeilV1>,
+    /// Which players cast a blue or black spell this turn, once the
+    /// public printings alone can no longer answer Veil's draw question.
+    #[serde(default, skip_serializing_if = "VeilCastsV1::is_empty")]
+    pub veil_casts: VeilCastsV1,
     /// Targets of each original Storm spell, including subsequent redirects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_casts: Vec<StormCastV1>,
@@ -112,6 +116,27 @@ pub struct VeilV1 {
     pub player: PlayerId,
     pub turn: u32,
     pub permanents: Vec<ObjectLinkV4>,
+}
+
+/// An absent override preserves the old hash and serialized form. A pair
+/// of false values is significant (for example, after red Fire).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VeilCastsV1(Option<[bool; 2]>);
+
+impl VeilCastsV1 {
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Hash for VeilCastsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(casts) = self.0 {
+            "veil-casts/v1".hash(state);
+            casts.hash(state);
+        }
+    }
 }
 
 /// The original spell's targets, keyed by its cast's stack identity. The same
@@ -2992,6 +3017,9 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
         // Veil of Summer lasts "this turn". Its records carry the turn key,
         // which both turns of a round share, so a new turn ends them all.
         e3.veils.clear();
+        // Casts still count during cleanup priority, even after protection
+        // expires. Only the next turn starts a new cast history.
+        e3.veil_casts = VeilCastsV1::default();
     }
 }
 
@@ -3085,29 +3113,44 @@ fn blue_or_black_mask() -> u8 {
     crate::card_def::mana_color_mask(ManaColor::U) | crate::card_def::mana_color_mask(ManaColor::B)
 }
 
+fn printed_blue_or_black(def: &crate::card_def::CardDef) -> bool {
+    crate::card_def::mana_colors_mask(def.colors) & blue_or_black_mask() != 0
+}
+
+fn printed_veil_casts(state: &GameState, skip_latest_cast: bool) -> [bool; 2] {
+    let mut casts = [false; 2];
+    for (caster, def) in crate::eternal_e5a_v1::cast_printings_this_turn(state, skip_latest_cast) {
+        casts[caster.index()] |= printed_blue_or_black(def);
+    }
+    casts
+}
+
+/// A split half, Painter's Servant or Mycosynth Lattice can change the
+/// answer. Capture it while the finalized spell is still on the stack.
+fn note_veil_cast(state: &mut GameState, spell: ObjectId, caster: PlayerId, printed: bool) {
+    let qualifies = crate::engine::object_color_mask(state, spell) & blue_or_black_mask() != 0;
+    let mut casts = match e3(state).and_then(|e3| e3.veil_casts.0) {
+        Some(casts) if qualifies => casts,
+        // SpellCast is already in history. Seed both players from the
+        // earlier casts, excluding this one's potentially misleading card.
+        None if qualifies != printed => printed_veil_casts(state, true),
+        _ => return,
+    };
+    if !casts[caster.index()] {
+        casts[caster.index()] = qualifies;
+        e3_mut(state).veil_casts = VeilCastsV1(Some(casts));
+    }
+}
+
 /// Whether an opponent of `player` cast a blue or black spell this turn.
-/// The turn begins at its `UpkeepBegan` marker; no spell is cast earlier.
 pub(super) fn opponent_cast_blue_or_black_spell_this_turn(
     state: &GameState,
     player: PlayerId,
 ) -> bool {
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::UpkeepBegan { .. } => return false,
-            CommittedEvent::SpellCast { spell, controller } if *controller != player => {
-                let colors = state
-                    .objects
-                    .try_get(*spell)
-                    .and_then(|object| CARD_DEFS.get(object.card_def as usize))
-                    .map_or(0, |def| crate::card_def::mana_colors_mask(def.colors));
-                if colors & blue_or_black_mask() != 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    let casts = e3(state)
+        .and_then(|e3| e3.veil_casts.0)
+        .unwrap_or_else(|| printed_veil_casts(state, false));
+    casts[player.opponent().index()]
 }
 
 pub(super) fn apply_veil_protection(state: &mut GameState, player: PlayerId) {
@@ -3251,20 +3294,23 @@ pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
     else {
         return;
     };
-    if !CARD_DEFS
-        .get(state.objects.get(item.source).card_def as usize)
-        .is_some_and(|def| has_storm(def.name))
-    {
+    let (spell, caster) = (item.source, item.controller);
+    let live = state.objects.get(spell);
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
         return;
-    }
-    let record = StormCastV1 {
-        item: stack_item,
-        target_spec: item.v4.target_spec.unwrap_or_default(),
-        targets: item.targets.clone(),
-        contracts: item.v4.target_contracts.clone(),
-        original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
     };
-    e3_mut(state).storm_casts.push(record);
+    let printed = live.v4.face_down_v1.is_none() && printed_blue_or_black(def);
+    if has_storm(def.name) {
+        let record = StormCastV1 {
+            item: stack_item,
+            target_spec: item.v4.target_spec.unwrap_or_default(),
+            targets: item.targets.clone(),
+            contracts: item.v4.target_contracts.clone(),
+            original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
+        };
+        e3_mut(state).storm_casts.push(record);
+    }
+    note_veil_cast(state, spell, caster, printed);
 }
 
 /// A redirect changes the live original. A stack exit captures its final row
