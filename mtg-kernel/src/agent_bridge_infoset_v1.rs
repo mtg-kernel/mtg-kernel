@@ -262,9 +262,7 @@ fn delivered(
             }
         },
         Err(error @ ExportErrorV1::Refused { .. }) => {
-            // An export refusal's subclass is fixed by its code (the free
-            // text stays engine-side): R3 says whose plan, any other code
-            // `export`.
+            // Only the fixed subclass goes on the wire. Keep free text local.
             let subclass = export_refusal_subclass_v1(&error);
             DeliveredV1::Refused {
                 value: json!({"schema": schema, "refusal": error.code_name(), "refusal_detail": subclass}),
@@ -386,10 +384,15 @@ fn log_refusal_v1(
 /// (`opponent`, the design 6.7 predicate; `plan_error`, a search the planner
 /// could not read), R3b `own_library_search`, R1 `same_name_batch` (lead
 /// ruling 7 (a)), `same_name_hand` (amendment 43.7) and
-/// `same_name_hand_reveal` (lead ruling 19), every other code
+/// `same_name_hand_reveal` (lead ruling 19), R2 `limited_catalog` for
+/// builds without a safe projection, and all remaining refusals
 /// `export`.
 pub(crate) fn export_refusal_subclass_v1(error: &ExportErrorV1) -> &'static str {
     match error {
+        ExportErrorV1::Refused {
+            code: crate::infoset_v1::RefusalCodeV1::R2,
+            detail,
+        } if detail == crate::infoset_v1::export::R2_LIMITED_CATALOG_DETAIL => "limited_catalog",
         ExportErrorV1::Refused {
             code: crate::infoset_v1::RefusalCodeV1::R3,
             detail,
