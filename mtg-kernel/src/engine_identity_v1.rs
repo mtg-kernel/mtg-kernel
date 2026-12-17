@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 39 applies It That Heralds the End at the announced X and offers only
+/// payable X values when its discount leaves a gap (#1306).
+///
 /// 38 includes castable back faces in the creature types offered by Cavern
 /// of Souls, Secluded Courtyard and Shared Triumph. Case variants share a
 /// stable menu position. Restricted spell mana and stack subtype queries
@@ -142,7 +145,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 38;
+pub const ENGINE_RULES_VERSION_V1: u32 = 39;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

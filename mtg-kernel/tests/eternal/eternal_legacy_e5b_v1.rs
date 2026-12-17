@@ -2215,6 +2215,278 @@ fn it_that_heralds_the_end_pumps_other_colorless_creatures_and_discounts_big_col
 }
 
 #[test]
+fn herald_prices_both_ballista_symbols_and_skips_only_unpayable_x_after_reload() {
+    for caster in [P0, P1] {
+        for (heralds, mana, values) in [
+            (1, 7, &[(0, 7), (1, 5), (2, 3), (3, 1), (4, 0)][..]),
+            (3, 5, &[(0, 5), (1, 3), (2, 1), (4, 0)][..]),
+            (3, 4, &[(0, 4), (1, 2), (2, 0)][..]),
+        ] {
+            let mut state = herald_game(caster, heralds);
+            put(
+                &mut state,
+                caster.opponent(),
+                "It That Heralds the End",
+                Zone::Battlefield,
+            );
+            let spell = put(&mut state, caster, "Walking Ballista", Zone::Hand);
+            pool(&mut state, caster, &[], mana);
+            cast(&mut state, spell, &[]);
+            check_x_menu(&mut state, caster, spell, values.len());
+            let mut invalid = restored(&state);
+            check_x_menu(&mut invalid, caster, spell, values.len());
+            assert!(engine::step(
+                &mut invalid,
+                Action::ChooseEffectOption(values.len() as u16)
+            )
+            .is_err());
+            for (index, &(x, left)) in values.iter().enumerate() {
+                let mut game = restored(&state);
+                assert_eq!(game.state_hash(), state.state_hash());
+                act(&mut game, Action::ChooseEffectOption(index as u16));
+                if mana == 5 && x == 4 {
+                    let mut forged = game.clone();
+                    forged.engine.pending_cast.as_mut().unwrap().x_value = Some(3);
+                    assert!(matches!(
+                        engine::advance_until_decision(&mut restored(&forged)),
+                        Decision::Halted { .. }
+                    ));
+                    game = restored(&game);
+                }
+                check_stack_x(&mut game, spell, x, 2 * x);
+                assert_eq!(
+                    game.players[caster.index()].mana_pool[ManaColor::C.pool_index()],
+                    left
+                );
+                settled(&mut game);
+                assert_eq!(zone(&game, spell), Zone::Battlefield);
+                assert_eq!(game.objects.get(spell).counters.plus1_plus1, i32::from(x));
+            }
+        }
+    }
+}
+
+fn herald_game(caster: PlayerId, count: usize) -> GameState {
+    let mut state = islands();
+    state.active_player = caster;
+    state.priority_player = caster;
+    for _ in 0..count {
+        put(
+            &mut state,
+            caster,
+            "It That Heralds the End",
+            Zone::Battlefield,
+        );
+    }
+    state
+}
+
+fn check_x_menu(state: &mut GameState, caster: PlayerId, spell: ObjectId, count: usize) {
+    assert!(matches!(
+        next(state), Decision::ChooseEffectOption { player, source, option_count }
+            if player == caster && source == spell && usize::from(option_count) == count
+    ));
+}
+
+fn check_stack_x(state: &mut GameState, spell: ObjectId, x: u16, value: u16) {
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    assert_eq!(item.v4.x_value, x);
+    assert_eq!(engine::object_mana_value(state, spell), value);
+}
+
+#[test]
+fn herald_can_make_only_the_discounted_x_payable_after_a_tax() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 8);
+        put(
+            &mut state,
+            caster.opponent(),
+            "Sphere of Resistance",
+            Zone::Battlefield,
+        );
+        let spell = put(&mut state, caster, "Stonecoil Serpent", Zone::Hand);
+        // X=0 costs one. Only X=7 costs zero, so the engine chooses it directly.
+        cast(&mut state, spell, &[]);
+        check_stack_x(&mut state, spell, 7, 7);
+        settled(&mut state);
+        assert_eq!(state.objects.get(spell).counters.plus1_plus1, 7);
+    }
+}
+
+#[test]
+fn herald_wide_x_uses_the_spells_color_and_preserves_both_payable_ranges() {
+    for caster in [P0, P1] {
+        for lattice in [false, true] {
+            let mut state = herald_game(caster, 3);
+            if lattice {
+                put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+            }
+            let spell = put(&mut state, caster, "Exsanguinate", Zone::Hand);
+            pool(&mut state, caster, &[ManaColor::B; 2], 3);
+            cast(&mut state, spell, &[]);
+            // X=4 costs six. Colorless X=5 and X=6 cost four and five.
+            let values: &[u16] = if lattice {
+                &[0, 1, 2, 3, 5, 6]
+            } else {
+                &[0, 1, 2, 3]
+            };
+            check_x_menu(&mut state, caster, spell, values.len());
+            for (index, &x) in values.iter().enumerate() {
+                let mut game = restored(&state);
+                act(&mut game, Action::ChooseEffectOption(index as u16));
+                check_stack_x(&mut game, spell, x, 2 + x);
+                assert_eq!(engine::object_color_mask(&game, spell) == 0, lattice);
+                let spent = 2 + x - if lattice && x >= 5 { 3 } else { 0 };
+                assert_eq!(
+                    game.players[caster.index()]
+                        .mana_pool
+                        .iter()
+                        .copied()
+                        .sum::<u8>(),
+                    (5 - spent) as u8
+                );
+                settled(&mut game);
+                assert_eq!(game.players[caster.index()].life, 20 + i32::from(x));
+                assert_eq!(
+                    game.players[caster.opponent().index()].life,
+                    20 - i32::from(x)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn herald_keeps_a_dominate_target_when_only_a_larger_x_is_payable() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 3);
+        put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+        let target = put(
+            &mut state,
+            caster.opponent(),
+            "Hypnotic Specter",
+            Zone::Battlefield,
+        );
+        let spell = put(&mut state, caster, "Dominate", Zone::Hand);
+        // The Specter requires at least X=3. That costs six, but X=4 costs four.
+        pool(&mut state, caster, &[ManaColor::U; 2], 2);
+        cast(&mut state, spell, &[Target::Object(target)]);
+        check_stack_x(&mut state, spell, 4, 7);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(target).controller, caster);
+    }
+}
+
+#[test]
+fn herald_allows_exile_prefixes_across_a_gap_but_only_payable_counts_can_finish() {
+    for caster in [P0, P1] {
+        for available in [5, 6] {
+            let mut state = herald_game(caster, 3);
+            put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+            let spell = put(&mut state, caster, "Skeletal Scrying", Zone::Hand);
+            let cards = (0..available)
+                .map(|_| put(&mut state, caster, "Swamp", Zone::Graveyard))
+                .collect::<Vec<_>>();
+            pool(&mut state, caster, &[ManaColor::B], 3);
+            cast(&mut state, spell, &[]);
+            // X=4 and 5 cost too much. Only six cards can bridge the gap.
+            let x = if available == 6 { 6 } else { 3 };
+            for (chosen, &card) in cards.iter().take(x).enumerate() {
+                let Decision::ChooseEffectTargets {
+                    legal_targets,
+                    selected_count,
+                    can_finish,
+                    ..
+                } = next(&mut state)
+                else {
+                    panic!("missing Scrying choice after {chosen} cards");
+                };
+                assert_eq!(usize::from(selected_count), chosen);
+                assert_eq!(can_finish, chosen <= 3);
+                assert!(legal_targets.contains(&Target::Object(card)));
+                if !can_finish {
+                    state = restored(&state);
+                    let mut invalid = state.clone();
+                    let _ = next(&mut invalid);
+                    assert!(engine::step(&mut invalid, Action::FinishEffectSelection).is_err());
+                }
+                act(&mut state, Action::ChooseEffectTarget(Target::Object(card)));
+            }
+            check_stack_x(&mut state, spell, x as u16, x as u16 + 1);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+            assert_eq!(
+                cards
+                    .iter()
+                    .filter(|&&card| zone(&state, card) == Zone::Exile)
+                    .count(),
+                x
+            );
+            settled(&mut state);
+            assert_eq!(state.players[caster.index()].hand.len(), x);
+            assert_eq!(state.players[caster.index()].life, 20 - x as i32);
+        }
+    }
+}
+
+#[test]
+fn herald_requires_enough_graveyard_cards_for_a_discount_only_scrying_offer() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 7);
+        put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+        put(
+            &mut state,
+            caster.opponent(),
+            "Sphere of Resistance",
+            Zone::Battlefield,
+        );
+        let spell = put(&mut state, caster, "Skeletal Scrying", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::B], 0);
+        for _ in 0..5 {
+            put(&mut state, caster, "Swamp", Zone::Graveyard);
+        }
+        // Even X=0 is taxed. Only X=6 can be paid with the one black mana.
+        assert!(!castable(&mut state, spell));
+        put(&mut state, caster, "Swamp", Zone::Graveyard);
+        cast(&mut state, spell, &[]);
+        for _ in 0..6 {
+            let Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            } = next(&mut state)
+            else {
+                panic!("expected to choose another graveyard card");
+            };
+            assert!(!can_finish);
+            act(&mut state, Action::ChooseEffectTarget(legal_targets[0]));
+        }
+        check_stack_x(&mut state, spell, 6, 7);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+    }
+}
+
+#[test]
+fn herald_does_not_count_life_x_toward_toxic_deluges_mana_value() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 3);
+        put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+        let spell = put(&mut state, caster, "Toxic Deluge", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::B], 1);
+        assert!(!castable(&mut state, spell));
+        pool(&mut state, caster, &[], 1);
+        cast(&mut state, spell, &[]);
+        check_x_menu(&mut state, caster, spell, 21);
+        act(&mut state, Action::ChooseEffectOption(7));
+        check_stack_x(&mut state, spell, 7, 3);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(state.players[caster.index()].life, 13);
+    }
+}
+
+#[test]
 fn eldrazi_linebreaker_gives_haste_and_plus_x_at_the_beginning_of_combat() {
     let mut state = islands();
     put(&mut state, P0, "Eldrazi Linebreaker", Zone::Battlefield);

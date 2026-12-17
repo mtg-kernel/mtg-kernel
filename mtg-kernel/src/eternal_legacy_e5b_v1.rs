@@ -1590,25 +1590,40 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
             .is_some()
 }
 
-/// The generic reduction `player` gets for casting `source`: Eye of Ugin's
-/// "Colorless Eldrazi spells you cast cost {2} less to cast.", It That
-/// Heralds the End's "Colorless spells you cast with mana value 7 or
-/// greater cost {1} less to cast." and Leyline Binding's domain.
+/// It That Heralds the End checks the selected colorless spell's mana
+/// value, including every printed X. The first qualifying X also marks
+/// the only point where increasing X can lower the total cost.
+pub(crate) struct HeraldReduction {
+    pub(crate) first_x: u16,
+    pub(crate) amount: u32,
+}
+
+pub(crate) fn herald_reduction(
+    state: &GameState,
+    player: PlayerId,
+    (base, x_count): (usize, u8),
+) -> Option<HeraldReduction> {
+    let first_x = if base >= 7 {
+        0
+    } else if x_count != 0 {
+        (7 - base).div_ceil(usize::from(x_count)) as u16
+    } else {
+        return None;
+    };
+    let amount = active_permanents(state, IT_THAT_HERALDS, Some(player)).count() as u32;
+    (amount > 0).then_some(HeraldReduction { first_x, amount })
+}
+
+/// Fixed reductions from Eye of Ugin and Leyline Binding's domain.
 pub(crate) fn spell_cost_reduction(
     state: &GameState,
     definition: &CardDef,
     player: PlayerId,
     colorless_eldrazi: bool,
-    colorless_base_value: Option<usize>,
 ) -> u32 {
     let mut reduction = 0;
     if colorless_eldrazi {
         reduction += 2 * active_permanents(state, EYE_OF_UGIN, Some(player)).count() as u32;
-    }
-    // The total substitutes X after this selection. Its effect on the threshold and
-    // on the set of payable X choices is tracked in #1306.
-    if colorless_base_value.is_some_and(|value| value >= 7) {
-        reduction += active_permanents(state, IT_THAT_HERALDS, Some(player)).count() as u32;
     }
     if definition.name == LEYLINE_BINDING {
         reduction += domain(state, player);

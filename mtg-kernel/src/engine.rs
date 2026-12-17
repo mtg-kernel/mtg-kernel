@@ -11740,7 +11740,7 @@ fn viable_printed_spell_modes(
             state,
         )
         .is_empty();
-        let kicked_payable = spell_costs_v1::selected_spell_quote_with_grant_v1(
+        let kicked_payable = spell_costs_v1::selected_spell_offer_with_grant_v1(
             def,
             source,
             state.objects.get(source).zone,
@@ -11821,7 +11821,7 @@ fn viable_printed_spell_modes(
     #[cfg(feature = "standard-magezero-fixtures")]
     if crate::standard_keywords_v1::spree_extra_generic(def.name, 0).is_some() {
         modes.retain(|&mode| {
-            spell_costs_v1::selected_spell_quote_with_grant_v1(
+            spell_costs_v1::selected_spell_offer_with_grant_v1(
                 def,
                 spell,
                 state.objects.get(spell).zone,
@@ -12430,29 +12430,31 @@ pub(crate) fn x_target_is_payable(
     {
         let mut projected = pending.clone();
         projected.targets_chosen = vec![target];
-        return pending_cast_quote_v1(
+        return pending_cast_offer_metered_v1(
             def,
             &projected,
             finalized_cast_method(pending, pending.source_contract.cast_method, def),
             pending.kicked == Some(true),
             u16::from(x),
             state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
         .is_some();
     }
-    spell_costs_v1::selected_spell_quote_wide_x_v59(
+    spell_costs_v1::selected_spell_offer_with_grant_v1(
         def,
         source,
         state.objects.get(source).zone,
         CastMethodV4::Normal,
         false,
         0,
-        u16::from(x),
+        x,
         &[target],
         &[],
         player,
         state,
         &[],
+        sphinx_lore_cast_v1::CostGrant::selected(state, source),
         &crate::step_bound_v1::PreviewMeterV1::detached(),
     )
     .is_some()
@@ -15260,16 +15262,14 @@ fn graveyard_exile_cards_needed(
         .unwrap_or(0)
 }
 
-/// Nethergoyf's escape exiles "any number of other cards from your
-/// graveyard with four or more card types among them". Once the chosen
-/// cards cover the card types, the caster may keep choosing other graveyard
-/// cards until they finish: `Some` with the remaining candidates while that
-/// choice is open.
+/// Remaining graveyard choices and whether the current selection can
+/// finish. Nethergoyf can stop once it covers four card types. For an
+/// exile-X cost a longer selection may be cheaper than the current one.
 fn escape_extra_exile_candidates(
     pending: &PendingCast,
     def: &card_def::CardDef,
     state: &GameState,
-) -> Option<Vec<ObjectId>> {
+) -> Option<(Vec<ObjectId>, bool)> {
     if !cfg!(feature = "eternal-fixtures") || pending.escape_exile_finished_v1 {
         return None;
     }
@@ -15296,7 +15296,7 @@ fn escape_extra_exile_candidates(
         state,
         &pending.sacrifice_chosen,
     )?;
-    (!candidates.is_empty()).then_some(candidates)
+    (!candidates.is_empty()).then_some((candidates, true))
 }
 
 /// The "exile X cards from your graveyard" cost of this cast, if any:
@@ -15328,15 +15328,14 @@ fn pending_x_graveyard_exile(
     (!crate::eternal_vintage_e7b_v1::pending_retrace(state, pending)).then_some(blue_only)
 }
 
-/// The graveyard cards an "exile X cards" cost may take next, while
-/// exiling one more keeps the cast payable (X is the number exiled, and the
-/// announced X adds that much generic mana). `None` once none may.
+/// A prefix can continue if either the next count or the first discounted
+/// count is payable. Only the actual count can authorize finishing.
 fn x_graveyard_exile_candidates(
     pending: &PendingCast,
     def: &card_def::CardDef,
     state: &GameState,
     blue_only: bool,
-) -> Option<Vec<ObjectId>> {
+) -> Option<(Vec<ObjectId>, bool)> {
     let candidates = checked_graveyard_exile_candidates(
         pending.controller,
         pending.spell,
@@ -15348,13 +15347,24 @@ fn x_graveyard_exile_candidates(
         !blue_only || object_color_mask(state, card) & card_def::mana_color_mask(ManaColor::U) != 0
     })
     .collect::<Vec<_>>();
-    let first = *candidates.first()?;
-    let mut more = pending.clone();
-    more.sacrifice_chosen.push(first);
-    let x = u16::try_from(more.sacrifice_chosen.len()).ok()?;
-    let method = finalized_cast_method(&more, more.source_contract.cast_method, def);
-    pending_cast_quote_v1(def, &more, method, more.kicked == Some(true), x, state)?;
-    Some(candidates)
+    if candidates.is_empty() {
+        return None;
+    }
+    let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
+    let chosen = u16::try_from(pending.sacrifice_chosen.len()).ok()?;
+    let payable =
+        |x| pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state);
+    let next = chosen.checked_add(1)?;
+    let threshold = spell_costs_v1::herald_x_breakpoint_v1(
+        def,
+        method,
+        pending.mode_chosen.unwrap_or(0),
+        pending.controller,
+        state,
+    );
+    payable(next).or_else(|| payable(threshold.filter(|&x| x > next)?))?;
+    let can_finish = threshold.is_none_or(|x| chosen >= x || payable(chosen).is_some());
+    Some((candidates, can_finish))
 }
 
 /// An "exile X cards from your graveyard" cast announces X as the number of
@@ -15432,8 +15442,7 @@ fn foil_discard_candidates(player: PlayerId, source: ObjectId, state: &GameState
     cards
 }
 
-/// Exiles one more graveyard card for Nethergoyf's escape after its card
-/// types are covered.
+/// Chooses one more graveyard card for escape or an exile-X cost.
 fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<(), String> {
     let pending = state
         .engine
@@ -15442,7 +15451,7 @@ fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<()
         .ok_or("no cast is choosing escape cards")?;
     validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-    let candidates = escape_extra_exile_candidates(&pending, def, state)
+    let (candidates, _) = escape_extra_exile_candidates(&pending, def, state)
         .ok_or("the escape exile choice is not open")?;
     let Target::Object(object) = target else {
         return Err("an escape exile choice is a graveyard card".to_string());
@@ -15460,7 +15469,7 @@ fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<()
     Ok(())
 }
 
-/// Stops exiling further cards for Nethergoyf's escape.
+/// Stops choosing graveyard cards at a payable count.
 fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
     let pending = state
         .engine
@@ -15469,7 +15478,10 @@ fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
         .ok_or("no cast is choosing escape cards")?;
     validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-    if escape_extra_exile_candidates(&pending, def, state).is_none() {
+    if !matches!(
+        escape_extra_exile_candidates(&pending, def, state),
+        Some((_, true))
+    ) {
         return Err("the escape exile choice is not open".to_string());
     }
     state
@@ -15481,7 +15493,7 @@ fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the pending cast is offering Nethergoyf's further escape exiles.
+/// Whether the pending cast is offering further graveyard exiles.
 fn escape_extra_exile_open(state: &GameState) -> bool {
     state.engine.pending_cast.as_ref().is_some_and(|pending| {
         state.objects.try_get(pending.spell).is_some_and(|spell| {
@@ -15552,14 +15564,11 @@ fn staged_cast_x_options_v1(
     if payable_splice_codes(def, pending, state).is_some() {
         return Err("a staged Escape cast choosing splices has no cost record".to_string());
     }
-    let minimum = minimum_payable_cast_x(def, pending, state).ok_or("no payable X")?;
-    let maximum = maximum_payable_x(def, pending, state)
-        .filter(|&maximum| maximum >= minimum)
-        .ok_or("no payable X")?;
-    if minimum == 0 && maximum == u16::MAX {
+    let options = payable_cast_x(def, pending, state).ok_or("no payable X")?;
+    if options.full_range() {
         return Ok(None);
     }
-    Ok(Some((minimum..=maximum).collect()))
+    Ok(Some(options.values().collect()))
 }
 
 /// The staged Escape cast `pending`, read from the same cost definitions and
@@ -16635,7 +16644,7 @@ fn cast_target_prefix_is_payable(
     ) {
         return false;
     }
-    if spell_costs_v1::selected_spell_quote_with_grant_v1(
+    if spell_costs_v1::selected_spell_offer_with_grant_v1(
         def,
         spell,
         state.objects.get(spell).zone,
@@ -16767,7 +16776,16 @@ fn shatterskull_cast_targets(
         }
         let mut projected = pending.clone();
         projected.targets_chosen = picks.to_vec();
-        pending_cast_quote_v1(def, &projected, method, false, x, quote_state).is_some()
+        pending_cast_offer_metered_v1(
+            def,
+            &projected,
+            method,
+            false,
+            x,
+            quote_state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .is_some()
     };
     let flagbearer = statics::flagbearer_requirement_applies(state, pending.controller)
         .then(|| {
@@ -17013,11 +17031,22 @@ fn torch_target_payable_v1(
     let kicked = pending.kicked == Some(true);
     let x = pending.selected_x_v59().unwrap_or(0);
     let method = finalized_cast_method(&projected, pending.source_contract.cast_method, def);
-    pending_cast_quote_v1(def, &projected, method, kicked, x, state).is_some()
+    let payable = |method| {
+        pending_cast_offer_metered_v1(
+            def,
+            &projected,
+            method,
+            kicked,
+            x,
+            state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .is_some()
+    };
+    payable(method)
         || (method == CastMethodV4::Normal
             && pending.cast_mode.is_none()
-            && pending_cast_quote_v1(def, &projected, CastMethodV4::Alternative, kicked, x, state)
-                .is_some())
+            && payable(CastMethodV4::Alternative))
 }
 
 /// Kaervek's Torch (Pauper field wave Pf1c): false when no viable mode of
@@ -17099,7 +17128,7 @@ fn torch_mode_payable_v1(
     let quote = |quote_state: &GameState, method: CastMethodV4, target: Target| {
         #[cfg(test)]
         crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(meter, "Torch target quote");
-        spell_costs_v1::selected_spell_quote_with_grant_v1(
+        spell_costs_v1::selected_spell_offer_with_grant_v1(
             def,
             id,
             zone,
@@ -17476,7 +17505,7 @@ fn viable_pending_spell_forms(
     if def.kicked_target_spec.is_some() && pending.kicked.is_some() {
         let kicked = pending.kicked == Some(true);
         let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
-        if pending_cast_quote_metered_v1(
+        if pending_cast_offer_metered_v1(
             def,
             pending,
             method,
@@ -17589,7 +17618,7 @@ fn viable_pending_spell_forms(
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
                 && pending_cast_form_timing_ok(types, keywords, pending, state)
-                && pending_cast_quote_metered_v1(
+                && pending_cast_offer_metered_v1(
                     def,
                     &selected,
                     method,
@@ -17638,7 +17667,7 @@ fn viable_pending_spell_forms(
                     |spec| fixed_x_target_prefix_can_complete(def, &selected, spec, &[], state),
                 );
             fixed_x_targets_ok
-                && pending_cast_quote_metered_v1(
+                && pending_cast_offer_metered_v1(
                     def,
                     &selected,
                     CastMethodV4::Normal,
@@ -17739,7 +17768,7 @@ fn payable_cast_modes(
     }
     let mut modes = Vec::new();
     if pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_metered_v1(
+        && pending_cast_offer_metered_v1(
             def,
             pending,
             CastMethodV4::Normal,
@@ -17755,7 +17784,7 @@ fn payable_cast_modes(
     // A crossing in the Normal quote's preview ends the menu.
     if !meter.crossed()
         && pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_metered_v1(
+        && pending_cast_offer_metered_v1(
             def,
             pending,
             CastMethodV4::Alternative,
@@ -17850,6 +17879,38 @@ fn pending_cast_quote_v1(
         state,
         &crate::step_bound_v1::PreviewMeterV1::detached(),
     )
+}
+
+/// A form or target offer may still work at the Herald threshold even
+/// when the minimum X fails. Never substitute a different X after selection.
+fn pending_cast_offer_metered_v1(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    method: CastMethodV4,
+    kicked: bool,
+    minimum: u16,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Option<spell_costs_v1::SpellManaPaymentV1> {
+    let quote = |x| pending_cast_quote_metered_v1(def, pending, method, kicked, x, state, meter);
+    if let Some(x) = pending.selected_x_v59() {
+        return (x >= minimum).then(|| quote(x)).flatten();
+    }
+    quote(minimum).or_else(|| {
+        if meter.crossed() {
+            return None;
+        }
+        let next = spell_costs_v1::herald_offer_x_v1(
+            def,
+            pending.spell,
+            method,
+            pending.mode_chosen.unwrap_or(0),
+            pending.controller,
+            state,
+            minimum,
+        )?;
+        quote(next)
+    })
 }
 
 /// [`pending_cast_quote_v1`] whose compound-cost preview charges `meter`.
@@ -18087,7 +18148,7 @@ fn free_cast_projection_quote(
         &projected,
     ))
     .max(kicker_min_x(def, kicked));
-    pending_cast_quote_metered_v1(
+    pending_cast_offer_metered_v1(
         def,
         pending,
         CastMethodV4::Normal,
@@ -18261,16 +18322,45 @@ pub(crate) fn march_can_omit(state: &GameState, p: &PendingCast, omit: usize) ->
         .is_some()
 }
 
-fn maximum_payable_x(
+/// Dense action indices address one or two increasing runs of genuine X
+/// values. Half-open u32 endpoints can represent 65536 without allocating
+/// or confusing a sparse menu ending at 65535 with the full range.
+struct PayableCastX {
+    lower: std::ops::Range<u32>,
+    upper: std::ops::Range<u32>,
+}
+
+impl PayableCastX {
+    fn len(&self) -> usize {
+        self.lower.len() + self.upper.len()
+    }
+
+    fn full_range(&self) -> bool {
+        self.len() == usize::from(u16::MAX) + 1
+    }
+
+    fn values(&self) -> impl Iterator<Item = u16> {
+        self.lower
+            .clone()
+            .chain(self.upper.clone())
+            .map(|x| x as u16)
+    }
+}
+
+fn payable_cast_x(
     def: &card_def::CardDef,
     pending: &PendingCast,
     state: &GameState,
-) -> Option<u16> {
+) -> Option<PayableCastX> {
+    let minimum = minimum_payable_cast_x(def, pending, state)?;
     let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
     // "Exile X cards from your graveyard": X is the number exiled.
     if let Some(x) = forced_cast_x(pending, def, state) {
         return pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
-            .map(|_| x);
+            .map(|_| PayableCastX {
+                lower: u32::from(x)..u32::from(x) + 1,
+                upper: 0..0,
+            });
     }
     // Splice onto Arcane: at most the splice cards in hand.
     let cap =
@@ -18312,16 +18402,46 @@ fn maximum_payable_x(
         state,
     )
     .map_or(cap, |serra_cap| cap.min(serra_cap));
-    let payable = |x| {
+    let wide = supports_wide_cast_x_v59(pending.source_contract.card_def, def);
+    let maximum = if wide { u16::MAX } else { u16::from(cap) };
+    let breakpoint = spell_costs_v1::herald_x_breakpoint_v1(
+        def,
+        method,
+        pending.mode_chosen.unwrap_or(0),
+        pending.controller,
+        state,
+    );
+    payable_cast_x_runs(minimum, maximum, wide, breakpoint, |x| {
         pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
             .is_some()
-    };
-    if supports_wide_cast_x_v59(pending.source_contract.card_def, def) {
-        maximum_monotone_x_v59(u16::MAX, payable)
-    } else {
-        // Retain the frozen query domain and descending order for other roots.
-        (0..=cap).rev().map(u16::from).find(|&x| payable(x))
+    })
+}
+
+fn payable_cast_x_runs(
+    minimum: u16,
+    maximum: u16,
+    wide: bool,
+    breakpoint: Option<u16>,
+    payable: impl Fn(u16) -> bool,
+) -> Option<PayableCastX> {
+    if minimum > maximum {
+        return None;
     }
+    let run = |start: u16, end: u16| {
+        let last = if wide {
+            maximum_monotone_x_v59(end - start, |offset| payable(start + offset))
+                .map(|offset| start + offset)
+        } else {
+            // Preserve descending quotes for the bounded, ordinary domain.
+            (start..=end).rev().find(|&x| payable(x))
+        };
+        last.map_or(0..0, |x| u32::from(start)..u32::from(x) + 1)
+    };
+    let (lower, upper) = match breakpoint.filter(|&x| minimum < x && x <= maximum) {
+        Some(x) => (run(minimum, x - 1), run(x, maximum)),
+        None => (run(minimum, maximum), 0..0),
+    };
+    (!lower.is_empty() || !upper.is_empty()).then_some(PayableCastX { lower, upper })
 }
 
 fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
@@ -18343,7 +18463,7 @@ fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
             && (def.spell_effect)() == Some(EffectOp::LoseOpponentsLifeXThenGainLifeLost))
 }
 
-/// Once the form, targets and cost branches are fixed, X only adds a
+/// Within a run with fixed form, targets and reductions, X only adds a
 /// nonnegative generic total before fixed increases/reductions. Source and
 /// nonmana requirements do not become easier when that generic total rises.
 /// Query the same exact planner, without constructing 65536 speculative plans.
@@ -18378,16 +18498,12 @@ pub(crate) fn validate_full_range_cast_x_v59(
     if pending.controller != player
         || pending.spell != spell
         || pending_cast_action_stage(state, pending)? != PendingCastActionStage::ChooseXValue
-        || crate::standard_cards_v1::minimum_x(
-            &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
-            &pending.targets_chosen,
-            state,
-        ) != 0
-        || maximum_payable_x(
+        || !payable_cast_x(
             &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
             pending,
             state,
-        ) != Some(u16::MAX)
+        )
+        .is_some_and(|options| options.full_range())
     {
         return Err("full-range X differs from its genuine pending cast".into());
     }
@@ -18619,7 +18735,7 @@ fn is_castable_with_cost_grant(
                     player,
                     targeting_source_for_object(state, id),
                     state,
-                ) && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                ) && spell_costs_v1::selected_spell_offer_with_grant_v1(
                     def,
                     id,
                     state.objects.get(id).zone,
@@ -18670,7 +18786,7 @@ fn is_castable_with_cost_grant(
                         targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                         state,
                     )
-                    && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                    && spell_costs_v1::selected_spell_offer_with_grant_v1(
                         def,
                         id,
                         state.objects.get(id).zone,
@@ -18781,7 +18897,7 @@ fn is_castable_with_cost_grant(
             (0..=limit).any(|x| {
                 let payable = |kicked| {
                     !meter.crossed()
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -18866,7 +18982,7 @@ fn is_castable_with_cost_grant(
                     )
                 } else {
                     viable_modes().into_iter().any(|mode| {
-                        spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -18891,7 +19007,7 @@ fn is_castable_with_cost_grant(
                 {
                     return false;
                 }
-                spell_costs_v1::selected_spell_quote_with_grant_v1(
+                spell_costs_v1::selected_spell_offer_with_grant_v1(
                     def,
                     id,
                     state.objects.get(id).zone,
@@ -18953,7 +19069,7 @@ fn is_castable_with_cost_grant(
                                 targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
                                 def,
                                 id,
                                 state.objects.get(id).zone,
@@ -19011,7 +19127,7 @@ fn is_castable_with_cost_grant(
                                 ),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
                                 def,
                                 id,
                                 state.objects.get(id).zone,
@@ -19059,7 +19175,7 @@ fn is_castable_with_cost_grant(
                             targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                             state,
                         )
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -25647,12 +25763,7 @@ fn decide_cast_x(
             option_count: u16::try_from(codes.len()).expect("splice combinations fit within u16"),
         });
     }
-    let minimum = minimum_payable_cast_x(def, pending, state);
-    let Some((minimum, maximum)) = minimum.and_then(|minimum| {
-        maximum_payable_x(def, pending, state)
-            .filter(|&maximum| maximum >= minimum)
-            .map(|maximum| (minimum, maximum))
-    }) else {
+    let Some(options) = payable_cast_x(def, pending, state) else {
         let cast_method = finalized_cast_method(pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
         abort_cast(state, pending, cast_method);
@@ -25660,17 +25771,17 @@ fn decide_cast_x(
     };
     // The Spellbench neutral contract poses the forced X = 0 as an
     // explicit singleton numeric choice.
-    if maximum == minimum && !(state.engine.spellbench_neutral_v1.choices && maximum == 0) {
+    let first = options.values().next().expect("nonempty X menu");
+    if options.len() == 1 && !(state.engine.spellbench_neutral_v1.choices && first == 0) {
         state
             .engine
             .pending_cast
             .as_mut()
             .unwrap()
-            .set_selected_x_v59(minimum);
+            .set_selected_x_v59(first);
         return drain_pending_cast_or_decide(state);
     }
-    // Option `i` announces X = `minimum + i`.
-    if minimum == 0 && maximum == u16::MAX {
+    if options.full_range() {
         return Some(Decision::ChooseFullRangeCastXValueV59 {
             player: pending.controller,
             spell: pending.spell,
@@ -25679,7 +25790,7 @@ fn decide_cast_x(
     Some(Decision::ChooseEffectOption {
         player: pending.controller,
         source: pending.spell,
-        option_count: u16::try_from(u32::from(maximum) - u32::from(minimum) + 1)
+        option_count: u16::try_from(options.len())
             .expect("full-range X uses its appended decision"),
     })
 }
@@ -26180,7 +26291,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             candidates,
         });
     }
-    if let Some(candidates) = escape_extra_exile_candidates(&pending, def, state) {
+    if let Some((candidates, can_finish)) = escape_extra_exile_candidates(&pending, def, state) {
         let chosen = pending.sacrifice_chosen.len();
         return Some(Decision::ChooseEffectTargets {
             player: pending.controller,
@@ -26189,7 +26300,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             min_targets: 0,
             max_targets: u16::try_from(chosen + candidates.len()).unwrap_or(u16::MAX),
             legal_targets: candidates.into_iter().map(Target::Object).collect(),
-            can_finish: true,
+            can_finish,
         });
     }
 
@@ -41856,18 +41967,13 @@ fn apply_pending_cast_effect_option(
                     .set_selected_x_v59(u16::from(code));
                 return Ok(());
             }
-            let maximum = maximum_payable_x(def, &pending, state)
+            let options = payable_cast_x(def, &pending, state)
                 .ok_or("pending X choice has no payable value")?;
-            let minimum = minimum_payable_cast_x(def, &pending, state)
-                .ok_or("pending X choice has no payable value")?;
-            let x_value = option_index
-                .checked_add(minimum)
-                .ok_or_else(|| "chosen X exceeds the native u16 range".to_string())?;
-            // A forced X (maximum equal to minimum) is never posed, except the
-            // Spellbench neutral contract's explicit X = 0 singleton.
-            let neutral_forced_zero =
-                state.engine.spellbench_neutral_v1.choices && maximum == 0 && minimum == 0;
-            if (maximum <= minimum && !neutral_forced_zero) || x_value > maximum {
+            let x_value = options
+                .values()
+                .nth(usize::from(option_index))
+                .ok_or("chosen X is outside the currently payable range")?;
+            if options.len() == 1 && !(state.engine.spellbench_neutral_v1.choices && x_value == 0) {
                 return Err("chosen X is outside the currently payable range".to_string());
             }
             state
