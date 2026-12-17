@@ -41,7 +41,7 @@ fn v3_search_handles_library_roots_in_both_contracts_and_maps_physical_indices()
                 vec!["Forest", "Island", "Snow-Covered Forest", "Lightning Bolt"]
             };
             for v2 in [false, true] {
-                let state = crate::rl_session::search_library_fixture_v3(
+                let state = crate::rl_session::search_sampling_fixture_v3(
                     actor, form, &names, true, false, false,
                 );
                 let session = if v2 {
