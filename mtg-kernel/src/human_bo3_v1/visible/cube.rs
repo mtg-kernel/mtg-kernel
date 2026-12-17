@@ -263,7 +263,7 @@ impl Renderer<'_> {
         };
         let verb = match g.kind {
             CostKind::DiscardCards => "Discard",
-            CostKind::ExileFromGraveyard if g.can_finish => "Exile another card",
+            CostKind::ExileFromGraveyard if g.can_finish => "Also exile",
             CostKind::ExileFromGraveyard => "Exile",
             CostKind::TapPermanents => "Tap",
             CostKind::SacrificeLands

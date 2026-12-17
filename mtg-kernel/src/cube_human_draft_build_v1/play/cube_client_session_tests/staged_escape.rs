@@ -203,6 +203,12 @@ fn projected_menu(game: &FastActorSessionV1) -> (Vec<Action>, Value) {
             } => {
                 let name = crate::card_def::CARD_DEFS[candidate.card_db_id as usize].name;
                 assert!(label.contains(&format!("{name} [")), "{label}");
+                if g.escape && g.can_finish {
+                    assert!(
+                        label.starts_with(&format!("Also exile {name} [")),
+                        "{label}"
+                    );
+                }
             }
             Action::FinishEffectSelection { .. } => {
                 assert!(g.can_finish && label.starts_with("Finish"), "{label}")
@@ -573,6 +579,125 @@ fn bone_shards_hides_discard_and_reused_exile_until_payment() {
     }
 }
 
+fn check_fixed_breach(game: &FastActorSessionV1, spell: ObjectId) {
+    let state = game.game_state();
+    let expected = super::breach_escape::fixed_cost(state, spell, 3, &[]);
+    super::breach_escape::public_cost(state, Some(&expected));
+}
+
+fn pay_discard_and_breach(
+    game: &mut FastActorSessionV1,
+    spell: ObjectId,
+    discarded: ObjectId,
+    cards: &[ObjectId],
+) {
+    for viewer in SEATS {
+        let ext = live(game.game_state(), viewer).extensions;
+        assert!(ext.pending_cast_object_cost.is_none());
+        let EscapeStageV1::Paying {
+            breach: true,
+            costs_chosen: true,
+            order_chosen: false,
+            groups,
+            ..
+        } = ext.pending_staged_escape_v1.unwrap().stage
+        else {
+            panic!("expected the payment order menu for {viewer:?}")
+        };
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].kind, CostKind::DiscardCards);
+        assert_eq!(groups[0].count, Some(1));
+        assert!(groups[1].escape);
+        assert_eq!(groups[1].count, Some(3));
+        assert!(groups.iter().all(|group| group.selected.is_empty()));
+    }
+    option(game, 0);
+    pick(game, discarded);
+    for &id in &cards[..3] {
+        pick(game, id);
+    }
+    assert_eq!(
+        game.game_state().stack.last().unwrap().discarded,
+        [discarded]
+    );
+    resolve(game, spell, Zone::Graveyard);
+    let state = game.game_state();
+    assert_eq!(state.objects.get(discarded).zone, Zone::Graveyard);
+    assert!(cards[..3]
+        .iter()
+        .all(|&id| state.objects.get(id).zone == Zone::Exile));
+}
+
+#[test]
+fn bitter_triumph_switches_to_staged_escape_on_discard_choice() {
+    for actor in SEATS {
+        let (mut state, spell) = breach(actor, "Bitter Triumph", ManaColor::B, 2);
+        let victim = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let discard = put(&mut state, actor, "Forest", Zone::Hand);
+        let cards = fuel(&mut state, actor, 4);
+        let life = state.players[actor.index()].life;
+        let mut game = start(actor, state);
+        cast(&mut game, spell);
+        check_fixed_breach(&game, spell);
+        pick(&mut game, victim);
+        check_fixed_breach(&game, spell);
+        play(&mut game, |a| {
+            matches!(
+                a,
+                Action::ChooseCastMode {
+                    mode: engine::CastMode::Normal,
+                    ..
+                }
+            )
+        });
+        pay_discard_and_breach(&mut game, spell, discard, &cards);
+        assert_eq!(game.game_state().players[actor.index()].life, life);
+        assert_eq!(game.game_state().objects.get(victim).zone, Zone::Graveyard);
+    }
+}
+
+#[test]
+fn escalated_collective_brutality_switches_to_staged_escape_after_last_target() {
+    for actor in SEATS {
+        let (mut state, spell) = breach(actor, "Collective Brutality", ManaColor::B, 2);
+        let victim = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let discard = put(&mut state, actor, "Forest", Zone::Hand);
+        let cards = fuel(&mut state, actor, 4);
+        let mut game = start(actor, state);
+        cast(&mut game, spell);
+        check_fixed_breach(&game, spell);
+        // Mode 5 gives a creature -2/-2 and drains the opponent for two.
+        play(&mut game, |a| {
+            matches!(a, Action::ChooseSpellMode { mode_index: 5, .. })
+        });
+        check_fixed_breach(&game, spell);
+        pick(&mut game, victim);
+        check_fixed_breach(&game, spell);
+        let opponent = TargetRefV1::Player {
+            player: actor.opponent().into(),
+        };
+        play(
+            &mut game,
+            |a| matches!(a, Action::ChooseTarget { target, .. } if target == &opponent),
+        );
+        pay_discard_and_breach(&mut game, spell, discard, &cards);
+        let state = game.game_state();
+        assert_eq!(state.objects.get(victim).zone, Zone::Graveyard);
+        assert_eq!(state.players[actor.index()].life, 22);
+        assert_eq!(state.players[actor.opponent().index()].life, 18);
+    }
+}
+
 #[test]
 fn kappa_can_finish_without_tapping_or_after_two_artifacts() {
     for actor in SEATS {
@@ -811,7 +936,10 @@ fn flashback_first_and_printed_fixed_route_menus_keep_their_hashes_and_score() {
     }
 }
 
-fn bad_history(view: &history::HeartfireHistoryObservationV1, edit: impl FnOnce(&mut Value)) {
+fn rehashed_history(
+    view: &history::HeartfireHistoryObservationV1,
+    edit: impl FnOnce(&mut Value),
+) -> history::HeartfireHistoryObservationV1 {
     let mut value = serde_json::to_value(view).unwrap();
     edit(&mut value["extensions"]);
     value
@@ -819,8 +947,11 @@ fn bad_history(view: &history::HeartfireHistoryObservationV1, edit: impl FnOnce(
         .unwrap()
         .remove("visible_projection_hash");
     value["visible_projection_hash"] = rl::stable_hash_json(&value).unwrap().into();
-    let altered: history::HeartfireHistoryObservationV1 = serde_json::from_value(value).unwrap();
-    assert!(history::validate(&altered).is_err());
+    serde_json::from_value(value).unwrap()
+}
+
+fn bad_history(view: &history::HeartfireHistoryObservationV1, edit: impl FnOnce(&mut Value)) {
+    assert!(history::validate(&rehashed_history(view, edit)).is_err());
 }
 
 #[test]
@@ -836,6 +967,9 @@ fn altered_state_and_rehashed_history_cannot_forge_exiles_or_finish() {
     let surface = PolicySurfaceV5::new();
     let h = history::observe(&state, &surface, actor, 0, 0, 0, 1).unwrap();
     history::validate(&h).unwrap();
+    let unchanged = rehashed_history(&h, |_| {});
+    history::validate(&unchanged).unwrap();
+    assert_eq!(unchanged, h);
     for bad in [foreign, cards[0], spell, ObjectId(u32::MAX)] {
         let mut changed = reload(&state);
         changed
