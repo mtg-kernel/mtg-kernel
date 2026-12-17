@@ -3625,6 +3625,10 @@ mod tests {
         assert!(surface.scan_active());
     }
 
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     fn standalone_binding_states() -> (GameState, GameState) {
         let mut legacy =
             GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6, 7], |c| format!("card-{c}"), 99);
@@ -3641,6 +3645,11 @@ mod tests {
         (legacy, v2)
     }
 
+    // These envelope bytes predate the Foundations life-loss ledger and turn anchor.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn surface_binding_envelopes_are_diagnostic_dispatched_with_exact_goldens() {
         let (legacy, v2) = standalone_binding_states();

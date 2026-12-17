@@ -6379,6 +6379,11 @@ mod tests {
         );
     }
 
+    // These envelope bytes predate the Foundations life-loss ledger and turn anchor.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn diagnostic_state_hash_contract_and_golden_value_are_frozen() {
         let (lib0, lib1) = two_card_libraries();
