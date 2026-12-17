@@ -2930,6 +2930,49 @@ mod tests {
 
         #[cfg(feature = "eternal-fixtures")]
         #[test]
+        fn replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision() {
+            use crate::engine::ReplacedManaAbilityV1::Printed;
+            use crate::mana::ManaColor;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, "Geothermal Crevice", Zone::Battlefield);
+                put(&mut state, actor, "Contamination", Zone::Battlefield);
+                put(&mut state, actor, "Dark Ritual", Zone::Hand);
+                let extra =
+                    Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), None);
+                for session in [
+                    FastActorSessionV1::from_v3_fixture_state(state.clone()),
+                    FastActorSessionV1::from_cube_v1_fixture_state(state),
+                ] {
+                    let current = session.current.as_ref().unwrap();
+                    let row = |action| {
+                        let wanted = PolicyActionV5::Surface(SurfaceAction::Action(action));
+                        current
+                            .candidates
+                            .iter()
+                            .find(|c| c.policy_action == wanted)
+                            .unwrap()
+                    };
+                    let free = row(Action::ActivateManaAbility(land));
+                    let sacrifice = row(extra.clone());
+                    assert_ne!(free.semantic, sacrifice.semantic);
+                    assert_eq!(
+                        flat_validate_semantic_policy_pair_for_contract_v1(&session, sacrifice),
+                        Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                    );
+                    assert_eq!(
+                        flat_validate_origin_decision_for_contract_v1(&session, current),
+                        Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                    );
+                    assert!(v3_slice(&session).is_err());
+                    assert!(try_encoded_v4(&session).is_err());
+                }
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
         fn cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats() {
             use crate::mana::ManaColor;
 

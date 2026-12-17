@@ -554,6 +554,475 @@ fn optional_source<'a>(observation: &LabelInput<'a>) -> Result<&'a CardStableRef
         .ok_or(Error::UnsupportedPrompt)
 }
 
+/// #1221: the life fee of a shockland's as-enters menu ("As this land enters,
+/// you may pay 2 life. If you don't, it enters tapped."). The eternal C2a
+/// entry hook issues it with the land's controller choosing, option 0
+/// declining and option 1 paying. It offers both while that player has the
+/// life. When paying for a land that entered together with this one left too
+/// little, it offers option 0 alone. `None` unless every visible fact matches
+/// that issuer and no pending cast, activation, discard, optional cost, spell
+/// copy or effect could own the menu instead; an arbitrary menu is never read
+/// as a payment.
+fn shockland_entry_life_fee(
+    source: &CardStableRefV1,
+    option_count: u16,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<i32> {
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || !crate::eternal_cube_c2a_v1::SHOCKLANDS.contains(&def.name)
+    {
+        return None;
+    }
+    let fee = crate::eternal_cube_c2a_v1::as_enters_life_cost(def.name)?;
+    let surface = &observation.projection.surface;
+    let context = &surface.engine_context;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    let offered = if surface.life_totals[seat] >= fee {
+        2
+    } else {
+        1
+    };
+    (option_count == offered
+        && source.zone == Zone::Battlefield
+        && source.controller == human
+        && surface.battlefield[seat]
+            .iter()
+            .any(|card| card.stable == *source)
+        && context.pending_cast.is_none()
+        && context.pending_activation.is_none()
+        && context.pending_discard.is_none()
+        && context.pending_optional_cost.is_none()
+        && context.pending_optional_cost_sacrifice.is_none()
+        && context.pending_spell_copy.is_none()
+        && context.pending_effect.is_none())
+    .then_some(fee)
+}
+
+/// #1223: the basic land types of Multiversal Passage's as-enters menu ("As
+/// this land enters, choose a basic land type."), in the order the eternal
+/// C2a entry hook offers them, each with the color of the mana its
+/// intrinsic ability adds (305.6).
+const PASSAGE_BASIC_LAND_TYPES: [(card_def::Subtype, &str, ManaColor); 5] = [
+    (card_def::Subtype::Plains, "Plains", ManaColor::W),
+    (card_def::Subtype::Island, "Island", ManaColor::U),
+    (card_def::Subtype::Swamp, "Swamp", ManaColor::B),
+    (card_def::Subtype::Mountain, "Mountain", ManaColor::R),
+    (card_def::Subtype::Forest, "Forest", ManaColor::G),
+];
+
+/// #1223: the human's visible Multiversal Passage: `source` is that exact
+/// battlefield incarnation, under the human's control.
+fn passage_card<'a>(
+    source: &CardStableRefV1,
+    observation: &LabelInput<'a>,
+    human: PlayerSeatV1,
+) -> Option<&'a crate::rl::CardPublicV2> {
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || def.name != crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+        || source.zone != Zone::Battlefield
+        || source.controller != human
+    {
+        return None;
+    }
+    let projection: &'a crate::rl::PublicObservationProjectionV5 = observation.projection;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    projection.surface.battlefield[seat]
+        .iter()
+        .find(|card| card.stable == *source)
+}
+
+/// #1223: the human's visible Multiversal Passage whose as-enters menus the
+/// eternal C2a entry hook issues with its controller choosing: first one
+/// option per basic land type, then, while that player has the life, the
+/// shockland life fee. `None` unless the source is that exact battlefield
+/// incarnation and no pending cast, activation, discard, optional cost,
+/// spell copy or effect could own the menu instead.
+fn passage_entry_card<'a>(
+    source: &CardStableRefV1,
+    observation: &LabelInput<'a>,
+    human: PlayerSeatV1,
+) -> Option<&'a crate::rl::CardPublicV2> {
+    let context = &observation.projection.surface.engine_context;
+    if context.pending_cast.is_some()
+        || context.pending_activation.is_some()
+        || context.pending_discard.is_some()
+        || context.pending_optional_cost.is_some()
+        || context.pending_optional_cost_sacrifice.is_some()
+        || context.pending_spell_copy.is_some()
+        || context.pending_effect.is_some()
+    {
+        return None;
+    }
+    passage_card(source, observation, human)
+}
+
+/// #1223: the mana an engine-issued mana row of the human's Multiversal
+/// Passage adds, when it is the intrinsic "{T}: Add [mana]." of a basic land
+/// type the untapped visible incarnation has (305.6): its chosen type, or
+/// one an effect such as Urborg, Tomb of Yawgmoth or Yavimaya, Cradle of
+/// Growth adds. `None` for any other color (the any-color ability Alpine
+/// Moon gives a land whose types it removed, or a replaced output) and for a
+/// row with a cost target.
+fn passage_land_type_mana(
+    source: &CardStableRefV1,
+    mana_choice: Option<ManaColor>,
+    cost_target: Option<&CardStableRefV1>,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<ManaColor> {
+    let choice = mana_choice?;
+    let card = passage_card(source, observation, human)?;
+    (cost_target.is_none()
+        && !card.tapped
+        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _, adds)| {
+            *adds == choice
+                && card
+                    .characteristics
+                    .effective_subtype_ids
+                    .contains(&subtype.stable_id())
+        }))
+    .then_some(choice)
+}
+
+/// #1223: Multiversal Passage's life fee, offered only after its type
+/// choice. Its two options tell it from the five of that choice. Its visible
+/// incarnation must also have a basic land type, as it does once one is
+/// chosen. Its controller always has the life here: the land asks for its
+/// type only when no other entry payment waits, and then enters tapped
+/// without a menu if the life is gone.
+fn passage_entry_life_fee(
+    source: &CardStableRefV1,
+    option_count: u16,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<i32> {
+    let card = passage_entry_card(source, observation, human)?;
+    let fee = crate::eternal_cube_c2a_v1::as_enters_life_cost(
+        crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE,
+    )?;
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    (option_count == 2
+        && observation.projection.surface.life_totals[seat] >= fee
+        && PASSAGE_BASIC_LAND_TYPES.iter().any(|(subtype, _, _)| {
+            card.characteristics
+                .effective_subtype_ids
+                .contains(&subtype.stable_id())
+        }))
+    .then_some(fee)
+}
+
+/// #1224: the basic land types that Urborg, Tomb of Yawgmoth ("Each land is
+/// a Swamp in addition to its other land types.") and Yavimaya, Cradle of
+/// Growth ("Each land is a Forest ...") give every land of either seat, each
+/// with the color its intrinsic "{T}: Add [mana]." adds (305.6).
+const GRANTED_LAND_TYPE_MANA: [(card_def::Subtype, ManaColor); 2] = [
+    (card_def::Subtype::Swamp, ManaColor::B),
+    (card_def::Subtype::Forest, ManaColor::G),
+];
+
+/// #1224: the mana an engine-issued mana row of the human's untapped visible
+/// land adds through such a type it visibly has, when its printed definition
+/// has no ability of that color: the engine then grants the type's tap for
+/// one mana. A printed ability of the color keeps its own row, cost and
+/// restriction. `None` for any other color, a row with a cost target, or an
+/// incarnation that is not the human's visible untapped land of that type.
+fn land_type_granted_mana(
+    source: &CardStableRefV1,
+    mana_choice: Option<ManaColor>,
+    cost_target: Option<&CardStableRefV1>,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<ManaColor> {
+    let choice = mana_choice?;
+    let (subtype, _) = GRANTED_LAND_TYPE_MANA
+        .iter()
+        .find(|(_, adds)| *adds == choice)?;
+    let def = card_def::CARD_DEFS.get(source.card_db_id as usize)?;
+    if !cfg!(feature = "eternal-fixtures")
+        || cost_target.is_some()
+        || source.zone != Zone::Battlefield
+        || source.controller != human
+    {
+        return None;
+    }
+    let seat = match human {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    };
+    let card = observation.projection.surface.battlefield[seat]
+        .iter()
+        .find(|card| card.stable == *source)?;
+    let printed = def
+        .primary_mana_ability_choices(card.chosen_color)
+        .contains(&choice)
+        || def
+            .additional_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&choice))
+        || def
+            .restricted_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&choice));
+    (!printed
+        && !card.tapped
+        && card.characteristics.type_flags.land
+        && card
+            .characteristics
+            .effective_subtype_ids
+            .contains(&subtype.stable_id()))
+    .then_some(choice)
+}
+
+/// The amount a printed simple tap adds when its definition carries a
+/// conditional yield that the human label states: the fixed {C} of the fast
+/// mana rocks and Monoliths, and Tolarian Academy's count of artifacts.
+/// Every other tap keeps its one-mana label.
+fn stated_tap_yield(def: &card_def::CardDef) -> Option<ManaAbilityAmountDef> {
+    use card_def::{CardType, DynamicValueDef as V};
+    let value = def.conditional_tap_yield?;
+    let stated = matches!(
+        (def.name, value),
+        ("Sol Ring" | "Mana Crypt", V::Fixed(2))
+            | (
+                "Mana Vault" | "Grim Monolith" | "Basalt Monolith",
+                V::Fixed(3)
+            )
+            | (
+                "Tolarian Academy",
+                V::ControlledPermanentsWithType(CardType::Artifact)
+            )
+    );
+    (cfg!(feature = "eternal-fixtures") && stated).then_some(ManaAbilityAmountDef::Dynamic(value))
+}
+
+/// Whether a printed rich mana amount other than a fixed one has a human
+/// label: Gaea's Cradle's count of creatures and Everflowing Chalice's count
+/// of its charge counters. Other board-dependent amounts stay unsupported.
+fn stated_rich_amount(def: &card_def::CardDef, amount: ManaAbilityAmountDef) -> bool {
+    use card_def::{CardType, DynamicValueDef as V};
+    cfg!(feature = "eternal-fixtures")
+        && matches!(
+            (def.name, amount),
+            (
+                "Gaea's Cradle",
+                ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature))
+            ) | (
+                "Everflowing Chalice",
+                ManaAbilityAmountDef::ChargeCountersOnSourceV1
+            )
+        )
+}
+
+/// The mana one activation adds, as its printed amount or the public rule
+/// that counts it when the ability resolves.
+fn printed_mana_added(
+    amount: ManaAbilityAmountDef,
+    choice: ManaColor,
+    source_name: &str,
+) -> Result<String, Error> {
+    use card_def::{CardType, DynamicValueDef as V};
+    let mana = color(choice);
+    Ok(match amount {
+        ManaAbilityAmountDef::Fixed(amount) => format!("{amount} {{{mana}}}"),
+        ManaAbilityAmountDef::Dynamic(V::Fixed(amount)) if amount > 0 => {
+            format!("{amount} {{{mana}}}")
+        }
+        // Tolarian Academy. `EffectOp::AddManaDynamic` adds eight at most.
+        ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Artifact)) => {
+            format!("{{{mana}}} for each artifact you control (at most 8)")
+        }
+        ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature)) => {
+            format!("{{{mana}}} for each creature you control")
+        }
+        ManaAbilityAmountDef::ChargeCountersOnSourceV1 => {
+            format!("{{{mana}}} for each charge counter on {source_name}")
+        }
+        _ => return Err(Error::UnsupportedPrompt),
+    })
+}
+
+/// The spending rule a runtime hook gives the mana of these printed
+/// abilities (`eternal_vintage_v1::restrict_produced_mana` and
+/// `eternal_cube_c3c_v1::restrict_produced_mana`). Their definitions list no
+/// restricted mana ability, so the definition alone reads as unrestricted.
+/// Mana a land type grants never reaches these hooks.
+fn produced_mana_restriction(def: &card_def::CardDef) -> &'static str {
+    if !cfg!(feature = "eternal-fixtures") {
+        ""
+    } else if def.name == "Mishra's Workshop" {
+        ", spend only to cast artifact spells"
+    } else if def.name == crate::eternal_cube_c3c_v1::MIGHTSTONE {
+        ", can't be spent to cast nonartifact spells but can pay for abilities"
+    } else {
+        ""
+    }
+}
+
+/// Basalt Monolith's "{3}: Untap this artifact." and Grim Monolith's "{4}:
+/// Untap this artifact.": a mana cost alone, untapping its own source. The
+/// same program on any other card has no label here. This is the printed
+/// cost, and the label says so: Forensic Gadgeteer and Zirda, the Dawnwaker
+/// lower what the engine charges, and the observation does not show whether
+/// their abilities are active.
+fn monolith_untap_cost(
+    def: &card_def::CardDef,
+    ability: &card_def::ActivatedAbilityDef,
+) -> Option<Cost> {
+    let generic = match def.name {
+        crate::eternal_cube_c2c_v1::BASALT_MONOLITH => 3,
+        crate::eternal_e5a_v1::GRIM_MONOLITH => 4,
+        _ => return None,
+    };
+    let cost = Cost {
+        generic,
+        pips: &[],
+        x_count: 0,
+    };
+    (cfg!(feature = "eternal-fixtures")
+        && def.capability == card_def::CardCapability::Full
+        && ability.activation_zone == Zone::Battlefield
+        && ability.cost == [CostComponent::Mana(cost)]
+        && ability.target_spec == card_def::TargetSpec::None
+        && ability.activation_target_filter == card_def::ActivationTargetFilter::TargetSpecOnly
+        && !ability.sorcery_speed_only
+        && ability.face.is_none()
+        && ability.max_activations_per_turn.is_none()
+        && (ability.effect)() == crate::eternal_e5a_v1::untap_source())
+    .then_some(cost)
+}
+
+/// The ten fetchlands of the eternal catalog, each with the two land types
+/// its printed ability searches for: "{T}, Pay 1 life, Sacrifice this land:
+/// Search your library for a <first> or <second> card, put it onto the
+/// battlefield, then shuffle." Any card with either land type qualifies,
+/// basic or not.
+const FETCHLAND_LAND_TYPES: [(&str, card_def::Subtype, card_def::Subtype); 10] = [
+    (
+        "Arid Mesa",
+        card_def::Subtype::Mountain,
+        card_def::Subtype::Plains,
+    ),
+    (
+        "Bloodstained Mire",
+        card_def::Subtype::Swamp,
+        card_def::Subtype::Mountain,
+    ),
+    (
+        "Flooded Strand",
+        card_def::Subtype::Plains,
+        card_def::Subtype::Island,
+    ),
+    (
+        "Marsh Flats",
+        card_def::Subtype::Plains,
+        card_def::Subtype::Swamp,
+    ),
+    (
+        "Misty Rainforest",
+        card_def::Subtype::Forest,
+        card_def::Subtype::Island,
+    ),
+    (
+        "Polluted Delta",
+        card_def::Subtype::Island,
+        card_def::Subtype::Swamp,
+    ),
+    (
+        "Scalding Tarn",
+        card_def::Subtype::Island,
+        card_def::Subtype::Mountain,
+    ),
+    (
+        "Verdant Catacombs",
+        card_def::Subtype::Swamp,
+        card_def::Subtype::Forest,
+    ),
+    (
+        "Windswept Heath",
+        card_def::Subtype::Forest,
+        card_def::Subtype::Plains,
+    ),
+    (
+        "Wooded Foothills",
+        card_def::Subtype::Mountain,
+        card_def::Subtype::Forest,
+    ),
+];
+
+/// The two land type names of the human's own fetchland activation, when
+/// the row is that card's only printed ability with exactly the printed
+/// costs, timing and search, and its source is the exact current untapped
+/// incarnation on a visible battlefield. A frozen stack source or a tapped
+/// land keeps its handle but has no label here. The same program on any
+/// other card, or any other shape, has no label here either.
+fn fetchland_land_types(
+    def: &card_def::CardDef,
+    source: &CardStableRefV1,
+    ability_index: u8,
+    ability: &card_def::ActivatedAbilityDef,
+    observation: &LabelInput<'_>,
+    human: PlayerSeatV1,
+) -> Option<(&'static str, &'static str)> {
+    let land_type = |subtype| {
+        PASSAGE_BASIC_LAND_TYPES
+            .iter()
+            .find(|(basic, _, _)| *basic == subtype)
+            .map(|(_, name, _)| *name)
+    };
+    let &(_, first, second) = FETCHLAND_LAND_TYPES
+        .iter()
+        .find(|(name, _, _)| *name == def.name)?;
+    let search = EffectOp::SearchLibraryCardsToDestination {
+        player: PlayerRef::Controller,
+        filter: crate::effect::LibraryCardFilter::CardWithAnySubtypeV1([first, second]),
+        max_targets: 1,
+        destination: crate::effect::LibrarySearchDestinationV1::Battlefield { tapped: false },
+    };
+    if !(cfg!(feature = "eternal-fixtures")
+        && card_def::card_id_by_name(def.name) == Some(source.card_db_id)
+        && def.capability == card_def::CardCapability::Full
+        && def.activated_abilities.len() == 1
+        && ability_index == 0
+        && source.zone == Zone::Battlefield
+        && source.controller == human
+        && observation
+            .projection
+            .surface
+            .battlefield
+            .iter()
+            .flatten()
+            .any(|card| card.stable == *source && !card.tapped)
+        && ability.activation_zone == Zone::Battlefield
+        && ability.cost
+            == [
+                CostComponent::Tap,
+                CostComponent::PayLife(1),
+                CostComponent::SacrificeSelf,
+            ]
+        && ability.target_spec == card_def::TargetSpec::None
+        && ability.activation_target_filter == card_def::ActivationTargetFilter::TargetSpecOnly
+        && !ability.sorcery_speed_only
+        && ability.face.is_none()
+        && ability.max_activations_per_turn.is_none()
+        && (ability.effect)() == search)
+    {
+        return None;
+    }
+    Some((land_type(first)?, land_type(second)?))
+}
+
 fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
@@ -561,6 +1030,7 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
         | A::CastSpell { actor, .. }
         | A::ActivateManaAbility { actor, .. }
         | A::ActivateLandTypeManaV1 { actor, .. }
+        | A::ActivateReplacedManaAbilityV1 { actor, .. }
         | A::ActivateManaAbilityWithTwoCostTargetsV1 { actor, .. }
         | A::ActivateAbility { actor, .. }
         | A::TurnFaceUp { actor, .. }
@@ -885,6 +1355,2371 @@ fn bone_shards_cost_choice_has_a_fixed_seat_human_prompt() {
                 .filter(|label| label.starts_with("For Bone Shards [") && label.ends_with(&ending))
                 .count();
             assert_eq!(matching, 1, "{labels:?}");
+        }
+    }
+}
+
+/// #1221: an ordinary Blood Crypt land play issues the shockland's as-enters
+/// life payment (eternal wave C2a) as a two-choice menu with no pending effect.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn blood_crypt_entry_life_payment_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    fn edited(
+        actions: &[A],
+        edit: impl Fn(&mut PlayerSeatV1, &mut CardStableRefV1, &mut u16),
+    ) -> Vec<A> {
+        actions
+            .iter()
+            .cloned()
+            .map(|mut action| {
+                let A::ChooseEffectOption {
+                    actor,
+                    source,
+                    option_count,
+                    ..
+                } = &mut action
+                else {
+                    panic!("{action:?}");
+                };
+                edit(actor, source, option_count);
+                action
+            })
+            .collect()
+    }
+
+    fn handle(label: &str) -> &str {
+        label.split('[').nth(1).unwrap().split(']').next().unwrap()
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // (starting life, Root Maze makes the land enter tapped, pay)
+        for (life, root_maze, pay) in [
+            (20, false, true),
+            (20, false, false),
+            (20, true, true),
+            (20, true, false),
+            (2, false, true),
+            (2, false, false),
+        ] {
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = life;
+            let land = put(&mut state, actor, "Blood Crypt", Zone::Hand);
+            put(&mut state, actor, "Blood Crypt", Zone::Hand);
+            put(&mut state, actor, "Mountain", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Blood Crypt",
+                Zone::Battlefield,
+            );
+            if root_maze {
+                put(&mut state, actor.opponent(), "Root Maze", Zone::Battlefield);
+            }
+
+            // The land play itself is an issued engine row.
+            let decision = SurfaceDecision::Decision(engine::advance_until_decision(&mut state));
+            let play = Action::PlayLand(land);
+            assert!(legal_action_candidates_v1(&decision, &state)
+                .unwrap()
+                .iter()
+                .any(|row| row.surface_action == SurfaceAction::Action(play.clone())));
+            engine::issue_and_step_for_test(&mut state, play).unwrap();
+            let decision = engine::advance_until_decision(&mut state);
+            assert_eq!(
+                decision,
+                Decision::ChooseEffectOption {
+                    player: actor,
+                    source: land,
+                    option_count: 2,
+                }
+            );
+            assert!(state.stack.is_empty());
+            assert!(state.engine.pending_effect.is_none());
+            assert!(state.engine.pending_cast.is_none());
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(&state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            let context = &observation.projection.surface.engine_context;
+            assert!(context.pending_effect.is_none() && context.pending_cast.is_none());
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap();
+            assert_eq!(visible.tapped, root_maze);
+
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            assert_eq!(indices.len(), 2);
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                labels[0].starts_with("Do not pay 2 life for Blood Crypt [")
+                    && labels[0].ends_with("] (enters tapped)"),
+                "{labels:?}"
+            );
+            assert!(
+                labels[1].starts_with("Pay 2 life for Blood Crypt [")
+                    && labels[1].ends_with("] as it enters"),
+                "{labels:?}"
+            );
+            assert_eq!(handle(labels[0]), handle(labels[1]));
+            assert!(labels.iter().all(|label| !label.contains("untap")));
+            // Each human label binds to the engine row with that option.
+            for (position, option) in [(0usize, 0u16), (1, 1)] {
+                let row = &rows[indices[position] as usize];
+                assert_eq!(
+                    row.surface_action,
+                    SurfaceAction::Action(Action::ChooseEffectOption(option))
+                );
+                assert!(matches!(
+                    &row.record.semantic,
+                    A::ChooseEffectOption {
+                        actor: owner,
+                        option_index,
+                        option_count: 2,
+                        ..
+                    } if *owner == human && *option_index == option
+                ));
+            }
+
+            // The opponent seat never receives this menu.
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+            // Conflicting or unrelated choices keep the complete prompt
+            // unsupported instead of inferring a payment.
+            let unsupported = |actions: &[A], observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let mountain = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == "Mountain")
+                .unwrap()
+                .stable
+                .clone();
+            let in_hand = observation
+                .own_hand
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap()
+                .stable
+                .clone();
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == "Blood Crypt")
+                .unwrap()
+                .stable
+                .clone();
+            for unrelated in [mountain, in_hand, theirs] {
+                assert!(unsupported(
+                    &edited(&actions, |_, source, _| *source = unrelated.clone()),
+                    &observation
+                ));
+            }
+            assert!(unsupported(
+                &edited(&actions, |_, _, count| *count = 3),
+                &observation
+            ));
+            assert!(unsupported(
+                &edited(&actions, |owner, _, _| *owner = actor.opponent().into()),
+                &observation
+            ));
+            let mut too_low = observation.clone();
+            too_low.projection.surface.life_totals[seat] = 1;
+            assert!(unsupported(&actions, &too_low));
+            let mut invalid = actions.clone();
+            let A::ChooseEffectOption { option_index, .. } = &mut invalid[1] else {
+                unreachable!();
+            };
+            *option_index = 2;
+            assert!(unsupported(&invalid, &observation));
+            assert!(unsupported(
+                &edited(&actions, |_, source, _| source.zone_change_count += 1),
+                &observation
+            ));
+            let mut discarding = observation.clone();
+            discarding.projection.surface.engine_context.pending_discard =
+                Some(crate::rl::PendingDiscardSemanticV2 {
+                    player: human,
+                    count: 1,
+                    resume_stage: crate::rl::DiscardResumeSemanticV2::None,
+                    resume_source: None,
+                });
+            assert!(unsupported(&actions, &discarding));
+
+            // Answer through the human-chosen engine row.
+            let SurfaceAction::Action(action) = rows[indices[usize::from(pay)] as usize]
+                .surface_action
+                .clone()
+            else {
+                unreachable!();
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+            assert_eq!(state.players[seat].life, if pay { life - 2 } else { life });
+            // Paying never untaps a land that already entered tapped.
+            assert_eq!(state.objects.get(land).tapped, root_maze || !pay);
+            assert!(state.stack.is_empty());
+            if state.players[seat].life > 0 {
+                let decision = engine::advance_until_decision(&mut state);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{decision:?}"
+                );
+            }
+        }
+    }
+}
+
+/// #1221: below its life fee a shockland simply enters tapped; no entry
+/// menu is issued, so there is nothing to label.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn blood_crypt_below_its_life_fee_enters_tapped_without_an_entry_menu() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        state.players[actor.index()].life = 1;
+        let land = put(&mut state, actor, "Blood Crypt", Zone::Hand);
+        engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
+        assert!(state.objects.get(land).tapped);
+        assert_eq!(state.players[actor.index()].life, 1);
+    }
+}
+
+/// #1221: two shocklands that enter together ask one after the other.
+/// Petradon exiles both and returns them at once when it dies. At 3 life,
+/// paying for the first leaves too little for the second, whose menu then
+/// offers only the choice not to pay. Declining the first keeps both choices
+/// for the second.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn second_shockland_without_its_life_fee_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::{GameState, Target};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    /// Casts `spell` from the pool, gives it and its triggers `targets` in
+    /// turn, and passes until `settled`.
+    fn cast_until(
+        state: &mut GameState,
+        spell: ObjectId,
+        targets: &[ObjectId],
+        settled: impl Fn(&GameState, &Decision) -> bool,
+    ) {
+        let mut targets = targets.iter();
+        let mut action = Action::CastSpell(spell);
+        for _ in 0..24 {
+            engine::issue_and_step_for_test(state, action).unwrap();
+            let decision = engine::advance_until_decision(state);
+            if settled(state, &decision) {
+                assert!(targets.next().is_none());
+                return;
+            }
+            action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    let target = Target::Object(*targets.next().unwrap());
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    Action::ChooseTarget(target)
+                }
+                other => panic!("{other:?}"),
+            };
+        }
+        panic!("the line did not settle");
+    }
+
+    /// The complete entry menu issued for `land`: its labels with the engine
+    /// option behind each, its engine rows and the human's observation.
+    fn entry_menu(
+        state: &mut GameState,
+        actor: PlayerId,
+        land: ObjectId,
+        option_count: u16,
+    ) -> (Vec<(String, Action)>, Vec<A>, ObservationV6) {
+        let decision = engine::advance_until_decision(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: actor,
+                source: land,
+                option_count,
+            }
+        );
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::visible::project_decision(&observation, &actions, actor.into(), 1).unwrap();
+        let labels = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(|(action, &index)| {
+                let SurfaceAction::Action(issued) = &rows[index as usize].surface_action else {
+                    unreachable!();
+                };
+                (action.label.clone(), issued.clone())
+            })
+            .collect();
+        (labels, actions, observation)
+    }
+
+    fn assert_declines(row: &(String, Action), name: &str) {
+        assert!(
+            row.0
+                .starts_with(&format!("Do not pay 2 life for {name} ["))
+                && row.0.ends_with("] (enters tapped)"),
+            "{row:?}"
+        );
+        assert_eq!(row.1, Action::ChooseEffectOption(0));
+    }
+
+    fn assert_pays(row: &(String, Action), name: &str) {
+        assert!(
+            row.0.starts_with(&format!("Pay 2 life for {name} ["))
+                && row.0.ends_with("] as it enters"),
+            "{row:?}"
+        );
+        assert_eq!(row.1, Action::ChooseEffectOption(1));
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let mut state = ready_state_for(actor);
+        state.players[seat].life = 3;
+        let lands = [
+            put(&mut state, actor, "Blood Crypt", Zone::Battlefield),
+            put(&mut state, actor, "Temple Garden", Zone::Battlefield),
+        ];
+        let petradon = put(&mut state, actor, "Petradon", Zone::Hand);
+        let cast_down = put(&mut state, actor, "Cast Down", Zone::Hand);
+        state.players[seat].mana_pool[ManaColor::C.pool_index()] = 6;
+        state.players[seat].mana_pool[ManaColor::R.pool_index()] = 2;
+        cast_until(&mut state, petradon, &lands, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.is_empty()
+                && lands
+                    .iter()
+                    .all(|&land| state.objects.get(land).zone == Zone::Exile)
+        });
+        state.players[seat].mana_pool[ManaColor::C.pool_index()] = 1;
+        state.players[seat].mana_pool[ManaColor::B.pool_index()] = 1;
+        cast_until(&mut state, cast_down, &[petradon], |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert!(lands
+            .iter()
+            .all(|&land| state.objects.get(land).zone == Zone::Battlefield));
+        assert_eq!(state.players[seat].life, 3);
+
+        let Decision::ChooseEffectOption { source: first, .. } =
+            engine::advance_until_decision(&mut state)
+        else {
+            unreachable!();
+        };
+        let second = lands[usize::from(first == lands[0])];
+        let name = |land: ObjectId| ["Blood Crypt", "Temple Garden"][usize::from(land == lands[1])];
+        let (labels, _, _) = entry_menu(&mut state, actor, first, 2);
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_declines(&labels[0], name(first));
+        assert_pays(&labels[1], name(first));
+
+        // Declining keeps the life, so the second menu offers both choices.
+        let mut declined = state.clone();
+        engine::issue_and_step_for_test(&mut declined, labels[0].1.clone()).unwrap();
+        assert!(declined.objects.get(first).tapped);
+        let (both, _, _) = entry_menu(&mut declined, actor, second, 2);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert_declines(&both[0], name(second));
+        assert_pays(&both[1], name(second));
+
+        // Paying leaves 1 life, so the second menu has one choice.
+        engine::issue_and_step_for_test(&mut state, labels[1].1.clone()).unwrap();
+        assert_eq!(state.players[seat].life, 1);
+        assert!(!state.objects.get(first).tapped);
+        let (labels, actions, observation) = entry_menu(&mut state, actor, second, 1);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert_declines(&labels[0], name(second));
+
+        // One choice with enough life, or a second option, matches no entry.
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        let mut richer = observation.clone();
+        richer.projection.surface.life_totals[seat] = 2;
+        assert!(unsupported(&actions, &richer));
+        let mut invalid = actions.clone();
+        let A::ChooseEffectOption { option_index, .. } = &mut invalid[0] else {
+            unreachable!();
+        };
+        *option_index = 1;
+        assert!(unsupported(&invalid, &observation));
+
+        engine::issue_and_step_for_test(&mut state, labels[0].1.clone()).unwrap();
+        assert_eq!(state.players[seat].life, 1);
+        assert!(state.objects.get(second).tapped);
+        assert!(!state.objects.get(first).tapped);
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+            "{decision:?}"
+        );
+    }
+}
+
+/// #1223: Multiversal Passage asks its controller for a basic land type and
+/// then, while that player has 2 life, for the shockland life fee. Both
+/// menus reach the fixed-seat human projector from the engine's own rows,
+/// each label submitting the option with its meaning; wrong, stale or
+/// conflicting evidence keeps the complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn multiversal_passage_entry_choices_have_a_fixed_seat_human_prompt() {
+    use crate::card_def::Subtype;
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::GameState;
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const PASSAGE: &str = "Multiversal Passage";
+    const TYPES: [(&str, Subtype); 5] = [
+        ("Plains", Subtype::Plains),
+        ("Island", Subtype::Island),
+        ("Swamp", Subtype::Swamp),
+        ("Mountain", Subtype::Mountain),
+        ("Forest", Subtype::Forest),
+    ];
+
+    /// The issued menu's observation and engine rows, the handle of the
+    /// human's visible Passage and, in prompt order, each label with the
+    /// engine option its row submits.
+    fn prompt(
+        state: &mut GameState,
+        actor: PlayerId,
+        land: ObjectId,
+        option_count: u16,
+    ) -> (ObservationV6, Vec<A>, String, Vec<(String, u16)>) {
+        let decision = engine::advance_until_decision(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: actor,
+                source: land,
+                option_count,
+            }
+        );
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_effect.is_none() && state.engine.pending_cast.is_none());
+        let human: PlayerSeatV1 = actor.into();
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+        let handle = |seat: usize| {
+            prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == PASSAGE)
+                .unwrap()
+                .stable
+                .handle
+                .clone()
+        };
+        let own = handle(actor.index());
+        assert_ne!(own, handle(actor.opponent().index()));
+        let bound = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(|(action, &index)| {
+                let row = &rows[index as usize];
+                let SurfaceAction::Action(Action::ChooseEffectOption(option)) = &row.surface_action
+                else {
+                    panic!("{:?}", row.surface_action);
+                };
+                assert!(matches!(
+                    &row.record.semantic,
+                    A::ChooseEffectOption {
+                        actor: owner,
+                        option_index,
+                        option_count: count,
+                        ..
+                    } if *owner == human && option_index == option && *count == option_count
+                ));
+                (action.label.clone(), *option)
+            })
+            .collect();
+        (observation, actions, own, bound)
+    }
+
+    fn edited(
+        actions: &[A],
+        edit: impl Fn(&mut PlayerSeatV1, &mut CardStableRefV1, &mut u16),
+    ) -> Vec<A> {
+        actions
+            .iter()
+            .cloned()
+            .map(|mut action| {
+                let A::ChooseEffectOption {
+                    actor,
+                    source,
+                    option_count,
+                    ..
+                } = &mut action
+                else {
+                    panic!("{action:?}");
+                };
+                edit(actor, source, option_count);
+                action
+            })
+            .collect()
+    }
+
+    /// The rejections both menus share: the opponent seat never receives
+    /// the menu, and another source, a wrong width, actor or option, a stale
+    /// incarnation or a pending discard keeps the prompt unsupported.
+    fn assert_rejected(
+        observation: &ObservationV6,
+        actions: &[A],
+        human: PlayerSeatV1,
+        opponent: PlayerSeatV1,
+        wrong_widths: &[u16],
+    ) {
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        assert!(matches!(
+            super::visible::project_decision(observation, actions, opponent, 1),
+            Err(Error::NotHumanTurn)
+        ));
+        let seat = usize::from(human == PlayerSeatV1::P1);
+        let surface = &observation.projection.surface;
+        let on_battlefield = |seat: usize, name: &str| {
+            surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == name)
+                .unwrap()
+                .stable
+                .clone()
+        };
+        let in_hand = observation
+            .own_hand
+            .iter()
+            .find(|card| card.card_name == PASSAGE)
+            .unwrap()
+            .stable
+            .clone();
+        for unrelated in [
+            on_battlefield(seat, "Mountain"),
+            in_hand,
+            on_battlefield(1 - seat, PASSAGE),
+        ] {
+            assert!(unsupported(
+                &edited(actions, |_, source, _| *source = unrelated.clone()),
+                observation
+            ));
+        }
+        for &width in wrong_widths {
+            assert!(unsupported(
+                &edited(actions, |_, _, count| *count = width),
+                observation
+            ));
+        }
+        assert!(unsupported(
+            &edited(actions, |owner, _, _| *owner = opponent),
+            observation
+        ));
+        let mut invalid = actions.to_vec();
+        let Some(A::ChooseEffectOption {
+            option_index,
+            option_count,
+            ..
+        }) = invalid.last_mut()
+        else {
+            unreachable!();
+        };
+        *option_index = *option_count;
+        assert!(unsupported(&invalid, observation));
+        assert!(unsupported(
+            &edited(actions, |_, source, _| source.zone_change_count += 1),
+            observation
+        ));
+        let mut discarding = observation.clone();
+        discarding.projection.surface.engine_context.pending_discard =
+            Some(crate::rl::PendingDiscardSemanticV2 {
+                player: human,
+                count: 1,
+                resume_stage: crate::rl::DiscardResumeSemanticV2::None,
+                resume_source: None,
+            });
+        assert!(unsupported(actions, &discarding));
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let opponent: PlayerSeatV1 = actor.opponent().into();
+        // (starting life, Root Maze makes the land enter tapped, chosen
+        // type, pay); 1 life is below the fee, 2 is exactly the fee.
+        for (life, root_maze, chosen, pay) in [
+            (20, false, "Plains", true),
+            (20, false, "Island", false),
+            (20, true, "Swamp", true),
+            (20, true, "Mountain", false),
+            (2, false, "Forest", true),
+            (2, false, "Mountain", false),
+            (1, false, "Island", false),
+        ] {
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = life;
+            let land = put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor, "Mountain", Zone::Battlefield);
+            put(&mut state, actor.opponent(), PASSAGE, Zone::Battlefield);
+            if root_maze {
+                put(&mut state, actor.opponent(), "Root Maze", Zone::Battlefield);
+            }
+            let decision = SurfaceDecision::Decision(engine::advance_until_decision(&mut state));
+            let play = Action::PlayLand(land);
+            assert!(legal_action_candidates_v1(&decision, &state)
+                .unwrap()
+                .iter()
+                .any(|row| row.surface_action == SurfaceAction::Action(play.clone())));
+            engine::issue_and_step_for_test(&mut state, play).unwrap();
+
+            // First the basic land type, whatever the life total.
+            let (observation, actions, handle, bound) = prompt(&mut state, actor, land, 5);
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+            let passage = |observation: &ObservationV6| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.card_name == PASSAGE)
+                    .unwrap()
+                    .clone()
+            };
+            assert!(passage(&observation)
+                .characteristics
+                .effective_subtype_ids
+                .is_empty());
+            let expected = [
+                ("Forest", 4),
+                ("Island", 1),
+                ("Mountain", 3),
+                ("Plains", 0),
+                ("Swamp", 2),
+            ]
+            .map(|(name, option)| {
+                (
+                    format!("Choose {name} as the basic land type of {PASSAGE} [{handle}]"),
+                    option,
+                )
+            });
+            assert_eq!(bound, expected);
+            // The type rows read as a 1- or 2-option menu are no payment:
+            // the visible Passage has no basic land type yet.
+            assert_rejected(&observation, &actions, human, opponent, &[1, 2, 4, 6]);
+            let (_, option) = bound
+                .iter()
+                .find(|(label, _)| label.starts_with(&format!("Choose {chosen} ")))
+                .unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(*option))
+                .unwrap();
+            // The labeled type is the type the Passage now has, and only it.
+            for (name, subtype) in TYPES {
+                assert_eq!(
+                    engine::has_effective_subtype(&state, land, subtype),
+                    name == chosen,
+                    "{chosen}: {name}"
+                );
+            }
+            let (_, chosen_type) = TYPES.iter().find(|(name, _)| *name == chosen).unwrap();
+
+            if life < 2 {
+                // Below the fee no life menu is issued: the land enters tapped.
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                assert!(state.objects.get(land).tapped);
+                assert_eq!(state.players[seat].life, life);
+                continue;
+            }
+
+            // Then the life fee, on the Passage that now shows its type.
+            let (observation, actions, handle, bound) = prompt(&mut state, actor, land, 2);
+            assert_eq!(state.objects.get(land).tapped, root_maze);
+            assert_eq!(
+                passage(&observation).characteristics.effective_subtype_ids,
+                vec![chosen_type.stable_id()]
+            );
+            assert_eq!(
+                bound,
+                [
+                    (
+                        format!("Do not pay 2 life for {PASSAGE} [{handle}] (enters tapped)"),
+                        0
+                    ),
+                    (
+                        format!("Pay 2 life for {PASSAGE} [{handle}] as it enters"),
+                        1
+                    ),
+                ]
+            );
+            assert!(bound.iter().all(|(label, _)| !label.contains("untap")));
+            assert_rejected(&observation, &actions, human, opponent, &[1, 3]);
+            let unsupported = |observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, &actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let mut too_low = observation.clone();
+            too_low.projection.surface.life_totals[seat] = 1;
+            assert!(unsupported(&too_low));
+            // A Passage visibly without a basic land type has not made its
+            // type choice, so the menu cannot be its payment.
+            let mut untyped = observation.clone();
+            let row = untyped.projection.surface.battlefield[seat]
+                .iter_mut()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap();
+            row.characteristics.effective_subtype_ids.clear();
+            assert!(unsupported(&untyped));
+
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectOption(bound[usize::from(pay)].1),
+            )
+            .unwrap();
+            assert_eq!(state.players[seat].life, if pay { life - 2 } else { life });
+            // Paying never untaps a land that already entered tapped.
+            assert_eq!(state.objects.get(land).tapped, root_maze || !pay);
+            assert!(engine::has_effective_subtype(&state, land, *chosen_type));
+            assert!(state.stack.is_empty());
+            if state.players[seat].life > 0 {
+                let decision = engine::advance_until_decision(&mut state);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{decision:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `actions` with the source, color and cost target of the mana row at `index`
+/// changed by `edit`.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+fn edited_mana_row(
+    actions: &[A],
+    index: usize,
+    edit: impl FnOnce(&mut CardStableRefV1, &mut Option<ManaColor>, &mut Option<CardStableRefV1>),
+) -> Vec<A> {
+    let mut edited = actions.to_vec();
+    let A::ActivateManaAbility {
+        source,
+        mana_choice,
+        cost_target,
+        ..
+    } = &mut edited[index]
+    else {
+        unreachable!();
+    };
+    edit(source, mana_choice, cost_target);
+    edited
+}
+
+/// #1223: after its entry choices, the human's untapped Multiversal Passage
+/// offers the mana ability of the basic land type it now visibly has. The
+/// next priority prompt labels that engine row, and submitting it taps the
+/// land for one mana of that type's color; conflicting evidence keeps the
+/// complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn multiversal_passage_typed_mana_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const PASSAGE: &str = "Multiversal Passage";
+    // The engine's type options with the color of each type's mana.
+    const TYPES: [(card_def::Subtype, ManaColor); 5] = [
+        (card_def::Subtype::Plains, ManaColor::W),
+        (card_def::Subtype::Island, ManaColor::U),
+        (card_def::Subtype::Swamp, ManaColor::B),
+        (card_def::Subtype::Mountain, ManaColor::R),
+        (card_def::Subtype::Forest, ManaColor::G),
+    ];
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // Every type with its 2 life paid, then Plains entering tapped.
+        for (option, pay) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (0, false),
+        ] {
+            let (subtype, mana_color) = TYPES[usize::from(option)];
+            let mut state = ready_state_for(actor);
+            state.players[seat].life = 20;
+            let land = put(&mut state, actor, PASSAGE, Zone::Hand);
+            put(&mut state, actor.opponent(), PASSAGE, Zone::Battlefield);
+            engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+            for answer in [option, u16::from(pay)] {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::ChooseEffectOption { player, source, .. }
+                        if player == actor && source == land
+                ));
+                engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(answer))
+                    .unwrap();
+            }
+
+            // The next actual priority of the human.
+            let decision = engine::advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+                "{decision:?}"
+            );
+            assert_eq!(state.players[seat].life, if pay { 18 } else { 20 });
+            assert_eq!(state.objects.get(land).tapped, !pay);
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(&state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap();
+            assert_eq!(
+                visible.characteristics.effective_subtype_ids,
+                vec![subtype.stable_id()]
+            );
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.as_str())
+                .collect::<Vec<_>>();
+            if !pay {
+                // A tapped Passage offers no mana row; the prompt still stands.
+                assert_eq!(labels, ["Pass priority"]);
+                assert!(!actions
+                    .iter()
+                    .any(|action| matches!(action, A::ActivateManaAbility { .. })));
+                continue;
+            }
+            let handle = &prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == PASSAGE)
+                .unwrap()
+                .stable
+                .handle;
+            assert_eq!(
+                labels,
+                [
+                    "Pass priority".to_string(),
+                    format!("Tap {PASSAGE} [{handle}]: add 1 {{{}}}", color(mana_color)),
+                ]
+            );
+            // The label binds to the engine's own mana row for this land.
+            let index = indices[1] as usize;
+            assert_eq!(
+                rows[index].surface_action,
+                SurfaceAction::Action(Action::ActivateManaAbility(land))
+            );
+            assert_eq!(
+                actions[index],
+                A::ActivateManaAbility {
+                    actor: human,
+                    source: visible.stable.clone(),
+                    mana_choice: Some(mana_color),
+                    cost_target: None,
+                }
+            );
+
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+            let unsupported = |actions: &[A], observation: &ObservationV6| {
+                matches!(
+                    super::visible::project_decision(observation, actions, human, 1),
+                    Err(Error::UnsupportedPrompt)
+                )
+            };
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == PASSAGE)
+                .unwrap()
+                .stable
+                .clone();
+            let other_color = TYPES[usize::from(option + 1) % TYPES.len()].1;
+            // Another color, no color, a cost target, the opponent's Passage
+            // or a stale incarnation is no mana of this land's type.
+            for actions in [
+                edited_mana_row(&actions, index, |_, choice, _| {
+                    *choice = Some(other_color);
+                }),
+                edited_mana_row(&actions, index, |_, choice, _| *choice = None),
+                edited_mana_row(&actions, index, |_, _, target| {
+                    *target = Some(theirs.clone());
+                }),
+                edited_mana_row(&actions, index, |source, _, _| *source = theirs.clone()),
+                edited_mana_row(&actions, index, |source, _, _| {
+                    source.zone_change_count += 1;
+                }),
+            ] {
+                assert!(unsupported(&actions, &observation));
+            }
+            // A visibly tapped Passage, or one of another type, conflicts.
+            let conflicting = |edit: &dyn Fn(&mut crate::rl::CardPublicV2)| {
+                let mut conflicting = observation.clone();
+                edit(
+                    conflicting.projection.surface.battlefield[seat]
+                        .iter_mut()
+                        .find(|card| card.card_name == PASSAGE)
+                        .unwrap(),
+                );
+                conflicting
+            };
+            let other_type = TYPES[usize::from(option + 1) % TYPES.len()].0;
+            for observation in [
+                conflicting(&|card| card.tapped = true),
+                conflicting(&|card| {
+                    card.characteristics.effective_subtype_ids = vec![other_type.stable_id()];
+                }),
+                conflicting(&|card| card.characteristics.effective_subtype_ids.clear()),
+            ] {
+                assert!(unsupported(&actions, &observation));
+            }
+
+            // Submitting the human's row taps the land for that one mana.
+            let SurfaceAction::Action(action) = rows[index].surface_action.clone() else {
+                unreachable!();
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+            assert!(state.objects.get(land).tapped);
+            let pool = state.players[seat].mana_pool;
+            assert_eq!(pool[mana_color.pool_index()], 1);
+            assert_eq!(pool.iter().map(|&amount| u32::from(amount)).sum::<u32>(), 1);
+        }
+    }
+}
+
+/// #1224: Urborg, Tomb of Yawgmoth makes each land a Swamp and Yavimaya,
+/// Cradle of Growth makes each land a Forest, so the human's untapped
+/// Mountain also has that type's "{T}: Add {B}." or "{T}: Add {G}." beside its
+/// own red, whichever seat controls the grant. The priority prompt labels
+/// every engine mana row, and submitting a granted row taps the land for that
+/// one mana. A printed ability of the same color keeps its single printed
+/// row, a removed grant removes its row, and stale or conflicting evidence
+/// keeps the complete prompt unsupported.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const URBORG: &str = "Urborg, Tomb of Yawgmoth";
+    const YAVIMAYA: &str = "Yavimaya, Cradle of Growth";
+    const MOUNTAIN: &str = "Mountain";
+    const CRYPT: &str = "Blood Crypt";
+    const B: ManaColor = ManaColor::B;
+    const G: ManaColor = ManaColor::G;
+    const R: ManaColor = ManaColor::R;
+    /// The grants (true: the human controls it), a further land of the human,
+    /// and the mana of each of the human's lands.
+    type Case = (
+        &'static [(&'static str, bool)],
+        Option<&'static str>,
+        &'static [(&'static str, &'static [ManaColor])],
+    );
+    let cases: [Case; 6] = [
+        (&[(URBORG, false)], None, &[(MOUNTAIN, &[B, R])]),
+        (&[(YAVIMAYA, false)], None, &[(MOUNTAIN, &[G, R])]),
+        (
+            &[(URBORG, true)],
+            None,
+            &[(MOUNTAIN, &[B, R]), (URBORG, &[B])],
+        ),
+        (
+            &[(YAVIMAYA, true)],
+            None,
+            &[(MOUNTAIN, &[G, R]), (YAVIMAYA, &[G])],
+        ),
+        (
+            &[(URBORG, true), (YAVIMAYA, false)],
+            None,
+            &[(MOUNTAIN, &[B, G, R]), (URBORG, &[B, G])],
+        ),
+        // Blood Crypt's printed {B} is its one black row; Yavimaya adds {G}.
+        (
+            &[(URBORG, false), (YAVIMAYA, true)],
+            Some(CRYPT),
+            &[
+                (MOUNTAIN, &[B, G, R]),
+                (YAVIMAYA, &[B, G]),
+                (CRYPT, &[B, G, R]),
+            ],
+        ),
+    ];
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        // The human's next actual priority, its engine rows and observation.
+        let issue = |state: &mut crate::state::GameState| {
+            let decision = engine::advance_until_decision(state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+                "{decision:?}"
+            );
+            let rows =
+                legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            (rows, actions, observation)
+        };
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        for (grants, further, lands) in cases {
+            let mut state = ready_state_for(actor);
+            let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            if let Some(name) = further {
+                put(&mut state, actor, name, Zone::Battlefield);
+            }
+            let grant_ids = grants
+                .iter()
+                .map(|&(name, mine)| {
+                    let controller = if mine { actor } else { actor.opponent() };
+                    (
+                        put(&mut state, controller, name, Zone::Battlefield),
+                        controller,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let base = state.clone();
+            let (rows, actions, observation) = issue(&mut state);
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, human, 1).unwrap();
+            let handle = |name: &str| {
+                prompt.state.public.battlefield[seat]
+                    .iter()
+                    .find(|card| card.stable.name == name)
+                    .unwrap()
+                    .stable
+                    .handle
+                    .clone()
+            };
+            let mut expected = vec!["Pass priority".to_string()];
+            for &(name, colors) in lands {
+                for &mana in colors {
+                    expected.push(format!(
+                        "Tap {name} [{}]: add 1 {{{}}}",
+                        handle(name),
+                        color(mana)
+                    ));
+                }
+            }
+            expected.sort();
+            let labels = prompt
+                .actions
+                .iter()
+                .map(|action| action.label.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, expected);
+            // Each sorted label binds to the engine's own row for that land
+            // and color, and the human cannot answer the other seat's prompt.
+            for (action, &index) in prompt.actions.iter().zip(&indices) {
+                let index = index as usize;
+                match &actions[index] {
+                    A::Pass { .. } => assert_eq!(action.label, "Pass priority"),
+                    A::ActivateManaAbility {
+                        actor: owner,
+                        source,
+                        mana_choice: Some(mana),
+                        cost_target: None,
+                    } => {
+                        assert_eq!(*owner, human);
+                        let card = observation.projection.surface.battlefield[seat]
+                            .iter()
+                            .find(|card| card.stable == *source)
+                            .unwrap();
+                        assert_eq!(
+                            action.label,
+                            format!(
+                                "Tap {} [{}]: add 1 {{{}}}",
+                                card.card_name,
+                                handle(card.card_name.as_str()),
+                                color(*mana)
+                            )
+                        );
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+
+            let visible = observation.projection.surface.battlefield[seat]
+                .iter()
+                .find(|card| card.card_name == MOUNTAIN)
+                .unwrap()
+                .clone();
+            let theirs = observation.projection.surface.battlefield[1 - seat]
+                .iter()
+                .find(|card| card.card_name == MOUNTAIN)
+                .unwrap()
+                .stable
+                .clone();
+            for &(subtype, mana) in [
+                (card_def::Subtype::Swamp, B),
+                (card_def::Subtype::Forest, G),
+            ]
+            .iter()
+            .filter(|(_, mana)| lands[0].1.contains(mana))
+            {
+                assert!(visible
+                    .characteristics
+                    .effective_subtype_ids
+                    .contains(&subtype.stable_id()));
+                let index = actions
+                    .iter()
+                    .position(|action| {
+                        *action
+                            == A::ActivateManaAbility {
+                                actor: human,
+                                source: visible.stable.clone(),
+                                mana_choice: Some(mana),
+                                cost_target: None,
+                            }
+                    })
+                    .unwrap();
+                assert_eq!(
+                    rows[index].surface_action,
+                    SurfaceAction::Action(Action::ActivateManaAbilityChoice(mountain, mana))
+                );
+
+                // Another color, a cost target, the opponent's Mountain or a
+                // stale incarnation is no mana of this land's granted type.
+                for actions in [
+                    edited_mana_row(&actions, index, |_, choice, _| {
+                        *choice = Some(ManaColor::W);
+                    }),
+                    edited_mana_row(&actions, index, |_, _, target| {
+                        *target = Some(theirs.clone());
+                    }),
+                    edited_mana_row(&actions, index, |source, _, _| *source = theirs.clone()),
+                    edited_mana_row(&actions, index, |source, _, _| {
+                        source.zone_change_count += 1;
+                    }),
+                ] {
+                    assert!(unsupported(&actions, &observation));
+                }
+                // A visibly tapped Mountain, one without the granted type, or
+                // one that is not a land conflicts with the row.
+                let conflicting = |edit: &dyn Fn(&mut crate::rl::CardPublicV2)| {
+                    let mut conflicting = observation.clone();
+                    edit(
+                        conflicting.projection.surface.battlefield[seat]
+                            .iter_mut()
+                            .find(|card| card.card_name == MOUNTAIN)
+                            .unwrap(),
+                    );
+                    conflicting
+                };
+                for observation in [
+                    conflicting(&|card| card.tapped = true),
+                    conflicting(&|card| {
+                        card.characteristics
+                            .effective_subtype_ids
+                            .retain(|id| *id != subtype.stable_id());
+                    }),
+                    conflicting(&|card| card.characteristics.type_flags.land = false),
+                ] {
+                    assert!(unsupported(&actions, &observation));
+                }
+
+                // Submitting the human's row taps the Mountain for that one
+                // mana and costs nothing else.
+                let mut submitted = base.clone();
+                let (rows, actions, _) = issue(&mut submitted);
+                let row = actions
+                    .iter()
+                    .position(|action| {
+                        matches!(action, A::ActivateManaAbility { source, mana_choice: Some(choice), .. }
+                            if *source == visible.stable && *choice == mana)
+                    })
+                    .unwrap();
+                let SurfaceAction::Action(action) = rows[row].surface_action.clone() else {
+                    unreachable!();
+                };
+                let life = submitted.players[seat].life;
+                engine::issue_and_step_for_test(&mut submitted, action).unwrap();
+                assert!(submitted.objects.get(mountain).tapped);
+                let pool = submitted.players[seat].mana_pool;
+                assert_eq!(pool[mana.pool_index()], 1);
+                assert_eq!(pool.iter().map(|&amount| u32::from(amount)).sum::<u32>(), 1);
+                assert_eq!(submitted.players[seat].life, life);
+            }
+
+            // Removing each grant removes its row; the old row then conflicts.
+            for &(grant, controller) in &grant_ids {
+                let mut removed = base.clone();
+                removed.players[controller.index()]
+                    .battlefield
+                    .retain(|&id| id != grant);
+                removed.objects.get_mut(grant).zone = Zone::Graveyard;
+                removed.players[controller.index()].graveyard.push(grant);
+                let (_, after, observation) = issue(&mut removed);
+                let lost = if removed.objects.get(grant).name == URBORG {
+                    B
+                } else {
+                    G
+                };
+                let lost_by_mountain = |action: &A| {
+                    matches!(action, A::ActivateManaAbility { source, mana_choice: Some(choice), .. }
+                        if source.card_db_id == visible.stable.card_db_id
+                            && source.controller == human
+                            && *choice == lost)
+                };
+                assert!(!after.iter().any(&lost_by_mountain));
+                assert!(super::visible::project_decision(&observation, &after, human, 1).is_ok());
+                let mut stale = after.clone();
+                stale.push(
+                    actions
+                        .iter()
+                        .find(|action| lost_by_mountain(action))
+                        .unwrap()
+                        .clone(),
+                );
+                assert!(unsupported(&stale, &observation));
+            }
+        }
+    }
+}
+
+/// The printed taps of the public cube's fast mana and the Monoliths'
+/// untaps, on the human's real priority for either seat. Each failure group
+/// has its own test, so a first run shows every group: fixed yields of
+/// simple taps, both Monoliths with their untap rows, a counted simple
+/// yield, counted rich amounts, and the two spending restrictions a runtime
+/// hook adds.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod printed_tap_mana_tests {
+    use super::*;
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::GameState;
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    const MOUNTAIN: &str = "Mountain";
+    const C: ManaColor = ManaColor::C;
+    const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+    /// The human's next actual priority: the engine's semantic rows, the
+    /// engine action each row issues, and the human's observation.
+    fn issue(
+        state: &mut GameState,
+        actor: PlayerId,
+    ) -> (Vec<A>, Vec<Option<Action>>, ObservationV6) {
+        let decision = engine::advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+            "{decision:?}"
+        );
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows.iter().map(|row| row.record.semantic.clone()).collect();
+        let engine_actions = rows
+            .iter()
+            .map(|row| match &row.surface_action {
+                SurfaceAction::Action(action) => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        (actions, engine_actions, observation)
+    }
+
+    /// Projects the human's complete issued prompt and checks it exactly:
+    /// "Pass priority" and one label per expected row, where `SELF` in the
+    /// template is the named permanent's visible name and handle. Each
+    /// sorted label binds to the engine's own row of that permanent, and the
+    /// other seat cannot answer the prompt. Returns each label's row.
+    fn assert_prompt(
+        actions: &[A],
+        observation: &ObservationV6,
+        actor: PlayerId,
+        expected: &[(&str, &str)],
+    ) -> Vec<(String, usize)> {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let (prompt, indices) =
+            super::super::visible::project_decision(observation, actions, human, 1).unwrap();
+        let shown = |name: &str| {
+            let card = prompt.state.public.battlefield[seat]
+                .iter()
+                .find(|card| card.stable.name == name)
+                .unwrap_or_else(|| panic!("visible {name}"));
+            format!("{name} [{}]", card.stable.handle)
+        };
+        let mut wanted = vec!["Pass priority".to_string()];
+        for &(name, template) in expected {
+            wanted.push(template.replace("SELF", &shown(name)));
+        }
+        wanted.sort();
+        let labels = prompt
+            .actions
+            .iter()
+            .map(|action| action.label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, wanted);
+        let mut rows = Vec::new();
+        for (action, &index) in prompt.actions.iter().zip(&indices) {
+            let index = index as usize;
+            let named = |source: &CardStableRefV1| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.stable == *source)
+                    .unwrap()
+                    .card_name
+                    .clone()
+            };
+            match &actions[index] {
+                A::Pass { .. } => assert_eq!(action.label, "Pass priority"),
+                A::ActivateManaAbility {
+                    actor: owner,
+                    source,
+                    cost_target: None,
+                    ..
+                } => {
+                    assert_eq!(*owner, human);
+                    let prefix = format!("Tap {} [", named(source));
+                    assert!(action.label.starts_with(&prefix), "{}", action.label);
+                }
+                A::ActivateAbility {
+                    actor: owner,
+                    source,
+                    ability_index: 0,
+                    granted_ability,
+                    ..
+                } => {
+                    assert_eq!(*owner, human);
+                    assert!(granted_ability.is_none());
+                    let prefix = format!("Activate {} [", named(source));
+                    assert!(action.label.starts_with(&prefix), "{}", action.label);
+                }
+                other => panic!("{other:?}"),
+            }
+            rows.push((action.label.clone(), index));
+        }
+        assert!(matches!(
+            super::super::visible::project_decision(
+                observation,
+                actions,
+                actor.opponent().into(),
+                1
+            ),
+            Err(Error::NotHumanTurn)
+        ));
+        rows
+    }
+
+    /// Submits the human's real row of its permanent `name` (`object`)
+    /// adding `mana`, from a fresh copy of `base`. The permanent is tapped
+    /// and the human's life unchanged.
+    fn submit(
+        base: &GameState,
+        actor: PlayerId,
+        name: &str,
+        object: ObjectId,
+        mana: ManaColor,
+    ) -> GameState {
+        let seat = actor.index();
+        let mut state = base.clone();
+        let (actions, engine_actions, observation) = issue(&mut state, actor);
+        let visible = observation.projection.surface.battlefield[seat]
+            .iter()
+            .find(|card| card.card_name == name)
+            .unwrap()
+            .stable
+            .clone();
+        // A row naming this color, else the source's one unnamed row.
+        let rows_for = |named: Option<ManaColor>| {
+            actions
+                .iter()
+                .enumerate()
+                .filter(|(_, action)| {
+                    matches!(action, A::ActivateManaAbility { source, mana_choice, cost_target: None, .. }
+                        if *source == visible && *mana_choice == named)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        let mut rows = rows_for(Some(mana));
+        if rows.is_empty() {
+            rows = rows_for(None);
+        }
+        assert_eq!(rows.len(), 1, "{name} {mana:?}: {actions:?}");
+        let life = state.players[seat].life;
+        engine::issue_and_step_for_test(&mut state, engine_actions[rows[0]].clone().unwrap())
+            .unwrap();
+        assert!(state.objects.get(object).tapped);
+        assert_eq!(state.players[seat].life, life);
+        state
+    }
+
+    /// The human's ordinary pool holds exactly `ordinary`, and its
+    /// restricted pool exactly that many {C} units with that rule.
+    fn assert_pool(
+        state: &GameState,
+        actor: PlayerId,
+        ordinary: Option<(ManaColor, u32)>,
+        restricted: Option<(usize, card_def::ManaSpendRestrictionDef)>,
+    ) {
+        let player = &state.players[actor.index()];
+        let pool = player.mana_pool;
+        let total = pool.iter().map(|&amount| u32::from(amount)).sum::<u32>();
+        match ordinary {
+            Some((mana, amount)) => {
+                assert_eq!(u32::from(pool[mana.pool_index()]), amount, "{pool:?}");
+                assert_eq!(total, amount, "{pool:?}");
+            }
+            None => assert_eq!(total, 0, "{pool:?}"),
+        }
+        let units = &player.restricted_mana_pool.0;
+        match restricted {
+            Some((amount, restriction)) => {
+                assert_eq!(units.len(), amount, "{units:?}");
+                assert!(
+                    units
+                        .iter()
+                        .all(|unit| unit.color == C && unit.restriction == restriction),
+                    "{units:?}"
+                );
+            }
+            None => assert!(units.is_empty(), "{units:?}"),
+        }
+    }
+
+    /// Advances to the next decision and checks it is `player`'s priority.
+    fn next_priority(state: &mut GameState, player: PlayerId) {
+        let decision = engine::advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player: next, .. } if next == player),
+            "{decision:?}"
+        );
+    }
+
+    // Sol Ring and Mana Crypt: "{T}: Add {C}{C}." Mana Vault: "{T}: Add
+    // {C}{C}{C}." Mountain is the ordinary control.
+    #[test]
+    fn fixed_yield_rocks_label_their_printed_amounts_for_both_seats() {
+        for actor in SEATS {
+            for (name, amount) in [("Sol Ring", 2), ("Mana Crypt", 2), ("Mana Vault", 3)] {
+                let mut state = ready_state_for(actor);
+                let rock = put(&mut state, actor, name, Zone::Battlefield);
+                let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                let template = format!("Tap SELF: add {amount} {{C}}");
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(name, template.as_str()), (MOUNTAIN, "Tap SELF: add 1 {R}")],
+                );
+                let after = submit(&base, actor, name, rock, C);
+                assert_pool(&after, actor, Some((C, amount)), None);
+                let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+                assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+            }
+        }
+    }
+
+    // Basalt Monolith: "{T}: Add {C}{C}{C}." and "{3}: Untap this artifact."
+    // Grim Monolith: "{T}: Add {C}{C}{C}." and "{4}: Untap this artifact."
+    // Four floating {C} make each untap affordable from the pool, so the
+    // untapped Monolith's complete prompt offers both rows. The tap adds
+    // three; each untap spends its own cost from the pool, and resolving it
+    // untaps that Monolith after its tap. Forensic Gadgeteer lowers that cost
+    // by {1} and Zirda, the Dawnwaker by {2}. The label keeps the printed cost
+    // and says that it is the printed one.
+    #[test]
+    fn monoliths_label_their_tap_and_untap_rows_for_both_seats() {
+        const GADGETEER: &str = "Forensic Gadgeteer";
+        const ZIRDA: &str = "Zirda, the Dawnwaker";
+        for actor in SEATS {
+            let seat = actor.index();
+            // (Monolith, printed cost, card that lowers it, cost charged)
+            for (name, untap, reducer, charged) in [
+                ("Basalt Monolith", 3, None, 3),
+                ("Grim Monolith", 4, None, 4),
+                ("Basalt Monolith", 3, Some(GADGETEER), 2),
+                ("Grim Monolith", 4, Some(GADGETEER), 3),
+                ("Basalt Monolith", 3, Some(ZIRDA), 1),
+                ("Grim Monolith", 4, Some(ZIRDA), 2),
+            ] {
+                let floating = 4;
+                let mut state = ready_state_for(actor);
+                let monolith = put(&mut state, actor, name, Zone::Battlefield);
+                if let Some(reducer) = reducer {
+                    // Tapped, so that Zirda's own ability is not offered.
+                    let reducer = put(&mut state, actor, reducer, Zone::Battlefield);
+                    state.objects.get_mut(reducer).tapped = true;
+                }
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                state.players[seat].mana_pool[C.pool_index()] = floating;
+                let base = state.clone();
+                let floating = u32::from(floating);
+                let untap_template = format!(
+                    "Activate SELF: pay {{{untap}}} (printed cost, other cards can change it): untap SELF"
+                );
+                let untap_label = |rows: &[(String, usize)]| {
+                    rows.iter()
+                        .find(|(label, _)| label.starts_with("Activate "))
+                        .unwrap()
+                        .1
+                };
+                // Announces the untap row of this exact prompt, checking the
+                // engine action is the Monolith's own ability. The
+                // announcement only stages it. The human's next priority
+                // follows its payment from the pool and its stack entry, and
+                // after one pass by each player it resolves.
+                let activate = |state: &mut GameState,
+                                engine_actions: &[Option<Action>],
+                                row: usize,
+                                pool_before: u32| {
+                    assert!(matches!(
+                        engine_actions[row],
+                        Some(Action::ActivateAbility(source, 0)) if source == monolith
+                    ));
+                    let tapped = state.objects.get(monolith).tapped;
+                    let life = state.players[seat].life;
+                    engine::issue_and_step_for_test(state, engine_actions[row].clone().unwrap())
+                        .unwrap();
+                    let pending = state.engine.pending_activation.as_ref().unwrap();
+                    assert_eq!(
+                        (pending.source, pending.controller, pending.ability_index),
+                        (monolith, actor, 0)
+                    );
+                    assert!(state.stack.is_empty());
+                    assert_eq!(state.objects.get(monolith).tapped, tapped);
+                    assert_eq!(state.players[seat].life, life);
+                    assert_pool(state, actor, Some((C, pool_before)), None);
+
+                    next_priority(state, actor);
+                    assert!(state.engine.pending_activation.is_none());
+                    assert_eq!(state.stack.len(), 1);
+                    assert_eq!(state.stack[0].source, monolith);
+                    assert_eq!(state.objects.get(monolith).tapped, tapped);
+                    assert_eq!(state.players[seat].life, life);
+                    assert_pool(state, actor, Some((C, pool_before - charged)), None);
+
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+                    next_priority(state, actor.opponent());
+                    assert_eq!(state.stack.len(), 1);
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+                    next_priority(state, actor);
+                    assert!(state.stack.is_empty());
+                    assert!(!state.objects.get(monolith).tapped);
+                    assert_eq!(state.players[seat].life, life);
+                    assert_pool(state, actor, Some((C, pool_before - charged)), None);
+                };
+
+                // Untapped: the complete prompt has the tap and the untap.
+                let mut state = base.clone();
+                let (actions, engine_actions, observation) = issue(&mut state, actor);
+                let rows = assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[
+                        (name, "Tap SELF: add 3 {C}"),
+                        (name, untap_template.as_str()),
+                    ],
+                );
+                let row = untap_label(&rows);
+                activate(&mut state, &engine_actions, row, floating);
+
+                // The tap adds three to the floating four.
+                let tapped = submit(&base, actor, name, monolith, C);
+                assert_pool(&tapped, actor, Some((C, floating + 3)), None);
+
+                // Tapped: the complete prompt has only the untap, which
+                // untaps it.
+                let mut state = tapped;
+                let (actions, engine_actions, observation) = issue(&mut state, actor);
+                let rows = assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(name, untap_template.as_str())],
+                );
+                let row = untap_label(&rows);
+                activate(&mut state, &engine_actions, row, floating + 3);
+            }
+        }
+    }
+
+    // Tolarian Academy: "{T}: Add {U} for each artifact you control." The
+    // opponent's artifact is not counted; zero artifacts add nothing. The
+    // engine adds eight at most, and the label says so.
+    #[test]
+    fn tolarian_academy_labels_blue_for_each_artifact_you_control_for_both_seats() {
+        const ACADEMY: &str = "Tolarian Academy";
+        const ARTIFACT: &str = "Myr Enforcer";
+        for actor in SEATS {
+            for artifacts in [0_u32, 1, 3, 8, 9] {
+                let mut state = ready_state_for(actor);
+                let academy = put(&mut state, actor, ACADEMY, Zone::Battlefield);
+                for _ in 0..artifacts {
+                    put(&mut state, actor, ARTIFACT, Zone::Battlefield);
+                }
+                put(&mut state, actor.opponent(), ARTIFACT, Zone::Battlefield);
+                let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[
+                        (
+                            ACADEMY,
+                            "Tap SELF: add {U} for each artifact you control (at most 8)",
+                        ),
+                        (MOUNTAIN, "Tap SELF: add 1 {R}"),
+                    ],
+                );
+                let after = submit(&base, actor, ACADEMY, academy, ManaColor::U);
+                assert_pool(&after, actor, Some((ManaColor::U, artifacts.min(8))), None);
+                let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+                assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+            }
+        }
+    }
+
+    // Gaea's Cradle: "{T}: Add {G} for each creature you control." Everflowing
+    // Chalice: "{T}: Add {C} for each charge counter on this artifact." Both
+    // are offered, and add nothing, at zero.
+    #[test]
+    fn cradle_and_chalice_label_their_counting_rules_for_both_seats() {
+        const CRADLE: &str = "Gaea's Cradle";
+        const CREATURE: &str = "Guardian of the Guildpact";
+        const CHALICE: &str = "Everflowing Chalice";
+        for actor in SEATS {
+            for count in [0, 1, 3] {
+                let mut state = ready_state_for(actor);
+                let cradle = put(&mut state, actor, CRADLE, Zone::Battlefield);
+                for _ in 0..count {
+                    put(&mut state, actor, CREATURE, Zone::Battlefield);
+                }
+                put(&mut state, actor.opponent(), CREATURE, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(CRADLE, "Tap SELF: add {G} for each creature you control")],
+                );
+                let after = submit(&base, actor, CRADLE, cradle, ManaColor::G);
+                assert_pool(&after, actor, Some((ManaColor::G, count)), None);
+
+                let mut state = ready_state_for(actor);
+                let chalice = put(&mut state, actor, CHALICE, Zone::Battlefield);
+                state.objects.get_mut(chalice).counters.charge = i32::try_from(count).unwrap();
+                put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+                let base = state.clone();
+                let (actions, _, observation) = issue(&mut state, actor);
+                assert_prompt(
+                    &actions,
+                    &observation,
+                    actor,
+                    &[(CHALICE, "Tap SELF: add {C} for each charge counter on SELF")],
+                );
+                let after = submit(&base, actor, CHALICE, chalice, C);
+                assert_pool(&after, actor, Some((C, count)), None);
+            }
+        }
+    }
+
+    // Mishra's Workshop: "{T}: Add {C}{C}{C}. Spend this mana only to cast
+    // artifact spells." Under the opponent's Urborg, Tomb of Yawgmoth it is
+    // also a Swamp, whose granted {B} is one unrestricted mana. The Mightstone
+    // and Weakstone: "{T}: Add {C}{C}. This mana can't be spent to cast
+    // nonartifact spells." Its mana still pays for abilities.
+    #[test]
+    fn workshop_and_mightstone_labels_carry_their_spending_rules_for_both_seats() {
+        use card_def::ManaSpendRestrictionDef as R;
+        const WORKSHOP: &str = "Mishra's Workshop";
+        const MIGHTSTONE: &str = "The Mightstone and Weakstone";
+        for actor in SEATS {
+            let mut state = ready_state_for(actor);
+            let workshop = put(&mut state, actor, WORKSHOP, Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Urborg, Tomb of Yawgmoth",
+                Zone::Battlefield,
+            );
+            let base = state.clone();
+            let (actions, _, observation) = issue(&mut state, actor);
+            assert_prompt(
+                &actions,
+                &observation,
+                actor,
+                &[
+                    (
+                        WORKSHOP,
+                        "Tap SELF: add 3 {C}, spend only to cast artifact spells",
+                    ),
+                    (WORKSHOP, "Tap SELF: add 1 {B}"),
+                ],
+            );
+            let after = submit(&base, actor, WORKSHOP, workshop, C);
+            assert_pool(&after, actor, None, Some((3, R::ArtifactSpellV1)));
+            let after = submit(&base, actor, WORKSHOP, workshop, ManaColor::B);
+            assert_pool(&after, actor, Some((ManaColor::B, 1)), None);
+
+            let mut state = ready_state_for(actor);
+            let stone = put(&mut state, actor, MIGHTSTONE, Zone::Battlefield);
+            let mountain = put(&mut state, actor, MOUNTAIN, Zone::Battlefield);
+            let base = state.clone();
+            let (actions, _, observation) = issue(&mut state, actor);
+            assert_prompt(
+                &actions,
+                &observation,
+                actor,
+                &[
+                    (
+                        MIGHTSTONE,
+                        "Tap SELF: add 2 {C}, can't be spent to cast nonartifact spells but can pay for abilities",
+                    ),
+                    (MOUNTAIN, "Tap SELF: add 1 {R}"),
+                ],
+            );
+            let after = submit(&base, actor, MIGHTSTONE, stone, C);
+            assert_pool(&after, actor, None, Some((2, R::PowerstoneV1)));
+            let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
+            assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
+        }
+    }
+
+    type Prompt = super::super::visible::HumanDecisionV1;
+
+    /// The human's complete projected prompt at its next actual decision,
+    /// each sorted label with the engine action its row issues. The other
+    /// seat cannot answer that prompt.
+    fn project(state: &mut GameState, actor: PlayerId) -> (Prompt, Vec<(String, Action)>) {
+        let decision = engine::advance_until_decision(state);
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::super::visible::project_decision(&observation, &actions, actor.into(), 1)
+                .unwrap();
+        assert!(matches!(
+            super::super::visible::project_decision(
+                &observation,
+                &actions,
+                actor.opponent().into(),
+                1
+            ),
+            Err(Error::NotHumanTurn)
+        ));
+        let mapped = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(
+                |(action, &index)| match &rows[index as usize].surface_action {
+                    SurfaceAction::Action(issued) => (action.label.clone(), issued.clone()),
+                    _ => panic!("{}", action.label),
+                },
+            )
+            .collect();
+        (prompt, mapped)
+    }
+
+    /// The prompt's labels are exactly `expected`, in sorted order.
+    fn assert_labels(rows: &[(String, Action)], expected: &[String]) {
+        let mut wanted = expected.to_vec();
+        wanted.sort();
+        let labels = rows
+            .iter()
+            .map(|(label, _)| label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, wanted);
+    }
+
+    /// The engine action of the row labelled `label`.
+    fn issued(rows: &[(String, Action)], label: &str) -> Action {
+        rows.iter()
+            .find(|(shown, _)| shown == label)
+            .unwrap_or_else(|| panic!("{label}: {rows:?}"))
+            .1
+            .clone()
+    }
+
+    /// The one card named `name` in `zone` that the prompt shows, as its
+    /// labels name it.
+    fn shown_in(prompt: &Prompt, name: &str, zone: Zone) -> String {
+        let public = &prompt.state.public;
+        let library = prompt
+            .state
+            .extensions
+            .decision_local_library
+            .iter()
+            .flat_map(|search| &search.cards)
+            .map(|card| &card.stable);
+        let cards = public
+            .battlefield
+            .iter()
+            .chain(&public.graveyards)
+            .flatten()
+            .map(|card| &card.stable)
+            .chain(library)
+            .filter(|card| card.name == name && card.zone == zone)
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), 1, "{name} {zone:?}");
+        format!("{name} [{}]", cards[0].handle)
+    }
+
+    /// No card in `hidden` is named anywhere in the projected prompt.
+    fn assert_hidden(prompt: &Prompt, hidden: &[&str]) {
+        let text = serde_json::to_string(prompt).unwrap();
+        for name in hidden {
+            assert!(!text.contains(name), "{name}: {text}");
+        }
+    }
+
+    /// The ten fetchlands: "{T}, Pay 1 life, Sacrifice this land: Search
+    /// your library for a <first> or <second> card, put it onto the
+    /// battlefield, then shuffle."
+    const FETCHLANDS: [(&str, &str, &str); 10] = [
+        ("Arid Mesa", "Mountain", "Plains"),
+        ("Bloodstained Mire", "Swamp", "Mountain"),
+        ("Flooded Strand", "Plains", "Island"),
+        ("Marsh Flats", "Plains", "Swamp"),
+        ("Misty Rainforest", "Forest", "Island"),
+        ("Polluted Delta", "Island", "Swamp"),
+        ("Scalding Tarn", "Island", "Mountain"),
+        ("Verdant Catacombs", "Swamp", "Forest"),
+        ("Windswept Heath", "Forest", "Plains"),
+        ("Wooded Foothills", "Mountain", "Forest"),
+    ];
+
+    fn fetch_label(source: &str, first: &str, second: &str) -> String {
+        format!(
+            "Activate {source}: tap {source}, pay 1 life, sacrifice {source}: search your library for a card with land type {first} or {second}, put it onto the battlefield, then shuffle"
+        )
+    }
+
+    // All ten untapped fetchlands share one complete priority prompt, each
+    // row naming both land types its own printed search takes. The frozen
+    // effect description still refuses the program. Rows edited to another
+    // ability, incarnation, card, zone or controller are refused.
+    #[test]
+    fn fetchlands_label_their_printed_search_for_both_seats() {
+        for actor in SEATS {
+            let seat = actor.index();
+            let human: PlayerSeatV1 = actor.into();
+            let mut state = ready_state_for(actor);
+            for (name, _, _) in FETCHLANDS {
+                put(&mut state, actor, name, Zone::Battlefield);
+                let def = definition(&CardStableRefV1 {
+                    arena_id: 0,
+                    card_db_id: card_def::card_id_by_name(name).unwrap(),
+                    owner: human,
+                    controller: human,
+                    zone: Zone::Battlefield,
+                    zone_change_count: 0,
+                })
+                .unwrap();
+                let [ability] = def.activated_abilities else {
+                    panic!("{name}");
+                };
+                assert!(matches!(
+                    describe_effect(&(ability.effect)()),
+                    Err(Error::UnsupportedPrompt)
+                ));
+            }
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            let base = state.clone();
+            let (actions, engine_actions, observation) = issue(&mut state, actor);
+            let templates =
+                FETCHLANDS.map(|(name, first, second)| (name, fetch_label("SELF", first, second)));
+            let expected = templates
+                .iter()
+                .map(|(name, template)| (*name, template.as_str()))
+                .collect::<Vec<_>>();
+            let rows = assert_prompt(&actions, &observation, actor, &expected);
+            assert_eq!(rows.len(), FETCHLANDS.len() + 1);
+            for (label, index) in &rows {
+                if label != "Pass priority" {
+                    assert!(matches!(
+                        engine_actions[*index],
+                        Some(Action::ActivateAbility(_, 0))
+                    ));
+                }
+            }
+
+            let visible = |name: &str| {
+                observation.projection.surface.battlefield[seat]
+                    .iter()
+                    .find(|card| card.card_name == name)
+                    .unwrap()
+                    .stable
+                    .clone()
+            };
+            let delta = visible("Polluted Delta");
+            let tarn = visible("Scalding Tarn");
+            assert!(actions.iter().any(
+                |action| matches!(action, A::ActivateAbility { source, .. } if *source == delta)
+            ));
+            let refused = |edit: &dyn Fn(&mut CardStableRefV1, &mut u8)| {
+                let edited = actions
+                    .iter()
+                    .cloned()
+                    .map(|mut action| {
+                        if let A::ActivateAbility {
+                            source,
+                            ability_index,
+                            ..
+                        } = &mut action
+                        {
+                            if *source == delta {
+                                edit(source, ability_index);
+                            }
+                        }
+                        action
+                    })
+                    .collect::<Vec<_>>();
+                super::super::visible::project_decision(&observation, &edited, human, 1).err()
+            };
+            assert!(matches!(
+                refused(&|_, index| *index = 1),
+                Some(Error::UnsupportedPrompt)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.zone = Zone::Graveyard),
+                Some(Error::UnsupportedPrompt)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.zone_change_count += 1),
+                Some(Error::InvalidVisibleReference)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.card_db_id = tarn.card_db_id),
+                Some(Error::InvalidVisibleReference)
+            ));
+            assert!(matches!(
+                refused(&|source, _| source.controller = actor.opponent().into()),
+                Some(Error::InvalidVisibleReference)
+            ));
+
+            // Once the same Delta is tapped its incarnation and handle
+            // stay visible but its printed tap cannot be paid. The engine
+            // offers no Delta row, and the untapped row replayed beside
+            // the genuine rows is refused.
+            let object = base.players[seat]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&id| id.0 == delta.arena_id)
+                .unwrap();
+            let mut tapped = base.clone();
+            tapped.objects.get_mut(object).tapped = true;
+            let (live, _, tapped_view) = issue(&mut tapped, actor);
+            assert!(tapped_view.projection.surface.battlefield[seat]
+                .iter()
+                .any(|card| card.stable == delta && card.tapped));
+            assert!(!live.iter().any(|action| matches!(
+                action,
+                A::ActivateAbility { source, .. } if source.arena_id == delta.arena_id
+            )));
+            assert_eq!(live.len(), FETCHLANDS.len());
+            assert!(super::super::visible::project_decision(&tapped_view, &live, human, 1).is_ok());
+            let mut replay = live.clone();
+            replay.extend(
+                actions
+                    .iter()
+                    .filter(|action| {
+                        matches!(action, A::ActivateAbility { source, .. } if *source == delta)
+                    })
+                    .cloned(),
+            );
+            assert_eq!(replay.len(), live.len() + 1);
+            assert!(matches!(
+                super::super::visible::project_decision(&tapped_view, &replay, human, 1),
+                Err(Error::UnsupportedPrompt)
+            ));
+        }
+    }
+
+    // Polluted Delta with Watery Grave (a nonbasic Island Swamp), a basic
+    // Island and Sacred Foundry (a Mountain Plains that never qualifies) in
+    // its controller's library. Each real step is projected for the seat
+    // that acts: the activation, its paid costs and stack entry, the
+    // opponent's priority, the search, the fetched shockland's entry life
+    // and the return to priority. Taking nothing is also followed.
+    #[test]
+    fn polluted_delta_activation_and_search_label_each_real_step_for_both_seats() {
+        use crate::state::Target;
+        const DELTA: &str = "Polluted Delta";
+        const GRAVE: &str = "Watery Grave";
+        const ISLAND: &str = "Island";
+        const FOUNDRY: &str = "Sacred Foundry";
+        for actor in SEATS {
+            let seat = actor.index();
+            let human: PlayerSeatV1 = actor.into();
+            let mut state = ready_state_for(actor);
+            let delta = put(&mut state, actor, DELTA, Zone::Battlefield);
+            let grave = put(&mut state, actor, GRAVE, Zone::Library);
+            let island = put(&mut state, actor, ISLAND, Zone::Library);
+            let foundry = put(&mut state, actor, FOUNDRY, Zone::Library);
+            put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
+            let life = state.players[seat].life;
+
+            // The human's priority offers the activation and a pass.
+            let (prompt, rows) = project(&mut state, actor);
+            let shown = shown_in(&prompt, DELTA, Zone::Battlefield);
+            let activate = fetch_label(&shown, "Island", "Swamp");
+            assert_labels(&rows, &[activate.clone(), "Pass priority".into()]);
+            assert_eq!(issued(&rows, &activate), Action::ActivateAbility(delta, 0));
+            assert_eq!(issued(&rows, "Pass priority"), Action::Pass);
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            // The actual activation semantic of this prompt, frozen before
+            // its costs are paid.
+            let (before, _, _) = issue(&mut state, actor);
+            let frozen = before
+                .iter()
+                .find(|action| matches!(action, A::ActivateAbility { .. }))
+                .unwrap()
+                .clone();
+            let original = match &frozen {
+                A::ActivateAbility { source, .. } => source.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                (original.zone, original.arena_id),
+                (Zone::Battlefield, delta.0)
+            );
+            engine::issue_and_step_for_test(&mut state, issued(&rows, &activate)).unwrap();
+
+            // Its costs are paid and it waits on the stack.
+            let (prompt, rows) = project(&mut state, actor);
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, delta);
+            assert_eq!(state.objects.get(delta).zone, Zone::Graveyard);
+            assert_eq!(state.players[seat].life, life - 1);
+            assert_eq!(prompt.state.public.life_totals[seat], life - 1);
+            assert!(prompt.state.public.battlefield[seat].is_empty());
+            shown_in(&prompt, DELTA, Zone::Graveyard);
+            let item = &prompt.state.public.stack[0];
+            assert_eq!(prompt.state.public.stack.len(), 1);
+            assert_eq!(item.source.name, DELTA);
+            assert_eq!(item.controller, human);
+            assert_eq!(item.stack_item_kind, StackItemKindV2::ActivatedAbility);
+            assert_labels(&rows, &["Pass priority".into()]);
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+
+            // The stack item keeps the frozen battlefield incarnation as
+            // its source, so that handle stays visible while only the
+            // graveyard incarnation is live. Replaying the pre-payment
+            // activation beside the genuine pass is refused, and the
+            // genuine prompt still projects.
+            let (after, _, observation) = issue(&mut state, actor);
+            let surface = &observation.projection.surface;
+            assert_eq!(surface.stack[0].source, original);
+            assert_eq!(item.source.zone, Zone::Battlefield);
+            assert_ne!(
+                format!("{DELTA} [{}]", item.source.handle),
+                shown_in(&prompt, DELTA, Zone::Graveyard)
+            );
+            assert!(surface
+                .battlefield
+                .iter()
+                .flatten()
+                .all(|card| card.stable.arena_id != original.arena_id));
+            assert!(surface.graveyards[seat].iter().any(|card| {
+                card.stable.arena_id == original.arena_id
+                    && card.stable.zone == Zone::Graveyard
+                    && card.stable.zone_change_count != original.zone_change_count
+            }));
+            assert!(
+                super::super::visible::project_decision(&observation, &after, human, 1).is_ok()
+            );
+            let mut replay = after.clone();
+            replay.push(frozen.clone());
+            assert!(matches!(
+                super::super::visible::project_decision(&observation, &replay, human, 1),
+                Err(Error::UnsupportedPrompt)
+            ));
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+
+            // The opponent sees the same stack item and passes.
+            let (prompt, rows) = project(&mut state, actor.opponent());
+            let mountain = shown_in(&prompt, MOUNTAIN, Zone::Battlefield);
+            assert_labels(
+                &rows,
+                &[
+                    "Pass priority".into(),
+                    format!("Tap {mountain}: add 1 {{R}}"),
+                ],
+            );
+            assert_eq!(prompt.state.public.stack.len(), 1);
+            assert_eq!(prompt.state.public.stack[0].source.name, DELTA);
+            assert_eq!(prompt.state.public.life_totals[seat], life - 1);
+            assert!(prompt.state.extensions.decision_local_library.is_none());
+            assert_hidden(&prompt, &[GRAVE, FOUNDRY]);
+            engine::issue_and_step_for_test(&mut state, issued(&rows, "Pass priority")).unwrap();
+            let searching = state;
+
+            for take in [Some((grave, GRAVE)), Some((island, ISLAND)), None] {
+                // The search offers each qualifying card and taking nothing.
+                // Sacred Foundry is neither offered nor shown.
+                let mut state = searching.clone();
+                let (prompt, rows) = project(&mut state, actor);
+                let source = shown_in(&prompt, DELTA, Zone::Graveyard);
+                let search = prompt
+                    .state
+                    .extensions
+                    .decision_local_library
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(search.chooser, human);
+                assert_eq!(search.library_owner, human);
+                let mut found = search
+                    .cards
+                    .iter()
+                    .map(|card| card.stable.name.as_str())
+                    .collect::<Vec<_>>();
+                found.sort_unstable();
+                assert_eq!(found, [ISLAND, GRAVE]);
+                let select = |name| {
+                    format!(
+                        "Select {} for {source} (already selected 0; choose 0 to 1)",
+                        shown_in(&prompt, name, Zone::Library)
+                    )
+                };
+                let finish = format!("Finish selection for {source} with 0 selected");
+                assert_labels(&rows, &[select(GRAVE), select(ISLAND), finish.clone()]);
+                assert_eq!(
+                    issued(&rows, &select(GRAVE)),
+                    Action::ChooseEffectTarget(Target::Object(grave))
+                );
+                assert_eq!(
+                    issued(&rows, &select(ISLAND)),
+                    Action::ChooseEffectTarget(Target::Object(island))
+                );
+                assert_eq!(issued(&rows, &finish), Action::FinishEffectSelection);
+                assert_hidden(&prompt, &[FOUNDRY]);
+                let answer = match take {
+                    Some((_, name)) => select(name),
+                    None => finish,
+                };
+                // An independent reference of this search on a clone: only
+                // the chosen card leaves the ordered library, then one
+                // shuffle. Its unshuffled copy keeps the old randomness.
+                let mut shuffled = state.clone();
+                if let Some((object, _)) = take {
+                    shuffled.players[seat]
+                        .library
+                        .retain(|&card| card != object);
+                }
+                let unshuffled = shuffled.clone();
+                shuffled.shuffle_library(actor).unwrap();
+                engine::issue_and_step_for_test(&mut state, issued(&rows, &answer)).unwrap();
+
+                // The search ends with the fetched card on the battlefield,
+                // the rest shuffled back, and the human at priority again.
+                let settled = |state: &mut GameState, paid: i32, untapped: &[&str]| {
+                    next_priority(state, actor);
+                    let fetched = take.map(|(object, _)| object);
+                    // The ordered library is the reference's, and the
+                    // randomness advanced by exactly that one shuffle, even
+                    // when the permutation is the identity. Each token is
+                    // committed only on an isolated clone.
+                    assert_eq!(state.players[seat].library, shuffled.players[seat].library);
+                    let advanced = shuffled.preflight_library_shuffle(actor).unwrap();
+                    assert!(state
+                        .clone()
+                        .commit_library_shuffle(actor, advanced)
+                        .is_ok());
+                    let stale = unshuffled.preflight_library_shuffle(actor).unwrap();
+                    assert!(state.clone().commit_library_shuffle(actor, stale).is_err());
+                    let mut library = state.players[seat].library.clone();
+                    library.sort_unstable_by_key(|object| object.0);
+                    let mut rest = [grave, island, foundry]
+                        .into_iter()
+                        .filter(|object| Some(*object) != fetched)
+                        .collect::<Vec<_>>();
+                    rest.sort_unstable_by_key(|object| object.0);
+                    assert_eq!(library, rest);
+                    assert_eq!(state.players[seat].life, life - 1 - paid);
+                    assert!(state.stack.is_empty());
+                    assert!(state.engine.pending_effect.is_none());
+                    assert_eq!(state.objects.get(delta).zone, Zone::Graveyard);
+                    let (prompt, rows) = project(state, actor);
+                    assert!(prompt.state.extensions.decision_local_library.is_none());
+                    assert!(prompt.state.known_library_cards.iter().all(Vec::is_empty));
+                    assert_eq!(prompt.state.public.library_counts[seat], rest.len());
+                    assert_eq!(prompt.state.public.life_totals[seat], life - 1 - paid);
+                    assert_hidden(&prompt, &[FOUNDRY]);
+                    let mut expected = vec!["Pass priority".to_string()];
+                    if let Some((object, name)) = take {
+                        assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
+                        let land = shown_in(&prompt, name, Zone::Battlefield);
+                        let tapped = untapped.is_empty();
+                        assert_eq!(state.objects.get(object).tapped, tapped);
+                        assert_eq!(prompt.state.public.battlefield[seat].len(), 1);
+                        assert_eq!(prompt.state.public.battlefield[seat][0].tapped, tapped);
+                        for mana in untapped {
+                            expected.push(format!("Tap {land}: add 1 {mana}"));
+                        }
+                    } else {
+                        assert!(prompt.state.public.battlefield[seat].is_empty());
+                    }
+                    assert_labels(&rows, &expected);
+                };
+                match take {
+                    Some((object, GRAVE)) => {
+                        // Watery Grave's entry life fee is the existing
+                        // shockland menu, shown with the land on the
+                        // battlefield and the search finished.
+                        let (prompt, rows) = project(&mut state, actor);
+                        assert!(state.engine.pending_effect.is_none());
+                        assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
+                        assert!(prompt.state.extensions.decision_local_library.is_none());
+                        assert_eq!(prompt.state.public.library_counts[seat], 2);
+                        let land = shown_in(&prompt, GRAVE, Zone::Battlefield);
+                        assert!(!prompt.state.public.battlefield[seat][0].tapped);
+                        assert_hidden(&prompt, &[FOUNDRY]);
+                        let decline = format!("Do not pay 2 life for {land} (enters tapped)");
+                        let pay = format!("Pay 2 life for {land} as it enters");
+                        assert_labels(&rows, &[decline.clone(), pay.clone()]);
+                        assert_eq!(issued(&rows, &decline), Action::ChooseEffectOption(0));
+                        assert_eq!(issued(&rows, &pay), Action::ChooseEffectOption(1));
+                        let mut declined = state.clone();
+                        engine::issue_and_step_for_test(&mut declined, issued(&rows, &decline))
+                            .unwrap();
+                        settled(&mut declined, 0, &[]);
+                        engine::issue_and_step_for_test(&mut state, issued(&rows, &pay)).unwrap();
+                        settled(&mut state, 2, &["{B}", "{U}"]);
+                    }
+                    Some(_) => settled(&mut state, 0, &["{U}"]),
+                    None => settled(&mut state, 0, &[]),
+                }
+            }
         }
     }
 }
@@ -1929,6 +4764,21 @@ fn label_common(
                 return Err(Error::UnsupportedPrompt);
             }
             let name = handles.name(source)?;
+            if granted_ability.is_none() {
+                if let Some(cost) = monolith_untap_cost(def, &ability) {
+                    return Ok(format!(
+                        "Activate {name}: pay {} (printed cost, other cards can change it): untap {name}",
+                        mana(cost)
+                    ));
+                }
+                if let Some((first, second)) =
+                    fetchland_land_types(def, source, *ability_index, &ability, observation, human)
+                {
+                    return Ok(format!(
+                        "Activate {name}: tap {name}, pay 1 life, sacrifice {name}: search your library for a card with land type {first} or {second}, put it onto the battlefield, then shuffle"
+                    ));
+                }
+            }
             format!(
                 "Activate {name}: {}: {}{}",
                 activation_cost(ability.cost, &name)?,
@@ -1950,6 +4800,7 @@ fn label_common(
                 mana(cost)
             )
         }
+        A::ActivateReplacedManaAbilityV1 { .. } => return Err(Error::UnsupportedPrompt),
         A::ActivateLandTypeManaV1 {
             source,
             mana_choice,
@@ -1990,6 +4841,32 @@ fn label_common(
                 return Ok(format!(
                     "Tap {} to add {{R}}{{R}}. Spend this mana only to cast an instant or sorcery spell.",
                     handles.name(source)?
+                ));
+            }
+            if let Some(choice) = passage_land_type_mana(
+                source,
+                *mana_choice,
+                cost_target.as_ref(),
+                observation,
+                human,
+            ) {
+                return Ok(format!(
+                    "Tap {}: add 1 {{{}}}",
+                    handles.name(source)?,
+                    color(choice)
+                ));
+            }
+            if let Some(choice) = land_type_granted_mana(
+                source,
+                *mana_choice,
+                cost_target.as_ref(),
+                observation,
+                human,
+            ) {
+                return Ok(format!(
+                    "Tap {}: add 1 {{{}}}",
+                    handles.name(source)?,
+                    color(choice)
                 ));
             }
             let choice = mana_choice
@@ -2051,12 +4928,20 @@ fn label_common(
                     if cost_target.is_some() {
                         return Err(Error::UnsupportedPrompt);
                     }
-                    (format!("Tap {source_name}"), 1, 0)
+                    let amount = stated_tap_yield(def).unwrap_or(ManaAbilityAmountDef::Fixed(1));
+                    (
+                        format!("Tap {source_name}"),
+                        printed_mana_added(amount, choice, &source_name)?,
+                        0,
+                    )
                 }
                 Some(ability) => {
-                    let ManaAbilityAmountDef::Fixed(amount) = ability.amount else {
+                    if !matches!(ability.amount, ManaAbilityAmountDef::Fixed(_))
+                        && !stated_rich_amount(def, ability.amount)
+                    {
                         return Err(Error::UnsupportedPrompt);
-                    };
+                    }
+                    let amount = printed_mana_added(ability.amount, choice, &source_name)?;
                     let cost = match ability.cost {
                         ManaAbilityCostDef::TapSelf => format!("Tap {source_name}"),
                         ManaAbilityCostDef::SacrificeSelf => format!("Sacrifice {source_name}"),
@@ -2143,7 +5028,12 @@ fn label_common(
             } else {
                 format!("; it deals {damage} damage to you")
             };
-            format!("{costs}: add {amount} {{{}}}{suffix}", color(choice))
+            let restriction = if additional.is_none() {
+                produced_mana_restriction(def)
+            } else {
+                ""
+            };
+            format!("{costs}: add {amount}{restriction}{suffix}")
         }
         A::ChooseTarget {
             source,
@@ -2274,6 +5164,32 @@ fn label_common(
                 return Ok(format!(
                     "{payment} the additional kicker cost {} for {}",
                     mana(crate::eternal_premodern_p2b_v1::THORNSCAPE_WHITE_KICKER),
+                    handles.name(source)?
+                ));
+            }
+            if let Some(fee) = shockland_entry_life_fee(source, *option_count, observation, human)
+                .or_else(|| passage_entry_life_fee(source, *option_count, observation, human))
+            {
+                return match *option_index {
+                    0 => Ok(format!(
+                        "Do not pay {fee} life for {} (enters tapped)",
+                        handles.name(source)?
+                    )),
+                    1 if *option_count == 2 => Ok(format!(
+                        "Pay {fee} life for {} as it enters",
+                        handles.name(source)?
+                    )),
+                    _ => Err(Error::UnsupportedPrompt),
+                };
+            }
+            if usize::from(*option_count) == PASSAGE_BASIC_LAND_TYPES.len()
+                && passage_entry_card(source, observation, human).is_some()
+            {
+                let (_, land_type, _) = PASSAGE_BASIC_LAND_TYPES
+                    .get(usize::from(*option_index))
+                    .ok_or(Error::UnsupportedPrompt)?;
+                return Ok(format!(
+                    "Choose {land_type} as the basic land type of {}",
                     handles.name(source)?
                 ));
             }
