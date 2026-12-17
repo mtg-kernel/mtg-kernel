@@ -3634,6 +3634,41 @@ fn engineered_plague_naming_klingon_shrinks_a_changeling() {
     assert_eq!(power_toughness(&state, inspector), (1, 2), "not a Klingon");
 }
 
+#[test]
+fn deprive_can_tap_and_return_the_last_counter_mine_as_an_island() {
+    let mut state = plains();
+    let mine = mine_with_last_counter(&mut state);
+    let compass = put(&mut state, P0, "Navigator's Compass", Zone::Battlefield);
+    activate(&mut state, compass, 0, &[Target::Object(mine)]);
+    settle_option(&mut state, 1); // Island
+    let mut printed = state.clone();
+    act(
+        &mut printed,
+        Action::ActivateManaAbilityChoice(mine, ManaColor::U),
+    );
+    assert_eq!(zone(&printed, mine), Zone::Graveyard);
+    let mut free = state.clone();
+    act(
+        &mut free,
+        Action::ActivateLandTypeManaV1(mine, ManaColor::U),
+    );
+    assert_eq!(zone(&free, mine), Zone::Battlefield);
+    assert_eq!(
+        free.players[P0.index()].mana_pool[ManaColor::U.pool_index()],
+        1
+    );
+
+    let bolt = opponent_bolts(&mut state, Target::Player(P0));
+    let deprive = put(&mut state, P0, "Deprive", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, deprive, &[Target::Object(bolt)]);
+    priority(&mut state);
+    assert_eq!(zone(&state, mine), Zone::Hand);
+    assert_eq!(state.players[P0.index()].mana_pool, [0; 6]);
+    settled(&mut state);
+    assert_eq!(zone(&state, bolt), Zone::Graveyard);
+}
+
 /// Deprive with one floating {U} and a Gemstone Mine holding its last
 /// counter as the only land: paying {U}{U} would sacrifice the Mine, so it
 /// can't also be returned, and Deprive isn't offered.
@@ -3714,6 +3749,32 @@ fn depletion_land_with_last_counter(state: &mut GameState, name: &str) -> Object
 
 fn woodlot_with_last_counter(state: &mut GameState) -> ObjectId {
     depletion_land_with_last_counter(state, "Hickory Woodlot")
+}
+
+#[test]
+fn hickory_woodlot_uses_its_last_counter_only_for_its_own_double_tap() {
+    let mut state = plains();
+    let woodlot = woodlot_with_last_counter(&mut state);
+    put(
+        &mut state,
+        P1,
+        "Yavimaya, Cradle of Growth",
+        Zone::Battlefield,
+    );
+    let mut printed = state.clone();
+    act(&mut printed, Action::ActivateManaAbility(woodlot));
+    assert_eq!(zone(&printed, woodlot), Zone::Graveyard);
+    assert_eq!(printed.players[0].mana_pool[ManaColor::G.pool_index()], 2);
+    let veil = put(&mut state, P0, "Veil of Summer", Zone::Hand);
+    cast(&mut state, veil, &[]);
+    priority(&mut state);
+    assert!(state.objects.get(woodlot).tapped);
+    assert_eq!(zone(&state, woodlot), Zone::Battlefield);
+    assert_eq!(
+        mtg_kernel::eternal_pauper_e8b_v1::depletion_counters(&state, woodlot),
+        1
+    );
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
 }
 
 #[test]

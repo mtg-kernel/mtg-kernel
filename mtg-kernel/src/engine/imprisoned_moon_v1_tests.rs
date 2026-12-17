@@ -2,6 +2,10 @@
 //! are identified in their cases. No free mana pool or fabricated permission.
 use super::*;
 use crate::{policy_observation_v6::tests::put, state::Step};
+
+#[path = "xmage_activation_tests.rs"]
+mod xmage_activation_tests;
+
 const NAME: &str = "Imprisoned in the Moon";
 fn id(name: &str) -> u16 {
     card_def::card_id_by_name(name).unwrap()

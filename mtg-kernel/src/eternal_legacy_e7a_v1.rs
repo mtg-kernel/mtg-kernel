@@ -2902,10 +2902,6 @@ pub(crate) fn extra_land_candidates(state: &GameState, player: PlayerId) -> Vec<
 /// paying one: from exile (suspend) or from a hand under a free-cast
 /// permission.
 pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
-    // Deafening Silence and Gaddock Teeg (wave S1b).
-    if crate::eternal_sideboard_s1b_v1::cast_prohibited(state, player, card) {
-        return true;
-    }
     let Some(live) = state.objects.try_get(card) else {
         return false;
     };
@@ -3088,22 +3084,6 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         } else {
             Vec::new()
         };
-    }
-    let live = state.objects.get(object);
-    let def = &CARD_DEFS[live.card_def as usize];
-    let own_green = def
-        .primary_mana_ability_choices(live.mana_choice_color())
-        .contains(&ManaColor::G)
-        || def
-            .additional_mana_abilities
-            .iter()
-            .any(|ability| ability.colors.contains(&ManaColor::G))
-        || def
-            .restricted_mana_abilities
-            .iter()
-            .any(|ability| ability.colors.contains(&ManaColor::G));
-    if own_green {
-        return Vec::new();
     }
     vec![ManaColor::G]
 }

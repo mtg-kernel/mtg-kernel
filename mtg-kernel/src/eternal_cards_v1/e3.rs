@@ -9,7 +9,10 @@
 //! per stage.
 
 use super::{eternal, printed_battlefield_source, EternalOpV1, EternalTriggerV1};
-use crate::card_def::{card_id_by_name, CardType, Subtype, TargetSpec, CARD_DEFS};
+use crate::card_def::{
+    card_id_by_name, AltCostCondition, CardDef, CardType, Subtype, TargetSpec, TransformFaceDef,
+    CARD_DEFS,
+};
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, EffectTargetCandidate,
     EffectTargetSelectionPurpose, ExecCtx, PendingEffectChoice, PlayerRef,
@@ -18,8 +21,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::{ManaColor, Pip};
 use crate::state::{
-    AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, StackTargetContractV4, Target,
-    Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind,
+    StackTargetContractV4, Target, Zone,
 };
 use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
@@ -75,6 +78,10 @@ pub struct E3StateV1 {
     /// Veil of Summer effects, each for the turn it resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub veils: Vec<VeilV1>,
+    /// Which players cast a blue or black spell this turn, once the
+    /// public printings alone can no longer answer Veil's draw question.
+    #[serde(default, skip_serializing_if = "VeilCastsV1::is_empty")]
+    pub veil_casts: VeilCastsV1,
     /// Targets of each original Storm spell, including subsequent redirects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storm_casts: Vec<StormCastV1>,
@@ -112,6 +119,27 @@ pub struct VeilV1 {
     pub player: PlayerId,
     pub turn: u32,
     pub permanents: Vec<ObjectLinkV4>,
+}
+
+/// An absent override preserves the old hash and serialized form. A pair
+/// of false values is significant (for example, after red Fire).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VeilCastsV1(Option<[bool; 2]>);
+
+impl VeilCastsV1 {
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Hash for VeilCastsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(casts) = self.0 {
+            "veil-casts/v1".hash(state);
+            casts.hash(state);
+        }
+    }
 }
 
 /// The original spell's targets, keyed by its cast's stack identity. The same
@@ -2281,37 +2309,102 @@ pub(crate) fn back_face_mana_value(state: &GameState, object: ObjectId) -> Optio
     }
 }
 
+/// The back face chosen by a spell cast. A land back or a face reached
+/// only by transforming a permanent has no corresponding cast.
+pub(crate) fn spell_back_face(def: &CardDef, method: CastMethodV4) -> Option<&TransformFaceDef> {
+    if method != CastMethodV4::Alternative {
+        return None;
+    }
+    match def.alt_cost?.condition {
+        AltCostCondition::DisturbV1 => def.transform_face.as_ref(),
+        AltCostCondition::Always if def.name == crate::eternal_cube_c8a_v1::JENNIFER_WALTERS => {
+            def.transform_face.as_ref()
+        }
+        _ => None,
+    }
+}
+
+/// Moving to the stack resets the source's stored subtypes to its front.
+/// Read the chosen cast instead, without changing the saved source contract.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn stack_spell_back_face(
+    state: &GameState,
+    id: ObjectId,
+    object: &crate::state::GameObject,
+) -> Option<&'static TransformFaceDef> {
+    if object.zone != Zone::Stack || object.v4.face_down_v1.is_some() {
+        return None;
+    }
+    let def = CARD_DEFS.get(usize::from(object.card_def))?;
+    let back = spell_back_face(def, CastMethodV4::Alternative)?;
+    let alternative =
+        if let Some(pending) = state.engine.pending_cast.as_ref().filter(|p| p.spell == id) {
+            pending.cast_mode == Some(crate::engine::CastMode::Alternative)
+        } else if object.spell_copy_origin.is_some() {
+            state.stack.iter().any(|item| {
+                item.kind == StackItemKind::Spell
+                    && item.source == id
+                    && item.v4.cast_method == Some(CastMethodV4::Alternative)
+            })
+        } else {
+            object
+                .v4
+                .spell_cast_origin
+                .and_then(|origin| origin.finalized_method)
+                == Some(CastMethodV4::Alternative)
+        };
+    alternative.then_some(back)
+}
+
 // ---- Cavern of Souls -------------------------------------------------------------
 
-/// The creature types a Cavern of Souls may name for `player`: those of the
-/// creature cards that player owns, in stable subtype order. Naming any
-/// other type is equivalent for that player, so these are the distinct
-/// choices.
+/// Cavern, Secluded Courtyard and Shared Triumph offer the distinct creature
+/// types on the chooser's own castable faces, in stable subtype order.
 pub fn cavern_type_options(state: &GameState, player: PlayerId) -> Vec<Subtype> {
+    cavern_types_for_cards(state.objects.iter().filter_map(|(_, object)| {
+        (object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none())
+            .then_some(object.card_def)
+    }))
+}
+
+/// The sealed actor supplies authenticated mainboard IDs here. It never
+/// needs to reconstruct the menu from hidden objects in a live game.
+pub(crate) fn cavern_types_for_cards(cards: impl Iterator<Item = u16>) -> Vec<Subtype> {
     let mut types: Vec<Subtype> = Vec::new();
-    for (_, object) in state.objects.iter() {
-        if object.owner != player || object.v4.is_token || object.spell_copy_origin.is_some() {
-            continue;
+    let mut add = |subtype: Subtype| {
+        if !subtype.is_creature_type() {
+            return;
         }
-        let Some(def) = CARD_DEFS.get(object.card_def as usize) else {
+        // A shuffled library and the authenticated deck can visit case
+        // twins in opposite orders. Choose the lower ID present in both
+        // traversals, since Human (21) and HUMAN (19) straddle Hero (20).
+        match types
+            .iter_mut()
+            .find(|known| known.same_subtype_as(subtype))
+        {
+            Some(known) if subtype.stable_id() < known.stable_id() => *known = subtype,
+            Some(_) => {}
+            None => types.push(subtype),
+        }
+    };
+    for id in cards {
+        let Some(def) = CARD_DEFS.get(usize::from(id)) else {
             continue;
         };
-        if !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
-            continue;
-        }
-        for &subtype in def.subtypes {
-            if subtype.is_creature_type()
-                && !types.iter().any(|known| known.same_subtype_as(subtype))
-            {
-                types.push(subtype);
+        if crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
+            for &subtype in def.subtypes {
+                add(subtype);
+            }
+            if crate::eternal_cube_c9c_v1::is_grist_card(def.name) {
+                add(Subtype::Insect);
             }
         }
-        if crate::eternal_cube_c9c_v1::is_grist_card(def.name)
-            && !types
-                .iter()
-                .any(|known| known.same_subtype_as(Subtype::Insect))
+        if let Some(back) = spell_back_face(def, CastMethodV4::Alternative)
+            .filter(|face| face.types.contains(&CardType::Creature))
         {
-            types.push(Subtype::Insect);
+            for &subtype in back.subtypes {
+                add(subtype);
+            }
         }
     }
     types.sort_by_key(|subtype| subtype.stable_id());
@@ -2329,18 +2422,17 @@ pub(crate) fn cavern_chosen_type(state: &GameState, cavern: ObjectId) -> Option<
         object: cavern,
         zone_change_count: live.zone_change_count,
     };
+    cavern_type_at_entry(state, entry)
+}
+
+/// Floating mana belongs to the entry that produced it, even after the
+/// land leaves or returns with a different choice.
+pub(crate) fn cavern_type_at_entry(state: &GameState, entry: ObjectLinkV4) -> Option<Subtype> {
     e3(state)?
         .cavern_types
         .iter()
         .find(|(cavern, _)| *cavern == entry)
         .map(|(_, subtype)| *subtype)
-}
-
-/// Whether `cavern`'s restricted mana may pay for a creature spell with
-/// these effective subtype ids.
-pub(crate) fn cavern_permits(state: &GameState, cavern: ObjectId, spell_subtypes: &[u16]) -> bool {
-    cavern_chosen_type(state, cavern)
-        .is_some_and(|subtype| subtype.is_in_subtype_ids(spell_subtypes))
 }
 
 /// The as-enters choices still owed by permanents that have just entered
@@ -2684,35 +2776,56 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
         .get(usize::from(option))
         .ok_or("creature type option is out of range")?;
     let entry = link(state, cavern);
+    let floating: Vec<_> = state
+        .players
+        .iter()
+        .flat_map(|seat| &seat.restricted_mana_pool.0)
+        .filter(|unit| unit.source.object == cavern)
+        .map(|unit| unit.source)
+        .collect();
     let e3 = e3_mut(state);
     e3.cavern_types
-        .retain(|(entry_link, _)| entry_link.object != cavern);
+        .retain(|(old, _)| old.object != cavern || floating.contains(old));
     e3.cavern_types.push((entry, subtype));
     Ok(())
 }
 
-/// Marks a creature spell paid with a Cavern of Souls of its type as
-/// uncounterable (the controller uses Cavern's restricted ability whenever
-/// it may).
-pub(crate) fn note_spell_payment(
-    state: &mut GameState,
-    spell: ObjectId,
-    taps: &[(ObjectId, ManaColor)],
-) {
+/// Inspect the selected creature spell and its final payment before pool
+/// indices disappear or a nonmana cost moves the source. A granted mana
+/// ability may supply a color even when Cavern's own ability cannot.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn paid_with_cavern(
+    state: &GameState,
+    player: PlayerId,
+    plan: &crate::mana::PaymentPlan,
+    spell_subtypes: &[u16],
+) -> bool {
     let Some(cavern) = card_id_by_name(CAVERN_OF_SOULS) else {
-        return;
+        return false;
     };
-    if !crate::engine::object_has_type(state, spell, CardType::Creature) {
-        return;
-    }
-    let subtypes = state.objects.get(spell).v4.effective_subtype_ids.clone();
-    let paid_with_cavern = taps.iter().any(|&(source, _)| {
-        state.objects.get(source).card_def == cavern && cavern_permits(state, source, &subtypes)
-    });
-    if paid_with_cavern {
-        let spell = link(state, spell);
-        e3_mut(state).uncounterable_spells.push(spell);
-    }
+    plan.taps.iter().any(|&(source, color)| {
+        color != ManaColor::C
+            && !plan.granted_taps.contains(&source)
+            && state.objects.get(source).card_def == cavern
+            && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+            && crate::standard_cards_v1::mana_abilities_active(
+                state,
+                source,
+                &CARD_DEFS[cavern as usize],
+            )
+            && cavern_chosen_type(state, source)
+                .is_some_and(|ty| ty.is_in_subtype_ids(spell_subtypes))
+    }) || plan.restricted_pool_used.iter().any(|&index| {
+        state.players[player.index()]
+            .restricted_mana_pool
+            .0
+            .get(index)
+            .is_some_and(|unit| {
+                unit.source_card_def == cavern
+                    && unit.restriction
+                        == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
+            })
+    })
 }
 
 /// Marks the spell `spell` on the stack as one that can't be countered, as a
@@ -2992,6 +3105,9 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
         // Veil of Summer lasts "this turn". Its records carry the turn key,
         // which both turns of a round share, so a new turn ends them all.
         e3.veils.clear();
+        // Casts still count during cleanup priority, even after protection
+        // expires. Only the next turn starts a new cast history.
+        e3.veil_casts = VeilCastsV1::default();
     }
 }
 
@@ -3085,29 +3201,44 @@ fn blue_or_black_mask() -> u8 {
     crate::card_def::mana_color_mask(ManaColor::U) | crate::card_def::mana_color_mask(ManaColor::B)
 }
 
+fn printed_blue_or_black(def: &crate::card_def::CardDef) -> bool {
+    crate::card_def::mana_colors_mask(def.colors) & blue_or_black_mask() != 0
+}
+
+fn printed_veil_casts(state: &GameState, skip_latest_cast: bool) -> [bool; 2] {
+    let mut casts = [false; 2];
+    for (caster, def) in crate::eternal_e5a_v1::cast_printings_this_turn(state, skip_latest_cast) {
+        casts[caster.index()] |= printed_blue_or_black(def);
+    }
+    casts
+}
+
+/// A split half, Painter's Servant or Mycosynth Lattice can change the
+/// answer. Capture it while the finalized spell is still on the stack.
+fn note_veil_cast(state: &mut GameState, spell: ObjectId, caster: PlayerId, printed: bool) {
+    let qualifies = crate::engine::object_color_mask(state, spell) & blue_or_black_mask() != 0;
+    let mut casts = match e3(state).and_then(|e3| e3.veil_casts.0) {
+        Some(casts) if qualifies => casts,
+        // SpellCast is already in history. Seed both players from the
+        // earlier casts, excluding this one's potentially misleading card.
+        None if qualifies != printed => printed_veil_casts(state, true),
+        _ => return,
+    };
+    if !casts[caster.index()] {
+        casts[caster.index()] = qualifies;
+        e3_mut(state).veil_casts = VeilCastsV1(Some(casts));
+    }
+}
+
 /// Whether an opponent of `player` cast a blue or black spell this turn.
-/// The turn begins at its `UpkeepBegan` marker; no spell is cast earlier.
 pub(super) fn opponent_cast_blue_or_black_spell_this_turn(
     state: &GameState,
     player: PlayerId,
 ) -> bool {
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::UpkeepBegan { .. } => return false,
-            CommittedEvent::SpellCast { spell, controller } if *controller != player => {
-                let colors = state
-                    .objects
-                    .try_get(*spell)
-                    .and_then(|object| CARD_DEFS.get(object.card_def as usize))
-                    .map_or(0, |def| crate::card_def::mana_colors_mask(def.colors));
-                if colors & blue_or_black_mask() != 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    let casts = e3(state)
+        .and_then(|e3| e3.veil_casts.0)
+        .unwrap_or_else(|| printed_veil_casts(state, false));
+    casts[player.opponent().index()]
 }
 
 pub(super) fn apply_veil_protection(state: &mut GameState, player: PlayerId) {
@@ -3251,20 +3382,23 @@ pub(crate) fn note_cast(state: &mut GameState, stack_item: StackItemId) {
     else {
         return;
     };
-    if !CARD_DEFS
-        .get(state.objects.get(item.source).card_def as usize)
-        .is_some_and(|def| has_storm(def.name))
-    {
+    let (spell, caster) = (item.source, item.controller);
+    let live = state.objects.get(spell);
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
         return;
-    }
-    let record = StormCastV1 {
-        item: stack_item,
-        target_spec: item.v4.target_spec.unwrap_or_default(),
-        targets: item.targets.clone(),
-        contracts: item.v4.target_contracts.clone(),
-        original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
     };
-    e3_mut(state).storm_casts.push(record);
+    let printed = live.v4.face_down_v1.is_none() && printed_blue_or_black(def);
+    if has_storm(def.name) {
+        let record = StormCastV1 {
+            item: stack_item,
+            target_spec: item.v4.target_spec.unwrap_or_default(),
+            targets: item.targets.clone(),
+            contracts: item.v4.target_contracts.clone(),
+            original_v1: (!item.targets.is_empty()).then_some(StormOriginalV1::Live),
+        };
+        e3_mut(state).storm_casts.push(record);
+    }
+    note_veil_cast(state, spell, caster, printed);
 }
 
 /// A redirect changes the live original. A stack exit captures its final row

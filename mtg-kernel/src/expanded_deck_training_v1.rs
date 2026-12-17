@@ -11,6 +11,7 @@ pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
 pub mod exploration_probe_v1;
 pub mod no_state_digest_v1;
+pub mod opening_receipt_v1;
 #[cfg(any(test, feature = "experimental-burn-net8-packed-cuda-v1"))]
 pub mod own_registration;
 pub mod s_learner_v1;
@@ -4235,6 +4236,8 @@ fn collect_episode_hooked_with_options_v1(
     }
     let mut decisions = Vec::new();
     let mut search_played = Vec::new();
+    #[cfg(feature = "fixture-flat-v4-json")]
+    let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 attribution, kept only with typed refusals: the last submitted
     // action's source card and seat.
     let mut last_action: Option<(Option<u16>, u8)> = None;
@@ -4273,6 +4276,10 @@ fn collect_episode_hooked_with_options_v1(
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
                 validate_trajectory(&result)?;
+                #[cfg(feature = "fixture-flat-v4-json")]
+                if let Some(fixture) = fixture {
+                    fixture.finish_v1(result.decisions.len())?;
+                }
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {
@@ -6767,6 +6774,22 @@ fn compute_gae_targets_of_values_v1(
         statistics,
         pregame: None,
     })
+}
+
+/// A single whole-collection normalization for the paper learner. The caller
+/// supplies one baseline per physical decision, in schedule and decision order.
+pub(crate) fn paper_gae_v1(
+    values: &[f32],
+    returns: &[i8],
+    ordinals: &[usize],
+) -> Result<Vec<[f32; 2]>, String> {
+    let targets = compute_gae_targets_of_values_v1(values, returns, ordinals, 1.0, 0.9)?;
+    Ok(targets
+        .advantages
+        .into_iter()
+        .zip(targets.value_targets)
+        .map(|(a, v)| [a, v])
+        .collect())
 }
 
 /// Every group's raw `(advantage, value_target)` under the ordinary GAE, one

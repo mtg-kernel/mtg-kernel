@@ -637,22 +637,6 @@ pub(crate) mod statics {
                 Vec::new()
             };
         }
-        let live = state.objects.get(object);
-        let def = &CARD_DEFS[live.card_def as usize];
-        let own_black = def
-            .primary_mana_ability_choices(live.mana_choice_color())
-            .contains(&ManaColor::B)
-            || def
-                .additional_mana_abilities
-                .iter()
-                .any(|ability| ability.colors.contains(&ManaColor::B))
-            || def
-                .restricted_mana_abilities
-                .iter()
-                .any(|ability| ability.colors.contains(&ManaColor::B));
-        if own_black {
-            return Vec::new();
-        }
         vec![ManaColor::B]
     }
 

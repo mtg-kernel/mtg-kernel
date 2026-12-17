@@ -46,6 +46,29 @@ The checked-in release profile (thin LTO, `codegen-units = 1`) needs well over 1
 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
 ```
 
+### Optional FlatV4 transport diagnostic (#1230)
+
+Build a single CPU trainer with the extra Cargo feature
+`--features fixture-flat-v4-json`. Pass the **same executable** to both
+`--baseline` and `--candidate` under different names and add `--flat-v4-json`
+to `bench.py run`. Use shared `--env` settings only. The driver rejects
+`--arm-env` and checks parity as a single build. The usual fixture generation,
+guard, retention and comparison rules still apply.
+
+The driver passes `--fixture-flat-v4 direct` to A and `--fixture-flat-v4 json`
+to B. For each acting seat, B serializes the filled FlatV4 tensor's 13 vectors
+to JSON once in memory and decodes them back into the scorer's tensor slot.
+The existing cache lookup, forward, menu order, seat RNG and trajectory capture
+all use the same code in both arms. The diagnostic excludes IPC and bot selection.
+Leaving the feature off removes the hooks and the native option.
+
+Each process checks its score count against the policy decisions recorded for
+both seats, including cache hits. A must report zero round trips. B must report
+one per decision. The driver retains the stdout-only `fixture_flat_v4` counts
+in sample and receipt order, prefix first on a cold resume, and rejects missing
+or inconsistent evidence. These counts are separate from the learner-only work
+rates. Run files and the timed interval stay unchanged.
+
 ## 2. Generate the fixture
 
 The generator is an ignored lib test of the candidate source, `native_expanded_training_run_v1::fixture_bench_v1::write_native_fixture_v1`.
@@ -93,6 +116,38 @@ For every sample, the driver records:
 - the receipts' phase timings: collection, input read, replay and preparation, learner update and checkpoint I/O;
 - durable completed iterations, the state at each boundary and storage bytes;
 - the cache diagnostics file, from `MTG_KERNEL_CACHE_DIAGNOSTICS_V1`.
+
+### Completed work per second
+
+After the process exits, the driver reads the collection and update receipts
+pinned by each completed iteration. It divides each total below by the final
+process's wall time, including startup, validation and publication. Higher is
+better for all three rates.
+
+| Metric | Work counted |
+|---|---|
+| `games_per_second` | One completed game per trajectory in the collection consumed by the update |
+| `learner_physical_decisions_per_second` | Learner game decisions (`physical_decisions` in the update) |
+| `learner_policy_substeps_per_second` | Learner policy selections (`policy_substeps` in the update). A game decision can require several selections. |
+
+The final process's ordered iteration numbers, Adam steps and checkpoint pins
+must match the durable boundaries. For a cold resume the archive also contains
+iteration 0, which ran in the first process. The driver excludes its counts,
+phase times and wall time. Only timed samples enter the A-B-B-A comparison.
+
+Older cold-resume reports summed receipt phases over both processes. When
+reading retained samples, `compare` and `receipt` recompute cold `receipts.*`
+totals from the verified final-process iterations. A missing checkpoint match
+leaves these totals unavailable. A missing duration in that interval leaves
+that phase unavailable. The driver leaves the stored sample rows unchanged.
+
+A missing or invalid count in any included iteration leaves that rate
+unavailable for the sample. Unverified or mismatched receipts cannot supply
+rates. The driver keeps the counts in `samples.jsonl` before pruning. Both
+`compare` and `receipt` use those counts even if the run tree is gone. Older
+samples containing only timings remain readable and supply no inferred rates.
+
+### Cache diagnostics
 
 The driver sets `MTG_KERNEL_CACHE_DIAGNOSTICS_V1` for every sample by default.
 Use `--no-cache-diagnostics` for a matched timing run that excludes diagnostic

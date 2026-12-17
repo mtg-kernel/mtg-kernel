@@ -73,6 +73,8 @@ impl FastActorSessionV1 {
             PolicyActionV5::Surface(_) => "surface",
             PolicyActionV5::ChooseAttackerInclusion { .. } => "attacker_inclusion",
             PolicyActionV5::ChooseBlockerInclusion { .. } => "blocker_inclusion",
+            PolicyActionV5::ChooseAttackerTarget { .. } => "attacker_target",
+            PolicyActionV5::ChooseBlockerTarget { .. } => "blocker_target",
         };
         pending.record["bound_engine_action"] = json!({"policy_action_kind":kind,
             "semantic":candidate.semantic,"engine_index":pending.selected,

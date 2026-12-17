@@ -79,6 +79,7 @@ pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exile
 mod compound_cast_cost_v1;
 #[path = "counter_distribution_v1.rs"]
 mod counter_distribution_v1;
+pub(crate) mod manual_payment_v1;
 #[path = "spell_costs_v1.rs"]
 #[allow(dead_code)]
 mod spell_costs_v1;
@@ -1184,8 +1185,8 @@ pub struct PendingCast {
     pub convoke_chosen: Vec<EffectObjectBinding>,
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub convoke_finished: bool,
-    /// Nethergoyf's escape exiles "any number of other cards": true once the
-    /// caster stops exiling more after the card-type requirement is met.
+    /// True once the caster stops choosing graveyard cards for Nethergoyf's
+    /// escape or a spell whose X is the number of cards exiled.
     /// Only the eternal catalog sets it.
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub escape_exile_finished_v1: bool,
@@ -2080,6 +2081,9 @@ pub enum Action {
     ChooseAttackTarget(Target),
     /// Activates a mana ability by tapping both selected permanents atomically.
     ActivateManaAbilityWithTwoCostTargetsV1(ObjectId, ManaColor, [ObjectId; 2]),
+    /// The separate plain tap when the same land has a different mana
+    /// ability for this color. Always names its color, even if unique.
+    ActivateLandTypeManaV1(ObjectId, ManaColor),
 }
 
 /// Whether `decision`, exactly as the driver issued it for `state`, offers
@@ -2105,6 +2109,7 @@ pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action:
             | Action::ActivateManaAbilityChoice(..)
             | Action::ActivateManaAbilityWithCostTarget(..)
             | Action::ActivateManaAbilityWithTwoCostTargetsV1(..)
+            | Action::ActivateLandTypeManaV1(..)
     );
     match (decision, action) {
         (Decision::GameOver { .. } | Decision::Halted { .. }, _) => false,
@@ -2125,7 +2130,8 @@ pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action:
             Action::ActivateManaAbility(id)
             | Action::ActivateManaAbilityChoice(id, _)
             | Action::ActivateManaAbilityWithCostTarget(id, ..)
-            | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, ..) => {
+            | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, ..)
+            | Action::ActivateLandTypeManaV1(id, _) => {
                 mana_abilities.contains(id) && mana_action_offered_v1(state, *player, action)
             }
             Action::ActivateAbility(id, index) => activatable_abilities.contains(&(*id, *index)),
@@ -2269,6 +2275,9 @@ pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action:
 /// enumeration as the harness's `rl::for_each_mana_action`.
 fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) -> bool {
     let source = match action {
+        Action::ActivateLandTypeManaV1(source, color) => {
+            return available_land_type_mana_choices_v1(player, *source, state).contains(*color);
+        }
         Action::ActivateManaAbility(source)
         | Action::ActivateManaAbilityChoice(source, _)
         | Action::ActivateManaAbilityWithCostTarget(source, ..)
@@ -11739,7 +11748,7 @@ fn viable_printed_spell_modes(
             state,
         )
         .is_empty();
-        let kicked_payable = spell_costs_v1::selected_spell_quote_with_grant_v1(
+        let kicked_payable = spell_costs_v1::selected_spell_offer_with_grant_v1(
             def,
             source,
             state.objects.get(source).zone,
@@ -11820,7 +11829,7 @@ fn viable_printed_spell_modes(
     #[cfg(feature = "standard-magezero-fixtures")]
     if crate::standard_keywords_v1::spree_extra_generic(def.name, 0).is_some() {
         modes.retain(|&mode| {
-            spell_costs_v1::selected_spell_quote_with_grant_v1(
+            spell_costs_v1::selected_spell_offer_with_grant_v1(
                 def,
                 spell,
                 state.objects.get(spell).zone,
@@ -12429,29 +12438,31 @@ pub(crate) fn x_target_is_payable(
     {
         let mut projected = pending.clone();
         projected.targets_chosen = vec![target];
-        return pending_cast_quote_v1(
+        return pending_cast_offer_metered_v1(
             def,
             &projected,
             finalized_cast_method(pending, pending.source_contract.cast_method, def),
             pending.kicked == Some(true),
             u16::from(x),
             state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )
         .is_some();
     }
-    spell_costs_v1::selected_spell_quote_wide_x_v59(
+    spell_costs_v1::selected_spell_offer_with_grant_v1(
         def,
         source,
         state.objects.get(source).zone,
         CastMethodV4::Normal,
         false,
         0,
-        u16::from(x),
+        x,
         &[target],
         &[],
         player,
         state,
         &[],
+        sphinx_lore_cast_v1::CostGrant::selected(state, source),
         &crate::step_bound_v1::PreviewMeterV1::detached(),
     )
     .is_some()
@@ -12556,6 +12567,8 @@ fn effect_mana_plan(
             id,
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            granted_colors: 0,
             #[cfg(feature = "popular-202612-fixtures")]
             tablet_double: false,
         });
@@ -13808,7 +13821,13 @@ fn validate_cost_component_choices_v1(
     #[cfg(feature = "eternal-fixtures")]
     if return_filter.is_some() || returns_permanents.is_some() {
         reserved.extend(object_cost_chosen.iter().copied().filter(|&object| {
+            // Land returns project the actual payment. A plain tap of
+            // the Mine leaves its final counter in place.
             crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, object)
+                && (return_filter != Some(PermanentFilterDef::LandV1)
+                    || crate::standard_legends_v1::mana_grants_v1(state, object)
+                        .1
+                        .is_empty())
         }));
     }
     Some(reserved)
@@ -15259,16 +15278,14 @@ fn graveyard_exile_cards_needed(
         .unwrap_or(0)
 }
 
-/// Nethergoyf's escape exiles "any number of other cards from your
-/// graveyard with four or more card types among them". Once the chosen
-/// cards cover the card types, the caster may keep choosing other graveyard
-/// cards until they finish: `Some` with the remaining candidates while that
-/// choice is open.
+/// Remaining graveyard choices and whether the current selection can
+/// finish. Nethergoyf can stop once it covers four card types. For an
+/// exile-X cost a longer selection may be cheaper than the current one.
 fn escape_extra_exile_candidates(
     pending: &PendingCast,
     def: &card_def::CardDef,
     state: &GameState,
-) -> Option<Vec<ObjectId>> {
+) -> Option<(Vec<ObjectId>, bool)> {
     if !cfg!(feature = "eternal-fixtures") || pending.escape_exile_finished_v1 {
         return None;
     }
@@ -15295,7 +15312,7 @@ fn escape_extra_exile_candidates(
         state,
         &pending.sacrifice_chosen,
     )?;
-    (!candidates.is_empty()).then_some(candidates)
+    (!candidates.is_empty()).then_some((candidates, true))
 }
 
 /// The "exile X cards from your graveyard" cost of this cast, if any:
@@ -15327,15 +15344,14 @@ fn pending_x_graveyard_exile(
     (!crate::eternal_vintage_e7b_v1::pending_retrace(state, pending)).then_some(blue_only)
 }
 
-/// The graveyard cards an "exile X cards" cost may take next, while
-/// exiling one more keeps the cast payable (X is the number exiled, and the
-/// announced X adds that much generic mana). `None` once none may.
+/// A prefix can continue if either the next count or the first discounted
+/// count is payable. Only the actual count can authorize finishing.
 fn x_graveyard_exile_candidates(
     pending: &PendingCast,
     def: &card_def::CardDef,
     state: &GameState,
     blue_only: bool,
-) -> Option<Vec<ObjectId>> {
+) -> Option<(Vec<ObjectId>, bool)> {
     let candidates = checked_graveyard_exile_candidates(
         pending.controller,
         pending.spell,
@@ -15347,13 +15363,24 @@ fn x_graveyard_exile_candidates(
         !blue_only || object_color_mask(state, card) & card_def::mana_color_mask(ManaColor::U) != 0
     })
     .collect::<Vec<_>>();
-    let first = *candidates.first()?;
-    let mut more = pending.clone();
-    more.sacrifice_chosen.push(first);
-    let x = u16::try_from(more.sacrifice_chosen.len()).ok()?;
-    let method = finalized_cast_method(&more, more.source_contract.cast_method, def);
-    pending_cast_quote_v1(def, &more, method, more.kicked == Some(true), x, state)?;
-    Some(candidates)
+    if candidates.is_empty() {
+        return None;
+    }
+    let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
+    let chosen = u16::try_from(pending.sacrifice_chosen.len()).ok()?;
+    let payable =
+        |x| pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state);
+    let next = chosen.checked_add(1)?;
+    let threshold = spell_costs_v1::herald_x_breakpoint_v1(
+        def,
+        method,
+        pending.mode_chosen.unwrap_or(0),
+        pending.controller,
+        state,
+    );
+    payable(next).or_else(|| payable(threshold.filter(|&x| x > next)?))?;
+    let can_finish = threshold.is_none_or(|x| chosen >= x || payable(chosen).is_some());
+    Some((candidates, can_finish))
 }
 
 /// An "exile X cards from your graveyard" cast announces X as the number of
@@ -15431,8 +15458,7 @@ fn foil_discard_candidates(player: PlayerId, source: ObjectId, state: &GameState
     cards
 }
 
-/// Exiles one more graveyard card for Nethergoyf's escape after its card
-/// types are covered.
+/// Chooses one more graveyard card for escape or an exile-X cost.
 fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<(), String> {
     let pending = state
         .engine
@@ -15441,7 +15467,7 @@ fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<()
         .ok_or("no cast is choosing escape cards")?;
     validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-    let candidates = escape_extra_exile_candidates(&pending, def, state)
+    let (candidates, _) = escape_extra_exile_candidates(&pending, def, state)
         .ok_or("the escape exile choice is not open")?;
     let Target::Object(object) = target else {
         return Err("an escape exile choice is a graveyard card".to_string());
@@ -15459,7 +15485,7 @@ fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<()
     Ok(())
 }
 
-/// Stops exiling further cards for Nethergoyf's escape.
+/// Stops choosing graveyard cards at a payable count.
 fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
     let pending = state
         .engine
@@ -15468,7 +15494,10 @@ fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
         .ok_or("no cast is choosing escape cards")?;
     validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-    if escape_extra_exile_candidates(&pending, def, state).is_none() {
+    if !matches!(
+        escape_extra_exile_candidates(&pending, def, state),
+        Some((_, true))
+    ) {
         return Err("the escape exile choice is not open".to_string());
     }
     state
@@ -15480,7 +15509,7 @@ fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the pending cast is offering Nethergoyf's further escape exiles.
+/// Whether the pending cast is offering further graveyard exiles.
 fn escape_extra_exile_open(state: &GameState) -> bool {
     state.engine.pending_cast.as_ref().is_some_and(|pending| {
         state.objects.try_get(pending.spell).is_some_and(|spell| {
@@ -15551,14 +15580,11 @@ fn staged_cast_x_options_v1(
     if payable_splice_codes(def, pending, state).is_some() {
         return Err("a staged Escape cast choosing splices has no cost record".to_string());
     }
-    let minimum = minimum_payable_cast_x(def, pending, state).ok_or("no payable X")?;
-    let maximum = maximum_payable_x(def, pending, state)
-        .filter(|&maximum| maximum >= minimum)
-        .ok_or("no payable X")?;
-    if minimum == 0 && maximum == u16::MAX {
+    let options = payable_cast_x(def, pending, state).ok_or("no payable X")?;
+    if options.full_range() {
         return Ok(None);
     }
-    Ok(Some((minimum..=maximum).collect()))
+    Ok(Some(options.values().collect()))
 }
 
 /// The staged Escape cast `pending`, read from the same cost definitions and
@@ -16634,7 +16660,7 @@ fn cast_target_prefix_is_payable(
     ) {
         return false;
     }
-    if spell_costs_v1::selected_spell_quote_with_grant_v1(
+    if spell_costs_v1::selected_spell_offer_with_grant_v1(
         def,
         spell,
         state.objects.get(spell).zone,
@@ -16766,7 +16792,16 @@ fn shatterskull_cast_targets(
         }
         let mut projected = pending.clone();
         projected.targets_chosen = picks.to_vec();
-        pending_cast_quote_v1(def, &projected, method, false, x, quote_state).is_some()
+        pending_cast_offer_metered_v1(
+            def,
+            &projected,
+            method,
+            false,
+            x,
+            quote_state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .is_some()
     };
     let flagbearer = statics::flagbearer_requirement_applies(state, pending.controller)
         .then(|| {
@@ -17012,11 +17047,22 @@ fn torch_target_payable_v1(
     let kicked = pending.kicked == Some(true);
     let x = pending.selected_x_v59().unwrap_or(0);
     let method = finalized_cast_method(&projected, pending.source_contract.cast_method, def);
-    pending_cast_quote_v1(def, &projected, method, kicked, x, state).is_some()
+    let payable = |method| {
+        pending_cast_offer_metered_v1(
+            def,
+            &projected,
+            method,
+            kicked,
+            x,
+            state,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
+        )
+        .is_some()
+    };
+    payable(method)
         || (method == CastMethodV4::Normal
             && pending.cast_mode.is_none()
-            && pending_cast_quote_v1(def, &projected, CastMethodV4::Alternative, kicked, x, state)
-                .is_some())
+            && payable(CastMethodV4::Alternative))
 }
 
 /// Kaervek's Torch (Pauper field wave Pf1c): false when no viable mode of
@@ -17098,7 +17144,7 @@ fn torch_mode_payable_v1(
     let quote = |quote_state: &GameState, method: CastMethodV4, target: Target| {
         #[cfg(test)]
         crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(meter, "Torch target quote");
-        spell_costs_v1::selected_spell_quote_with_grant_v1(
+        spell_costs_v1::selected_spell_offer_with_grant_v1(
             def,
             id,
             zone,
@@ -17475,7 +17521,7 @@ fn viable_pending_spell_forms(
     if def.kicked_target_spec.is_some() && pending.kicked.is_some() {
         let kicked = pending.kicked == Some(true);
         let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
-        if pending_cast_quote_metered_v1(
+        if pending_cast_offer_metered_v1(
             def,
             pending,
             method,
@@ -17588,7 +17634,7 @@ fn viable_pending_spell_forms(
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
                 && pending_cast_form_timing_ok(types, keywords, pending, state)
-                && pending_cast_quote_metered_v1(
+                && pending_cast_offer_metered_v1(
                     def,
                     &selected,
                     method,
@@ -17637,7 +17683,7 @@ fn viable_pending_spell_forms(
                     |spec| fixed_x_target_prefix_can_complete(def, &selected, spec, &[], state),
                 );
             fixed_x_targets_ok
-                && pending_cast_quote_metered_v1(
+                && pending_cast_offer_metered_v1(
                     def,
                     &selected,
                     CastMethodV4::Normal,
@@ -17738,7 +17784,7 @@ fn payable_cast_modes(
     }
     let mut modes = Vec::new();
     if pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_metered_v1(
+        && pending_cast_offer_metered_v1(
             def,
             pending,
             CastMethodV4::Normal,
@@ -17754,7 +17800,7 @@ fn payable_cast_modes(
     // A crossing in the Normal quote's preview ends the menu.
     if !meter.crossed()
         && pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_metered_v1(
+        && pending_cast_offer_metered_v1(
             def,
             pending,
             CastMethodV4::Alternative,
@@ -17851,6 +17897,54 @@ fn pending_cast_quote_v1(
     )
 }
 
+/// A form or target offer may still work at the Herald threshold even
+/// when the minimum X fails. Never substitute a different X after selection.
+fn pending_cast_offer_metered_v1(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    method: CastMethodV4,
+    kicked: bool,
+    minimum: u16,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Option<spell_costs_v1::SpellManaPaymentV1> {
+    let quote = |x| pending_cast_quote_metered_v1(def, pending, method, kicked, x, state, meter);
+    if let Some(x) = pending.selected_x_v59() {
+        return (x >= minimum).then(|| quote(x)).flatten();
+    }
+    quote(minimum).or_else(|| {
+        if meter.crossed() {
+            return None;
+        }
+        let next = spell_costs_v1::herald_offer_x_v1(
+            def,
+            pending.spell,
+            pending_quote_method_v1(pending, method),
+            pending.mode_chosen.unwrap_or(0),
+            pending.controller,
+            state,
+            minimum,
+        )?;
+        quote(next)
+    })
+}
+
+fn pending_quote_method_v1(pending: &PendingCast, method: CastMethodV4) -> CastMethodV4 {
+    // Form and target previews that quote the base form still owe any announced
+    // escape payment (including selected graveyard cards) or sphinx-lore grant;
+    // kicker validation passes `finalized_cast_method` directly.
+    if (method == CastMethodV4::Normal
+        && (pending.sphinx_lore_v1.is_some()
+            || pending.source_contract.cast_method == CastMethodV4::Escape))
+        || (method == CastMethodV4::Omen
+            && pending.source_contract.cast_method == CastMethodV4::Escape)
+    {
+        pending.source_contract.cast_method
+    } else {
+        method
+    }
+}
+
 /// [`pending_cast_quote_v1`] whose compound-cost preview charges `meter`.
 fn pending_cast_quote_metered_v1(
     def: &card_def::CardDef,
@@ -17861,19 +17955,7 @@ fn pending_cast_quote_metered_v1(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<spell_costs_v1::SpellManaPaymentV1> {
-    // Form and target previews that quote the base form still owe any announced
-    // escape payment (including selected graveyard cards) or sphinx-lore grant;
-    // kicker validation passes `finalized_cast_method` directly.
-    let method = if (method == CastMethodV4::Normal
-        && (pending.sphinx_lore_v1.is_some()
-            || pending.source_contract.cast_method == CastMethodV4::Escape))
-        || (method == CastMethodV4::Omen
-            && pending.source_contract.cast_method == CastMethodV4::Escape)
-    {
-        pending.source_contract.cast_method
-    } else {
-        method
-    };
+    let method = pending_quote_method_v1(pending, method);
     let reserved_graveyard = if pending_collect_evidence_minimum(def, pending).is_some() {
         pending
             .optional_additional_cost_chosen
@@ -18086,7 +18168,7 @@ fn free_cast_projection_quote(
         &projected,
     ))
     .max(kicker_min_x(def, kicked));
-    pending_cast_quote_metered_v1(
+    pending_cast_offer_metered_v1(
         def,
         pending,
         CastMethodV4::Normal,
@@ -18260,16 +18342,45 @@ pub(crate) fn march_can_omit(state: &GameState, p: &PendingCast, omit: usize) ->
         .is_some()
 }
 
-fn maximum_payable_x(
+/// Dense action indices address one or two increasing runs of genuine X
+/// values. Half-open u32 endpoints can represent 65536 without allocating
+/// or confusing a sparse menu ending at 65535 with the full range.
+struct PayableCastX {
+    lower: std::ops::Range<u32>,
+    upper: std::ops::Range<u32>,
+}
+
+impl PayableCastX {
+    fn len(&self) -> usize {
+        self.lower.len() + self.upper.len()
+    }
+
+    fn full_range(&self) -> bool {
+        self.len() == usize::from(u16::MAX) + 1
+    }
+
+    fn values(&self) -> impl Iterator<Item = u16> {
+        self.lower
+            .clone()
+            .chain(self.upper.clone())
+            .map(|x| x as u16)
+    }
+}
+
+fn payable_cast_x(
     def: &card_def::CardDef,
     pending: &PendingCast,
     state: &GameState,
-) -> Option<u16> {
+) -> Option<PayableCastX> {
+    let minimum = minimum_payable_cast_x(def, pending, state)?;
     let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
     // "Exile X cards from your graveyard": X is the number exiled.
     if let Some(x) = forced_cast_x(pending, def, state) {
         return pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
-            .map(|_| x);
+            .map(|_| PayableCastX {
+                lower: u32::from(x)..u32::from(x) + 1,
+                upper: 0..0,
+            });
     }
     // Splice onto Arcane: at most the splice cards in hand.
     let cap =
@@ -18311,16 +18422,46 @@ fn maximum_payable_x(
         state,
     )
     .map_or(cap, |serra_cap| cap.min(serra_cap));
-    let payable = |x| {
+    let wide = supports_wide_cast_x_v59(pending.source_contract.card_def, def);
+    let maximum = if wide { u16::MAX } else { u16::from(cap) };
+    let breakpoint = spell_costs_v1::herald_x_breakpoint_v1(
+        def,
+        method,
+        pending.mode_chosen.unwrap_or(0),
+        pending.controller,
+        state,
+    );
+    payable_cast_x_runs(minimum, maximum, wide, breakpoint, |x| {
         pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
             .is_some()
-    };
-    if supports_wide_cast_x_v59(pending.source_contract.card_def, def) {
-        maximum_monotone_x_v59(u16::MAX, payable)
-    } else {
-        // Retain the frozen query domain and descending order for other roots.
-        (0..=cap).rev().map(u16::from).find(|&x| payable(x))
+    })
+}
+
+fn payable_cast_x_runs(
+    minimum: u16,
+    maximum: u16,
+    wide: bool,
+    breakpoint: Option<u16>,
+    payable: impl Fn(u16) -> bool,
+) -> Option<PayableCastX> {
+    if minimum > maximum {
+        return None;
     }
+    let run = |start: u16, end: u16| {
+        let last = if wide {
+            maximum_monotone_x_v59(end - start, |offset| payable(start + offset))
+                .map(|offset| start + offset)
+        } else {
+            // Preserve descending quotes for the bounded, ordinary domain.
+            (start..=end).rev().find(|&x| payable(x))
+        };
+        last.map_or(0..0, |x| u32::from(start)..u32::from(x) + 1)
+    };
+    let (lower, upper) = match breakpoint.filter(|&x| minimum < x && x <= maximum) {
+        Some(x) => (run(minimum, x - 1), run(x, maximum)),
+        None => (run(minimum, maximum), 0..0),
+    };
+    (!lower.is_empty() || !upper.is_empty()).then_some(PayableCastX { lower, upper })
 }
 
 fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
@@ -18342,7 +18483,7 @@ fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {
             && (def.spell_effect)() == Some(EffectOp::LoseOpponentsLifeXThenGainLifeLost))
 }
 
-/// Once the form, targets and cost branches are fixed, X only adds a
+/// Within a run with fixed form, targets and reductions, X only adds a
 /// nonnegative generic total before fixed increases/reductions. Source and
 /// nonmana requirements do not become easier when that generic total rises.
 /// Query the same exact planner, without constructing 65536 speculative plans.
@@ -18377,16 +18518,12 @@ pub(crate) fn validate_full_range_cast_x_v59(
     if pending.controller != player
         || pending.spell != spell
         || pending_cast_action_stage(state, pending)? != PendingCastActionStage::ChooseXValue
-        || crate::standard_cards_v1::minimum_x(
-            &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
-            &pending.targets_chosen,
-            state,
-        ) != 0
-        || maximum_payable_x(
+        || !payable_cast_x(
             &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
             pending,
             state,
-        ) != Some(u16::MAX)
+        )
+        .is_some_and(|options| options.full_range())
     {
         return Err("full-range X differs from its genuine pending cast".into());
     }
@@ -18618,7 +18755,7 @@ fn is_castable_with_cost_grant(
                     player,
                     targeting_source_for_object(state, id),
                     state,
-                ) && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                ) && spell_costs_v1::selected_spell_offer_with_grant_v1(
                     def,
                     id,
                     state.objects.get(id).zone,
@@ -18669,7 +18806,7 @@ fn is_castable_with_cost_grant(
                         targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                         state,
                     )
-                    && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                    && spell_costs_v1::selected_spell_offer_with_grant_v1(
                         def,
                         id,
                         state.objects.get(id).zone,
@@ -18780,7 +18917,7 @@ fn is_castable_with_cost_grant(
             (0..=limit).any(|x| {
                 let payable = |kicked| {
                     !meter.crossed()
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -18865,7 +19002,7 @@ fn is_castable_with_cost_grant(
                     )
                 } else {
                     viable_modes().into_iter().any(|mode| {
-                        spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -18890,7 +19027,7 @@ fn is_castable_with_cost_grant(
                 {
                     return false;
                 }
-                spell_costs_v1::selected_spell_quote_with_grant_v1(
+                spell_costs_v1::selected_spell_offer_with_grant_v1(
                     def,
                     id,
                     state.objects.get(id).zone,
@@ -18952,7 +19089,7 @@ fn is_castable_with_cost_grant(
                                 targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
                                 def,
                                 id,
                                 state.objects.get(id).zone,
@@ -19010,7 +19147,7 @@ fn is_castable_with_cost_grant(
                                 ),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
                                 def,
                                 id,
                                 state.objects.get(id).zone,
@@ -19058,7 +19195,7 @@ fn is_castable_with_cost_grant(
                             targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                             state,
                         )
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
                             def,
                             id,
                             state.objects.get(id).zone,
@@ -19395,7 +19532,10 @@ fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId
         .battlefield
         .iter()
         .copied()
-        .filter(|&id| !available_mana_ability_choices(player, id, state).is_empty())
+        .filter(|&id| {
+            !available_mana_ability_choices(player, id, state).is_empty()
+                || !available_land_type_mana_choices_v1(player, id, state).is_empty()
+        })
         .collect()
 }
 
@@ -19730,7 +19870,12 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
 ) -> Vec<ObjectId> {
     let primary = mana_ability_cost_targets(player, source, state);
     if !primary.is_empty() {
-        return primary;
+        // A plain grant does not inherit the cost of another ability.
+        return if crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice) {
+            Vec::new()
+        } else {
+            primary
+        };
     }
     // Contamination: a land's tap adds {B} whichever ability is used, so
     // sacrificing a creature for more adds nothing (Premodern wave P2a).
@@ -19749,6 +19894,7 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
             && ability.ability.cost == ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
     });
     if sacrifices
+        && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
         && !definition
             .primary_mana_ability_choices(object.mana_choice_color())
             .contains(&choice)
@@ -19805,6 +19951,50 @@ pub(crate) fn mana_ability_condition_holds(
     }
 }
 
+/// Only the plain taps that would otherwise share a source/color action
+/// with a different printed ability. Keep these out of the old menu: its
+/// length selects the implicit versus explicit printed action.
+pub(crate) fn available_land_type_mana_choices_v1(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+) -> ManaColorSetV1 {
+    let mut result = ManaColorSetV1::new();
+    let Some(live) = state.objects.try_get(source) else {
+        return result;
+    };
+    if !cfg!(feature = "eternal-fixtures")
+        || live.controller != player
+        || live.zone != Zone::Battlefield
+        || live.tapped
+        || !state.players[player.index()].battlefield.contains(&source)
+        || !object_has_type(state, source, CardType::Land)
+        || creature_summoning_sick(state, source, &card_def::CARD_DEFS[live.card_def as usize])
+        || crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source)
+    {
+        return result;
+    }
+    let (_, extra) = crate::standard_legends_v1::mana_grants_v1(state, source);
+    for &color in extra.as_slice() {
+        #[cfg(feature = "eternal-fixtures")]
+        let color = if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
+        {
+            if !contaminated_tap_fits(state, player, source, false) {
+                return result;
+            }
+            ManaColor::B
+        } else {
+            color
+        };
+        if !result.contains(color)
+            && state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
+        {
+            result.push(color);
+        }
+    }
+    result
+}
+
 /// Non-allocating core of [`available_mana_ability_choices`]. Writes into
 /// `out` (which it resets first) instead of returning an owned `Vec`, for hot
 /// paths (such as flat-action validation) that must not touch the heap. Same
@@ -19816,23 +20006,19 @@ pub(crate) fn available_mana_ability_choices_into(
     out: &mut ManaColorSetV1,
 ) {
     available_mana_ability_choices_unreplaced_into(player, source, state, out);
-    // Damping Sphere: a land tapped for two or more mana produces one {C}
-    // instead (Legacy wave S1g).
-    #[cfg(feature = "eternal-fixtures")]
-    if !out.is_empty() && crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        damp_mana_ability_choices(player, source, state, out);
-    }
-    // Contamination: a land tapped for mana produces {B} instead (Premodern
-    // wave P2a).
+    // Contamination replaces even a Damping Sphere's single {C}. Check
+    // capacity for the final output, including other permanents' triggers.
     #[cfg(feature = "eternal-fixtures")]
     if !out.is_empty()
         && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
     {
-        let room = state.players[player.index()].mana_pool[ManaColor::B.pool_index()] < u8::MAX;
+        let room = contaminated_activation_choice(player, source, state, out).is_some();
         *out = ManaColorSetV1::new();
         if room {
             out.push(ManaColor::B);
         }
+    } else if !out.is_empty() && crate::eternal_sideboard_s1g_v1::damps(state, source) {
+        damp_mana_ability_choices(player, source, state, out);
     }
 }
 
@@ -19857,19 +20043,11 @@ fn available_mana_ability_choices_unreplaced_into(
     let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
         return;
     };
-    #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_pauper_e8b_v1::mana_ability_blocked(state, source)
-        || crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, source)
-        || crate::eternal_cube_c2c_v1::mana_ability_blocked(state, source)
-    {
-        return;
-    }
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
-            && state.players[player.index()].mana_pool[ManaColor::C.pool_index()]
-                .checked_add(1)
-                .is_some()
+            && (state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX
+                || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf))
         {
             out.push(ManaColor::C);
         }
@@ -19888,6 +20066,14 @@ fn available_mana_ability_choices_unreplaced_into(
         for color in crate::standard_legends_v1::katilda_mana_colors(state, source) {
             out.push(color);
         }
+    }
+    // Counters are costs of the printed ability alone.
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_pauper_e8b_v1::mana_ability_blocked(state, source)
+        || crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, source)
+        || crate::eternal_cube_c2c_v1::mana_ability_blocked(state, source)
+    {
+        return;
     }
     if !def.has_mana_ability()
         || !crate::continuous_characteristics_v1::printed_abilities_active(state, source)
@@ -19944,7 +20130,7 @@ fn available_mana_ability_choices_unreplaced_into(
                         || !fixed_colors_fit_in_pool(
                             state.players[player.index()].mana_pool,
                             colors,
-                        )
+                        ) && !contamination_replaces_tap(state, source, rich.cost)
                     {
                         continue;
                     }
@@ -19968,6 +20154,7 @@ fn available_mana_ability_choices_unreplaced_into(
                     if state.players[player.index()].mana_pool[color.pool_index()]
                         .checked_add(amount)
                         .is_none()
+                        && !contamination_replaces_tap(state, source, rich.cost)
                     {
                         continue;
                     }
@@ -20020,6 +20207,7 @@ fn available_mana_ability_choices_unreplaced_into(
                 if additional.mana_cost.generic == 0
                     && additional.mana_cost.pips.is_empty()
                     && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
+                    && !contamination_replaces_tap(state, source, additional.ability.cost)
                 {
                     continue;
                 }
@@ -20211,51 +20399,29 @@ fn activate_mana_ability_for_with_checkpoint(
             choice,
             cost_targets,
             checkpoint,
+            #[cfg(feature = "popular-202612-fixtures")]
+            false,
         )
     })
 }
 
-fn activate_mana_ability_for_with_checkpoint_scoped(
-    state: &mut GameState,
-    player: PlayerId,
+// Only consult the replacement on a raw pool overflow. No space is
+// needed for mana of a type and amount that the land never produces.
+fn contamination_replaces_tap(
+    state: &GameState,
     source: ObjectId,
-    choice: ManaColor,
-    cost_targets: &[ObjectId],
-    checkpoint: bool,
-) -> Result<(), String> {
-    // Contamination: the land taps for its own ability, but the mana it
-    // adds is one {B} instead (Premodern wave P2a).
+    cost: ManaAbilityCostDef,
+) -> bool {
     #[cfg(feature = "eternal-fixtures")]
-    if cost_targets.len() != 2
-        && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
     {
-        return activate_contaminated_land(
-            state,
-            player,
-            source,
-            choice,
-            cost_targets.first().copied(),
-            checkpoint,
-        );
+        mana_ability_cost_taps_source(cost)
+            && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
     }
-    // Damping Sphere: {C} from a land whose abilities would add two or more
-    // mana taps it for the first such ability (Legacy wave S1g).
-    #[cfg(feature = "eternal-fixtures")]
-    let choice = if crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        damped_activation_choice(player, source, choice, state)?
-    } else {
-        choice
-    };
-    activate_mana_ability_unreplaced_for_with_checkpoint(
-        state,
-        player,
-        source,
-        choice,
-        cost_targets,
-        checkpoint,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    )
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (state, source, cost);
+        false
+    }
 }
 
 /// Damping Sphere (Legacy wave S1g): whether the mana ability of `source`, a
@@ -20385,9 +20551,8 @@ fn damped_activation_choice(
     source: ObjectId,
     choice: ManaColor,
     state: &GameState,
+    raw: &ManaColorSetV1,
 ) -> Result<ManaColor, String> {
-    let mut raw = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
     if choice != ManaColor::C {
         if raw.contains(choice) && damped_mana_choice(player, source, choice, state) {
             return Err(format!(
@@ -20409,72 +20574,99 @@ fn damped_activation_choice(
         .ok_or_else(|| format!("{source} cannot currently produce {{C}}"))
 }
 
-/// Taps `source` for the printed mana ability that needs no cost object and
-/// replaces what it adds by one {B} (Contamination).
+/// Allow room for the land's {B} and each permanent's triggered mana
+/// (CR 106.12a-b). As in automatic payment, count exact bonuses only
+/// near the limit. A permanent contributes at most one bonus per tap.
 #[cfg(feature = "eternal-fixtures")]
-fn activate_contaminated_land(
+fn contaminated_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    printed: bool,
+) -> bool {
+    let mut pool = state.players[player.index()].mana_pool;
+    let permanents = state
+        .players
+        .iter()
+        .map(|p| p.battlefield.len())
+        .sum::<usize>();
+    if pool.iter().all(|&n| usize::from(u8::MAX - n) > permanents) {
+        return true;
+    }
+    let black = &mut pool[ManaColor::B.pool_index()];
+    let Some(after_tap) = black.checked_add(1) else {
+        return false;
+    };
+    *black = after_tap;
+    crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
+        .into_iter()
+        .zip(pool)
+        .all(|(extra, current)| extra <= usize::from(u8::MAX - current))
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn contaminated_activation_choice(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    raw: &ManaColorSetV1,
+) -> Option<ManaColor> {
+    let choice = raw.as_slice().iter().copied().find(|&color| {
+        mana_ability_cost_targets_for_choice(player, source, color, state).is_empty()
+    })?;
+    let granted = crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source)
+        || crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice);
+    if contaminated_tap_fits(state, player, source, !granted) {
+        return Some(choice);
+    }
+    // An empty Cradle or Academy can still be tapped at the pool limit.
+    // There is no mana to replace and no bonus to reserve in that case.
+    if granted {
+        return None;
+    }
+    let def = crate::full_text_v1::mana_definition(state, source)?;
+    let value = match def.mana_ability_def.map(|ability| ability.amount) {
+        Some(ManaAbilityAmountDef::Dynamic(value)) => value,
+        None => def.conditional_tap_yield?,
+        _ => return None,
+    };
+    (evaluate_dynamic_value(state, value, player) == 0).then_some(choice)
+}
+
+/// Resolve a plain tap without charging the land's own costs or attaching
+/// its spend restrictions. Abilities triggered by tapping for mana still see it.
+fn activate_granted_tap_v1(
     state: &mut GameState,
     player: PlayerId,
     source: ObjectId,
     choice: ManaColor,
-    cost_target: Option<ObjectId>,
     checkpoint: bool,
 ) -> Result<(), String> {
-    if choice != ManaColor::B || cost_target.is_some() {
-        return Err(format!(
-            "{source} can only produce {{B}} with no cost object"
-        ));
-    }
-    let mut raw = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
-    let underlying = raw
-        .as_slice()
-        .iter()
-        .copied()
-        .find(|&color| {
-            mana_ability_cost_targets_for_choice(player, source, color, state).is_empty()
-        })
-        .ok_or_else(|| format!("{source} cannot currently produce mana"))?;
-    let seat = &state.players[player.index()];
-    let pool_before = seat.mana_pool;
-    let restricted_before = seat.restricted_mana_pool.0.len();
-    activate_mana_ability_unreplaced_for_with_checkpoint(
-        state,
-        player,
-        source,
-        underlying,
-        &[],
-        false,
-        #[cfg(feature = "popular-202612-fixtures")]
-        false,
-    )?;
-    // The underlying activation may have crossed: the pool is not rewritten
-    // and no replacement mana follows.
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return Ok(());
-    }
-    let seat = &mut state.players[player.index()];
-    let produced = seat
-        .mana_pool
-        .iter()
-        .zip(pool_before)
-        .any(|(now, before)| *now != before)
-        || seat.restricted_mana_pool.0.len() != restricted_before;
-    seat.mana_pool = pool_before;
-    seat.restricted_mana_pool.0.truncate(restricted_before);
-    if produced
-        && event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]))
+    if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+        || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]))
             .is_err()
     {
+        stop_crossed_at_v1(state, source);
         return Ok(());
     }
+    #[cfg(feature = "eternal-fixtures")]
+    if observe_payment_tap(state, player, source, false).is_err() {
+        stop_crossed_at_v1(state, source);
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
+    state.engine.priority_passes = [false, false];
+    state.engine.mana_ability_activations += 1;
+    state.engine.last_mana_ability_activator = Some(player);
     if checkpoint {
         collect_and_queue_triggers(state);
+        stop_crossed_at_v1(state, source);
     }
     Ok(())
 }
 
-fn activate_mana_ability_unreplaced_for_with_checkpoint(
+fn activate_mana_ability_for_with_checkpoint_scoped(
     state: &mut GameState,
     player: PlayerId,
     source: ObjectId,
@@ -20483,14 +20675,37 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     checkpoint: bool,
     #[cfg(feature = "popular-202612-fixtures")] tablet_double: bool,
 ) -> Result<(), String> {
-    let available_choices = {
-        let mut choices = ManaColorSetV1::new();
-        available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices);
-        choices.as_slice().to_vec()
+    let mut raw = ManaColorSetV1::new();
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+    // Preserve the chosen ability for costs, restrictions and use counts.
+    // Replace only its production, before any independent mana triggers.
+    #[cfg(feature = "eternal-fixtures")]
+    let contaminated = cost_targets.len() != 2
+        && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let contaminated = false;
+    #[cfg(feature = "eternal-fixtures")]
+    let damped = !contaminated && crate::eternal_sideboard_s1g_v1::damps(state, source);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let damped = false;
+    #[cfg(feature = "eternal-fixtures")]
+    let choice = if contaminated {
+        if choice != ManaColor::B || !cost_targets.is_empty() {
+            return Err(format!(
+                "{source} can only produce {{B}} with no cost object"
+            ));
+        }
+        contaminated_activation_choice(player, source, state, &raw)
+            .ok_or_else(|| format!("{source} cannot currently produce mana"))?
+    } else if damped {
+        damped_activation_choice(player, source, choice, state, &raw)?
+    } else {
+        choice
     };
-    if !available_choices.contains(&choice) {
+    if !raw.contains(choice) {
         return Err(format!("{source} cannot currently produce {choice:?}"));
     }
+    let output = if contaminated { ManaColor::B } else { choice };
     let card_def = state.objects.get(source).card_def;
     let chosen_color = state.objects.get(source).mana_choice_color();
     let donated_wall =
@@ -20498,11 +20713,6 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     let definition = crate::full_text_v1::mana_definition(state, source)
         .ok_or("mana source definition is missing")?;
     let cost_target = cost_targets.first().copied();
-    // Damping Sphere (Legacy wave S1g), read as the land is tapped.
-    #[cfg(feature = "eternal-fixtures")]
-    let damped = crate::eternal_sideboard_s1g_v1::damps(state, source);
-    #[cfg(not(feature = "eternal-fixtures"))]
-    let damped = false;
     let printed_pair_cost = matches!(
         definition.mana_ability_def.map(|ability| ability.cost),
         Some(ManaAbilityCostDef::TapTwoControlledPermanentsWithSubtypeV1(
@@ -20516,37 +20726,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         if cost_target.is_some() || choice != ManaColor::C {
             return Err("land override mana has no other cost or color".into());
         }
-        // The tap or the mana may be the crossing: nothing follows it.
-        if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
-            || event::try_propose_and_commit(
-                state,
-                ProposedEvent::mana_add(player, vec![ManaColor::C]),
-            )
-            .is_err()
-        {
-            stop_crossed_at_v1(state, source);
-            return Ok(());
-        }
-        // The tap observer may itself be the crossing: no priority, activation
-        // or trigger write follows it (`step_bound_v1`).
-        #[cfg(feature = "eternal-fixtures")]
-        {
-            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-            if stop_crossed_at_v1(state, source) {
-                return Ok(());
-            }
-        }
-        #[cfg(test)]
-        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
-        state.engine.priority_passes = [false, false];
-        state.engine.mana_ability_activations += 1;
-        state.engine.last_mana_ability_activator = Some(player);
-        if checkpoint {
-            collect_and_queue_triggers(state);
-            // A crossing in that collection names the mana source.
-            stop_crossed_at_v1(state, source);
-        }
-        return Ok(());
+        return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
     if cost_targets.len() != 2
         && crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
@@ -20560,34 +20740,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         {
             return Err("granted tap mana source cannot tap".into());
         }
-        // The tap or the mana may be the crossing: nothing follows it.
-        if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
-            || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]))
-                .is_err()
-        {
-            stop_crossed_at_v1(state, source);
-            return Ok(());
-        }
-        // The tap observer may itself be the crossing: no priority, activation
-        // or trigger write follows it (`step_bound_v1`).
-        #[cfg(feature = "eternal-fixtures")]
-        {
-            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-            if stop_crossed_at_v1(state, source) {
-                return Ok(());
-            }
-        }
-        #[cfg(test)]
-        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
-        state.engine.priority_passes = [false, false];
-        state.engine.mana_ability_activations += 1;
-        state.engine.last_mana_ability_activator = Some(player);
-        if checkpoint {
-            collect_and_queue_triggers(state);
-            // A crossing in that collection names the mana source.
-            stop_crossed_at_v1(state, source);
-        }
-        return Ok(());
+        return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
     let primary_choices = definition.primary_mana_ability_choices(chosen_color);
     if !primary_choices.contains(&choice)
@@ -20616,7 +20769,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 return Err("restricted tap mana has no additional object cost".into());
             }
             let unit = mana::RestrictedManaUnitV1 {
-                color: choice,
+                color: output,
                 restriction: mana::resolved_source_restriction_v60(
                     state,
                     source,
@@ -20635,14 +20788,14 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
                 || event::try_propose_and_commit(
                     state,
-                    ProposedEvent::mana_add(player, vec![choice]),
+                    ProposedEvent::mana_add(player, vec![output]),
                 )
                 .is_err()
             {
                 stop_crossed_at_v1(state, source);
                 return Ok(());
             }
-            state.players[player.index()].mana_pool[choice.pool_index()] -= 1;
+            state.players[player.index()].mana_pool[output.pool_index()] -= 1;
             state.players[player.index()]
                 .restricted_mana_pool
                 .0
@@ -20696,6 +20849,9 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     } else {
         additional.map(|ability| ability.ability)
     };
+    // A zero yield gives Contamination nothing to replace and does not
+    // trigger other permanents' mana abilities (CR 106.12a).
+    let empty_tap;
     if let Some(rich) = rich {
         let legal_cost_targets =
             mana_ability_cost_targets_for_choice(player, source, choice, state);
@@ -20777,7 +20933,9 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             {
                 return Err("fixed multi-color mana requires its pure primary tap recipe".into());
             }
-            if !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors) {
+            if !contaminated
+                && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
+            {
                 return Err("mana bundle exceeds the pool capacity".into());
             }
             Some(colors.to_vec())
@@ -20803,11 +20961,17 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         } else {
             rich_mana_ability_amount_for_source_v1(rich.amount, player, source, state)?
         };
+        empty_tap = contaminated && amount == 0 && bundle.as_ref().is_none_or(Vec::is_empty);
+        let (amount, bundle) = if contaminated {
+            (u8::from(!empty_tap), None)
+        } else {
+            (amount, bundle)
+        };
 
         // Refuse an unrepresentable result before tapping, sacrificing, paying
         // or recording an activation. Rich dynamic sources can produce more
         // than the legacy conditional-yield ceiling of eight.
-        let color_index = choice.pool_index();
+        let color_index = output.pool_index();
         let final_pool = i32::from(state.players[player.index()].mana_pool[color_index])
             + mana_plan.as_ref().map_or(0, |plan| {
                 i32::from(plan.surplus[color_index]) - i32::from(plan.pool_used[color_index])
@@ -20961,7 +21125,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             let colors = if damps_amount(usize::from(amount)) {
                 vec![ManaColor::C]
             } else {
-                vec![choice; usize::from(amount)]
+                vec![output; usize::from(amount)]
             };
             event::propose_and_commit(state, ProposedEvent::mana_add(player, colors));
         }
@@ -20995,20 +21159,26 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         } else {
             program
         };
-        // Damping Sphere: a conditional yield of two or more adds one {C}
-        // instead (Legacy wave S1g).
-        let program = if damped
-            && definition
+        let amount = if contaminated || damped {
+            definition
                 .conditional_tap_yield
-                .is_some_and(|value| evaluate_dynamic_value(state, value, player) >= 2)
-        {
+                .map_or(1, |value| evaluate_dynamic_value(state, value, player))
+        } else {
+            1
+        };
+        empty_tap = contaminated && amount == 0;
+        let program = if (contaminated && amount > 0) || (damped && amount >= 2) {
             EffectOp::Sequence(vec![
                 EffectOp::TapObject {
                     object: ObjectRef::ThisSource,
                 },
                 EffectOp::AddMana {
                     player: effect::PlayerRef::Controller,
-                    colors: vec![ManaColor::C],
+                    colors: vec![if contaminated {
+                        ManaColor::B
+                    } else {
+                        ManaColor::C
+                    }],
                 },
             ])
         } else {
@@ -21029,36 +21199,37 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     let ability_index = if tablet_double { 1 } else { ability_index };
-    crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
+    if !empty_tap {
+        crate::standard_cards_v1::record_floating_mana(state, player, source, output);
+    }
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, choice);
+    crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, output);
     #[cfg(feature = "popular-202612-fixtures")]
     if rich.is_some_and(|ability| ability.cost == ManaAbilityCostDef::TapSelfPayLife(1)) {
-        crate::popular_w05_v1::restrict_produced_mana(state, player, source, choice);
+        crate::popular_w05_v1::restrict_produced_mana(state, player, source, output);
     }
     // The Mightstone and Weakstone's restricted mana (wave C3c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, choice);
+    crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, output);
     // A Powerstone token's restricted mana (wave S1q).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, choice);
+    crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, output);
     // Pentad Prism's cost: the charge counter it removes (wave C2c).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c2c_v1::note_mana_ability_used(state, source);
     #[cfg(feature = "eternal-fixtures")]
-    if cost_targets.len() != 2 && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost)) {
-        crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
-    }
-    // Each tap observer may itself be the crossing: no use record, trigger,
-    // priority or activation write follows it (`step_bound_v1`).
-    #[cfg(feature = "eternal-fixtures")]
-    if cost_targets.len() != 2
+    if !empty_tap
+        && cost_targets.len() != 2
         && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost))
-        && state.objects.get(source).tapped
     {
-        crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-        if stop_crossed_at_v1(state, source) {
-            return Ok(());
+        crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
+        // Each tap observer may itself be the crossing: no use record, trigger,
+        // priority or activation write follows it (`step_bound_v1`).
+        if state.objects.get(source).tapped {
+            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
         }
     }
     #[cfg(test)]
@@ -25247,6 +25418,19 @@ pub(crate) fn validate_pending_cast_metered(
         || pending.hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost);
     let expected_seed_x =
         CastXCost::of(def, pending.kicked != Some(false)).seed(def, route_fixes_x);
+    // Finishing an exile-X selection fixes X before the driver writes the
+    // numeric answer. A save between those steps must already be payable
+    // at the chosen count, even when a longer prefix would cost less.
+    let finished_exile_x = if pending.escape_exile_finished_v1
+        && pending_x_graveyard_exile(pending, def, state).is_some()
+    {
+        Some(
+            u16::try_from(pending.sacrifice_chosen.len())
+                .map_err(|_| "exile count exceeds X range")?,
+        )
+    } else {
+        None
+    };
     if let Some(cost) = selected_cost {
         // A route-fixed X is known during announcement, before targets
         // (CR 601.2b-d). Only a player-selected X advances the X menu.
@@ -25265,7 +25449,7 @@ pub(crate) fn validate_pending_cast_metered(
             if pending.selected_x_v59().is_some() {
                 return Err("pending cast chose X before choosing kicker".to_string());
             }
-        } else if let Some(x_value) = pending.selected_x_v59() {
+        } else if let Some(x_value) = pending.selected_x_v59().or(finished_exile_x) {
             if u16::from(crate::standard_cards_v1::minimum_x(
                 def,
                 &pending.targets_chosen,
@@ -25274,9 +25458,7 @@ pub(crate) fn validate_pending_cast_metered(
             {
                 return Err("pending cast chose X below its targets' minimum".to_string());
             }
-            if additional_x
-                && forced_cast_x(pending, def, state).is_some_and(|forced| forced != x_value)
-            {
+            if forced_cast_x(pending, def, state).is_some_and(|forced| forced != x_value) {
                 return Err("announced X disagrees with its defining cost".into());
             }
             if !crate::eternal_pauper_e8b_v1::splice_code_valid_for_hand(
@@ -25646,12 +25828,7 @@ fn decide_cast_x(
             option_count: u16::try_from(codes.len()).expect("splice combinations fit within u16"),
         });
     }
-    let minimum = minimum_payable_cast_x(def, pending, state);
-    let Some((minimum, maximum)) = minimum.and_then(|minimum| {
-        maximum_payable_x(def, pending, state)
-            .filter(|&maximum| maximum >= minimum)
-            .map(|maximum| (minimum, maximum))
-    }) else {
+    let Some(options) = payable_cast_x(def, pending, state) else {
         let cast_method = finalized_cast_method(pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
         abort_cast(state, pending, cast_method);
@@ -25659,17 +25836,17 @@ fn decide_cast_x(
     };
     // The Spellbench neutral contract poses the forced X = 0 as an
     // explicit singleton numeric choice.
-    if maximum == minimum && !(state.engine.spellbench_neutral_v1.choices && maximum == 0) {
+    let first = options.values().next().expect("nonempty X menu");
+    if options.len() == 1 && !(state.engine.spellbench_neutral_v1.choices && first == 0) {
         state
             .engine
             .pending_cast
             .as_mut()
             .unwrap()
-            .set_selected_x_v59(minimum);
+            .set_selected_x_v59(first);
         return drain_pending_cast_or_decide(state);
     }
-    // Option `i` announces X = `minimum + i`.
-    if minimum == 0 && maximum == u16::MAX {
+    if options.full_range() {
         return Some(Decision::ChooseFullRangeCastXValueV59 {
             player: pending.controller,
             spell: pending.spell,
@@ -25678,7 +25855,7 @@ fn decide_cast_x(
     Some(Decision::ChooseEffectOption {
         player: pending.controller,
         source: pending.spell,
-        option_count: u16::try_from(u32::from(maximum) - u32::from(minimum) + 1)
+        option_count: u16::try_from(options.len())
             .expect("full-range X uses its appended decision"),
     })
 }
@@ -26179,7 +26356,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             candidates,
         });
     }
-    if let Some(candidates) = escape_extra_exile_candidates(&pending, def, state) {
+    if let Some((candidates, can_finish)) = escape_extra_exile_candidates(&pending, def, state) {
         let chosen = pending.sacrifice_chosen.len();
         return Some(Decision::ChooseEffectTargets {
             player: pending.controller,
@@ -26188,7 +26365,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             min_targets: 0,
             max_targets: u16::try_from(chosen + candidates.len()).unwrap_or(u16::MAX),
             legal_targets: candidates.into_iter().map(Target::Object).collect(),
-            can_finish: true,
+            can_finish,
         });
     }
 
@@ -33150,6 +33327,9 @@ fn advance_step(state: &mut GameState) {
                 break;
             }
         }
+        // Landfall survives every cleanup priority window (CR 514.3a).
+        // Clear both players' entries even for consecutive turns of one player.
+        state.set_land_entries_this_turn_v1([false; 2]);
         // FlatV9 history: the turn now beginning (a skipped turn is not).
         crate::flat_v9_history_v1::on_turn_begin_v1(state);
         next_idx = 0;
@@ -33364,6 +33544,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             crate::standard_cards_v1::release_untapped_locks(state);
             state.players[0].draws_this_turn = 0;
             state.players[1].draws_this_turn = 0;
+            for player in &mut state.players {
+                if player.turn_tallies_v1.enabled {
+                    player.turn_tallies_v1 = crate::state::TurnTalliesV1 {
+                        enabled: true,
+                        ..Default::default()
+                    };
+                }
+            }
             #[cfg(feature = "standard-magezero-fixtures")]
             let previous_active = state
                 .extra_turn_v1
@@ -33699,6 +33887,13 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
+fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
+    object.v4.animation_timestamp.is_some()
+        && card_def::CARD_DEFS[object.card_def as usize]
+            .animation
+            .is_some_and(|animation| animation.until_end_of_turn)
+}
+
 // Also used on a private copy for historical Pauper scorer inputs. Keep
 // these field updates separate from trigger, receipt and step processing.
 fn clear_cleanup_characteristics_v1(state: &mut GameState) {
@@ -33713,11 +33908,7 @@ fn clear_cleanup_characteristics_v1(state: &mut GameState) {
         obj.v4.temporary_base_pt_v1 = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
-        // Only effects with an explicit duration expire at cleanup.
-        if card_def::CARD_DEFS[obj.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
-        {
+        if animation_expires_at_cleanup(obj) {
             obj.v4.animation_timestamp = None;
         }
     }
@@ -33732,7 +33923,7 @@ fn clear_cleanup_prevention_and_land_count_v1(state: &mut GameState) {
                 | event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
         )
     });
-    state.players[state.active_player.index()].lands_played_this_turn = 0;
+    state.set_lands_played_this_turn_v1(state.active_player, 0);
 }
 
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
@@ -33779,6 +33970,41 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         return Ok(());
     }
     clear_cleanup_characteristics_v1(state);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        // The turn key stays the same through cleanup priority. Expire the
+        // current effects here so new ones last until the next cleanup.
+        eternal.s1b.artifact_until.clear();
+        eternal.p2c.life_lands.clear();
+        if let Some(e3) = eternal.e3.as_deref_mut() {
+            e3.veils.clear();
+        }
+        eternal.vintage.protected_from_creatures.clear();
+        eternal.lurrus.flashback_grants.clear();
+        eternal.e9a.cast_bans.clear();
+        // Older saves store the same protection grants without timestamps.
+        eternal.e9a.protections.clear();
+        eternal.e9a.timed_protections.clear();
+        eternal.e9a.redirects.clear();
+        eternal.e9a.reflexes.clear();
+        eternal.p3d.abeyances.clear();
+        eternal.s1n.blessings.clear();
+        eternal.c8a.jace_graveyard_casts.clear();
+        eternal.e5a.wills.clear();
+        eternal.e5a.exile_if_dies.clear();
+        eternal.e5a.animated.clear();
+        eternal.e6a.fogs.clear();
+        eternal.e7a.emry_permissions.clear();
+        eternal.e7a.stripped.clear();
+        eternal.e8a.rain_lands.clear();
+        eternal.e7b.shields.clear();
+        eternal.p1a.no_regeneration.clear();
+        eternal.p2d.spell_protection.clear();
+        eternal.s1d.cop_shields.clear();
+        eternal.p1a.colors.clear();
+        eternal.p1a.land_types.clear();
+        eternal.s1d.extra_land_types.clear();
+    }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -36264,6 +36490,10 @@ fn effective_subtype_ids_inner(
         .map(|(_, timestamp)| *timestamp)
         .or_else(|| override_effect.map(|(_, timestamp)| timestamp));
     let mut subtype_ids = upgrade.map(|(types, _)| types).unwrap_or_else(|| {
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(back) = crate::eternal_cards_v1::e3::stack_spell_back_face(state, id, object) {
+            return back.subtypes.iter().map(|ty| ty.stable_id()).collect();
+        }
         if crate::standard_cards_v1::kaito_is_creature(state, id)
             && override_effect
                 .is_none_or(|(_, timestamp)| object.v4.layer_timestamp.unwrap_or(0) > timestamp)
@@ -38076,7 +38306,8 @@ pub(crate) fn step_without_linked_aura_v1(
                     crossed.settle_at(state, id);
                     return Ok(());
                 }
-                state.players[p.index()].lands_played_this_turn += 1;
+                let next_land_count = state.players[p.index()].lands_played_this_turn + 1;
+                state.set_lands_played_this_turn_v1(p, next_land_count);
                 crate::eternal_cards_v1::e3::note_land_played(state, p, id);
                 crate::eternal_e5a_v1::note_land_played(state, p);
                 step_bound_v1::with_processing_object_v1(state, id, collect_and_queue_triggers);
@@ -38125,7 +38356,7 @@ pub(crate) fn step_without_linked_aura_v1(
             #[cfg(feature = "popular-202612-fixtures")]
             if choice == ManaColor::R && crate::popular_w07_v1::tablet_choice(state, id, &choices) {
                 return crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
-                    activate_mana_ability_unreplaced_for_with_checkpoint(state, p, id, choice, &[], true, true)
+                    activate_mana_ability_for_with_checkpoint_scoped(state, p, id, choice, &[], true, true)
                 });
             }
             if choices.len() < 2 {
@@ -38144,6 +38375,15 @@ pub(crate) fn step_without_linked_aura_v1(
             activate_mana_ability_for_with_checkpoint(
                 state, player, source, choice, &cost_targets, true,
             )
+        }
+        Action::ActivateLandTypeManaV1(source, color) => {
+            let player = state.priority_player;
+            if !available_land_type_mana_choices_v1(player, source, state).contains(color) {
+                return Err(format!("{source} has no available separate tap for {color:?}"));
+            }
+            crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
+                activate_granted_tap_v1(state, player, source, color, true)
+            })
         }
         Action::ActivateAbility(source, index) => {
             let p = state.priority_player;
@@ -41809,18 +42049,13 @@ fn apply_pending_cast_effect_option(
                     .set_selected_x_v59(u16::from(code));
                 return Ok(());
             }
-            let maximum = maximum_payable_x(def, &pending, state)
+            let options = payable_cast_x(def, &pending, state)
                 .ok_or("pending X choice has no payable value")?;
-            let minimum = minimum_payable_cast_x(def, &pending, state)
-                .ok_or("pending X choice has no payable value")?;
-            let x_value = option_index
-                .checked_add(minimum)
-                .ok_or_else(|| "chosen X exceeds the native u16 range".to_string())?;
-            // A forced X (maximum equal to minimum) is never posed, except the
-            // Spellbench neutral contract's explicit X = 0 singleton.
-            let neutral_forced_zero =
-                state.engine.spellbench_neutral_v1.choices && maximum == 0 && minimum == 0;
-            if (maximum <= minimum && !neutral_forced_zero) || x_value > maximum {
+            let x_value = options
+                .values()
+                .nth(usize::from(option_index))
+                .ok_or("chosen X is outside the currently payable range")?;
+            if options.len() == 1 && !(state.engine.spellbench_neutral_v1.choices && x_value == 0) {
                 return Err("chosen X is outside the currently payable range".to_string());
             }
             state
@@ -41923,7 +42158,7 @@ fn try_play_land(
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
     tinybones_v72::record_land(state, tinybones_land, id)?;
     state.objects.get_mut(id).v4.chosen_color = chosen_color;
-    state.players[player.index()].lands_played_this_turn = next_land_count;
+    state.set_lands_played_this_turn_v1(player, next_land_count);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_land_played(state, player, id);
     #[cfg(feature = "eternal-fixtures")]
@@ -42849,7 +43084,7 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     let delve_exiled = payment.delve_exiled().to_vec();
     #[cfg(feature = "eternal-fixtures")]
-    let mana_taps = payment.mana_taps().to_vec();
+    let paid_with_cavern = payment.paid_with_cavern;
     #[cfg(feature = "eternal-fixtures")]
     let colored_mana_spent = payment.spends_colored_mana(state, pending.controller);
     #[cfg(feature = "eternal-fixtures")]
@@ -42873,7 +43108,7 @@ fn finalize_owned_cast_in_scope(
         pending.controller,
         pending.spell,
         payment.restricted_pool_used(),
-        &mana_taps,
+        payment.mana_taps(),
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
@@ -42946,7 +43181,9 @@ fn finalize_owned_cast_in_scope(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::note_delve_exile(state, pending.spell, &delve_exiled);
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cards_v1::e3::note_spell_payment(state, pending.spell, &mana_taps);
+    if paid_with_cavern {
+        crate::eternal_cards_v1::e3::mark_spell_uncounterable(state, pending.spell);
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_v1::note_cast_mana(
         state,
@@ -44724,10 +44961,11 @@ fn observe_payment_tap(
     state: &mut GameState,
     player: PlayerId,
     id: ObjectId,
+    printed: bool,
 ) -> crate::step_bound_v1::ChargeV1 {
     crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
     crate::step_bound_v1::crossed_v1(state)?;
-    crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
+    crate::eternal_pauper_e6b_v1::after_mana_tap_v1(state, id, printed);
     crate::step_bound_v1::crossed_v1(state)
 }
 
@@ -44776,7 +45014,7 @@ fn pay_spell_plan_wide_v59(
         }
         state.players[player.index()].mana_pool[index] -= amount - spent_before_add;
         #[cfg(feature = "eternal-fixtures")]
-        if observe_payment_tap(state, player, id).is_err() {
+        if observe_payment_tap(state, player, id, !plan.granted_taps.contains(&id)).is_err() {
             return 0;
         }
     }
@@ -44823,6 +45061,9 @@ fn pay_spell_plan_wide_v59(
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w03_v1::after_payment(state, player);
@@ -44862,7 +45103,7 @@ fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::Payme
             return 0;
         }
         #[cfg(feature = "eternal-fixtures")]
-        if observe_payment_tap(state, player, id).is_err() {
+        if observe_payment_tap(state, player, id, !plan.granted_taps.contains(&id)).is_err() {
             return 0;
         }
     }
@@ -44924,6 +45165,9 @@ fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::Payme
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     let pool_spent: u16 = plan.pool_used.iter().map(|&amount| u16::from(amount)).sum();
     u16::try_from(plan.spent_from_taps() + plan.restricted_pool_used.len())
@@ -45069,6 +45313,8 @@ fn finish_crew(state: &mut GameState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod manual_payment_v1_tests;
+
     #[test]
     fn nested_source_bound_trigger_objects_reject_redirected_zone_and_generation_bindings() {
         let elf = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();

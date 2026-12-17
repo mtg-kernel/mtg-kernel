@@ -527,6 +527,58 @@ fn copy_game_starting(
     state
 }
 
+/// Only the audited Pauper pool can forget an entry that differs from
+/// the land-play count. Either player's public list can introduce Blaze.
+#[test]
+fn landfall_survives_export_when_either_deck_can_use_it() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+
+    let island = card_id_by_name("Island").unwrap();
+    let blaze = card_id_by_name("Searing Blaze").unwrap();
+    for holder in [None, Some(PlayerId::P0), Some(PlayerId::P1)] {
+        let mut lists = [vec![island; 4], vec![island; 4]];
+        if let Some(player) = holder {
+            lists[player.index()][3] = blaze;
+        }
+        let mut state = copy_game(&lists, &[PlayerId::P0]);
+        // P1 receives a land by effect, then P0 plays one normally.
+        let placed = state.players[1].library[0];
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change_to_battlefield_tapped(placed),
+        );
+        let played = hand_card(&state, PlayerId::P0, island);
+        issue_and_step_for_test(&mut state, Action::PlayLand(played)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.land_entries_this_turn_v1(), [true, true]);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{mode}, viewer {viewer:?}, Blaze in {holder:?}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert_eq!(
+                    out.state.land_entries_this_turn_v1.is_some(),
+                    holder.is_some(),
+                    "{at}"
+                );
+                assert_eq!(
+                    out.state.land_entries_this_turn_v1(),
+                    [true, holder.is_some()],
+                    "{at}"
+                );
+                assert_eq!(out.state.players[0].lands_played_this_turn, 1, "{at}");
+                assert_eq!(out.state.players[1].lands_played_this_turn, 0, "{at}");
+            }
+        }
+        assert_eq!(state.land_entries_this_turn_v1(), [true, true]);
+    }
+}
+
 /// A cleanup discard binds the complete current hand. Its projected copy
 /// must name the exported hand, including anonymous opponent slots.
 #[test]

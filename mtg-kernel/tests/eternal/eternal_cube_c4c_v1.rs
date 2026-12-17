@@ -1910,6 +1910,101 @@ fn copter_game() -> (GameState, ObjectId, ObjectId) {
 }
 
 #[test]
+fn smugglers_copter_losing_crew_returns_rancor_and_repeats_cleanup() {
+    for controller in [P0, P1] {
+        let mut state = plains();
+        let copter = put(
+            &mut state,
+            controller,
+            "Smuggler's Copter",
+            Zone::Battlefield,
+        );
+        let first = put(&mut state, controller, "Llanowar Elves", Zone::Battlefield);
+        let second = put(&mut state, controller, "Llanowar Elves", Zone::Battlefield);
+        if controller == P1 {
+            act(&mut state, Action::Pass);
+        }
+        crew(&mut state, copter, 0, &[first]);
+        assert!(is_tapped(&state, first));
+        assert!(engine::object_has_type(&state, copter, CardType::Creature));
+
+        for _ in 0..7 {
+            put(&mut state, P0, "Plains", Zone::Hand);
+        }
+        let rancor = put(&mut state, P0, "Rancor", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 0);
+        cast(&mut state, rancor, &[Target::Object(copter)]);
+        settled(&mut state);
+        assert!(state.objects.get(copter).attachments.contains(&rancor));
+        assert_eq!(hand_len(&state, P0), 7);
+
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup || s.active_player == P1
+        });
+        assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+        assert_eq!(state.priority_player, P0);
+        assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+        assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+        assert_eq!(zone(&state, rancor), Zone::Graveyard);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, rancor);
+        settled(&mut state);
+        assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+        assert_eq!(zone(&state, rancor), Zone::Hand);
+        assert_eq!(hand_len(&state, P0), 8);
+
+        // A new Crew effect lasts through the next hand-size discard.
+        if controller == P1 {
+            act(&mut state, Action::Pass);
+        }
+        crew(&mut state, copter, 0, &[second]);
+        assert!(is_tapped(&state, second));
+        pass_until(&mut state, |s| {
+            s.engine.pending_discard.is_some() || s.active_player == P1
+        });
+        assert_eq!((state.step, state.active_player), (Step::Cleanup, P0));
+        assert!(matches!(
+            next(&mut state),
+            Decision::Discard { player: P0, count: 1, choices } if choices.contains(&rancor)
+        ));
+        assert!(engine::object_has_type(&state, copter, CardType::Creature));
+        act(&mut state, Action::Discard(vec![rancor]));
+        priority(&mut state);
+        assert_eq!(state.active_player, P1);
+        assert_eq!(zone(&state, rancor), Zone::Graveyard);
+        assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+    }
+}
+
+#[test]
+fn smugglers_copter_without_an_aura_only_stages_cleanup_for_the_crewed_incarnation() {
+    for blink in [false, true] {
+        let (mut state, copter, _) = copter_game();
+        assert!(engine::object_has_type(&state, copter, CardType::Creature));
+        if blink {
+            let original = state.objects.get(copter).zone_change_count;
+            let ephemerate = put(&mut state, P0, "Ephemerate", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::W], 0);
+            cast(&mut state, ephemerate, &[Target::Object(copter)]);
+            settled(&mut state);
+            assert_eq!(zone(&state, copter), Zone::Battlefield);
+            assert_ne!(state.objects.get(copter).zone_change_count, original);
+            assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+        }
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup || s.active_player == P1
+        });
+        assert_eq!(state.active_player, P1);
+        assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+        let staged =
+            state.engine.event_history.iter().any(|record| {
+                matches!(record, event::CommittedEvent::OrdinaryCleanupStageV1 { .. })
+            });
+        assert_eq!(staged, !blink);
+    }
+}
+
+#[test]
 fn smugglers_copter_may_loot_when_it_attacks() {
     let (mut state, copter, _elves) = copter_game();
     attack_with(&mut state, vec![copter], |_, decision| match decision {

@@ -341,14 +341,97 @@ pub(crate) fn katilda_mana_colors(
     state: &GameState,
     object: ObjectId,
 ) -> Vec<crate::mana::ManaColor> {
+    mana_grants_v1(state, object).0
+}
+
+/// Split plain tap grants into the existing color menu and distinct actions.
+/// A color in the definition always identifies its original ability, even
+/// when its condition is false or its cost cannot currently be paid.
+pub(crate) fn mana_grants_v1(
+    state: &GameState,
+    object: ObjectId,
+) -> (Vec<crate::mana::ManaColor>, crate::mana::ManaColorSetV1) {
     let colors = granted_mana_colors(state, object);
-    // A granted mana ability obeys the eternal prohibitions on activated
-    // abilities as a printed one does (Null Rod, Cursed Totem).
+    let separate = crate::mana::ManaColorSetV1::new();
     #[cfg(feature = "eternal-fixtures")]
-    if !colors.is_empty() && crate::eternal_vintage_v1::activations_prohibited(state, object) {
-        return Vec::new();
+    if !colors.is_empty() {
+        if crate::eternal_vintage_v1::activations_prohibited(state, object) {
+            return (Vec::new(), separate);
+        }
+        if crate::engine::object_has_type(state, object, CardType::Land)
+            && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+        {
+            return partition_land_grants(state, object, colors);
+        }
     }
-    colors
+    (colors, separate)
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn partition_land_grants(
+    state: &GameState,
+    object: ObjectId,
+    mut colors: Vec<crate::mana::ManaColor>,
+) -> (Vec<crate::mana::ManaColor>, crate::mana::ManaColorSetV1) {
+    use crate::card_def::{ManaAbilityAmountDef, ManaAbilityCostDef, ManaAbilityDef};
+    use crate::mana::{Cost, ManaColor, ManaColorSetV1};
+
+    let live = state.objects.get(object);
+    let def = &CARD_DEFS[live.card_def as usize];
+    let plain = ManaAbilityDef {
+        cost: ManaAbilityCostDef::TapSelf,
+        amount: ManaAbilityAmountDef::Fixed(1),
+        controller_damage: 0,
+        max_activations_per_turn: None,
+    };
+    let mut primary = ManaColorSetV1::new();
+    def.primary_mana_ability_choices_into(live.mana_choice_color(), &mut primary);
+    let mut separate = ManaColorSetV1::new();
+    colors.retain(|&color| {
+        let distinct = if primary.contains(color) {
+            // Urza's Saga has no tap of its own until chapter I resolves.
+            // Before then, Hamlet supplies the sole ordinary colorless tap.
+            if color == ManaColor::C
+                && !crate::standard_cards_v1::mana_abilities_active(state, object, def)
+            {
+                return true;
+            }
+            // Mine and Paradise implement the rest of the ability in the
+            // tap observer, outside the generated tap-for-one recipe.
+            def.mana_ability_def.is_some_and(|ability| ability != plain)
+                || def.conditional_tap_yield.is_some()
+                || matches!(
+                    def.name,
+                    crate::eternal_premodern_p1a_v1::GEMSTONE_MINE
+                        | crate::eternal_premodern_p2c_v1::UNDISCOVERED_PARADISE
+                )
+        } else if let Some((index, ability)) = def
+            .additional_mana_abilities
+            .iter()
+            .enumerate()
+            .find(|(_, ability)| ability.colors.contains(&color))
+        {
+            ability.ability != plain
+                || ability.mana_cost != Cost::zero()
+                || def
+                    .additional_mana_ability_conditions
+                    .get(index)
+                    .is_some_and(Option::is_some)
+        } else if def
+            .restricted_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&color))
+        {
+            true
+        } else {
+            return true;
+        };
+        if distinct {
+            separate.push(color);
+        }
+        false
+    });
+    (colors, separate)
 }
 
 /// The colors of the tap-for-one mana abilities granted to `object`.
@@ -394,15 +477,6 @@ fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<crate::mana::
             if !colors.contains(&color) {
                 colors.push(color);
             }
-        }
-        // While the land's printed abilities are on, the grants above stand
-        // beside them as they always did. Once an effect removed them, every
-        // surviving grant is all the land has, so Abundant Growth's joins
-        // the others (305.7 keeps it beside a land-type setter's).
-        let printed_off = !colors.is_empty()
-            && !crate::continuous_characteristics_v1::printed_abilities_active(state, object);
-        if !colors.is_empty() && !printed_off {
-            return colors;
         }
         // Abundant Growth: 'Enchanted land has "{T}: Add one mana of any
         // color."'
