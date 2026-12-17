@@ -2460,7 +2460,7 @@ pub(crate) fn blocker_allowed(state: &GameState, attacker: ObjectId, blocker: Ob
 }
 
 /// Mishra's Workshop: "Spend this mana only to cast artifact spells." The
-/// three mana its ability just added become restricted units.
+/// mana its ability just added becomes restricted.
 pub(crate) fn restrict_produced_mana(
     state: &mut GameState,
     player: PlayerId,
@@ -2480,9 +2480,11 @@ pub(crate) fn restrict_produced_mana(
         },
         source_card_def: live.card_def,
     };
-    // "{T}: Add {C}{C}{C}", or one {C} under a Damping Sphere (wave S1g);
-    // the restriction stays on what the ability produced.
-    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source) {
+    // Damping Sphere and Contamination each leave one restricted unit.
+    // Never move earlier floating mana or mana added by a trigger.
+    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source)
+        || crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
+    {
         1
     } else {
         3

@@ -1214,6 +1214,361 @@ fn abundant_growth_keeps_any_color_under_a_land_type_setter_both_seats() {
     }
 }
 
+// ---- Contamination changes the land's production, not triggered mana -----------------
+
+fn tap_events(state: &mut GameState, action: Action) -> Vec<CommittedEvent> {
+    next(state);
+    let start = state.engine.event_history.len();
+    act(state, action);
+    state
+        .engine
+        .event_history
+        .range_v2(start..)
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn added(player: PlayerId, color: ManaColor) -> CommittedEvent {
+    CommittedEvent::ManaAdded {
+        player,
+        colors: vec![color],
+    }
+}
+
+/// Compare the same tap on either side of Contamination. The unfiltered
+/// history also protects the existing order and grouping in Cube games.
+fn check_forest_bonus(mut state: GameState, actor: PlayerId, land: ObjectId, bonus: ManaColor) {
+    use mtg_kernel::state::{AbilityKindV4, AbilityUseV4};
+
+    pool(&mut state, actor, &[ManaColor::W], 2);
+    for contaminated in [false, true] {
+        if contaminated {
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+        }
+        let first = if contaminated {
+            ManaColor::B
+        } else {
+            ManaColor::G
+        };
+        let mut manual = state.clone();
+        let events = tap_events(&mut manual, Action::ActivateManaAbility(land));
+        assert_eq!(
+            events,
+            [
+                CommittedEvent::Tap { object: land },
+                added(actor, first),
+                added(actor, bonus),
+            ]
+        );
+        assert!(manual.stack.is_empty());
+        let object = manual.objects.get(land);
+        assert!(object.tapped);
+        assert_eq!(
+            object.v4.ability_uses_this_turn,
+            [AbilityUseV4 {
+                ability_kind: AbilityKindV4::Mana,
+                ability_index: 0,
+                uses: 1,
+            }]
+        );
+        let mut expected = state.players[actor.index()].mana_pool;
+        expected[first.pool_index()] += 1;
+        expected[bonus.pool_index()] += 1;
+        assert_eq!(manual.players[actor.index()].mana_pool, expected);
+        assert!(manual.players[actor.index()]
+            .restricted_mana_pool
+            .is_empty());
+        if contaminated {
+            // The planner must spend exactly the land's black and leave
+            // the same bonus as an explicit tap, even if both are black.
+            for game in [&mut state, &mut manual] {
+                let spell = put(game, actor, "Dark Ritual", Zone::Hand);
+                cast(game, spell, &[]);
+                next(game);
+                assert_eq!(game.stack.last().unwrap().source, spell);
+                assert!(game.objects.get(land).tapped);
+                assert!(game.players[actor.index()].restricted_mana_pool.is_empty());
+            }
+            expected[first.pool_index()] -= 1;
+            assert_eq!(state.players[actor.index()].mana_pool, expected);
+            assert_eq!(manual.players[actor.index()].mana_pool, expected);
+        }
+    }
+}
+
+#[test]
+fn contamination_preserves_nissas_forest_mana_and_cubs_creature_land_mana() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Nissa, Who Shakes the World",
+            &[ManaColor::G; 2],
+            3,
+            &[],
+        );
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        check_forest_bonus(state, actor, forest, ManaColor::G);
+
+        let mut state = game(actor);
+        put(&mut state, actor, "Badgermole Cub", Zone::Battlefield);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        check_forest_bonus(state, actor, arbor, ManaColor::G);
+    }
+}
+
+fn enchant_with_growth(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    cast_from_pool(
+        state,
+        actor,
+        "Wild Growth",
+        &[ManaColor::G],
+        0,
+        &[Target::Object(land)],
+    );
+}
+
+fn enchant_with_sprawl(state: &mut GameState, actor: PlayerId, land: ObjectId, color: ManaColor) {
+    let aura = put(state, actor, "Utopia Sprawl", Zone::Hand);
+    pool(state, actor, &[ManaColor::G], 0);
+    cast(state, aura, &[Target::Object(land)]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseEffectOption { .. })
+    ));
+    let option = COLORS.iter().position(|&c| c == color).unwrap();
+    act(
+        state,
+        Action::ChooseEffectOption(u16::try_from(option).unwrap()),
+    );
+    settled(state);
+    assert_eq!(state.objects.get(aura).v4.chosen_color, Some(color));
+}
+
+#[test]
+fn contamination_preserves_wild_growth_and_each_chosen_sprawl_color() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, forest);
+        check_forest_bonus(state, actor, forest, ManaColor::G);
+        for &color in &COLORS[..5] {
+            let mut state = game(actor);
+            let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+            enchant_with_sprawl(&mut state, actor, forest, color);
+            check_forest_bonus(state, actor, forest, color);
+        }
+    }
+}
+
+#[test]
+fn contamination_keeps_stacked_triggers_after_reload_and_checks_their_combined_capacity() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, forest);
+        enchant_with_sprawl(&mut state, actor, forest, ManaColor::B);
+        put(&mut state, actor, "Contamination", Zone::Battlefield);
+        let black = ManaColor::B.pool_index();
+        let green = ManaColor::G.pool_index();
+        state.players[actor.index()].mana_pool[black] = 253;
+        state.players[actor.index()].mana_pool[green] = 254;
+        for index in [black, green] {
+            let mut full = state.clone();
+            full.players[actor.index()].mana_pool[index] += 1;
+            let Decision::CastSpellOrPass { mana_abilities, .. } = next(&mut full) else {
+                panic!("expected priority");
+            };
+            assert!(!mana_abilities.contains(&forest));
+            let before = full.players[actor.index()].mana_pool;
+            let start = full.engine.event_history.len();
+            assert!(engine::step(&mut full, Action::ActivateManaAbility(forest)).is_err());
+            assert!(!full.objects.get(forest).tapped);
+            assert_eq!(full.players[actor.index()].mana_pool, before);
+            assert_eq!(full.engine.event_history.len(), start);
+        }
+        next(&mut state);
+        let mut loaded: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for game in [&mut state, &mut loaded] {
+            assert_eq!(
+                tap_events(game, Action::ActivateManaAbility(forest)),
+                [
+                    CommittedEvent::Tap { object: forest },
+                    added(actor, ManaColor::B),
+                    added(actor, ManaColor::G),
+                    added(actor, ManaColor::B),
+                ]
+            );
+            assert_eq!(
+                game.players[actor.index()].mana_pool,
+                [0, 0, 255, 0, 255, 0]
+            );
+        }
+        assert_eq!(state.state_hash(), loaded.state_hash());
+    }
+}
+
+#[test]
+fn contamination_keeps_tomb_damage_between_the_lands_mana_and_wild_growth() {
+    for actor in [P0, P1] {
+        for sphere in [false, true] {
+            let mut state = game(actor);
+            let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+            enchant_with_growth(&mut state, actor, tomb);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            if sphere {
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Damping Sphere",
+                    Zone::Battlefield,
+                );
+            }
+            // Neither Tomb's two colorless nor Sphere's one enters the pool.
+            pool(&mut state, actor, &[], 255);
+            assert_eq!(
+                tap_events(&mut state, Action::ActivateManaAbility(tomb)),
+                [
+                    CommittedEvent::Tap { object: tomb },
+                    added(actor, ManaColor::B),
+                    CommittedEvent::Damage {
+                        source: tomb,
+                        target: Target::Player(actor),
+                        amount: 2
+                    },
+                    added(actor, ManaColor::G),
+                ]
+            );
+            assert_eq!(state.players[actor.index()].life, 18);
+            assert_eq!(state.players[actor.index()].mana_pool, [0, 0, 1, 0, 1, 255]);
+        }
+    }
+}
+
+#[test]
+fn contamination_restricts_only_the_mana_from_workshop() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Contamination",
+            Zone::Battlefield,
+        );
+        for floating in [0, 2] {
+            let mut game = state.clone();
+            game.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = floating;
+            assert_eq!(
+                tap_events(&mut game, Action::ActivateManaAbility(land)),
+                [
+                    CommittedEvent::Tap { object: land },
+                    added(actor, ManaColor::B),
+                    added(actor, ManaColor::G),
+                ]
+            );
+            let seat = &game.players[actor.index()];
+            assert_eq!(seat.mana_pool, [0, 0, floating, 0, 1, 0]);
+            let restricted = &seat.restricted_mana_pool.0;
+            assert_eq!(restricted.len(), 1);
+            assert_eq!(restricted[0].source.object, land);
+            assert_eq!(restricted[0].color, ManaColor::B);
+            assert_eq!(
+                restricted[0].restriction,
+                mtg_kernel::card_def::ManaSpendRestrictionDef::ArtifactSpellV1
+            );
+            let ritual = put(&mut game, actor, "Dark Ritual", Zone::Hand);
+            assert_eq!(castable(&mut game, ritual), floating != 0);
+        }
+    }
+}
+
+#[test]
+fn contamination_keeps_the_hamlet_grant_separate_from_printed_costs() {
+    for actor in [P0, P1] {
+        for (name, separate) in [("Eumidian Hatchery", false), ("Ancient Tomb", true)] {
+            let mut state = game(actor);
+            name_with_hamlet(&mut state, actor, name);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            enchant_with_growth(&mut state, actor, land);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            let grant = if separate {
+                Action::ActivateLandTypeManaV1(land, ManaColor::B)
+            } else {
+                Action::ActivateManaAbility(land)
+            };
+            assert_eq!(
+                tap_events(&mut state, grant),
+                [
+                    CommittedEvent::Tap { object: land },
+                    added(actor, ManaColor::B),
+                    added(actor, ManaColor::G),
+                ]
+            );
+            assert_eq!(state.players[actor.index()].life, 20);
+            assert_eq!(state.players[actor.index()].mana_pool, [0, 0, 1, 0, 1, 0]);
+            assert_eq!(
+                mtg_kernel::eternal_legacy_e9a_v1::statics::hatchling_counters(&state, land),
+                0
+            );
+            assert!(state.objects.get(land).v4.ability_uses_this_turn.is_empty());
+        }
+    }
+}
+
+#[test]
+fn contamination_replaces_tron_but_does_not_create_mana_for_empty_lands() {
+    for actor in [P0, P1] {
+        let (mut state, [tower, _, _]) = urza_lands(actor, false);
+        enchant_with_growth(&mut state, actor, tower);
+        put(&mut state, actor, "Contamination", Zone::Battlefield);
+        assert_eq!(
+            tap_events(&mut state, Action::ActivateManaAbility(tower)),
+            [
+                CommittedEvent::Tap { object: tower },
+                added(actor, ManaColor::B),
+                added(actor, ManaColor::G),
+            ]
+        );
+        assert_eq!(state.players[actor.index()].mana_pool, [0, 0, 1, 0, 1, 0]);
+
+        for name in ["Gaea's Cradle", "Tolarian Academy"] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            enchant_with_growth(&mut state, actor, land);
+            put(&mut state, actor, "Contamination", Zone::Battlefield);
+            for initial in [[0; 6], [0, 0, 255, 0, 255, 0]] {
+                let mut game = state.clone();
+                game.players[actor.index()].mana_pool = initial;
+                assert_eq!(
+                    tap_events(&mut game, Action::ActivateManaAbility(land)),
+                    [CommittedEvent::Tap { object: land }]
+                );
+                assert_eq!(game.players[actor.index()].mana_pool, initial);
+            }
+        }
+    }
+}
+
 /// Include the implicit action in this list only for lands whose sole
 /// original output is colorless. Check the public choices before stepping.
 fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
