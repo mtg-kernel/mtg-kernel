@@ -80,18 +80,12 @@ fn valid_escape(view: &HeartfireHistoryObservationV1, cost: &PendingStagedEscape
     let caster = view.acting_player == cost.controller;
     let (groups, breach) = match &cost.stage {
         EscapeStageV1::ChoosingRoute { routes } => {
-            return match routes {
-                Some(rows) => {
-                    caster
-                        && rows.len() >= 2
-                        && matches!(
-                            rows[0],
-                            PublicGraveyardCastRouteV1::BreachEscape
-                                | PublicGraveyardCastRouteV1::PrintedEscape
-                        )
-                }
+            use PublicGraveyardCastRouteV1::{BreachEscape, PrintedEscape};
+            return match routes.as_deref() {
+                Some([BreachEscape | PrintedEscape, _, ..]) => caster,
                 None => !caster,
-            }
+                _ => false,
+            };
         }
         EscapeStageV1::Paying {
             groups,

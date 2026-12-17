@@ -7893,9 +7893,14 @@ fn pending_staged_escape_v1(
                 let covered_card_types = group.min_card_types.map(|_| {
                     crate::eternal_cards_v1::card_type_count(state, &pending.sacrifice_chosen) as u8
                 });
-                if group.finished && covered_card_types < group.min_card_types {
+                if group.finished
+                    && group.min_card_types.is_some()
+                    && (covered_card_types < group.min_card_types
+                        || group.selected.len()
+                            == state.players[pending.controller.index()].graveyard.len())
+                {
                     return Err(RlContractError(
-                        "Escape finished below its card type minimum".into(),
+                        "Escape finished without a finish choice".into(),
                     ));
                 }
                 let can_finish = group.count.is_none()

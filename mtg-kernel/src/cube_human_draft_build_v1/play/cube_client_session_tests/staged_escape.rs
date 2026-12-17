@@ -6,16 +6,19 @@ use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{self, PublicGraveyardCastRouteV1 as Route};
 use crate::state::{CastMethodV4, Target};
 
-fn start(actor: PlayerId, mut state: GameState) -> FastActorSessionV1 {
+pub(super) fn start(actor: PlayerId, mut state: GameState) -> FastActorSessionV1 {
     crate::flat_v9_history_v1::enable_v1(&mut state);
     client(actor, state)
 }
 
-fn reload(state: &GameState) -> GameState {
+pub(super) fn reload(state: &GameState) -> GameState {
     serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
 }
 
-fn live(state: &GameState, viewer: PlayerId) -> crate::policy_observation_v6::ObservationV6 {
+pub(super) fn live(
+    state: &GameState,
+    viewer: PlayerId,
+) -> crate::policy_observation_v6::ObservationV6 {
     rl::observe_policy_v6(state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1).unwrap()
 }
 
@@ -37,16 +40,17 @@ fn groups(
     groups
 }
 
-fn menu(game: &FastActorSessionV1) -> Vec<Action> {
+pub(super) fn menu(game: &FastActorSessionV1) -> Vec<Action> {
     projected_menu(game).0
 }
 
 fn projected_menu(game: &FastActorSessionV1) -> (Vec<Action>, Value) {
     let d = decision(game);
-    let _scope = crate::flat_policy_v6::v9_scope_v1();
-    let (raw, rows, _) = game
-        .human_current_decision_input_v4(d, d.acting_player)
-        .unwrap();
+    let (raw, rows, _) = {
+        let _scope = crate::flat_policy_v6::v9_scope_v1();
+        game.human_current_decision_input_v4(d, d.acting_player)
+            .unwrap()
+    };
     if let Some(pending) = &game.game_state().engine.pending_cast {
         let actor = pending.controller;
         let live = live(game.game_state(), actor);
@@ -59,10 +63,17 @@ fn projected_menu(game: &FastActorSessionV1) -> (Vec<Action>, Value) {
             live.extensions.pending_cast_object_cost
         );
     }
-    let projected = crate::human_bo3_v1::cube_state_for_test(&raw);
-    let human = serde_json::to_value(projected).unwrap();
+    let mut projector = HumanDecisionProjectorV1::new_v4(d.acting_player);
+    let prompt = projector.project_current(game, d).unwrap();
+    assert_eq!(prompt, projector.project_current(game, d).unwrap());
+    assert_eq!(prompt.actions.len(), rows.len());
+    assert!(prompt
+        .actions
+        .windows(2)
+        .all(|pair| pair[0].label < pair[1].label));
+    let human = serde_json::to_value(&prompt).unwrap();
     let staged = &raw.extensions.pending_staged_escape_v1;
-    let shown = &human["extensions"]["pending_staged_escape_v1"];
+    let shown = &human["state"]["extensions"]["pending_staged_escape_v1"];
     assert_eq!(shown.is_null(), staged.is_none());
     if let Some(record) = staged {
         assert!(raw.extensions.pending_cast_object_cost.is_none());
@@ -102,6 +113,101 @@ fn projected_menu(game: &FastActorSessionV1) -> (Vec<Action>, Value) {
                     assert!(pick["handle"].is_string());
                 }
             }
+        }
+    }
+    for (row, &engine_index) in prompt
+        .actions
+        .iter()
+        .zip(projector.engine_indexes_for_test())
+    {
+        let label = &row.label;
+        let action = &rows[engine_index as usize];
+        assert!(!label.is_empty());
+        if let Some(choice) = game
+            .game_state()
+            .engine
+            .pending_cast
+            .as_ref()
+            .and_then(|p| p.sphinx_lore_v1)
+            .filter(|c| c.selected.is_none())
+        {
+            use engine::sphinx_lore_cast_v1::{options_record, RouteV1 as R};
+            let choices = options_record(game.game_state(), choice.options_history_index).unwrap();
+            let Action::ChooseEffectOption { option_index, .. } = action else {
+                panic!()
+            };
+            let (route, cost) = match choices.routes[usize::from(*option_index)] {
+                R::Breach => ("Underworld Breach escape", "exile 3"),
+                R::Escape if shown.is_null() => ("Printed escape", "exile 5"),
+                R::Escape => ("Printed escape", "at least 4 card types"),
+                R::PrintedFlashback => ("Printed flashback", "{2}{R}"),
+                R::Normal => ("graveyard permission", "{0}"),
+                R::Snapcaster => ("Granted flashback", "{R}"),
+                R::Retrace => ("Retrace", "discard a land"),
+                _ => panic!(),
+            };
+            assert!(label.contains(route) && label.contains(cost), "{label}");
+        }
+        let Some(record) = staged else { continue };
+        let EscapeStageV1::Paying {
+            groups,
+            order_chosen,
+            ..
+        } = &record.stage
+        else {
+            continue;
+        };
+        if !order_chosen {
+            let Action::ChooseEffectOption { option_index, .. } = action else {
+                panic!()
+            };
+            let group = if *option_index == 0 {
+                "additional cost first"
+            } else {
+                "Breach exile first"
+            };
+            assert!(label.contains(group), "{label}");
+            continue;
+        }
+        let g = groups
+            .iter()
+            .find(|g| !g.finished && g.count.is_none_or(|n| g.selected.len() < usize::from(n)))
+            .unwrap();
+        if let Some(types) = g.covered_card_types {
+            assert!(
+                label.contains(&format!("{} card", g.selected.len()))
+                    && label.contains(&format!("{types} card type")),
+                "{label}"
+            );
+        } else if let Some(n) = g.count {
+            assert!(
+                label.contains(if g.escape {
+                    "Breach exile"
+                } else {
+                    "additional cost"
+                }),
+                "{label}"
+            );
+            assert!(
+                label.contains(&format!("{} of {n}", g.selected.len())),
+                "{label}"
+            );
+        } else {
+            assert!(label.contains("improvise"), "{label}");
+        }
+        match action {
+            Action::ChooseCostTarget { candidate, .. }
+            | Action::ChooseEffectTarget {
+                target: TargetRefV1::Object { object: candidate },
+                ..
+            } => {
+                let name = crate::card_def::CARD_DEFS[candidate.card_db_id as usize].name;
+                assert!(label.contains(&format!("{name} [")), "{label}");
+            }
+            Action::FinishEffectSelection { .. } => {
+                assert!(g.can_finish && label.starts_with("Finish"), "{label}")
+            }
+            other => panic!("{other:?}"),
         }
     }
     (rows, human)
@@ -163,8 +269,26 @@ fn point(game: &FastActorSessionV1) -> Point {
     }
 }
 
+fn submit(game: &mut FastActorSessionV1, index: usize) {
+    let d = decision(game);
+    let mut projector = HumanDecisionProjectorV1::new_v4(d.acting_player);
+    let prompt = projector.project_current(game, d).unwrap();
+    let displayed = projector
+        .engine_indexes_for_test()
+        .iter()
+        .position(|&i| i as usize == index)
+        .unwrap();
+    let request = HumanActionRequestV1 {
+        prompt_seq: prompt.prompt_seq,
+        action_index: prompt.actions[displayed].action_index,
+    };
+    let receipt = projector.submit(game, request).unwrap();
+    assert_eq!(receipt.action_index as usize, displayed);
+    assert_eq!(decision(game).step, d.step + 1);
+}
+
 // Submit each bound Cube row twice, once live and once after both restores.
-fn play(game: &mut FastActorSessionV1, matches: impl Fn(&Action) -> bool) {
+pub(super) fn play(game: &mut FastActorSessionV1, matches: impl Fn(&Action) -> bool) {
     let before = point(game);
     let index = before
         .rows
@@ -173,31 +297,31 @@ fn play(game: &mut FastActorSessionV1, matches: impl Fn(&Action) -> bool) {
         .unwrap_or_else(|| panic!("missing action in {:?}", before.rows));
     let snapshot = game.snapshot_v1();
     let saved = reload(game.game_state());
-    stand_in_pick(game, index);
+    submit(game, index);
     let after = point(game);
     game.restore_v1(&snapshot);
     assert_eq!(point(game), before);
     *game.kernel_search_state_mut_for_test_v1() = saved;
     assert_eq!(point(game), before);
-    stand_in_pick(game, index);
+    submit(game, index);
     assert_eq!(point(game), after);
 }
 
-fn cast(game: &mut FastActorSessionV1, spell: ObjectId) {
+pub(super) fn cast(game: &mut FastActorSessionV1, spell: ObjectId) {
     play(
         game,
         |a| matches!(a,Action::CastSpell{source,..} if source.arena_id==spell.0),
     );
 }
 
-fn option(game: &mut FastActorSessionV1, index: u16) {
+pub(super) fn option(game: &mut FastActorSessionV1, index: u16) {
     play(
         game,
         |a| matches!(a,Action::ChooseEffectOption{option_index,..} if *option_index==index),
     );
 }
 
-fn pick(game: &mut FastActorSessionV1, id: ObjectId) {
+pub(super) fn pick(game: &mut FastActorSessionV1, id: ObjectId) {
     play(game, |a| {
         matches!(a,Action::ChooseCostTarget{candidate,..} |
         Action::ChooseTarget{target:TargetRefV1::Object{object:candidate},..} |
@@ -205,15 +329,15 @@ fn pick(game: &mut FastActorSessionV1, id: ObjectId) {
     });
 }
 
-fn finish(game: &mut FastActorSessionV1) {
+pub(super) fn finish(game: &mut FastActorSessionV1) {
     play(game, |a| matches!(a, Action::FinishEffectSelection { .. }));
 }
 
-fn pass(game: &mut FastActorSessionV1) {
+pub(super) fn pass(game: &mut FastActorSessionV1) {
     play(game, |a| matches!(a, Action::Pass { .. }));
 }
 
-fn resolve(game: &mut FastActorSessionV1, spell: ObjectId, zone: Zone) {
+pub(super) fn resolve(game: &mut FastActorSessionV1, spell: ObjectId, zone: Zone) {
     assert!(game.game_state().engine.pending_cast.is_none());
     assert_eq!(game.game_state().stack.last().unwrap().source, spell);
     pass(game);
@@ -228,7 +352,7 @@ fn fuel(state: &mut GameState, actor: PlayerId, n: usize) -> Vec<ObjectId> {
 }
 
 fn goyf(actor: PlayerId, extra: usize) -> (GameState, ObjectId, Vec<ObjectId>) {
-    let mut state = ready_state_for(actor);
+    let mut state = cube_client_state_for(actor);
     state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 3;
     let spell = put(&mut state, actor, "Nethergoyf", Zone::Graveyard);
     let mut picks: Vec<_> = ["Island", "Mishra's Bauble", "Ponder", "Lightning Bolt"]
@@ -317,7 +441,7 @@ fn staged_escape_refuses_scoring_and_search_before_writing() {
 }
 
 fn breach(actor: PlayerId, name: &str, color: ManaColor, mana: u8) -> (GameState, ObjectId) {
-    let mut state = ready_state_for(actor);
+    let mut state = cube_client_state_for(actor);
     put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
     state.players[actor.index()].mana_pool[color.pool_index()] = mana;
     let spell = put(&mut state, actor, name, Zone::Graveyard);

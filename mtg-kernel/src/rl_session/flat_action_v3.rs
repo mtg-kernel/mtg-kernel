@@ -1237,8 +1237,8 @@ impl FastActorSessionV1 {
         };
         let observation =
             observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
-        if scoring && observation.extensions.pending_staged_escape_v1.is_some() {
-            return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
+        if scoring {
+            crate::rl_session::check_flat_scoring_v1(&observation)?;
         }
         Ok(observation)
     }

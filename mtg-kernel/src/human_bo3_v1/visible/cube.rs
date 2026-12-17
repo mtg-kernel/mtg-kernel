@@ -204,7 +204,89 @@ impl Renderer<'_> {
         crate::card_def::CARD_DEFS.get(usize::from(source.card_db_id))
     }
 
+    fn escape_payment(&self, action: &A) -> Option<String> {
+        let cost = self
+            .observation
+            .extensions
+            .pending_staged_escape_v1
+            .as_ref()?;
+        let v6::EscapeStageV1::Paying {
+            groups,
+            order_chosen,
+            ..
+        } = &cost.stage
+        else {
+            return None;
+        };
+        let name = self.card(&cost.source);
+        if !order_chosen {
+            let A::ChooseEffectOption { option_index, .. } = action else {
+                return None;
+            };
+            let order = answer(
+                *option_index == 0,
+                "additional cost first",
+                "Breach exile first",
+            );
+            return Some(format!("Pay {order} for {name}"));
+        }
+        let g = groups
+            .iter()
+            .find(|g| !g.finished && g.count.is_none_or(|n| g.selected.len() < usize::from(n)))?;
+        let n = g.selected.len();
+        let group = match (g.min_card_types, g.covered_card_types, g.count) {
+            (Some(min), Some(types), _) => {
+                let cards = if n == 1 { "card" } else { "cards" };
+                let kinds = if types == 1 {
+                    "card type"
+                } else {
+                    "card types"
+                };
+                if g.can_finish {
+                    format!("escape with {n} {cards}, {types} {kinds}")
+                } else {
+                    format!("escape with {n} {cards}, {types} {kinds}, need at least {min}")
+                }
+            }
+            (_, _, Some(total)) => {
+                let kind = if g.escape {
+                    "Breach exile"
+                } else {
+                    "additional cost"
+                };
+                format!("{kind}, {n} of {total} chosen")
+            }
+            _ => format!(
+                "improvise with {n} {} chosen",
+                if n == 1 { "artifact" } else { "artifacts" }
+            ),
+        };
+        let verb = match g.kind {
+            CostKind::DiscardCards => "Discard",
+            CostKind::ExileFromGraveyard if g.can_finish => "Exile another card",
+            CostKind::ExileFromGraveyard => "Exile",
+            CostKind::TapPermanents => "Tap",
+            CostKind::SacrificeLands
+            | CostKind::SacrificePermanents
+            | CostKind::SacrificeCreatures
+            | CostKind::SacrificeArtifacts => "Sacrifice",
+            _ => return None,
+        };
+        let pick = match action {
+            A::ChooseCostTarget { candidate, .. } => self.card(candidate),
+            A::ChooseEffectTarget { target, .. } => self.target(target),
+            A::FinishEffectSelection { .. } if g.can_finish => {
+                return Some(format!("Finish {group} for {name}"))
+            }
+            _ => return None,
+        };
+        Some(format!("{verb} {pick} for {name} ({group})"))
+    }
+
     fn label(&self, action: &A, index: usize) -> String {
+        if let Some(label) = self.escape_payment(action) {
+            return label;
+        }
         let actor = self.observation.acting_player;
         let context = &self.observation.projection.surface.engine_context;
         let card = |source: &Card| self.card(source);

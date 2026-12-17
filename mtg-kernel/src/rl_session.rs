@@ -1212,6 +1212,16 @@ pub enum FlatActionDecisionSliceErrorV1 {
     },
 }
 
+/// Scorers reject records without frozen columns. Raw menus remain usable.
+pub(crate) fn check_flat_scoring_v1(
+    view: &crate::policy_observation_v6::ObservationV6,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    if view.extensions.pending_staged_escape_v1.is_some() {
+        return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
+    }
+    Ok(())
+}
+
 /// Non-wire response for [`FastActorSessionV1`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastActorResponseV1 {

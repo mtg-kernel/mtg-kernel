@@ -8,7 +8,7 @@ use crate::state::CastMethodV4;
 const FUEL: [&str; 4] = ["Island", "Swamp", "Forest", "Mountain"];
 
 fn graveyard(actor: PlayerId, name: &str) -> (GameState, ObjectId, [ObjectId; 4]) {
-    let mut state = ready_state_for(actor);
+    let mut state = cube_client_state_for(actor);
     put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
     let spell = put(&mut state, actor, name, Zone::Graveyard);
     let fuel = FUEL.map(|land| put(&mut state, actor, land, Zone::Graveyard));
@@ -155,7 +155,6 @@ fn reload(state: &GameState) -> GameState {
 fn breach_uses_the_only_payable_omen_form() {
     let actor = PlayerId::P0;
     let (mut state, spell, fuel) = graveyard(actor, "Sagu Wildling");
-    rl::enable_public_shroud_v1(&mut state);
     put(&mut state, actor, "Forest", Zone::Library);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     engine::issue_and_step_for_test(&mut state, Answer::CastSpell(spell)).unwrap();
@@ -186,7 +185,7 @@ fn titans_keep_fixed_escape_bytes_with_and_without_breach() {
         ("Phlage, Titan of Fire's Fury", [ManaColor::R, ManaColor::W]),
     ] {
         for route in [None, Some(0), Some(1)] {
-            let mut state = ready_state_for(actor);
+            let mut state = cube_client_state_for(actor);
             if route.is_some() {
                 put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
             }
@@ -246,13 +245,13 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     actor,
                     Some(&fixed_cost(game.game_state(), spell, 3, &[])),
                 );
-                choose(&mut game, actor, "Target your opponent");
+                choose(&mut game, actor, "Target opponent");
             }
             for (i, land) in FUEL[..3].iter().enumerate() {
                 let cost = fixed_cost(game.game_state(), spell, 3, &fuel[..i]);
                 let before = check(&game, actor, Some(&cost));
-                let label = format!("Exile from your graveyard {land}");
-                let suffix = format!("({} choices remaining)", cost.remaining_count);
+                let label = format!("Exile {land}");
+                let suffix = format!("({} left to pick)", cost.remaining_count);
                 assert!(before.prompt["actions"]
                     .as_array()
                     .unwrap()
@@ -260,7 +259,7 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     .any(|a| {
                         let text = a["label"].as_str().unwrap();
                         text.starts_with(&label)
-                            && text.contains(&format!("to pay for {name}"))
+                            && text.contains(&format!("from your graveyard for {name}"))
                             && text.ends_with(&suffix)
                     }));
                 let snapshot = game.snapshot_v1();

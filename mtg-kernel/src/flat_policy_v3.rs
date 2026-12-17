@@ -183,11 +183,7 @@ pub(crate) fn checked_fixture_v3(
     ),
     FlatDecisionErrorV2,
 > {
-    if view.extensions.pending_staged_escape_v1.is_some() {
-        return Err(
-            crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape.into(),
-        );
-    }
+    crate::rl_session::check_flat_scoring_v1(view)?;
     crate::flat_policy_v2::encode_observation_owned_tables_for_fixture_v3(view)
 }
 

@@ -573,7 +573,9 @@ pub(super) fn sort_visible<T: Serialize>(values: &mut [T]) {
 pub(crate) fn cube_state_for_test(view: &v6::ObservationV6) -> HumanVisibleStateV1 {
     let mut handles = Handles::new(view).unwrap();
     let initial = project_state(view, &mut handles).unwrap();
-    handles.canonicalize(&initial).unwrap();
+    handles
+        .order_handles(&initial, BTreeMap::new(), &(), true)
+        .unwrap();
     project_state(view, &mut handles).unwrap()
 }
 
