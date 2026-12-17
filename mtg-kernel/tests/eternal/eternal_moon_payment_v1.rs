@@ -1797,6 +1797,156 @@ fn arena_excludes_its_own_tap_ignores_peacekeeper_and_skips_exactly_one_untap() 
     }
 }
 
+// Stop after untap, before a Saga can gain its next chapter ability.
+fn next_own_upkeep(state: &mut GameState, actor: PlayerId) {
+    pass_until(state, |s| {
+        s.active_player != actor && s.step == Step::Upkeep
+    });
+    pass_until(state, |s| {
+        s.active_player == actor && s.step == Step::Upkeep
+    });
+}
+
+#[test]
+fn tsabos_web_allows_arena_to_untap_after_its_one_exert_skip() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Tsabo's Web",
+            Zone::Battlefield,
+        );
+        let plain = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        let exerted = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        let bowl = put(&mut state, actor, "Dust Bowl", Zone::Battlefield);
+        act(&mut state, Action::ActivateManaAbility(plain));
+        act(&mut state, Action::ActivateAbility(exerted, 0));
+        act(&mut state, Action::ActivateManaAbility(bowl));
+        assert!(state.objects.get(plain).tapped);
+        assert!(!state.objects.get(plain).v4.skip_next_untap);
+        check_arena_mana(&state, actor, exerted, ManaColor::R, 2);
+        assert!(state.objects.get(bowl).tapped);
+
+        let mut loaded = reload_mana_game(&state);
+        for skipped in [true, false] {
+            for game in [&mut state, &mut loaded] {
+                next_own_upkeep(game, actor);
+                assert!(!game.objects.get(plain).tapped);
+                assert_eq!(game.objects.get(exerted).tapped, skipped);
+                assert!(!game.objects.get(exerted).v4.skip_next_untap);
+                assert!(game.objects.get(bowl).tapped);
+            }
+            assert_eq!(state.state_hash(), loaded.state_hash());
+        }
+    }
+}
+
+#[test]
+fn tsabos_web_sees_the_copy_ability_stage_keeps_until_it_loses_the_text() {
+    for actor in [P0, P1] {
+        for land in ["Island", "Arena of Glory"] {
+            let mut state = game(actor);
+            let web = put(
+                &mut state,
+                actor.opponent(),
+                "Tsabo's Web",
+                Zone::Battlefield,
+            );
+            let original = put(&mut state, actor, land, Zone::Battlefield);
+            let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+            pool(&mut state, actor, &[], 2);
+            act(&mut state, Action::ActivateAbility(stage, 0));
+            act(&mut state, Action::ChooseTarget(Target::Object(original)));
+            settled(&mut state);
+            let copied = state.objects.get(original).card_def;
+            assert_eq!(state.objects.get(stage).card_def, copied);
+            assert!(state.objects.get(stage).tapped);
+
+            // A land-type setter removes Stage's copy ability, even on
+            // a copy of an Island that already produces blue.
+            let mut stripped = reload_mana_game(&state);
+            cast_from_pool(
+                &mut stripped,
+                actor,
+                "Spreading Seas",
+                &[ManaColor::U],
+                1,
+                &[Target::Object(stage)],
+            );
+            assert!(stripped.objects.get(stage).tapped);
+            next_own_upkeep(&mut stripped, actor);
+            assert!(!stripped.objects.get(stage).tapped);
+            assert_eq!(tapped_for(&stripped, stage, ManaColor::U), Some(1));
+
+            // The tapped copy has its ability even with no mana to pay for it.
+            act(&mut state, Action::ActivateManaAbility(original));
+            let mut loaded = reload_mana_game(&state);
+            next_own_upkeep(&mut loaded, actor);
+            assert_eq!(loaded.players[actor.index()].mana_pool, [0; 6]);
+            assert!(!loaded.objects.get(original).tapped);
+            assert!(loaded.objects.get(stage).tapped);
+            assert!(!loaded.objects.get(stage).v4.skip_next_untap);
+
+            let destroy = put(&mut loaded, actor, "Disenchant", Zone::Hand);
+            pool(&mut loaded, actor, &[ManaColor::W], 1);
+            cast(&mut loaded, destroy, &[Target::Object(web)]);
+            settled(&mut loaded);
+            assert_eq!(loaded.objects.get(web).zone, Zone::Graveyard);
+            next_own_upkeep(&mut loaded, actor);
+            assert!(!loaded.objects.get(stage).tapped);
+            pool(&mut loaded, actor, &[], 2);
+            let Decision::CastSpellOrPass {
+                activatable_abilities,
+                ..
+            } = next(&mut loaded)
+            else {
+                panic!("expected priority");
+            };
+            let retained = CARD_DEFS[usize::from(copied)].activated_abilities.len();
+            assert!(activatable_abilities.contains(&(stage, u8::try_from(retained).unwrap())));
+        }
+    }
+}
+
+#[test]
+fn tsabos_web_waits_until_urzas_saga_gains_the_construct_ability() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        put(&mut state, actor, "Tsabo's Web", Zone::Battlefield);
+        let saga = put(&mut state, actor, "Urza's Saga", Zone::Hand);
+        act(&mut state, Action::PlayLand(saga));
+        settled(&mut state);
+        assert_eq!(state.objects.get(saga).counters.lore, 1);
+        act(&mut state, Action::ActivateManaAbility(saga));
+        assert!(state.objects.get(saga).tapped);
+        next_own_upkeep(&mut state, actor);
+        assert!(!state.objects.get(saga).tapped);
+
+        // The same two lore counters give opposite outcomes if Stifle
+        // counters the grant before it resolves.
+        pass_until(&mut state, |s| s.step == Step::Main1 && !s.stack.is_empty());
+        assert_eq!(state.stack.len(), 1);
+        let trigger = Target::StackItem(state.stack[0].v4.stack_item_id);
+        for countered in [false, true] {
+            let mut branch = reload_mana_game(&state);
+            if countered {
+                let stifle = put(&mut branch, actor, "Stifle", Zone::Hand);
+                pool(&mut branch, actor, &[ManaColor::U], 0);
+                cast(&mut branch, stifle, &[trigger]);
+            }
+            settled(&mut branch);
+            assert_eq!(branch.objects.get(saga).counters.lore, 2);
+            pool(&mut branch, actor, &[], 2);
+            assert_eq!(first_ability_offered(&mut branch, saga), !countered);
+            act(&mut branch, Action::ActivateManaAbility(saga));
+            assert!(branch.objects.get(saga).tapped);
+            next_own_upkeep(&mut branch, actor);
+            assert_eq!(branch.objects.get(saga).tapped, !countered);
+        }
+    }
+}
+
 #[test]
 fn naming_a_land_keeps_arenas_mana_ability_but_stops_wastelands_destruction() {
     for actor in [P0, P1] {
