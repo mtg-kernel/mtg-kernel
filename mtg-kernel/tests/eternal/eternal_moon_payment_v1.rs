@@ -1670,8 +1670,10 @@ fn contamination_prices_the_filter_before_reserving_black_and_each_trigger() {
                 [
                     CommittedEvent::Tap { object: land },
                     added(actor, ManaColor::B),
-                    added(actor, ManaColor::G),
-                    added(actor, ManaColor::G)
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![ManaColor::G; 2],
+                    },
                 ]
             );
             assert_eq!(
@@ -1813,6 +1815,61 @@ fn contamination_keeps_creature_sacrifices_explicit_and_out_of_automatic_payment
                 assert!(game.objects.get(land).tapped);
                 assert_eq!(game.objects.get(creature).zone, Zone::Battlefield);
                 assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 3, 0, 0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn contamination_counts_only_the_cubs_left_after_the_land_pays_its_cost() {
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Phyrexian Tower", ManaColor::B),
+            ("Lazotep Quarry", ManaColor::W),
+        ] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            let cub = put(&mut state, actor, "Badgermole Cub", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::G], 1);
+            cast(&mut state, cub, &[]);
+            settled_choosing_first(&mut state);
+            assert!(engine::object_has_type(
+                &state,
+                land,
+                mtg_kernel::card_def::CardType::Creature
+            ));
+            let other = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            let sacrifice =
+                |id| Action::ActivateReplacedManaAbilityV1(land, Printed(color), Some(id));
+            for remaining in [0, 1] {
+                let mut game = state.clone();
+                if remaining == 1 {
+                    put(&mut game, actor, "Badgermole Cub", Zone::Battlefield);
+                }
+                // Exactly enough room for the surviving Cubs. Keeping all
+                // of them would require one more green than the pool holds.
+                game.players[actor.index()].mana_pool = [0, 0, 0, 0, 255 - remaining, 0];
+                let taps = land_taps(&mut game, land);
+                assert!(taps.contains(&sacrifice(cub)));
+                for unavailable in [Action::ActivateManaAbility(land), sacrifice(other)] {
+                    assert!(!taps.contains(&unavailable));
+                    reject_tap(&game, unavailable);
+                }
+                let mut loaded = reload_mana_game(&game);
+                act(&mut loaded, sacrifice(cub));
+                assert_eq!(loaded.objects.get(cub).zone, Zone::Graveyard);
+                assert_eq!(loaded.objects.get(other).zone, Zone::Battlefield);
+                assert!(loaded.objects.get(land).tapped);
+                assert_eq!(
+                    loaded.players[actor.index()].mana_pool,
+                    [0, 0, 1, 0, 255, 0]
+                );
             }
         }
     }

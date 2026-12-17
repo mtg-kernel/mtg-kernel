@@ -98,11 +98,29 @@ impl Tap {
             .iter()
             .map(|p| p.battlefield.len())
             .sum::<usize>();
-        pool.iter().all(|&n| n + permanents <= cap)
-            || crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
-                .into_iter()
-                .zip(pool)
-                .all(|(extra, current)| current + extra <= cap)
+        if pool.iter().all(|&n| n + permanents <= cap) {
+            return true;
+        }
+        // Sacrifice precedes the tap observers. Only near the limit do
+        // we need their exact battlefield, e.g. a Cub sacrificed to the
+        // land it animated. Project membership without firing events.
+        let mut after_cost;
+        let observers =
+            if let (ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1, Some(victim)) =
+                (self.cost, target)
+            {
+                after_cost = state.clone();
+                for seat in &mut after_cost.players {
+                    seat.battlefield.retain(|&id| id != victim);
+                }
+                &after_cost
+            } else {
+                state
+            };
+        crate::eternal_pauper_e6b_v1::tap_bonus(observers, source, printed)
+            .into_iter()
+            .zip(pool)
+            .all(|(extra, current)| current + extra <= cap)
     }
 }
 
