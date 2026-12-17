@@ -221,11 +221,23 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
                     .event_history
                     .iter()
                     .any(crate::garruks_uprising_v1::is_history));
-                for sampler in [V4SearchSampleMode::LibraryChoiceV2, mode] {
+                // Both reject the entry journal before shuffling, but only
+                // FutureChanceV3 classifies a hidden reference separately.
+                for (sampler, refusal) in [
+                    (
+                        V4SearchSampleMode::LibraryChoiceV2,
+                        Error::HiddenStateContract,
+                    ),
+                    (
+                        V4SearchSampleMode::FutureChanceV3,
+                        Error::HiddenReferenceConflict,
+                    ),
+                ] {
                     assert_eq!(
                         live.kernel_search_redeterminized_clone_mode_v4(81, sampler)
                             .err(),
-                        Some(Error::HiddenReferenceConflict)
+                        Some(refusal),
+                        "{sampler:?} {actor:?} environment={environment}"
                     );
                     assert_eq!(live.state, initial);
                     assert_eq!(visible(&live), expected);
