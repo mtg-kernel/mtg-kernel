@@ -5,7 +5,8 @@ use crate::card_def::{self, CardDef, CardType};
 use crate::engine::{self, Action};
 use crate::human_bo3_v1::{HumanActionRequestV1, HumanDecisionProjectorV1 as Projector};
 use crate::ids::{ObjectId, PlayerId};
-use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::policy_observation_v6::tests::put;
+use crate::rl_session::human_opening_v1::cube_client_state_for;
 use crate::rl_session::{
     FastActorDecisionV1 as Decision, FastActorResponseV1 as Response, FastActorSessionV1 as Session,
 };
@@ -36,7 +37,7 @@ struct Trace<'a> {
 fn setup(t: &Trace<'_>, d: &CardDef) -> Result<(GameState, ObjectId), String> {
     let responding = matches!(t.setup, "spell" | "creature" | "ability");
     let combat = t.setup == "attack";
-    let mut s = ready_state_for(if responding { OTHER } else { HUMAN });
+    let mut s = cube_client_state_for(if responding { OTHER } else { HUMAN });
     for p in [HUMAN, OTHER] {
         s.players[p.index()].mana_pool = [5, 5, 5, 5, 5, 5];
         s.players[p.index()].life = 40;
@@ -428,10 +429,10 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
                 return roots;
             }
         }
-        if s.stack.is_empty()
-            && !(t.setup == "attack"
-                && matches!(s.step, Step::DeclareAttackers | Step::DeclareBlockers))
-        {
+        let combat = t.setup == "attack"
+            && (matches!(s.step, Step::DeclareAttackers | Step::DeclareBlockers)
+                || crate::combat_damage_v1::needs_normal_wave(s));
+        if s.stack.is_empty() && !combat {
             return vec![];
         }
         return vec![actions
@@ -472,7 +473,6 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
         A::ChooseEffectBoolean { value: true, .. }
         | A::ChooseKicker { pay: true, .. }
         | A::ChooseOptionalCostUse { use_cost: true, .. }
-        | A::ChooseBlockerInclusion { include: false, .. }
         | A::ChooseCastMode {
             mode: CastMode::Alternative,
             ..
@@ -488,6 +488,11 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
             selected_count: 1..,
             ..
         } => 0,
+        // Double block the 3/3 Ballista. It survives Ocelot Pride's
+        // first strike and must choose the normal wave's damage split.
+        A::ChooseBlockerInclusion { include, .. } if *include == (t.name == "Walking Ballista") => {
+            0
+        }
         A::FinishEffectSelection { .. } | A::FinishTargetSelection { .. } => 2,
         _ => 1,
     });
@@ -649,6 +654,7 @@ fn census() {
     for required in [
         "choose_attack_target",
         "choose_blocker_inclusion",
+        "choose_combat_damage_range",
         "choose_spell_mode",
         "choose_cost_target",
     ] {
