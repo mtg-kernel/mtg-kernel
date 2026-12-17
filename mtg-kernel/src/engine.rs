@@ -8977,6 +8977,9 @@ struct CeasedPrepareV1 {
     slots: usize,
     /// Whether one of them can be a player, whom no record names.
     takes_player: bool,
+    /// Whether the one target can be an ability instead (Spider-Sense), which
+    /// no record names either.
+    takes_ability: bool,
 }
 
 impl CeasedPrepareV1 {
@@ -8999,6 +9002,9 @@ impl CeasedPrepareV1 {
 /// - Only a change of targets is recorded, so no action repeats the one before
 ///   it. What changes the targets of a spell has targeted it before, and events
 ///   come between two changes. Nothing changes the targets of an ability.
+/// - A spell whose one target was an ability has no record of it. Its first
+///   action can then be a change, and an action that repeats the one before it
+///   takes two.
 /// - The Prepare copy can be chosen only while it is on the stack. Later it can
 ///   only stay a target where no other one is legal. So an action that names it
 ///   after its departure follows one that names it too, and has another target
@@ -9011,20 +9017,29 @@ fn targeting_fits_play_v1(
     actions: &[TargetingActionV1],
     prepared: CeasedPrepareV1,
 ) -> bool {
+    let Some(first) = actions.first() else {
+        return false;
+    };
+    let caused = |action: &TargetingActionV1, changes: usize| {
+        spell.is_some_and(|spell| times_targeted_v1(state, spell, action.at) >= changes)
+    };
     let in_place = spell.is_none_or(|spell| first_targets_in_place_v1(state, spell, actions));
+    let mut changes = usize::from(!in_place);
     let possible = actions.iter().all(|action| {
         action.names.len() <= prepared.slots
             && (action.at > prepared.cast_at || !prepared.named_by(action))
     });
-    in_place
-        && possible
-        && actions.windows(2).enumerate().all(|(changes, pair)| {
+    possible
+        && (in_place || (prepared.takes_ability && caused(first, changes)))
+        && actions.windows(2).all(|pair| {
             let (before, action) = (&pair[0], &pair[1]);
             let one_target = action.names.len() == 1 && !prepared.takes_player;
             let shows_every_target = one_target || action.names.len() == prepared.slots;
+            let repeats = shows_every_target && action.names == before.names;
+            changes += 1 + usize::from(repeats);
             let changed = before.end() < action.at
-                && !(shows_every_target && action.names == before.names)
-                && spell.is_some_and(|spell| times_targeted_v1(state, spell, action.at) > changes);
+                && (!repeats || prepared.takes_ability)
+                && caused(action, changes);
             let stayed = prepared.named_by(before) && !one_target;
             changed && (stayed || !prepared.named_late_by(action))
         })
@@ -9068,7 +9083,7 @@ fn inherits_ceased_prepare_target_v1(
         }
         let first = &actions[0];
         let last = actions.iter().rfind(|action| action.at < made_at);
-        let named_at_cast = !spell.is_copy && prepared.named_by(first);
+        let named_at_cast = first.at < parent_at && prepared.named_by(first);
         if !named_at_cast && !last.is_some_and(|action| prepared.named_by(action)) {
             return Ok(false);
         }
@@ -9184,22 +9199,31 @@ fn ceased_prepare_stack_target_v1(
     }
     if require_targeting_events && cfg!(feature = "standard-magezero-fixtures") {
         let slots = item.targets.len();
-        let player = item.controller;
+        let takes = |contract: StackTargetContractV4| {
+            item.v4.target_spec.is_some_and(|spec| {
+                (0..slots).any(|slot| {
+                    let target = contract.target();
+                    stack_target_contract_is_structurally_valid(state, spec, slot, target, contract)
+                })
+            })
+        };
         let prepared = CeasedPrepareV1 {
             incarnation: (object, live.zone_change_count),
             cast_at: receipt.spell_cast_history_index as usize,
             departed_at,
             slots,
-            takes_player: item.v4.target_spec.is_some_and(|spec| {
-                (0..slots).any(|slot| {
-                    stack_target_contract_is_structurally_valid(
-                        state,
-                        spec,
-                        slot,
-                        Target::Player(player),
-                        StackTargetContractV4::Player(player),
-                    )
-                })
+            takes_player: takes(StackTargetContractV4::Player(item.controller)),
+            // The copy's own item stands for an ability here. It left the
+            // stack, so only the filter decides.
+            takes_ability: takes(StackTargetContractV4::StackItem {
+                stack_item_id: receipt.stack_item_id,
+                source: object,
+                card_def: live.card_def,
+                owner: live.owner,
+                controller: live.controller,
+                source_zone: live.zone,
+                source_zone_change_count: live.zone_change_count,
+                kind: StackItemKind::TriggeredAbility,
             }),
         };
         check_ceased_prepare_targeting_v1(state, item, prepared)?;

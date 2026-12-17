@@ -87,13 +87,32 @@ fn cast(state: &mut GameState, player: PlayerId, card: ObjectId, targets: &[Targ
     }
 }
 
-/// `player` casts `card` at the spell `target`, after the active player passes
-/// if it is not their turn to act.
-fn cast_at(state: &mut GameState, player: PlayerId, card: ObjectId, target: ObjectId) {
+/// `player` casts `card` at `target`, after the active player passes if it is
+/// not their turn to act.
+fn aim(state: &mut GameState, player: PlayerId, card: ObjectId, target: Target) {
     if priority(state) != player {
         pass(state);
     }
-    cast(state, player, card, &[Target::Object(target)]);
+    cast(state, player, card, &[target]);
+}
+
+fn cast_at(state: &mut GameState, player: PlayerId, card: ObjectId, target: ObjectId) {
+    aim(state, player, card, Target::Object(target));
+}
+
+/// P1 turns `spell` to `target` with a Misdirection, the only card in their
+/// hand. Returns Misdirection.
+fn misdirect(state: &mut GameState, spell: ObjectId, target: Target) -> ObjectId {
+    let [redirect] = give(state, P1, ["Misdirection"], &[ManaColor::U; 2], 3);
+    cast_at(state, P1, redirect, spell);
+    let decision = pass_until_stack_resolves(state);
+    let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
+        panic!("expected Misdirection's new target: {decision:?}");
+    };
+    assert!(legal_targets.contains(&target));
+    assert_restores(state);
+    issue_and_step_for_test(state, Action::ChooseEffectTarget(target)).unwrap();
+    redirect
 }
 
 /// A game in which `caster` cast the Ancestral Recall their Emeritus of
@@ -1298,23 +1317,13 @@ fn a_confluence_aimed_twice_at_a_ceased_prepared_recall_names_it_once() {
 #[test]
 fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() {
     let (mut state, recall) = prepared_recall_on_the_stack(P0);
-    let blue = ManaColor::U;
-    let colors = [ManaColor::R, blue, blue, blue, blue];
-    let cards = ["Lightning Bolt", "Counterspell", "Misdirection"];
-    let [bolt, lower, redirect] = give(&mut state, P1, cards, &colors, 3);
+    let colors = [ManaColor::R, ManaColor::U, ManaColor::U];
+    let cards = ["Lightning Bolt", "Counterspell"];
+    let [bolt, lower] = give(&mut state, P1, cards, &colors, 0);
     cast(&mut state, P1, bolt, &[Target::Player(P0)]);
     cast_at(&mut state, P1, lower, bolt);
-    cast_at(&mut state, P1, redirect, lower);
-    let decision = pass_until_stack_resolves(&mut state);
-    let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
-        panic!("expected Misdirection's new target: {decision:?}");
-    };
-    assert!(legal_targets.contains(&Target::Object(recall)));
-    assert_restores(&state);
-    let action = Action::ChooseEffectTarget(Target::Object(recall));
-    issue_and_step_for_test(&mut state, action).unwrap();
-    // Only now, since Misdirection could have exiled it as its cost.
-    let [upper] = give(&mut state, P1, ["Counterspell"], &[blue; 2], 0);
+    let redirect = misdirect(&mut state, lower, Target::Object(recall));
+    let [upper] = give(&mut state, P1, ["Counterspell"], &[ManaColor::U; 2], 0);
     cast_at(&mut state, P1, upper, recall);
     resolve_top(&mut state);
 
@@ -1355,6 +1364,105 @@ fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() 
     }
     assert!(state.stack.is_empty());
     assert_eq!(state.players[0].life, life - 3);
+}
+
+/// Spider-Sense can target a triggered ability, which no record names. P1 turns
+/// it from Aang's trigger to Recall, so it names Recall for the first time after
+/// its cast, or for the second time in a row if it was cast at Recall.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn a_spider_sense_turned_from_a_trigger_names_a_ceased_prepared_recall() {
+    for cast_at_recall in [false, true] {
+        let (mut state, recall) = prepared_recall_on_the_stack(P0);
+        let &[emeritus] = state.players[0].battlefield.as_slice() else {
+            panic!("only Emeritus of Ideation is on the battlefield");
+        };
+        let colors = [ManaColor::W, ManaColor::U];
+        let [aang] = give(&mut state, P1, ["Aang, Swift Savior"], &colors, 1);
+        cast(&mut state, P1, aang, &[]);
+        let _ = pass_until_stack_resolves(&mut state);
+        let action = Action::ChooseTarget(Target::Object(emeritus));
+        issue_and_step_for_test(&mut state, action).unwrap();
+        assert_eq!(priority(&mut state), P0);
+        let trigger = state.stack.last().unwrap().v4.stack_item_id;
+
+        let [ability, spell] = [Target::StackItem(trigger), Target::Object(recall)];
+        let [sense] = give(&mut state, P1, ["Spider-Sense"], &[ManaColor::U], 1);
+        if cast_at_recall {
+            aim(&mut state, P1, sense, spell);
+            misdirect(&mut state, sense, ability);
+        } else {
+            aim(&mut state, P1, sense, ability);
+        }
+        misdirect(&mut state, sense, spell);
+        let [counter] = give(&mut state, P1, ["Counterspell"], &[ManaColor::U; 2], 0);
+        cast_at(&mut state, P1, counter, recall);
+        resolve_top(&mut state);
+
+        let departed_at = departure(&state, recall);
+        let [below, row] = state.stack.as_slice() else {
+            panic!("expected the trigger and Spider-Sense: {:?}", state.stack);
+        };
+        assert_eq!((below.v4.stack_item_id, row.source), (trigger, sense));
+        assert_eq!(row.targets, [spell]);
+        assert_eq!(check(row, &state), Ok(()));
+        assert_eq!(stack_target_legalities(row, &state), Ok(vec![false]));
+        let made_at = current_spell_cast_marker(&state, sense).unwrap() - 1;
+        let records = named(&state, row.v4.stack_item_id, recall);
+        let &last = records.last().unwrap();
+        assert!(made_at < last && last < departed_at);
+        // Spider-Sense can also have been cast at Recall and never turned, or
+        // turned to it only once.
+        let others = if cast_at_recall {
+            assert_eq!(records.len(), 2);
+            assert!(records[0] < made_at);
+            vec![(records[0], None, true), (last, None, true)]
+        } else {
+            assert_eq!(records.len(), 1);
+            vec![(last, Some(made_at), true)]
+        };
+        assert_eq!(altered_saves_that_load(&state, recall), others);
+        // The last change needs the last Misdirection before it.
+        let turned = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::Targeted])
+            .filter(|(_, event)| {
+                matches!(event, CommittedEvent::Targeted { target, .. } if *target == sense)
+            })
+            .map(|(at, _)| at)
+            .last();
+        let (_, early) = restore_altered(&state, last, turned, true);
+        assert_eq!(early, Err((sense, LIFETIME.into())));
+
+        resolve_top(&mut state);
+        assert!(state.players[1].graveyard.contains(&sense));
+        assert_eq!(state.stack.len(), 1);
+        resolve_top(&mut state);
+        assert!(state.stack.is_empty());
+        assert!(state.exile.contains(&emeritus));
+    }
+}
+
+/// Besides a player or an ability, every target of a spell that can target a
+/// spell is recorded. The rule for a ceased Prepare target counts on that.
+#[test]
+fn spells_that_target_spells_have_no_target_in_another_zone() {
+    let mut filters = 0;
+    for def in &crate::card_def::CARD_DEFS {
+        for spec in printing_target_specs_v1(def) {
+            let TargetSpec::StandardV1(filter) = spec else {
+                continue;
+            };
+            let takes = |zone| crate::standard_cards_v1::target_zone_allows(filter, zone);
+            if takes(Zone::Stack) {
+                filters += 1;
+                let unrecorded = [Zone::Graveyard, Zone::Exile, Zone::Hand, Zone::Library];
+                assert!(!unrecorded.into_iter().any(takes), "{}: {spec:?}", def.name);
+            }
+        }
+    }
+    assert!(filters > 0);
 }
 
 /// An ability's target is held to the same records as a spell's.
