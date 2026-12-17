@@ -53,6 +53,15 @@ fn herald_x_runs_bound_the_search_and_distinguish_a_missing_value_from_full_rang
     assert!(full.full_range());
     assert_eq!(full.values().nth(65535), Some(u16::MAX));
     for wide in [false, true] {
+        // Two fixed pips, five mana and three generic reductions at mana
+        // value seven. The same indices must work in both search domains.
+        let maximum = if wide { u16::MAX } else { 255 };
+        let sparse = payable_cast_x_runs(0, maximum, wide, Some(5), |x| {
+            let cost = u32::from(x) + 2 - if x >= 5 { 3 } else { 0 };
+            cost <= 5
+        })
+        .unwrap();
+        assert_eq!(sparse.values().collect::<Vec<_>>(), [0, 1, 2, 3, 5, 6]);
         let upper = payable_cast_x_runs(2, 10, wide, Some(5), |x| (5..=6).contains(&x)).unwrap();
         assert_eq!(upper.values().collect::<Vec<_>>(), [5, 6]);
         let lower = payable_cast_x_runs(2, 4, wide, Some(5), |x| x <= 3).unwrap();

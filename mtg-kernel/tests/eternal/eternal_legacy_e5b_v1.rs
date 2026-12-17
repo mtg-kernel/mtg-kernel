@@ -2360,29 +2360,30 @@ fn herald_can_make_only_the_discounted_x_payable_after_a_tax() {
 }
 
 #[test]
-fn herald_wide_x_uses_the_spells_color_and_preserves_both_payable_ranges() {
+fn herald_prices_debt_by_its_color_and_preserves_both_payable_ranges() {
     for caster in [P0, P1] {
         for lattice in [false, true] {
             let mut state = herald_game(caster, 3);
             if lattice {
                 put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
             }
-            let spell = put(&mut state, caster, "Exsanguinate", Zone::Hand);
-            pool(&mut state, caster, &[ManaColor::B; 2], 3);
+            let spell = put(&mut state, caster, "Debt to the Deathless", Zone::Hand);
+            pool(
+                &mut state,
+                caster,
+                &[ManaColor::W, ManaColor::W, ManaColor::B, ManaColor::B],
+                1,
+            );
             cast(&mut state, spell, &[]);
-            // X=4 costs six. Colorless X=5 and X=6 cost four and five.
-            let values: &[u16] = if lattice {
-                &[0, 1, 2, 3, 5, 6]
-            } else {
-                &[0, 1, 2, 3]
-            };
+            // X=2 costs six. Colorless X=3 and X=4 cost four and five.
+            let values: &[u16] = if lattice { &[0, 1, 3, 4] } else { &[0, 1] };
             check_x_menu(&mut state, caster, spell, values.len());
             for (index, &x) in values.iter().enumerate() {
                 let mut game = restored(&state);
                 act(&mut game, Action::ChooseEffectOption(index as u16));
-                check_stack_x(&mut game, spell, x, 2 + x);
+                check_stack_x(&mut game, spell, x, 4 + x);
                 assert_eq!(engine::object_color_mask(&game, spell) == 0, lattice);
-                let spent = 2 + x - if lattice && x >= 5 { 3 } else { 0 };
+                let spent = 4 + x - if lattice && x >= 3 { 3 } else { 0 };
                 assert_eq!(
                     game.players[caster.index()]
                         .mana_pool
@@ -2392,12 +2393,55 @@ fn herald_wide_x_uses_the_spells_color_and_preserves_both_payable_ranges() {
                     (5 - spent) as u8
                 );
                 settled(&mut game);
-                assert_eq!(game.players[caster.index()].life, 20 + i32::from(x));
-                assert_eq!(
-                    game.players[caster.opponent().index()].life,
-                    20 - i32::from(x)
-                );
+                let drain = 2 * i32::from(x);
+                assert_eq!(game.players[caster.index()].life, 20 + drain);
+                assert_eq!(game.players[caster.opponent().index()].life, 20 - drain);
             }
+        }
+    }
+}
+
+// March is the wide-X spell registered alongside Herald in the Popular build.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn herald_preserves_the_gap_and_wide_announcements_for_march() {
+    for caster in [P0, P1] {
+        for (generic, options, index, x, left) in
+            [(4, 7, 5, 6, 1), (4, 7, 6, 7, 0), (253, 257, 256, 256, 0)]
+        {
+            let mut state = herald_game(caster, 3);
+            put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+            let petal = put(
+                &mut state,
+                caster.opponent(),
+                "Lotus Petal",
+                Zone::Battlefield,
+            );
+            let spell = put(
+                &mut state,
+                caster,
+                "March of Otherworldly Light",
+                Zone::Hand,
+            );
+            pool(&mut state, caster, &[ManaColor::W], generic);
+            cast(&mut state, spell, &[Target::Object(petal)]);
+            // With five mana X=5 fails, then X=6 and X=7 fit again.
+            // With 254 mana the range is continuous and reaches X=256.
+            check_x_menu(&mut state, caster, spell, options);
+            let mut replay = restored(&state);
+            act(&mut replay, Action::ChooseEffectOption(index));
+            let mut game = restored(&replay);
+            check_stack_x(&mut game, spell, x, x + 1);
+            assert_eq!(
+                game.players[caster.index()]
+                    .mana_pool
+                    .iter()
+                    .copied()
+                    .sum::<u8>(),
+                left
+            );
+            settled(&mut game);
+            assert_eq!(zone(&game, petal), Zone::Exile);
         }
     }
 }
