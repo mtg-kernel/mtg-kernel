@@ -8872,6 +8872,26 @@ fn targeting_actions_v1(state: &GameState, id: StackItemId) -> Vec<TargetingActi
     actions
 }
 
+/// Whether the cast spell `id` has its first targets on record where a cast
+/// writes them: right before its receipt at `published_at`, with at most the
+/// crime they commit in between.
+fn cast_recorded_targets_v1(
+    state: &GameState,
+    id: StackItemId,
+    actions: &[TargetingActionV1],
+    published_at: usize,
+) -> bool {
+    actions.first().is_some_and(|first| {
+        let end = first.at + first.names.len();
+        let crime = matches!(
+            state.engine.event_history.get(end),
+            Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. })
+                if *targeting_stack_item == id
+        );
+        end + usize::from(crime) == published_at
+    })
+}
+
 /// A Prepare copy that left the stack: the incarnation that targeting
 /// records name, and where the history has its cast and its departure.
 #[derive(Clone, Copy)]
@@ -8923,7 +8943,9 @@ fn inherits_ceased_prepare_target_v1(
             .filter(|action| prepared.named_by(action))
             .map(|action| action.at);
         if parent_at < prepared.departed_at {
-            return Ok(named.any(|at| prepared.on_stack_at(at)));
+            let recorded =
+                parent_origin.is_some() || cast_recorded_targets_v1(state, id, &actions, parent_at);
+            return Ok(recorded && named.any(|at| prepared.on_stack_at(at)));
         }
         // This copy was made after the departure too, so it has the target
         // the same way.
@@ -8942,6 +8964,9 @@ fn inherits_ceased_prepare_target_v1(
 /// - The Prepare copy can be chosen only while it is on the stack, and it
 ///   stays a target until another one is chosen in its place. So every action
 ///   from the one that chose it on names it.
+/// - A cast records its first targets as part of itself
+///   ([`cast_recorded_targets_v1`]). Nothing on record says when an ability
+///   was put on the stack.
 /// - A spell copy made after the departure has the target from the spell it
 ///   copies ([`inherits_ceased_prepare_target_v1`]). Its first action names it.
 /// - Only a change of targets is recorded, so no action repeats the one before
@@ -8997,6 +9022,12 @@ fn check_ceased_prepare_targeting_v1(
     let chosen = prepared.on_stack_at(chosen_at)
         || (first == 0 && !waits && inherited_at.is_some_and(|made_at| made_at < chosen_at));
 
+    let was_cast = item.kind == StackItemKind::Spell && !item.is_copy;
+    let recorded = !was_cast
+        || current_spell_cast_marker(state, item.source)
+            .and_then(|cast_at| cast_at.checked_sub(1))
+            .is_some_and(|at| cast_recorded_targets_v1(state, id, &actions, at));
+
     let slots = item.targets.len();
     let in_order = actions.iter().all(|action| {
         action.names.len() <= slots && (action.at > prepared.cast_at || !prepared.named_by(action))
@@ -9020,7 +9051,7 @@ fn check_ceased_prepare_targeting_v1(
         (shows_every_target && action.names == before.names)
             || (one_target && prepared.named_by(action) && action.at > prepared.departed_at)
     });
-    if !chosen || !in_order || unchanged {
+    if !chosen || !recorded || !in_order || unchanged {
         return Err("ceased Prepare target was not chosen during its stack lifetime".into());
     }
     Ok(())

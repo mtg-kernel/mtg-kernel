@@ -456,6 +456,17 @@ fn a_ceased_prepared_recall_target_needs_its_announcement_during_its_lifetime() 
     assert_eq!(named(&early, lower_id, recall), [recall_cast - 1]);
     assert_eq!(check(&early), refused(LIFETIME));
 
+    // While Recall was on the stack, but after the Counterspell was cast.
+    let lower_cast = current_spell_cast_marker(&state, lower).unwrap();
+    let mut apart = without_event(
+        &with_event_again(&state, targeted_at, lower_cast + 1),
+        targeted_at,
+    );
+    shift_cast_receipts(&mut apart, &[lower], -1);
+    assert_eq!(named(&apart, lower_id, recall), [lower_cast]);
+    assert_eq!(check(&apart), refused(LIFETIME));
+    assert_eq!(restore(&apart), Err((lower, LIFETIME.into())));
+
     for (wrong_generation, wrong_item) in [
         (generation - 1, lower_id),
         (generation + 1, lower_id),
@@ -589,6 +600,17 @@ fn a_chandra_copy_keeps_a_ceased_prepared_recall_target_and_both_resolve() {
     );
     shift_cast_receipts(&mut early, &[lower, upper], 1);
     assert_eq!(check(&copy, &early), refused(LIFETIME));
+
+    // It named Recall as it was cast.
+    let chosen_at = named(&state, original.v4.stack_item_id, recall)[0];
+    let mut apart = without_event(
+        &with_event_again(&state, chosen_at, lower_cast + 1),
+        chosen_at,
+    );
+    shift_cast_receipts(&mut apart, &[lower], -1);
+    for row in [&original, &copy] {
+        assert_eq!(check(row, &apart), refused(LIFETIME));
+    }
 
     let hand = state.players[0].hand.len();
     for _ in 0..2 {
@@ -1009,11 +1031,16 @@ fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() 
     };
     assert!(before < after && after < departed_at);
 
-    // Without its second record, the Counterspell is still aimed at the Bolt.
+    // Without its second record, the Counterspell is still aimed at the Bolt,
+    // and without its first it was cast with no target.
     let mut unnamed = without_event(&state, after);
     shift_cast_receipts(&mut unnamed, &[upper], -1);
     assert_eq!(check(row, &unnamed), refused(LACKING));
     assert_eq!(restore(&unnamed), Err((lower, LACKING.into())));
+    let mut untargeted = without_event(&state, before);
+    shift_cast_receipts(&mut untargeted, &[lower, redirect, upper], -1);
+    assert_eq!(check(row, &untargeted), refused(LIFETIME));
+    assert_eq!(restore(&untargeted), Err((lower, LIFETIME.into())));
     let mut late = without_event(&with_event_again(&state, after, departed_at + 1), after);
     shift_cast_receipts(&mut late, &[upper], -1);
     assert_eq!(check(row, &late), refused(LIFETIME));
