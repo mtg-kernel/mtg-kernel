@@ -475,6 +475,72 @@ fn cast_to_choice(mut state: crate::state::GameState, name: &str) -> Session {
     panic!("no choice after casting {name}")
 }
 
+fn check_thoughtseize_hand(include_land: bool) {
+    use crate::engine::{issue_and_step_for_test as act, Action};
+    use crate::rl_session::human_opening_v1::cube_client_state_for;
+    use crate::state::Target;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let other = actor.opponent();
+        let mut baseline = None;
+        for reverse in [false, true] {
+            let mut state = cube_client_state_for(actor);
+            state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+            let spell = put(&mut state, actor, "Thoughtseize", Zone::Hand);
+            let choices = ["Lightning Bolt", "Ponder"]
+                .map(|name| (name, put(&mut state, other, name, Zone::Hand)));
+            let land = include_land.then(|| put(&mut state, other, "Island", Zone::Hand));
+            if reverse {
+                state.players[other.index()].hand.reverse();
+            }
+            for action in [
+                Action::CastSpell(spell),
+                Action::ChooseTarget(Target::Player(other)),
+                Action::Pass,
+                Action::Pass,
+            ] {
+                act(&mut state, action).unwrap();
+            }
+            let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+            let menu = prompt(&session);
+            let bytes = serde_json::to_vec(&menu).unwrap();
+            assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
+            let known = &menu.state.known_hand_cards[other.index()];
+            assert_eq!(known.len(), choices.len() + usize::from(include_land));
+            assert_eq!(menu.actions.len(), choices.len());
+            assert!(menu.actions.iter().all(|a| !a.label.contains(" [choice ")));
+            if include_land {
+                assert!(known.iter().any(|c| c.stable.name == "Island"));
+                assert!(menu.actions.iter().all(|a| !a.label.contains("Island")));
+            }
+            for (name, id) in choices {
+                let card = known.iter().find(|c| c.stable.name == name).unwrap();
+                let prefix = format!("Select {name} [{}] for Thoughtseize [", card.stable.handle);
+                let row = menu
+                    .actions
+                    .iter()
+                    .find(|a| a.label.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix} in {:?}", menu.actions));
+                let selected = choose(&session, &row.label);
+                let objects = &selected.game_state().objects;
+                assert_eq!(objects.get(id).zone, Zone::Graveyard);
+                if let Some(land) = land {
+                    assert_eq!(objects.get(land).zone, Zone::Hand);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cube_thoughtseize_names_both_choices_independent_of_hand_order() {
+    check_thoughtseize_hand(false);
+}
+
+#[test]
+fn cube_thoughtseize_shows_the_revealed_land_without_offering_it() {
+    check_thoughtseize_hand(true);
+}
+
 #[test]
 fn cube_payments_follow_the_actual_card_after_hand_reordering() {
     for (name, cards, verb, kind) in [

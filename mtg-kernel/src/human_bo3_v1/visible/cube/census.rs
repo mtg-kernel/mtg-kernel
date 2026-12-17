@@ -18,7 +18,7 @@ const HUMAN: PlayerId = PlayerId::P0;
 const OTHER: PlayerId = PlayerId::P1;
 const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
-const MAX_SUFFIX_PROMPTS: usize = 11;
+const MAX_SUFFIX_PROMPTS: usize = 0;
 const MAX_NUMBER_ONLY_ROWS: usize = 405;
 const MAX_CLIPPED: usize = 30;
 const LIST: &str = include_str!(concat!(
@@ -286,7 +286,7 @@ fn probes(name: &str, d: &CardDef) -> Vec<(Zone, &'static str)> {
 struct Log {
     prompts: usize,
     // Clipped counts paths stopped at the depth limit and forks skipped at the branch limit.
-    clipped: usize,
+    clipped: BTreeMap<String, usize>,
     // Pruned counts choices skipped by the width limit for a prompt.
     pruned: usize,
     kinds: BTreeSet<String>,
@@ -544,13 +544,13 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
     log.kinds.extend(actions.iter().map(kind));
     measure(log, t, &b.session, d, &prompt);
     if t.path.len() >= DEPTH {
-        log.clipped += 1;
+        *log.clipped.entry(t.name.to_owned()).or_default() += 1;
         return;
     }
     for (fork, index) in choices(&b, &actions, search, log).into_iter().enumerate() {
         if fork != 0 {
             if search.branches >= BRANCHES {
-                log.clipped += 1;
+                *log.clipped.entry(t.name.to_owned()).or_default() += 1;
                 continue;
             }
             search.branches += 1;
@@ -636,11 +636,12 @@ fn census() {
             failures.push(format!("{context} {message}"));
         }
     }
+    let clipped = log.clipped.values().sum::<usize>();
     let collisions = log.collisions.values().sum::<usize>();
     let numbers = log.numbers.values().sum::<usize>();
     println!(
         "Cube prompts {} clipped {} pruned {} kinds {:?}",
-        log.prompts, log.clipped, log.pruned, log.kinds
+        log.prompts, clipped, log.pruned, log.kinds
     );
     println!("Cube suffix prompts {collisions} {:?}", log.collisions);
     println!("Cube number-only rows {numbers} {:?}", log.numbers);
@@ -665,21 +666,26 @@ fn census() {
             failures.push(format!("Missing action kind {required}"));
         }
     }
-    if log.clipped > MAX_CLIPPED {
-        failures.push(format!(
-            "{} clipped paths exceed {MAX_CLIPPED}",
-            log.clipped
-        ));
-    }
-    if collisions > MAX_SUFFIX_PROMPTS {
-        failures.push(format!(
-            "{collisions} suffix prompts exceed {MAX_SUFFIX_PROMPTS}"
-        ));
-    }
-    if numbers > MAX_NUMBER_ONLY_ROWS {
-        failures.push(format!(
-            "{numbers} number-only rows exceed {MAX_NUMBER_ONLY_ROWS}"
-        ));
+    for (kind, total, limit, counts) in [
+        ("clipped paths", clipped, MAX_CLIPPED, &log.clipped),
+        (
+            "suffix prompts",
+            collisions,
+            MAX_SUFFIX_PROMPTS,
+            &log.collisions,
+        ),
+        (
+            "number-only rows",
+            numbers,
+            MAX_NUMBER_ONLY_ROWS,
+            &log.numbers,
+        ),
+    ] {
+        if total > limit {
+            failures.push(format!(
+                "Too many {kind} ({total}, limit {limit}). Counts by card {counts:?}"
+            ));
+        }
     }
     assert!(
         failures.is_empty(),

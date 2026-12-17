@@ -80,7 +80,11 @@ impl Renderer<'_> {
     fn visible(&self, card: &Card) -> bool {
         let obs = self.observation;
         match card.zone {
-            Zone::Hand => obs.own_hand.iter().any(|c| c.stable == *card),
+            Zone::Hand => obs
+                .own_hand
+                .iter()
+                .chain(obs.known_hand_cards.iter().flatten())
+                .any(|c| c.stable == *card),
             Zone::Library => false,
             _ => self.handles.get(card).is_ok(),
         }

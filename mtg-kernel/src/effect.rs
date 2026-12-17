@@ -5121,12 +5121,23 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                 }
                 EffectOptionChoicePurpose::PayGenericDrawV1 {
                     maximum,
+                    canonical_path,
                     expected_remaining_frames,
-                    ..
                 } => {
-                    let amount = crate::engine::x_choices::draw_amounts(maximum)
-                        .nth(index)
-                        .ok_or("optional payment answer changed")?;
+                    let Some(amount) = crate::engine::x_choices::draw_amounts(maximum).nth(index)
+                    else {
+                        continuation.choice = Some(PendingEffectChoice::ChooseOption {
+                            player,
+                            path,
+                            options,
+                            purpose: EffectOptionChoicePurpose::PayGenericDrawV1 {
+                                maximum,
+                                canonical_path,
+                                expected_remaining_frames,
+                            },
+                        });
+                        return Err("optional payment answer changed".into());
+                    };
                     continuation.frames.push(EffectFrame::PayGenericDrawV1 {
                         amount,
                         path,
