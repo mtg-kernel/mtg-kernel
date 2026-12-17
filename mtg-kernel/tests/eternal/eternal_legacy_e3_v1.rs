@@ -988,6 +988,160 @@ fn a_cavern_turned_into_a_mountain_pays_red_without_protecting_the_giant() {
 }
 
 #[test]
+fn forest_and_swamp_taps_pay_for_noncreatures_beside_restricted_mana_both_seats() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            let mut state = first_main(caster);
+            put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+            let veil = put(&mut state, caster, "Veil of Summer", Zone::Hand);
+            let ritual = put(&mut state, caster, "Dark Ritual", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Faerie);
+            let forest = put(
+                &mut state,
+                caster.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            let swamp = put(
+                &mut state,
+                caster.opponent(),
+                "Urborg, Tomb of Yawgmoth",
+                Zone::Battlefield,
+            );
+            let mut ordinary = state.clone();
+            act(
+                &mut ordinary,
+                Action::ActivateManaAbilityChoice(land, ManaColor::C),
+            );
+            assert_eq!(mana(&ordinary, caster, ManaColor::C), 1);
+            assert!(!castable(&mut ordinary, veil) && !castable(&mut ordinary, ritual));
+            for (color, spell, grant, other) in [
+                (ManaColor::G, veil, forest, ritual),
+                (ManaColor::B, ritual, swamp, veil),
+            ] {
+                let start = state.engine.event_history.len();
+                let mut direct = state.clone();
+                cast(&mut direct, spell, &[]);
+                priority(&mut direct);
+                assert_eq!(tap_color(&direct, start, land), color);
+                assert_eq!(direct.objects.get(spell).zone, Zone::Stack);
+                let mut free = state.clone();
+                let tap = Action::ActivateLandTypeManaV1(land, color);
+                act(&mut free, tap.clone());
+                assert_eq!(mana(&free, caster, color), 1);
+                assert!(free.players[caster.index()].restricted_mana_pool.is_empty());
+                cast(&mut free, spell, &[]);
+                priority(&mut free);
+                assert_eq!(mana(&free, caster, color), 0);
+
+                let mut restricted = state.clone();
+                act(
+                    &mut restricted,
+                    Action::ActivateManaAbilityChoice(land, color),
+                );
+                assert_eq!(mana(&restricted, caster, color), 0);
+                assert_eq!(
+                    restricted.players[caster.index()]
+                        .restricted_mana_pool
+                        .0
+                        .len(),
+                    1
+                );
+                assert!(!castable(&mut restricted, spell));
+
+                let mut removed = state.clone();
+                event::propose_and_commit(
+                    &mut removed,
+                    ProposedEvent::zone_change(grant, Zone::Graveyard),
+                );
+                assert!(!castable(&mut removed, spell));
+                assert!(castable(&mut removed, other));
+                assert!(engine::step(&mut removed, tap).is_err());
+                assert!(!removed.objects.get(land).tapped);
+            }
+        }
+    }
+}
+
+#[test]
+fn compass_island_and_named_mana_remain_distinct_through_reload_and_counterspell() {
+    for caster in [P0, P1] {
+        for (name, protected) in [
+            ("Cavern of Souls", Zone::Battlefield),
+            ("Secluded Courtyard", Zone::Graveyard),
+        ] {
+            let mut state = first_main(caster);
+            let faerie = put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+            let bird = put(&mut state, caster, "Harrier Strix", Zone::Hand);
+            let ponder = put(&mut state, caster, "Ponder", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Faerie);
+            let compass = put(&mut state, caster, "Navigator's Compass", Zone::Battlefield);
+            activate(&mut state, compass, 0, &[Target::Object(land)]);
+            assert!(
+                matches!(settle(&mut state), Some(Decision::ChooseEffectOption {source, ..}) if source == compass)
+            );
+            act(&mut state, Action::ChooseEffectOption(1)); // Island
+            settled(&mut state);
+            let mut direct = state.clone();
+            cast(&mut direct, ponder, &[]);
+            priority(&mut direct);
+            assert!(direct.objects.get(land).tapped);
+            for (creature, destination) in [(bird, Zone::Graveyard), (faerie, protected)] {
+                let mut paid = state.clone();
+                cast(&mut paid, creature, &[]);
+                priority(&mut paid);
+                check_paid_creature(&mut paid, land, creature, destination);
+            }
+
+            for (action, free, destination) in [
+                (
+                    Action::ActivateLandTypeManaV1(land, ManaColor::U),
+                    true,
+                    Zone::Graveyard,
+                ),
+                (
+                    Action::ActivateManaAbilityChoice(land, ManaColor::U),
+                    false,
+                    protected,
+                ),
+            ] {
+                let mut paid = state.clone();
+                act(&mut paid, action);
+                priority(&mut paid);
+                assert_eq!(mana(&paid, caster, ManaColor::U), u8::from(free));
+                assert_eq!(
+                    paid.players[caster.index()].restricted_mana_pool.is_empty(),
+                    free
+                );
+                let saved = serde_json::to_vec(&paid).unwrap();
+                let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(paid.state_hash(), restored.state_hash());
+                for game in [&mut paid, &mut restored] {
+                    assert_eq!(castable(game, ponder), free);
+                    assert_eq!(castable(game, bird), free);
+                    cast(game, faerie, &[]);
+                    priority(game);
+                    check_paid_creature(game, land, faerie, destination);
+                }
+                assert_eq!(paid.state_hash(), restored.state_hash());
+            }
+            pass_until(&mut state, |game| game.active_player != caster);
+            pass_until(&mut state, |game| {
+                game.active_player == caster && game.step == Step::Main1
+            });
+            assert!(!castable(&mut state, ponder));
+            assert!(!castable(&mut state, bird));
+            assert!(castable(&mut state, faerie));
+            assert!(engine::step(
+                &mut state,
+                Action::ActivateLandTypeManaV1(land, ManaColor::U)
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
 fn floated_mana_keeps_its_original_type_after_reentry_and_reload() {
     for caster in [P0, P1] {
         for (name, destination) in [

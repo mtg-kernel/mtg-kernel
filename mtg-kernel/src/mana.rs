@@ -171,16 +171,14 @@ impl Cost {
 pub struct ManaSource {
     pub id: ObjectId,
     pub choices: Vec<ManaColor>,
-    /// How many mana of the chosen color one activation of this source
-    /// adds. One for every printed mana ability in the pool except the
-    /// three Urza lands, whose yield is 3 (Tower) or 2 (Mine, Power Plant)
-    /// while their controller has Tron assembled. `gather_sources` samples
-    /// it from `CardDef::conditional_tap_yield` at the moment the plan is
-    /// solved; every other construction site (including the test helper
-    /// below) uses one, which makes this field behavior-neutral for every
-    /// pre-existing source. Clamped to `1..=8` at the sampling site so an
-    /// evaluator fault can never make a source free or unboundedly rich.
+    /// Yield of the printed ability, sampled when planning the payment.
+    /// An independent plain tap always produces one, even on a land with
+    /// a variable printed yield.
     pub yield_per_tap: u8,
+    /// Bits indexed by ManaColor::pool_index for the choices where the
+    /// planner selected a plain grant over the land's original ability.
+    #[cfg(feature = "eternal-fixtures")]
+    pub granted_colors: u8,
     /// A Tablet's second red is accounted for directly, never through the
     /// ordinary byte-sized pool. A one-unit alias (e.g. Convoke) has no bonus.
     #[cfg(feature = "popular-202612-fixtures")]
@@ -188,6 +186,14 @@ pub struct ManaSource {
 }
 
 impl ManaSource {
+    fn yield_for(&self, _color: ManaColor) -> u8 {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.granted_colors & (1 << _color.pool_index()) != 0 {
+            return 1;
+        }
+        self.yield_per_tap.max(1)
+    }
+
     fn ordinary_credit(&self, extra: u8) -> u8 {
         #[cfg(feature = "popular-202612-fixtures")]
         if self.tablet_double {
@@ -203,6 +209,10 @@ pub struct PaymentPlan {
     /// Newly tapped sources and the color each was tapped for, in the order
     /// they were committed (provenance).
     pub taps: Vec<(ObjectId, ManaColor)>,
+    /// Subset of taps paid by plain grants. Capture the selected ability
+    /// before any source can move or lose its grant during commitment.
+    #[cfg(feature = "eternal-fixtures")]
+    pub granted_taps: Vec<ObjectId>,
     /// Spending from the running pool ([W, U, B, R, G, C]), including
     /// credits from earlier taps. Eligible restricted units spent from the
     /// initial pool are split out into `restricted_pool_used` before commit.
@@ -469,7 +479,7 @@ fn record_temple_surplus(
             continue;
         }
         let (source, id) = tapped_source(token, sources, choices);
-        let kept = unspent.min(u32::from(source.yield_per_tap.saturating_sub(1)));
+        let kept = unspent.min(u32::from(source.yield_for(color).saturating_sub(1)));
         if kept != 0
             && crate::eternal_legacy_e5b_v1::eldrazi_spell_yield(state, id, true)
                 == Some(source.yield_per_tap)
@@ -503,7 +513,7 @@ fn record_tablet_yields(
             continue;
         }
         let (source, id) = tapped_source(token, sources, choices);
-        let kept = unspent.min(u32::from(source.yield_per_tap.saturating_sub(1)));
+        let kept = unspent.min(u32::from(source.yield_for(color).saturating_sub(1)));
         if source.tablet_double && source.yield_per_tap == 2 {
             if kept == 0 {
                 plan.extra_spent.push((id, 1));
@@ -1108,6 +1118,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
             id: ObjectId(u32::try_from(sources.len()).ok()?),
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            granted_colors: 0,
             #[cfg(feature = "popular-202612-fixtures")]
             tablet_double: false,
         });
@@ -1240,6 +1252,18 @@ fn solve_with_tap_bonuses<T>(
         let mut sources = std::borrow::Cow::Borrowed(sources);
         loop {
             let (mut plan, payment) = solve(&sources)?;
+            // The solver has restored physical ids and removed Convoke taps.
+            for (i, source) in sources.iter().enumerate() {
+                if source.granted_colors == 0 {
+                    continue;
+                }
+                let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
+                if plan.taps.iter().any(|&(tapped, color)| {
+                    tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
+                }) {
+                    plan.granted_taps.push(id);
+                }
+            }
             let Some(full) = overflowing_tap(_state, _player, &mut plan) else {
                 return Some((plan, payment));
             };
@@ -1295,9 +1319,10 @@ fn overflowing_tap(
         peak[color.pool_index()] += usize::from(plan.tap_amount(id));
     }
     for &(id, _) in &plan.taps {
-        for (index, extra) in crate::eternal_pauper_e6b_v1::tap_bonus(state, id)
-            .into_iter()
-            .enumerate()
+        for (index, extra) in
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id))
+                .into_iter()
+                .enumerate()
         {
             if extra == 0 {
                 continue;
@@ -1515,13 +1540,15 @@ fn gather_sources_for_spell_restrictions_v1(
                     id,
                     choices: vec![ManaColor::C],
                     yield_per_tap: 1,
+                    #[cfg(feature = "eternal-fixtures")]
+                    granted_colors: 1 << ManaColor::C.pool_index(),
                     #[cfg(feature = "popular-202612-fixtures")]
                     tablet_double: false,
                 });
             }
             continue;
         }
-        let granted_colors = crate::standard_legends_v1::katilda_mana_colors(state, id);
+        let (granted_colors, separate) = crate::standard_legends_v1::mana_grants_v1(state, id);
         // A permanent whose printed abilities an effect removed and that has
         // granted mana abilities (Blood Moon, Harbinger of the Seas,
         // Spreading Seas, Alpine Moon): nothing of its printed definition
@@ -1537,6 +1564,10 @@ fn gather_sources_for_spell_restrictions_v1(
             if !choices.is_empty() {
                 sources.push(ManaSource {
                     id,
+                    #[cfg(feature = "eternal-fixtures")]
+                    granted_colors: choices
+                        .iter()
+                        .fold(0, |mask, color| mask | (1 << color.pool_index())),
                     choices,
                     yield_per_tap: 1,
                     #[cfg(feature = "popular-202612-fixtures")]
@@ -1559,20 +1590,39 @@ fn gather_sources_for_spell_restrictions_v1(
         // contract, including an incarnation-local chosen color. A creature
         // source also obeys summoning sickness for the tap symbol in its
         // activation cost.
-        if crate::engine::creature_summoning_sick(state, id, def)
-            || !crate::standard_cards_v1::mana_abilities_active(state, id, def)
-        {
+        if crate::engine::creature_summoning_sick(state, id, def) {
             continue;
         }
-        // Tolarian Academy adds nothing while its controller controls no
-        // artifact; the planner's yield floor of one must not apply to it.
+        if !crate::standard_cards_v1::mana_abilities_active(state, id, def) {
+            #[cfg(feature = "eternal-fixtures")]
+            if (!granted_colors.is_empty() || !separate.is_empty())
+                && crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+            {
+                let choices = granted_colors
+                    .into_iter()
+                    .chain(separate.as_slice().iter().copied())
+                    .collect();
+                sources.push(ManaSource {
+                    id,
+                    choices,
+                    yield_per_tap: 1,
+                    granted_colors: u8::MAX,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
+                });
+            }
+            continue;
+        }
+        // An Academy with zero artifacts cannot fund a spell with its
+        // printed ability. The land can still tap for a different ability.
+        let printable = def.is_automatic_payment_mana_source();
         #[cfg(feature = "eternal-fixtures")]
-        if def.conditional_tap_yield.is_some_and(|value| {
-            crate::engine::evaluate_dynamic_value(state, value, obj.controller) <= 0
-        }) {
-            continue;
-        }
-        let mut choices = if def.is_automatic_payment_mana_source() {
+        let printable = printable
+            && !crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, id)
+            && def.conditional_tap_yield.is_none_or(|value| {
+                crate::engine::evaluate_dynamic_value(state, value, obj.controller) > 0
+            });
+        let mut choices = if printable {
             def.primary_mana_ability_choices(obj.mana_choice_color())
         } else {
             Vec::new()
@@ -1580,11 +1630,6 @@ fn gather_sources_for_spell_restrictions_v1(
         #[cfg(feature = "popular-202612-fixtures")]
         if let Some(mask) = crate::popular_w04_v1::amber_mask(state, player, def) {
             choices.retain(|&color| crate::card_def::mana_color_mask(color) & mask != 0);
-        }
-        for color in granted_colors {
-            if !choices.contains(&color) {
-                choices.push(color);
-            }
         }
         // Reflecting Pool's colors (Premodern wave P2c).
         #[cfg(feature = "eternal-fixtures")]
@@ -1643,7 +1688,7 @@ fn gather_sources_for_spell_restrictions_v1(
                 }
             }
         }
-        if !choices.is_empty() {
+        if !choices.is_empty() || !granted_colors.is_empty() || !separate.is_empty() {
             let yield_per_tap = conditional_tap_yield(def, obj.controller, state);
             // Eldrazi Temple's "{T}: Add {C}{C}" for a colorless Eldrazi spell.
             #[cfg(feature = "eternal-fixtures")]
@@ -1663,7 +1708,47 @@ fn gather_sources_for_spell_restrictions_v1(
             } else {
                 yield_per_tap
             };
+            // Apply Damping Sphere to the multi-mana ability only. A
+            // second ability with a yield of one retains its own color.
+            #[cfg(feature = "eternal-fixtures")]
+            let yield_per_tap =
+                if yield_per_tap >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, id) {
+                    choices.clear();
+                    choices.push(ManaColor::C);
+                    1
+                } else {
+                    yield_per_tap
+                };
+            #[cfg(feature = "eternal-fixtures")]
+            let mut granted_mask = 0u8;
+            for color in granted_colors
+                .into_iter()
+                .chain(separate.as_slice().iter().copied())
+            {
+                // If a restricted tap was admitted for this spell, keep it
+                // (in particular Cavern's protection). Prefer the free tap
+                // to removing a mining counter or scheduling a return.
+                #[cfg(feature = "eternal-fixtures")]
+                if matches!(
+                    def.name,
+                    crate::eternal_premodern_p1a_v1::GEMSTONE_MINE
+                        | crate::eternal_premodern_p2c_v1::UNDISCOVERED_PARADISE
+                ) {
+                    choices.retain(|&c| c != color);
+                    choices.insert(0, color);
+                    granted_mask |= 1 << color.pool_index();
+                }
+                if !choices.contains(&color) {
+                    choices.push(color);
+                    #[cfg(feature = "eternal-fixtures")]
+                    {
+                        granted_mask |= 1 << color.pool_index();
+                    }
+                }
+            }
             sources.push(ManaSource {
+                #[cfg(feature = "eternal-fixtures")]
+                granted_colors: granted_mask,
                 id,
                 choices,
                 yield_per_tap,
@@ -1672,22 +1757,14 @@ fn gather_sources_for_spell_restrictions_v1(
             });
         }
     }
-    // Damping Sphere: a land tapped for two or more mana produces one {C}
-    // instead (Legacy wave S1g). The planner's sources that yield more than
-    // one are an assembled Urza land, Serra's Sanctum, Tolarian Academy and
-    // Eldrazi Temple paying for a colorless Eldrazi spell.
-    #[cfg(feature = "eternal-fixtures")]
-    for source in &mut sources {
-        if source.yield_per_tap >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, source.id) {
-            source.choices = vec![ManaColor::C];
-            source.yield_per_tap = 1;
-        }
-    }
     // Contamination: a land tapped for mana produces one {B} instead
     // (Premodern wave P2a).
     #[cfg(feature = "eternal-fixtures")]
     for source in &mut sources {
         if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source.id) {
+            if source.granted_colors != 0 {
+                source.granted_colors = 1 << ManaColor::B.pool_index();
+            }
             source.choices = vec![ManaColor::B];
             source.yield_per_tap = 1;
         }
@@ -2066,7 +2143,7 @@ fn solve_pips_with_mana_policy_v72(
             // undone on backtrack, exactly like the tap itself. `extra` is
             // zero for every single-yield source, which keeps this branch
             // bit-identical to its pre-yield form for the whole pool.
-            let extra = sources[i].yield_per_tap.saturating_sub(1);
+            let extra = sources[i].yield_for(c).saturating_sub(1);
             let pi = c.pool_index();
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
@@ -2234,7 +2311,7 @@ fn pay_generic_with_source_choices_v1(
             // remaining requirement joins the running pool and the plan's
             // surplus. For a single-yield source `spent` is 1 and `extra`
             // is 0, which is the pre-yield behavior exactly.
-            let produced = sources[i].yield_per_tap.max(1);
+            let produced = sources[i].yield_for(c);
             let spent = u8::try_from(u32::from(produced).min(needed)).expect("bounded by yield");
             needed -= u32::from(spent);
             // Only a generic tap can pay several units directly. Pip taps
@@ -2400,6 +2477,8 @@ mod tests {
             id: ObjectId(id),
             choices: choices.to_vec(),
             yield_per_tap: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            granted_colors: 0,
             #[cfg(feature = "popular-202612-fixtures")]
             tablet_double: false,
         }

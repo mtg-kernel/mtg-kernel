@@ -1117,6 +1117,7 @@ pub(crate) fn action_source_card_db_id_v1(semantic: &ActionSemanticV1) -> Option
         PlayLand { source, .. }
         | CastSpell { source, .. }
         | ActivateManaAbility { source, .. }
+        | ActivateLandTypeManaV1 { source, .. }
         | ActivateAbility { source, .. }
         | PlotSpell { source, .. }
         | ChooseTarget { source, .. }
@@ -1922,6 +1923,7 @@ where
         | ActionSemanticV1::ChooseDivineTargetV44 { .. }
         | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
         | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+        | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
         | ActionSemanticV1::FinishDivineTargetsV44 { .. }
         | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
         | ActionSemanticV1::ChooseTextColorWordV1 { .. } => {
@@ -1963,6 +1965,33 @@ where
         &CardStableRefV1,
     ) -> Result<(), FlatActionDecisionSliceErrorV1>,
 {
+    // The plain land tap reuses the mana kind and consumes one Source.
+    // Only CubeV1 assigns a meaning to a nonzero number on a mana row.
+    if let (
+        true,
+        ActionSemanticV1::ActivateLandTypeManaV1 {
+            actor,
+            source,
+            mana_choice,
+        },
+    ) = (session.is_cube_v1(), semantic)
+    {
+        if *actor != expected_actor {
+            return Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch);
+        }
+        if *mana_choice == ManaColor::C {
+            return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
+        }
+        emit_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+        return Ok(FlatActionCoreV1 {
+            kind: FlatActionKindV1::ActivateManaAbility,
+            mana_choice: flat_mana_color_v1(*mana_choice),
+            number: 1,
+            ref_start,
+            ref_len: 1,
+            ..FlatActionCoreV1::default()
+        });
+    }
     // FlatV9 copy entry's option step (C/R addendum v3 B39): Source, then
     // one Card reference to the donor the entering Phyrexian Metamorph
     // copied, so the option's meaning reaches the model.
@@ -2777,7 +2806,8 @@ fn flat_validate_current_decision_relations_v1(
                     )?;
                 }
             }
-            ActionSemanticV1::TurnFaceUp { source, .. } => {
+            ActionSemanticV1::ActivateLandTypeManaV1 { source, .. }
+            | ActionSemanticV1::TurnFaceUp { source, .. } => {
                 flat_validate_controller_zone_v1(
                     state,
                     current.actor,
@@ -3216,9 +3246,17 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                if choices.is_empty() {
+                let grants =
+                    crate::engine::available_land_type_mana_choices_v1(*player, *object, state);
+                if !grants.is_empty() && !accept_cube {
+                    return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
+                }
+                if choices.is_empty() && grants.is_empty() {
                     return Err(invalid());
                 }
+                mana_action_count = mana_action_count
+                    .checked_add(grants.len())
+                    .ok_or_else(invalid)?;
                 // for_each_mana_action emits Tablet's unrestricted tap first
                 // when it fits. The restricted tap always has an explicit color.
                 #[cfg(feature = "popular-202612-fixtures")]
@@ -3272,9 +3310,6 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                if choices.is_empty() {
-                    return Err(invalid());
-                }
                 let single_choice = choices.len() == 1;
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
@@ -3387,6 +3422,24 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                             cursor += 1;
                         }
                     }
+                }
+                for &color in
+                    crate::engine::available_land_type_mana_choices_v1(*player, *object, state)
+                        .as_slice()
+                {
+                    let candidate = &candidates[cursor];
+                    if !matches!(
+                        (&candidate.semantic, &candidate.policy_action),
+                        (
+                            ActionSemanticV1::ActivateLandTypeManaV1 { actor, source, mana_choice },
+                            PolicyActionV5::Surface(SurfaceAction::Action(Action::ActivateLandTypeManaV1(action, choice)))
+                        ) if actor_matches(*actor, *player)
+                            && flat_ref_matches_object_v1(source, *object)
+                            && action == object && *mana_choice == color && *choice == color
+                    ) {
+                        return Err(invalid());
+                    }
+                    cursor += 1;
                 }
             }
             for object in land_drops {
@@ -4277,6 +4330,7 @@ fn flat_validate_semantic_policy_pair_v1(
             | ActionSemanticV1::ChooseDivineTargetV44 { .. }
             | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
             | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+            | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
             | ActionSemanticV1::FinishDivineTargetsV44 { .. }
             | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
             | ActionSemanticV1::ChooseTextColorWordV1 { .. },
@@ -4500,6 +4554,20 @@ fn flat_validate_semantic_policy_pair_for_contract_v1(
         }
     }
     if session.is_cube_v1() {
+        if let ActionSemanticV1::ActivateLandTypeManaV1 {
+            source,
+            mana_choice,
+            ..
+        } = &candidate.semantic
+        {
+            return match &candidate.policy_action {
+                PolicyActionV5::Surface(SurfaceAction::Action(Action::ActivateLandTypeManaV1(
+                    id,
+                    color,
+                ))) if flat_ref_matches_object_v1(source, *id) && color == mana_choice => Ok(()),
+                _ => Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
+            };
+        }
         if let ActionSemanticV1::ChooseAttackTarget { target, .. } = &candidate.semantic {
             return match &candidate.policy_action {
                 PolicyActionV5::Surface(SurfaceAction::Action(Action::ChooseAttackTarget(

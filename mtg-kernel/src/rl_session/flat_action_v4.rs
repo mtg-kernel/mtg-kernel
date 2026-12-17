@@ -2928,6 +2928,107 @@ mod tests {
 
         #[cfg(feature = "eternal-fixtures")]
         #[test]
+        fn cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats() {
+            use crate::mana::ManaColor;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Urborg, Tomb of Yawgmoth",
+                    Zone::Battlefield,
+                );
+                put(&mut state, actor, "Veil of Summer", Zone::Hand);
+                put(&mut state, actor, "Dark Ritual", Zone::Hand);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(v3_slice(&frozen).is_err());
+                assert!(try_encoded_v4(&frozen).is_err());
+
+                let cube = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                let current = cube.current.as_ref().unwrap();
+                assert_eq!(current.actor, actor);
+                let (slice, actions, refs, objects) = v3_slice(&cube).unwrap();
+                assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                let index = |action: Action| {
+                    let target = PolicyActionV5::Surface(SurfaceAction::Action(action));
+                    current
+                        .candidates
+                        .iter()
+                        .position(|candidate| candidate.policy_action == target)
+                        .unwrap()
+                };
+                for (color, code) in [(ManaColor::G, 5u8), (ManaColor::B, 3)] {
+                    let paid = index(Action::ActivateManaAbilityChoice(land, color));
+                    let free = index(Action::ActivateLandTypeManaV1(land, color));
+                    let features = |i: usize| &tensors.action_features[i * 195..(i + 1) * 195];
+                    assert_ne!(&features(free)[99..], &features(paid)[99..]);
+                    for (i, marker) in [(paid, 0), (free, 1)] {
+                        let row = &actions[i];
+                        assert_eq!(row.kind, FlatActionKindV1::ActivateManaAbility);
+                        assert_eq!(
+                            (row.mana_choice, row.number, row.ref_len),
+                            (code, marker, 1)
+                        );
+                        let source = &refs[row.ref_start as usize];
+                        assert_eq!(source.role, FlatActionRefRoleV1::Source);
+                        assert_eq!(
+                            objects[usize::from(source.object_index)].controller_relative,
+                            0
+                        );
+                        assert_eq!(features(i)[66], if marker == 0 { 0.0 } else { 1.0 / 16.0 });
+                        assert_eq!(features(i)[70], 1.0);
+                        assert_eq!(features(i)[70 + usize::from(code)], 1.0);
+                        let mut played = cube.clone();
+                        played
+                            .consume_current_flat_action_slice_v3(
+                                slice.binding,
+                                u32::try_from(i).unwrap(),
+                            )
+                            .unwrap();
+                        assert!(played.state.objects.get(land).tapped);
+                        let player = &played.state.players[actor.index()];
+                        assert_eq!(player.mana_pool[color.pool_index()], 1);
+                        assert_eq!(
+                            player.life,
+                            cube.state.players[actor.index()].life - i32::from(i == paid)
+                        );
+                    }
+                    let mut swapped = current.clone();
+                    swapped.candidates[free].policy_action =
+                        current.candidates[paid].policy_action.clone();
+                    assert_eq!(
+                        flat_validate_semantic_policy_pair_for_contract_v1(
+                            &cube,
+                            &swapped.candidates[free]
+                        ),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    assert_eq!(
+                        flat_validate_origin_decision_for_contract_v1(&cube, &swapped),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    for invalid in [0, 6, 7] {
+                        assert!(
+                            v7_tensors_edited(&cube, |rows| rows[free].mana_choice = invalid)
+                                .is_err()
+                        );
+                    }
+                    assert!(v7_tensors_edited(&cube, |rows| rows[free].number = 2).is_err());
+                }
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
         fn cube_granted_ability_tensorizes_its_donor_and_v3_still_refuses() {
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let (state, mystic) = cauldron_grant_state(actor);

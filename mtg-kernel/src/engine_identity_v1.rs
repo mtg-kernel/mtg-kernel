@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 40 keeps a separate plain land tap when the same color has a cost,
+/// restriction or different yield. CubeV1 distinguishes the actions (#1309).
+///
 /// 39 applies It That Heralds the End at the announced X and offers only
 /// payable X values when its discount leaves a gap (#1306).
 ///
@@ -145,7 +148,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 39;
+pub const ENGINE_RULES_VERSION_V1: u32 = 40;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
