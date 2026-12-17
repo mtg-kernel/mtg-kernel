@@ -8872,24 +8872,30 @@ fn targeting_actions_v1(state: &GameState, id: StackItemId) -> Vec<TargetingActi
     actions
 }
 
-/// Whether the cast spell `id` has its first targets on record where a cast
-/// writes them: right before its receipt at `published_at`, with at most the
-/// crime they commit in between.
-fn cast_recorded_targets_v1(
+/// Whether the first targets of the spell `id` are on record where play
+/// writes them. A cast does it right before its receipt at `made_at`, with at
+/// most the crime they commit in between. A copy made at `made_at` gets its
+/// targets later.
+fn first_targets_in_place_v1(
     state: &GameState,
     id: StackItemId,
     actions: &[TargetingActionV1],
-    published_at: usize,
+    made_at: usize,
+    is_copy: bool,
 ) -> bool {
-    actions.first().is_some_and(|first| {
-        let end = first.at + first.names.len();
-        let crime = matches!(
-            state.engine.event_history.get(end),
-            Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. })
-                if *targeting_stack_item == id
-        );
-        end + usize::from(crime) == published_at
-    })
+    let Some(first) = actions.first() else {
+        return false;
+    };
+    if is_copy {
+        return made_at < first.at;
+    }
+    let end = first.at + first.names.len();
+    let crime = matches!(
+        state.engine.event_history.get(end),
+        Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. })
+            if *targeting_stack_item == id
+    );
+    end + usize::from(crime) == made_at
 }
 
 /// A Prepare copy that left the stack: the incarnation that targeting
@@ -8938,19 +8944,20 @@ fn inherits_ceased_prepare_target_v1(
             return Ok(false);
         };
         let actions = targeting_actions_v1(state, id);
+        if !first_targets_in_place_v1(state, id, &actions, parent_at, parent_origin.is_some()) {
+            return Ok(false);
+        }
         let mut named = actions
             .iter()
             .filter(|action| prepared.named_by(action))
             .map(|action| action.at);
         if parent_at < prepared.departed_at {
-            let recorded =
-                parent_origin.is_some() || cast_recorded_targets_v1(state, id, &actions, parent_at);
-            return Ok(recorded && named.any(|at| prepared.on_stack_at(at)));
+            return Ok(named.any(|at| prepared.on_stack_at(at)));
         }
         // This copy was made after the departure too, so it has the target
         // the same way.
-        let Some(parent_origin) = parent_origin
-            .filter(|_| parent_at < made_at && named.any(|at| parent_at < at && at < made_at))
+        let Some(parent_origin) =
+            parent_origin.filter(|_| parent_at < made_at && named.any(|at| at < made_at))
         else {
             return Ok(false);
         };
@@ -8964,9 +8971,9 @@ fn inherits_ceased_prepare_target_v1(
 /// - The Prepare copy can be chosen only while it is on the stack, and it
 ///   stays a target until another one is chosen in its place. So every action
 ///   from the one that chose it on names it.
-/// - A cast records its first targets as part of itself
-///   ([`cast_recorded_targets_v1`]). Nothing on record says when an ability
-///   was put on the stack.
+/// - The first targets of a spell are on record at its cast, or after the
+///   creation of a copy ([`first_targets_in_place_v1`]). Nothing on record says
+///   when an ability was put on the stack.
 /// - A spell copy made after the departure has the target from the spell it
 ///   copies ([`inherits_ceased_prepare_target_v1`]). Its first action names it.
 /// - Only a change of targets is recorded, so no action repeats the one before
@@ -8982,17 +8989,19 @@ fn check_ceased_prepare_targeting_v1(
     prepared: CeasedPrepareV1,
 ) -> Result<(), String> {
     let id = item.v4.stack_item_id;
-    let mut inherited_at = None;
-    if item.is_copy {
-        if let Some((made_at, made, origin)) = spell_copy_creation_v1(state, item.source)? {
-            if made == id
-                && made_at > prepared.departed_at
-                && inherits_ceased_prepare_target_v1(state, origin, made_at, prepared)?
-            {
-                inherited_at = Some(made_at);
-            }
+    let is_spell = item.kind == StackItemKind::Spell;
+    let mut inherited = false;
+    let made_at = if item.is_copy && is_spell {
+        let created = spell_copy_creation_v1(state, item.source)?.filter(|made| made.1 == id);
+        if let Some((at, _, origin)) = created {
+            inherited = at > prepared.departed_at
+                && inherits_ceased_prepare_target_v1(state, origin, at, prepared)?;
         }
-    }
+        created.map(|(at, _, _)| at)
+    } else {
+        // The receipt of a cast is right before its marker.
+        current_spell_cast_marker(state, item.source).and_then(|at| at.checked_sub(1))
+    };
     let waits = state
         .engine
         .pending_effect
@@ -9004,9 +9013,8 @@ fn check_ceased_prepare_targeting_v1(
         .last()
         .is_some_and(|action| prepared.named_by(action))
     {
-        let unfinished = actions.is_empty()
-            && inherited_at.is_some()
-            && (waits || !state.restored_cast_receipts_v1.0);
+        let unfinished =
+            actions.is_empty() && inherited && (waits || !state.restored_cast_receipts_v1.0);
         return if unfinished {
             Ok(())
         } else {
@@ -9018,15 +9026,11 @@ fn check_ceased_prepare_targeting_v1(
         .iter()
         .rposition(|action| !prepared.named_by(action))
         .map_or(0, |at| at + 1);
-    let chosen_at = actions[first].at;
-    let chosen = prepared.on_stack_at(chosen_at)
-        || (first == 0 && !waits && inherited_at.is_some_and(|made_at| made_at < chosen_at));
+    let chosen = prepared.on_stack_at(actions[first].at) || (first == 0 && !waits && inherited);
 
-    let was_cast = item.kind == StackItemKind::Spell && !item.is_copy;
-    let recorded = !was_cast
-        || current_spell_cast_marker(state, item.source)
-            .and_then(|cast_at| cast_at.checked_sub(1))
-            .is_some_and(|at| cast_recorded_targets_v1(state, id, &actions, at));
+    let in_place = !is_spell
+        || made_at
+            .is_some_and(|at| first_targets_in_place_v1(state, id, &actions, at, item.is_copy));
 
     let slots = item.targets.len();
     let in_order = actions.iter().all(|action| {
@@ -9051,7 +9055,7 @@ fn check_ceased_prepare_targeting_v1(
         (shows_every_target && action.names == before.names)
             || (one_target && prepared.named_by(action) && action.at > prepared.departed_at)
     });
-    if !chosen || !recorded || !in_order || unchanged {
+    if !chosen || !in_place || !in_order || unchanged {
         return Err("ceased Prepare target was not chosen during its stack lifetime".into());
     }
     Ok(())

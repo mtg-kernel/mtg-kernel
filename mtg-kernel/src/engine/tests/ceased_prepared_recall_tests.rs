@@ -827,6 +827,16 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
                 restore(&without_event(&state, at)),
                 Err((copy.source, LACKING.into()))
             );
+            // Without the copy's creation, or before it.
+            let (made_at, _, _) = spell_copy_creation_v1(&state, copy.source)
+                .unwrap()
+                .unwrap();
+            let unmade = without_event(&state, made_at);
+            let early = without_event(&with_event_again(&state, at, made_at), at + 1);
+            for altered in [unmade, early] {
+                assert_eq!(check(copy, &altered), refused(LIFETIME));
+                assert!(restore(&altered).is_err());
+            }
         }
 
         let hand = state.players[0].hand.len();
