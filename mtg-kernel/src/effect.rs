@@ -5120,11 +5120,15 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                     return Err("Crystal choice requires its authenticated answer reducer".into())
                 }
                 EffectOptionChoicePurpose::PayGenericDrawV1 {
+                    maximum,
                     expected_remaining_frames,
                     ..
                 } => {
+                    let amount = crate::engine::x_choices::draw_amounts(maximum)
+                        .nth(index)
+                        .ok_or("optional payment answer changed")?;
                     continuation.frames.push(EffectFrame::PayGenericDrawV1 {
-                        amount: option_index,
+                        amount,
                         path,
                         expected_remaining_frames,
                     });

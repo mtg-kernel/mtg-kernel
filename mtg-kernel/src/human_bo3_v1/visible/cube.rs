@@ -22,6 +22,7 @@ pub(in crate::human_bo3_v1) fn project(
     handles.order_handles(&initial, BTreeMap::new(), &(), true)?;
     let state = project_state(observation, &mut handles)?;
     let renderer = Renderer {
+        numbers: crate::engine::x_choices::display(session.game_state(), actions),
         observation,
         handles: &handles,
     };
@@ -50,6 +51,7 @@ fn distinguish(rows: &mut [(String, u32)]) {
 }
 
 struct Renderer<'a> {
+    numbers: Option<(crate::engine::x_choices::Kind, Vec<u16>)>,
     observation: &'a v6::ObservationV6,
     handles: &'a Handles,
 }
@@ -162,6 +164,22 @@ impl Renderer<'_> {
             PendingTriggerKindV2::TriggeredAbility => "",
         };
         format!("{} {kind}{occurrence}", self.card(source))
+    }
+
+    fn number(&self, index: u16) -> Option<String> {
+        use crate::engine::x_choices::Kind;
+        let (kind, values) = self.numbers.as_ref()?;
+        let n = values.get(usize::from(index))?;
+        Some(match kind {
+            Kind::Mana => format!("X = {n}"),
+            Kind::Life => format!("Pay {n} life (X = {n})"),
+            Kind::Kicker => format!("Kicker X = {n}"),
+            Kind::Replicate => format!("Replicate {n} times"),
+            Kind::Multikicker => format!("Kick {n} times"),
+            Kind::Discard => format!("Discard {n} cards"),
+            Kind::Loyalty => format!("Remove {n} loyalty counters (X = {n})"),
+            Kind::PayAndDraw => format!("Pay {{{n}}} and draw {n} cards"),
+        })
     }
 
     fn label(&self, action: &A) -> String {
@@ -390,6 +408,9 @@ impl Renderer<'_> {
                 ..
             } => {
                 let name = card(source);
+                if let Some(text) = self.number(*option_index) {
+                    return format!("{name}: {text}");
+                }
                 if self.visible(source) {
                     if let Some(text) = labels::cube_entry_option(
                         source,
@@ -424,10 +445,13 @@ impl Renderer<'_> {
                 minimum,
                 maximum,
                 ..
-            } => format!(
-                "Choose {number} for {} ({minimum} to {maximum})",
-                card(source)
-            ),
+            } => match self.number(0) {
+                Some(text) => format!("{}: {text}", card(source)),
+                None => format!(
+                    "Choose {number} for {} ({minimum} to {maximum})",
+                    card(source)
+                ),
+            },
             A::ChooseFullRangeCastXValueV59 {
                 source, x_value, ..
             } => format!("{}: X = {x_value}", card(source)),

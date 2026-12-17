@@ -236,3 +236,126 @@ fn cube_trigger_returned_to_opponents_hand_stays_anonymous() {
         assert_eq!(baseline.get_or_insert_with(|| visible.clone()), &visible);
     }
 }
+
+fn choose(session: &Session, suffix: &str) -> Session {
+    let d = decision(session);
+    let mut adapter = Projector::new_v4(d.acting_player);
+    let menu = adapter.project_current(session, d).unwrap();
+    let row = menu
+        .actions
+        .iter()
+        .find(|a| a.label.ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing {suffix} in {:?}", menu.actions));
+    let mut selected = session.clone();
+    adapter
+        .submit(
+            &mut selected,
+            HumanActionRequestV1 {
+                prompt_seq: menu.prompt_seq,
+                action_index: row.action_index,
+            },
+        )
+        .unwrap();
+    selected
+}
+
+#[test]
+fn cube_cast_x_preserves_gaps_and_nonzero_kicker_minimum() {
+    use crate::engine::{issue_and_step_for_test as act, Action};
+    for kicked in [false, true] {
+        let mut state = ready_state();
+        let player = PlayerId::P0;
+        let (name, values) = if kicked {
+            state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+            ("Thieving Skydiver", vec![1, 2])
+        } else {
+            for _ in 0..3 {
+                put(
+                    &mut state,
+                    player,
+                    "It That Heralds the End",
+                    Zone::Battlefield,
+                );
+            }
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = 5;
+            ("Walking Ballista", vec![0, 1, 2, 4])
+        };
+        let source = put(&mut state, player, name, Zone::Hand);
+        act(&mut state, Action::CastSpell(source)).unwrap();
+        if kicked {
+            act(&mut state, Action::ChooseKicker(true)).unwrap();
+        }
+        let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+        assert_eq!(prompt(&session).actions.len(), values.len());
+        for x in values {
+            let kind = if kicked { "Kicker X" } else { "X" };
+            let selected = choose(&session, &format!("{kind} = {x}"));
+            let item = selected.game_state().stack.last().unwrap();
+            assert_eq!((item.source, item.v4.x_value), (source, x));
+        }
+    }
+}
+
+#[test]
+fn cube_loyalty_x_matches_the_submitted_counter_cost() {
+    use crate::engine::{issue_and_step_for_test, Action};
+    let mut state = ready_state();
+    let source = put(
+        &mut state,
+        PlayerId::P0,
+        "Chandra, Chill of Compliance",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::after_zone_change(&mut state, source, None);
+    put(&mut state, PlayerId::P1, "Gurmag Angler", Zone::Battlefield);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 2)).unwrap();
+    let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+    assert_eq!(prompt(&session).actions.len(), 4);
+    for x in 0..=3 {
+        let selected = choose(&session, &format!("Remove {x} loyalty counters (X = {x})"));
+        assert_eq!(
+            selected
+                .game_state()
+                .engine
+                .pending_activation
+                .as_ref()
+                .unwrap()
+                .loyalty_x,
+            Some(x)
+        );
+    }
+}
+
+#[test]
+fn cube_resolving_draw_payment_uses_the_offered_amounts() {
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    let mut state = ready_state();
+    state.step = crate::state::Step::Main2;
+    put(
+        &mut state,
+        PlayerId::P0,
+        "Shanna, Purifying Blade",
+        Zone::Battlefield,
+    );
+    for _ in 0..2 {
+        put(&mut state, PlayerId::P0, "Forest", Zone::Battlefield);
+        put(&mut state, PlayerId::P0, "Island", Zone::Library);
+    }
+    propose_and_commit(&mut state, ProposedEvent::life_gain(PlayerId::P0, 3));
+    for _ in 0..30 {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::ChooseEffectOption {
+                option_count: 3, ..
+            } => break,
+            other => panic!("missing draw offer: {other:?}"),
+        }
+    }
+    let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+    for n in 0..=2 {
+        let selected = choose(&session, &format!("Pay {{{n}}} and draw {n} cards"));
+        assert_eq!(selected.game_state().players[0].hand.len(), n);
+    }
+}
