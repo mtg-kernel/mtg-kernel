@@ -25,25 +25,63 @@ pub(crate) mod pins;
 pub(crate) mod projection;
 pub(crate) mod rewrite;
 
-#[cfg(test)]
+// Limited refuses all exports. Gate whole modules where possible. The mixed
+// modules keep their shared fixtures and independent projection and receipt tests.
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod face_down;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod fcast;
 #[cfg(test)]
 pub(crate) mod fixtures;
 #[cfg(test)]
 mod harness;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod outside_game;
 #[cfg(test)]
 mod paidcost;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod realize;
 #[cfg(test)]
 mod recovery;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod reveal_v4;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    )
+))]
 mod samename;
 #[cfg(test)]
 mod tests;

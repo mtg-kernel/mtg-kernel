@@ -3803,6 +3803,65 @@ mod tests {
         )
     }
 
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn limited_infoset_refusals_are_counted_and_play_continues_in_both_modes() {
+        for (schema, mut server) in [
+            (SPELLBENCH_EXTENSION_KERNEL_INFOSET_V1, infoset_server()),
+            (
+                INFOSET_SCHEMA_REVEAL_V4,
+                SpellbenchBridgeServerV1::with_reveal_search_v4(
+                    SpellbenchEngineIdentityV1::with_source_revision(None),
+                ),
+            ),
+        ] {
+            let mut line = server.handle_line(&flat_v4_reset("limited-refusal", "CawGates", 5));
+            let mut refused = [0_u64; 2];
+            for _ in 0..40 {
+                let response = parse_line(&line);
+                assert_eq!(response["response_type"], "decision");
+                let extension = &response["extensions"][schema];
+                if !extension.is_null() {
+                    assert_eq!(
+                        extension,
+                        &json!({"schema": schema, "refusal": "R2", "refusal_detail": "limited_catalog"})
+                    );
+                    refused[usize::from(response["acting_seat"] == "p1")] += 1;
+                }
+                let infoset = server.game.as_ref().unwrap().infoset.as_ref().unwrap();
+                assert_eq!(infoset.eligible, refused);
+                for (tally, count) in infoset.tally.iter().zip(refused) {
+                    assert_eq!(tally.exported, 0);
+                    assert_eq!(tally.by_code.get("R2").copied().unwrap_or(0), count);
+                    assert_eq!(
+                        tally
+                            .by_subclass
+                            .get("R2:limited_catalog")
+                            .copied()
+                            .unwrap_or(0),
+                        count
+                    );
+                }
+                line = server.handle_line(&flat_v4_step(&response, rows_of(&response)[0]));
+                if refused.iter().sum::<u64>() > 0 {
+                    let next = parse_line(&line);
+                    assert_eq!(next["response_type"], "decision");
+                    assert_eq!(next["step"], response["step"].as_u64().unwrap() + 1);
+                    break;
+                }
+            }
+            assert!(refused.iter().sum::<u64>() > 0, "{schema}");
+        }
+    }
+
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn reveal_v4_bridge_exports_the_same_acting_viewer_stream_as_the_adapter() {
         use crate::infoset_v1::PayloadV1;
@@ -3904,6 +3963,11 @@ mod tests {
     /// the imported root stepped by the same choices, and the two menus pair
     /// one to one. Walks every preview prefix of the first candidate's
     /// trajectory up to four native points deep.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_v1_preview_keys_match_the_local_walk() {
         let mut checked = 0u64;
@@ -4108,6 +4172,11 @@ mod tests {
     /// payload or a refusal code and no other decision carries either; each
     /// payload imports into a session whose decision matches the bridge's
     /// lockstep copy; refusal tallies stay engine-side.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_v1_rides_every_eligible_decision_and_imports() {
         let hello =

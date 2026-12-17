@@ -122,6 +122,10 @@ fn seat(p: PlayerSeatV1) -> PlayerId {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
     use crate::card_def::{card_id_by_name, CARD_DEFS};
@@ -261,6 +265,62 @@ const EXPORT_MODES: [(&str, ExportModeV1); 4] = [
     ("v3", export_v3),
     ("reveal_v4", export_reveal_v4),
 ];
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
+    let mut checked = false;
+    play(["Burn", "Burn"], 41, 200, |session, _| {
+        let state = session.game_state();
+        if checked
+            || state.turn < 4
+            || !state.engine.event_history.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::event::CommittedEvent::ProtectionSourceColorDepartureV1 { .. }
+                )
+            })
+        {
+            return;
+        }
+        let lists = decklists(session);
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let input = token_input(state, viewer, &lists);
+            let check = |mode: &str, result: Result<InfosetV1, ExportErrorV1>| {
+                let error = result.err().expect("Limited must not publish a payload");
+                assert_eq!(
+                    crate::agent_bridge_infoset_v1::export_refusal_subclass_v1(&error),
+                    "limited_catalog",
+                    "{mode} {viewer:?}"
+                );
+                assert_eq!(
+                    error,
+                    ExportErrorV1::refuse(
+                        RefusalCodeV1::R2,
+                        "Limited history has no viewer-safe infoset projection",
+                    ),
+                    "{mode} {viewer:?}"
+                );
+            };
+            for (mode, export) in EXPORT_MODES {
+                check(mode, export(&input));
+            }
+            // Missing journal provenance would normally produce R8.
+            check(
+                "journal",
+                export_reveal_v4_from_journal(&input, &Default::default()),
+            );
+        }
+        checked = true;
+    });
+    assert!(
+        checked,
+        "expected a live decision with Limited departure history"
+    );
+}
 
 /// The export input of `viewer` at `state`, without decision marks.
 fn token_input<'a>(
@@ -467,6 +527,10 @@ fn check_bounced_token(mode: &str, export: ExportModeV1) {
 /// Issue 713: Snap returns an opposing token to its owner's hand and its land
 /// untap then poses a decision before the next state-based sweep removes the
 /// token. Both seats export that decision.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn bounced_token_in_hand_exports_for_both_seats() {
     check_bounced_token("v1", export_v1_default);
@@ -474,6 +538,10 @@ fn bounced_token_in_hand_exports_for_both_seats() {
 
 /// Issue 713 under the other export modes: they share the tracking and the
 /// placement of v1, after v2's event-time visibility checks.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn bounced_token_in_hand_exports_in_every_later_mode() {
     for (mode, export) in &EXPORT_MODES[1..] {
@@ -529,6 +597,10 @@ fn copy_game_starting(
 
 /// Only the audited Pauper pool can forget an entry that differs from
 /// the land-play count. Either player's public list can introduce Blaze.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn landfall_survives_export_when_either_deck_can_use_it() {
     use crate::card_def::card_id_by_name;
@@ -581,6 +653,10 @@ fn landfall_survives_export_when_either_deck_can_use_it() {
 
 /// A cleanup discard binds the complete current hand. Its projected copy
 /// must name the exported hand, including anonymous opponent slots.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
     use crate::card_def::card_id_by_name;
@@ -694,18 +770,6 @@ fn cleanup_discard_rebinds_the_exported_hand_for_both_viewers() {
                         &at,
                     );
                     let result = export(&token_input(&state, viewer, &lists));
-                    if cast_from_hand && crate::source_type_hexproof_v1::enabled() {
-                        // #1129. FDN binds a private color snapshot to the
-                        // stack departure. Projecting those separately would
-                        // publish a game that halts on its first advance.
-                        assert_export_refused(
-                            result,
-                            RefusalCodeV1::R2,
-                            super::export::R2_CLEANUP_COLOR_HISTORY_DETAIL_V1,
-                            &at,
-                        );
-                        continue;
-                    }
                     let exported = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
                     let mut projected = exported.state;
                     let hand = &projected.players[actor.index()].hand;
@@ -2646,6 +2710,10 @@ mod redirected_storm {
 /// V does not track: the export refuses (R2) with the Bolt still waiting,
 /// and after it resolved, v3 and reveal v4 refuse with their damage-history
 /// rule. No payload is published.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn live_and_damage_dealing_spell_copies_refuse_export() {
     use crate::card_def::card_id_by_name;
@@ -2745,6 +2813,10 @@ fn live_and_damage_dealing_spell_copies_refuse_export() {
 /// (the second after its parent copy ceased), the export refuses for both
 /// viewers in every mode (`live_copy_refusal`): no payload is published
 /// whose copy generation the choice would refuse when play resumes.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn chain_lightning_copy_positions_refuse_export() {
     use crate::card_def::card_id_by_name;
@@ -3091,6 +3163,10 @@ fn ceased_hand_token_then_an_empty_hand(
 /// the R8 latch (set by an informative put-back that was scried) is released,
 /// so the harness mutant L12, which reads the latch, does not refuse R8. Every
 /// released mode exports both views with the native (empty) hand.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_hand_token_that_ceased_releases_the_latch_once_the_hand_is_empty() {
     for actor in [PlayerId::P0, PlayerId::P1] {
@@ -3137,6 +3213,10 @@ fn a_hand_token_that_ceased_releases_the_latch_once_the_hand_is_empty() {
 /// at the end of the issue's own scenario in both seats. The digests were
 /// recorded on the parent commit of the fix; a deliberate change to the
 /// export elsewhere must record them again.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn released_exports_are_unchanged_by_the_hand_token_fix() {
     use crate::event::CommittedEvent;
@@ -3283,11 +3363,19 @@ fn check_library_token(mode: &str, export: ExportModeV1) {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn token_in_a_library_exports_for_both_seats() {
     check_library_token("v1", export_v1_default);
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn token_in_a_library_exports_in_every_later_mode() {
     for (mode, export) in &EXPORT_MODES[1..] {
@@ -3302,6 +3390,10 @@ fn token_in_a_library_exports_in_every_later_mode() {
 /// export the same bytes. A card then put on top of the library, at a public
 /// position, moves the token down one. No engine path is known to shuffle a
 /// library that holds a token, so the test builds the state directly.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn shuffled_library_token_exports_no_true_position() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -3406,6 +3498,10 @@ fn scry_top_to_bottom(
 /// the owner then scries a card to the bottom, the owner's library fact sits
 /// at the true last position, and every mode exports both views with no
 /// token placed.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ceased_library_token_leaves_the_library_count() {
     for owner in [PlayerId::P0, PlayerId::P1] {
@@ -3461,6 +3557,10 @@ fn check_scried_to_the_bottom(
 /// position. If the ordinary removal took the token out of the count, the
 /// scry would read a library one card short and the fact would be one
 /// position too high.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn an_ordinary_library_removal_keeps_the_token_counted_until_it_ceases() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -3557,6 +3657,10 @@ fn check_library_token_worlds(
 /// not the token. In two worlds that differ only in where the shuffle put the
 /// token below the top, the owner's view places it at position 1 and the
 /// opponent's view at position 0, with equal bytes for each viewer.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_look_at_the_top_after_a_shuffle_rules_out_only_the_top() {
     for owner in [PlayerId::P0, PlayerId::P1] {
@@ -3597,6 +3701,10 @@ fn a_look_at_the_top_after_a_shuffle_rules_out_only_the_top() {
 /// a token that ceased to exist in that library before, the length the
 /// projection reads must not count it (issue 744), or the bottom position is
 /// one too deep.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_scry_to_the_bottom_after_a_shuffle_shows_the_token_only_to_its_owner() {
     for ceased in [false, true] {
@@ -3630,6 +3738,10 @@ fn a_scry_to_the_bottom_after_a_shuffle_shows_the_token_only_to_its_owner() {
 /// Issue 713, reveal v4: the reveal minima name hidden hand cards, so they
 /// are bounded by the hidden hand. A token in the hand is public and takes
 /// no hidden slot, so it does not count toward the bound.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn reveal_v4_minima_are_bounded_by_the_hidden_hand_beside_a_token() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -3712,6 +3824,10 @@ pub(crate) fn play(
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn export_is_deterministic_and_imports_byte_for_byte() {
     let mut tally = RefusalTallyV1::default();
@@ -3809,6 +3925,10 @@ fn unidentified_put_back_of_a_revealed_card_is_never_named() {
 /// owner's library while its Food ability waits): the pin is placed as a
 /// `U:` occupant with Lembas's definition on the canonical epoch path, and
 /// the waiting contract maps to epoch 1 (design 6.5 case B or C).
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn lembas_waiting_source_is_pinned_on_the_canonical_epoch_path() {
     use crate::runtime_decks::RUNTIME_DECKS;
@@ -3934,6 +4054,10 @@ fn fixture_lists(state: &crate::state::GameState) -> Vec<Vec<u16>> {
 /// of a Lembas follow. Whether the discarded Lembas is A or another copy B,
 /// R1b refuses in both worlds (name-level, public events only); v6's
 /// identity test (L13) refuses only when it is A.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn wildfire_join_refuses_in_both_worlds_and_l13_differs() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -4060,6 +4184,10 @@ pub(crate) fn resolve_waiting(s: &mut FastActorSessionV1, below: usize, limit: u
 /// AC3-L (design 6.5): from the recorded Lembas roots, the waiting Food
 /// ability resolves to the same public outcome in the export and in the
 /// true state.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac3_l_lembas_continuations_match_the_true_state() {
     for fixture in [
@@ -4167,6 +4295,10 @@ fn ac3_l_lembas_continuations_match_the_true_state() {
 /// opponent holds A, draws a same-name B unidentified, then reveals A or
 /// B: V's histories are identical, so the exports must be byte-equal (the
 /// draw stays a tombstone in both).
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reveal_never_links_the_unidentified_draw_before_it() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -4228,6 +4360,10 @@ fn a_reveal_never_links_the_unidentified_draw_before_it() {
 /// ends V's fact of the name, as the adapter does; the engine's row for A is
 /// allowed, so the export is not refused R5. The name is kept for
 /// traceability.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_public_departure_of_another_copy_keeps_the_revealed_copy_tracked() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -4353,6 +4489,10 @@ fn name_level_rows_agree_with_the_transcript_reducer_after_a_same_name_departure
 /// the import presents the same point: the canonical row keys pair one to
 /// one with the live menu's, and walking both sessions through the rest of
 /// the viewer's points by paired rows keeps them paired.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn combat_scan_payloads_import_at_the_live_scan_point() {
     use crate::rl::ActionSemanticV1;
@@ -4624,6 +4764,10 @@ fn combat_context_validation_fails_closed() {
 /// one), AC3 holds there, tampered records are refused against the real
 /// state, and walking both sessions through the rest of the discard by
 /// paired rows keeps them paired.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn discard_payloads_import_at_the_live_discard_point() {
     use crate::ids::ObjectId;
@@ -4772,6 +4916,10 @@ fn discard_payloads_import_at_the_live_discard_point() {
 /// G1 (fairness gate) and amendment 43.2: R3 is the opponent's pending
 /// library-search plan only; V's own pending search refuses R3b
 /// (`own_library_search`), decided by the pending effect's owner.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn r3_refuses_only_the_opponents_library_search() {
     use crate::effect::library_choice_search_v2::plan_future_v3;
@@ -4826,6 +4974,10 @@ fn r3_refuses_only_the_opponents_library_search() {
 /// is live, the payload is built, its import passes the fail-closed checks
 /// and presents the live decision (same actor and menu size), and AC3's
 /// menu bijection and rollout hold from the export.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn optional_cost_and_madness_records_travel_and_import() {
     let mut seen = [0usize; 2];
