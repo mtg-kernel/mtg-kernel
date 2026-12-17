@@ -1703,20 +1703,10 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    // A land whose own mana abilities already add {C} keeps them; the
-    // granted ability adds nothing they lack. Once an effect removed those
-    // abilities (Spreading Seas, a moon), the grant is all that adds {C}.
+    // Report the grant independently of the printed ability. The shared
+    // menu can merge identical taps without losing a choice on Ancient Tomb.
     let printed_active =
         crate::continuous_characteristics_v1::printed_abilities_active(state, object);
-    let def = printed(state, object);
-    if printed_active
-        && (def.mana_ability_def.is_some()
-            || def
-                .primary_mana_ability_choices(state.objects.get(object).mana_choice_color())
-                .contains(&ManaColor::C))
-    {
-        return Vec::new();
-    }
     let name = crate::engine::effective_name(state, object);
     let granted_at = e5b
         .hamlet_names

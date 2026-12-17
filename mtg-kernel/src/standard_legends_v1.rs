@@ -388,10 +388,14 @@ fn partition_land_grants(
     def.primary_mana_ability_choices_into(live.mana_choice_color(), &mut primary);
     let mut separate = ManaColorSetV1::new();
     colors.retain(|&color| {
-        if color == ManaColor::C {
-            return true;
-        }
         let distinct = if primary.contains(color) {
+            // Urza's Saga has no tap of its own until chapter I resolves.
+            // Before then, Hamlet supplies the sole ordinary colorless tap.
+            if color == ManaColor::C
+                && !crate::standard_cards_v1::mana_abilities_active(state, object, def)
+            {
+                return true;
+            }
             // Mine and Paradise implement the rest of the ability in the
             // tap observer, outside the generated tap-for-one recipe.
             def.mana_ability_def.is_some_and(|ability| ability != plain)
