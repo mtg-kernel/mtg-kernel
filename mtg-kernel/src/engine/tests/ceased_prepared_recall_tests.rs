@@ -716,7 +716,7 @@ fn a_copy_of_a_departed_counterspell_keeps_a_ceased_prepared_recall_target() {
     resolve_top(&mut state);
     assert_eq!(state.objects.get(lower).zone, Zone::Graveyard);
     let copy = keep_the_copied_target(&mut state, recall);
-    assert_eq!(state.stack, [copy.clone()]);
+    assert_eq!(state.stack.as_slice(), std::slice::from_ref(&copy));
     assert_eq!(copy.targets, [Target::Object(recall)]);
     assert_eq!(check(&copy, &state), Ok(()));
     assert_eq!(stack_target_legalities(&copy, &state), Ok(vec![false]));
