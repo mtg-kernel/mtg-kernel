@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import paper_paired_ppo_v1 as study
 from paper_supervisor_v1 import control, guards, process
 from paper_supervisor_v1.common import WIDTHS, digest, endpoint, supervisor_digest
+from paper_supervisor_v1.study import EnvironmentalVoid
 
 
 def pair():
@@ -134,10 +135,29 @@ class Supervisor(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stop"):
             g()
 
+    def test_interruption_is_bound_to_one_active_study_job(self):
+        job = dict(op="block", ordinal=0, attempt=0, block=4)
+        request = dict(manifest=dict(scope="study", operator="op"), job=job, identity=digest(1))
+        path = self.root / "incident.json"
+        process.check_incident(path, request, self.root)
+        control.publish(path, dict(operator="op", allocation_sha256=digest(1), incident="facility outage",
+                                   job=[0, 0, 4]))
+        with self.assertRaisesRegex(EnvironmentalVoid, "facility outage"):
+            process.check_incident(path, request, self.root)
+        for bad in (dict(request, identity=digest(2)), dict(request, job=dict(job, attempt=1)),
+                    dict(request, manifest=dict(scope="qualify", operator="op"))):
+            with self.assertRaises(ValueError):
+                process.check_incident(path, bad, self.root)
+        endpoint(self.root, job, 4).touch()
+        with self.assertRaises(ValueError):
+            process.check_incident(path, request, self.root)
+
     def test_tree_termination_includes_descendants(self):
         # The descendant holds the pipe until killed. EOF is the proof, with
         # no reliance on PID reuse or how long scheduling happened to take.
         script = ("import subprocess,sys;sys.stdin.buffer.read(1);"
+                  f"sys.path.insert(0,{str(study.ROOT / 'python/tools')!r});"
+                  "from paper_supervisor_v1.process import verify_containment;verify_containment();"
                   "subprocess.Popen([sys.executable,'-c','import time;print(42,flush=True);time.sleep(30)']);"
                   "import time;time.sleep(30)")
         messages = Queue()

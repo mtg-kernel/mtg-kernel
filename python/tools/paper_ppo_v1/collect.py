@@ -13,6 +13,7 @@ from paper_paired_ppo_v1 import require
 from . import protocol
 from .net8 import WIDTHS
 from .revealed import canonicalize
+from .retained import Store
 from .update import Decision, Pick
 
 
@@ -118,7 +119,8 @@ def exchange(reader, writer, plan, policies, limit, progress=None):
     pending = []
     transcript = sha256()
     roles = defaultdict(int)
-    round_id = retained = started = 0
+    store = Store(limit)
+    round_id = started = 0
     active = set()
     writer.write(protocol.framed(plan.config))
     writer.flush()
@@ -129,6 +131,9 @@ def exchange(reader, writer, plan, policies, limit, progress=None):
         _selected(pending, header["selected"])
         if "games" in header:
             require(not payload and "rows" not in header and started == len(games), "early terminal frame")
+            if progress is not None:
+                progress("collection", rounds=round_id, completed=started, retained=store.retained,
+                         raw=store.raw, policy_steps=sum(roles.values()))
             return _finish(plan, games, header, transcript, roles)
 
         rows = header["rows"]
@@ -137,6 +142,7 @@ def exchange(reader, writer, plan, policies, limit, progress=None):
         require(all(type(i) is int and 0 <= i < len(games) for i in current)
                 and current == sorted(set(current)), "duplicate or reordered games")
         states, groups, pending = [], defaultdict(list), []
+        live = 0
         for i, (row, arrays) in enumerate(zip(rows, protocol.packet_arrays(rows, payload), strict=True)):
             k = row["game"]
             if k >= started:
@@ -151,12 +157,12 @@ def exchange(reader, writer, plan, policies, limit, progress=None):
             groups[row["role"]].append(i)
             roles[row["role"]] += 1
             if training and row["actor"] == entry.opening["learner_seat"]:
-                retained += sum(map(len, arrays.values()))
-                require(retained <= limit, "learner tensor byte limit exceeded")
+                live += sum(map(len, arrays.values())) + 4 * len(arrays)
+                store.check(live)
         active = set(current)
         if progress is not None and round_id % 128 == 0:
             progress("collection", rounds=round_id, completed=started - len(active),
-                     retained=retained, policy_steps=sum(roles.values()))
+                     retained=store.retained, raw=store.raw, policy_steps=sum(roles.values()))
         scores = [None] * len(rows)
         for role, indices in groups.items():
             batch = policies[role].score([states[i] for i in indices])
@@ -166,7 +172,8 @@ def exchange(reader, writer, plan, policies, limit, progress=None):
         for row, state, score in zip(rows, states, scores, strict=True):
             k = row["game"]
             keep = training and row["actor"] == plan.entries[k].opening["learner_seat"]
-            pending.append((row, games[k], state if keep else None, score))
+            pending.append((row, games[k], store.keep(state) if keep else None, score))
+        store.check(live)
         reply = protocol.framed(dict(request_sha256=request, scores=scores))
         transcript.update(sha256(reply).digest())
         writer.write(reply)

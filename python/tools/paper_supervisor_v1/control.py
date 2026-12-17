@@ -16,6 +16,7 @@ from paper_ppo_v1.store import Pin, _sync_directory
 from .common import WIDTHS, digest, endpoint, supervisor_digest
 from .guards import GIB, Guard
 from .process import invoke
+from .study import EnvironmentalVoid
 
 
 def publish(path, record):
@@ -140,11 +141,11 @@ def checked_qualification(plan, runtime, machine):
 
 
 class Controller:
-    def __init__(self, manifest, manifest_sha, probing):
+    def __init__(self, manifest, manifest_sha, probing, *, start=None):
         self.manifest, self.manifest_sha = manifest, manifest_sha
         self.root = Path(manifest["output"])
         self.formal = manifest["scope"] == "study"
-        self.began = time.monotonic_ns()
+        self.began = time.monotonic_ns() if start is None else start
         self.end = self.began + manifest["max_total_ms"] * 1_000_000
         if probing:
             self.root.mkdir(mode=0o700)
@@ -162,7 +163,8 @@ class Controller:
     def invoke(self, label, timeout_ms, **request):
         self.guard(force=True)
         deadline = min(self.end, time.monotonic_ns() + min(timeout_ms, self.manifest["max_job_ms"]) * 1_000_000)
-        return invoke(self.root, label, dict(request, manifest=self.manifest), deadline, self.guard)
+        return invoke(self.root, label, dict(request, manifest=self.manifest,
+                      gpu_uuid=self.guard.identity["gpu"]["uuid"]), deadline, self.guard)
 
     def probe(self):
         answers = [self.invoke("probe-" + str(i), self.manifest["max_job_ms"], job={"op": "probe"})
@@ -180,8 +182,14 @@ class Controller:
         index = job["ordinal"]
         label = "-".join(str(job[k]) for k in ("op", "ordinal", "attempt", "block", "opponent", "seat") if k in job)
         before = time.monotonic_ns()
-        answer = self.invoke(label, timeout_ms, job=job, identity=self.identity, runtime=self.runtime,
-                             start=self.starts[index], width=self.width)
+        try:
+            answer = self.invoke(label, timeout_ms, job=job, identity=self.identity, runtime=self.runtime,
+                                 start=self.starts[index], width=self.width)
+        except EnvironmentalVoid:
+            require(job["op"] == "block" and not endpoint(self.root, job, job["block"]).exists(),
+                    "interruption raced with publication")
+            self.guard(force=True)
+            raise
         result = answer.pop("result")
         require(answer.pop("runtime") == self.runtime, "worker identity mismatch")
         if job["op"] == "development":
@@ -200,8 +208,15 @@ class Controller:
         self.runtime, self.starts = probe["runtime"], probe["starts"]
         require(self.runtime["binary"] == self.manifest["binary_sha256"], "wrong probe binary")
         prior = self.manifest.get("study", {}).get("prior_preflight_ms", 0)
-        self.end -= (prior + probe["elapsed_ms"]) * 1_000_000
-        self.probe_ms = probe["elapsed_ms"]
+        charges = [json.loads(p.read_bytes()) for p in self.root.glob("charge-*.json")]
+        require(any(c["manifest_sha256"] == self.manifest_sha and c["mode"] == "probe"
+                    and c["status"] == "complete" and c["result_sha256"] == probe_sha
+                    and c["elapsed_ms"] >= probe["elapsed_ms"] for c in charges),
+                "missing probe charge")
+        require(all(type(c["elapsed_ms"]) is int and c["elapsed_ms"] > 0 for c in charges),
+                "invalid preflight charge")
+        self.probe_ms = sum(c["elapsed_ms"] for c in charges)
+        self.end -= (prior + self.probe_ms) * 1_000_000
         if self.formal:
             # Use the width with an actual full-block replay, even if small
             # timing differences put a neighboring width first on a rerun.
@@ -211,7 +226,7 @@ class Controller:
         if self.formal:
             from .study import run_study
             plan = dict(self.manifest["study"], manifest_sha256=self.identity, max_total_ms=self.manifest["max_total_ms"],
-                        allocation_sha256=digest(self.guard.identity), preflight_ms=prior + probe["elapsed_ms"] + self.elapsed())
+                        allocation_sha256=digest(self.guard.identity), preflight_ms=prior + self.probe_ms + self.elapsed())
             return run_study(plan, self.starts, self.execute, self.publish)
         return self.qualify()
 

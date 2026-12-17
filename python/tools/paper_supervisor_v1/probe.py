@@ -12,6 +12,7 @@ from paper_paired_ppo_v1 import require
 from paper_ppo_v1 import protocol, store
 from paper_ppo_v1.collect import decode
 from paper_ppo_v1.models import Learner, Opponent
+from paper_ppo_v1.retained import Store
 from paper_ppo_v1.update import Decision, Pick, update
 
 
@@ -64,6 +65,8 @@ def measure(manifest, start, directory, widths):
     # Warm up both networks, CUDA and Adam before comparing widths.
     _score(models, rows, states, widths[-1])
     _, _, expected = _synthetic(Learner(arm, seed, device), learners, directory)
+    store_in_memory = Store(manifest["tensor_bytes"])
+    packed = [store_in_memory.keep(s) for s in learners]
     samples, baseline = [], None
     for width in widths:
         before = perf_counter_ns()
@@ -72,11 +75,12 @@ def measure(manifest, start, directory, widths):
         if baseline is None:
             baseline = scores
         require(np.allclose(scores, baseline, rtol=1e-4, atol=1e-5), "probe logits or values diverged")
-        update_ns, io_ns, digest = _synthetic(Learner(arm, seed, device), learners, directory)
+        update_ns, io_ns, digest = _synthetic(Learner(arm, seed, device), packed, directory)
         require(digest == expected, "probe update not repeatable")
         samples.append(dict(width=width, inference_ns=inference_ns, update_ns=update_ns, io_ns=io_ns,
                             max_abs_error=float(np.abs(scores - baseline).max()), update_sha256=digest))
     return dict(arm=arm, menus=len(rows), packet_sha256=request, collection_ns=collection_ns,
+                retained_bytes=store_in_memory.retained,
                 learner_bytes=sum(sum(map(len, a.values())) for i, a in enumerate(arrays)
                                   if rows[i]["actor"] == plan.entries[i].opening["learner_seat"]),
                 samples=samples)

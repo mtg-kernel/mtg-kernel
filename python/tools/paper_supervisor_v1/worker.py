@@ -33,6 +33,12 @@ def execute(request, directory):
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
     torch.cuda.set_device(device)
+    actual = getattr(torch.cuda.get_device_properties(device), "uuid", None)
+    if actual is None:
+        require(torch.cuda.device_count() == 1, "cannot verify CUDA ordinal")
+    else:
+        require(str(actual).lower().removeprefix("gpu-") == request["gpu_uuid"].lower().removeprefix("gpu-"),
+                "CUDA device differs from monitored GPU")
     require(os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8", "CUDA workspace not pinned")
 
     def identity():
@@ -142,6 +148,8 @@ def check_restore(model):
 if __name__ == "__main__":
     if sys.stdin.buffer.read(1) != b"1":
         raise SystemExit("missing supervisor")
+    from .process import verify_containment
+    verify_containment()
     path = Path(sys.argv[1])
     answer = execute(json.loads(path.read_bytes()), path.parent.parent)
     with (path.parent / "answer.json").open("xb") as output:
