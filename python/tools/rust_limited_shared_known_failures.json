@@ -48,7 +48,6 @@
   "infoset_v1::tests::combat_scan_payloads_import_at_the_live_scan_point",
   "infoset_v1::tests::discard_payloads_import_at_the_live_discard_point",
   "infoset_v1::tests::optional_cost_and_madness_records_travel_and_import",
-  "infoset_v1::tests::released_exports_are_unchanged_by_the_hand_token_fix",
-  "rl_session::flat_action_v4::search_state::sampler_tests::v4_search_sampler_historical_source_crosses_opponent_zones_both_seats"
+  "infoset_v1::tests::released_exports_are_unchanged_by_the_hand_token_fix"
  ]
 }
