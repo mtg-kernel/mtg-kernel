@@ -137,19 +137,57 @@ fn byte_limit_and_one_above() {
     }
 }
 
+fn workshop(actor: PlayerId, artifacts: usize) -> (GameState, ObjectId) {
+    let mut state = ready_state_for(actor);
+    let land = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
+    for _ in 0..8 {
+        let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+        state.objects.get_mut(tower).tapped = true;
+    }
+    for _ in 0..artifacts {
+        put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    }
+    (state, land)
+}
+
+#[test]
+fn contamination_checks_the_replaced_output() {
+    for actor in SEATS {
+        for ((mut state, land), amount) in [
+            (board(actor, ManaColor::U, 9), 1_u8),
+            (board(actor, ManaColor::W, 9), 1),
+            (workshop(actor, 3), 1),
+            (board(actor, ManaColor::U, 0), 0),
+        ] {
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            let sources = super::gather_sources(actor, &state);
+            let mut pool = [u8::MAX; 6];
+            assert_eq!(sources.len(), usize::from(amount));
+            if amount == 1 {
+                assert_eq!(sources[0].id, land);
+                assert_eq!(sources[0].choices, [ManaColor::B]);
+                assert_eq!(sources[0].yield_per_tap, 1);
+            }
+            pool[ManaColor::B.pool_index()] -= amount;
+            state.players[actor.index()].mana_pool = pool;
+            issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            assert!(state.objects.get(land).tapped);
+            assert!(state.engine.halted.is_none());
+            assert_eq!(state.players[actor.index()].mana_pool, [u8::MAX; 6]);
+        }
+    }
+}
+
 #[test]
 fn workshop_counts_nine_urzas_lands_only_with_metalcraft() {
     for actor in SEATS {
         for (artifacts, name, amount) in [(2, "Sol Ring", 1), (3, PORTAL, 9)] {
-            let mut state = ready_state_for(actor);
-            let land = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
-            for _ in 0..8 {
-                let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
-                state.objects.get_mut(tower).tapped = true;
-            }
-            for _ in 0..artifacts {
-                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-            }
+            let (mut state, land) = workshop(actor, artifacts);
             let spell = put(&mut state, actor, name, Zone::Hand);
             let mut chosen = state.clone();
             issue_and_step_for_test(&mut chosen, Action::ActivateManaAbility(land)).unwrap();

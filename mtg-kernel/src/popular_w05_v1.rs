@@ -88,7 +88,7 @@ pub(crate) fn cleanup(state: &mut GameState) {
     }
 }
 
-const GREAT_HALL: &str = "Great Hall of the Biblioplex";
+pub(crate) const GREAT_HALL: &str = "Great Hall of the Biblioplex";
 
 pub fn great_hall() -> EffectOp {
     op(OpV1::AnimateIfNotCreature)

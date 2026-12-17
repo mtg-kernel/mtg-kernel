@@ -1276,6 +1276,11 @@ fn semantic_category(semantic: &ActionSemanticV1) -> Result<&'static str, String
                 "matched-uniform frozen benchmark does not encode separate land-type taps".into(),
             );
         }
+        ActionSemanticV1::ActivateReplacedManaAbilityV1 { .. } => {
+            return Err(
+                "matched-uniform frozen benchmark does not encode replaced mana abilities".into(),
+            );
+        }
         ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. } => {
             return Err("matched-uniform frozen benchmark requires a separate successor for two-object mana costs".into());
         }

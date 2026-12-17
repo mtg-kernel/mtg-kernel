@@ -18,8 +18,11 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 46 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
+/// 47 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
 /// more than eight mana in chosen taps and automatic payment (#1325).
+///
+/// 45 preserves distinct costs and effects under Contamination and
+/// checks space for the final ordinary and restricted mana (#1317).
 ///
 /// 43 keeps the colorless tap granted by Imprisoned in the Moon free
 /// of the enchanted permanent's printed object costs (#1316).
@@ -160,7 +163,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 46;
+pub const ENGINE_RULES_VERSION_V1: u32 = 47;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

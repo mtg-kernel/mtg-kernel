@@ -706,41 +706,72 @@ fn a_crossing_draw_step_dredge_answer_scans_nothing_after_the_crossing() {
     );
 }
 
-/// A land tapped for mana under Contamination: a crossing at the underlying
-/// tap or mana stops the activation before the pool is rewritten or the
-/// replacement {B} is added. Every charge of the activation's interval, made
-/// the crossing, ends the interval at that charge.
+/// A crossing in the cost, tap or replacement mana ends the activation
+/// there. A restricted unit and its receipt must commit together.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_crossing() {
-    use crate::engine::{self, Action};
+    use crate::engine::{self, Action, ReplacedManaAbilityV1};
+    use crate::mana::ManaColor;
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::state::Zone;
 
     let mut late = Vec::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
-        let mut state = ready_state_for(actor);
-        put(&mut state, actor, "Contamination", Zone::Battlefield);
-        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
-        engine::advance_until_decision(&mut state);
-        let action = Action::ActivateManaAbility(forest);
-        let mut answered = state.clone();
-        take_driver_counts_v1();
-        engine::step(&mut answered, action.clone()).unwrap();
-        engine::advance_until_decision(&mut answered);
-        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
-        assert!(cost >= 2, "{cost}");
-        for k in 1..=cost {
-            let mut branch = state.clone();
-            with_bound_v1(k - 1, || {
-                take_driver_counts_v1();
-                let _ = engine::step(&mut branch, action.clone());
-                engine::advance_until_decision(&mut branch);
-                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
-                if ended_at != k {
-                    late.push((actor, k, ended_at));
-                }
-            });
+        for (name, floating, choice) in [
+            ("Forest", 0, None),
+            ("Skycloud Expanse", 255, None),
+            ("Mishra's Workshop", 255, None),
+            (
+                "Talon Gates of Madara",
+                255,
+                Some(ReplacedManaAbilityV1::Printed(ManaColor::W)),
+            ),
+            (
+                "Plaza of Heroes",
+                255,
+                Some(ReplacedManaAbilityV1::Restricted(ManaColor::W)),
+            ),
+        ] {
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Contamination", Zone::Battlefield);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = floating;
+            engine::advance_until_decision(&mut state);
+            let start = state.engine.event_history.len();
+            let action = match choice {
+                None => Action::ActivateManaAbility(land),
+                Some(ability) => Action::ActivateReplacedManaAbilityV1(land, ability, None),
+            };
+            let mut answered = state.clone();
+            take_driver_counts_v1();
+            engine::step(&mut answered, action.clone()).unwrap();
+            engine::advance_until_decision(&mut answered);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            assert!(cost >= 2, "{cost}");
+            for k in 1..=cost {
+                let mut branch = state.clone();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    crate::step_bound_v1::late_writes_v1::take();
+                    let _ = engine::step(&mut branch, action.clone());
+                    engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let writes = crate::step_bound_v1::late_writes_v1::take();
+                    if ended_at != k || !writes.is_empty() {
+                        late.push((actor, name, k, ended_at, writes));
+                    }
+                    if matches!(name, "Mishra's Workshop" | "Plaza of Heroes") {
+                        let events = branch.engine.event_history.range_v2(start..);
+                        let recorded = events.iter().any(|event| {
+                            matches!(event, crate::event::CommittedEvent::ManaAdded { player, .. } if *player == actor)
+                        });
+                        let seat = &branch.players[actor.index()];
+                        assert_eq!(seat.restricted_mana_pool.0.len(), usize::from(recorded));
+                        assert_eq!(seat.mana_pool[ManaColor::B.pool_index()], 255);
+                    }
+                });
+            }
         }
     }
     println!(
@@ -749,7 +780,7 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
     );
     assert!(
         late.is_empty(),
-        "(seat, crossing charge, ended at): {late:?}"
+        "(seat, source, crossing charge, ended at, late writes): {late:?}"
     );
 }
 

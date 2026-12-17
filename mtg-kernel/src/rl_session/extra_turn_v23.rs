@@ -178,14 +178,12 @@ impl FastActorSessionV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_observation_v6::tests::{put, ready_state};
+    use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
 
     #[test]
     fn complete_ordered_binding_observation_identity_seat_and_menu_changes_refuse_readonly() {
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state();
-            state.active_player = actor;
-            state.priority_player = actor;
+            let mut state = ready_state_with_turn_authority(actor);
             put(&mut state, actor, "Forest", Zone::Hand);
             put(&mut state, actor, "Mountain", Zone::Hand);
             let mut session = FastActorSessionV1::from_extra_turn_v23_fixture_state(state);
