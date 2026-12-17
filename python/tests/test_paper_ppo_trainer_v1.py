@@ -193,8 +193,8 @@ class Learners(unittest.TestCase):
     def test_synthetic_complete_block_publishes_and_replays_one_primary_file(self):
         # Exercise the actual orchestration, learner and optimizer. The native
         # process and reference opponent alone are doubles. No game is played.
-        def synthetic(_binary, plan, policies, limit):
-            return collect.exchange(transcript(plan), io.BytesIO(), plan, policies, limit)
+        def synthetic(_binary, plan, policies, limit, progress):
+            return collect.exchange(transcript(plan), io.BytesIO(), plan, policies, limit, progress)
 
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "synthetic"
@@ -207,7 +207,9 @@ class Learners(unittest.TestCase):
             args = dict(current=None, previous=None, g115=path)
             endpoint = path.with_name("primary")
             with patch.object(trainer, "collect", side_effect=synthetic), patch.object(trainer, "Opponent", return_value=stub):
-                report = run.block(1, **args, output=endpoint)
+                phases = []
+                report = run.block(1, **args, output=endpoint, progress=lambda phase, **kw: phases.append(phase))
+                self.assertEqual([p for p in phases if p != "collection"], ["collect", "update", "publish"])
                 self.assertEqual(report["games"], 1620)
                 self.assertEqual(report["optimizer"]["adam_step"], 52)
                 self.assertEqual(report["optimizer"]["decisions"], 1620)

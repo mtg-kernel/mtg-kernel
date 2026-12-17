@@ -12,6 +12,7 @@ import numpy as np
 from paper_paired_ppo_v1 import require
 from . import protocol
 from .net8 import WIDTHS
+from .revealed import canonicalize
 from .update import Decision, Pick
 
 
@@ -29,7 +30,7 @@ def decode(row, arrays):
                 and len(fields["edge_child"]) == len(fields["edge_parent"]) == len(fields["edge_label"])
                 and _in_range(fields["edge_parent"], n) and _in_range(fields["edge_child"], n)
                 and _in_range(columns, 2 if row["head"] == 5 else n), "invalid graph references")
-        return dict(fields, head=row["head"])
+        return canonicalize(dict(fields, head=row["head"]))
     fields = {name: np.frombuffer(arrays[name], "<f4").reshape(-1, width) for name, width in WIDTHS.items()}
     fields.update({name: np.frombuffer(arrays[name], "<i8") for name in protocol.INTS})
     n = len(fields["object_features"])
@@ -110,7 +111,7 @@ def _selected(pending, selected):
             game.picks[-1].append(Pick(state, action, logp))
 
 
-def exchange(reader, writer, plan, policies, limit):
+def exchange(reader, writer, plan, policies, limit, progress=None):
     """Only the selected, actor-visible tensor arrays enter score(). No game metadata."""
     training = plan.config["job"]["kind"] == "training"
     games = [_Game() for _ in plan.entries]
@@ -153,6 +154,9 @@ def exchange(reader, writer, plan, policies, limit):
                 retained += sum(map(len, arrays.values()))
                 require(retained <= limit, "learner tensor byte limit exceeded")
         active = set(current)
+        if progress is not None and round_id % 128 == 0:
+            progress("collection", rounds=round_id, completed=started - len(active),
+                     retained=retained, policy_steps=sum(roles.values()))
         scores = [None] * len(rows)
         for role, indices in groups.items():
             batch = policies[role].score([states[i] for i in indices])
@@ -170,13 +174,13 @@ def exchange(reader, writer, plan, policies, limit):
         round_id += 1
 
 
-def collect(executable, plan, policies, limit):
+def collect(executable, plan, policies, limit, progress=None):
     """Exactly one native process. Failed, interrupted or trailing output cannot reach update()."""
     require(type(limit) is int and limit > 0, "missing tensor byte limit")
     with subprocess.Popen([str(Path(executable).resolve(strict=True)), "--paper-ppo-v1"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
-            result = exchange(proc.stdout, proc.stdin, plan, policies, limit)
+            result = exchange(proc.stdout, proc.stdin, plan, policies, limit, progress)
             proc.stdin.close()
             require(not proc.stdout.read(1) and proc.wait() == 0, "native collector failed")
             return result
