@@ -155,7 +155,7 @@ impl Tap {
         // Sacrifice precedes the tap observers. Only near the limit do
         // we need their exact battlefield, e.g. a Cub sacrificed to the
         // land it animated. Project membership without firing events.
-        let mut after_cost;
+        let after_cost;
         let observers =
             if let (ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1, Some(victim)) =
                 (self.cost, target)
