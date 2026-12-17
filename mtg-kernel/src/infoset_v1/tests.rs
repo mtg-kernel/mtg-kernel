@@ -290,7 +290,9 @@ fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
         for viewer in [PlayerId::P0, PlayerId::P1] {
             let input = token_input(state, viewer, &lists);
             let check = |mode: &str, result: Result<InfosetV1, ExportErrorV1>| {
-                let error = result.err().expect("Limited must not publish a payload");
+                let Err(error) = result else {
+                    panic!("Limited must not publish a payload");
+                };
                 assert_eq!(
                     crate::agent_bridge_infoset_v1::export_refusal_subclass_v1(&error),
                     "limited_catalog",

@@ -274,6 +274,11 @@ mod tests {
         let mut scratch = FlatV4EncodeScratchV1::default();
         let mut checked = 0;
         let mut decisions_per_seat = [0_u32; 2];
+        #[cfg(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
+        let mut first_rod_refusal = None;
         for (index, deck) in DECKS.iter().enumerate() {
             let mut session = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
                 900 + index as u64,
@@ -287,6 +292,45 @@ mod tests {
                 let FastActorResponseV1::Decision(decision) = session.current_response() else {
                     break;
                 };
+                let row = (turn % u64::from(decision.legal_action_count)) as u32;
+                // Only Foundations publishes the Rod's equipment damage source.
+                // That receipt survives resolution. Keep playing the same rows
+                // and check both legacy scorers at every unsupported decision.
+                #[cfg(all(
+                    feature = "limited-fdn-fixtures",
+                    not(feature = "standard-magezero-fixtures")
+                ))]
+                if *deck == "Affinity"
+                    && crate::equipment_damage_source_v4::requires_successor(session.game_state())
+                {
+                    let state = session.game_state();
+                    if first_rod_refusal.is_none() {
+                        first_rod_refusal = Some((31 + index, turn, state.turn, state.step));
+                        assert!(state.engine.event_history.iter().any(|event| matches!(
+                            event,
+                            crate::event::CommittedEvent::EquipmentDamagePublishedV4 { publication }
+                                if publication.item.v4.granted_by.is_some_and(|source|
+                                    crate::card_def::CARD_DEFS[usize::from(source.card_def)].name
+                                        == "Black Mage's Rod")
+                        )));
+                    }
+                    session.assert_crystal_observation_refusal_v4();
+                    let reason = "Action(CorruptCurrentBinding)";
+                    assert_eq!(
+                        encode_flat_v4_tensor_v1(&session, &mut scratch).err(),
+                        Some(FlatV4EncodeErrorV1::Encode(reason.into()))
+                    );
+                    assert_eq!(
+                        harness.score_fast_session_v1(&session).err(),
+                        Some(format!(
+                            "V4 actor-visible encoding: {reason}; decision={decision:?}"
+                        ))
+                    );
+                    session
+                        .step(decision.episode_id, decision.step, row)
+                        .unwrap();
+                    continue;
+                }
                 let ours: EncodedFlatV4V1 = encode_flat_v4_tensor_v1(&session, &mut scratch)
                     .unwrap_or_else(|error| {
                         panic!(
@@ -319,12 +363,19 @@ mod tests {
                 );
                 decisions_per_seat[seat_index] += 1;
                 checked += 1;
-                let row = (turn % u64::from(decision.legal_action_count)) as u32;
                 session
                     .step(decision.episode_id, decision.step, row)
                     .unwrap();
             }
         }
+        #[cfg(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
+        assert_eq!(
+            first_rod_refusal,
+            Some((33, 83, 8, crate::state::Step::Main1))
+        );
         assert!(checked >= 400, "only {checked} decisions checked");
         assert!(
             decisions_per_seat.iter().all(|&count| count > 0),

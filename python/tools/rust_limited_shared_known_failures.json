@@ -9,7 +9,5 @@
   "phase1_registry_transfer_v1::": "Transfers the compiled default registry; a Limited build refuses it (compiled card IDs differ from embedded registry).",
   "regret_census_v1::": "Pauper self-play census over the default-registry encoders and hidden-state samplers (CorruptCurrentBinding, HiddenReferenceConflict under Limited)."
  },
- "cases": [
-  "agent_bridge_flat_v4_encode::tests::extension_tensor_equals_the_harness_tensor_on_live_decisions"
- ]
+ "cases": []
 }
