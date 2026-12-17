@@ -2554,7 +2554,7 @@ jobs:
       - name: Require every listed test in exactly one part
         run: python3 python/tools/check_rust_integration_parts.py --listed workspace-lib-lists --parts workspace-lib-parts --count 4
 
-  # The Python shards of one system test the same two default-feature
+  # The Python shards of one system test the same three default-feature
   # binaries. One hosted job per system builds them once (each shard built
   # them again, 10 to 22 minutes apiece) and hands them to the shards.
   python-env-build:
@@ -2625,7 +2625,7 @@ jobs:
           scope: python-env
 
       - name: Build release JSONL environment
-        run: cargo build --release --locked --bin kernel_rl_env --bin agent_bridge_v1
+        run: cargo build --release --locked --bin kernel_rl_env --bin agent_bridge_v1 --bin native_expanded_training_run_v1
 
       - name: Save compiled Python environment
         if: success()
@@ -2643,6 +2643,7 @@ jobs:
           path: |
             target/release/kernel_rl_env${{ matrix.suffix }}
             target/release/agent_bridge_v1${{ matrix.suffix }}
+            target/release/native_expanded_training_run_v1${{ matrix.suffix }}
             target/release/build/mtg-kernel-*/out/*.rs
           if-no-files-found: error
           retention-days: 1
@@ -2682,6 +2683,7 @@ jobs:
     env:
       MTG_KERNEL_RL_ENV_BIN: ${{ github.workspace }}/target/release/kernel_rl_env${{ matrix.os == 'windows-2025' && '.exe' || '' }}
       MTG_KERNEL_AGENT_BRIDGE_V1_BIN: ${{ github.workspace }}/target/release/agent_bridge_v1${{ matrix.os == 'windows-2025' && '.exe' || '' }}
+      MTG_KERNEL_PAPER_TRAINER_BIN: ${{ github.workspace }}/target/release/native_expanded_training_run_v1${{ matrix.os == 'windows-2025' && '.exe' || '' }}
     steps:
       - name: Use Git Bash for bash steps on Windows
         if: runner.os == 'Windows'
@@ -2815,24 +2817,24 @@ jobs:
           mkdir -p target/release
           cp -R "$attempt"/. target/release/
           ls target/release/build/mtg-kernel-*/out
-          chmod +x target/release/kernel_rl_env* target/release/agent_bridge_v1*
+          chmod +x target/release/kernel_rl_env* target/release/agent_bridge_v1* target/release/native_expanded_training_run_v1*
           ls -l target/release
 
       # The Mac runners (Linux arm64) cannot run the shared x86-64 binaries,
-      # so they build the same two in their persistent target directory and
+      # so they build the same three in their persistent target directory and
       # place them, with this build's generated sources, as the step above.
       - name: Build the Python test binaries on an arm64 runner
         if: runner.arch == 'ARM64'
         run: |
           target_dir="${MTG_CI_TARGET_ROOT:?}/python-env"
           out_dir=$(CARGO_TARGET_DIR="$target_dir" CARGO_PROFILE_RELEASE_INCREMENTAL=true \
-            cargo build --release --locked --bin kernel_rl_env --bin agent_bridge_v1 --message-format=json-render-diagnostics |
+            cargo build --release --locked --bin kernel_rl_env --bin agent_bridge_v1 --bin native_expanded_training_run_v1 --message-format=json-render-diagnostics |
             jq -r 'select(.reason == "build-script-executed") | .out_dir | select(test("/build/mtg-kernel-[0-9a-f]+/out$"))')
           test -d "$out_dir"
           placed="target/release/build/$(basename "$(dirname "$out_dir")")/out"
           mkdir -p "$placed"
           cp "$out_dir"/*.rs "$placed/"
-          cp "$target_dir"/release/kernel_rl_env "$target_dir"/release/agent_bridge_v1 target/release/
+          cp "$target_dir"/release/kernel_rl_env "$target_dir"/release/agent_bridge_v1 "$target_dir"/release/native_expanded_training_run_v1 target/release/
           ls target/release/build/mtg-kernel-*/out
           ls -l target/release
 

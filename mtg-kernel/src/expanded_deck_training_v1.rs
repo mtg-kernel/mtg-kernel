@@ -6776,6 +6776,22 @@ fn compute_gae_targets_of_values_v1(
     })
 }
 
+/// A single whole-collection normalization for the paper learner. The caller
+/// supplies one baseline per physical decision, in schedule and decision order.
+pub(crate) fn paper_gae_v1(
+    values: &[f32],
+    returns: &[i8],
+    ordinals: &[usize],
+) -> Result<Vec<[f32; 2]>, String> {
+    let targets = compute_gae_targets_of_values_v1(values, returns, ordinals, 1.0, 0.9)?;
+    Ok(targets
+        .advantages
+        .into_iter()
+        .zip(targets.value_targets)
+        .map(|(a, v)| [a, v])
+        .collect())
+}
+
 /// Every group's raw `(advantage, value_target)` under the ordinary GAE, one
 /// episode at a time (the part of [`compute_gae_targets_of_values_v1`] before
 /// the whole-update normalization).

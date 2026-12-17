@@ -3,8 +3,9 @@
 [RL 06 rerun](paper_paired_ppo_design_v1.md) · [settings](paper_paired_ppo_settings_v1.md) · [opponent files](paper_ppo_bindings_v1.md)
 
 The [offline adapter](../../python/tools/paper_ppo_episodes_v1.py) expands the
-approved schedule into native input fragments. The runner still supplies
-the schema, output directory, backend, worker allocation and qualified
+approved schedule into native input fragments. The [synchronized trainer](paper_ppo_trainer_v1.md)
+reconstructs the schedule in Rust and binds both policies to their seats.
+The supervisor supplies output paths, worker allocation and qualified
 memory limits. Run the [five checks](../../python/tests/test_paper_ppo_episodes_v1.py)
 from the repository root with
 `python -B -m unittest discover -s python/tests -p test_paper_ppo_episodes_v1.py`.
@@ -44,16 +45,17 @@ actual policy assignment separately. The adapter checks the declared release
 checkpoint hash. Only a trusted runner can authenticate the files, the
 effective policy, the measured opening and the actor of each action.
 
-## What still prevents a run
+## Historical constraints and qualification
 
-* **One synchronized collection.** The [main trainer](https://github.com/mtg-kernel/mtg-kernel/blob/6e9a455e3ec01c2c2b71cfb68723da51e46439cd/mtg-kernel/src/native_expanded_training_run_v1.rs#L976-L984)
+* **One synchronized collection.** The [ordinary trainer](https://github.com/mtg-kernel/mtg-kernel/blob/6e9a455e3ec01c2c2b71cfb68723da51e46439cd/mtg-kernel/src/native_expanded_training_run_v1.rs#L976-L984)
   caps an iteration at 1,024 games. Its [episode type](https://github.com/mtg-kernel/mtg-kernel/blob/6e9a455e3ec01c2c2b71cfb68723da51e46439cd/mtg-kernel/src/expanded_deck_training_v1.rs#L1693-L1752)
   lacks the historical combat field. Splitting into two updates changes
   learner weights between games. The [fork limit](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L95-L97)
   is 2,048. Its [remote net-8 path](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L6609-L6619)
   and [entity path](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1.rs#L6823-L6838)
   both bypass the [older CPU preparation limit](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/mtg-kernel/src/expanded_deck_training_v1/ordered_update_preparation.rs#L164-L174).
-  These code paths still need end-to-end qualification on the selected build.
+  The paper collector handles the whole schedule in one invocation.
+  It still needs end-to-end qualification on the selected build.
 * **Effective settings.** The [comparison script](https://github.com/WillWroble/mtg-kernel/blob/440881b7cae58c325ade56a5b772ef0b5166ec34/scripts/experiments/entities_compare_v1.sh#L345-L362)
   defaults to A48. The full-block branch specifies a 16,384 MiB trajectory
   batch bound. Net-8 needs the matched PPO option for the same full
@@ -225,9 +227,9 @@ settings, missing or mismatched devices, interruptions and the next CPU
 dropout mask. The second stream uses a CPU test double.
 The helpers never open or deserialize a checkpoint. These checks cannot
 establish GPU determinism, atomic publication or a real optimizer replay.
-The historical servers require integration before use. Verify which
-generator the pinned graph code consumes for leaf dropout and compare
-the full GPU update including reductions with repeated indices.
+The [in-process trainer](paper_ppo_trainer_v1.md) integrates these helpers,
+including the default learner-device generator used for leaf dropout.
+Compare the full GPU update including reductions with repeated indices.
 
 The proposed rerun still needs a qualified trainer and replay. No spending
 or launch is authorized.
