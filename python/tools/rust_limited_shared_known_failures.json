@@ -15,7 +15,6 @@
   "agent_bridge_v1::tests::infoset_v1_preview_keys_match_the_local_walk",
   "agent_bridge_v1::tests::infoset_v1_rides_every_eligible_decision_and_imports",
   "async_flat_scored_rollout_v1::tests::first_five_scorer_packets_have_exact_safe_golden",
-  "environment_randomization_v2::reset_physical_trajectory_goldens_v1::tests::direct_builder_matches_the_complete_portable_projection",
   "infoset_v1::face_down::v2_historical_face_down_exports_resume_after_public_zone_reset",
   "infoset_v1::face_down::v2_turn_up_does_not_rewrite_the_hidden_departure",
   "infoset_v1::fcast::ac1_f_cast_revealed_copies",
