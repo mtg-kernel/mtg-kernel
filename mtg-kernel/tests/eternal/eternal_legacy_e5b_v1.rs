@@ -2247,10 +2247,7 @@ fn herald_prices_both_ballista_symbols_and_skips_only_unpayable_x_after_reload()
                 if mana == 5 && x == 4 {
                     let mut forged = game.clone();
                     forged.engine.pending_cast.as_mut().unwrap().x_value = Some(3);
-                    assert!(matches!(
-                        engine::advance_until_decision(&mut restored(&forged)),
-                        Decision::Halted { .. }
-                    ));
+                    assert_x_restore_halts(&forged);
                     game = restored(&game);
                 }
                 check_stack_x(&mut game, spell, x, 2 * x);
@@ -2294,6 +2291,13 @@ fn check_stack_x(state: &mut GameState, spell: ObjectId, x: u16, value: u16) {
     assert_eq!(item.source, spell);
     assert_eq!(item.v4.x_value, x);
     assert_eq!(engine::object_mana_value(state, spell), value);
+}
+
+fn assert_x_restore_halts(forged: &GameState) {
+    assert!(matches!(
+        engine::advance_until_decision(&mut restored(forged)),
+        Decision::Halted { .. }
+    ));
 }
 
 #[test]
@@ -2447,11 +2451,31 @@ fn herald_allows_exile_prefixes_across_a_gap_but_only_payable_counts_can_finish(
                 assert_eq!(usize::from(selected_count), chosen);
                 assert_eq!(can_finish, chosen <= 3);
                 assert!(legal_targets.contains(&Target::Object(card)));
+                if chosen == 3 {
+                    // Either three or six is affordable, but only three
+                    // cards have actually been selected in this save.
+                    let mut stopped = state.clone();
+                    act(&mut stopped, Action::FinishEffectSelection);
+                    let mut forged = stopped.clone();
+                    forged.engine.pending_cast.as_mut().unwrap().x_value = Some(6);
+                    assert_x_restore_halts(&forged);
+                    let mut replay = restored(&stopped);
+                    check_stack_x(&mut replay, spell, 3, 4);
+                    assert_eq!(zone(&replay, card), Zone::Graveyard);
+                }
                 if !can_finish {
                     state = restored(&state);
                     let mut invalid = state.clone();
                     let _ = next(&mut invalid);
                     assert!(engine::step(&mut invalid, Action::FinishEffectSelection).is_err());
+                    let mut forged = state.clone();
+                    forged
+                        .engine
+                        .pending_cast
+                        .as_mut()
+                        .unwrap()
+                        .escape_exile_finished_v1 = true;
+                    assert_x_restore_halts(&forged);
                 }
                 act(&mut state, Action::ChooseEffectTarget(Target::Object(card)));
             }
@@ -2468,6 +2492,30 @@ fn herald_allows_exile_prefixes_across_a_gap_but_only_payable_counts_can_finish(
             assert_eq!(state.players[caster.index()].hand.len(), x);
             assert_eq!(state.players[caster.index()].life, 20 - x as i32);
         }
+    }
+}
+
+#[test]
+fn flash_of_insight_restore_binds_x_to_the_selected_blue_cards() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 0);
+        let spell = put(&mut state, caster, "Flash of Insight", Zone::Graveyard);
+        let first = put(&mut state, caster, "Ponder", Zone::Graveyard);
+        let second = put(&mut state, caster, "Brainstorm", Zone::Graveyard);
+        pool(&mut state, caster, &[ManaColor::U], 1);
+        cast(&mut state, spell, &[]);
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(first)),
+        );
+        act(&mut state, Action::FinishEffectSelection);
+        let mut forged = state.clone();
+        forged.engine.pending_cast.as_mut().unwrap().x_value = Some(2);
+        assert_x_restore_halts(&forged);
+        let mut replay = restored(&state);
+        check_stack_x(&mut replay, spell, 1, 3);
+        assert_eq!(zone(&replay, first), Zone::Exile);
+        assert_eq!(zone(&replay, second), Zone::Graveyard);
     }
 }
 

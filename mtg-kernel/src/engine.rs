@@ -1185,8 +1185,8 @@ pub struct PendingCast {
     pub convoke_chosen: Vec<EffectObjectBinding>,
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub convoke_finished: bool,
-    /// Nethergoyf's escape exiles "any number of other cards": true once the
-    /// caster stops exiling more after the card-type requirement is met.
+    /// True once the caster stops choosing graveyard cards for Nethergoyf's
+    /// escape or a spell whose X is the number of cards exiled.
     /// Only the eternal catalog sets it.
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub escape_exile_finished_v1: bool,
@@ -17903,7 +17903,7 @@ fn pending_cast_offer_metered_v1(
         let next = spell_costs_v1::herald_offer_x_v1(
             def,
             pending.spell,
-            method,
+            pending_quote_method_v1(pending, method),
             pending.mode_chosen.unwrap_or(0),
             pending.controller,
             state,
@@ -17911,6 +17911,22 @@ fn pending_cast_offer_metered_v1(
         )?;
         quote(next)
     })
+}
+
+fn pending_quote_method_v1(pending: &PendingCast, method: CastMethodV4) -> CastMethodV4 {
+    // Form and target previews that quote the base form still owe any announced
+    // escape payment (including selected graveyard cards) or sphinx-lore grant;
+    // kicker validation passes `finalized_cast_method` directly.
+    if (method == CastMethodV4::Normal
+        && (pending.sphinx_lore_v1.is_some()
+            || pending.source_contract.cast_method == CastMethodV4::Escape))
+        || (method == CastMethodV4::Omen
+            && pending.source_contract.cast_method == CastMethodV4::Escape)
+    {
+        pending.source_contract.cast_method
+    } else {
+        method
+    }
 }
 
 /// [`pending_cast_quote_v1`] whose compound-cost preview charges `meter`.
@@ -17923,19 +17939,7 @@ fn pending_cast_quote_metered_v1(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<spell_costs_v1::SpellManaPaymentV1> {
-    // Form and target previews that quote the base form still owe any announced
-    // escape payment (including selected graveyard cards) or sphinx-lore grant;
-    // kicker validation passes `finalized_cast_method` directly.
-    let method = if (method == CastMethodV4::Normal
-        && (pending.sphinx_lore_v1.is_some()
-            || pending.source_contract.cast_method == CastMethodV4::Escape))
-        || (method == CastMethodV4::Omen
-            && pending.source_contract.cast_method == CastMethodV4::Escape)
-    {
-        pending.source_contract.cast_method
-    } else {
-        method
-    };
+    let method = pending_quote_method_v1(pending, method);
     let reserved_graveyard = if pending_collect_evidence_minimum(def, pending).is_some() {
         pending
             .optional_additional_cost_chosen
@@ -25364,6 +25368,19 @@ pub(crate) fn validate_pending_cast_metered(
         || pending.hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost);
     let expected_seed_x =
         CastXCost::of(def, pending.kicked != Some(false)).seed(def, route_fixes_x);
+    // Finishing an exile-X selection fixes X before the driver writes the
+    // numeric answer. A save between those steps must already be payable
+    // at the chosen count, even when a longer prefix would cost less.
+    let finished_exile_x = if pending.escape_exile_finished_v1
+        && pending_x_graveyard_exile(pending, def, state).is_some()
+    {
+        Some(
+            u16::try_from(pending.sacrifice_chosen.len())
+                .map_err(|_| "exile count exceeds X range")?,
+        )
+    } else {
+        None
+    };
     if let Some(cost) = selected_cost {
         // A route-fixed X is known during announcement, before targets
         // (CR 601.2b-d). Only a player-selected X advances the X menu.
@@ -25382,7 +25399,7 @@ pub(crate) fn validate_pending_cast_metered(
             if pending.selected_x_v59().is_some() {
                 return Err("pending cast chose X before choosing kicker".to_string());
             }
-        } else if let Some(x_value) = pending.selected_x_v59() {
+        } else if let Some(x_value) = pending.selected_x_v59().or(finished_exile_x) {
             if u16::from(crate::standard_cards_v1::minimum_x(
                 def,
                 &pending.targets_chosen,
@@ -25391,9 +25408,7 @@ pub(crate) fn validate_pending_cast_metered(
             {
                 return Err("pending cast chose X below its targets' minimum".to_string());
             }
-            if additional_x
-                && forced_cast_x(pending, def, state).is_some_and(|forced| forced != x_value)
-            {
+            if forced_cast_x(pending, def, state).is_some_and(|forced| forced != x_value) {
                 return Err("announced X disagrees with its defining cost".into());
             }
             if !crate::eternal_pauper_e8b_v1::splice_code_valid_for_hand(
