@@ -2271,6 +2271,157 @@ fn sphere_prices_skycloud_before_adding_colorless_and_growth() {
 }
 
 #[test]
+fn ballista_spends_256_colorless_across_workshop_and_the_ordinary_pool() {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    for actor in [P0, P1] {
+        for sphere in [false, true] {
+            let mut state = game(actor);
+            let ballista = put(&mut state, actor, "Walking Ballista", Zone::Hand);
+            let workshop = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+            if sphere {
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Damping Sphere",
+                    Zone::Battlefield,
+                );
+                pool(&mut state, actor, &[], 255);
+                act(&mut state, Action::ActivateManaAbility(workshop));
+            } else {
+                let land = put(&mut state, actor, "Wasteland", Zone::Battlefield);
+                pool(&mut state, actor, &[], 252);
+                act(&mut state, Action::ActivateManaAbility(workshop));
+                act(&mut state, Action::ActivateManaAbility(land));
+            }
+            let mut loaded = reload_mana_game(&state);
+            let seat = &loaded.players[actor.index()];
+            assert_eq!(
+                mana(&loaded, actor, ManaColor::C),
+                if sphere { 255 } else { 253 }
+            );
+            assert_eq!(
+                seat.restricted_mana_pool.0.len(),
+                if sphere { 1 } else { 3 }
+            );
+            for unit in &seat.restricted_mana_pool.0 {
+                assert_eq!(unit.color, ManaColor::C);
+                assert_eq!(unit.restriction, ManaSpendRestrictionDef::ArtifactSpellV1);
+                assert_eq!(unit.source.object, workshop);
+                assert_eq!(
+                    unit.source.zone_change_count,
+                    loaded.objects.get(workshop).zone_change_count
+                );
+                assert_eq!(unit.source_card_def, loaded.objects.get(workshop).card_def);
+            }
+
+            cast(&mut loaded, ballista, &[]);
+            assert!(matches!(
+                next(&mut loaded),
+                Decision::ChooseEffectOption {
+                    option_count: 129,
+                    ..
+                }
+            ));
+            let mut invalid = loaded.clone();
+            next(&mut invalid);
+            let before = invalid.state_hash();
+            assert!(engine::step(&mut invalid, Action::ChooseEffectOption(129)).is_err());
+            assert_eq!(invalid.state_hash(), before);
+            for (x, left) in [(127, 2), (128, 0)] {
+                let mut game = reload_mana_game(&loaded);
+                act(&mut game, Action::ChooseEffectOption(x));
+                assert!(matches!(next(&mut game), Decision::CastSpellOrPass { .. }));
+                let item = game.stack.last().unwrap();
+                assert_eq!(item.source, ballista);
+                assert_eq!(item.v4.x_value, x);
+                let record = game
+                    .eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .vintage
+                    .cast_mana
+                    .iter()
+                    .find(|record| record.spell.object == ballista)
+                    .unwrap();
+                assert_eq!(record.total, 2 * x);
+                assert!(!record.colored);
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0, 0, 0, 0, 0, left]);
+                assert!(paid.restricted_mana_pool.0.is_empty());
+                settled(&mut game);
+                assert_eq!(game.objects.get(ballista).zone, Zone::Battlefield);
+                assert_eq!(
+                    game.objects.get(ballista).counters.plus1_plus1,
+                    i32::from(x)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_spell_quotes_keep_workshop_units_in_order_and_out_of_earthquake() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let first = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+        let second = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+        let land = put(&mut state, actor, "Wasteland", Zone::Battlefield);
+        let chalice = put(&mut state, actor, "Chalice of the Void", Zone::Hand);
+        let quake = put(&mut state, actor, "Earthquake", Zone::Hand);
+        pool(&mut state, actor, &[], 249);
+        // Float in reverse battlefield order. The fourth unit spent must
+        // come from the Workshop that was tapped second.
+        for source in [second, first, land] {
+            act(&mut state, Action::ActivateManaAbility(source));
+        }
+        let units = &state.players[actor.index()].restricted_mana_pool.0;
+        assert_eq!(units.len(), 6);
+        assert!(units[..3].iter().all(|unit| unit.source.object == second));
+        assert!(units[3..].iter().all(|unit| unit.source.object == first));
+        let mut artifact = reload_mana_game(&state);
+        cast(&mut artifact, chalice, &[]);
+        assert!(matches!(
+            next(&mut artifact),
+            Decision::ChooseEffectOption {
+                option_count: 129,
+                ..
+            }
+        ));
+        act(&mut artifact, Action::ChooseEffectOption(2));
+        settled(&mut artifact);
+        assert_eq!(artifact.objects.get(chalice).counters.charge, 2);
+        assert_eq!(mana(&artifact, actor, ManaColor::C), 250);
+        assert_eq!(
+            artifact.players[actor.index()]
+                .restricted_mana_pool
+                .0
+                .as_slice(),
+            &units[4..]
+        );
+
+        let mut sorcery = reload_mana_game(&state);
+        pool(&mut sorcery, actor, &[ManaColor::R], 0);
+        cast(&mut sorcery, quake, &[]);
+        assert!(matches!(
+            next(&mut sorcery),
+            Decision::ChooseEffectOption {
+                option_count: 251,
+                ..
+            }
+        ));
+        act(&mut sorcery, Action::ChooseEffectOption(250));
+        assert!(matches!(
+            next(&mut sorcery),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(sorcery.stack.last().unwrap().v4.x_value, 250);
+        let paid = &sorcery.players[actor.index()];
+        assert_eq!(paid.mana_pool, [0; 6]);
+        assert_eq!(&paid.restricted_mana_pool.0, units);
+    }
+}
+
+#[test]
 fn sphere_workshop_uses_the_restricted_pool_even_at_255_colorless() {
     use mtg_kernel::card_def::ManaSpendRestrictionDef;
     for actor in [P0, P1] {

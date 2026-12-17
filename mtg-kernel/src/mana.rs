@@ -409,12 +409,6 @@ fn spell_floating_pool(
 ) -> FloatingPool {
     let seat = &state.players[player.index()];
     let mut pool = FloatingPool::ordinary(seat.mana_pool);
-    // Count both stores for the opt-in instant/sorcery contract, including
-    // previously floated red from Tablet or Great Hall. Other contracts
-    // keep their existing limit.
-    let limit = u32::from(u8::MAX);
-    #[cfg(feature = "popular-202612-fixtures")]
-    let limit = if instant_or_sorcery { u32::MAX } else { limit };
     for (index, unit) in seat.restricted_mana_pool.0.iter().enumerate() {
         if authenticated_restricted_unit_v60(state, unit)
             && restriction_permits(
@@ -433,7 +427,7 @@ fn spell_floating_pool(
             )
         {
             let amount = &mut pool.available[unit.color.pool_index()];
-            *amount = amount.saturating_add(1).min(limit);
+            *amount = amount.saturating_add(1);
             pool.eligible.push((index, unit.color));
         }
     }
@@ -704,14 +698,10 @@ pub(crate) fn can_pay_owned_from_sources(
     })
 }
 
-fn plan_owned_from_sources_v1(
-    pips: &[Pip],
-    generic: u8,
-    player: PlayerId,
-    state: &GameState,
-    sources: &[ManaSource],
-) -> Option<PaymentPlan> {
-    let pool = spell_floating_pool(
+// Preserve the byte-sized projection used for noncast payments, including
+// unrestricted tagged mana. Spell quotes use the two stores at full width.
+fn noncast_floating_pool(state: &GameState, player: PlayerId) -> FloatingPool {
+    let mut pool = spell_floating_pool(
         state,
         player,
         false,
@@ -724,6 +714,20 @@ fn plan_owned_from_sources_v1(
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
+    if !pool.eligible.is_empty() {
+        pool.available = pool.available.map(|amount| amount.min(u32::from(u8::MAX)));
+    }
+    pool
+}
+
+fn plan_owned_from_sources_v1(
+    pips: &[Pip],
+    generic: u8,
+    player: PlayerId,
+    state: &GameState,
+    sources: &[ManaSource],
+) -> Option<PaymentPlan> {
+    let pool = noncast_floating_pool(state, player);
     solve_in_state(pips, u32::from(generic), pool, sources, state, player)
 }
 
@@ -1814,19 +1818,7 @@ fn plan_excluding_sources_v1(
     solve_in_state(
         cost.pips,
         cost.generic_for_x(x_value),
-        spell_floating_pool(
-            state,
-            player,
-            false,
-            false,
-            &[],
-            false,
-            false,
-            false,
-            false,
-            #[cfg(feature = "popular-202612-fixtures")]
-            false,
-        ),
+        noncast_floating_pool(state, player),
         &sources,
         state,
         player,
