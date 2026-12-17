@@ -5629,8 +5629,13 @@ mod tests {
             "mtg-kernel-legacy-randomization-bytes/v1"
         );
         let historical_state_json = artifact["state_json"].as_str().expect("state_json");
-        let restored: GameState =
+        let mut restored: GameState =
             serde_json::from_str(historical_state_json).expect("historical state remains readable");
+        // The sealed state predates the Limited turn ledger. Check its defaults
+        // before applying the same catalog initialization as a fresh game.
+        assert!(restored.life_loss_turn_v1.is_none());
+        assert!(restored.engine.event_history.is_empty());
+        crate::life_loss_turn_v1::initialize_for_catalog(&mut restored);
         assert_eq!(
             restored,
             legacy_capture_state(),
@@ -6374,6 +6379,11 @@ mod tests {
         );
     }
 
+    // These envelope bytes predate the Foundations life-loss ledger and turn anchor.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn diagnostic_state_hash_contract_and_golden_value_are_frozen() {
         let (lib0, lib1) = two_card_libraries();

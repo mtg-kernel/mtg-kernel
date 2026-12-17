@@ -20,7 +20,7 @@ pub(crate) fn build_opening_state_v1(
 impl FastActorSessionV1 {
     pub(crate) fn from_human_opening_v1(opening: HumanOpeningV1) -> Result<Self, String> {
         let parts = opening.into_ready_parts()?;
-        let surface = match parts.deck_format {
+        let mut surface = match parts.deck_format {
             None => PolicySurfaceV5::new_for_session(),
             Some(crate::sideboard::DeckFormatV1::Limited40V1) => {
                 PolicySurfaceV5::new_with_priority_mode_v1(
@@ -28,6 +28,16 @@ impl FastActorSessionV1 {
                     SuppressionAuditMode::Off,
                 )
             }
+        };
+        // Match the Cube reset before the first advance, retaining the human
+        // client's engine priority windows and stack limit.
+        let flat_action_contract_mode = if parts.cube {
+            if trigger_order_next_gate_v1(parts.deck_format) {
+                surface.set_limited40_trigger_order_next_v1();
+            }
+            FlatActionContractModeV1::CubeV1
+        } else {
+            FlatActionContractModeV1::V3
         };
         let mut session = Self {
             deck_ids: parts.deck_ids,
@@ -42,7 +52,7 @@ impl FastActorSessionV1 {
             policy_step_count: 0,
             physical_decision_count: 0,
             current: None,
-            flat_action_contract_mode: FlatActionContractModeV1::V3,
+            flat_action_contract_mode,
             v3_spell_target_reference_adapter: false,
             #[cfg(feature = "gameplay-decision-trace-v1")]
             trace_pending: crate::gameplay_trace_v1::TraceSlot::default(),
@@ -53,6 +63,26 @@ impl FastActorSessionV1 {
         };
         session.advance_to_decision_or_terminal();
         Ok(session)
+    }
+
+    /// Replace the initial position without replacing the opening's surface,
+    /// contract or limits. The new position must issue its own first decision.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn install_cube_client_position_for_test(&mut self, state: crate::state::GameState) {
+        assert_eq!(self.policy_step_count, 0);
+        assert!(self.current.is_some());
+        assert_eq!(
+            self.surface.harness_surface().priority_mode_v1(),
+            crate::surface_v2::PriorityModeV1::EngineWindowsV1
+        );
+        assert_eq!(
+            self.max_stack_objects,
+            crate::cube_pod_runner_v1::A2_GAME_CAPS.max_stack_objects
+        );
+        self.state = state;
+        self.current = None;
+        self.surface.reset_harness_context_for_test();
+        self.advance_to_decision_or_terminal();
     }
 }
 

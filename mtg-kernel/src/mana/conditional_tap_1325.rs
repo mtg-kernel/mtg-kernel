@@ -184,6 +184,36 @@ fn contamination_checks_the_replaced_output() {
 }
 
 #[test]
+fn sphere_checks_colorless_room_for_academy_and_sanctum() {
+    for actor in SEATS {
+        for color in [ManaColor::U, ManaColor::W] {
+            let (mut state, land) = board(actor, color, 9);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Damping Sphere",
+                Zone::Battlefield,
+            );
+            let sources = super::gather_sources(actor, &state);
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].id, land);
+            assert_eq!(sources[0].choices, [ManaColor::C]);
+            assert_eq!(sources[0].yield_per_tap, 1);
+
+            let mut full = state.clone();
+            full.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 255;
+            assert_tap_refused(&mut full, land);
+
+            state.players[actor.index()].mana_pool = [255, 255, 255, 255, 255, 254];
+            issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            assert!(state.objects.get(land).tapped);
+            assert!(state.engine.halted.is_none());
+            assert_eq!(state.players[actor.index()].mana_pool, [255; 6]);
+        }
+    }
+}
+
+#[test]
 fn workshop_counts_nine_urzas_lands_only_with_metalcraft() {
     for actor in SEATS {
         for (artifacts, name, amount) in [(2, "Sol Ring", 1), (3, PORTAL, 9)] {

@@ -4809,6 +4809,8 @@ mod tests {
         assert!(validate_card_namespace(&source, &changed).is_err());
     }
 
+    // Fresh transfer requires compiled card IDs to match the embedded Pauper registry.
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[test]
     fn from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model() {
         use crate::native_flat_tensorizer_v3::{

@@ -3908,6 +3908,9 @@ mod tests {
     fn infoset_v1_preview_keys_match_the_local_walk() {
         let mut checked = 0u64;
         let mut groups = 0u64;
+        let mut buffered = 0u64;
+        let mut exported = 0u64;
+        let mut mapped = 0u64;
         for (deck, seed) in [
             ("CawGates", 5_u64),
             ("Faeries", 7),
@@ -3950,6 +3953,11 @@ mod tests {
                                 | "discard_order"
                         )
                     );
+                if buffered_root {
+                    buffered += 1;
+                    exported += u64::from(extension["payload_json"].is_string());
+                    mapped += u64::from(extension["live_rows"].is_array());
+                }
                 if let (true, Some(text), Some(live_rows)) = (
                     buffered_root,
                     extension["payload_json"].as_str(),
@@ -4017,7 +4025,10 @@ mod tests {
                 line = server.handle_line(&flat_v4_step(&response, pick));
             }
         }
-        eprintln!("preview keys: {checked} preview points in {groups} buffered groups");
+        eprintln!(
+            "preview keys: {buffered} buffered roots, {exported} payloads, {mapped} row maps, \
+             {checked} preview points in {groups} groups"
+        );
         assert!(
             checked > 0,
             "no buffered group with a payload was previewed"
@@ -4223,7 +4234,13 @@ mod tests {
                         crate::rl_session::FastActorResponseV1::Decision(b),
                     ) = (lockstep.current_response(), imported.current_response())
                     else {
-                        panic!("{deck}: the imported payload is not at a decision");
+                        panic!(
+                            "{deck} seed {seed} step {} lost the live decision on import. \
+                             Live {:?}, imported {:?}",
+                            response["step"],
+                            lockstep.current_response(),
+                            imported.current_response()
+                        );
                     };
                     assert_eq!(
                         (a.acting_player, a.legal_action_count),

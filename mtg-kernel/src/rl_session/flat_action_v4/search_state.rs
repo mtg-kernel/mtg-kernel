@@ -77,7 +77,9 @@ pub(super) fn redeterminize_end_turn_v68(
 
 #[cfg(test)]
 mod sampler_tests;
-#[cfg(test)]
+// The captured Pauper root has indexed trigger history without the Limited
+// turn anchors, entry observations or departure receipts required on restore.
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
 mod throne_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
