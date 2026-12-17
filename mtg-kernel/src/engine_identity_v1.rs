@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 44 lets a spell that targeted a prepared copy resolve with an illegal
-/// target after that copy has left the stack, instead of halting (#1229).
+/// 44 lets a spell or ability that targeted a prepared copy resolve with an
+/// illegal target after that copy has left the stack, instead of halting
+/// (#1229).
 ///
 /// 43 keeps the colorless tap granted by Imprisoned in the Moon free
 /// of the enchanted permanent's printed object costs (#1316).

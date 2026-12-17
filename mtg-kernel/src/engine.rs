@@ -8805,22 +8805,120 @@ fn ceased_prepare_cast_v1(
         }))
 }
 
+/// Where the stack item `id` recorded generation `generation` of `object` as
+/// a final target.
+fn targeting_records_v1(
+    state: &GameState,
+    id: StackItemId,
+    object: ObjectId,
+    generation: u32,
+) -> impl Iterator<Item = usize> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .filter_map(move |(at, event)| match event {
+            CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *target == object
+                && *target_zone_change_count == generation
+                && *targeting_stack_item == id =>
+            {
+                Some(at)
+            }
+            _ => None,
+        })
+}
+
+/// Whether the spell copy `copy` can have inherited a target that left the
+/// stack at `departed_at`: the spell it copies, or one further back in that
+/// line, chose the target in time. `chose(id, before)` says whether the stack
+/// item `id` did so while the target was there and before the history
+/// position `before`, where the next copy in the line was made. The physical
+/// spell at the start of the line was cast before the departure. A parent
+/// with no publication (an older save) shows nothing to read.
+fn inherited_departed_target_v1(
+    state: &GameState,
+    copy: ObjectId,
+    departed_at: usize,
+    chose: impl Fn(StackItemId, usize) -> bool,
+) -> Result<bool, String> {
+    let mut made_at = spell_copy_creation_v1(state, copy)?.map_or(usize::MAX, |(at, _, _)| at);
+    let mut origin = state.objects.get(copy).spell_copy_origin;
+    while let Some(parent) = origin {
+        if !parent.parent_was_copy {
+            let cast = spell_copy_parent_cast_v1(state, parent)?;
+            return Ok(cast.is_none_or(|(cast_at, receipt)| {
+                cast_at < departed_at && chose(receipt.stack_item_id, made_at)
+            }));
+        }
+        let Some((at, id, next)) = spell_copy_creation_v1(state, parent.parent)? else {
+            return Ok(true);
+        };
+        if at >= made_at {
+            return Ok(false);
+        }
+        if chose(id, made_at) {
+            return Ok(true);
+        }
+        made_at = at;
+        origin = Some(next);
+    }
+    Ok(false)
+}
+
+/// Whether the targeting record of `item` at `at` that names `object` can
+/// come from new targets for the whole spell (Commandeer). Those record each
+/// of its targets on the battlefield or the stack again, in a row, so another
+/// such target has its record beside this one.
+fn recorded_with_other_targets_v1(
+    state: &GameState,
+    item: &StackItem,
+    object: ObjectId,
+    at: usize,
+) -> bool {
+    let has_other = item.v4.target_contracts.iter().any(|contract| {
+        matches!(contract, StackTargetContractV4::Object {
+            object: other,
+            zone: Zone::Battlefield | Zone::Stack,
+            ..
+        } if *other != object)
+    });
+    let names_other = |near: Option<usize>| {
+        near.and_then(|near| state.engine.event_history.get(near))
+            .is_some_and(|event| {
+                matches!(event, CommittedEvent::Targeted {
+                    target,
+                    targeting_stack_item,
+                    ..
+                } if *target != object && *targeting_stack_item == item.v4.stack_item_id)
+            })
+    };
+    item.targets.len() > 1
+        && (!has_other || names_other(at.checked_sub(1)) || names_other(at.checked_add(1)))
+}
+
 /// A ceased Prepare copy keeps its final Stack marker and generation without
 /// a row, so a spell that targeted it holds a stale target. This needs the
 /// copy's unique recorded departure after its own cast and, when the
-/// targeting spell's announcement is on record, after that announcement. A
-/// copied spell can inherit a target chosen before the departure.
+/// targeting spell's announcement is on record, after that announcement.
 ///
-/// Once its targeting is final, an original item also needs its own marker
-/// naming this incarnation, which the targeting writer records for stack
-/// targets. It first chose the copy while that was still on the stack. A
-/// spell copy records its targets only after any choice of new ones, so its
-/// first marker may name an inherited target after the departure.
+/// Once its targeting is final, an item also needs its own marker naming this
+/// incarnation, which the targeting writer records for stack targets. It
+/// first chose the Prepare copy while that was still on the stack. So did a
+/// spell copy made before the departure: nothing leaves the stack between its
+/// creation and its final targets. A spell copy made later inherits the
+/// target from a spell that chose it in time, and its own marker follows the
+/// departure. A Storm copy waits on the stack for that marker, so only a
+/// restored game is held to it ([`validate_final_copies_of_target_v1`]).
 ///
 /// An item with one target names it again only when a changed target returns
-/// to it, which needs the Prepare copy still on the stack. A redirected
-/// multi-target item may name it again after the departure. Every marker
-/// falls after the Prepare copy's cast.
+/// to it, which needs the Prepare copy still on the stack. New targets for a
+/// spell with several can name it again after the departure, together with its
+/// other targets. Every marker falls after the Prepare copy's cast.
 fn ceased_prepare_stack_target_v1(
     state: &GameState,
     item: &StackItem,
@@ -8848,39 +8946,70 @@ fn ceased_prepare_stack_target_v1(
     if !require_targeting_events || !cfg!(feature = "standard-magezero-fixtures") {
         return Ok(true);
     }
-    let generation = live.zone_change_count;
-    let targeted = state
-        .engine
-        .event_history
-        .of_kinds_v2(&[EventKindV1::Targeted])
-        .filter_map(|(at, event)| match event {
-            CommittedEvent::Targeted {
-                target,
-                target_zone_change_count,
-                targeting_stack_item,
-                ..
-            } if *target == object
-                && *target_zone_change_count == generation
-                && *targeting_stack_item == item.v4.stack_item_id =>
-            {
-                Some(at)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let (Some(&first), Some(&last)) = (targeted.first(), targeted.last()) else {
-        if item.is_copy {
-            return Ok(true);
-        }
-        return Err("ceased Prepare target lacks its targeting record".into());
+    let records = |id| targeting_records_v1(state, id, object, live.zone_change_count);
+    let in_lifetime = |at: usize| at as u64 > receipt.spell_cast_history_index && at < departed_at;
+    let own = records(item.v4.stack_item_id).collect::<Vec<_>>();
+    let inherited = item.is_copy
+        && own.first().is_none_or(|&first| first >= departed_at)
+        && spell_copy_creation_v1(state, item.source)?.is_none_or(|(at, _, _)| at > departed_at);
+    let chosen = if inherited {
+        inherited_departed_target_v1(state, item.source, departed_at, |id, before| {
+            records(id).any(|at| in_lifetime(at) && at < before)
+        })?
+    } else {
+        let Some(&first) = own.first() else {
+            return Err("ceased Prepare target lacks its targeting record".into());
+        };
+        in_lifetime(first)
     };
-    if first as u64 <= receipt.spell_cast_history_index
-        || (!item.is_copy && first >= departed_at)
-        || (item.targets.len() == 1 && first < last && last >= departed_at)
-    {
+    // The last record names the targets the item has now.
+    let named_again_alone = own.len() > 1
+        && own.last().is_some_and(|&last| {
+            last >= departed_at && !recorded_with_other_targets_v1(state, item, object, last)
+        });
+    if !chosen || named_again_alone {
         return Err("ceased Prepare target was not chosen during its stack lifetime".into());
     }
     Ok(true)
+}
+
+/// In a restored game, each spell copy that targets the ceased Prepare copy
+/// `object` recorded that target, unless it is a Storm copy still waiting for
+/// its final targets. Live play records them before its next decision.
+fn validate_final_copies_of_target_v1(
+    state: &GameState,
+    object: ObjectId,
+    generation: u32,
+) -> Result<(), (ObjectId, String)> {
+    let waiting = state
+        .engine
+        .pending_effect
+        .as_ref()
+        .and_then(storm_retarget_step_v1);
+    for item in state.stack.iter().filter(|item| item.is_copy) {
+        let id = item.v4.stack_item_id;
+        let names_it = item.v4.target_contracts.iter().any(|contract| {
+            matches!(contract, StackTargetContractV4::Object {
+                object: target,
+                zone: Zone::Stack,
+                zone_change_count,
+                ..
+            } if *target == object && *zone_change_count == generation)
+        });
+        let waits = waiting.is_some_and(|(copy, rest)| copy == id || rest.contains(&id));
+        if names_it
+            && !waits
+            && targeting_records_v1(state, id, object, generation)
+                .next()
+                .is_none()
+        {
+            return Err((
+                item.source,
+                "ceased Prepare target lacks its targeting record".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The native offers recorded for the stack incarnation `stack_item_id`,
@@ -9250,6 +9379,7 @@ fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, S
         }
 
         if ceased_prepare_cast_v1(state, object, source).map_err(|error| (object, error))? {
+            validate_final_copies_of_target_v1(state, object, source.zone_change_count)?;
             continue;
         }
         if let Some(origin) = source.spell_copy_origin {
@@ -58700,42 +58830,21 @@ mod tests {
     }
 
     /// P0 casts Emeritus of Ideation, then the Ancestral Recall it prepared,
-    /// at P0. P1 holds priority and casts two Counterspells at Recall. The
-    /// upper one resolves first, so Recall ceases while the lower one waits
-    /// with a stale target. Returns the game, Recall, the lower Counterspell
-    /// and the index of Recall's departure. With `chandra`, P1 controls
-    /// Chandra, Hope's Beacon, whose trigger to copy the lower Counterspell
-    /// waits above it.
+    /// at P0, and passes priority to P1. Returns Recall.
     #[cfg(feature = "eternal-fixtures")]
-    fn countered_prepared_recall_under_a_second_counterspell(
-        chandra: bool,
-    ) -> (GameState, ObjectId, ObjectId, usize) {
-        let mut state = ready_game_in_main1(0);
+    fn cast_prepared_recall_v1(state: &mut GameState) -> ObjectId {
         state.eternal_v1.get_or_insert_with(Default::default);
-        let (p0, p1) = (PlayerId::P0, PlayerId::P1);
-        let emeritus = put_in_hand(&mut state, p0, "Emeritus of Ideation");
-        let [lower, upper] = [(); 2].map(|()| put_in_hand(&mut state, p1, "Counterspell"));
-        let counterspell = card_id_by_name("Counterspell").unwrap();
-        assert_eq!(state.objects.get(lower).card_def, counterspell);
-        assert_eq!(state.objects.get(upper).card_def, counterspell);
-        fence_pool(&mut state, p0, &[ManaColor::U, ManaColor::U], 3);
-        fence_pool(&mut state, p1, &[ManaColor::U; 4], 0);
-        if chandra {
-            let beacon = put_in_hand(&mut state, p1, "Chandra, Hope's Beacon");
-            event::propose_and_commit(
-                &mut state,
-                ProposedEvent::zone_change(beacon, Zone::Battlefield),
-            );
-            assert_eq!(state.objects.get(beacon).zone, Zone::Battlefield);
-        }
-        issue_and_step_for_test(&mut state, Action::CastSpell(emeritus)).unwrap();
+        let p0 = PlayerId::P0;
+        let emeritus = put_in_hand(state, p0, "Emeritus of Ideation");
+        fence_pool(state, p0, &[ManaColor::U, ManaColor::U], 3);
+        issue_and_step_for_test(state, Action::CastSpell(emeritus)).unwrap();
         assert!(matches!(
-            pass_until_stack_resolves(&mut state),
+            pass_until_stack_resolves(state),
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.objects.get(emeritus).zone, Zone::Battlefield);
 
-        let [(_, recall)] = crate::eternal_vintage_e7b_v1::read_state(&state)
+        let [(_, recall)] = crate::eternal_vintage_e7b_v1::read_state(state)
             .unwrap()
             .prepared
             .as_slice()
@@ -58750,30 +58859,62 @@ mod tests {
         );
         assert_eq!((source.zone, source.spell_copy_origin), (Zone::Exile, None));
         assert!(crate::eternal_vintage_e7b_v1::is_prepare_copy(
-            &state, recall
+            state, recall
         ));
-        fence_pool(&mut state, p0, &[ManaColor::U], 0);
-        issue_and_step_for_test(&mut state, Action::CastSpell(recall)).unwrap();
-        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(p0))).unwrap();
+        fence_pool(state, p0, &[ManaColor::U], 0);
+        issue_and_step_for_test(state, Action::CastSpell(recall)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Player(p0))).unwrap();
         assert!(matches!(
-            advance_until_decision(&mut state),
+            advance_until_decision(state),
             Decision::CastSpellOrPass {
                 player: PlayerId::P0,
                 ..
             }
         ));
-        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
+        recall
+    }
+
+    /// `player`, who has priority, casts `card` at the spell `target`.
+    #[cfg(feature = "eternal-fixtures")]
+    fn cast_at_spell_v1(state: &mut GameState, player: PlayerId, card: ObjectId, target: ObjectId) {
+        let decision = advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player: holder, .. } if holder == player),
+            "{decision:?}"
+        );
+        issue_and_step_for_test(state, Action::CastSpell(card)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    }
+
+    /// P1 casts two Counterspells at the Ancestral Recall P0 prepared and
+    /// cast. The upper one resolves first, so Recall ceases while the lower
+    /// one waits with a stale target. Returns the game, Recall, the lower
+    /// Counterspell and the index of Recall's departure. With `chandra`, P1
+    /// controls Chandra, Hope's Beacon, whose trigger to copy the lower
+    /// Counterspell waits above it.
+    #[cfg(feature = "eternal-fixtures")]
+    fn countered_prepared_recall_under_a_second_counterspell(
+        chandra: bool,
+    ) -> (GameState, ObjectId, ObjectId, usize) {
+        let mut state = ready_game_in_main1(0);
+        let p1 = PlayerId::P1;
+        let [lower, upper] = [(); 2].map(|()| put_in_hand(&mut state, p1, "Counterspell"));
+        let counterspell = card_id_by_name("Counterspell").unwrap();
+        assert_eq!(state.objects.get(lower).card_def, counterspell);
+        assert_eq!(state.objects.get(upper).card_def, counterspell);
+        fence_pool(&mut state, p1, &[ManaColor::U; 4], 0);
+        if chandra {
+            let beacon = put_in_hand(&mut state, p1, "Chandra, Hope's Beacon");
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(beacon, Zone::Battlefield),
+            );
+            assert_eq!(state.objects.get(beacon).zone, Zone::Battlefield);
+        }
+        let recall = cast_prepared_recall_v1(&mut state);
         for counter in [lower, upper] {
-            assert!(matches!(
-                advance_until_decision(&mut state),
-                Decision::CastSpellOrPass {
-                    player: PlayerId::P1,
-                    ..
-                }
-            ));
-            issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
-            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(recall)))
-                .unwrap();
+            cast_at_spell_v1(&mut state, p1, counter, recall);
         }
         let _ = advance_until_decision(&mut state);
         let sources: Vec<_> = state
@@ -59250,14 +59391,76 @@ mod tests {
             targeted_records_v1(&duplicate, copy.v4.stack_item_id, recall).len(),
             2
         );
+        let check = |row: &StackItem, altered: &GameState| {
+            validated_stack_item_target_spec(row, altered).map(|_| ())
+        };
+        let lifetime =
+            Err("ceased Prepare target was not chosen during its stack lifetime".to_string());
+        let lacking = "ceased Prepare target lacks its targeting record".to_string();
+        assert_eq!(check(&copy, &duplicate), lifetime);
+        assert_eq!(check(&kept, &duplicate), Ok(()));
+
+        // The copy's targets are final, so a restored game needs its record.
+        let mut lost = state.clone();
+        lost.engine.event_history.remove(records[0]);
         assert_eq!(
-            validated_stack_item_target_spec(&copy, &duplicate).map(|_| ()),
-            Err("ceased Prepare target was not chosen during its stack lifetime".to_string())
+            validate_restored_cast_receipts_v1(&mut serde_round_trip(&lost)),
+            Err((copy.source, lacking.clone()))
         );
+
+        // It inherits the target from a spell that chose it, also through
+        // another copy.
+        let mut nested = state.clone();
+        let (child, child_id) = copy_spell_for(&mut nested, copy.source, p1).unwrap();
+        finish_spell_copy_targets(&mut nested, child_id, None).unwrap();
+        let child_row = nested.stack.last().unwrap().clone();
+        assert_eq!(child_row.source, child);
+        assert_eq!(check(&child_row, &nested), Ok(()));
+        let chosen = targeted_records_v1(&state, original.v4.stack_item_id, recall);
+        assert_eq!(chosen.len(), 1);
+        let CommittedEvent::Targeted {
+            target_zone_change_count,
+            ..
+        } = &mut nested.engine.event_history[chosen[0]]
+        else {
+            unreachable!();
+        };
+        *target_zone_change_count += 1;
+        assert_eq!(check(&child_row, &nested), lifetime);
+        assert_eq!(check(&copy, &nested), lifetime);
+        assert_eq!(check(&kept, &nested), Err(lacking));
+
+        // A copy made before the departure names its targets before it too.
+        let (made_at, _, _) = spell_copy_creation_v1(&state, copy.source)
+            .unwrap()
+            .unwrap();
+        assert!(departed_at < made_at && made_at < records[0]);
+        let mut late = state.clone();
+        let departure = late.engine.event_history.remove(departed_at);
+        late.engine
+            .event_history
+            .insert(made_at, departure)
+            .unwrap();
         assert_eq!(
-            validated_stack_item_target_spec(&kept, &duplicate).map(|_| ()),
-            Ok(())
+            targeted_records_v1(&late, copy.v4.stack_item_id, recall),
+            records
         );
+        assert_eq!(check(&copy, &late), lifetime);
+        assert_eq!(check(&kept, &late), Ok(()));
+
+        // The copied spell was cast before the departure.
+        let upper = state.players[1].graveyard[0];
+        let lower_cast = current_spell_cast_marker(&state, lower).unwrap();
+        assert!(chosen[0] < lower_cast - 1);
+        let mut early = state.clone();
+        let departure = early.engine.event_history.remove(departed_at);
+        early
+            .engine
+            .event_history
+            .insert(lower_cast - 1, departure)
+            .unwrap();
+        shift_cast_receipts_v1(&mut early, &[lower, upper], 1);
+        assert_eq!(check(&copy, &early), lifetime);
 
         let hand = state.players[0].hand.len();
         assert!(matches!(
@@ -59269,6 +59472,240 @@ mod tests {
         assert_eq!(state.objects.get(lower).zone, Zone::Graveyard);
         assert!(!state.players[1].graveyard.contains(&copy.source));
         assert_eq!(state.players[0].hand.len(), hand);
+        assert_restores(&state);
+    }
+
+    /// Storm copies of a Flusterstorm aimed at Recall. With `ceased_first`,
+    /// Recall ceases before they are made, so each names it after its
+    /// departure, once its targets are final. Otherwise the upper copy
+    /// counters Recall, and the lower one named it in time.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
+        let p1 = PlayerId::P1;
+        let restore = |altered: &GameState| {
+            validate_restored_cast_receipts_v1(&mut serde_round_trip(altered))
+        };
+        let lacking = "ceased Prepare target lacks its targeting record".to_string();
+        for ceased_first in [true, false] {
+            let mut state = ready_game_in_main1(0);
+            let fluster = put_in_hand(&mut state, p1, "Flusterstorm");
+            let counter = put_in_hand(&mut state, p1, "Counterspell");
+            fence_pool(&mut state, p1, &[ManaColor::U; 3], 0);
+            let recall = cast_prepared_recall_v1(&mut state);
+            let recall_id = state.stack[0].v4.stack_item_id;
+            cast_at_spell_v1(&mut state, p1, fluster, recall);
+            if ceased_first {
+                cast_at_spell_v1(&mut state, p1, counter, recall);
+                pass_until_one_stack_item_resolves(&mut state);
+                assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
+            }
+
+            // Both pass: the Storm trigger makes two copies and offers each
+            // new targets in turn. P1 keeps Recall.
+            let mut kept = 0;
+            loop {
+                match advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. } if kept == 0 => {
+                        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                        continue;
+                    }
+                    Decision::CastSpellOrPass { .. } => break,
+                    Decision::ChooseEffectTargets {
+                        player: PlayerId::P1,
+                        can_finish: true,
+                        ..
+                    } => {}
+                    other => panic!("expected a Storm copy's target choice: {other:?}"),
+                }
+                let copies = state.stack.iter().filter(|row| row.is_copy);
+                for (index, copy) in copies.enumerate() {
+                    let records = targeted_records_v1(&state, copy.v4.stack_item_id, recall);
+                    assert_eq!(records.len(), usize::from(index < kept));
+                    assert_eq!(
+                        validated_stack_item_target_spec(copy, &state).map(|_| ()),
+                        Ok(())
+                    );
+                    if let (true, &[at]) = (ceased_first, records.as_slice()) {
+                        // This copy no longer waits for its targets.
+                        let mut lost = state.clone();
+                        lost.engine.event_history.remove(at);
+                        assert_eq!(restore(&lost), Err((copy.source, lacking.clone())));
+                    }
+                }
+                assert_restores(&state);
+                assert_eq!(restore(&state), Ok(()));
+                issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
+                kept += 1;
+            }
+            assert_eq!(kept, 2);
+            if !ceased_first {
+                // P0 cannot pay {1}.
+                assert!(prepare_departures_v1(&state, recall_id).next().is_none());
+                pass_until_one_stack_item_resolves(&mut state);
+            }
+
+            let departures = prepare_departures_v1(&state, recall_id).collect::<Vec<_>>();
+            let &[departed_at] = departures.as_slice() else {
+                panic!("Recall ceases once: {departures:?}");
+            };
+            assert_restores(&state);
+            assert_eq!(restore(&state), Ok(()));
+            let copies = state.stack.iter().filter(|row| row.is_copy);
+            assert_eq!(copies.clone().count(), 1 + usize::from(ceased_first));
+            for copy in copies {
+                assert_eq!(copy.targets, [Target::Object(recall)]);
+                assert_eq!(stack_target_legalities(copy, &state), Ok(vec![false]));
+                let records = targeted_records_v1(&state, copy.v4.stack_item_id, recall);
+                let &[at] = records.as_slice() else {
+                    panic!("the copy names Recall once: {records:?}");
+                };
+                assert_eq!(at > departed_at, ceased_first);
+                let mut lost = state.clone();
+                lost.engine.event_history.remove(at);
+                assert_eq!(restore(&lost), Err((copy.source, lacking.clone())));
+            }
+
+            assert!(matches!(
+                pass_until_stack_resolves(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(state.engine.halted, None);
+            assert!(state.stack.is_empty());
+            assert!(state.players[1].graveyard.contains(&fluster));
+            assert!(state.players[0].hand.is_empty());
+            assert_restores(&state);
+        }
+    }
+
+    /// New targets for a spell with several can name a ceased Prepare copy
+    /// again. P1 casts Mystic Confluence at Recall and at Emeritus of
+    /// Ideation, then counters Recall. P0 takes the Confluence with
+    /// Commandeer and moves only its second target, which records both.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
+        let (p0, p1) = (PlayerId::P0, PlayerId::P1);
+        let mut state = ready_game_with_libraries_in_main1(0);
+        let enforcer = put_on_battlefield(&mut state, p1, "Myr Enforcer");
+        let commandeer = put_in_hand(&mut state, p0, "Commandeer");
+        let confluence = put_in_hand(&mut state, p1, "Mystic Confluence");
+        let counter = put_in_hand(&mut state, p1, "Counterspell");
+        fence_pool(&mut state, p1, &[ManaColor::U; 4], 3);
+        let recall = cast_prepared_recall_v1(&mut state);
+        let recall_id = state.stack[0].v4.stack_item_id;
+        let emeritus = state.players[0].battlefield[0];
+        let _ = advance_until_decision(&mut state);
+        issue_and_step_for_test(&mut state, Action::CastSpell(confluence)).unwrap();
+        // Counter a spell, return a creature and draw a card.
+        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(4)).unwrap();
+        for target in [recall, emeritus] {
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
+        }
+        cast_at_spell_v1(&mut state, p1, counter, recall);
+        pass_until_one_stack_item_resolves(&mut state);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the Confluence is left: {:?}", state.stack);
+        };
+        assert_eq!(row.source, confluence);
+        assert_eq!(
+            row.targets,
+            [Target::Object(recall), Target::Object(emeritus)]
+        );
+        let id = row.v4.stack_item_id;
+        let departed_at = prepare_departures_v1(&state, recall_id).next().unwrap();
+        let check = |altered: &GameState| {
+            validated_stack_item_target_spec(&altered.stack[0], altered).map(|_| ())
+        };
+        let lifetime =
+            Err("ceased Prepare target was not chosen during its stack lifetime".to_string());
+        assert_eq!(check(&state), Ok(()));
+        assert_restores(&state);
+        let records = targeted_records_v1(&state, id, recall);
+        assert!(
+            matches!(records.as_slice(), [at] if *at < departed_at),
+            "{records:?}"
+        );
+
+        // A second record after the departure, without its other target.
+        let mut alone = state.clone();
+        let record = alone.engine.event_history[records[0]].clone();
+        assert!(alone.engine.event_history.push(record).is_ok());
+        assert_eq!(check(&alone), lifetime);
+
+        fence_pool(&mut state, p0, &[ManaColor::U, ManaColor::U], 5);
+        cast_at_spell_v1(&mut state, p0, commandeer, confluence);
+        let mut answered = 0;
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if answered == 0 => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseEffectTargets {
+                    player: PlayerId::P0,
+                    legal_targets,
+                    ..
+                } => {
+                    // No other spell can be countered, so Recall stays.
+                    let target = if answered == 0 {
+                        assert_eq!(legal_targets, [Target::Object(recall)]);
+                        recall
+                    } else {
+                        assert!(legal_targets.contains(&Target::Object(emeritus)));
+                        enforcer
+                    };
+                    assert_restores(&state);
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseEffectTarget(Target::Object(target)),
+                    )
+                    .unwrap();
+                    answered += 1;
+                }
+                other => panic!("expected Commandeer's target choices: {other:?}"),
+            }
+        }
+        assert_eq!(answered, 2);
+        assert_eq!(state.objects.get(commandeer).zone, Zone::Graveyard);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the Confluence is left: {:?}", state.stack);
+        };
+        assert_eq!((row.v4.stack_item_id, row.controller), (id, p0));
+        assert_eq!(
+            row.targets,
+            [Target::Object(recall), Target::Object(enforcer)]
+        );
+        let records = targeted_records_v1(&state, id, recall);
+        let &[_, again] = records.as_slice() else {
+            panic!("the Confluence names Recall twice: {records:?}");
+        };
+        assert!(again > departed_at);
+        assert_eq!(targeted_records_v1(&state, id, enforcer), [again + 1]);
+        assert_eq!(check(&state), Ok(()));
+        assert_eq!(stack_target_legalities(row, &state), Ok(vec![false, true]));
+        assert_restores(&state);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut serde_round_trip(&state)),
+            Ok(())
+        );
+        let mut split = state.clone();
+        split.engine.event_history.remove(again + 1);
+        assert_eq!(check(&split), lifetime);
+
+        // It resolves for P0 with the target that is still legal.
+        let hand = state.players[0].hand.len();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.engine.halted, None);
+        assert!(state.stack.is_empty());
+        assert!(state.players[1].hand.contains(&enforcer));
+        assert!(state.players[1].graveyard.contains(&confluence));
+        assert_eq!(state.objects.get(emeritus).zone, Zone::Battlefield);
+        assert_eq!(state.players[0].hand.len(), hand + 1);
         assert_restores(&state);
     }
 
