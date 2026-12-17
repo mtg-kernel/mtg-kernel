@@ -504,7 +504,7 @@ pub(crate) fn split_spell_mana_value(state: &GameState, item: &StackItem) -> Opt
     Some(u16::from(cost.generic).saturating_add(u16::try_from(cost.pips.len()).unwrap_or(0)))
 }
 
-/// The colors of a split card spell on the stack: only its half's.
+/// A split spell uses the chosen half's colors. Overload keeps the card's colors.
 fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
     let live = state.objects.try_get(id)?;
     if live.zone != Zone::Stack {
@@ -535,17 +535,7 @@ fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
             second_half(state, item)?
         }
     };
-    let cost = if second {
-        def.adventure.as_ref()?.cost
-    } else {
-        def.cost
-    };
-    Some(cost.pips.iter().fold(0, |mask, pip| match *pip {
-        Pip::Colored(color) if color != ManaColor::C => {
-            mask | crate::card_def::mana_color_mask(color)
-        }
-        _ => mask,
-    }))
+    Some(crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, second))
 }
 
 // ---- Morph ---------------------------------------------------------------------------

@@ -18,6 +18,36 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 43 keeps the colorless tap granted by Imprisoned in the Moon free
+/// of the enchanted permanent's printed object costs (#1316).
+///
+/// 42 applies Contamination to the land's own mana before independent
+/// triggered mana abilities resolve (#1315).
+///
+/// 41 keeps Petrified Hamlet's colorless tap alongside a named land's
+/// different printed mana ability (#1313).
+///
+/// 40 keeps a separate plain land tap when the same color has a cost,
+/// restriction or different yield. CubeV1 distinguishes the actions (#1309).
+///
+/// 39 applies It That Heralds the End at the announced X and offers only
+/// payable X values when its discount leaves a gap (#1306).
+///
+/// 38 includes castable back faces in the creature types offered by Cavern
+/// of Souls, Secluded Courtyard and Shared Triumph. Case variants share a
+/// stable menu position. Restricted spell mana and stack subtype queries
+/// use the face actually cast (#1305).
+///
+/// 37 uses the chosen spell's effective colors for reductions, taxes and
+/// colorless Eldrazi mana. Overload keeps the printed spell colors when
+/// quoted and on the stack, subject to Painter and Lattice (#1304).
+///
+/// 36 ties Cavern of Souls protection to the selected creature spell and
+/// the restricted mana spent on it, including floated mana (#1302).
+///
+/// 35 checks Veil of Summer against spell colors at the time of the
+/// cast, including split halves and spells that resolve as copies (#1300).
+///
 /// 34 applies Mai, Scornful Striker's life loss to the selected spell
 /// form, including Adventure, Omen and bestow (#1298).
 ///
@@ -127,7 +157,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 34;
+pub const ENGINE_RULES_VERSION_V1: u32 = 43;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

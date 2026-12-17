@@ -176,7 +176,9 @@ fn unit_plans(
             return None;
         }
         #[cfg(feature = "eternal-fixtures")]
-        if crate::eternal_pauper_e6b_v1::tap_bonus(state, source) != [0; 6] {
+        if !super::available_land_type_mana_choices_v1(player, source, state).is_empty()
+            || crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true) != [0; 6]
+        {
             return None;
         }
         let zone_change_count = state.objects.get(source).zone_change_count;

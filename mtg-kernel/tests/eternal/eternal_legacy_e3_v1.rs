@@ -2,7 +2,9 @@
 //! Doomsday, Sneak and Show, Aluren and Omni-Tell.
 #![cfg(feature = "eternal-fixtures")]
 
-use mtg_kernel::card_def::{card_id_by_name, CardCapability, CardDef, CardType, CARD_DEFS};
+use mtg_kernel::card_def::{
+    card_id_by_name, CardCapability, CardDef, CardType, Subtype, CARD_DEFS,
+};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
@@ -69,6 +71,13 @@ fn game(library: &[&str]) -> GameState {
 
 fn islands() -> GameState {
     game(&["Island"; 20])
+}
+
+fn first_main(caster: PlayerId) -> GameState {
+    let mut state = islands();
+    state.active_player = caster;
+    state.priority_player = caster;
+    state
 }
 
 fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
@@ -516,71 +525,88 @@ fn soporific_springs_offers_only_entering_tapped_below_three_life() {
 
 // ---- Cavern of Souls --------------------------------------------------------------------
 
-#[test]
-fn cavern_of_souls_names_a_type_and_its_creature_spells_cant_be_countered() {
-    let mut state = islands();
-    let cavern = put(&mut state, P0, "Cavern of Souls", Zone::Hand);
-    let miscreant = put(&mut state, P0, "Faerie Miscreant", Zone::Hand);
-    next(&mut state);
-    act(&mut state, Action::PlayLand(cavern));
-    let options = mtg_kernel::eternal_cards_v1::e3::cavern_type_options(&state, P0);
-    let faerie = options
+fn name_creature_type(state: &mut GameState, land: ObjectId, chosen: Subtype) {
+    let options = mtg_kernel::eternal_cards_v1::e3::cavern_type_options(state, state.active_player);
+    let index = options
         .iter()
-        .position(|subtype| subtype.same_subtype_as(mtg_kernel::card_def::Subtype::Faerie))
-        .expect("Faerie is offered");
-    match next(&mut state) {
+        .position(|subtype| subtype.same_subtype_as(chosen))
+        .unwrap_or_else(|| panic!("{chosen:?} not in {options:?}"));
+    match next(state) {
         Decision::ChooseEffectOption {
             source,
             option_count,
             ..
         } => {
-            assert_eq!(source, cavern);
+            assert_eq!(source, land);
             assert_eq!(usize::from(option_count), options.len());
             act(
-                &mut state,
-                Action::ChooseEffectOption(u16::try_from(faerie).unwrap()),
+                state,
+                Action::ChooseEffectOption(u16::try_from(index).unwrap()),
             );
         }
         other => panic!("expected the creature type, got {other:?}"),
     }
+}
+
+fn play_land_naming(state: &mut GameState, name: &str, chosen: Subtype) -> ObjectId {
+    let player = state.active_player;
+    let land = put(state, player, name, Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(land));
+    name_creature_type(state, land, chosen);
+    land
+}
+
+fn tap_color(state: &GameState, start: usize, source: ObjectId) -> ManaColor {
+    let mut events = state.engine.event_history.range_v2(start..).into_iter();
+    assert!(events
+        .any(|event| matches!(event, event::CommittedEvent::Tap { object } if *object == source)));
+    match events.next() {
+        Some(event::CommittedEvent::ManaAdded { player, colors }) => {
+            assert_eq!(*player, state.active_player);
+            assert_eq!(colors.len(), 1);
+            colors[0]
+        }
+        other => panic!("expected mana from {source:?}, got {other:?}"),
+    }
+}
+
+fn cast_counterspell(state: &mut GameState, spell: ObjectId) -> ObjectId {
+    priority(state);
+    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+    let opponent = state.active_player.opponent();
+    act(state, Action::Pass);
+    let counterspell = put(state, opponent, "Counterspell", Zone::Hand);
+    pool(state, opponent, &[ManaColor::U, ManaColor::U], 0);
+    cast(state, counterspell, &[Target::Object(spell)]);
+    counterspell
+}
+
+fn check_counterspell(state: &mut GameState, spell: ObjectId, destination: Zone) {
+    let counterspell = cast_counterspell(state, spell);
+    settled(state);
+    assert_eq!(state.objects.get(spell).zone, destination);
+    assert_eq!(state.objects.get(counterspell).zone, Zone::Graveyard);
+}
+
+#[test]
+fn cavern_of_souls_names_a_type_and_its_creature_spells_cant_be_countered() {
+    let mut state = islands();
+    let miscreant = put(&mut state, P0, "Faerie Miscreant", Zone::Hand);
+    let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Faerie);
     // Cavern's restricted blue mana pays for the Faerie.
     cast(&mut state, miscreant, &[]);
     priority(&mut state);
     assert!(state.objects.get(cavern).tapped);
-    act(&mut state, Action::Pass);
-    let counterspell = put(&mut state, P1, "Counterspell", Zone::Hand);
-    pool(&mut state, P1, &[ManaColor::U, ManaColor::U], 0);
-    cast(&mut state, counterspell, &[Target::Object(miscreant)]);
-    settled(&mut state);
-    assert_eq!(
-        state.objects.get(miscreant).zone,
-        Zone::Battlefield,
-        "it can't be countered"
-    );
-    assert_eq!(state.objects.get(counterspell).zone, Zone::Graveyard);
+    check_counterspell(&mut state, miscreant, Zone::Battlefield);
 }
 
 #[test]
 fn cavern_of_souls_colored_mana_pays_only_for_its_chosen_type() {
     let mut state = islands();
-    let cavern = put(&mut state, P0, "Cavern of Souls", Zone::Hand);
     let strix = put(&mut state, P0, "Harrier Strix", Zone::Hand);
     put(&mut state, P0, "Faerie Miscreant", Zone::Hand);
-    next(&mut state);
-    act(&mut state, Action::PlayLand(cavern));
-    let options = mtg_kernel::eternal_cards_v1::e3::cavern_type_options(&state, P0);
-    let faerie = options
-        .iter()
-        .position(|subtype| subtype.same_subtype_as(mtg_kernel::card_def::Subtype::Faerie))
-        .expect("Faerie is offered");
-    assert!(matches!(
-        next(&mut state),
-        Decision::ChooseEffectOption { .. }
-    ));
-    act(
-        &mut state,
-        Action::ChooseEffectOption(u16::try_from(faerie).unwrap()),
-    );
+    let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Faerie);
     assert!(!castable(&mut state, strix), "a Bird needs other blue mana");
     next(&mut state);
     act(
@@ -588,6 +614,615 @@ fn cavern_of_souls_colored_mana_pays_only_for_its_chosen_type() {
         Action::ActivateManaAbilityChoice(cavern, ManaColor::C),
     );
     assert_eq!(mana(&state, P0, ManaColor::C), 1, "{{T}}: Add {{C}}");
+}
+
+fn choose_she_hulk(state: &mut GameState) {
+    use engine::CastMode::{Alternative, Normal};
+    assert!(
+        matches!(next(state), Decision::ChooseCastMode { options, .. }
+        if options == [Normal, Alternative])
+    );
+    act(state, Action::ChooseCastMode(Alternative));
+    priority(state);
+}
+
+fn check_paid_creature(state: &mut GameState, land: ObjectId, spell: ObjectId, destination: Zone) {
+    assert!(state.objects.get(land).tapped);
+    let seat = &state.players[state.active_player.index()];
+    assert_eq!(seat.mana_pool, [0; 6]);
+    assert!(seat.restricted_mana_pool.is_empty());
+    check_counterspell(state, spell, destination);
+}
+
+#[test]
+fn jennifer_and_she_hulk_use_only_the_chosen_faces_creature_types_for_mana_and_protection() {
+    for caster in [P0, P1] {
+        for (name, destination) in [
+            ("Cavern of Souls", Zone::Battlefield),
+            ("Secluded Courtyard", Zone::Graveyard),
+        ] {
+            for chosen in [Subtype::Human, Subtype::Gamma, Subtype::Hero] {
+                let mut state = first_main(caster);
+                let spell = put(&mut state, caster, "Jennifer Walters", Zone::Hand);
+                let land = play_land_naming(&mut state, name, chosen);
+                let start = state.engine.event_history.len();
+                for float in [false, true] {
+                    let mut front = state.clone();
+                    pool(&mut front, caster, &[], 1);
+                    if float {
+                        act(
+                            &mut front,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::W),
+                        );
+                    }
+                    assert_eq!(castable(&mut front, spell), chosen != Subtype::Gamma);
+                    if chosen != Subtype::Gamma {
+                        cast(&mut front, spell, &[]);
+                        priority(&mut front);
+                        assert!(engine::has_effective_subtype(&front, spell, Subtype::Human));
+                        assert!(!engine::has_effective_subtype(
+                            &front,
+                            spell,
+                            Subtype::Gamma
+                        ));
+                        check_paid_creature(&mut front, land, spell, destination);
+                    }
+
+                    // Only the land can supply the green pip. Human therefore
+                    // leaves Jennifer as the sole affordable form.
+                    let mut back = state.clone();
+                    pool(&mut back, caster, &[ManaColor::W, ManaColor::W], 3);
+                    if float {
+                        act(
+                            &mut back,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::G),
+                        );
+                    }
+                    cast(&mut back, spell, &[]);
+                    if chosen == Subtype::Human {
+                        priority(&mut back);
+                        assert_eq!(engine::object_mana_value(&back, spell), 2);
+                        assert!(engine::has_effective_subtype(&back, spell, Subtype::Human));
+                        continue;
+                    }
+                    choose_she_hulk(&mut back);
+                    if !float {
+                        assert_eq!(tap_color(&back, start, land), ManaColor::G);
+                    }
+                    let saved = serde_json::to_vec(&back).unwrap();
+                    let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+                    assert_eq!(back.state_hash(), restored.state_hash());
+                    for game in [&mut back, &mut restored] {
+                        assert_eq!(engine::object_mana_value(game, spell), 6);
+                        assert!(engine::has_effective_subtype(game, spell, Subtype::Gamma));
+                        assert!(engine::has_effective_subtype(game, spell, Subtype::Hero));
+                        assert!(!engine::has_effective_subtype(game, spell, Subtype::Human));
+                        assert!(!engine::has_effective_subtype(
+                            game,
+                            spell,
+                            Subtype::Advisor
+                        ));
+                        check_paid_creature(game, land, spell, destination);
+                        if destination == Zone::Battlefield {
+                            assert_eq!(game.objects.get(spell).v4.face_index, 1);
+                        }
+                    }
+                    assert_eq!(back.state_hash(), restored.state_hash());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn human_lands_can_pay_colorless_for_she_hulk_without_protection() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            let mut state = first_main(caster);
+            let spell = put(&mut state, caster, "Jennifer Walters", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Human);
+            pool(
+                &mut state,
+                caster,
+                &[ManaColor::G, ManaColor::W, ManaColor::W],
+                2,
+            );
+            let start = state.engine.event_history.len();
+            cast(&mut state, spell, &[]);
+            choose_she_hulk(&mut state);
+            assert_eq!(tap_color(&state, start, land), ManaColor::C);
+            check_paid_creature(&mut state, land, spell, Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn disturb_pays_for_a_spirit_cleric_while_lunarch_veteran_needs_a_human_or_cleric() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            for chosen in [Subtype::Human, Subtype::Spirit, Subtype::Cleric] {
+                let mut state = first_main(caster);
+                let veteran = put(&mut state, caster, "Lunarch Veteran", Zone::Hand);
+                let phantom = put(&mut state, caster, "Lunarch Veteran", Zone::Graveyard);
+                let land = play_land_naming(&mut state, name, chosen);
+                for float in [false, true] {
+                    let mut game = state.clone();
+                    if float {
+                        act(
+                            &mut game,
+                            Action::ActivateManaAbilityChoice(land, ManaColor::W),
+                        );
+                    }
+                    assert_eq!(castable(&mut game, veteran), chosen != Subtype::Spirit);
+                    pool(&mut game, caster, &[], 1);
+                    assert_eq!(castable(&mut game, phantom), chosen != Subtype::Human);
+                    if chosen == Subtype::Human {
+                        continue;
+                    }
+                    cast(&mut game, phantom, &[]);
+                    priority(&mut game);
+                    assert!(engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Spirit
+                    ));
+                    assert!(engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Cleric
+                    ));
+                    assert!(!engine::has_effective_subtype(
+                        &game,
+                        phantom,
+                        Subtype::Human
+                    ));
+                    // Disturb exiles the spell if Counterspell succeeds.
+                    let destination = if name == "Cavern of Souls" {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Exile
+                    };
+                    check_paid_creature(&mut game, land, phantom, destination);
+                    if destination == Zone::Battlefield {
+                        assert_eq!(game.objects.get(phantom).v4.face_index, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cavern_naming_giant_protects_the_creature_but_stomp_can_be_countered() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Giant);
+        pool(&mut state, caster, &[ManaColor::R], 0);
+
+        let mut floated = state.clone();
+        act(
+            &mut floated,
+            Action::ActivateManaAbilityChoice(cavern, ManaColor::R),
+        );
+        assert!(
+            !castable(&mut floated, giant),
+            "restricted red cannot pay for Stomp"
+        );
+
+        let start = state.engine.event_history.len();
+
+        // Only Stomp is affordable. Cavern must use its ordinary {C}.
+        let mut stomp = state.clone();
+        cast(&mut stomp, giant, &[Target::Player(caster.opponent())]);
+        priority(&mut stomp);
+        assert!(stomp.objects.get(cavern).tapped);
+        assert_eq!(tap_color(&stomp, start, cavern), ManaColor::C);
+        check_counterspell(&mut stomp, giant, Zone::Graveyard);
+        assert_eq!(stomp.players[caster.opponent().index()].life, 20);
+
+        // The red pip is already funded. Automatic payment for the
+        // Giant's remaining generic cost should use the restricted ability.
+        pool(&mut state, caster, &[], 1);
+        cast(&mut state, giant, &[]);
+        act(&mut state, Action::ChooseSpellMode(0));
+        priority(&mut state);
+        assert!(state.objects.get(cavern).tapped);
+        assert_ne!(tap_color(&state, start, cavern), ManaColor::C);
+        let saved = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(state.state_hash(), restored.state_hash());
+        check_counterspell(&mut state, giant, Zone::Battlefield);
+        check_counterspell(&mut restored, giant, Zone::Battlefield);
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
+fn cavern_does_not_protect_a_bestowed_hydra_or_a_face_down_insect() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let host = put(&mut state, caster, "Faerie Miscreant", Zone::Battlefield);
+        let hydra = put(&mut state, caster, "Nyxborn Hydra", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Hydra);
+        pool(&mut state, caster, &[ManaColor::G, ManaColor::G], 0);
+        cast(&mut state, hydra, &[]);
+        act(&mut state, Action::ChooseSpellMode(1));
+        choose_target(&mut state, Target::Object(host));
+        act(&mut state, Action::ChooseEffectOption(1));
+        check_counterspell(&mut state, hydra, Zone::Graveyard);
+        assert!(state.objects.get(cavern).tapped);
+
+        let mut state = first_main(caster);
+        let bane = put(&mut state, caster, "Bane of the Living", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Insect);
+        pool(&mut state, caster, &[], 2);
+        cast(&mut state, bane, &[]);
+        if matches!(next(&mut state), Decision::ChooseCastMode { .. }) {
+            act(
+                &mut state,
+                Action::ChooseCastMode(engine::CastMode::Alternative),
+            );
+        }
+        check_counterspell(&mut state, bane, Zone::Graveyard);
+        assert!(state.objects.get(cavern).tapped);
+    }
+}
+
+#[test]
+fn cavern_naming_insect_protects_grist_on_the_stack() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let grist = put(&mut state, caster, "Grist, the Hunger Tide", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Insect);
+        pool(&mut state, caster, &[ManaColor::G], 1);
+        cast(&mut state, grist, &[]);
+        check_counterspell(&mut state, grist, Zone::Battlefield);
+        assert!(state.objects.get(cavern).tapped);
+    }
+}
+
+#[test]
+fn cavern_paying_a_required_colorless_pip_cannot_protect_thought_knot_seer() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let seer = put(&mut state, caster, "Thought-Knot Seer", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Eldrazi);
+        pool(&mut state, caster, &[ManaColor::U; 3], 0);
+        let start = state.engine.event_history.len();
+        cast(&mut state, seer, &[]);
+        check_counterspell(&mut state, seer, Zone::Graveyard);
+        assert_eq!(tap_color(&state, start, cavern), ManaColor::C);
+        assert!(state.objects.get(cavern).tapped);
+    }
+}
+
+#[test]
+fn eldrazi_temple_pays_the_colorless_pip_so_cavern_can_protect_the_seer() {
+    for caster in [P0, P1] {
+        for temple_first in [false, true] {
+            let mut state = first_main(caster);
+            let seer = put(&mut state, caster, "Thought-Knot Seer", Zone::Hand);
+            let temple =
+                temple_first.then(|| put(&mut state, caster, "Eldrazi Temple", Zone::Battlefield));
+            let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Eldrazi);
+            let temple = temple
+                .unwrap_or_else(|| put(&mut state, caster, "Eldrazi Temple", Zone::Battlefield));
+            let island = put(&mut state, caster, "Island", Zone::Battlefield);
+            let start = state.engine.event_history.len();
+            cast(&mut state, seer, &[]);
+            priority(&mut state);
+            assert_eq!(tap_color(&state, start, temple), ManaColor::C);
+            assert_ne!(tap_color(&state, start, cavern), ManaColor::C);
+            assert!(state.objects.get(island).tapped);
+            let seat = &state.players[caster.index()];
+            assert_eq!(seat.mana_pool, [0; 6]);
+            assert!(seat.restricted_mana_pool.is_empty());
+
+            let counter = cast_counterspell(&mut state, seer);
+            // The Seer survived. Its entry trigger targets the opponent,
+            // who has just spent their only card.
+            if let Some(decision) = settle(&mut state) {
+                let target = Target::Player(caster.opponent());
+                assert!(
+                    matches!(decision, Decision::ChooseTargets { legal_targets, .. }
+                    if legal_targets == [target])
+                );
+                act(&mut state, Action::ChooseTarget(target));
+                settled(&mut state);
+            }
+            assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(seer).zone, Zone::Battlefield);
+        }
+    }
+}
+
+#[test]
+fn lattice_preserves_caverns_colored_payment_only_for_the_named_creature_type() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let faerie = put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+        let bird = put(&mut state, caster, "Harrier Strix", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Faerie);
+        let lattice = put(
+            &mut state,
+            caster.opponent(),
+            "Mycosynth Lattice",
+            Zone::Hand,
+        );
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(lattice, Zone::Battlefield),
+        );
+        settled(&mut state);
+        let start = state.engine.event_history.len();
+
+        let mut ordinary = state.clone();
+        cast(&mut ordinary, bird, &[]);
+        check_counterspell(&mut ordinary, bird, Zone::Graveyard);
+        assert_eq!(tap_color(&ordinary, start, cavern), ManaColor::C);
+
+        cast(&mut state, faerie, &[]);
+        check_counterspell(&mut state, faerie, Zone::Battlefield);
+        assert_ne!(tap_color(&state, start, cavern), ManaColor::C);
+    }
+}
+
+#[test]
+fn a_cavern_turned_into_a_mountain_pays_red_without_protecting_the_giant() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+        let cavern = play_land_naming(&mut state, "Cavern of Souls", Subtype::Giant);
+        let moon = put(&mut state, caster, "Blood Moon", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::R], 2);
+        cast(&mut state, moon, &[]);
+        settled(&mut state);
+        assert!(!state.objects.get(cavern).tapped);
+        pool(&mut state, caster, &[], 2);
+        cast(&mut state, giant, &[]);
+        act(&mut state, Action::ChooseSpellMode(0));
+        check_counterspell(&mut state, giant, Zone::Graveyard);
+        assert!(state.objects.get(cavern).tapped);
+    }
+}
+
+#[test]
+fn forest_and_swamp_taps_pay_for_noncreatures_beside_restricted_mana_both_seats() {
+    for caster in [P0, P1] {
+        for name in ["Cavern of Souls", "Secluded Courtyard"] {
+            let mut state = first_main(caster);
+            put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+            let veil = put(&mut state, caster, "Veil of Summer", Zone::Hand);
+            let ritual = put(&mut state, caster, "Dark Ritual", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Faerie);
+            let forest = put(
+                &mut state,
+                caster.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            let swamp = put(
+                &mut state,
+                caster.opponent(),
+                "Urborg, Tomb of Yawgmoth",
+                Zone::Battlefield,
+            );
+            let mut ordinary = state.clone();
+            act(
+                &mut ordinary,
+                Action::ActivateManaAbilityChoice(land, ManaColor::C),
+            );
+            assert_eq!(mana(&ordinary, caster, ManaColor::C), 1);
+            assert!(!castable(&mut ordinary, veil) && !castable(&mut ordinary, ritual));
+            for (color, spell, grant, other) in [
+                (ManaColor::G, veil, forest, ritual),
+                (ManaColor::B, ritual, swamp, veil),
+            ] {
+                let start = state.engine.event_history.len();
+                let mut direct = state.clone();
+                cast(&mut direct, spell, &[]);
+                priority(&mut direct);
+                assert_eq!(tap_color(&direct, start, land), color);
+                assert_eq!(direct.objects.get(spell).zone, Zone::Stack);
+                let mut free = state.clone();
+                let tap = Action::ActivateLandTypeManaV1(land, color);
+                act(&mut free, tap.clone());
+                assert_eq!(mana(&free, caster, color), 1);
+                assert!(free.players[caster.index()].restricted_mana_pool.is_empty());
+                cast(&mut free, spell, &[]);
+                priority(&mut free);
+                assert_eq!(mana(&free, caster, color), 0);
+
+                let mut restricted = state.clone();
+                act(
+                    &mut restricted,
+                    Action::ActivateManaAbilityChoice(land, color),
+                );
+                assert_eq!(mana(&restricted, caster, color), 0);
+                assert_eq!(
+                    restricted.players[caster.index()]
+                        .restricted_mana_pool
+                        .0
+                        .len(),
+                    1
+                );
+                assert!(!castable(&mut restricted, spell));
+
+                let mut removed = state.clone();
+                event::propose_and_commit(
+                    &mut removed,
+                    ProposedEvent::zone_change(grant, Zone::Graveyard),
+                );
+                assert!(!castable(&mut removed, spell));
+                assert!(castable(&mut removed, other));
+                assert!(engine::step(&mut removed, tap).is_err());
+                assert!(!removed.objects.get(land).tapped);
+            }
+        }
+    }
+}
+
+#[test]
+fn compass_island_and_named_mana_remain_distinct_through_reload_and_counterspell() {
+    for caster in [P0, P1] {
+        for (name, protected) in [
+            ("Cavern of Souls", Zone::Battlefield),
+            ("Secluded Courtyard", Zone::Graveyard),
+        ] {
+            let mut state = first_main(caster);
+            let faerie = put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+            let bird = put(&mut state, caster, "Harrier Strix", Zone::Hand);
+            let ponder = put(&mut state, caster, "Ponder", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Faerie);
+            let compass = put(&mut state, caster, "Navigator's Compass", Zone::Battlefield);
+            activate(&mut state, compass, 0, &[Target::Object(land)]);
+            assert!(
+                matches!(settle(&mut state), Some(Decision::ChooseEffectOption {source, ..}) if source == compass)
+            );
+            act(&mut state, Action::ChooseEffectOption(1)); // Island
+            settled(&mut state);
+            let mut direct = state.clone();
+            cast(&mut direct, ponder, &[]);
+            priority(&mut direct);
+            assert!(direct.objects.get(land).tapped);
+            for (creature, destination) in [(bird, Zone::Graveyard), (faerie, protected)] {
+                let mut paid = state.clone();
+                cast(&mut paid, creature, &[]);
+                priority(&mut paid);
+                check_paid_creature(&mut paid, land, creature, destination);
+            }
+
+            for (action, free, destination) in [
+                (
+                    Action::ActivateLandTypeManaV1(land, ManaColor::U),
+                    true,
+                    Zone::Graveyard,
+                ),
+                (
+                    Action::ActivateManaAbilityChoice(land, ManaColor::U),
+                    false,
+                    protected,
+                ),
+            ] {
+                let mut paid = state.clone();
+                act(&mut paid, action);
+                priority(&mut paid);
+                assert_eq!(mana(&paid, caster, ManaColor::U), u8::from(free));
+                assert_eq!(
+                    paid.players[caster.index()].restricted_mana_pool.is_empty(),
+                    free
+                );
+                let saved = serde_json::to_vec(&paid).unwrap();
+                let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(paid.state_hash(), restored.state_hash());
+                for game in [&mut paid, &mut restored] {
+                    assert_eq!(castable(game, ponder), free);
+                    assert_eq!(castable(game, bird), free);
+                    cast(game, faerie, &[]);
+                    priority(game);
+                    check_paid_creature(game, land, faerie, destination);
+                }
+                assert_eq!(paid.state_hash(), restored.state_hash());
+            }
+            pass_until(&mut state, |game| game.active_player != caster);
+            pass_until(&mut state, |game| {
+                game.active_player == caster && game.step == Step::Main1
+            });
+            assert!(!castable(&mut state, ponder));
+            assert!(!castable(&mut state, bird));
+            assert!(castable(&mut state, faerie));
+            assert!(engine::step(
+                &mut state,
+                Action::ActivateLandTypeManaV1(land, ManaColor::U)
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
+fn floated_mana_keeps_its_original_type_after_reentry_and_reload() {
+    for caster in [P0, P1] {
+        for (name, destination) in [
+            ("Cavern of Souls", Zone::Battlefield),
+            ("Secluded Courtyard", Zone::Graveyard),
+        ] {
+            let mut state = first_main(caster);
+            let faerie = put(&mut state, caster, "Faerie Miscreant", Zone::Hand);
+            let bird = put(&mut state, caster, "Harrier Strix", Zone::Hand);
+            let ponder = put(&mut state, caster, "Ponder", Zone::Hand);
+            let land = play_land_naming(&mut state, name, Subtype::Faerie);
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(land, ManaColor::U),
+            );
+            assert_eq!(mana(&state, caster, ManaColor::U), 0);
+            assert_eq!(
+                state.players[caster.index()].restricted_mana_pool.0.len(),
+                1
+            );
+            assert!(castable(&mut state, faerie));
+            assert!(!castable(&mut state, bird));
+            assert!(!castable(&mut state, ponder));
+
+            event::propose_and_commit(&mut state, ProposedEvent::zone_change(land, Zone::Exile));
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_tapped(land),
+            );
+            name_creature_type(&mut state, land, Subtype::Bird);
+            priority(&mut state);
+            assert!(state.objects.get(land).tapped);
+            let saved = serde_json::to_vec(&state).unwrap();
+            let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(state.state_hash(), restored.state_hash());
+            for game in [&mut state, &mut restored] {
+                assert!(!castable(game, bird));
+                assert!(!castable(game, ponder));
+                cast(game, faerie, &[]);
+                check_counterspell(game, faerie, destination);
+                assert!(game.players[caster.index()].restricted_mana_pool.is_empty());
+            }
+            assert_eq!(state.state_hash(), restored.state_hash());
+        }
+    }
+}
+
+#[test]
+fn only_matching_courtyard_mana_can_pay_for_reinforce_from_hand() {
+    for caster in [P0, P1] {
+        for (name, chosen, allowed) in [
+            ("Cavern of Souls", Subtype::Beast, false),
+            ("Secluded Courtyard", Subtype::Human, false),
+            ("Secluded Courtyard", Subtype::Beast, true),
+        ] {
+            let mut state = first_main(caster);
+            let inspector = put(&mut state, caster, "Thraben Inspector", Zone::Battlefield);
+            let krushok = put(&mut state, caster, "Bannerhide Krushok", Zone::Hand);
+            let land = play_land_naming(&mut state, name, chosen);
+            pool(&mut state, caster, &[], 1);
+            assert_eq!(activatable(&mut state, krushok, 0), allowed);
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(land, ManaColor::G),
+            );
+            assert_eq!(activatable(&mut state, krushok, 0), allowed);
+            assert_eq!(
+                state.players[caster.index()].restricted_mana_pool.0.len(),
+                1
+            );
+            if allowed {
+                activate(&mut state, krushok, 0, &[Target::Object(inspector)]);
+                settled(&mut state);
+                assert_eq!(state.objects.get(krushok).zone, Zone::Graveyard);
+                assert_eq!(state.objects.get(inspector).counters.plus1_plus1, 2);
+                assert!(state.players[caster.index()]
+                    .restricted_mana_pool
+                    .is_empty());
+            }
+        }
+    }
 }
 
 /// Settles, answering every library or surveil selection by finishing with
@@ -612,7 +1247,6 @@ fn settle_declining_selections(state: &mut GameState) {
 
 #[test]
 fn tropical_island_and_hedge_maze_are_forest_islands() {
-    use mtg_kernel::card_def::Subtype;
     for name in ["Tropical Island", "Hedge Maze"] {
         assert_eq!(def(name).subtypes, &[Subtype::Forest, Subtype::Island]);
     }
@@ -833,6 +1467,156 @@ fn personal_tutor_puts_a_revealed_sorcery_on_top() {
 }
 
 // ---- Veil of Summer ------------------------------------------------------------------------------
+
+/// Resolve Veil on a branch so the same game can continue without its
+/// protection or the cast of Veil itself affecting the next check.
+fn check_veil_draw(state: &GameState, player: PlayerId, draw: bool) {
+    let mut game = state.clone();
+    if game.priority_player != player {
+        act(&mut game, Action::Pass);
+    }
+    let veil = put(&mut game, player, "Veil of Summer", Zone::Hand);
+    let library = game.players[player.index()].library.len();
+    pool(&mut game, player, &[ManaColor::G], 0);
+    cast(&mut game, veil, &[]);
+    settled(&mut game);
+    assert_eq!(game.objects.get(veil).zone, Zone::Graveyard);
+    assert_eq!(
+        game.players[player.index()].library.len(),
+        library - usize::from(draw),
+        "Veil for {player:?}"
+    );
+    let e3 = game.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+    assert!(e3.veils.iter().any(|shield| shield.player == player));
+}
+
+fn cast_fire_or_ice(state: &mut GameState, ice: bool) -> ObjectId {
+    let caster = state.active_player;
+    let split = put(state, caster, "Fire // Ice", Zone::Hand);
+    let elves = put(state, caster, "Llanowar Elves", Zone::Battlefield);
+    let color = if ice { ManaColor::U } else { ManaColor::R };
+    pool(state, caster, &[color], 1);
+    cast(state, split, &[]);
+    if matches!(next(state), Decision::ChooseSpellMode { .. }) {
+        act(state, Action::ChooseSpellMode(u8::from(ice)));
+    }
+    if ice {
+        choose_target(state, Target::Object(elves));
+    } else {
+        choose_target(state, Target::Player(caster.opponent()));
+        choose_target(state, Target::Player(caster.opponent()));
+    }
+    priority(state);
+    assert_eq!(state.objects.get(split).zone, Zone::Stack);
+    assert_eq!(
+        engine::object_color_mask(state, split),
+        mtg_kernel::card_def::mana_color_mask(color)
+    );
+    split
+}
+
+#[test]
+fn veil_checks_only_the_cast_half_on_the_stack_and_after_reload() {
+    for caster in [P0, P1] {
+        for ice in [false, true] {
+            let mut state = first_main(caster);
+            let split = cast_fire_or_ice(&mut state, ice);
+            check_veil_draw(&state, caster.opponent(), ice);
+            settled(&mut state);
+            assert_eq!(state.objects.get(split).zone, Zone::Graveyard);
+            let e3 = state.eternal_v1.as_ref().and_then(|e| e.e3.as_deref());
+            let encoded = serde_json::to_value(e3).unwrap();
+            if ice {
+                assert!(encoded.get("veil_casts").is_none());
+            } else {
+                assert_eq!(encoded["veil_casts"], serde_json::json!([false, false]));
+            }
+            let saved = serde_json::to_vec(&state).unwrap();
+            let restored: GameState = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(state.state_hash(), restored.state_hash());
+            check_veil_draw(&restored, caster.opponent(), ice);
+        }
+    }
+}
+
+#[test]
+fn veil_ignores_the_hidden_black_printing_of_a_face_down_spell() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let bane = put(&mut state, caster, "Bane of the Living", Zone::Hand);
+        pool(&mut state, caster, &[], 3);
+        cast(&mut state, bane, &[]);
+        if matches!(next(&mut state), Decision::ChooseCastMode { .. }) {
+            act(
+                &mut state,
+                Action::ChooseCastMode(engine::CastMode::Alternative),
+            );
+        }
+        settled(&mut state);
+        assert!(state.objects.get(bane).v4.face_down_v1.is_some());
+        check_veil_draw(&state, caster.opponent(), false);
+    }
+}
+
+#[test]
+fn veil_keeps_both_players_earlier_casts_and_tracks_later_ones_after_fire() {
+    for caster in [P0, P1] {
+        for earlier in [caster, caster.opponent()] {
+            let mut state = first_main(caster);
+            let ritual = |state: &mut GameState, player: PlayerId| {
+                if state.priority_player != player {
+                    act(state, Action::Pass);
+                }
+                let spell = put(state, player, "Dark Ritual", Zone::Hand);
+                pool(state, player, &[ManaColor::B], 0);
+                cast(state, spell, &[]);
+                settled(state);
+            };
+            ritual(&mut state, earlier);
+            cast_fire_or_ice(&mut state, false);
+            settled(&mut state);
+            check_veil_draw(&state, earlier, false);
+            check_veil_draw(&state, earlier.opponent(), true);
+            ritual(&mut state, earlier.opponent());
+            check_veil_draw(&state, earlier, true);
+        }
+    }
+}
+
+#[test]
+fn veil_remembers_a_black_spell_after_painter_dies_through_cleanup_only() {
+    for caster in [P0, P1] {
+        let mut state = first_main(caster);
+        let painter = paid_black_painter(&mut state, caster);
+        // The Servant was colorless when cast. The Bolt that kills it is black.
+        check_veil_draw(&state, caster.opponent(), false);
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Object(painter)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(painter).zone, Zone::Graveyard);
+        check_veil_draw(&state, caster.opponent(), true);
+
+        let inti = put(
+            &mut state,
+            caster,
+            "Inti, Seneschal of the Sun",
+            Zone::Battlefield,
+        );
+        for _ in 0..8 {
+            put(&mut state, caster, "Island", Zone::Hand);
+        }
+        pass_until(&mut state, |s| {
+            s.step == Step::Cleanup && !s.stack.is_empty()
+        });
+        assert_eq!(state.stack[0].source, inti);
+        check_veil_draw(&state, caster.opponent(), true);
+        pass_until(&mut state, |s| {
+            s.active_player == caster.opponent() && s.step == Step::Main1
+        });
+        check_veil_draw(&state, caster.opponent(), false);
+    }
+}
 
 #[test]
 fn veil_of_summer_draws_after_a_blue_spell_and_protects_its_controllers_spells() {

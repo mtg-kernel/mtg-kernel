@@ -2270,6 +2270,23 @@ fn copy_ornament_with_metamorph(state: &mut GameState, actor: PlayerId) {
 }
 
 #[test]
+fn veil_counts_a_blue_metamorph_even_after_it_copies_a_colorless_artifact() {
+    for caster in [P0, P1] {
+        let drawer = caster.opponent();
+        let mut state = first_main(caster);
+        let veil = put(&mut state, drawer, "Veil of Summer", Zone::Hand);
+        copy_ornament_with_metamorph(&mut state, caster);
+        let mut state = reload(&state);
+        let top = state.players[drawer.index()].library[0];
+        act(&mut state, Action::Pass);
+        pool(&mut state, drawer, &[ManaColor::G], 0);
+        cast(&mut state, veil, &[]);
+        settled(&mut state);
+        assert_eq!(state.players[drawer.index()].hand, vec![top]);
+    }
+}
+
+#[test]
 fn silence_allows_a_first_noncreature_after_metamorph_copies_an_artifact_and_the_opponent_casts() {
     for actor in [P0, P1] {
         let opponent = actor.opponent();

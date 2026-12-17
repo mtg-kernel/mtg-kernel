@@ -1829,29 +1829,9 @@ pub(crate) fn activation_allowed(state: &GameState, name: &str, ability_index: u
 
 /// Goblin Anarchomancer ("Each spell you cast that's red or green costs {1}
 /// less to cast."), Sunscape Familiar ("Green spells and blue spells") and
-/// Thornscape Familiar ("Red spells and white spells"): the generic mana
-/// `player`'s spell of `definition` costs less.
-pub(crate) fn spell_cost_reduction(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-    player: PlayerId,
-    _mode: u8,
-) -> u32 {
-    let colors = if method == CastMethodV4::Alternative {
-        crate::eternal_pauper_pf2c_v1::prototype_profile(definition).map_or_else(
-            || crate::card_def::mana_colors_mask(definition.colors),
-            |profile| profile.color_mask,
-        )
-    } else {
-        crate::card_def::mana_colors_mask(definition.colors)
-    };
-    #[cfg(feature = "popular-202612-fixtures")]
-    let colors = if crate::popular_w04_v1::has_fuse(definition) {
-        crate::popular_w04_v1::mode_colors(_mode)
-    } else {
-        colors
-    };
+/// Thornscape Familiar ("Red spells and white spells"). Each permanent
+/// reduces the generic cost once, even if both colors match the spell.
+pub(crate) fn spell_cost_reduction(state: &GameState, player: PlayerId, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }
