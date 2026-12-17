@@ -51,7 +51,7 @@ fn fresh_learner_and_population_dispatch_bind_library_roots_without_v2_cache() {
             } else {
                 vec!["Forest", "Island", "Snow-Covered Forest", "Lightning Bolt"]
             };
-            let state = crate::rl_session::search_library_fixture_v3(
+            let state = crate::rl_session::search_sampling_fixture_v3(
                 actor, form, &names, true, false, false,
             );
             let original_v2 = FastActorSessionV1::from_v2_search_fixture_state_v3(state.clone());

@@ -47,7 +47,9 @@
 
 use super::*;
 #[cfg(test)]
-pub(crate) use search_state::library_tests::fixture as search_library_fixture_v3;
+pub(crate) use search_state::library_tests::{
+    fixture as search_library_fixture_v3, sampling_fixture as search_sampling_fixture_v3,
+};
 
 /// Census keeps physical slots and may relabel unknown card definitions.
 /// Frozen source provenance must never point at a relabeled incarnation.
