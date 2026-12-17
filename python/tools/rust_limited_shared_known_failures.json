@@ -55,9 +55,6 @@
   "rl_session::flat_action_v4::search_state::chance_tests::v4_chance_v3_preserves_boundary_ignores_real_seed_and_diversifies_shuffles",
   "rl_session::flat_action_v4::search_state::library_tests::v4_library_stale_stored_origin_fails_live_choice_guard",
   "rl_session::flat_action_v4::search_state::library_tests::v4_library_v2_forms_seats_empty_partial_and_boundary",
-  "rl_session::flat_action_v4::search_state::sampler_tests::v4_search_sampler_historical_source_crosses_opponent_zones_both_seats",
-  "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_hidden_suffix_permutation_is_not_a_selection_signal",
-  "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_natural_root_preserves_reveal_menu_and_all_physical_choices",
-  "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_rejects_changed_reveal_choice_and_unrelated_reference"
+  "rl_session::flat_action_v4::search_state::sampler_tests::v4_search_sampler_historical_source_crosses_opponent_zones_both_seats"
  ]
 }
