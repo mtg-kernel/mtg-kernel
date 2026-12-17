@@ -35,7 +35,8 @@ fn v4_chance_v3_preserves_boundary_ignores_real_seed_and_diversifies_shuffles() 
                 } else {
                     vec!["Forest", "Forest", "Island", "Mountain"]
                 };
-                let original = library_tests::fixture(actor, form, &names, false, true, false);
+                let original =
+                    library_tests::sampling_fixture(actor, form, &names, false, true, false);
                 let a = FastActorSessionV1::from_v3_fixture_state(with_rng(
                     &original,
                     environment,
@@ -333,7 +334,7 @@ fn v4_chance_v3_empty_partial_and_physical_step() {
             ),
             (2, vec!["Forest", "Mountain", "Island"], false),
         ] {
-            let state = library_tests::fixture(actor, form, &names, false, false, partial);
+            let state = library_tests::sampling_fixture(actor, form, &names, false, false, partial);
             let s = FastActorSessionV1::from_v3_fixture_state(state);
             let before = s.state.clone();
             let sample = s

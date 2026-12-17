@@ -718,25 +718,34 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
 
     let mut late = Vec::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
-        for (name, floating, choice) in [
-            ("Forest", 0, None),
-            ("Skycloud Expanse", 255, None),
-            ("Mishra's Workshop", 255, None),
+        for (replacement, name, floating, choice) in [
+            ("Contamination", "Forest", 0, None),
+            ("Contamination", "Skycloud Expanse", 255, None),
+            ("Contamination", "Mishra's Workshop", 255, None),
+            ("Damping Sphere", "Skycloud Expanse", 255, None),
+            ("Damping Sphere", "Mishra's Workshop", 255, None),
             (
+                "Contamination",
                 "Talon Gates of Madara",
                 255,
                 Some(ReplacedManaAbilityV1::Printed(ManaColor::W)),
             ),
             (
+                "Contamination",
                 "Plaza of Heroes",
                 255,
                 Some(ReplacedManaAbilityV1::Restricted(ManaColor::W)),
             ),
         ] {
             let mut state = ready_state_for(actor);
-            put(&mut state, actor, "Contamination", Zone::Battlefield);
+            put(&mut state, actor, replacement, Zone::Battlefield);
             let land = put(&mut state, actor, name, Zone::Battlefield);
-            state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = floating;
+            let output = if replacement == "Damping Sphere" {
+                ManaColor::C
+            } else {
+                ManaColor::B
+            };
+            state.players[actor.index()].mana_pool[output.pool_index()] = floating;
             engine::advance_until_decision(&mut state);
             let start = state.engine.event_history.len();
             let action = match choice {
@@ -759,7 +768,7 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
                     let writes = crate::step_bound_v1::late_writes_v1::take();
                     if ended_at != k || !writes.is_empty() {
-                        late.push((actor, name, k, ended_at, writes));
+                        late.push((actor, replacement, name, k, ended_at, writes));
                     }
                     if matches!(name, "Mishra's Workshop" | "Plaza of Heroes") {
                         let events = branch.engine.event_history.range_v2(start..);
@@ -768,7 +777,7 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
                         });
                         let seat = &branch.players[actor.index()];
                         assert_eq!(seat.restricted_mana_pool.0.len(), usize::from(recorded));
-                        assert_eq!(seat.mana_pool[ManaColor::B.pool_index()], 255);
+                        assert_eq!(seat.mana_pool[output.pool_index()], 255);
                     }
                 });
             }
@@ -780,7 +789,7 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
     );
     assert!(
         late.is_empty(),
-        "(seat, source, crossing charge, ended at, late writes): {late:?}"
+        "(seat, replacement, source, crossing charge, ended at, late writes): {late:?}"
     );
 }
 

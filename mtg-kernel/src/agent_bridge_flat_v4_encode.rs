@@ -287,8 +287,15 @@ mod tests {
                 let FastActorResponseV1::Decision(decision) = session.current_response() else {
                     break;
                 };
-                let ours: EncodedFlatV4V1 =
-                    encode_flat_v4_tensor_v1(&session, &mut scratch).unwrap();
+                let ours: EncodedFlatV4V1 = encode_flat_v4_tensor_v1(&session, &mut scratch)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{deck} seed {} decision {turn} {:?} failed with {error:?}. {}",
+                            31 + index,
+                            decision.decision_kind,
+                            session.diagnose_current_decision_input_v4(decision)
+                        )
+                    });
                 harness.score_fast_session_v1(&session).unwrap();
                 let theirs = harness.last_scored_training_tensor_v4().unwrap();
                 assert_eq!(
@@ -455,7 +462,11 @@ mod tests {
             value["feature_encoding_digest"],
             "271c0e5a0fdce75663c897e89a9d7280ab1a3bbb6679bd10ecb5f524991952de"
         );
+        // Keep the frozen Pauper identity and check the selected catalog on other builds.
+        #[cfg(not(feature = "limited-fdn-fixtures"))]
         assert_eq!(value["card_db_hash"], "0777a48028de38d7");
+        #[cfg(feature = "limited-fdn-fixtures")]
+        assert_eq!(value["card_db_hash"], format!("{KERNEL_CARDDB_HASH:016x}"));
         assert_eq!(value["row_candidate_ids"], json!(rows));
         assert_eq!(value["tensor"].as_object().unwrap().len(), 13);
     }

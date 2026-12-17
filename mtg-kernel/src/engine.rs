@@ -77,11 +77,11 @@ pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exile
 
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
-#[cfg(feature = "eternal-fixtures")]
-mod contaminated_mana_v1;
 #[path = "counter_distribution_v1.rs"]
 mod counter_distribution_v1;
 pub(crate) mod manual_payment_v1;
+#[cfg(feature = "eternal-fixtures")]
+mod replaced_mana_v1;
 #[path = "spell_costs_v1.rs"]
 #[allow(dead_code)]
 mod spell_costs_v1;
@@ -1996,12 +1996,20 @@ pub enum Decision {
     },
 }
 
-/// Identifies an ability before Contamination replaces its output. A
+/// Identifies an ability before a land mana replacement. A
 /// restricted tap can share its original color with a conditional one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReplacedManaAbilityV1 {
     Printed(ManaColor),
     Restricted(ManaColor),
+}
+
+impl ReplacedManaAbilityV1 {
+    fn original_color(self) -> ManaColor {
+        match self {
+            Self::Printed(color) | Self::Restricted(color) => color,
+        }
+    }
 }
 
 pub(crate) type ReplacedManaChoiceV1 = (ReplacedManaAbilityV1, Option<ObjectId>);
@@ -20443,13 +20451,10 @@ pub(crate) fn available_land_type_mana_choices_v1(
     }
     let (_, extra) = crate::standard_legends_v1::mana_grants_v1(state, source);
     #[cfg(feature = "eternal-fixtures")]
-    if !extra.is_empty()
-        && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
-    {
-        if contaminated_mana_v1::separate_grant(state, player, source) {
-            result.push(ManaColor::B);
+    if !extra.is_empty() {
+        if let Some(replacement) = replaced_mana_v1::replacement(state, source) {
+            return replacement.separate_grants(state, player, source, &extra);
         }
-        return result;
     }
     for &color in extra.as_slice() {
         if !result.contains(color)
@@ -20462,7 +20467,7 @@ pub(crate) fn available_land_type_mana_choices_v1(
 }
 
 /// Write the ordinary colors without allocating on the flat-action path.
-/// Only Contamination can add distinct actions beyond the color menu.
+/// Replaced taps with distinct costs or effects have separate actions.
 pub(crate) fn available_mana_ability_choices_into(
     player: PlayerId,
     source: ObjectId,
@@ -20470,20 +20475,13 @@ pub(crate) fn available_mana_ability_choices_into(
     out: &mut ManaColorSetV1,
 ) -> Vec<ReplacedManaChoiceV1> {
     available_mana_ability_choices_unreplaced_into(player, source, state, out);
-    // Contamination replaces even a Damping Sphere's single {C}. Check
-    // capacity for the final output, including other permanents' triggers.
     #[cfg(feature = "eternal-fixtures")]
-    if !out.is_empty()
-        && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
-    {
-        let menu = contaminated_mana_v1::menu(state, player, source, out);
-        *out = ManaColorSetV1::new();
-        if menu.implicit.is_some() {
-            out.push(ManaColor::B);
+    if !out.is_empty() {
+        if let Some(replacement) = replaced_mana_v1::replacement(state, source) {
+            let menu = replaced_mana_v1::menu(state, player, source, out, replacement);
+            *out = menu.colors;
+            return menu.into_alternatives();
         }
-        return menu.alternatives;
-    } else if !out.is_empty() && crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        damp_mana_ability_choices(player, source, state, out);
     }
     Vec::new()
 }
@@ -20513,7 +20511,7 @@ fn available_mana_ability_choices_unreplaced_into(
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
             && (state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX
-                || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf))
+                || tap_output_will_be_replaced(state, source, ManaAbilityCostDef::TapSelf, false))
         {
             out.push(ManaColor::C);
         }
@@ -20596,7 +20594,12 @@ fn available_mana_ability_choices_unreplaced_into(
                         || !fixed_colors_fit_in_pool(
                             state.players[player.index()].mana_pool,
                             colors,
-                        ) && !contamination_replaces_tap(state, source, rich.cost)
+                        ) && !tap_output_will_be_replaced(
+                            state,
+                            source,
+                            rich.cost,
+                            colors.len() >= 2,
+                        )
                     {
                         continue;
                     }
@@ -20620,7 +20623,7 @@ fn available_mana_ability_choices_unreplaced_into(
                     if state.players[player.index()].mana_pool[color.pool_index()]
                         .checked_add(amount)
                         .is_none()
-                        && !contamination_replaces_tap(state, source, rich.cost)
+                        && !tap_output_will_be_replaced(state, source, rich.cost, amount >= 2)
                     {
                         continue;
                     }
@@ -20673,7 +20676,12 @@ fn available_mana_ability_choices_unreplaced_into(
                 if additional.mana_cost.generic == 0
                     && additional.mana_cost.pips.is_empty()
                     && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
-                    && !contamination_replaces_tap(state, source, additional.ability.cost)
+                    && !tap_output_will_be_replaced(
+                        state,
+                        source,
+                        additional.ability.cost,
+                        colors.len() >= 2,
+                    )
                 {
                     continue;
                 }
@@ -20880,96 +20888,28 @@ fn activate_mana_ability_for_with_checkpoint(
 
 // Only consult the replacement on a raw pool overflow. No space is
 // needed for mana of a type and amount that the land never produces.
-fn contamination_replaces_tap(
+fn tap_output_will_be_replaced(
     state: &GameState,
     source: ObjectId,
     cost: ManaAbilityCostDef,
+    multiple: bool,
 ) -> bool {
     #[cfg(feature = "eternal-fixtures")]
     {
         mana_ability_cost_taps_source(cost)
-            && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
+            && replaced_mana_v1::replacement(state, source)
+                .is_some_and(|effect| effect.applies(multiple))
     }
     #[cfg(not(feature = "eternal-fixtures"))]
     {
-        let _ = (state, source, cost);
+        let _ = (state, source, cost, multiple);
         false
     }
 }
 
-/// Damping Sphere (Legacy wave S1g): whether the mana ability of `source`, a
-/// land, that adds `choice` has {T} in its cost and would add two or more
-/// mana, so it adds one {C} instead. A granted tap-for-one ability and a
-/// restricted one add one mana.
-#[cfg(feature = "eternal-fixtures")]
-fn damped_mana_choice(
-    player: PlayerId,
-    source: ObjectId,
-    choice: ManaColor,
-    state: &GameState,
-) -> bool {
-    if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source)
-        || crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
-    {
-        return false;
-    }
-    let Some(object) = state.objects.try_get(source) else {
-        return false;
-    };
-    let Some(definition) = crate::full_text_v1::mana_definition(state, source) else {
-        return false;
-    };
-    let rich = if definition
-        .primary_mana_ability_choices(object.mana_choice_color())
-        .contains(&choice)
-    {
-        match definition.mana_ability_def {
-            Some(rich) => rich,
-            // The legacy tap-for-one recipe, or a conditional yield (an
-            // assembled Urza land, Serra's Sanctum, Tolarian Academy).
-            None => {
-                return definition
-                    .conditional_tap_yield
-                    .is_some_and(|value| evaluate_dynamic_value(state, value, player) >= 2)
-            }
-        }
-    } else {
-        match definition
-            .additional_mana_abilities
-            .iter()
-            .find(|ability| ability.colors.contains(&choice))
-        {
-            Some(additional) => additional.ability,
-            None => return false,
-        }
-    };
-    damped_rich_mana_ability(player, rich, state)
-}
-
-/// Whether a rich mana ability has {T} in its cost (106.12) and would add
-/// two or more mana.
-#[cfg(feature = "eternal-fixtures")]
-fn damped_rich_mana_ability(
-    player: PlayerId,
-    rich: card_def::ManaAbilityDef,
-    state: &GameState,
-) -> bool {
-    mana_ability_cost_taps_source(rich.cost)
-        && match rich.amount {
-            ManaAbilityAmountDef::EachControlledPermanentColor => {
-                crate::bloom_tender_mana_v1::colors(state, player).len() >= 2
-            }
-            ManaAbilityAmountDef::FixedColorsV1(colors) => colors.len() >= 2,
-            // Damping Sphere's lands only; a charge-counter or source-power
-            // combination source is not a land.
-            ManaAbilityAmountDef::ChargeCountersOnSourceV1
-            | ManaAbilityAmountDef::SourcePowerAnyCombinationV1(_) => false,
-            amount => rich_mana_ability_amount(amount, player, state).is_ok_and(|n| n >= 2),
-        }
-}
-
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
 /// for mana" (106.12). Tapping two other permanents is not the symbol.
+#[cfg(feature = "eternal-fixtures")]
 fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
     matches!(
         cost,
@@ -20980,71 +20920,6 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
             | ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
             | ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_)
     )
-}
-
-/// Damping Sphere: the choices of a land it applies to. A choice whose
-/// ability would add two or more mana becomes {C}, once; one that needs a
-/// cost object, or whose {C} another ability of the land already adds, is
-/// not offered (the same {C} without the extra cost).
-#[cfg(feature = "eternal-fixtures")]
-fn damp_mana_ability_choices(
-    player: PlayerId,
-    source: ObjectId,
-    state: &GameState,
-    out: &mut ManaColorSetV1,
-) {
-    let raw = *out;
-    let room = state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX;
-    let mut damped = ManaColorSetV1::new();
-    for &color in raw.as_slice() {
-        let produced = if damped_mana_choice(player, source, color, state) {
-            if !room
-                || !mana_ability_cost_targets_for_choice(player, source, color, state).is_empty()
-            {
-                continue;
-            }
-            ManaColor::C
-        } else {
-            color
-        };
-        if !damped.contains(produced) {
-            damped.push(produced);
-        }
-    }
-    *out = damped;
-}
-
-/// The printed choice a mana activation of `source`, a land under a Damping
-/// Sphere, taps it for: a {C} with no ability of its own adding {C} is the
-/// first ability that would add two or more mana and needs no cost object.
-/// A color such an ability adds is not offered, since it would add {C}.
-#[cfg(feature = "eternal-fixtures")]
-fn damped_activation_choice(
-    player: PlayerId,
-    source: ObjectId,
-    choice: ManaColor,
-    state: &GameState,
-    raw: &ManaColorSetV1,
-) -> Result<ManaColor, String> {
-    if choice != ManaColor::C {
-        if raw.contains(choice) && damped_mana_choice(player, source, choice, state) {
-            return Err(format!(
-                "{source} produces {{C}} instead of {choice:?} under a Damping Sphere"
-            ));
-        }
-        return Ok(choice);
-    }
-    if raw.contains(ManaColor::C) {
-        return Ok(ManaColor::C);
-    }
-    raw.as_slice()
-        .iter()
-        .copied()
-        .find(|&color| {
-            damped_mana_choice(player, source, color, state)
-                && mana_ability_cost_targets_for_choice(player, source, color, state).is_empty()
-        })
-        .ok_or_else(|| format!("{source} cannot currently produce {{C}}"))
 }
 
 /// Resolve a plain tap without charging the land's own costs or attaching
@@ -21100,52 +20975,37 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
     // Preserve the chosen ability for costs, restrictions and use counts.
     // Replace only its production, before any independent mana triggers.
-    #[cfg(feature = "eternal-fixtures")]
-    let contaminated = cost_targets.len() != 2
-        && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source);
-    #[cfg(not(feature = "eternal-fixtures"))]
-    let contaminated = false;
-    #[cfg(feature = "eternal-fixtures")]
-    let damped = !contaminated && crate::eternal_sideboard_s1g_v1::damps(state, source);
-    #[cfg(not(feature = "eternal-fixtures"))]
-    let damped = false;
     #[cfg(feature = "popular-202612-fixtures")]
     let tablet_double = matches!(activation, ManaActivationV1::TabletDouble);
     let replaced = match activation {
-        ManaActivationV1::Replaced(ability) if contaminated => Some(ability),
-        ManaActivationV1::Replaced(_) => {
-            return Err("the mana replacement is no longer active".into())
-        }
+        ManaActivationV1::Replaced(ability) => Some(ability),
         _ => None,
     };
     #[cfg(feature = "eternal-fixtures")]
-    let choice = if contaminated {
-        let menu = contaminated_mana_v1::menu(state, player, source, &raw);
-        match replaced {
-            Some(ability)
-                if menu
-                    .alternatives
-                    .contains(&(ability, cost_targets.first().copied())) =>
-            {
-                match ability {
-                    ReplacedManaAbilityV1::Printed(color)
-                    | ReplacedManaAbilityV1::Restricted(color) => color,
-                }
-            }
-            None if choice == ManaColor::B && cost_targets.is_empty() => menu
-                .implicit
-                .ok_or_else(|| format!("{source} cannot currently produce mana"))?,
-            _ => return Err("that replaced mana ability or cost is not available".into()),
-        }
-    } else if damped {
-        damped_activation_choice(player, source, choice, state, &raw)?
+    let (choice, output, replaced_output) = if let Some(effect) =
+        replaced_mana_v1::replacement(state, source).filter(|_| cost_targets.len() != 2)
+    {
+        let (original, replacement) = replaced_mana_v1::menu(state, player, source, &raw, effect)
+            .resolve(choice, replaced, cost_targets)?;
+        (
+            original,
+            replacement.unwrap_or(original),
+            replacement.is_some(),
+        )
+    } else if replaced.is_some() {
+        return Err("the mana replacement is no longer active".into());
     } else {
-        choice
+        (choice, choice, false)
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let (output, replaced_output) = if replaced.is_some() {
+        return Err("the mana replacement is no longer active".into());
+    } else {
+        (choice, false)
     };
     if !raw.contains(choice) {
         return Err(format!("{source} cannot currently produce {choice:?}"));
     }
-    let output = if contaminated { ManaColor::B } else { choice };
     let card_def = state.objects.get(source).card_def;
     let chosen_color = state.objects.get(source).mana_choice_color();
     let donated_wall =
@@ -21209,11 +21069,11 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 },
                 source_card_def: card_def,
             };
-            // A replaced unit can fit even at 255 ordinary black. Commit
+            // A replaced unit can fit even with a full ordinary pool. Commit
             // it to its destination with the original ManaAdded receipt.
             let production = ProposedEvent::mana_add(player, vec![output]);
             #[cfg(feature = "eternal-fixtures")]
-            let production = if contaminated {
+            let production = if replaced_output {
                 ProposedEvent::RestrictedManaAdd {
                     player,
                     units: vec![unit.clone()],
@@ -21228,7 +21088,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 stop_crossed_at_v1(state, source);
                 return Ok(());
             }
-            if !contaminated {
+            if !replaced_output {
                 state.players[player.index()].mana_pool[output.pool_index()] -= 1;
                 state.players[player.index()]
                     .restricted_mana_pool
@@ -21284,7 +21144,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     } else {
         additional.map(|ability| ability.ability)
     };
-    // A zero yield gives Contamination nothing to replace and does not
+    // A zero yield gives a replacement nothing to change and does not
     // trigger other permanents' mana abilities (CR 106.12a).
     let empty_tap;
     if let Some(rich) = rich {
@@ -21367,7 +21227,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             {
                 return Err("fixed multi-color mana requires its pure primary tap recipe".into());
             }
-            if !contaminated
+            if !replaced_output
                 && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
             {
                 return Err("mana bundle exceeds the pool capacity".into());
@@ -21395,8 +21255,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         } else {
             rich_mana_ability_amount_for_source_v1(rich.amount, player, source, state)?
         };
-        empty_tap = contaminated && amount == 0 && bundle.as_ref().is_none_or(Vec::is_empty);
-        let (amount, bundle) = if contaminated {
+        empty_tap = replaced_output && amount == 0 && bundle.as_ref().is_none_or(Vec::is_empty);
+        let (amount, bundle) = if replaced_output {
             (u8::from(!empty_tap), None)
         } else {
             (amount, bundle)
@@ -21407,8 +21267,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         // than the legacy conditional-yield ceiling of eight.
         let color_index = output.pool_index();
         #[cfg(feature = "eternal-fixtures")]
-        let restriction = contaminated
-            .then(|| contaminated_mana_v1::printed_restriction(definition.name, rich.cost))
+        let restriction = replaced_output
+            .then(|| replaced_mana_v1::printed_restriction(definition.name, rich.cost))
             .flatten();
         #[cfg(feature = "eternal-fixtures")]
         let ordinary_amount = if restriction.is_some() { 0 } else { amount };
@@ -21548,27 +21408,14 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         if stop_crossed_at_v1(state, source) {
             return Ok(());
         }
-        // Damping Sphere: a land tapped for two or more mana produces one {C}
-        // instead; its costs and other effects stay (Legacy wave S1g).
-        let damps_amount =
-            |count: usize| damped && count >= 2 && mana_ability_cost_taps_source(rich.cost);
         if let Some((first, second)) = combo_choice {
             crate::eternal_cube_c7b_v1::begin_combo_mana(state, player, source, first, second);
         } else if let Some(colors) = bundle {
-            let colors = if damps_amount(colors.len()) {
-                vec![ManaColor::C]
-            } else {
-                colors
-            };
             if !colors.is_empty() {
                 event::propose_and_commit(state, ProposedEvent::mana_add(player, colors));
             }
         } else if amount > 0 {
-            let colors = if damps_amount(usize::from(amount)) {
-                vec![ManaColor::C]
-            } else {
-                vec![output; usize::from(amount)]
-            };
+            let colors = vec![output; usize::from(amount)];
             #[cfg(feature = "eternal-fixtures")]
             let production = if let Some(restriction) = restriction {
                 ProposedEvent::RestrictedManaAdd {
@@ -21621,26 +21468,22 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         } else {
             program
         };
-        let amount = if contaminated || damped {
+        let amount = if replaced_output {
             definition
                 .conditional_tap_yield
                 .map_or(1, |value| evaluate_dynamic_value(state, value, player))
         } else {
             1
         };
-        empty_tap = contaminated && amount == 0;
-        let program = if (contaminated && amount > 0) || (damped && amount >= 2) {
+        empty_tap = replaced_output && amount == 0;
+        let program = if replaced_output && amount > 0 {
             EffectOp::Sequence(vec![
                 EffectOp::TapObject {
                     object: ObjectRef::ThisSource,
                 },
                 EffectOp::AddMana {
                     player: effect::PlayerRef::Controller,
-                    colors: vec![if contaminated {
-                        ManaColor::B
-                    } else {
-                        ManaColor::C
-                    }],
+                    colors: vec![output],
                 },
             ])
         } else {
@@ -21665,11 +21508,11 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         crate::standard_cards_v1::record_floating_mana(state, player, source, output);
     }
     #[cfg(feature = "eternal-fixtures")]
-    if !contaminated {
+    if !replaced_output {
         crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, output);
     }
     #[cfg(feature = "popular-202612-fixtures")]
-    if !contaminated
+    if !replaced_output
         && rich.is_some_and(|ability| ability.cost == ManaAbilityCostDef::TapSelfPayLife(1))
     {
         crate::popular_w05_v1::restrict_produced_mana(state, player, source, output);
@@ -38855,7 +38698,7 @@ pub(crate) fn step_without_linked_aura_v1(
             let player = state.priority_player;
             step_bound_v1::with_processing_object_v1(state, source, |state| {
                 activate_mana_ability_for_with_checkpoint_scoped(
-                    state, player, source, ManaColor::B, target.as_slice(), true, ManaActivationV1::Replaced(ability)
+                    state, player, source, ability.original_color(), target.as_slice(), true, ManaActivationV1::Replaced(ability)
                 )
             })
         }

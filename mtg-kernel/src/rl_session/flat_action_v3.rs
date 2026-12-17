@@ -1650,6 +1650,8 @@ pub(crate) fn goaded_attacker_fixture_state_v3(
         let decision = engine::advance_until_decision(&mut state);
         if !state.objects.get(goaded).v4.goaded_by.is_empty() {
             state.active_player = PlayerId::P1;
+            // This fixture jumps over untap. Start the new player's loss ledger too.
+            crate::life_loss_turn_v1::reset_at_untap(&mut state);
             state.priority_player = PlayerId::P1;
             state.step = Step::DeclareAttackers;
             state.engine.combat = Default::default();
@@ -2947,6 +2949,7 @@ mod tests {
     fn v3_expired_goad_keeps_optional_pair_and_ineligible_creatures_are_not_offered() {
         let (mut expired, goaded, _) = goaded_attacker_fixture_state_v3(true);
         expired.turn = expired.objects.get(goaded).v4.goaded_by[0].expires_at_turn + 1;
+        crate::life_loss_turn_v1::reset_at_untap(&mut expired);
         let session = FastActorSessionV1::from_v3_fixture_state(expired);
         assert_eq!(expected(&session).legal_action_count, 2);
         assert!(matches!(
