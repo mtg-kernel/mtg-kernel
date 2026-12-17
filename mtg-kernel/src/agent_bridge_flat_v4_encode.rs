@@ -465,7 +465,12 @@ mod tests {
         // Keep the frozen Pauper identity and check the selected catalog on other builds.
         #[cfg(not(feature = "limited-fdn-fixtures"))]
         assert_eq!(value["card_db_hash"], "0777a48028de38d7");
-        #[cfg(feature = "limited-fdn-fixtures")]
+        #[cfg(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
+        assert_eq!(value["card_db_hash"], "748d36e25484c9f3");
+        #[cfg(feature = "standard-magezero-fixtures")]
         assert_eq!(value["card_db_hash"], format!("{KERNEL_CARDDB_HASH:016x}"));
         assert_eq!(value["row_candidate_ids"], json!(rows));
         assert_eq!(value["tensor"].as_object().unwrap().len(), 13);

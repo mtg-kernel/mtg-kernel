@@ -77,8 +77,8 @@ pub(super) fn redeterminize_end_turn_v68(
 
 #[cfg(test)]
 mod sampler_tests;
-// The captured Pauper root has indexed trigger history without the Limited
-// turn anchors, entry observations or departure receipts required on restore.
+// This captured Throne root belongs to the original default Pauper catalog.
+// Limited, Standard and Eternal all enable limited-fdn-fixtures.
 #[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
 mod throne_tests;
 
