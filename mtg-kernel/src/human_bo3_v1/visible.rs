@@ -3,6 +3,9 @@
 //! this boundary. Handles are local to one prompt and never track hidden cards
 //! from a previous prompt.
 
+#[cfg(feature = "eternal-fixtures")]
+pub(super) mod cube;
+
 use super::HumanDecisionErrorV1 as Error;
 use crate::engine::{CastMode, ChosenCreatureCostZoneV1, CostKind};
 use crate::mana::ManaColor;
@@ -279,8 +282,18 @@ impl Handles {
     pub(super) fn canonicalize_parts_with_prepared<E: Serialize, P: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
+        unary_traits: BTreeMap<String, Vec<String>>,
+        prepared: &P,
+    ) -> Result<(), Error> {
+        self.order_handles(state, unary_traits, prepared, false)
+    }
+
+    fn order_handles<E: Serialize, P: Serialize>(
+        &mut self,
+        state: &HumanVisibleStateV1<E>,
         mut unary_traits: BTreeMap<String, Vec<String>>,
         prepared: &P,
+        cube: bool,
     ) -> Result<(), Error> {
         // This JSON is produced solely from the explicit safe DTO above.
         // It is used internally to order safe fields, never to sanitize an
@@ -358,7 +371,9 @@ impl Handles {
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in keyed.windows(2) {
-            if pair[0].0 == pair[1].0
+            // Cube keeps the stable sort's public registration order on ties.
+            if !cube
+                && pair[0].0 == pair[1].0
                 && (pair[0].1 || pair[1].1)
                 && !interchangeable_effect_targets(state, &pair[0].3.handle, &pair[1].3.handle)
             {
@@ -1354,6 +1369,15 @@ pub(super) fn project_decision(
             Some(&choices),
         ));
     }
+    Ok(publish(state, choices, human, prompt_seq))
+}
+
+fn publish(
+    state: HumanVisibleStateV1,
+    choices: Vec<(String, u32)>,
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+) -> (HumanDecisionV1, Vec<u32>) {
     let engine_indexes = choices
         .iter()
         .map(|(_, engine_index)| *engine_index)
@@ -1366,9 +1390,7 @@ pub(super) fn project_decision(
             label,
         })
         .collect();
-    // A complete menu is published atomically; one unsupported label rejects
-    // the whole prompt and never silently removes an engine-legal choice.
-    Ok((
+    (
         HumanDecisionV1 {
             schema: "mtg-kernel-human-decision/v1".into(),
             human_seat: human,
@@ -1377,7 +1399,7 @@ pub(super) fn project_decision(
             actions,
         },
         engine_indexes,
-    ))
+    )
 }
 
 /// Diagnostics preserve the engine vector, including duplicate labels.

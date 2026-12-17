@@ -129,7 +129,7 @@ impl<'a> LabelInput<'a> {
     }
 }
 
-fn color(color: ManaColor) -> &'static str {
+pub(super) fn color(color: ManaColor) -> &'static str {
     match color {
         ManaColor::W => "W",
         ManaColor::U => "U",
@@ -140,7 +140,7 @@ fn color(color: ManaColor) -> &'static str {
     }
 }
 
-fn mana(cost: Cost) -> String {
+pub(super) fn mana(cost: Cost) -> String {
     let mut text = String::new();
     for _ in 0..cost.x_count {
         text.push_str("{X}");
@@ -1075,6 +1075,25 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
         A::ChooseTriggerOrderNext { actor, .. } => Some(*actor),
         A::Ambiguous { .. } => None,
     }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(super) fn cube_fetchland(
+    def: &card_def::CardDef,
+    source: &CardStableRefV1,
+    index: u8,
+    ability: &card_def::ActivatedAbilityDef,
+    obs: &ObservationV6,
+) -> Option<String> {
+    let (first, second) = fetchland_land_types(
+        def,
+        source,
+        index,
+        ability,
+        &LabelInput::from_v6(obs),
+        obs.acting_player,
+    )?;
+    Some(format!("search for a {first} or {second}"))
 }
 
 pub(super) fn label(
@@ -2910,6 +2929,28 @@ mod printed_tap_mana_tests {
             matches!(decision, Decision::CastSpellOrPass { player: next, .. } if next == player),
             "{decision:?}"
         );
+    }
+
+    #[test]
+    fn canyon_and_grove_show_only_the_tap_and_life_cost_for_both_seats() {
+        for actor in SEATS {
+            for (name, colors) in [
+                ("Sunbaked Canyon", [ManaColor::R, ManaColor::W]),
+                ("Waterlogged Grove", [ManaColor::G, ManaColor::U]),
+            ] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, name, Zone::Battlefield);
+                let (prompt, rows) = project(&mut state, actor);
+                let shown = shown_in(&prompt, name, Zone::Battlefield);
+                for mana in colors {
+                    let label = format!("Tap {shown} and pay 1 life: add 1 {{{}}}", color(mana));
+                    assert_eq!(
+                        issued(&rows, &label),
+                        Action::ActivateManaAbilityChoice(land, mana)
+                    );
+                }
+            }
+        }
     }
 
     // Sol Ring and Mana Crypt: "{T}: Add {C}{C}." Mana Vault: "{T}: Add
@@ -5015,7 +5056,7 @@ fn label_common(
             if let Some(extra) = extra_cost {
                 if costs.is_empty() {
                     costs = format!("Pay {}", mana(extra));
-                } else {
+                } else if extra != Cost::zero() {
                     costs.push_str(&format!("; pay {}", mana(extra)));
                 }
             }

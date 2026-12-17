@@ -85,7 +85,7 @@ pub fn station() -> EffectOp {
     s1m(S1mOpV1::StationV1)
 }
 
-fn fiery_confluence(index: usize) -> EffectOp {
+pub(crate) fn fiery_confluence(index: usize) -> EffectOp {
     s1m(S1mOpV1::FieryConfluenceV1 {
         modes: CONFLUENCE_MODES[index],
     })
