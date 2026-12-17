@@ -1833,8 +1833,8 @@ pub enum ActionSemanticV1 {
         option_index: u16,
         option_count: u16,
     },
-    /// A plain colored mana tap beside the source's own, different
-    /// ability for the same color. No other payment or target is required.
+    /// Tap for one mana when the source has a different ability producing
+    /// the same type of mana. No other payment or target is required.
     ActivateLandTypeManaV1 {
         actor: PlayerSeatV1,
         source: CardStableRefV1,
