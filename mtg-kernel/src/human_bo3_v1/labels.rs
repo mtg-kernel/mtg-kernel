@@ -561,6 +561,7 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
         | A::CastSpell { actor, .. }
         | A::ActivateManaAbility { actor, .. }
         | A::ActivateLandTypeManaV1 { actor, .. }
+        | A::ActivateReplacedManaAbilityV1 { actor, .. }
         | A::ActivateManaAbilityWithTwoCostTargetsV1 { actor, .. }
         | A::ActivateAbility { actor, .. }
         | A::TurnFaceUp { actor, .. }
@@ -1950,6 +1951,7 @@ fn label_common(
                 mana(cost)
             )
         }
+        A::ActivateReplacedManaAbilityV1 { .. } => return Err(Error::UnsupportedPrompt),
         A::ActivateLandTypeManaV1 {
             source,
             mana_choice,
