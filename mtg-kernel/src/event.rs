@@ -7537,9 +7537,15 @@ fn materialize_event_v1(
             CommittedEvent::Tap { object: t.object }
         }
         ProposedEvent::ManaAdd(m) => {
-            for &c in &m.colors {
-                state.players[m.player.index()].mana_pool[c.pool_index()] += 1;
-            }
+            let pool = &mut state.players[m.player.index()].mana_pool;
+            let Some(after) = crate::mana::pool_after_add(*pool, &m.colors) else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ObjectId(0),
+                ));
+                return None;
+            };
+            *pool = after;
             CommittedEvent::ManaAdded {
                 player: m.player,
                 colors: m.colors,

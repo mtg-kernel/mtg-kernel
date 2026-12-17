@@ -1,0 +1,178 @@
+use super::{can_pay_spell, ManaColor};
+use crate::card_def::CARD_DEFS;
+use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+use crate::ids::{ObjectId, PlayerId};
+use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::state::{GameState, Zone};
+
+const PORTAL: &str = "Portal to Phyrexia";
+const COLOSSUS: &str = "Blightsteel Colossus";
+const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+fn board(actor: PlayerId, color: ManaColor, count: usize) -> (GameState, ObjectId) {
+    let (land, permanent) = match color {
+        ManaColor::U => ("Tolarian Academy", "Myr Enforcer"),
+        ManaColor::W => ("Serra's Sanctum", "Mirri's Guile"),
+        _ => unreachable!(),
+    };
+    let mut state = ready_state_for(actor);
+    let source = put(&mut state, actor, land, Zone::Battlefield);
+    for _ in 0..count {
+        put(&mut state, actor, permanent, Zone::Battlefield);
+    }
+    put(&mut state, actor.opponent(), permanent, Zone::Battlefield);
+    (state, source)
+}
+
+fn cast(state: &mut GameState, spell: ObjectId) {
+    issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    let decision = advance_until_decision(state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { .. }),
+        "{decision:?}"
+    );
+    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+}
+
+fn compare_payments(color: ManaColor) {
+    for actor in SEATS {
+        for (count, name) in [(8, PORTAL), (9, PORTAL), (12, COLOSSUS), (12, PORTAL)] {
+            let (mut state, land) = board(actor, color, count);
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            let cost = &CARD_DEFS[usize::from(state.objects.get(spell).card_def)].cost;
+            if count == 8 {
+                // Control: eight alone cannot cast the nine-mana Portal.
+                assert!(issue_and_step_for_test(&mut state, Action::CastSpell(spell)).is_err());
+                put(&mut state, actor, "Mountain", Zone::Battlefield);
+            }
+            let mut chosen = state.clone();
+            issue_and_step_for_test(&mut chosen, Action::ActivateManaAbility(land)).unwrap();
+            assert!(chosen.objects.get(land).tapped);
+            let mut pool = [0; 6];
+            pool[color.pool_index()] = count as u8;
+            assert_eq!(chosen.players[actor.index()].mana_pool, pool);
+            let mut restored: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&chosen).unwrap()).unwrap();
+            assert_eq!(restored.players[actor.index()].mana_pool, pool);
+            cast(&mut restored, spell);
+
+            let plan = can_pay_spell(cost, 0, actor, &state, name == COLOSSUS).unwrap();
+            assert!(plan.taps.contains(&(land, color)));
+            assert_eq!(
+                plan.tap_amount(land) + plan.surplus[color.pool_index()],
+                count as u8
+            );
+            assert_eq!(plan.spent_from_taps(), usize::from(cost.generic));
+            cast(&mut state, spell);
+            assert!(state.objects.get(land).tapped);
+            assert_eq!(state.players[actor.index()].mana_pool, plan.surplus);
+            assert_eq!(restored.players[actor.index()].mana_pool, plan.surplus);
+        }
+    }
+}
+
+#[test]
+fn academy_both_seats() {
+    compare_payments(ManaColor::U);
+}
+
+#[test]
+fn sanctum_both_seats() {
+    compare_payments(ManaColor::W);
+}
+
+#[test]
+fn academy_and_three_mountains_pay_twelve() {
+    for actor in SEATS {
+        let (mut state, land) = board(actor, ManaColor::U, 9);
+        let mountains = [(); 3].map(|()| put(&mut state, actor, "Mountain", Zone::Battlefield));
+        let spell = put(&mut state, actor, COLOSSUS, Zone::Hand);
+        let mut chosen = state.clone();
+        issue_and_step_for_test(&mut chosen, Action::ActivateManaAbility(land)).unwrap();
+        cast(&mut chosen, spell);
+        cast(&mut state, spell);
+        for paid in [&chosen, &state] {
+            assert!(paid.objects.get(land).tapped);
+            assert!(mountains.iter().all(|&id| paid.objects.get(id).tapped));
+            assert_eq!(paid.players[actor.index()].mana_pool, [0; 6]);
+        }
+    }
+}
+
+#[test]
+fn academy_credits_the_rest_after_a_blue_pip() {
+    let actor = PlayerId::P0;
+    let (mut state, land) = board(actor, ManaColor::U, 12);
+    let spell = put(&mut state, actor, "Time Walk", Zone::Hand);
+    let cost = &CARD_DEFS[usize::from(state.objects.get(spell).card_def)].cost;
+    let plan = can_pay_spell(cost, 0, actor, &state, false).unwrap();
+    assert_eq!(plan.taps, [(land, ManaColor::U)]);
+    assert_eq!(plan.tap_amount(land), 1);
+    assert_eq!(plan.surplus[ManaColor::U.pool_index()], 11);
+    assert_eq!(plan.pool_used[ManaColor::U.pool_index()], 1);
+    cast(&mut state, spell);
+    assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 10);
+}
+
+#[test]
+fn byte_limit_and_one_above() {
+    let actor = PlayerId::P0;
+    for color in [ManaColor::U, ManaColor::W] {
+        for count in [255, 256] {
+            let (mut state, land) = board(actor, color, count);
+            let spell = put(&mut state, actor, PORTAL, Zone::Hand);
+            let mut chosen = state.clone();
+            issue_and_step_for_test(&mut chosen, Action::ActivateManaAbility(land)).unwrap();
+            assert_eq!(chosen.players[0].mana_pool[color.pool_index()], u8::MAX);
+            let mut empty = state.clone();
+            cast(&mut empty, spell);
+            assert_eq!(empty.players[0].mana_pool[color.pool_index()], u8::MAX - 9);
+
+            // A payment may spend floating mana before crediting the tap.
+            state.players[0].mana_pool[color.pool_index()] = 1;
+            cast(&mut state, spell);
+            assert!(state.objects.get(land).tapped);
+            assert_eq!(state.players[0].mana_pool[color.pool_index()], u8::MAX - 8);
+        }
+    }
+}
+
+#[test]
+fn workshop_keeps_its_metalcraft_limit() {
+    let actor = PlayerId::P0;
+    let mut state = ready_state_for(actor);
+    let land = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
+    for _ in 0..8 {
+        let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+        state.objects.get_mut(tower).tapped = true;
+    }
+    for _ in 0..3 {
+        put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    }
+    let spell = put(&mut state, actor, PORTAL, Zone::Hand);
+    assert!(issue_and_step_for_test(&mut state, Action::CastSpell(spell)).is_err());
+    issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
+    assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 8);
+}
+
+#[test]
+fn occupied_pool_reserves_room_before_tapping() {
+    for color in [ManaColor::U, ManaColor::W] {
+        let (mut state, land) = board(PlayerId::P0, color, 12);
+        let slot = color.pool_index();
+        state.players[0].mana_pool[slot] = 243;
+        let mut fits = state.clone();
+        issue_and_step_for_test(&mut fits, Action::ActivateManaAbility(land)).unwrap();
+        assert_eq!(fits.players[0].mana_pool[slot], 255);
+
+        state.players[0].mana_pool[slot] = 244;
+        let Decision::CastSpellOrPass { mana_abilities, .. } = advance_until_decision(&mut state)
+        else {
+            panic!("expected priority");
+        };
+        assert!(!mana_abilities.contains(&land));
+        assert!(issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).is_err());
+        assert!(!state.objects.get(land).tapped);
+        assert_eq!(state.players[0].mana_pool[slot], 244);
+    }
+}

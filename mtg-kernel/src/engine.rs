@@ -19585,15 +19585,8 @@ fn rich_mana_ability_amount(
     }
 }
 
-fn fixed_colors_fit_in_pool(mut pool: [u8; 6], colors: &[ManaColor]) -> bool {
-    for &color in colors {
-        let slot = &mut pool[color.pool_index()];
-        let Some(next) = slot.checked_add(1) else {
-            return false;
-        };
-        *slot = next;
-    }
-    true
+fn fixed_colors_fit_in_pool(pool: [u8; 6], colors: &[ManaColor]) -> bool {
+    mana::pool_after_add(pool, colors).is_some()
 }
 
 /// `rich_mana_ability_amount` for an ability of `source`, which also reads the
@@ -19984,7 +19977,7 @@ pub(crate) fn available_land_type_mana_choices_v1(
         #[cfg(feature = "eternal-fixtures")]
         let color = if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
         {
-            if !contaminated_tap_fits(state, player, source, false) {
+            if !tap_output_fits(state, player, source, false, ManaColor::B, None) {
                 return result;
             }
             ManaColor::B
@@ -20109,6 +20102,14 @@ fn available_mana_ability_choices_unreplaced_into(
                 if mask == 0 && color != ManaColor::W
                     || mask != 0 && mask & card_def::mana_color_mask(color) == 0
                 {
+                    continue;
+                }
+            }
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(value @ DynamicValueDef::ControlledPermanentsWithType(_)) =
+                def.conditional_tap_yield
+            {
+                if !tap_output_fits(state, player, source, true, color, Some(value)) {
                     continue;
                 }
             }
@@ -20579,15 +20580,16 @@ fn damped_activation_choice(
         .ok_or_else(|| format!("{source} cannot currently produce {{C}}"))
 }
 
-/// Allow room for the land's {B} and each permanent's triggered mana
-/// (CR 106.12a-b). As in automatic payment, count exact bonuses only
-/// near the limit. A permanent contributes at most one bonus per tap.
+/// Reserve the land's output and up to one bonus per permanent. Only
+/// count the exact output near capacity. None means Contamination's {B}.
 #[cfg(feature = "eternal-fixtures")]
-fn contaminated_tap_fits(
+fn tap_output_fits(
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
     printed: bool,
+    color: ManaColor,
+    count: Option<DynamicValueDef>,
 ) -> bool {
     let mut pool = state.players[player.index()].mana_pool;
     let permanents = state
@@ -20595,14 +20597,29 @@ fn contaminated_tap_fits(
         .iter()
         .map(|p| p.battlefield.len())
         .sum::<usize>();
-    if pool.iter().all(|&n| usize::from(u8::MAX - n) > permanents) {
+    let upper = permanents.saturating_add(if count.is_some() { permanents } else { 1 });
+    if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper) {
         return true;
     }
-    let black = &mut pool[ManaColor::B.pool_index()];
-    let Some(after_tap) = black.checked_add(1) else {
+    let (color, amount) = if let Some(value) = count {
+        // Contamination checks the replacement and bonuses separately.
+        if contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf) {
+            return true;
+        }
+        let amount = mana::conditional_tap_yield(value, player, state);
+        if amount >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, source) {
+            (ManaColor::C, 1)
+        } else {
+            (color, amount)
+        }
+    } else {
+        (color, 1)
+    };
+    let slot = &mut pool[color.pool_index()];
+    let Some(after_tap) = slot.checked_add(amount) else {
         return false;
     };
-    *black = after_tap;
+    *slot = after_tap;
     crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
         .into_iter()
         .zip(pool)
@@ -20621,7 +20638,7 @@ fn contaminated_activation_choice(
     })?;
     let granted = crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source)
         || crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice);
-    if contaminated_tap_fits(state, player, source, !granted) {
+    if tap_output_fits(state, player, source, !granted, ManaColor::B, None) {
         return Some(choice);
     }
     // An empty Cradle or Academy can still be tapped at the pool limit.
@@ -20974,8 +20991,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         };
 
         // Refuse an unrepresentable result before tapping, sacrificing, paying
-        // or recording an activation. Rich dynamic sources can produce more
-        // than the legacy conditional-yield ceiling of eight.
+        // or recording an activation.
         let color_index = output.pool_index();
         let final_pool = i32::from(state.players[player.index()].mana_pool[color_index])
             + mana_plan.as_ref().map_or(0, |plan| {
