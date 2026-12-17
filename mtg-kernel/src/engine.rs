@@ -15552,6 +15552,17 @@ fn escape_extra_exile_open(state: &GameState) -> bool {
     })
 }
 
+pub(crate) fn pending_escape_cost_v1(
+    definition: &card_def::CardDef,
+    pending: &PendingCast,
+) -> Option<&'static [CostComponent]> {
+    spell_costs_v1::escape_cost_for_mode_v1(
+        definition,
+        pending.source_contract.breach_escape(),
+        pending.mode_chosen.unwrap_or(0),
+    )
+}
+
 /// One object-cost group of a staged Escape cast, in payment order: the
 /// escape cost's own graveyard exile, or a printed cost paid with it (an
 /// additional cost, or a bargain or casualty sacrifice).
@@ -19616,15 +19627,8 @@ fn rich_mana_ability_amount(
     }
 }
 
-fn fixed_colors_fit_in_pool(mut pool: [u8; 6], colors: &[ManaColor]) -> bool {
-    for &color in colors {
-        let slot = &mut pool[color.pool_index()];
-        let Some(next) = slot.checked_add(1) else {
-            return false;
-        };
-        *slot = next;
-    }
-    true
+fn fixed_colors_fit_in_pool(pool: [u8; 6], colors: &[ManaColor]) -> bool {
+    mana::pool_after_add(pool, colors).is_some()
 }
 
 /// `rich_mana_ability_amount` for an ability of `source`, which also reads the
@@ -20104,11 +20108,23 @@ fn available_mana_ability_choices_unreplaced_into(
     let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
         return;
     };
+    let plain_tap_fits = |color: ManaColor| {
+        if state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX {
+            return true;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            replaced_mana_v1::menu_checks_tap(state, source, color, 1)
+        }
+        #[cfg(not(feature = "eternal-fixtures"))]
+        {
+            false
+        }
+    };
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
-            && (state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX
-                || tap_output_will_be_replaced(state, source, ManaAbilityCostDef::TapSelf, false))
+            && plain_tap_fits(ManaColor::C)
         {
             out.push(ManaColor::C);
         }
@@ -20125,7 +20141,9 @@ fn available_mana_ability_choices_unreplaced_into(
     }
     if !(object.tapped || creature_summoning_sick(state, source, def)) {
         for color in crate::standard_legends_v1::katilda_mana_colors(state, source) {
-            out.push(color);
+            if plain_tap_fits(color) {
+                out.push(color);
+            }
         }
     }
     // Counters are costs of the printed ability alone.
@@ -20167,13 +20185,6 @@ fn available_mana_ability_choices_unreplaced_into(
                 {
                     continue;
                 }
-            }
-            if crate::heraldic_banner_v1::owns_definition(object.card_def)
-                && state.players[player.index()].mana_pool[color.pool_index()]
-                    .checked_add(1)
-                    .is_none()
-            {
-                continue;
             }
             if let Some(rich) = def.mana_ability_def {
                 if rich.amount == ManaAbilityAmountDef::EachControlledPermanentColor {
@@ -20224,6 +20235,17 @@ fn available_mana_ability_choices_unreplaced_into(
                     {
                         continue;
                     }
+                }
+            } else {
+                let fits = match def.conditional_tap_yield {
+                    Some(value) => tap_output_fits(state, player, source, color, value),
+                    None => plain_tap_fits(color),
+                };
+                #[cfg(feature = "popular-202612-fixtures")]
+                let fits =
+                    fits || amber_mask == Some(0) || crate::popular_w07_v1::tablet(state, source);
+                if !fits {
+                    continue;
                 }
             }
             if !out.contains(color) {
@@ -20519,6 +20541,38 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
     )
 }
 
+fn tap_output_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    value: DynamicValueDef,
+) -> bool {
+    let pool = state.players[player.index()].mana_pool;
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        // Only Tron has a conditional yield in these catalogs.
+        let _ = source;
+        let room = u8::MAX - pool[color.pool_index()];
+        room >= 3 || mana::conditional_tap_yield(value, player, state) <= room
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let permanents = state
+            .players
+            .iter()
+            .map(|p| p.battlefield.len())
+            .sum::<usize>();
+        // At most one bonus per permanent, plus a count or up to six printed mana.
+        let upper = permanents.saturating_add(permanents.max(6));
+        if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper) {
+            return true;
+        }
+        let amount = mana::conditional_tap_yield(value, player, state);
+        replaced_mana_v1::conditional_tap_fits(state, player, source, color, amount)
+    }
+}
+
 /// Resolve a plain tap without charging the land's own costs or attaching
 /// its spend restrictions. Abilities triggered by tapping for mana still see it.
 fn activate_granted_tap_v1(
@@ -20666,18 +20720,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 },
                 source_card_def: card_def,
             };
-            // A replaced unit can fit even with a full ordinary pool. Commit
-            // it to its destination with the original ManaAdded receipt.
-            let production = ProposedEvent::mana_add(player, vec![output]);
-            #[cfg(feature = "eternal-fixtures")]
-            let production = if replaced_output {
+            let direct = replaced_output
+                || state.players[player.index()].mana_pool[output.pool_index()] == u8::MAX;
+            let production = if direct {
                 ProposedEvent::RestrictedManaAdd {
                     player,
                     units: vec![unit.clone()],
                     touched_by: Vec::new(),
                 }
             } else {
-                production
+                ProposedEvent::mana_add(player, vec![output])
             };
             if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
                 || event::try_propose_and_commit(state, production).is_err()
@@ -20685,7 +20737,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 stop_crossed_at_v1(state, source);
                 return Ok(());
             }
-            if !replaced_output {
+            if !direct {
                 state.players[player.index()].mana_pool[output.pool_index()] -= 1;
                 state.players[player.index()]
                     .restricted_mana_pool
@@ -20860,8 +20912,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         };
 
         // Refuse an unrepresentable result before tapping, sacrificing, paying
-        // or recording an activation. Rich dynamic sources can produce more
-        // than the legacy conditional-yield ceiling of eight.
+        // or recording an activation.
         let color_index = output.pool_index();
         #[cfg(feature = "eternal-fixtures")]
         let restriction = replaced_output

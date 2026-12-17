@@ -478,7 +478,6 @@ pub enum ProposedEvent {
     Transform(TransformProposed),
     LifeLossWideV59(WideLifeProposedV59),
     LifeGainWideV59(WideLifeProposedV59),
-    #[cfg(feature = "eternal-fixtures")]
     RestrictedManaAdd {
         player: PlayerId,
         units: Vec<crate::mana::RestrictedManaUnitV1>,
@@ -792,7 +791,6 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &e.touched_by,
             ProposedEvent::Tap(e) => &e.touched_by,
             ProposedEvent::ManaAdd(e) => &e.touched_by,
-            #[cfg(feature = "eternal-fixtures")]
             ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &e.touched_by,
             ProposedEvent::Transform(e) => &e.touched_by,
@@ -811,7 +809,6 @@ impl ProposedEvent {
             ProposedEvent::Draw(e) => &mut e.touched_by,
             ProposedEvent::Tap(e) => &mut e.touched_by,
             ProposedEvent::ManaAdd(e) => &mut e.touched_by,
-            #[cfg(feature = "eternal-fixtures")]
             ProposedEvent::RestrictedManaAdd { touched_by, .. } => touched_by,
             ProposedEvent::CreateToken(e) => &mut e.touched_by,
             ProposedEvent::Transform(e) => &mut e.touched_by,
@@ -7537,15 +7534,20 @@ fn materialize_event_v1(
             CommittedEvent::Tap { object: t.object }
         }
         ProposedEvent::ManaAdd(m) => {
-            for &c in &m.colors {
-                state.players[m.player.index()].mana_pool[c.pool_index()] += 1;
-            }
+            let pool = &mut state.players[m.player.index()].mana_pool;
+            let Some(after) = crate::mana::pool_after_add(*pool, &m.colors) else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ObjectId(0),
+                ));
+                return None;
+            };
+            *pool = after;
             CommittedEvent::ManaAdded {
                 player: m.player,
                 colors: m.colors,
             }
         }
-        #[cfg(feature = "eternal-fixtures")]
         ProposedEvent::RestrictedManaAdd { player, units, .. } => {
             // The receipt itself can cross the step bound. Install the units
             // in their final pool before publishing it, just like ManaAdd.
