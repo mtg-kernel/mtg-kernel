@@ -129,7 +129,7 @@ impl<'a> LabelInput<'a> {
     }
 }
 
-fn color(color: ManaColor) -> &'static str {
+pub(super) fn color(color: ManaColor) -> &'static str {
     match color {
         ManaColor::W => "W",
         ManaColor::U => "U",
@@ -1074,6 +1074,33 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
         A::ChooseTriggerOrderNext { actor, .. } => Some(*actor),
         A::Ambiguous { .. } => None,
     }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(super) fn cube_entry_option(
+    source: &CardStableRefV1,
+    index: u16,
+    count: u16,
+    observation: &ObservationV6,
+) -> Option<String> {
+    let human = observation.acting_player;
+    let input = LabelInput::from_v6(observation);
+    if let Some(fee) = shockland_entry_life_fee(source, count, &input, human)
+        .or_else(|| passage_entry_life_fee(source, count, &input, human))
+    {
+        return match index {
+            0 => Some(format!("Enter tapped without paying {fee} life")),
+            1 => Some(format!("Pay {fee} life")),
+            _ => None,
+        };
+    }
+    if usize::from(count) == PASSAGE_BASIC_LAND_TYPES.len()
+        && passage_entry_card(source, &input, human).is_some()
+    {
+        let (_, land_type, _) = PASSAGE_BASIC_LAND_TYPES.get(usize::from(index))?;
+        return Some(format!("Choose {land_type}"));
+    }
+    None
 }
 
 pub(super) fn label(

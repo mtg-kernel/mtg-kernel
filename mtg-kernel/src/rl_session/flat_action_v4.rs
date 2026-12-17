@@ -402,7 +402,7 @@ struct FlatResolvedActionObjectV4 {
 /// ordinary live `card_ref`, resolving through the normal (non-frozen) path
 /// exactly as it would for V3. Every other `ActionSemanticV1` variant (and
 /// `ChooseSpellMode` during `pending_cast`) passes through unchanged.
-pub(super) fn frozen_pending_trigger_semantic_v4(
+pub(crate) fn frozen_pending_trigger_semantic_v4(
     state: &crate::state::GameState,
     semantic: ActionSemanticV1,
 ) -> ActionSemanticV1 {

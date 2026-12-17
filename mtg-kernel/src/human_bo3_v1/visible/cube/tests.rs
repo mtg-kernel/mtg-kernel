@@ -1,0 +1,238 @@
+use super::*;
+use crate::human_bo3_v1::{HumanActionRequestV1, HumanDecisionProjectorV1 as Projector};
+use crate::ids::PlayerId;
+use crate::policy_observation_v6::tests::{put, ready_state};
+use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1 as Session};
+
+fn decision(session: &Session) -> FastActorDecisionV1 {
+    let FastActorResponseV1::Decision(d) = session.current_response() else {
+        panic!("expected a live menu")
+    };
+    d
+}
+
+fn prompt(session: &Session) -> HumanDecisionV1 {
+    let d = decision(session);
+    Projector::new_v4(d.acting_player)
+        .project_current(session, d)
+        .unwrap()
+}
+
+#[test]
+fn cube_catalog_reserves_choice_suffix() {
+    use crate::standard_creature_choices_v1::{
+        CounterKindV1, CreatureChoiceOptionV1 as OptionText,
+    };
+    let check = |text: &str| assert!(!text.contains('['), "{text}");
+    for (id, def) in crate::card_def::CARD_DEFS.iter().enumerate() {
+        check(def.name);
+        check(def.object_name);
+        // Meddling Mage also offers split names (substrings), back
+        // faces and alternate spell names, including Omens.
+        if let Some(back) = &def.transform_face {
+            check(back.name);
+        }
+        if let Some(name) =
+            crate::eternal_sideboard_s1b_v1::meddling_mage_entry::alternate_spell_name(def)
+        {
+            check(name);
+        }
+        check(
+            &OptionText::CopyExiledCreature {
+                card_def: id as u16,
+            }
+            .label(),
+        );
+    }
+    for ty in crate::creature_types_v60::CreatureTypeV60::ALL {
+        check(ty.canonical_name());
+    }
+    for kind in CounterKindV1::ALL {
+        check(&OptionText::RemoveCounter(kind).label());
+    }
+    for option in [
+        OptionText::Decline,
+        OptionText::PayGreen(1),
+        OptionText::PayWhiteBlackAndTwoLife,
+    ] {
+        check(&option.label());
+    }
+}
+
+#[test]
+fn cube_suffixes_keep_every_private_index() {
+    let mut rows = vec![
+        ("Select".into(), 0),
+        ("Pass".into(), 1),
+        ("Select".into(), 2),
+    ];
+    distinguish(&mut rows);
+    assert_eq!(
+        rows,
+        [
+            ("Pass".into(), 1),
+            ("Select [choice 1]".into(), 0),
+            ("Select [choice 2]".into(), 2)
+        ]
+    );
+}
+
+#[test]
+fn cube_v4_only_preserves_retries_and_the_live_permutation() {
+    let mut state = ready_state();
+    for _ in 0..2 {
+        put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+    }
+    let frozen = Session::from_v3_fixture_state(state.clone());
+    let cube = Session::from_cube_v1_fixture_state(state);
+    let d = decision(&cube);
+    assert_eq!(decision(&frozen), d);
+    let old = prompt(&frozen);
+    let mut projector = Projector::new_v4(d.acting_player);
+    assert_eq!(projector.project_current(&frozen, d).unwrap(), old);
+    let visible = projector.project_current(&cube, d).unwrap();
+    assert_ne!(visible.prompt_seq, old.prompt_seq);
+    assert_eq!(visible.state, old.state);
+    assert!(old
+        .actions
+        .iter()
+        .any(|a| a.label.ends_with("for the turn")));
+    assert!(visible
+        .actions
+        .iter()
+        .all(|a| !a.label.ends_with("for the turn")));
+    assert_eq!(visible, projector.project_current(&cube, d).unwrap());
+    assert_eq!(
+        Projector::new_v4(PlayerSeatV1::P1).project_current(&cube, d),
+        Err(Error::NotHumanTurn)
+    );
+    let mut stale = d;
+    stale.step += 1;
+    assert_eq!(
+        projector.project_current(&cube, stale),
+        Err(Error::StaleDecision)
+    );
+    let labels = &visible.actions;
+    assert!(labels.windows(2).all(|w| w[0].label < w[1].label));
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|a| a.label.starts_with("Play Forest ["))
+            .count(),
+        2
+    );
+    for row in labels {
+        let mut live = cube.clone();
+        let mut direct = cube.clone();
+        let mut adapter = Projector::new_v4(d.acting_player);
+        let menu = adapter.project_current(&live, d).unwrap();
+        let index =
+            adapter.pending.as_ref().unwrap().engine_action_indexes[row.action_index as usize];
+        direct.step(d.episode_id, d.step, index).unwrap();
+        let request = HumanActionRequestV1 {
+            prompt_seq: menu.prompt_seq,
+            action_index: row.action_index,
+        };
+        let receipt = adapter.submit(&mut live, request.clone()).unwrap();
+        assert_eq!(adapter.submit(&mut live, request).unwrap(), receipt);
+        assert_eq!(
+            live.privileged_core_environment_hash(),
+            direct.privileged_core_environment_hash()
+        );
+    }
+}
+
+#[test]
+fn cube_tied_pairs_follow_batch_arrival_after_renumbering() {
+    use crate::engine::{EffectDuration, Layers, UntilEndOfTurnEffect};
+    use crate::event::{propose_and_commit_batch, ProposedEvent};
+    let mut baseline = None;
+    for reversed in [false, true] {
+        let mut state = ready_state();
+        put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+        let events = [
+            "Human Soldier Token",
+            "Human Soldier Token",
+            "Treasure Token",
+            "Treasure Token",
+        ]
+        .map(|name| {
+            ProposedEvent::create_token(
+                crate::card_def::card_id_by_name(name).unwrap(),
+                PlayerId::P1,
+            )
+        });
+        propose_and_commit_batch(&mut state, Vec::from(events));
+        let ids = &mut state.players[1].battlefield;
+        assert_eq!(ids.len(), 4);
+        // Relabel both pairs before assigning the asymmetric roles. The first
+        // arrival in each pair always belongs to the additional public set.
+        if reversed {
+            ids.swap(0, 1);
+            ids.swap(2, 3);
+        }
+        for (i, object_ids) in [ids.clone(), vec![ids[0], ids[2]]].into_iter().enumerate() {
+            state
+                .engine
+                .until_end_of_turn
+                .push(UntilEndOfTurnEffect::ResolvedSetEffect {
+                    object_ids,
+                    layer: Layers::ABILITY_ADDING,
+                    timestamp: i as u64 + 1,
+                    duration: EffectDuration::EndOfTurn,
+                    power: 0,
+                    toughness: 0,
+                    grant_haste: true,
+                });
+        }
+        let session = Session::from_cube_v1_fixture_state(state);
+        let visible = prompt(&session);
+        let (obs, _, _) = session
+            .human_current_decision_input_v4(decision(&session), PlayerSeatV1::P0)
+            .unwrap();
+        let mut handles = Handles::new(&obs).unwrap();
+        let initial = project_state(&obs, &mut handles).unwrap();
+        handles
+            .order_handles(&initial, BTreeMap::new(), &(), true)
+            .unwrap();
+        for pair in obs.projection.surface.battlefield[1].chunks_exact(2) {
+            let number = |i: usize| {
+                handles.get(&pair[i].stable).unwrap().handle[1..]
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            assert!(number(0) < number(1));
+        }
+        assert_eq!(baseline.get_or_insert_with(|| visible.clone()), &visible);
+    }
+}
+
+#[test]
+fn cube_trigger_returned_to_opponents_hand_stays_anonymous() {
+    let mut baseline = None;
+    for hidden in ["Island", "Mountain"] {
+        let (mut state, source) = crate::rl_session::hidden_order_triggers_shared_source_state_v1();
+        state.players[0].library.retain(|&id| id != source);
+        let object = state.objects.get_mut(source);
+        object.zone = Zone::Hand;
+        object.owner = PlayerId::P1;
+        object.controller = PlayerId::P1;
+        object.card_def = crate::card_def::card_id_by_name(hidden).unwrap();
+        object.name = hidden.into();
+        for trigger in &mut state.engine.pending_triggers {
+            trigger.source_contract.as_mut().unwrap().owner = PlayerId::P1;
+        }
+        state.players[1].hand.push(source);
+        let visible = prompt(&Session::from_cube_v1_fixture_state(state));
+        assert_eq!(visible.actions.len(), 2);
+        assert_eq!(
+            visible.actions[0].label,
+            "Bottom to top: trigger 1, then trigger 2"
+        );
+        assert_eq!(
+            visible.actions[1].label,
+            "Bottom to top: trigger 2, then trigger 1"
+        );
+        assert_eq!(baseline.get_or_insert_with(|| visible.clone()), &visible);
+    }
+}
