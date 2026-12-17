@@ -1,0 +1,276 @@
+.pod-shell {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+.pod-main,
+.pod-board {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+.pod-shell button {
+  cursor: pointer;
+}
+.pod-shell button:disabled {
+  opacity: 0.54;
+  cursor: default;
+}
+.pod-header,
+.pod-progress,
+.pod-brand,
+.pod-meta,
+.pod-lands,
+.pod-lands > div,
+.pod-build,
+.pod-error {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+.pod-header {
+  flex-shrink: 0;
+  padding: 0.6rem 1.25rem;
+  background: var(--card);
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+.pod-header strong,
+.pod-menu h2 {
+  font-weight: 650;
+  font-size: 1.05rem;
+}
+.pod-brand {
+  font-size: 1.18rem;
+  font-weight: 700;
+  gap: 0.4rem;
+}
+.pod-brand img {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+.pod-brand > span,
+.pod-score tr[data-you="true"] {
+  color: var(--brand-accent, var(--primary));
+}
+.pod-meta,
+.pod-progress,
+.pod-rounds span,
+.pod-menu span {
+  color: var(--muted-foreground);
+  font-size: 0.9rem;
+}
+.pod-progress {
+  padding: 0.7rem 0 0.25rem;
+}
+.pod-progress progress {
+  flex: 1;
+  min-width: 2rem;
+  height: 0.45rem;
+  accent-color: var(--primary);
+}
+.pod-lands,
+.pod-build {
+  flex-wrap: wrap;
+}
+.pod-build {
+  padding: 0.6rem 0;
+  gap: 1rem;
+}
+.pod-build [role="status"] {
+  margin-left: auto;
+  font-weight: 700;
+}
+.pod-lands > div {
+  background: var(--secondary);
+  border-radius: 0.4rem;
+  gap: 0.15rem;
+  font-size: 0.92rem;
+}
+.pod-lands button {
+  padding: 0.2rem 0.6rem;
+  font-size: 1.15rem;
+}
+.pod-lands b {
+  font-weight: 700;
+  margin-left: 0.2rem;
+}
+.pod-error {
+  justify-content: center;
+  background: var(--secondary);
+  padding: 0.2rem 1rem;
+}
+.pod-table {
+  height: 100%;
+  display: flex;
+  min-height: 0;
+}
+.pod-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem;
+  width: clamp(13rem, 19vw, 22rem);
+  background: var(--card);
+  border-left: 1px solid var(--border);
+  overflow: auto;
+}
+.pod-menu h2 {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.pod-list {
+  flex: 1;
+  min-height: 5rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.pod-visible h3 {
+  font-weight: 650;
+  margin-top: 0.55rem;
+}
+.pod-menu details[open] {
+  max-height: 35vh;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.pod-list li {
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.pod-list > button,
+.pod-menu input,
+.pod-cards button {
+  font: inherit;
+  text-align: left;
+  line-height: 1.25;
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.pod-list button[aria-pressed="true"],
+.pod-list button[data-pass="true"] {
+  color: var(--primary-foreground);
+  background: var(--primary);
+}
+.pod-list button:hover,
+.pod-lands button:hover,
+.pod-cards button:hover {
+  border-color: var(--primary);
+  filter: brightness(1.15);
+}
+.pod-center {
+  height: 100%;
+  display: grid;
+  align-content: safe center;
+  justify-items: center;
+  padding: 1rem;
+  overflow: auto;
+  gap: 0.8rem;
+}
+.pod-center h1 {
+  font-size: 1.8rem;
+  font-weight: 700;
+}
+.pod-score {
+  width: min(100%, 34rem);
+  display: grid;
+  gap: 1rem;
+}
+.pod-score table {
+  width: 100%;
+  text-align: left;
+}
+.pod-score tr {
+  border-bottom: 1px solid var(--border);
+}
+.pod-score td,
+.pod-score th {
+  padding: 0.45rem 0.7rem;
+}
+.pod-score tbody th {
+  font-weight: 500;
+}
+.pod-score td,
+.pod-score thead th:last-child {
+  text-align: right;
+}
+.pod-score tr[data-you="true"] {
+  background: var(--secondary);
+}
+.pod-rounds {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.pod-rounds b {
+  display: block;
+  font-weight: 700;
+}
+.pod-cards {
+  flex-shrink: 0;
+  max-height: 32%;
+  overflow: auto;
+  padding-top: 0.35rem;
+}
+.pod-cards summary,
+.pod-menu summary {
+  cursor: pointer;
+  font-size: 0.95rem;
+}
+.pod-cards li {
+  display: flex;
+  gap: 0.8rem;
+  align-items: center;
+  margin: 0.35rem 0;
+}
+.pod-cards button {
+  flex-shrink: 0;
+}
+.pod-cards span {
+  white-space: pre-line;
+}
+@media (max-width: 850px) {
+  .pod-header {
+    flex-wrap: wrap;
+    padding: 0.4rem 0.7rem;
+    gap: 0.3rem;
+  }
+  .pod-brand,
+  .pod-header strong {
+    font-size: 0.95rem;
+  }
+  .pod-meta {
+    font-size: 0.78rem;
+  }
+  .pod-table {
+    flex-direction: column;
+  }
+  .pod-menu {
+    width: 100%;
+    max-height: 31%;
+    padding: 0.4rem 0.65rem;
+    gap: 0.3rem;
+  }
+  .pod-menu .pod-list {
+    flex: auto;
+    min-height: 2.6rem;
+  }
+  .pod-lands,
+  .pod-build {
+    gap: 0.35rem;
+  }
+  .pod-lands button {
+    padding: 0.1rem 0.45rem;
+  }
+}

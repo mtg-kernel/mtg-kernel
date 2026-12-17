@@ -7879,6 +7879,17 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             if action.mana_choice > 6 {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
+            if rows.cube_v1 && action.number == 1 {
+                if !(1..=5).contains(&action.mana_choice) {
+                    return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+                }
+                require_ref_count(resolved, 1)?;
+                expected.number = 1;
+                semantic.insert(
+                    "action_kind".to_owned(),
+                    Value::String("activate_land_type_mana_v1".to_owned()),
+                );
+            }
             expected.mana_choice = action.mana_choice;
             let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
             semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
@@ -9836,6 +9847,57 @@ mod tests {
                 Err(NativeFlatTensorErrorV1::InvalidActionRange)
             ));
         }
+    }
+
+    #[test]
+    fn cube_land_tap_has_its_own_semantic_and_frozen_mana_rows_stay_canonical() {
+        let doc = golden();
+        let case = doc
+            .cases
+            .iter()
+            .find(|case| case.name == "primary-activate_mana_ability")
+            .unwrap();
+        let (globals, objects, mut actions, refs) = parts(&case.flat_input);
+        let frozen = ActionRowsV3::SUCCESSOR_V3;
+        let cube = ActionRowsV3 {
+            cube_v1: true,
+            ..frozen
+        };
+        let encode = |actions: &[FlatScorerActionCoreV1], refs: &[FlatScorerActionRefV1], rows| {
+            encode_action_with_scratch_contract_v3(
+                view(&globals, &objects, actions, refs),
+                0,
+                &actions[0],
+                refs,
+                None,
+                &mut Vec::new(),
+                true,
+                rows,
+                None,
+            )
+        };
+        let printed = encode(&actions, &refs, frozen).unwrap();
+        assert_eq!(
+            encode(&actions, &refs, cube).unwrap().canonical_json,
+            printed.canonical_json
+        );
+        actions[0].number = 1;
+        assert!(matches!(
+            encode(&actions, &refs, frozen),
+            Err(NativeFlatTensorErrorV1::NonCanonicalActionCore)
+        ));
+        let grant = encode(&actions, &refs, cube).unwrap();
+        let canonical: Value = serde_json::from_slice(&grant.canonical_json).unwrap();
+        assert_eq!(
+            canonical["semantic"]["action_kind"],
+            "activate_land_type_mana_v1"
+        );
+        assert_eq!(canonical["semantic"]["mana_choice"], "R");
+        let mut extra = refs.clone();
+        extra.push(refs[0]);
+        extra[1].projection_role_id = ROLE_CANDIDATE_V1;
+        actions[0].ref_len = 2;
+        assert!(encode(&actions, &extra, cube).is_err());
     }
 
     #[test]

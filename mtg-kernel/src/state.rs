@@ -827,6 +827,50 @@ pub struct PlayerState {
         skip_serializing_if = "crate::standard_legends_v1::PoisonPreventionV1::is_false"
     )]
     pub poison_prevention_v1: crate::standard_legends_v1::PoisonPreventionV1,
+    /// Exact life gained, life lost and tokens created this turn (XMage's
+    /// `PlayerGainedLifeWatcher`, `PlayerLostLifeWatcher` and
+    /// `CreatedTokenWatcher`), read only by the XMage graph encoder
+    /// (`xmage_graph_v1`). Reset with `draws_this_turn`; absent on the wire and in hashes
+    /// outside a paper session.
+    #[serde(default, skip_serializing_if = "TurnTalliesV1::disabled")]
+    pub turn_tallies_v1: TurnTalliesV1,
+}
+
+/// A player's per-turn life and token tallies. Changes no rule; hashes
+/// nothing unless tracking was enabled in the paper collector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTalliesV1 {
+    pub(crate) enabled: bool,
+    pub life_gained: u32,
+    pub life_lost: u32,
+    pub tokens_created: u32,
+}
+
+impl TurnTalliesV1 {
+    pub fn disabled(&self) -> bool {
+        !self.enabled
+    }
+
+    /// Adds a life change; a nonpositive amount adds nothing.
+    pub(crate) fn note_life(&mut self, gained: i64, lost: i64) {
+        if !self.enabled {
+            return;
+        }
+        let add = |tally: &mut u32, amount: i64| {
+            *tally = tally.saturating_add(u32::try_from(amount.max(0)).unwrap_or(u32::MAX));
+        };
+        add(&mut self.life_gained, gained);
+        add(&mut self.life_lost, lost);
+    }
+}
+
+impl Hash for TurnTalliesV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if !self.disabled() {
+            "turn_tallies/v1".hash(state);
+            (self.life_gained, self.life_lost, self.tokens_created).hash(state);
+        }
+    }
 }
 
 /// A player's poison counter count. Hashes nothing while zero.
@@ -867,6 +911,7 @@ impl PlayerState {
             dungeon: DungeonStateV4::default(),
             poison_counters: PoisonCountersV1::default(),
             poison_prevention_v1: Default::default(),
+            turn_tallies_v1: TurnTalliesV1::default(),
         }
     }
 }
@@ -2760,6 +2805,11 @@ pub struct GameState {
     /// Limited opts in only through an actual selected life-loss definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life_loss_turn_v1: Option<LifeLossTurnV1>,
+    /// Land entries by controller this turn (CR 305.4). Store the two
+    /// answers only when the land-play counters cannot represent them.
+    /// Ordinary plays keep their existing save bytes and state hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) land_entries_this_turn_v1: Option<[bool; 2]>,
     /// Creatures that can't attack or block while a source stays under
     /// someone's control. Only `standard-magezero-fixtures` builds record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3124,6 +3174,10 @@ impl Hash for GameState {
             "life-loss-turn-v1".hash(state);
             loss.hash(state);
         }
+        if let Some(entries) = &self.land_entries_this_turn_v1 {
+            "land-entries-this-turn-v1".hash(state);
+            entries.hash(state);
+        }
         if let Some(restrictions) = &self.attack_block_restrictions_v1 {
             "attack-block-restrictions-v1".hash(state);
             restrictions.hash(state);
@@ -3303,6 +3357,29 @@ impl GameState {
         })
     }
 
+    fn land_play_flags_v1(&self) -> [bool; 2] {
+        self.players
+            .each_ref()
+            .map(|p| p.lands_played_this_turn > 0)
+    }
+
+    pub(crate) fn land_entries_this_turn_v1(&self) -> [bool; 2] {
+        self.land_entries_this_turn_v1
+            .unwrap_or_else(|| self.land_play_flags_v1())
+    }
+
+    pub(crate) fn set_land_entries_this_turn_v1(&mut self, entries: [bool; 2]) {
+        self.land_entries_this_turn_v1 = (entries != self.land_play_flags_v1()).then_some(entries);
+    }
+
+    /// A land play is charged after the move, and its count resets at
+    /// cleanup expiration. Neither operation changes which lands entered.
+    pub(crate) fn set_lands_played_this_turn_v1(&mut self, player: PlayerId, count: u8) {
+        let entries = self.land_entries_this_turn_v1();
+        self.players[player.index()].lands_played_this_turn = count;
+        self.set_land_entries_this_turn_v1(entries);
+    }
+
     pub fn player_lost_life_this_turn_v1(&self, player: PlayerId) -> bool {
         self.life_loss_turn_v1.is_some_and(|loss| {
             loss.turn == self.turn_key_v1()
@@ -3462,6 +3539,7 @@ impl GameState {
             counter_lki_v1: None,
             creature_stats_lki_v1: None,
             life_loss_turn_v1: None,
+            land_entries_this_turn_v1: None,
             attack_block_restrictions_v1: None,
             speed_v1: None,
             day_night_v1: None,

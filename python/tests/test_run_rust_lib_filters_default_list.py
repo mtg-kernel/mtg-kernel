@@ -1,12 +1,13 @@
 """The Limited-only shards read the default-feature case list that one build job wrote, instead of building it."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 ROOT = Path(__file__).resolve().parents[2]
@@ -283,6 +284,38 @@ class DefaultListTests(unittest.TestCase):
                 str(ROOT / ".github" / "workflows" / "ci.yml"))
         selection = json.loads(Path(calls[0][1][filters.LIMITED_ONLY_ENV]).read_text())
         self.assertEqual((code, selection["default"]), (0, NAMES))
+
+
+class IsolatedCaseReportTests(unittest.TestCase):
+    def report(self, codes):
+        def child(command):
+            code = codes[command[2]]
+            return Mock(pid=17, returncode=code, **{"wait.return_value": code, "poll.return_value": code})
+
+        with patch.object(filters, "case_resources", return_value=(1, {})), \
+                patch.object(filters, "case_timeouts", return_value={}), \
+                patch.object(filters, "longest_first", side_effect=reversed), \
+                patch.object(filters.subprocess, "Popen", side_effect=child), \
+                patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+            code = filters.run_isolated_cases("mock", list(codes), None, ["ignored"])
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_failure_tail_keeps_selection_order_exit_code_and_full_summary(self):
+        codes = {f"case::{i}": value for i, value in enumerate([0, 101, 0] + [2] * 8)}
+        code, events = self.report(codes)
+        self.assertEqual(code, 101)
+        summary, tail = events[-2:]
+        self.assertEqual(summary["event"], "rust_isolated_case_summary")
+        self.assertEqual(summary["compiled_ignored_names"], ["ignored"])
+        self.assertEqual([(r["case"], r["returncode"]) for r in summary["results"]], list(codes.items()))
+        self.assertEqual(tail, {"event": "rust_isolated_case_failures", "count": 9,
+                                "first": [{"case": name, "status": "failed", "returncode": rc}
+                                          for name, rc in codes.items() if rc][:8]})
+
+    def test_no_extra_line_on_success(self):
+        code, events = self.report({"good": 0})
+        self.assertEqual(code, 0)
+        self.assertEqual(events[-1]["event"], "rust_isolated_case_summary")
 
 
 if __name__ == "__main__":

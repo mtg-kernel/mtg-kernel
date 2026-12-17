@@ -684,6 +684,9 @@ pub(crate) fn backup_diagnostic_report(
 }
 
 #[cfg(test)]
+mod batch_replay_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

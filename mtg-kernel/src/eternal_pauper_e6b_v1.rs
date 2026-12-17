@@ -1649,8 +1649,7 @@ pub(crate) fn aura_host_legal(
 }
 
 /// Abundant Growth: 'Enchanted land has "{T}: Add one mana of any color."'
-/// The colors the granted ability adds beyond the land's own primary mana
-/// ability, which keeps adding its colors.
+/// Merge with other grants before comparing the land's printed abilities.
 pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<ManaColor> {
     if attached_named(state, object, ABUNDANT_GROWTH)
         .next()
@@ -1659,7 +1658,6 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    let live = state.objects.get(object);
     let printed_active =
         crate::continuous_characteristics_v1::printed_abilities_active(state, object);
     // While the land's printed abilities are removed, the Aura's grant still
@@ -1676,19 +1674,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    let own = definition(state, object)
-        .map(|def| {
-            if printed_active {
-                def.primary_mana_ability_choices(live.mana_choice_color())
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap_or_default();
-    COLORS
-        .into_iter()
-        .filter(|color| !own.contains(color))
-        .collect()
+    COLORS.to_vec()
 }
 
 fn sprawl_colors(state: &GameState, land: ObjectId) -> impl Iterator<Item = ManaColor> + '_ {
@@ -1699,14 +1685,16 @@ fn sprawl_colors(state: &GameState, land: ObjectId) -> impl Iterator<Item = Mana
 /// Read-only counterpart of the mana additions below. Depletion lands
 /// leave before Wild Growth, Gemstone Mine leaves after it.
 #[cfg(feature = "eternal-fixtures")]
-pub(crate) fn tap_bonus(state: &GameState, land: ObjectId) -> [usize; 6] {
+pub(crate) fn tap_bonus(state: &GameState, land: ObjectId, printed: bool) -> [usize; 6] {
     let mut bonus = [0; 6];
-    if crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land) {
+    if printed && crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land) {
         return bonus;
     }
     let green = ManaColor::G.pool_index();
     bonus[green] = crate::eternal_e9b_v1::wild_growth_mana(state, land);
-    if !crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land) {
+    if !printed
+        || !crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land)
+    {
         bonus[green] += crate::eternal_cube_c9a_v1::badgermole_mana(state, land)
             + crate::eternal_cube_c9c_v1::nissa_mana(state, land);
         for color in sprawl_colors(state, land) {
@@ -1721,6 +1709,10 @@ pub(crate) fn tap_bonus(state: &GameState, land: ObjectId) -> [usize; 6] {
 /// mana ability (605.1b): it resolves at once. Called after `land` was
 /// tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    after_mana_tap_v1(state, land, true);
+}
+
+pub(crate) fn after_mana_tap_v1(state: &mut GameState, land: ObjectId, printed: bool) {
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return;
     }
@@ -1730,7 +1722,9 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     // Hickory Woodlot and Sandstone Needle remove a depletion counter.
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana observer dispatch");
-    crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
+    if printed {
+        crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
+    }
     if crossed(state) {
         return;
     }
@@ -1740,7 +1734,9 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
         return;
     }
     // Eumidian Hatchery gets a hatchling counter (wave E9a).
-    crate::eternal_legacy_e9a_v1::statics::after_tapped_for_mana(state, land);
+    if printed {
+        crate::eternal_legacy_e9a_v1::statics::after_tapped_for_mana(state, land);
+    }
     if crossed(state) {
         return;
     }

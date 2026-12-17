@@ -97,25 +97,13 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
 
 // ---- Chill -------------------------------------------------------------------------------
 
-/// Chill: "Red spells cost {2} more to cast." The generic increase for
-/// casting `definition` as `method`'s form: {2} for each Chill whose ability
-/// applies, when that form is red. It joins the spell's other increases, so
-/// it also applies to a spell cast without paying its mana cost.
-pub(crate) fn chill_tax(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-    mode: u8,
-) -> u32 {
-    let mut chills = active_with_id(state, static_ids().chill, CHILL, None).peekable();
-    if chills.peek().is_none() {
-        return 0;
-    }
-    let colors = form_colors(state, definition, method, mode);
+/// Chill adds {2} for each matching color word, including on a spell cast
+/// without paying its mana cost.
+pub(crate) fn chill_tax(state: &GameState, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }
-    let matching = chills
+    let matching = active_with_id(state, static_ids().chill, CHILL, None)
         .filter(|&chill| {
             let color = crate::text_color_change_v1::text_color(state, chill, ManaColor::R);
             colors & crate::card_def::mana_color_mask(color) != 0
@@ -142,6 +130,8 @@ pub(crate) fn form_colors(
             .is_some_and(|alt| alt.condition == AltCostCondition::DisguiseFromHand);
     let own = if face_down {
         0
+    } else if let Some(back) = crate::eternal_cards_v1::e3::spell_back_face(definition, method) {
+        crate::card_def::mana_colors_mask(back.colors)
     } else if method == CastMethodV4::Alternative
         && definition
             .alt_cost
@@ -151,13 +141,10 @@ pub(crate) fn form_colors(
             || crate::card_def::mana_colors_mask(definition.colors),
             |profile| profile.color_mask,
         )
-    } else if method == CastMethodV4::Omen {
-        definition.omen_spell_form().map_or_else(
-            || crate::card_def::mana_colors_mask(definition.colors),
-            |(cost, _)| cost_colors(cost),
-        )
-    } else if crate::eternal_premodern_p1a_v1::statics::split_card(definition.name) {
-        cost_colors(definition.cost)
+    } else if method == CastMethodV4::Omen
+        || crate::eternal_premodern_p1a_v1::statics::split_card(definition.name)
+    {
+        split_or_omen_colors(definition, method == CastMethodV4::Omen)
     } else {
         crate::card_def::mana_colors_mask(definition.colors)
     };
@@ -168,6 +155,22 @@ pub(crate) fn form_colors(
         own
     };
     own | crate::eternal_legacy_e9a_v1::statics::painter_mask(state)
+}
+
+/// Intrinsic colors for the quote and the spell on the stack. Overload
+/// shares the second-form machinery but keeps the printed mana cost
+/// (118.9c). Damn stays black even when cast for {2}{W}{W}.
+pub(crate) fn split_or_omen_colors(definition: &CardDef, second: bool) -> u8 {
+    if crate::eternal_sideboard_s1d_v1::statics::is_overload(definition.name) {
+        crate::card_def::mana_colors_mask(definition.colors)
+    } else if second {
+        definition.omen_spell_form().map_or_else(
+            || crate::card_def::mana_colors_mask(definition.colors),
+            |(cost, _)| cost_colors(cost),
+        )
+    } else {
+        cost_colors(definition.cost)
+    }
 }
 
 /// The colors of `cost`'s mana symbols (202.2), as a mask.

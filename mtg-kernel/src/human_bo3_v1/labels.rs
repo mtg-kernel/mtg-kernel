@@ -1018,6 +1018,7 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
         | A::PlayLand { actor, .. }
         | A::CastSpell { actor, .. }
         | A::ActivateManaAbility { actor, .. }
+        | A::ActivateLandTypeManaV1 { actor, .. }
         | A::ActivateManaAbilityWithTwoCostTargetsV1 { actor, .. }
         | A::ActivateAbility { actor, .. }
         | A::TurnFaceUp { actor, .. }
@@ -1071,6 +1072,89 @@ pub(super) fn label(
     human: PlayerSeatV1,
 ) -> Result<String, Error> {
     label_common(action, &LabelInput::from_v6(observation), handles, human)
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn each_free_land_tap_beside_a_life_payment_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action};
+    use crate::ids::PlayerId;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for (name, choice) in [
+            ("Horizon Canopy", ManaColor::G),
+            ("Waterlogged Grove", ManaColor::G),
+            ("Mana Confluence", ManaColor::G),
+            ("Mana Confluence", ManaColor::B),
+            ("Starting Town", ManaColor::G),
+            ("Starting Town", ManaColor::B),
+        ] {
+            let mut state = ready_state_for(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            let grant = if choice == ManaColor::G {
+                "Yavimaya, Cradle of Growth"
+            } else {
+                "Urborg, Tomb of Yawgmoth"
+            };
+            put(&mut state, actor.opponent(), grant, Zone::Battlefield);
+            let decision = SurfaceDecision::Decision(engine::advance_until_decision(&mut state));
+            let rows = legal_action_candidates_v1(&decision, &state).unwrap();
+            let actions = rows
+                .iter()
+                .map(|row| row.record.semantic.clone())
+                .collect::<Vec<_>>();
+            let observation =
+                observe_policy_v6(&state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+            let (prompt, indices) =
+                super::visible::project_decision(&observation, &actions, actor.into(), 1).unwrap();
+            assert!(matches!(
+                super::visible::project_decision(
+                    &observation,
+                    &actions,
+                    actor.opponent().into(),
+                    1
+                ),
+                Err(Error::NotHumanTurn)
+            ));
+            for (action, life) in [
+                (Action::ActivateManaAbilityChoice(land, choice), 1),
+                (Action::ActivateLandTypeManaV1(land, choice), 0),
+            ] {
+                let selected = indices
+                    .iter()
+                    .position(|&i| {
+                        rows[i as usize].surface_action == SurfaceAction::Action(action.clone())
+                    })
+                    .unwrap();
+                let label = &prompt.actions[selected].label;
+                assert!(label.starts_with(&format!("Tap {name} [")), "{label}");
+                assert!(
+                    label.ends_with(&format!("add 1 {{{}}}", color(choice))),
+                    "{label}"
+                );
+                assert_eq!(label.contains("pay 1 life"), life == 1, "{label}");
+                let mut submitted = state.clone();
+                let SurfaceAction::Action(answer) =
+                    rows[indices[selected] as usize].surface_action.clone()
+                else {
+                    unreachable!()
+                };
+                engine::issue_and_step_for_test(&mut submitted, answer).unwrap();
+                assert_eq!(
+                    submitted.players[actor.index()].life,
+                    state.players[actor.index()].life - life
+                );
+                assert_eq!(
+                    submitted.players[actor.index()].mana_pool[choice.pool_index()],
+                    1
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
@@ -4480,6 +4564,17 @@ fn label_common(
                 "Plot {} for {} (exile it to cast on a later turn)",
                 handles.name(source)?,
                 mana(cost)
+            )
+        }
+        A::ActivateLandTypeManaV1 {
+            source,
+            mana_choice,
+            ..
+        } => {
+            format!(
+                "Tap {}: add 1 {{{}}}",
+                handles.name(source)?,
+                color(*mana_choice)
             )
         }
         A::ActivateManaAbilityWithTwoCostTargetsV1 {

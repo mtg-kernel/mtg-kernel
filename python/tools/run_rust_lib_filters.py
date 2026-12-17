@@ -421,6 +421,12 @@ def run_isolated_cases(executable: str, selected: list[str], timeout: int | None
     ordered = [results[name] for name in selected]
     emit("rust_isolated_case_summary", results=ordered, compiled_ignored_names=ignored,
          ignored_executed=0, selected_count=len(selected))
+    # The full summary alone can exceed a CI log viewer's entire tail.
+    # Repeat the first failures in selection order, including the exit cause.
+    failures = [row for row in ordered if row["status"] != "passed"]
+    if failures:
+        emit("rust_isolated_case_failures", count=len(failures),
+             first=[{k: row[k] for k in ("case", "status", "returncode")} for row in failures[:8]])
     return next((row["returncode"] or 1 for row in ordered if row["status"] != "passed"), 0)
 
 

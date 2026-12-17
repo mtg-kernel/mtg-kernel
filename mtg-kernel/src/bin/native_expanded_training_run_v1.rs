@@ -12,6 +12,8 @@ use mtg_kernel::native_expanded_training_run_v1::{
     run_native_expanded_training_timed_v1, run_native_expanded_training_v1,
     NativeExpandedTrainingRunV1,
 };
+#[cfg(feature = "fixture-flat-v4-json")]
+use mtg_kernel::spellbench_scorer_v1::fixture_transport_v1;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::PathBuf;
@@ -56,6 +58,17 @@ fn run() -> Result<(), String> {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
+        Some("--paper-ppo-v1" | "--check-paper-ppo-v1") => {
+            if std::env::args_os().len() != 2 {
+                return Err("the paper driver takes one framed configuration on stdin".into());
+            }
+            let check_only = std::env::args_os().nth(1).unwrap() == "--check-paper-ppo-v1";
+            return mtg_kernel::native_expanded_training_run_v1::paper_ppo_v1::serve(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                check_only,
+            );
+        }
         Some("--settle-vector-tanh") => {
             mtg_kernel::settle_vector_tanh_v1();
             return Ok(());
@@ -95,6 +108,8 @@ fn run() -> Result<(), String> {
     let mut gpu_wait: Option<String> = None;
     let mut portable_output = None;
     let mut interval_record: Option<PathBuf> = None;
+    #[cfg(feature = "fixture-flat-v4-json")]
+    let mut fixture_mode = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -111,6 +126,10 @@ fn run() -> Result<(), String> {
     };
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            #[cfg(feature = "fixture-flat-v4-json")]
+            Some("--fixture-flat-v4") if fixture_mode.is_none() => {
+                fixture_mode = Some(text(args.next(), "FlatV4 fixture mode")?);
+            }
             Some("--max-new-iterations") if limit.is_none() => {
                 limit = Some(number(args.next(), "iteration limit")? as usize);
             }
@@ -203,6 +222,17 @@ fn run() -> Result<(), String> {
     }
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    #[cfg(feature = "fixture-flat-v4-json")]
+    if let Some(mode) = &fixture_mode {
+        if interval_record.is_some()
+            || gpu_inference.is_some()
+            || gpu_learner.is_some()
+            || portable_output.is_some()
+        {
+            return Err("--fixture-flat-v4 requires a standalone CPU fixture".into());
+        }
+        fixture_transport_v1::install_v1(mode)?;
+    }
     configure_opponent_caches_v1(&opponent_cache)?;
     // The kernel version and wait mode change timing only, like the backends.
     if gpu_kernels.is_some() || gpu_wait.is_some() {
@@ -260,6 +290,10 @@ fn run() -> Result<(), String> {
             }
         }
         let mut result = result?;
+        #[cfg(feature = "fixture-flat-v4-json")]
+        if fixture_mode.is_some() {
+            result["fixture_flat_v4"] = fixture_transport_v1::receipt_v1()?;
+        }
         if let Some(output) = portable_output.filter(|_| result["complete"] == true) {
             let source: ExpandedModelSourceV1 =
                 serde_json::from_value(result["source"].clone()).map_err(|e| e.to_string())?;

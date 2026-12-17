@@ -112,7 +112,7 @@ impl TurnEffectV1 {
         }
     }
 
-    fn current(&self, state: &GameState) -> bool {
+    pub(crate) fn current(&self, state: &GameState) -> bool {
         self.turn == state.turn_key_v1() && self.active == state.active_player
     }
 }
@@ -430,25 +430,83 @@ pub(crate) fn is_colorless(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_color_mask(state, object) & WUBRG_MASK == 0
 }
 
-/// How many noncreature spells `player` has cast this turn, including one
-/// whose cast was just committed. The turn begins at its `UpkeepBegan`
-/// marker; no spell is cast earlier.
-fn noncreature_spells_cast_this_turn(state: &GameState, player: PlayerId) -> usize {
-    let mut count = 0;
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::UpkeepBegan { .. } => break,
-            CommittedEvent::SpellCast { spell, controller } if *controller == player => {
-                if definition(state, *spell).is_some_and(|def| {
-                    !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
-                }) {
-                    count += 1;
-                }
-            }
-            _ => {}
+/// Metamorph can be an artifact copy by the time we count its cast. Read
+/// the public printing attached to that cast, even if the object has since
+/// changed zones or been cast again. A face-down spell is a creature.
+fn cast_printing(
+    state: &GameState,
+    at: usize,
+    spell: ObjectId,
+    controller: PlayerId,
+) -> Option<&'static CardDef> {
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+        at.checked_sub(1).and_then(|prev| history.get(prev))
+    else {
+        // Legacy histories predate the adjacent cast identity.
+        return definition(state, spell);
+    };
+    if receipt.spell != spell
+        || receipt.controller != controller
+        || usize::try_from(receipt.spell_cast_history_index) != Ok(at)
+    {
+        return None;
+    }
+    match receipt.public_identity {
+        crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => {
+            CARD_DEFS.get(usize::from(card_def))
+        }
+        crate::cast_identity_v1::PublicIdentityV1::Concealed { .. } => None,
+    }
+}
+
+/// Public printings since the start of this turn, newest first. Skip the
+/// cast being processed before filtering out concealed identities.
+pub(crate) fn cast_printings_this_turn(
+    state: &GameState,
+    skip_latest_cast: bool,
+) -> impl Iterator<Item = (PlayerId, &'static CardDef)> + '_ {
+    state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, event)| !matches!(event, CommittedEvent::UpkeepBegan { .. }))
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::SpellCast { spell, controller } => Some((at, *spell, *controller)),
+            _ => None,
+        })
+        .skip(usize::from(skip_latest_cast))
+        .filter_map(move |(at, spell, controller)| {
+            cast_printing(state, at, spell, controller).map(|def| (controller, def))
+        })
+}
+
+/// A departed spell's chosen form cannot be recovered from its printing.
+/// S1b retains the count starting with the first form that needs it.
+pub(crate) fn printed_noncreature_counts(state: &GameState, skip_latest_cast: bool) -> [u8; 2] {
+    let mut counts = [0u8; 2];
+    for (controller, def) in cast_printings_this_turn(state, skip_latest_cast) {
+        if !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
+            let count = &mut counts[controller.index()];
+            *count = count.saturating_add(1);
         }
     }
-    count
+    counts
+}
+
+fn noncreature_spells_cast_this_turn(state: &GameState, player: PlayerId) -> u8 {
+    crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
+        .unwrap_or_else(|| printed_noncreature_counts(state, false))[player.index()]
+}
+
+/// The current SpellCast is already in history, but S1b records it after
+/// matching printed triggers. Count only the three earlier spells here.
+fn is_fourth_noncreature_cast(state: &GameState, caster: PlayerId) -> bool {
+    crate::eternal_sideboard_s1b_v1::recorded_noncreature_counts(state)
+        .unwrap_or_else(|| printed_noncreature_counts(state, true))[caster.index()]
+        == 3
 }
 
 // ---- Programs named by the card database -------------------------------------------

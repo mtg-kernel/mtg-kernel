@@ -1071,6 +1071,104 @@ fn mai_makes_each_player_casting_a_noncreature_spell_lose_two_life() {
     assert_eq!(state.players[0].life, 15, "a creature spell costs nothing");
 }
 
+fn mai_main(controller: PlayerId) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = controller;
+    state.priority_player = controller;
+    let mai = put(
+        &mut state,
+        controller,
+        "Mai, Scornful Striker",
+        Zone::Battlefield,
+    );
+    (state, mai)
+}
+
+#[test]
+fn mai_makes_stomps_caster_lose_life_before_damage_even_after_reload() {
+    for caster in [P0, P1] {
+        let controller = caster.opponent();
+        let (mut state, mai) = mai_main(controller);
+        let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+        act(&mut state, Action::Pass);
+        pool(&mut state, caster, &[ManaColor::R], 1);
+        cast_mode(&mut state, giant, 1, &[Target::Player(controller)]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.len(), 2);
+        assert_eq!(state.stack[0].source, giant);
+        assert_eq!(state.stack[1].source, mai);
+        assert_eq!(state.stack[1].controller, controller);
+        assert_eq!(state.players[caster.index()].life, 20);
+
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(restored.state_hash(), state.state_hash());
+        for game in [&mut state, &mut restored] {
+            act(game, Action::Pass);
+            act(game, Action::Pass);
+            assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+            assert_eq!(zone(game, giant), Zone::Stack);
+            assert_eq!(game.players[caster.index()].life, 18);
+            assert_eq!(game.players[controller.index()].life, 20);
+            settled(game);
+            assert_eq!(zone(game, giant), Zone::Exile);
+            assert_eq!(game.players[controller.index()].life, 18);
+
+            pass_until(game, |s| s.active_player == caster && s.step == Step::Main1);
+            pool(game, caster, &[ManaColor::R], 2);
+            cast(game, giant, &[]);
+            settled(game);
+            assert_eq!(zone(game, giant), Zone::Battlefield);
+            assert_eq!(game.players[caster.index()].life, 18);
+            assert_eq!(game.players[controller.index()].life, 18);
+        }
+    }
+}
+
+#[test]
+fn mai_counts_roost_seek_but_spares_grist_as_a_creature_spell() {
+    for caster in [P0, P1] {
+        let (mut state, _) = mai_main(caster);
+        let wildling = put(&mut state, caster, "Sagu Wildling", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::G], 0);
+        cast_mode(&mut state, wildling, 1, &[]);
+        settle_first(&mut state);
+        assert_eq!(zone(&state, wildling), Zone::Library);
+        assert_eq!(state.players[caster.index()].life, 18);
+
+        let grist = put(&mut state, caster, "Grist, the Hunger Tide", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::B, ManaColor::G], 1);
+        cast(&mut state, grist, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, grist), Zone::Battlefield);
+        assert_eq!(state.players[caster.index()].life, 18);
+        assert_eq!(state.players[caster.opponent().index()].life, 20);
+    }
+}
+
+#[test]
+fn mai_counts_nyxborn_hydra_only_when_bestowed() {
+    for caster in [P0, P1] {
+        let (mut state, mai) = mai_main(caster);
+        let hydra = put(&mut state, caster, "Nyxborn Hydra", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::G, ManaColor::G], 2);
+        let mut creature = state.clone();
+        cast_mode(&mut creature, hydra, 0, &[]);
+        act(&mut creature, Action::ChooseEffectOption(3));
+        settled(&mut creature);
+        assert_eq!(zone(&creature, hydra), Zone::Battlefield);
+        assert!(creature.objects.get(hydra).v4.attached_to.is_none());
+        assert_eq!(creature.players[caster.index()].life, 20);
+
+        cast_mode(&mut state, hydra, 1, &[Target::Object(mai)]);
+        act(&mut state, Action::ChooseEffectOption(2));
+        settled(&mut state);
+        assert_eq!(state.objects.get(hydra).v4.attached_to.unwrap().object, mai);
+        assert_eq!(state.players[caster.index()].life, 18);
+        assert_eq!(state.players[caster.opponent().index()].life, 20);
+    }
+}
+
 #[test]
 fn oswald_fiddlebender_finds_an_artifact_one_mana_value_greater() {
     let mut state = game(&["Nutrient Block", "Plains", "Plains"]);

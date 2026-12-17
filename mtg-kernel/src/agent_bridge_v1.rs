@@ -2434,6 +2434,7 @@ fn neutral_semantic_v1(
         // them, so reaching one is an engine fault, never a guessed kind.
         ActionSemanticV1::ChooseAttackTarget { .. }
         | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+        | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
         | ActionSemanticV1::ChooseCombatDamageRange { .. }
         | ActionSemanticV1::ChooseDivineKickerV44 { .. }
         | ActionSemanticV1::ChooseDivineTargetV44 { .. }
@@ -2702,6 +2703,9 @@ pub fn read_bridge_input_line_v1(
     // Final line without a trailing newline, tolerated on read.
     Ok(BridgeInputLineV1::Line(std::mem::take(buffer)))
 }
+
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
+mod gorge_prefix_tests;
 
 #[cfg(test)]
 mod tests {

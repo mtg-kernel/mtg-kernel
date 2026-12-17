@@ -718,6 +718,30 @@ fn nova_cleric_destroys_all_enchantments() {
 }
 
 #[test]
+fn shared_triumph_can_name_the_spirit_cast_from_the_graveyard() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let veteran = put(&mut state, actor, "Lunarch Veteran", Zone::Graveyard);
+        let triumph = put(&mut state, actor, "Shared Triumph", Zone::Hand);
+        let options = statics::triumph_type_options(&state, actor);
+        let spirit = options
+            .iter()
+            .position(|ty| *ty == Subtype::Spirit)
+            .unwrap();
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, triumph, &[]);
+        settle_picking(&mut state, u16::try_from(spirit).unwrap(), None);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, veteran, &[]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(veteran).v4.face_index, 1);
+        assert_eq!(power_toughness(&state, veteran), (2, 2));
+    }
+}
+
+#[test]
 fn shared_triumph_gives_the_chosen_type_plus_one_plus_one() {
     let mut state = islands();
     let fanatic = put(&mut state, P1, "Mogg Fanatic", Zone::Battlefield);

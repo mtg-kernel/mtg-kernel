@@ -30,6 +30,15 @@ use crate::engine::{self, Action, Decision};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Step};
 
+/// Session and replay configuration for ordinary Pauper episodes with
+/// explicit per-seat access to all engine priority windows.
+pub mod pauper_full_v1;
+
+/// Only the checked Pauper session builder can issue this rule. The shared
+/// episode and search configuration readers retain their existing vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PauperFullSeatV1(());
+
 /// One seat's priority-window rule. The episode field is absent for today's
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,6 +59,10 @@ pub enum SeatPriorityWindowsV1 {
     /// The shared engine-window mode requires this selection in both seats.
     #[serde(rename = "engine-windows-v1")]
     EngineWindowsV1,
+    /// In memory only. Persist the episode and seat mask through
+    /// [`pauper_full_v1::PauperPriorityEpisodeV1`].
+    #[serde(skip)]
+    PauperFullV1(PauperFullSeatV1),
 }
 
 impl SeatPriorityWindowsV1 {
@@ -106,6 +119,7 @@ pub fn offer_v1(
 ) -> bool {
     match rule {
         SeatPriorityWindowsV1::HarnessV2 | SeatPriorityWindowsV1::EngineWindowsV1 => false,
+        SeatPriorityWindowsV1::PauperFullV1(_) => true,
         SeatPriorityWindowsV1::ActionWindowsV1 => has_action_or_enabling_mana_v1(state, options),
         SeatPriorityWindowsV1::ActionWindowsEndStepV1 => {
             end_step_scope_v1(state, options.player)
@@ -183,12 +197,13 @@ fn hand_only_source_v1(
     id: ObjectId,
     autopay: &[(ObjectId, crate::mana::ManaColor)],
 ) -> bool {
-    engine::available_mana_ability_choices(player, id, state)
-        .into_iter()
-        .any(|choice| {
-            !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
-                || !autopay.contains(&(id, choice))
-        })
+    !engine::available_land_type_mana_choices_v1(player, id, state).is_empty()
+        || engine::available_mana_ability_choices(player, id, state)
+            .into_iter()
+            .any(|choice| {
+                !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
+                    || !autopay.contains(&(id, choice))
+            })
 }
 
 fn activations_v1(
@@ -199,6 +214,7 @@ fn activations_v1(
 ) -> Vec<ManaActivationV1> {
     let mut out = Vec::new();
     let mut seen_keys = Vec::new();
+    let mut seen_grants = Vec::new();
     let autopay = if all_sources {
         Vec::new()
     } else {
@@ -288,6 +304,17 @@ fn activations_v1(
                         });
                     }
                 }
+            }
+        }
+        // A paid or restricted activation of the same color cannot stand
+        // in for the plain tap when exploring responses.
+        for &color in engine::available_land_type_mana_choices_v1(player, id, state).as_slice() {
+            let key = (source, color);
+            if !seen_grants.contains(&key) {
+                seen_grants.push(key);
+                out.push(ManaActivationV1 {
+                    action: Action::ActivateLandTypeManaV1(id, color),
+                });
             }
         }
     }
@@ -623,6 +650,17 @@ mod tests {
     }
 
     #[test]
+    fn full_priority_is_not_a_shared_rule_name() {
+        let full = SeatPriorityWindowsV1::PauperFullV1(PauperFullSeatV1(()));
+        assert!(serde_json::to_string(&full).is_err());
+        for name in ["PauperFullV1", "pauper-full-v1", "full-priority-v1"] {
+            assert!(
+                serde_json::from_value::<SeatPriorityWindowsV1>(serde_json::json!(name)).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn rule_names_are_the_config_strings() {
         for (rule, name) in [
             (SeatPriorityWindowsV1::HarnessV2, "\"harness-v2\""),
@@ -659,6 +697,55 @@ mod tests {
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Main1, &state), Some(PlayerId::P0));
         assert!(ruled.suppressions().is_empty());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_free_forest_tap_keeps_the_response_window_without_filter_mana() {
+        use crate::mana::ManaColor;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = game();
+            let land = put(
+                &mut state,
+                actor,
+                "Talon Gates of Madara",
+                Zone::Battlefield,
+            );
+            put(&mut state, actor, "Veil of Summer", Zone::Hand);
+            at(&mut state, Step::Upkeep, actor.opponent(), actor);
+            assert!(!mana_test(&state, actor, &[land], false).enables);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            let mut offered = Vec::new();
+            crate::rl::for_each_mana_action(&state, actor, actor.into(), land, |_, action| {
+                offered.push(action);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                offered,
+                [
+                    Action::ActivateManaAbility(land),
+                    Action::ActivateLandTypeManaV1(land, ManaColor::G),
+                ]
+            );
+            for all in [false, true] {
+                let search: Vec<_> = activations_v1(&state, actor, &[land], all)
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                assert_eq!(search, offered);
+                assert!(mana_test(&state, actor, &[land], all).enables);
+            }
+            let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
+            rules[actor.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
+            let decision = surface(rules).next_decision(&mut state);
+            assert_eq!(asked(&decision, Step::Upkeep, &state), Some(actor));
+        }
     }
 
     #[cfg(feature = "popular-202612-fixtures")]

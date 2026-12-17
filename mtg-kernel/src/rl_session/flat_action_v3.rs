@@ -763,9 +763,21 @@ impl FastActorSessionV1 {
 
     #[cfg(test)]
     pub(crate) fn from_v3_fixture_state(state: GameState) -> Self {
+        Self::from_v3_fixture_state_with_combat_decisions(state, Default::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_v3_fixture_state_with_combat_decisions(
+        state: GameState,
+        combat_decisions: crate::policy_surface_v5::CombatDecisionsV1,
+    ) -> Self {
         let mut session = Self::reset_with_limits(23, 91, 10_000, 10_000);
         session.state = state;
         session.surface = PolicySurfaceV5::new_for_session();
+        session
+            .surface
+            .set_combat_decisions_v1(combat_decisions)
+            .unwrap();
         session.environment_revision = 0;
         session.policy_step_count = 0;
         session.physical_decision_count = 0;
@@ -1004,7 +1016,61 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            |_| Ok(()),
         )
+        .map(|(session, ())| session)
+    }
+
+    /// Same order as the ordinary explicit V3 reset. Advance under V2,
+    /// then install V3. Only the trusted caller receives the opening hash.
+    pub(crate) fn reset_registered_opening_v1(
+        seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        deck_ids: SessionDeckIdsV1,
+        mainboards: [Vec<u16>; 2],
+        starting_player: PlayerId,
+    ) -> Result<(Self, String), RlSessionError> {
+        let (session, receipt) = Self::reset_explicit_decks_v2_with_contract_v1(
+            1,
+            seed,
+            max_physical_decisions,
+            max_policy_steps,
+            deck_ids,
+            mainboards,
+            Some(starting_player),
+            [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
+            None,
+            FlatActionContractModeV1::V2,
+            |state| {
+                if state.active_player != starting_player
+                    || state
+                        .players
+                        .iter()
+                        .any(|p| p.hand.len() != 7 || p.library.len() != 53)
+                {
+                    return Err(session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "unexpected registered opening",
+                    ));
+                }
+                let cards = state.players.each_ref().map(|p| {
+                    [&p.hand, &p.library].map(|zone| {
+                        zone.iter()
+                            .map(|&id| state.objects.get(id).card_def)
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let bytes = serde_json::to_vec(&cards).map_err(|_| {
+                    session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "opening serialization failed",
+                    )
+                })?;
+                Ok(format!("{:x}", Sha256::digest(bytes)))
+            },
+        )?;
+        Ok((session.into_flat_action_v3(), receipt))
     }
 
     pub fn reset_with_decks_and_limits_flat_action_v3(
@@ -1710,9 +1776,9 @@ mod tests {
         blocker_count: usize,
         earlier_attacker: bool,
     ) -> (GameState, ObjectId, Vec<ObjectId>, Option<ObjectId>) {
-        use crate::policy_observation_v6::tests::{put, ready_state};
-        let mut state = ready_state();
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         let attacking_player = defender.opponent();
+        let mut state = ready_state_with_turn_authority(attacking_player);
         let earlier = earlier_attacker.then(|| {
             put(
                 &mut state,
@@ -1742,7 +1808,6 @@ mod tests {
         put(&mut state, attacking_player, "Lightning Bolt", Zone::Hand);
         state.players[attacking_player.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] =
             1;
-        state.active_player = attacking_player;
         state.priority_player = defender;
         state.step = crate::state::Step::DeclareBlockers;
         state.engine.combat.attackers_declared = true;
@@ -1894,6 +1959,87 @@ mod tests {
                     vec![(earlier, vec![blockers[0]])]
                 );
             }
+        }
+    }
+
+    /// XMage blocks through the training session's V3 flat contract: every
+    /// decision encodes, and walking every offered option reaches exactly the
+    /// engine's legal declarations, each by one path.
+    #[test]
+    fn v3_xmage_blocks_reach_exactly_the_legal_declarations_blocker_by_blocker() {
+        use std::collections::BTreeSet;
+        for defender in [PlayerId::P0, PlayerId::P1] {
+            let (state, attacker, mut blockers, earlier) =
+                blocker_prefix_fixture(2, defender, 3, true);
+            assert_eq!(state.active_player, defender.opponent());
+            crate::life_loss_turn_v1::validate(&state)
+                .expect("the Limited turn history must belong to the attacker");
+            blockers.sort_unstable();
+            let attackers = [earlier.unwrap(), attacker];
+            let mut oracle = BTreeSet::new();
+            for code in 0..27_usize {
+                let mut blocks: Vec<(ObjectId, ObjectId)> = blockers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| {
+                        let choice = code / 3_usize.pow(i as u32) % 3;
+                        (choice > 0).then(|| (*b, attackers[choice - 1]))
+                    })
+                    .collect();
+                if crate::engine::validate_declare_blockers(&state, &blocks).is_ok() {
+                    blocks.sort_unstable();
+                    oracle.insert(blocks);
+                }
+            }
+            let mut pending = vec![
+                FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
+                    state,
+                    crate::policy_surface_v5::CombatDecisionsV1::Xmage,
+                ),
+            ];
+            let mut actual = BTreeSet::new();
+            while let Some(session) = pending.pop() {
+                let decision = expected(&session);
+                assert_eq!(decision.acting_player, PlayerSeatV1::from(defender));
+                assert_eq!(
+                    decision.decision_kind,
+                    FastActorDecisionKindV1::BlockerInclusion
+                );
+                let current = session.current.as_ref().unwrap();
+                let PolicyDecisionV5::BlockerTarget {
+                    blocker, options, ..
+                } = &current.origin_decision
+                else {
+                    panic!("expected an XMage blocker decision");
+                };
+                let graph = session.xmage_graph_v1(false).unwrap();
+                assert_eq!(graph.candidates.len(), options.len());
+                let ordinal = blockers.binary_search(blocker).unwrap();
+                assert_eq!(current.substep_index as usize, ordinal);
+                assert_eq!(current.candidates.len(), options.len());
+                let (slice, _) = encoded(&session);
+                for index in 0..options.len() {
+                    let mut branch = session.clone();
+                    branch
+                        .consume_current_flat_action_slice_v3(slice.binding, index as u32)
+                        .unwrap();
+                    if branch.state.engine.combat.blockers_declared {
+                        let mut blocks: Vec<(ObjectId, ObjectId)> = branch
+                            .state
+                            .engine
+                            .combat
+                            .blocked_by
+                            .iter()
+                            .flat_map(|(a, bs)| bs.iter().map(move |b| (*b, *a)))
+                            .collect();
+                        blocks.sort_unstable();
+                        assert!(actual.insert(blocks), "each declaration has one path");
+                    } else {
+                        pending.push(branch);
+                    }
+                }
+            }
+            assert_eq!(actual, oracle);
         }
     }
 

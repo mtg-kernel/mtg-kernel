@@ -31,6 +31,9 @@ use std::fs::File;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
+#[cfg(feature = "fixture-flat-v4-json")]
+pub mod fixture_transport_v1;
+
 pub const SCORER_CONFIG_SCHEMA_V1: &str = "mtg-kernel-spellbench-scorer-config/v1";
 pub const SCORER_REQUEST_SCHEMA_V1: &str = "mtg-kernel-spellbench-scorer-request/v1";
 pub const SCORER_PROPOSAL_SCHEMA_V1: &str = "mtg-kernel-spellbench-completion-proposals/v1";

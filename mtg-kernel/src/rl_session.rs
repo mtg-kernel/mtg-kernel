@@ -1117,6 +1117,7 @@ pub(crate) fn action_source_card_db_id_v1(semantic: &ActionSemanticV1) -> Option
         PlayLand { source, .. }
         | CastSpell { source, .. }
         | ActivateManaAbility { source, .. }
+        | ActivateLandTypeManaV1 { source, .. }
         | ActivateAbility { source, .. }
         | PlotSpell { source, .. }
         | ChooseTarget { source, .. }
@@ -1922,6 +1923,7 @@ where
         | ActionSemanticV1::ChooseDivineTargetV44 { .. }
         | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
         | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+        | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
         | ActionSemanticV1::FinishDivineTargetsV44 { .. }
         | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
         | ActionSemanticV1::ChooseTextColorWordV1 { .. } => {
@@ -1963,6 +1965,33 @@ where
         &CardStableRefV1,
     ) -> Result<(), FlatActionDecisionSliceErrorV1>,
 {
+    // The plain land tap reuses the mana kind and consumes one Source.
+    // Only CubeV1 assigns a meaning to a nonzero number on a mana row.
+    if let (
+        true,
+        ActionSemanticV1::ActivateLandTypeManaV1 {
+            actor,
+            source,
+            mana_choice,
+        },
+    ) = (session.is_cube_v1(), semantic)
+    {
+        if *actor != expected_actor {
+            return Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch);
+        }
+        if *mana_choice == ManaColor::C {
+            return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
+        }
+        emit_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+        return Ok(FlatActionCoreV1 {
+            kind: FlatActionKindV1::ActivateManaAbility,
+            mana_choice: flat_mana_color_v1(*mana_choice),
+            number: 1,
+            ref_start,
+            ref_len: 1,
+            ..FlatActionCoreV1::default()
+        });
+    }
     // FlatV9 copy entry's option step (C/R addendum v3 B39): Source, then
     // one Card reference to the donor the entering Phyrexian Metamorph
     // copied, so the option's meaning reaches the model.
@@ -2654,6 +2683,14 @@ fn flat_validate_current_decision_relations_v1(
         return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
     }
     let actor: PlayerSeatV1 = current.actor.into();
+    if matches!(
+        current.origin_decision,
+        PolicyDecisionV5::AttackerTarget { .. } | PolicyDecisionV5::BlockerTarget { .. }
+    ) {
+        // XMage combat: one row per offered option of the current unit (its
+        // exact menu is the origin check's); here, whose objects they name.
+        return flat_validate_xmage_combat_relations_v1(current, state);
+    }
     match current.decision_kind {
         FastActorDecisionKindV1::Surface => {
             if current.substep_index != 0
@@ -2769,7 +2806,8 @@ fn flat_validate_current_decision_relations_v1(
                     )?;
                 }
             }
-            ActionSemanticV1::TurnFaceUp { source, .. } => {
+            ActionSemanticV1::ActivateLandTypeManaV1 { source, .. }
+            | ActionSemanticV1::TurnFaceUp { source, .. } => {
                 flat_validate_controller_zone_v1(
                     state,
                     current.actor,
@@ -2848,6 +2886,60 @@ fn flat_validate_current_decision_relations_v1(
                 )?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// An XMage combat decision's rows name the actor's attacker or blocker on
+/// the battlefield, and an opposing attacker or the attacked defender.
+fn flat_validate_xmage_combat_relations_v1(
+    current: &FastActorCurrentDecisionV1,
+    state: &crate::state::GameState,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    let own = |reference| {
+        flat_validate_controller_zone_v1(
+            state,
+            current.actor,
+            reference,
+            current.actor,
+            Zone::Battlefield,
+        )
+    };
+    let opposing = |reference| {
+        flat_validate_controller_zone_v1(
+            state,
+            current.actor,
+            reference,
+            current.actor.opponent(),
+            Zone::Battlefield,
+        )
+    };
+    for candidate in &current.candidates {
+        match (&current.decision_kind, &candidate.semantic) {
+            (
+                FastActorDecisionKindV1::AttackerInclusion,
+                ActionSemanticV1::ChooseAttackerInclusion { attacker, .. }
+                | ActionSemanticV1::ChooseAttackTarget { attacker, .. },
+            ) => own(attacker)?,
+            (
+                FastActorDecisionKindV1::BlockerInclusion,
+                ActionSemanticV1::ChooseBlockerInclusion {
+                    attacker,
+                    blocker,
+                    include,
+                    ..
+                },
+            ) => {
+                own(blocker)?;
+                // No block names the blocker in the attacker slot.
+                if *include {
+                    opposing(attacker)?;
+                } else if attacker != blocker {
+                    return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
+                }
+            }
+            _ => return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
         }
     }
     Ok(())
@@ -3076,6 +3168,43 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
             }
             return Ok(());
         }
+        PolicyDecisionV5::AttackerTarget {
+            player,
+            candidate_index,
+            candidate_count,
+            ..
+        }
+        | PolicyDecisionV5::BlockerTarget {
+            player,
+            candidate_index,
+            candidate_count,
+            ..
+        } => {
+            let kind = if matches!(
+                current.origin_decision,
+                PolicyDecisionV5::AttackerTarget { .. }
+            ) {
+                FastActorDecisionKindV1::AttackerInclusion
+            } else {
+                FastActorDecisionKindV1::BlockerInclusion
+            };
+            // The rows are exactly the decision's offered options, in order.
+            let expected = core_policy_action_candidates_v5(&current.origin_decision, state)
+                .map_err(|_| invalid())?;
+            if current.decision_kind != kind
+                || current.actor != *player
+                || current.substep_index != *candidate_index
+                || current.substep_count != *candidate_count
+                || expected.len() != current.candidates.len()
+                || expected
+                    .iter()
+                    .zip(&current.candidates)
+                    .any(|(e, c)| e.semantic != c.semantic || e.policy_action != c.policy_action)
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
         PolicyDecisionV5::Surface(_) => {
             if current.decision_kind != FastActorDecisionKindV1::Surface
                 || current.substep_index != 0
@@ -3117,9 +3246,17 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                if choices.is_empty() {
+                let grants =
+                    crate::engine::available_land_type_mana_choices_v1(*player, *object, state);
+                if !grants.is_empty() && !accept_cube {
+                    return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
+                }
+                if choices.is_empty() && grants.is_empty() {
                     return Err(invalid());
                 }
+                mana_action_count = mana_action_count
+                    .checked_add(grants.len())
+                    .ok_or_else(invalid)?;
                 // for_each_mana_action emits Tablet's unrestricted tap first
                 // when it fits. The restricted tap always has an explicit color.
                 #[cfg(feature = "popular-202612-fixtures")]
@@ -3173,9 +3310,6 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                if choices.is_empty() {
-                    return Err(invalid());
-                }
                 let single_choice = choices.len() == 1;
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
@@ -3288,6 +3422,24 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                             cursor += 1;
                         }
                     }
+                }
+                for &color in
+                    crate::engine::available_land_type_mana_choices_v1(*player, *object, state)
+                        .as_slice()
+                {
+                    let candidate = &candidates[cursor];
+                    if !matches!(
+                        (&candidate.semantic, &candidate.policy_action),
+                        (
+                            ActionSemanticV1::ActivateLandTypeManaV1 { actor, source, mana_choice },
+                            PolicyActionV5::Surface(SurfaceAction::Action(Action::ActivateLandTypeManaV1(action, choice)))
+                        ) if actor_matches(*actor, *player)
+                            && flat_ref_matches_object_v1(source, *object)
+                            && action == object && *mana_choice == color && *choice == color
+                    ) {
+                        return Err(invalid());
+                    }
+                    cursor += 1;
                 }
             }
             for object in land_drops {
@@ -4178,6 +4330,7 @@ fn flat_validate_semantic_policy_pair_v1(
             | ActionSemanticV1::ChooseDivineTargetV44 { .. }
             | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
             | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+            | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
             | ActionSemanticV1::FinishDivineTargetsV44 { .. }
             | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
             | ActionSemanticV1::ChooseTextColorWordV1 { .. },
@@ -4279,6 +4432,46 @@ fn flat_validate_semantic_policy_pair_v1(
                 && ObjectId(blocker.arena_id) == *actual_blocker
                 && include == actual_include
         }
+        // XMage combat: see `core_policy_action_candidates_v5`.
+        (
+            ActionSemanticV1::ChooseAttackerInclusion {
+                actor,
+                attacker,
+                include,
+            },
+            PolicyActionV5::ChooseAttackerTarget {
+                actor: actual_actor,
+                attacker: actual_attacker,
+                defender,
+            },
+        ) => {
+            flat_player_id_v1(*actor) == *actual_actor
+                && ObjectId(attacker.arena_id) == *actual_attacker
+                && match defender {
+                    None => !include,
+                    Some(target) => *include && *target == Target::Player(actual_actor.opponent()),
+                }
+        }
+        // An attack on a planeswalker (the attack-target semantic) is refused
+        // above, as the engine's own attack-target decision is.
+        (
+            ActionSemanticV1::ChooseBlockerInclusion {
+                actor,
+                attacker,
+                blocker,
+                include,
+            },
+            PolicyActionV5::ChooseBlockerTarget {
+                actor: actual_actor,
+                blocker: actual_blocker,
+                attacker: actual_attacker,
+            },
+        ) => {
+            flat_player_id_v1(*actor) == *actual_actor
+                && ObjectId(blocker.arena_id) == *actual_blocker
+                && *include == actual_attacker.is_some()
+                && ObjectId(attacker.arena_id) == actual_attacker.unwrap_or(*actual_blocker)
+        }
         (
             ActionSemanticV1::OrderTriggers { order, .. },
             PolicyActionV5::Surface(SurfaceAction::Action(Action::OrderTriggers(actual))),
@@ -4361,6 +4554,20 @@ fn flat_validate_semantic_policy_pair_for_contract_v1(
         }
     }
     if session.is_cube_v1() {
+        if let ActionSemanticV1::ActivateLandTypeManaV1 {
+            source,
+            mana_choice,
+            ..
+        } = &candidate.semantic
+        {
+            return match &candidate.policy_action {
+                PolicyActionV5::Surface(SurfaceAction::Action(Action::ActivateLandTypeManaV1(
+                    id,
+                    color,
+                ))) if flat_ref_matches_object_v1(source, *id) && color == mana_choice => Ok(()),
+                _ => Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
+            };
+        }
         if let ActionSemanticV1::ChooseAttackTarget { target, .. } = &candidate.semantic {
             return match &candidate.policy_action {
                 PolicyActionV5::Surface(SurfaceAction::Action(Action::ChooseAttackTarget(
@@ -4809,14 +5016,18 @@ fn flat_scan_menu_v2(
     origin: &PolicyDecisionV5,
     mut candidates: Vec<CorePolicyActionCandidateV1>,
 ) -> Result<Vec<CorePolicyActionCandidateV1>, String> {
-    if matches!(origin, PolicyDecisionV5::Surface(_)) {
+    // An XMage combat decision offers only its feasible options already.
+    if !matches!(
+        origin,
+        PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::BlockerInclusion { .. }
+    ) {
         return Ok(candidates);
     }
     let feasible = surface.feasible_scan_answers(state, origin)?;
     candidates.retain(|candidate| match candidate.policy_action {
         PolicyActionV5::ChooseAttackerInclusion { include, .. }
         | PolicyActionV5::ChooseBlockerInclusion { include, .. } => feasible[usize::from(include)],
-        PolicyActionV5::Surface(_) => true,
+        _ => true,
     });
     Ok(candidates)
 }
@@ -6325,6 +6536,10 @@ impl FastActorSessionV1 {
         surface
             .set_action_window_seats_v1(template.surface.harness_surface().action_window_seats_v1())
             .expect("a fresh session surface accepts any priority-window rules");
+        // The combat decision style is session configuration too.
+        surface
+            .set_combat_decisions_by_player_v1(template.surface.combat_decisions_by_player_v1())
+            .expect("a fresh session surface has no combat scan");
         // The decision marks (lead ruling 7 (a)) carry over when the state
         // continues the template's committed stream (a fixture's edited
         // restart); otherwise they start empty.
@@ -8693,11 +8908,13 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::V2,
+            |_| Ok(()),
         )
+        .map(|(session, ())| session)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn reset_explicit_decks_v2_with_contract_v1(
+    fn reset_explicit_decks_v2_with_contract_v1<T>(
         episode_id: u64,
         pair_environment_seed: u64,
         max_physical_decisions: u64,
@@ -8708,13 +8925,17 @@ impl FastActorSessionV1 {
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
-    ) -> Result<Self, RlSessionError> {
+        record: impl FnOnce(&crate::state::GameState) -> Result<T, RlSessionError>,
+    ) -> Result<(Self, T), RlSessionError> {
         let (deck_hashes, state) = build_session_deck_pair_state_from_explicit_decks(
             &mainboards,
             pair_environment_seed,
             starting_player,
             deck_format,
         )?;
+        // The first policy advance can change the hand or library. Observe
+        // the actual deal once here. Ordinary and Cube callers request ().
+        let receipt = record(&state)?;
         let mut surface = PolicySurfaceV5::new_for_session();
         surface
             .set_action_window_seats_v1(windows)
@@ -8745,7 +8966,7 @@ impl FastActorSessionV1 {
             terminal: None,
         };
         session.advance_to_decision_or_terminal();
-        Ok(session)
+        Ok((session, receipt))
     }
 
     /// Tests: each seat's priority-window rule on this session's surface.
@@ -9402,6 +9623,23 @@ impl FastActorSessionV1 {
         &self.state
     }
 
+    /// The current decision as MageZero's XMage graph (`xmage_graph_v1`):
+    /// its candidates follow the legal actions' order. None at a terminal.
+    pub(crate) fn xmage_graph_v1(
+        &self,
+        debug_names: bool,
+    ) -> Option<crate::xmage_graph_v1::XmageGraphV1> {
+        let current = self.current.as_ref()?;
+        crate::xmage_graph_v1::encode_decision_v1(
+            &self.state,
+            &self.surface,
+            current.actor,
+            &current.origin_decision,
+            &current.candidates,
+            debug_names,
+        )
+    }
+
     pub(crate) fn enable_spellbench_neutral_choices(&mut self) {
         assert_eq!(
             self.policy_step_count, 0,
@@ -9531,6 +9769,24 @@ impl FastActorSessionV1 {
         cards.sort_unstable();
         cards.dedup();
         cards
+    }
+
+    /// Per player (by `PlayerId` index): each declaration is asked in the
+    /// style of the player answering it (`set_combat_decisions_by_player_v1`
+    /// on the surface).
+    pub(crate) fn set_combat_decisions_by_player_v1(
+        &mut self,
+        modes: [crate::policy_surface_v5::CombatDecisionsV1; 2],
+    ) -> Result<(), String> {
+        if self.policy_step_count != 0 {
+            return Err("paper combat decisions must be set at reset".into());
+        }
+        self.surface.set_combat_decisions_by_player_v1(modes)?;
+        let enabled = modes.contains(&crate::policy_surface_v5::CombatDecisionsV1::Xmage);
+        for p in &mut self.state.players {
+            p.turn_tallies_v1.enabled = enabled;
+        }
+        Ok(())
     }
 
     /// Audit-only copy of the current canonical semantic action order.
@@ -10400,14 +10656,14 @@ impl FastActorSessionV1 {
         selected_index: u32,
         apply_path: FastActorApplyPathV1,
     ) -> Result<FastActorResponseV1, RlSessionError> {
+        self.validate_step_contract_v1()?;
+        self.apply_prechecked_step_v1(episode_id, expected_step, selected_index, apply_path)
+    }
+
+    fn validate_step_contract_v1(&self) -> Result<(), RlSessionError> {
         // Rules-only sessions have no consumer contract to re-check.
         if self.flat_action_contract_mode == FlatActionContractModeV1::RulesOnlyV1 {
-            return self.apply_prechecked_step_v1(
-                episode_id,
-                expected_step,
-                selected_index,
-                apply_path,
-            );
+            return Ok(());
         }
         if !matches!(
             self.flat_action_contract_mode,
@@ -10776,7 +11032,7 @@ impl FastActorSessionV1 {
                 "extra turns require V23 owning transport",
             ));
         }
-        self.apply_prechecked_step_v1(episode_id, expected_step, selected_index, apply_path)
+        Ok(())
     }
 
     /// The binding checks, apply and advance of a step whose contract checks
@@ -10789,6 +11045,20 @@ impl FastActorSessionV1 {
         selected_index: u32,
         apply_path: FastActorApplyPathV1,
     ) -> Result<FastActorResponseV1, RlSessionError> {
+        self.apply_prechecked_action_v1(episode_id, expected_step, selected_index, apply_path)?;
+        self.advance_to_decision_or_terminal();
+        Ok(self.current_response())
+    }
+
+    // Apply only the issued candidate. The Pauper hand-payment driver
+    // needs the staged cast before advancing can pay its cost.
+    fn apply_prechecked_action_v1(
+        &mut self,
+        episode_id: u64,
+        expected_step: u64,
+        selected_index: u32,
+        apply_path: FastActorApplyPathV1,
+    ) -> Result<(), RlSessionError> {
         if episode_id != self.episode_id {
             return Err(session_error(
                 RlSessionErrorCode::EpisodeIdMismatch,
@@ -10916,8 +11186,7 @@ impl FastActorSessionV1 {
         self.environment_revision = next_environment_revision;
         self.policy_step_count = next_policy_step_count;
         self.physical_decision_count = next_physical_decision_count;
-        self.advance_to_decision_or_terminal();
-        Ok(self.current_response())
+        Ok(())
     }
 
     fn advance_to_decision_or_terminal(&mut self) {
@@ -12272,10 +12541,11 @@ impl FastActorSessionV1 {
         }
         let decision_kind = match &surfaced {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } => {
-                FastActorDecisionKindV1::AttackerInclusion
+            PolicyDecisionV5::AttackerInclusion { .. }
+            | PolicyDecisionV5::AttackerTarget { .. } => FastActorDecisionKindV1::AttackerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
+                FastActorDecisionKindV1::BlockerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let mut current = FastActorCurrentDecisionV1 {
             actor,
@@ -17889,10 +18159,11 @@ mod tests {
         let (substep_index, substep_count) = origin_decision.substep();
         let decision_kind = match &origin_decision {
             PolicyDecisionV5::Surface(_) => FastActorDecisionKindV1::Surface,
-            PolicyDecisionV5::AttackerInclusion { .. } => {
-                FastActorDecisionKindV1::AttackerInclusion
+            PolicyDecisionV5::AttackerInclusion { .. }
+            | PolicyDecisionV5::AttackerTarget { .. } => FastActorDecisionKindV1::AttackerInclusion,
+            PolicyDecisionV5::BlockerInclusion { .. } | PolicyDecisionV5::BlockerTarget { .. } => {
+                FastActorDecisionKindV1::BlockerInclusion
             }
-            PolicyDecisionV5::BlockerInclusion { .. } => FastActorDecisionKindV1::BlockerInclusion,
         };
         let candidates = core_policy_action_candidates_v5(&origin_decision, &session.state)
             .expect("flat origin fixture must produce canonical candidates");

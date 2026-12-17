@@ -74,19 +74,29 @@ for index, iteration in enumerate(config["iterations"]):
     if exit_at is not None and int(exit_at) == index:
         sys.exit(3)
     attempt = directory / "attempt-000000"
-    trajectory = publish(attempt / "collect" / "trajectory-000000.json",
-                         {"seed": iteration["seed"], "decisions": [state % 7, iteration["seed"]]})
+    trajectories = [
+        publish(attempt / "collect" / f"trajectory-{game:06d}.json",
+                {"seed": iteration["seed"], "game": game, "decisions": [state % 7, iteration["seed"]]})
+        for game in range(2 + index)
+    ]
     collection = publish(attempt / "collect" / "collection.json",
-                         {"trajectories": [trajectory], "collection_elapsed_seconds": random.random(),
+                         {"schema": "mtg-kernel-expanded-deck-collection/v1", "complete": True,
+                          "trajectories": trajectories, "collection_elapsed_seconds": random.random(),
                           "collection_initialization_seconds": random.random()})
     state, step = (state * 31 + iteration["seed"] + shift) % 1000003, step + 1
     checkpoint = publish(attempt / "update" / "checkpoint.json",
                          {"state": state, "adam_step": step, "moments": [state, state + 1]})
+    identity = {"adam_step": step, "state": state,
+                "state_sha256": hashlib.sha256(str(state).encode()).hexdigest(),
+                "checkpoint_sha256": checkpoint["sha256"]}
     update = publish(attempt / "update" / "update.json",
-                     {"checkpoint": checkpoint, "learner_update_seconds": random.random(),
+                     {"schema": "mtg-kernel-expanded-deck-update/v1", "complete": True,
+                      "trajectories": trajectories, "adam_step": step,
+                      "after_state_sha256": identity["state_sha256"],
+                      "physical_decisions": 2 * len(trajectories), "policy_substeps": 7 + 4 * index,
+                      "checkpoint": checkpoint, "learner_update_seconds": random.random(),
                       "checkpoint_io_seconds": random.random(),
                       "update_preparation": {"preparation_elapsed_seconds": random.random()}})
-    identity = {"adam_step": step, "state": state, "state_sha256": checkpoint["sha256"]}
     receipt = {"iteration": index, "collection": collection, "update": update,
                "output_identity": identity}
     if engine is not None:
@@ -101,7 +111,8 @@ for index, iteration in enumerate(config["iterations"]):
                                      "loaded_source": {"total": {"cache_lookups": lookups,
                                                                  "scoped_nanos": random.randrange(1, 10**6)}}})
                          + "\n")
-    print(json.dumps({"completed_iteration": index, "adam_step": step, "scheduler_timing": {
+    print(json.dumps({"completed_iteration": index, "adam_step": step,
+                      "checkpoint": checkpoint, "scheduler_timing": {
         "iteration_wall_seconds": 0.01, "collection_execution_seconds": 0.004,
         "update_execution_seconds": 0.005, "collection_validation_seconds": 0.0005,
         "update_validation_seconds": 0.0005}}), flush=True)
@@ -113,6 +124,7 @@ if engine is not None:
     result["engine"] = engine
 if finished:
     publish(root / "completion.json", result)
+result.update(globals().get("stdout_only", {}))
 print(json.dumps(result))
 '''
 
@@ -136,6 +148,16 @@ manifest = {"schema": "mtg-kernel-native-fixture/v1", "root": str(root.resolve()
 (root / "fixture.json").write_text(json.dumps(manifest, indent=2))
 print("NATIVE_FIXTURE_V1 " + json.dumps(manifest))
 '''
+
+
+def fake_process(command, env, stdout, report):
+    extra = {} if report is None else {"fixture_flat_v4": report}
+    with (patch.object(sys, "argv", command), patch.dict(os.environ, env, clear=True),
+          stdout.open("w", encoding="utf-8") as output, redirect_stdout(output)):
+        exec(FAKE_BINARY, {"__name__": "__main__", "stdout_only": extra})
+    return {"timed_out": False, "exit_code": 0,
+            "wall_seconds": 100 if "--max-new-iterations" in command else 2,
+            "max_rss_mib": 1.0, "user_seconds": 0.01, "sys_seconds": 0.01}
 
 
 def executable(directory: Path, name: str, source: str) -> Path:
@@ -196,28 +218,76 @@ class FixtureValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(bench.BenchError, "manifest and config must write"):
             bench.validate_fixture(self.fixture, self.root)
 
-    def test_report_off_and_durable_result_check_use_the_actual_sample(self):
-        seen_environment = []
+    def fake_sample(self, kind="timed", *, mode=None, witnesses=(), ok=True):
+        reports = iter(witnesses)
 
         def run_fake(command, env, stdout, stderr, timeout):
-            seen_environment.append(env)
-            with (patch.object(sys, "argv", command), patch.dict(os.environ, env, clear=True),
-                  stdout.open("w", encoding="utf-8") as output, redirect_stdout(output)):
-                exec(FAKE_BINARY, {"__name__": "__main__"})
-            return {"timed_out": False, "exit_code": 0, "wall_seconds": 0.1,
-                    "max_rss_mib": 1.0, "user_seconds": 0.01, "sys_seconds": 0.01}
+            return fake_process(command, env, stdout, next(reports, None))
 
-        out = self.root.parent / "samples"
-        entry = {"ordinal": 0, "kind": "timed", "position": "A1", "case": "fresh"}
-        arm = {"name": "baseline", "binary": "fake", "sha256": "test", "env": {}}
-        with (patch.object(bench, "run_process", side_effect=run_fake),
+        out = Path(tempfile.mkdtemp(dir=self.root.parent))
+        letter, name = ("B", "candidate") if mode == "json" else ("A", "baseline")
+        entry = {"ordinal": 0, "kind": kind, "position": letter + "1", "case": "fresh",
+                 "arm_letter": letter}
+        arm = {"letter": letter, "name": name, "binary": "fake", "sha256": "test", "env": {}}
+        if mode is not None:
+            arm["fixture_flat_v4"] = mode
+        with (patch.object(bench, "run_process", side_effect=run_fake) as process,
               patch.dict(os.environ, {bench.DIAGNOSTICS_ENV: "inherited.jsonl"})):
             sample = bench.run_sample(entry, arm, self.case, out, {}, None, cache_diagnostics=False)
-        self.assertTrue(sample["ok"], sample.get("error"))
+        self.assertIs(sample["ok"], ok, sample.get("error"))
+        self.assertNotIn(bench.DIAGNOSTICS_ENV, process.call_args.args[1])
+        if ok:
+            command = ["fake", self.case["config"]["path"]]
+            flags = ["--fixture-flat-v4", mode] if mode else []
+            commands = [call.args[0] for call in process.call_args_list]
+            if kind == "cold_resume":
+                limit = ["--max-new-iterations", "1"]
+                self.assertIn(commands.pop(0), (command + flags + limit, command + limit + flags))
+            self.assertEqual(commands, [command + flags])
+            if mode is None:
+                self.assertNotIn("fixture_flat_v4", sample)
+            else:
+                self.assertEqual(sample["fixture_flat_v4"], witnesses)
+                self.assertTrue(sample["metrics"])
+        else:
+            self.assertTrue(sample["error"])
+            self.assertFalse(sample.get("metrics"))
+        return sample, out / sample["run_directory"]
+
+    def test_flat_v4_reports_each_process_in_order(self):
+        for mode in ("direct", "json"):
+            with self.subTest(mode=mode):
+                reports = [{"schema": "mtg-kernel-fixture-flat-v4/v1", "mode": mode,
+                            "recorded": n, "scored": n, "round_trips": n if mode == "json" else 0}
+                           for n in (4, 6)]
+                self.fake_sample(mode=mode, witnesses=reports[:1])
+                self.fake_sample("cold_resume", mode=mode, witnesses=reports)
+
+    def test_flat_v4_rejects_missing_or_inconsistent_process_evidence(self):
+        good = {"schema": "mtg-kernel-fixture-flat-v4/v1", "mode": "json",
+                "recorded": 1, "scored": 1, "round_trips": 1}
+        direct = dict(good, mode="direct", round_trips=0)
+        for bad in (None, direct, dict(good, schema="unknown"),
+                    dict(good, recorded=0, scored=0, round_trips=0),
+                    dict(good, recorded=True), dict(good, scored=1.0),
+                    dict(good, round_trips=True), dict(good, recorded=2, round_trips=2),
+                    dict(good, recorded=2, scored=2),
+                    dict(good, scored=2), dict(good, round_trips=0),
+                    dict(good, round_trips=2), {k: v for k, v in good.items() if k != "scored"}):
+            with self.subTest(bad=bad):
+                self.fake_sample(mode="json", witnesses=[bad], ok=False)
+        for bad in (good, dict(direct, round_trips=1), dict(direct, round_trips=False)):
+            with self.subTest(direct=bad):
+                self.fake_sample(mode="direct", witnesses=[bad], ok=False)
+        for reports in ([None, good], [good, None], [dict(good, round_trips=0), good],
+                        [good, dict(good, scored=0)]):
+            with self.subTest(reports=reports):
+                self.fake_sample("cold_resume", mode="json", witnesses=reports, ok=False)
+
+    def test_report_off_and_durable_result_check_use_the_actual_sample(self):
+        sample, tree = self.fake_sample()
         self.assertFalse(sample["cache_diagnostics"])
-        self.assertNotIn(bench.DIAGNOSTICS_ENV, seen_environment[0])
         self.assertIsNone(sample["diagnostics"])
-        tree = out / sample["run_directory"]
         result = bench.read_json(tree / "completion.json")
         prefix = self.case["output_directory"]
         with self.assertRaisesRegex(bench.BenchError, "planned iterations"):
@@ -228,6 +298,115 @@ class FixtureValidationTest(unittest.TestCase):
         boundary.write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(bench.BenchError, "durable completion does not match"):
             bench.require_completed_sample(result, sample["boundaries"], tree, prefix, 2)
+
+    def test_rates_require_each_count_in_the_timed_interval(self):
+        sample, _ = self.fake_sample()
+        expected = {"games_per_second": 2.5, "learner_physical_decisions_per_second": 5,
+                    "learner_policy_substeps_per_second": 9}
+        self.assertEqual(bench.work_rates(sample), expected)
+        first = sample["iteration_receipts"][0]
+        for field, rate in bench.WORK_RATES.items():
+            other = {key: value for key, value in expected.items() if key != rate}
+            with patch.dict(first):
+                del first[field]
+                self.assertEqual(bench.work_rates(sample), other)
+                for bad in (None, 0, -1, True, 1.0, "7", [], {}, 2**64):
+                    with self.subTest(field=field, bad=bad):
+                        first[field] = bad
+                        self.assertEqual(bench.work_rates(sample), other)
+        first["policy_substeps"] = 1  # Fewer than the four physical decisions.
+        self.assertEqual(bench.work_rates(sample), {"games_per_second": 2.5})
+
+    def test_cold_resume_requires_exactly_the_new_stdout_suffix(self):
+        sample, _ = self.fake_sample("cold_resume")
+        rows, lines = sample["iteration_receipts"], sample["iterations_stdout"]
+        rows[0].pop("games")  # The first process's work and 100 s are both out of scope.
+        self.assertEqual(bench.work_rates(sample), {
+            "games_per_second": 1.5, "learner_physical_decisions_per_second": 3,
+            "learner_policy_substeps_per_second": 5.5})
+        for changed in ({"completed_iteration": 0}, {"completed_iteration": True},
+                        {"adam_step": 1}, {"checkpoint": rows[0]["checkpoint"]}):
+            with self.subTest(changed=changed), patch.dict(lines[0], changed):
+                self.assertEqual(bench.work_rates(sample), {})
+        for changed in ({"iterations_stdout": []}, {"iterations_stdout": lines * 2},
+                        {"iteration_receipts": rows[:1]}, {"iteration_receipts": rows[::-1]},
+                        {"iteration_receipts": [rows[1], rows[1]]}, {"first_process_completed": True},
+                        {"newly_completed_iterations": 2}, {"durable_completed_iterations": 1},
+                        {"process": sample["processes"][0]}, {"complete": False}, {"ok": False}):
+            with self.subTest(field=next(iter(changed))):
+                self.assertEqual(bench.work_rates({**sample, **changed}), {})
+        for wall in (0, -1, True, float("inf"), float("nan")):
+            with self.subTest(wall=wall), patch.dict(sample["process"], wall_seconds=wall):
+                self.assertEqual(bench.work_rates(sample), {})
+
+    def test_cold_phase_totals_use_only_the_verified_suffix_even_after_pruning(self):
+        longer = self.root / "three"
+        make_fixture(longer, iterations=3)
+        self.case = bench.read_json(longer / "fixture.json")["cases"][0]
+        sample, tree = self.fake_sample("cold_resume")
+        fields = ("collection_elapsed_seconds", "update_elapsed_seconds",
+                  "update_preparation.preparation_elapsed_seconds")
+        rows = sample["iteration_receipts"]
+        for row, seconds in zip(rows, (100.0, 0.25, 0.5), strict=True):
+            row.update(dict.fromkeys(fields, seconds))
+        metrics = bench.sample_metrics(sample)
+        for field in fields:
+            self.assertEqual(metrics["receipts." + field], 0.75)
+        self.assertEqual(metrics["wall_seconds"], 2)
+        self.assertEqual(metrics["scheduler.iteration_wall_seconds"], 0.02)
+
+        # Emulate stored full-tree totals. A v1 row without a checkpoint
+        # cannot establish the suffix, even if its timings look plausible.
+        sample["metrics"].update({"receipts." + field: 100.75 for field in fields})
+        path = self.root / "samples.jsonl"
+        bench.append_jsonl(path, sample)
+        rows[2]["update_elapsed_seconds"] = None
+        bench.append_jsonl(path, sample)
+        rows[1].pop("checkpoint")
+        bench.append_jsonl(path, sample)
+        before = path.read_bytes()
+        shutil.rmtree(tree)
+        valid, partial, legacy = [s["metrics"] for s in bench.read_samples(self.root)]
+        self.assertEqual(path.read_bytes(), before)
+        for field in fields:
+            self.assertEqual(valid["receipts." + field], 0.75)
+        self.assertNotIn("receipts.update_elapsed_seconds", partial)
+        self.assertEqual(partial["receipts.collection_elapsed_seconds"], 0.75)
+        self.assertFalse(any(k.startswith("receipts.") for k in legacy))
+        self.assertEqual(legacy["wall_seconds"], 2)
+
+    def test_unpinned_or_crossed_receipts_supply_no_work(self):
+        sample, tree = self.fake_sample()
+        prefix = self.case["output_directory"]
+        complete = tree / "iterations/000000/complete.json"
+        receipt = bench.read_json(complete)
+        update = tree / bench.map_pin(receipt["update"]["path"], prefix)
+        original = bench.read_json(update)
+
+        def rates():
+            return bench.work_rates({**sample, "iteration_receipts": bench.iteration_receipts(tree, prefix)})
+
+        bench.write_json(update, {**original, "policy_substeps": 99})
+        self.assertEqual(rates(), {})  # Correct JSON, wrong digest.
+        for change in ({"complete": False}, {"after_state_sha256": "0" * 64},
+                       {"trajectories": original["trajectories"][::-1]}):
+            with self.subTest(field=next(iter(change))):
+                bench.write_json(update, {**original, **change})
+                receipt["update"]["sha256"] = bench.sha256_file(update)
+                bench.write_json(complete, receipt)
+                self.assertEqual(rates(), {})
+
+        collection = tree / bench.map_pin(receipt["collection"]["path"], prefix)
+        collected = bench.read_json(collection)
+        pin = original["trajectories"][0]
+        for bad in (None, [], [pin, pin], [dict(pin, sha256="broken")]):
+            with self.subTest(trajectories=bad):
+                bench.write_json(collection, {**collected, "trajectories": bad})
+                bench.write_json(update, {**original, "trajectories": bad})
+                receipt["collection"]["sha256"] = bench.sha256_file(collection)
+                receipt["update"]["sha256"] = bench.sha256_file(update)
+                bench.write_json(complete, receipt)
+                self.assertEqual(rates(), {})
 
     def test_pool_cases_bind_the_member_bytes_and_each_draw(self):
         def publish(path, data):
@@ -521,9 +700,28 @@ class DriverTest(unittest.TestCase):
         self.assertTrue(all(s["diagnostics"]["lines"] == 2 for s in timed))
         self.assertAlmostEqual(timed[0]["metrics"]["scheduler.iteration_wall_seconds"], 0.02)
         self.assertIn("receipts.checkpoint_io_seconds", timed[0]["metrics"])
+        rates = ("games_per_second", "learner_physical_decisions_per_second",
+                 "learner_policy_substeps_per_second")
+        for sample in samples:
+            # The first process of a cold resume already completed iteration 0.
+            counts = (3, 6, 11) if sample["kind"] == "cold_resume" else (5, 10, 18)
+            start = 1 if sample["kind"] == "cold_resume" else 0
+            self.assertEqual(sample["metrics"]["receipts.checkpoint_io_seconds"], sum(
+                r["checkpoint_io_seconds"] for r in sample["iteration_receipts"][start:]))
+            wall = sample["processes"][-1]["wall_seconds"]
+            for name, count in zip(rates, counts):
+                self.assertAlmostEqual(sample["metrics"][name] * wall, count, msg=name)
         comparison = json.loads((self.out / "comparison.json").read_text())
         self.assertTrue(comparison["ok"])
         self.assertEqual(comparison["compared_by"]["sha256"], bench.sha256_file(Path(bench.__file__)))
+        for case, result in comparison["cases"].items():
+            for name in rates:
+                metric = result["metrics"][name]
+                self.assertIs(metric["lower_is_better"], False)
+                for letter, arm in (("A", "baseline"), ("B", "candidate")):
+                    expected = [s["metrics"][name] for s in timed
+                                if s["case"] == case and s["arm_letter"] == letter]
+                    self.assertEqual(metric[arm]["samples"], expected)
         fresh = comparison["cases"]["fresh"]
         self.assertEqual(fresh["timed_samples"], {"main": 2, "branch": 2})
         self.assertIn(fresh["metrics"]["wall_seconds"]["verdict"],
@@ -556,6 +754,10 @@ class DriverTest(unittest.TestCase):
                                          "--write", str(receipt)]), 0)
         smoke = json.loads(receipt.read_text())["runs"]["smoke"]
         self.assertEqual(len(smoke["samples"]), len(samples))
+        for sample, values in zip(samples, smoke["samples"]):
+            compact = dict(zip(smoke["sample_columns"], values))
+            for name in (*rates, "receipts.checkpoint_io_seconds"):
+                self.assertEqual(compact[name], bench.compact(sample["metrics"][name]))
         row = dict(zip(smoke["sample_columns"], smoke["samples"][2]))
         self.assertEqual((row["kind"], row["position"]), ("timed", "A1"))
         self.assertEqual(row["parity"], "equal_up_to_accounted_fields")
@@ -621,6 +823,7 @@ class DriverTest(unittest.TestCase):
         for sample in branch:
             parity = sample["parity"]
             self.assertEqual(parity["status"], "mismatch")
+            self.assertTrue(set(bench.WORK_RATES.values()).isdisjoint(sample["metrics"]))
             self.assertFalse(parity["boundaries_equal"])
             mismatched = {f["file"] for f in parity["mismatched_files"]}
             checkpoint = "iterations/000000/attempt-000000/update/checkpoint.json"
@@ -640,6 +843,7 @@ class DriverTest(unittest.TestCase):
         failed = [s for s in self.samples() if not s["ok"]]
         self.assertEqual([s["arm"] for s in failed], ["branch", "branch"])
         self.assertEqual(failed[0]["error"], "exit code 3")
+        self.assertEqual(failed[0]["metrics"], {})
         self.assertEqual(failed[0]["durable_completed_iterations"], 1, "the published prefix is kept")
         comparison = json.loads((self.out / "comparison.json").read_text())
         self.assertEqual(len(comparison["cases"]["fresh"]["failures"]), 2)
@@ -655,6 +859,82 @@ class DriverTest(unittest.TestCase):
         self.assertTrue(all(s.get("run_pruned") for s in samples[1:]))
         self.assertTrue(all(s["parity"]["status"] == "equal_up_to_accounted_fields"
                             for s in samples[1:]))
+
+        # Emulate an older v1 sample with timings alone, plus a pruned sample
+        # with a stale derived metric. Neither may borrow the reference tree.
+        for row in samples[0]["iteration_receipts"]:
+            for field in (*bench.WORK_RATES, "checkpoint"):
+                row.pop(field)
+        for name in bench.WORK_RATES.values():
+            samples[0]["metrics"].pop(name)
+        expected = samples[1]["metrics"]["games_per_second"]
+        samples[1]["metrics"]["games_per_second"] = 1e9
+        path = self.out / "samples.jsonl"
+        path.write_text("".join(json.dumps(s) + "\n" for s in samples), encoding="utf-8")
+        manifest = bench.read_json(self.out / "bench.json")
+        manifest["outputs"]["samples.jsonl"] = digest = bench.sha256_file(path)
+        bench.write_json(self.out / "bench.json", manifest)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(bench.main(["compare", "--out", str(self.out)]), 0)
+        self.assertEqual(bench.sha256_file(path), digest)
+        comparison = bench.read_json(self.out / "comparison.json")["cases"]["fresh"]
+        self.assertEqual(comparison["metrics"]["games_per_second"]["baseline"]["n"], 1)
+        self.assertEqual(comparison["metrics"]["wall_seconds"]["baseline"]["n"], 2)
+        result = bench.receipt_run(self.out)
+        col = result["sample_columns"].index("games_per_second")
+        self.assertIsNone(result["samples"][0][col])
+        self.assertEqual(result["samples"][1][col], bench.compact(expected))
+
+    def test_flat_v4_plan_requires_one_binary_and_shared_environment(self):
+        other = self.temp / ("other" + self.binary.suffix)
+        shutil.copy2(self.binary, other)
+        alias = self.fixture / ".." / self.binary.name
+        args = ["run", "--fixture", str(self.fixture), "--out", str(self.out),
+                "--flat-v4-json", "--plan-only", "--env", "COMMON=1",
+                "--baseline", f"main={self.binary}", "--candidate"]
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            self.assertEqual(bench.main([*args, f"branch={alias}"]), 0)
+            for invalid in ([f"branch={other}"], [f"main={alias}"],
+                            [f"branch={alias}", "--arm-env", "main:EXTRA=1"],
+                            [f"branch={alias}", "--arm-env", "branch:EXTRA=1"]):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(bench.main([*args, *invalid]), 2)
+
+    def test_flat_v4_driver_keeps_witnesses_and_refuses_arm_drift(self):
+        def execute(command, env, stdout, stderr, timeout):
+            mode = command[command.index("--fixture-flat-v4") + 1]
+            if "--max-new-iterations" in command:
+                n = 12
+            elif (stdout.parent / "stdout-first.jsonl").exists():
+                n = 18
+            else:
+                n = 30
+            if mode == "json" and drift == "count":
+                n += 1
+            if mode == "json" and drift == "provenance":
+                env = dict(env, FAKE_GIT_COMMIT="different")
+            return fake_process(command, env, stdout, {
+                "schema": "mtg-kernel-fixture-flat-v4/v1", "mode": mode,
+                "recorded": n, "scored": n, "round_trips": n if mode == "json" else 0})
+
+        for drift in ("none", "count", "provenance"):
+            out = self.out / drift
+            with (self.subTest(drift=drift), patch.object(bench, "run_process", side_effect=execute),
+                  redirect_stdout(StringIO())):
+                code = bench.main(["run", "--fixture", str(self.fixture), "--out", str(out),
+                                   "--baseline", f"a={self.binary}", "--candidate", f"b={self.binary}",
+                                   "--cases", "fresh", "--warmup-runs", "0", "--cold-resume",
+                                   "--keep-runs", "reference", "--flat-v4-json"])
+                self.assertEqual(code, 0 if drift == "none" else 1)
+                self.assertEqual(bench.main(["compare", "--out", str(out)]), code)
+                receipt = bench.receipt_run(out)
+                self.assertEqual(receipt["ok"], drift == "none")
+                col = receipt["sample_columns"].index("fixture_flat_v4")
+                witnesses = [row[col] for row in receipt["samples"]]
+                self.assertEqual([row[0]["mode"] for row in witnesses],
+                                 ["direct", "json", "json", "direct", "direct", "json"])
+                if drift == "none":
+                    self.assertEqual([w["round_trips"] for w in witnesses[-1]], [12, 18])
 
     def test_the_driver_refuses_unsafe_or_ambiguous_requests(self):
         self.out.mkdir()

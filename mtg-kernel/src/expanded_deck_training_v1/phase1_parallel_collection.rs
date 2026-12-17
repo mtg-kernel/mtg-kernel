@@ -18,6 +18,14 @@ pub(crate) fn validate_collection_workers_v1(workers: usize) -> Result<(), Strin
     )
 }
 
+impl ExpandedEpisodeV1 {
+    /// Use the collector's admission and ordinary session construction for
+    /// the native priority control, before the first advance in either opening.
+    pub(crate) fn validated_priority_session_v1(&self) -> Result<FastActorSessionV1, String> {
+        episode_session_v1(self, &self.configurations()?)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct WorkerTimingV1 {
     worker: usize,
