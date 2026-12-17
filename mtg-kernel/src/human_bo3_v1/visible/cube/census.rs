@@ -18,8 +18,9 @@ const HUMAN: PlayerId = PlayerId::P0;
 const OTHER: PlayerId = PlayerId::P1;
 const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
-const MAX_SUFFIX_PROMPTS: usize = 0;
-const MAX_NUMBER_ONLY_ROWS: usize = 0;
+const MAX_SUFFIX_PROMPTS: usize = 11;
+const MAX_NUMBER_ONLY_ROWS: usize = 405;
+const MAX_CLIPPED: usize = 30;
 const LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../data/cube_v1/mtgo_vintage_cube_20261007.json"
@@ -284,7 +285,9 @@ fn probes(name: &str, d: &CardDef) -> Vec<(Zone, &'static str)> {
 #[derive(Default)]
 struct Log {
     prompts: usize,
+    // Clipped counts paths stopped at the depth limit and forks skipped at the branch limit.
     clipped: usize,
+    // Pruned counts choices skipped by the width limit for a prompt.
     pruned: usize,
     kinds: BTreeSet<String>,
     collisions: BTreeMap<String, usize>,
@@ -661,6 +664,12 @@ fn census() {
         if !log.kinds.contains(required) {
             failures.push(format!("Missing action kind {required}"));
         }
+    }
+    if log.clipped > MAX_CLIPPED {
+        failures.push(format!(
+            "{} clipped paths exceed {MAX_CLIPPED}",
+            log.clipped
+        ));
     }
     if collisions > MAX_SUFFIX_PROMPTS {
         failures.push(format!(

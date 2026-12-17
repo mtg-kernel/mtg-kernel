@@ -459,10 +459,15 @@ fn granted_swamp_tap_keeps_the_paid_tap_distinct() {
                 && label.ends_with("for {B} with its land type ability")
                 && !label.contains("pay 1 life")
         });
-        assert!(prompt.actions.iter().any(|a| {
-            a.label.starts_with("Tap Mana Confluence [")
-                && a.label.ends_with("pay 1 life: add 1 {B}")
-        }));
+        let handle = &prompt.state.public.battlefield[actor.index()][0]
+            .stable
+            .handle;
+        let paid = format!("Tap Mana Confluence [{handle}] and pay 1 life; pay {{0}}: add 1 {{B}}");
+        assert!(
+            prompt.actions.iter().any(|a| a.label == paid),
+            "expected {paid:?} among {:?}",
+            prompt.actions
+        );
         let player = &game.game_state().players[actor.index()];
         assert_eq!(player.life, life);
         assert_eq!(player.mana_pool[ManaColor::B.pool_index()], 1);
