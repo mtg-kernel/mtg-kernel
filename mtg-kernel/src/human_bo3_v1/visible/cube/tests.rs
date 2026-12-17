@@ -512,3 +512,82 @@ fn cube_trigger_modes_and_same_source_orders_describe_the_effect() {
     }
     assert_eq!(first.len(), 2);
 }
+
+#[test]
+fn cube_london_mulligan_and_bottom_cover_both_seats() {
+    use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
+    let island = crate::card_def::card_id_by_name("Island").unwrap();
+    let mut session = Session::reset_cube_pauper_london_windows_deck_format_v1(
+        7,
+        41,
+        65536,
+        32768,
+        ["left".into(), "right".into()],
+        [vec![island; 40], vec![island; 40]],
+        PlayerId::P0,
+        [Learned; 2],
+        [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
+        Some(crate::sideboard::DeckFormatV1::Limited40V1),
+    )
+    .unwrap();
+    let mut bottomed = [false; 2];
+    for _ in 0..6 {
+        let d = decision(&session);
+        let mut projector = Projector::new_v4(d.acting_player);
+        let menu = projector.project_current(&session, d).unwrap();
+        let actions = session.diagnostic_current_action_semantics().unwrap();
+        let row = match actions[0] {
+            A::ChooseLondonMulligan { mulligan_count, .. } => {
+                let verb = if mulligan_count == 0 {
+                    "Mulligan"
+                } else {
+                    "Keep"
+                };
+                menu.actions
+                    .iter()
+                    .find(|a| a.label.starts_with(verb))
+                    .unwrap()
+            }
+            A::ChooseLondonBottom { remaining: 1, .. } => {
+                let seat = usize::from(d.acting_player == PlayerSeatV1::P1);
+                assert!(!bottomed[seat]);
+                bottomed[seat] = true;
+                assert_eq!(menu.actions.len(), 7);
+                assert!(menu
+                    .actions
+                    .iter()
+                    .all(|a| a.label.starts_with("Put Island") && a.label.contains("bottom")));
+                assert!(menu.actions.windows(2).all(|w| w[0].label < w[1].label));
+                &menu.actions[6]
+            }
+            _ => panic!("expected London opening"),
+        };
+        projector
+            .submit(
+                &mut session,
+                HumanActionRequestV1 {
+                    prompt_seq: menu.prompt_seq,
+                    action_index: row.action_index,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(bottomed, [true, true]);
+}
+
+#[test]
+fn cube_large_hidden_trigger_group_tracks_the_live_prefix() {
+    let (state, _) = crate::rl_session::hidden_order_triggers_state_v1(8);
+    let mut session = Session::from_cube_v1_limited40_fixture_state(state);
+    for placed in 0..3 {
+        let d = decision(&session);
+        let menu = prompt(&session);
+        assert_eq!(menu.actions.len(), 8 - placed);
+        for row in &menu.actions {
+            assert!(row.label.starts_with("Place trigger "));
+            assert!(row.label.ends_with(&format!("({} of 8)", placed + 1)));
+            assert!(!row.label.contains("Myr Enforcer"));
+        }
+        session.step(d.episode_id, d.step, 1).unwrap();
+    }
+}

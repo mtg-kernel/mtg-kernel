@@ -677,4 +677,6 @@ impl Renderer<'_> {
 }
 
 #[cfg(test)]
+mod census;
+#[cfg(test)]
 mod tests;
