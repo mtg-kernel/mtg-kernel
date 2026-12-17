@@ -716,10 +716,38 @@ fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
     }
 }
 
-fn name_with_peacekeeper(state: &mut GameState, actor: PlayerId, chosen: &str) {
-    let keeper = put(state, actor, "Anointed Peacekeeper", Zone::Hand);
-    pool(state, actor, &[ManaColor::W], 2);
-    cast(state, keeper, &[]);
+fn name_source(state: &mut GameState, actor: PlayerId, effect: &str, chosen: &str) {
+    if effect == "Petrified Hamlet" {
+        name_with_hamlet(state, actor, chosen);
+        return;
+    }
+    let source = put(state, actor, effect, Zone::Hand);
+    match effect {
+        "Anointed Peacekeeper" => pool(state, actor, &[ManaColor::W], 2),
+        "Disruptor Flute" => pool(state, actor, &[], 2),
+        "Pithing Needle" => pool(state, actor, &[], 1),
+        _ => panic!("unexpected naming card {effect}"),
+    }
+    cast(state, source, &[]);
+    if effect == "Pithing Needle" {
+        use mtg_kernel::eternal_lurrus_v1::{needle_name, needle_name_options};
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectOption { player, .. }) if player == actor
+        ));
+        let named = card_id_by_name(chosen).unwrap();
+        let option = needle_name_options(state, actor)
+            .iter()
+            .position(|&id| id == named)
+            .unwrap();
+        act(
+            state,
+            Action::ChooseEffectOption(u16::try_from(option).unwrap()),
+        );
+        settled(state);
+        assert_eq!(needle_name(state, source), Some(named));
+        return;
+    }
     let (group, name) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
         .iter()
         .enumerate()
@@ -740,13 +768,13 @@ fn name_with_peacekeeper(state: &mut GameState, actor: PlayerId, chosen: &str) {
         );
     }
     settled(state);
-    assert_eq!(state.objects.get(keeper).zone, Zone::Battlefield);
+    assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
 }
 
 #[test]
 fn taxed_figure_spends_ordinary_green_only_when_wild_growth_needs_room() {
     let mut state = game(P0);
-    name_with_peacekeeper(&mut state, P0, "Figure of Destiny");
+    name_source(&mut state, P0, "Anointed Peacekeeper", "Figure of Destiny");
 
     // The activation costs {2}{R/W}. At 254 green both restricted units
     // can pay the tax. At 255 use one ordinary green to fit the bonus.
@@ -1590,7 +1618,7 @@ fn reject_tap(state: &GameState, action: Action) {
     assert_eq!(rejected.state_hash(), before);
 }
 
-fn can_exert(state: &mut GameState, arena: ObjectId) -> bool {
+fn first_ability_offered(state: &mut GameState, source: ObjectId) -> bool {
     let Decision::CastSpellOrPass {
         activatable_abilities,
         ..
@@ -1598,7 +1626,7 @@ fn can_exert(state: &mut GameState, arena: ObjectId) -> bool {
     else {
         panic!("expected priority");
     };
-    activatable_abilities.contains(&(arena, 0))
+    activatable_abilities.contains(&(source, 0))
 }
 
 fn check_arena_mana(
@@ -1656,7 +1684,7 @@ fn arena_replaces_only_its_own_mana_and_keeps_both_taps_distinct_after_reload() 
                 );
             }
             pool(&mut state, actor, &[U, R], 0);
-            assert!(can_exert(&mut state, arena));
+            assert!(first_ability_offered(&mut state, arena));
             let mut ordinary = state.clone();
             assert_eq!(
                 tap_events(&mut ordinary, Action::ActivateManaAbility(arena)),
@@ -1744,13 +1772,13 @@ fn a_creature_paid_with_replaced_arena_mana_gets_haste_but_growth_cannot_grant_i
 fn arena_excludes_its_own_tap_ignores_peacekeeper_and_skips_exactly_one_untap() {
     for actor in [P0, P1] {
         let mut state = game(actor);
-        name_with_peacekeeper(&mut state, actor, "Arena of Glory");
+        name_source(&mut state, actor, "Anointed Peacekeeper", "Arena of Glory");
         let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
         let exert = Action::ActivateAbility(arena, 0);
-        assert!(!can_exert(&mut state, arena));
+        assert!(!first_ability_offered(&mut state, arena));
         reject_tap(&state, exert.clone());
         let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
-        assert!(can_exert(&mut state, arena));
+        assert!(first_ability_offered(&mut state, arena));
         act(&mut state, exert);
         assert!(state.objects.get(mountain).tapped);
         check_arena_mana(&state, actor, arena, ManaColor::R, 2);
@@ -1765,6 +1793,96 @@ fn arena_excludes_its_own_tap_ignores_peacekeeper_and_skips_exactly_one_untap() 
             assert_eq!(loaded.objects.get(arena).tapped, skipped);
             assert!(!loaded.objects.get(arena).v4.skip_next_untap);
             assert!(!loaded.objects.get(mountain).tapped);
+        }
+    }
+}
+
+#[test]
+fn naming_a_land_keeps_arenas_mana_ability_but_stops_wastelands_destruction() {
+    for actor in [P0, P1] {
+        for effect in ["Pithing Needle", "Petrified Hamlet", "Disruptor Flute"] {
+            let mut state = game(actor);
+            let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+            name_source(&mut state, actor, effect, "Arena of Glory");
+            put(
+                &mut state,
+                actor.opponent(),
+                "Damping Sphere",
+                Zone::Battlefield,
+            );
+            pool(&mut state, actor, &[ManaColor::R], 0);
+            let mut loaded = reload_mana_game(&state);
+            assert!(first_ability_offered(&mut loaded, arena), "{effect}");
+            act(&mut loaded, Action::ActivateAbility(arena, 0));
+            check_arena_mana(&loaded, actor, arena, ManaColor::C, 1);
+
+            let mut control = game(actor);
+            let land = put(&mut control, actor, "Wasteland", Zone::Battlefield);
+            put(
+                &mut control,
+                actor.opponent(),
+                "Ancient Tomb",
+                Zone::Battlefield,
+            );
+            assert!(first_ability_offered(&mut control, land));
+            name_source(&mut control, actor, effect, "Wasteland");
+            assert!(!first_ability_offered(&mut control, land), "{effect}");
+            assert_eq!(
+                land_taps(&mut control, land),
+                [Action::ActivateManaAbility(land)]
+            );
+        }
+
+        // Null Rod has no mana exception once Lattice makes Arena an artifact.
+        let mut state = game(actor);
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Mycosynth Lattice",
+            Zone::Battlefield,
+        );
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        assert!(first_ability_offered(&mut state, arena));
+        put(&mut state, actor.opponent(), "Null Rod", Zone::Battlefield);
+        assert!(!first_ability_offered(&mut state, arena));
+        assert!(land_taps(&mut state, arena).is_empty());
+        reject_tap(&state, Action::ActivateAbility(arena, 0));
+    }
+}
+
+#[test]
+fn named_spirit_guides_pay_no_tax_and_need_room_before_exile() {
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Elvish Spirit Guide", ManaColor::G),
+            ("Simian Spirit Guide", ManaColor::R),
+        ] {
+            for effect in ["Pithing Needle", "Disruptor Flute", "Anointed Peacekeeper"] {
+                let mut state = game(actor);
+                let guide = put(&mut state, actor, name, Zone::Hand);
+                name_source(&mut state, actor, effect, name);
+                assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+                assert!(
+                    first_ability_offered(&mut state, guide),
+                    "{effect} named {name}"
+                );
+                for initial in [0, 254, 255] {
+                    let mut branch = state.clone();
+                    branch.players[actor.index()].mana_pool[color.pool_index()] = initial;
+                    let action = Action::ActivateAbility(guide, 0);
+                    if initial == 255 {
+                        assert!(!first_ability_offered(&mut branch, guide));
+                        reject_tap(&branch, action);
+                        continue;
+                    }
+                    act(&mut branch, action);
+                    assert_eq!(branch.objects.get(guide).zone, Zone::Exile);
+                    assert_eq!(mana(&branch, actor, color), initial + 1);
+                    assert_eq!(branch.priority_player, actor);
+                    assert!(branch.stack.is_empty());
+                }
+            }
         }
     }
 }
@@ -1787,13 +1905,13 @@ fn arena_reserves_both_taps_bonuses_before_paying_and_only_ordinary_mana_needs_r
         for green in [253, 254, 255] {
             let mut branch = state.clone();
             branch.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 255];
-            assert_eq!(can_exert(&mut branch, arena), green == 253);
+            assert_eq!(first_ability_offered(&mut branch, arena), green == 253);
             if green > 253 {
                 reject_tap(&branch, exert.clone());
                 // The first Mountain's Growth would overflow at 254. An
                 // unenchanted payer leaves room for Arena's one trigger.
                 let plain = put(&mut branch, actor, "Mountain", Zone::Battlefield);
-                assert_eq!(can_exert(&mut branch, arena), green == 254);
+                assert_eq!(first_ability_offered(&mut branch, arena), green == 254);
                 if green == 254 {
                     act(&mut branch, exert.clone());
                     assert!(!branch.objects.get(mountain).tapped);
@@ -1829,10 +1947,10 @@ fn arena_reserves_both_taps_bonuses_before_paying_and_only_ordinary_mana_needs_r
             Zone::Battlefield,
         );
         state.players[actor.index()].mana_pool = [0, 0, 255, 0, 254, 0];
-        assert!(!can_exert(&mut state, arena));
+        assert!(!first_ability_offered(&mut state, arena));
         reject_tap(&state, exert.clone());
         pool(&mut state, actor, &[ManaColor::R], 0);
-        assert!(can_exert(&mut state, arena));
+        assert!(first_ability_offered(&mut state, arena));
         act(&mut state, exert);
         assert!(!state.objects.get(mountain).tapped);
         assert_eq!(
@@ -1857,7 +1975,7 @@ fn arena_pays_before_sprawl_returns_red_to_a_full_pool() {
         enchant_with_sprawl(&mut state, actor, arena, ManaColor::R);
         let mut tagged = state.clone();
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 255;
-        assert!(can_exert(&mut state, arena));
+        assert!(first_ability_offered(&mut state, arena));
         act(&mut state, Action::ActivateAbility(arena, 0));
         assert_eq!(mana(&state, actor, ManaColor::R), 255);
         check_arena_mana(&state, actor, arena, ManaColor::R, 2);
@@ -1868,7 +1986,7 @@ fn arena_pays_before_sprawl_returns_red_to_a_full_pool() {
         pool(&mut tagged, actor, &[ManaColor::R], 0);
         act(&mut tagged, Action::ActivateAbility(first, 0));
         tagged.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 255;
-        assert!(can_exert(&mut tagged, arena));
+        assert!(first_ability_offered(&mut tagged, arena));
         act(&mut tagged, Action::ActivateAbility(arena, 0));
         assert_eq!(mana(&tagged, actor, ManaColor::R), 255);
         let units = &tagged.players[actor.index()].restricted_mana_pool.0;
@@ -1895,7 +2013,7 @@ fn arena_can_pay_for_another_exert_with_powerstone_mana_also_floating() {
         pool(&mut state, actor, &[ManaColor::R], 0);
         act(&mut state, Action::ActivateAbility(first, 0));
         let mut loaded = reload_mana_game(&state);
-        assert!(can_exert(&mut loaded, second));
+        assert!(first_ability_offered(&mut loaded, second));
         act(&mut loaded, Action::ActivateAbility(second, 0));
         let seat = &loaded.players[actor.index()];
         assert_eq!(seat.mana_pool, [0; 6]);

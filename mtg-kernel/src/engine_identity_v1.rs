@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 51 applies land mana replacements and triggered mana to Arena of
-/// Glory's exert ability (#1324).
+/// Glory's exert ability. Name restrictions that exempt mana abilities
+/// allow exert and both Spirit Guides (#1324).
 ///
 /// 48 keeps distinct tap costs under Damping Sphere and checks capacity
 /// after paying the cost and applying spending restrictions (#1323).

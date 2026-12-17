@@ -376,7 +376,7 @@ impl E7aChoiceV1 {
 const ABHORRENT_OCULUS: &str = "Abhorrent Oculus";
 const ANIMATE_DEAD: &str = "Animate Dead";
 const ARCHON_OF_CRUELTY: &str = "Archon of Cruelty";
-pub(crate) const ARENA_OF_GLORY: &str = "Arena of Glory";
+const ARENA_OF_GLORY: &str = "Arena of Glory";
 const BLAST_ZONE: &str = "Blast Zone";
 const CHROMATIC_STAR: &str = "Chromatic Star";
 const CURIE: &str = "Curie, Emergent Intelligence";
@@ -3250,9 +3250,27 @@ pub(crate) fn turn_face_up_cost(state: &GameState, id: ObjectId) -> Option<crate
     def.has_type(CardType::Creature).then_some(def.cost)
 }
 
-/// Whether activating `source`'s ability `index` is one this module
-/// performs without the stack: Arena of Glory's exert mana ability, Gaea's
-/// Will's suspend.
+/// Printed mana abilities offered through ActivateAbility. Keep these
+/// distinct from special actions such as suspend, which also skip the stack.
+pub(crate) enum ManaActivation {
+    ExertArena,
+    ExileGuide(ManaColor),
+}
+
+pub(crate) fn printed_mana_activation(name: &str, index: usize) -> Option<ManaActivation> {
+    match (name, index) {
+        (ARENA_OF_GLORY, 0) => Some(ManaActivation::ExertArena),
+        (crate::eternal_e9b_v1::ELVISH_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::G))
+        }
+        (crate::eternal_legacy_e9a_v1::SIMIAN_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::R))
+        }
+        _ => None,
+    }
+}
+
+/// This module performs the printed mana abilities and suspend without the stack.
 pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: u8) -> bool {
     if index != 0 {
         return false;
@@ -3260,16 +3278,15 @@ pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: 
     let Some(live) = state.objects.try_get(source) else {
         return false;
     };
-    match definition_name(state, source) {
-        Some(ARENA_OF_GLORY) => live.zone == Zone::Battlefield,
-        Some(GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER) => live.zone == Zone::Hand,
-        // Elvish Spirit Guide's (wave E9b) and Simian Spirit Guide's (wave
-        // E9a) mana abilities.
-        _ => {
-            crate::eternal_e9b_v1::is_special_activation(state, source, index)
-                || crate::eternal_legacy_e9a_v1::statics::is_special_activation(
-                    state, source, index,
-                )
+    let Some(name) = definition_name(state, source) else {
+        return false;
+    };
+    match printed_mana_activation(name, usize::from(index)) {
+        Some(ManaActivation::ExertArena) => live.zone == Zone::Battlefield,
+        Some(ManaActivation::ExileGuide(_)) => live.zone == Zone::Hand,
+        None => {
+            live.zone == Zone::Hand
+                && matches!(name, GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER)
         }
     }
 }

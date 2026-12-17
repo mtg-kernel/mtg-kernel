@@ -21360,9 +21360,21 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     continue;
                 }
                 #[cfg(feature = "eternal-fixtures")]
-                if i == 0 && def.name == crate::eternal_legacy_e7a_v1::ARENA_OF_GLORY {
-                    // The exert tap also needs room for the immediate mana triggers.
-                    if replaced_mana_v1::arena_exert_payment(state, player, id).is_some() {
+                if let Some(mana) =
+                    crate::eternal_legacy_e7a_v1::printed_mana_activation(def.name, i)
+                {
+                    use crate::eternal_legacy_e7a_v1::ManaActivation;
+                    // Peacekeeper taxes only nonmana activations. A Guide
+                    // exiles itself from hand and needs one ordinary slot.
+                    let payable = match mana {
+                        ManaActivation::ExertArena => {
+                            replaced_mana_v1::arena_exert_payment(state, player, id).is_some()
+                        }
+                        ManaActivation::ExileGuide(color) => {
+                            state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
+                        }
+                    };
+                    if payable {
                         out.push((id, 0));
                     }
                     continue;
