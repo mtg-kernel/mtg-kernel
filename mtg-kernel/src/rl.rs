@@ -7501,66 +7501,7 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             "life-payment Ward requires its typed observation successor".into(),
         ));
     }
-    let pending_cast_object_cost = if let Some(pending) = &state.engine.pending_cast {
-        engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
-        if pending.source_contract.cast_method == CastMethodV4::Escape {
-            let definition = CARD_DEFS
-                .get(pending.source_contract.card_def as usize)
-                .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
-            let escape = if pending.source_contract.breach_escape() {
-                crate::eternal_lurrus_v1::granted_escape_cost(definition)
-            } else {
-                definition.escape.as_ref().map(|escape| escape.cost)
-            }
-            .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
-            let required_count = escape
-                .iter()
-                .find_map(|component| match component {
-                    crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
-                        Some(u32::from(*count))
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
-            let mut seen = HashSet::new();
-            let selected = pending
-                .sacrifice_chosen
-                .iter()
-                .map(|&id| {
-                    let reference = card_ref(state, id)?;
-                    if id == pending.spell
-                        || !seen.insert(id)
-                        || reference.owner != pending.controller.into()
-                        || reference.zone != Zone::Graveyard
-                        || !state.players[pending.controller.index()]
-                            .graveyard
-                            .contains(&id)
-                    {
-                        return Err(RlContractError("invalid Escape selection prefix".into()));
-                    }
-                    Ok(reference)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let selected_count = u32::try_from(selected.len())
-                .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
-            let remaining_count = required_count
-                .checked_sub(selected_count)
-                .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
-            Some(PendingCastObjectCostV6 {
-                source: card_ref(state, pending.spell)?,
-                controller: pending.controller.into(),
-                cast_method: CastMethodV4::Escape,
-                cost_kind: CostKind::ExileFromGraveyard,
-                required_count,
-                selected,
-                remaining_count,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let pending_cast_object_cost = pending_cast_object_cost_v6(state)?;
 
     let pending_chosen_creature_cost = state
         .engine
@@ -7845,6 +7786,78 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
         pending_ward_payment,
         queued_ward_payments,
     })
+}
+
+fn pending_cast_object_cost_v6(state: &GameState) -> Result<Option<PendingCastObjectCostV6>> {
+    let Some(pending) = &state.engine.pending_cast else {
+        return Ok(None);
+    };
+    engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
+    if pending.source_contract.cast_method != CastMethodV4::Escape {
+        return Ok(None);
+    }
+    let definition = CARD_DEFS
+        .get(pending.source_contract.card_def as usize)
+        .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
+    // A printed escape already has a fixed projection, including its route menu.
+    if definition.escape.is_none() {
+        match engine::staged_escape_v1(state, pending).map_err(RlContractError)? {
+            engine::StagedEscapeV1::ChoosingRoute(_) => {
+                return Err(RlContractError("Escape route is not yet chosen".into()));
+            }
+            engine::StagedEscapeV1::Paying { groups, .. } => {
+                if groups.len() != 1 || !groups[0].escape {
+                    return Err(RlContractError(
+                        "staged Escape has multiple object cost groups".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let escape = engine::pending_escape_cost_v1(definition, pending)
+        .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
+    let required_count = escape
+        .iter()
+        .find_map(|component| match component {
+            crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
+                Some(u32::from(*count))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
+    let mut seen = HashSet::new();
+    let selected = pending
+        .sacrifice_chosen
+        .iter()
+        .map(|&id| {
+            let reference = card_ref(state, id)?;
+            if id == pending.spell
+                || !seen.insert(id)
+                || reference.owner != pending.controller.into()
+                || reference.zone != Zone::Graveyard
+                || !state.players[pending.controller.index()]
+                    .graveyard
+                    .contains(&id)
+            {
+                return Err(RlContractError("invalid Escape selection prefix".into()));
+            }
+            Ok(reference)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected_count = u32::try_from(selected.len())
+        .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
+    let remaining_count = required_count
+        .checked_sub(selected_count)
+        .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
+    Ok(Some(PendingCastObjectCostV6 {
+        source: card_ref(state, pending.spell)?,
+        controller: pending.controller.into(),
+        cast_method: CastMethodV4::Escape,
+        cost_kind: CostKind::ExileFromGraveyard,
+        required_count,
+        selected,
+        remaining_count,
+    }))
 }
 
 /// V6 commits every field except the commitment field itself, using canonical

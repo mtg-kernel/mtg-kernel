@@ -15544,6 +15544,17 @@ fn escape_extra_exile_open(state: &GameState) -> bool {
     })
 }
 
+pub(crate) fn pending_escape_cost_v1(
+    definition: &card_def::CardDef,
+    pending: &PendingCast,
+) -> Option<&'static [CostComponent]> {
+    spell_costs_v1::escape_cost_for_mode_v1(
+        definition,
+        pending.source_contract.breach_escape(),
+        pending.mode_chosen.unwrap_or(0),
+    )
+}
+
 /// One object-cost group of a staged Escape cast, in payment order: the
 /// escape cost's own graveyard exile, or a printed cost paid with it (an
 /// additional cost, or a bargain or casualty sacrifice).
