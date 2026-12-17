@@ -130,14 +130,8 @@ pub(crate) fn form_colors(
             .is_some_and(|alt| alt.condition == AltCostCondition::DisguiseFromHand);
     let own = if face_down {
         0
-    } else if method == CastMethodV4::Alternative
-        && (definition.name == crate::eternal_cube_c8a_v1::JENNIFER_WALTERS
-            || definition
-                .alt_cost
-                .is_some_and(|alt| alt.condition == AltCostCondition::DisturbV1))
-    {
-        let face = definition.transform_face.as_ref();
-        crate::card_def::mana_colors_mask(face.map_or(definition.colors, |back| back.colors))
+    } else if let Some(back) = crate::eternal_cards_v1::e3::spell_back_face(definition, method) {
+        crate::card_def::mana_colors_mask(back.colors)
     } else if method == CastMethodV4::Alternative
         && definition
             .alt_cost

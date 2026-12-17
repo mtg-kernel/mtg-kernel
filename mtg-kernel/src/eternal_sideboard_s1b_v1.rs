@@ -741,19 +741,15 @@ pub(crate) fn applying_mage_names(state: &GameState) -> Vec<(ObjectId, &'static 
 }
 
 fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static str> {
-    if method == CastMethodV4::Alternative {
-        match def.alt_cost.map(|alt| alt.condition) {
-            Some(crate::card_def::AltCostCondition::DisguiseFromHand) => return None,
-            Some(crate::card_def::AltCostCondition::DisturbV1) => {
-                return def.transform_face.as_ref().map(|back| back.name);
-            }
-            Some(crate::card_def::AltCostCondition::Always)
-                if def.name == crate::eternal_cube_c8a_v1::JENNIFER_WALTERS =>
-            {
-                return def.transform_face.as_ref().map(|back| back.name);
-            }
-            _ => {}
-        }
+    if method == CastMethodV4::Alternative
+        && def
+            .alt_cost
+            .is_some_and(|alt| alt.condition == crate::card_def::AltCostCondition::DisguiseFromHand)
+    {
+        return None;
+    }
+    if let Some(back) = crate::eternal_cards_v1::e3::spell_back_face(def, method) {
+        return Some(back.name);
     }
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return Some(def.object_name);

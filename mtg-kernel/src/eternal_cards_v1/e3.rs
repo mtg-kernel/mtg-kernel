@@ -9,7 +9,10 @@
 //! per stage.
 
 use super::{eternal, printed_battlefield_source, EternalOpV1, EternalTriggerV1};
-use crate::card_def::{card_id_by_name, CardType, Subtype, TargetSpec, CARD_DEFS};
+use crate::card_def::{
+    card_id_by_name, AltCostCondition, CardDef, CardType, Subtype, TargetSpec, TransformFaceDef,
+    CARD_DEFS,
+};
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, EffectTargetCandidate,
     EffectTargetSelectionPurpose, ExecCtx, PendingEffectChoice, PlayerRef,
@@ -18,8 +21,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::{ManaColor, Pip};
 use crate::state::{
-    AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, StackTargetContractV4, Target,
-    Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind,
+    StackTargetContractV4, Target, Zone,
 };
 use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
@@ -2306,37 +2309,102 @@ pub(crate) fn back_face_mana_value(state: &GameState, object: ObjectId) -> Optio
     }
 }
 
+/// The back face chosen by a spell cast. A land back or a face reached
+/// only by transforming a permanent has no corresponding cast.
+pub(crate) fn spell_back_face(def: &CardDef, method: CastMethodV4) -> Option<&TransformFaceDef> {
+    if method != CastMethodV4::Alternative {
+        return None;
+    }
+    match def.alt_cost?.condition {
+        AltCostCondition::DisturbV1 => def.transform_face.as_ref(),
+        AltCostCondition::Always if def.name == crate::eternal_cube_c8a_v1::JENNIFER_WALTERS => {
+            def.transform_face.as_ref()
+        }
+        _ => None,
+    }
+}
+
+/// Moving to the stack resets the source's stored subtypes to its front.
+/// Read the chosen cast instead, without changing the saved source contract.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn stack_spell_back_face(
+    state: &GameState,
+    id: ObjectId,
+    object: &crate::state::GameObject,
+) -> Option<&'static TransformFaceDef> {
+    if object.zone != Zone::Stack || object.v4.face_down_v1.is_some() {
+        return None;
+    }
+    let def = CARD_DEFS.get(usize::from(object.card_def))?;
+    let back = spell_back_face(def, CastMethodV4::Alternative)?;
+    let alternative =
+        if let Some(pending) = state.engine.pending_cast.as_ref().filter(|p| p.spell == id) {
+            pending.cast_mode == Some(crate::engine::CastMode::Alternative)
+        } else if object.spell_copy_origin.is_some() {
+            state.stack.iter().any(|item| {
+                item.kind == StackItemKind::Spell
+                    && item.source == id
+                    && item.v4.cast_method == Some(CastMethodV4::Alternative)
+            })
+        } else {
+            object
+                .v4
+                .spell_cast_origin
+                .and_then(|origin| origin.finalized_method)
+                == Some(CastMethodV4::Alternative)
+        };
+    alternative.then_some(back)
+}
+
 // ---- Cavern of Souls -------------------------------------------------------------
 
-/// The creature types a Cavern of Souls may name for `player`: those of the
-/// creature cards that player owns, in stable subtype order. Naming any
-/// other type is equivalent for that player, so these are the distinct
-/// choices.
+/// Cavern, Secluded Courtyard and Shared Triumph offer the distinct creature
+/// types on the chooser's own castable faces, in stable subtype order.
 pub fn cavern_type_options(state: &GameState, player: PlayerId) -> Vec<Subtype> {
+    cavern_types_for_cards(state.objects.iter().filter_map(|(_, object)| {
+        (object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none())
+            .then_some(object.card_def)
+    }))
+}
+
+/// The sealed actor supplies authenticated mainboard IDs here. It never
+/// needs to reconstruct the menu from hidden objects in a live game.
+pub(crate) fn cavern_types_for_cards(cards: impl Iterator<Item = u16>) -> Vec<Subtype> {
     let mut types: Vec<Subtype> = Vec::new();
-    for (_, object) in state.objects.iter() {
-        if object.owner != player || object.v4.is_token || object.spell_copy_origin.is_some() {
-            continue;
+    let mut add = |subtype: Subtype| {
+        if !subtype.is_creature_type() {
+            return;
         }
-        let Some(def) = CARD_DEFS.get(object.card_def as usize) else {
+        // A shuffled library and the authenticated deck can visit case
+        // twins in opposite orders. Choose the lower ID present in both
+        // traversals, since Human (21) and HUMAN (19) straddle Hero (20).
+        match types
+            .iter_mut()
+            .find(|known| known.same_subtype_as(subtype))
+        {
+            Some(known) if subtype.stable_id() < known.stable_id() => *known = subtype,
+            Some(_) => {}
+            None => types.push(subtype),
+        }
+    };
+    for id in cards {
+        let Some(def) = CARD_DEFS.get(usize::from(id)) else {
             continue;
         };
-        if !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
-            continue;
-        }
-        for &subtype in def.subtypes {
-            if subtype.is_creature_type()
-                && !types.iter().any(|known| known.same_subtype_as(subtype))
-            {
-                types.push(subtype);
+        if crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def) {
+            for &subtype in def.subtypes {
+                add(subtype);
+            }
+            if crate::eternal_cube_c9c_v1::is_grist_card(def.name) {
+                add(Subtype::Insect);
             }
         }
-        if crate::eternal_cube_c9c_v1::is_grist_card(def.name)
-            && !types
-                .iter()
-                .any(|known| known.same_subtype_as(Subtype::Insect))
+        if let Some(back) = spell_back_face(def, CastMethodV4::Alternative)
+            .filter(|face| face.types.contains(&CardType::Creature))
         {
-            types.push(Subtype::Insect);
+            for &subtype in back.subtypes {
+                add(subtype);
+            }
         }
     }
     types.sort_by_key(|subtype| subtype.stable_id());
