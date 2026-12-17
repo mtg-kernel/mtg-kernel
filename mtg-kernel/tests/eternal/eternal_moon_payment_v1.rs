@@ -1663,7 +1663,10 @@ fn contamination_prices_the_filter_before_reserving_black_and_each_trigger() {
         for green in [0, 253] {
             let mut game = state.clone();
             game.players[actor.index()].mana_pool = [0, 0, 255, 0, green, 0];
-            assert_eq!(land_taps(&mut game, land), [tap.clone()]);
+            assert_eq!(
+                land_taps(&mut game, land).as_slice(),
+                std::slice::from_ref(&tap)
+            );
             let mut loaded = reload_mana_game(&game);
             assert_eq!(
                 tap_events(&mut loaded, tap.clone()),
@@ -1697,14 +1700,20 @@ fn contamination_keeps_the_paid_filter_addressable_when_only_it_fits() {
         put(&mut state, actor, "Contamination", Zone::Battlefield);
         let paid = Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::W), None);
         let free = Action::ActivateManaAbility(land);
-        assert_eq!(land_taps(&mut state, land), [free.clone()]);
+        assert_eq!(
+            land_taps(&mut state, land).as_slice(),
+            std::slice::from_ref(&free)
+        );
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 254;
         assert_eq!(land_taps(&mut state, land), [free.clone(), paid.clone()]);
         let mut ordinary = state.clone();
         act(&mut ordinary, free.clone());
         assert_eq!(mana(&ordinary, actor, ManaColor::B), 255);
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 255;
-        assert_eq!(land_taps(&mut state, land), [paid.clone()]);
+        assert_eq!(
+            land_taps(&mut state, land).as_slice(),
+            std::slice::from_ref(&paid)
+        );
         reject_tap(&state, free);
         reject_tap(
             &state,
@@ -1737,7 +1746,10 @@ fn workshop_floats_in_its_own_pool_through_reload_at_the_ordinary_limit() {
                 reject_tap(&game, action.clone());
             }
             game.players[actor.index()].mana_pool = [0, 0, 255, 0, 254, 0];
-            assert_eq!(land_taps(&mut game, land), [action.clone()]);
+            assert_eq!(
+                land_taps(&mut game, land).as_slice(),
+                std::slice::from_ref(&action)
+            );
             assert_eq!(
                 tap_events(&mut game, action.clone()),
                 [
