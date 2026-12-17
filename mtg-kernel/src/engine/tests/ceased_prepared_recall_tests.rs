@@ -1374,14 +1374,12 @@ fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() 
 fn a_spider_sense_turned_from_a_trigger_names_a_ceased_prepared_recall() {
     for cast_at_recall in [false, true] {
         let (mut state, recall) = prepared_recall_on_the_stack(P0);
-        let &[emeritus] = state.players[0].battlefield.as_slice() else {
-            panic!("only Emeritus of Ideation is on the battlefield");
-        };
+        let myr = put_on_battlefield(&mut state, P0, "Myr Enforcer");
         let colors = [ManaColor::W, ManaColor::U];
         let [aang] = give(&mut state, P1, ["Aang, Swift Savior"], &colors, 1);
         cast(&mut state, P1, aang, &[]);
         let _ = pass_until_stack_resolves(&mut state);
-        let action = Action::ChooseTarget(Target::Object(emeritus));
+        let action = Action::ChooseTarget(Target::Object(myr));
         issue_and_step_for_test(&mut state, action).unwrap();
         assert_eq!(priority(&mut state), P0);
         let trigger = state.stack.last().unwrap().v4.stack_item_id;
@@ -1440,7 +1438,7 @@ fn a_spider_sense_turned_from_a_trigger_names_a_ceased_prepared_recall() {
         assert_eq!(state.stack.len(), 1);
         resolve_top(&mut state);
         assert!(state.stack.is_empty());
-        assert!(state.exile.contains(&emeritus));
+        assert!(state.exile.contains(&myr));
     }
 }
 
