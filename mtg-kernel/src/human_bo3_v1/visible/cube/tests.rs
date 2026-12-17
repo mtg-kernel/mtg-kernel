@@ -187,9 +187,10 @@ fn cube_tied_pairs_follow_batch_arrival_after_renumbering() {
         }
         let session = Session::from_cube_v1_fixture_state(state);
         let visible = prompt(&session);
-        let (obs, _, _) = session
-            .human_current_decision_input_v4(decision(&session), PlayerSeatV1::P0)
+        let (obs, _, _) = Projector::new_v4(PlayerSeatV1::P0)
+            .decision_input(&session, decision(&session))
             .unwrap();
+        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
         let mut handles = Handles::new(&obs).unwrap();
         let initial = project_state(&obs, &mut handles).unwrap();
         handles

@@ -11,11 +11,14 @@ use crate::rl_session::{
 };
 use crate::state::{GameState, Step};
 use std::collections::{HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const HUMAN: PlayerId = PlayerId::P0;
 const OTHER: PlayerId = PlayerId::P1;
 const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
+const MAX_SUFFIX_PROMPTS: usize = 0;
+const MAX_NUMBER_ONLY_ROWS: usize = 0;
 const LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../data/cube_v1/mtgo_vintage_cube_20261007.json"
@@ -280,6 +283,7 @@ fn probes(name: &str, d: &CardDef) -> Vec<(Zone, &'static str)> {
 struct Log {
     prompts: usize,
     clipped: usize,
+    pruned: usize,
     kinds: BTreeSet<String>,
     collisions: BTreeMap<String, usize>,
     numbers: BTreeMap<String, usize>,
@@ -296,11 +300,16 @@ fn kind(a: &A) -> String {
 fn project(session: &Session, d: Decision, t: &Trace<'_>) -> (HumanDecisionV1, Vec<u32>) {
     let mut projector = Projector::new_v4(d.acting_player);
     let prompt = projector.project_current(session, d).unwrap_or_else(|e| {
+        let _scope = crate::flat_policy_v6::v9_scope_v1();
+        let input = session
+            .human_current_decision_input_v4(d, d.acting_player)
+            .err();
         panic!(
-            "{t:?} {e:?} {}",
+            "{e:?} V4 input {input:?}, diagnostic {}",
             session.diagnose_current_decision_input_v4(d)
         )
     });
+    assert!(!crate::flat_policy_v6::in_v9_scope_v1());
     let bound = projector.pending.unwrap();
     assert!(bound.cube_labels);
     assert_eq!(bound.expected, d);
@@ -401,7 +410,7 @@ struct Search<'a> {
     acted: bool,
 }
 
-fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>) -> Vec<usize> {
+fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log) -> Vec<usize> {
     let t = &b.trace;
     let s = b.session.game_state();
     let priority = actions.iter().any(|a| matches!(a, A::Pass { .. }));
@@ -492,6 +501,7 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>) -> Vec<usize>
         A::ChooseEffectOption { .. } => 3,
         _ => 2,
     };
+    log.pruned += picks.len().saturating_sub(width);
     picks.truncate(width);
     picks
 }
@@ -528,7 +538,7 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
         log.clipped += 1;
         return;
     }
-    for (fork, index) in choices(&b, &actions, search).into_iter().enumerate() {
+    for (fork, index) in choices(&b, &actions, search, log).into_iter().enumerate() {
         if fork != 0 {
             if search.branches >= BRANCHES {
                 log.clipped += 1;
@@ -555,73 +565,123 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
     }
 }
 
+// Keep the current trace outside the unwind boundary. A faulty card
+// discards its session and queue, while all measurements so far survive.
+fn search_card<'a>(name: &'a str, def: &CardDef, log: &mut Log, current: &mut Option<Trace<'a>>) {
+    let mut search = Search::default();
+    for (zone, scenario) in probes(name, def) {
+        let trace = Trace {
+            name,
+            zone,
+            setup: scenario,
+            ability: None,
+            path: vec![],
+        };
+        *current = Some(trace.clone());
+        let (state, object) = setup(&trace, def).unwrap_or_else(|e| panic!("{e}"));
+        let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+        search.queue.push_back(Branch {
+            session,
+            trace,
+            object,
+        });
+        search.branches += 1;
+    }
+    while let Some(branch) = search.queue.pop_front() {
+        *current = Some(branch.trace.clone());
+        visit(branch, &mut search, log);
+    }
+    assert!(search.acted, "no successful source action for {name}");
+}
+
 fn census() {
     let list: serde_json::Value = serde_json::from_str(LIST).unwrap();
     let mut log = Log::default();
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for entry in list["cards"].as_array().unwrap() {
-        let name = entry["name"].as_str().unwrap();
-        assert!(names.insert(name));
-        let id = card_def::card_id_by_name(name).unwrap();
-        assert!(ids.insert(id), "{name}");
-        let def = &card_def::CARD_DEFS[id as usize];
-        let mut search = Search::default();
-        for (zone, scenario) in probes(name, def) {
-            let trace = Trace {
+    let mut failures = Vec::new();
+    for (index, entry) in list["cards"].as_array().unwrap().iter().enumerate() {
+        let mut current = None;
+        let Some(name) = entry["name"].as_str() else {
+            failures.push(format!("Missing card name at list index {index}"));
+            continue;
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            assert!(names.insert(name), "duplicate card name");
+            let id = card_def::card_id_by_name(name).expect("card absent from registry");
+            assert!(ids.insert(id), "duplicate card id");
+            search_card(
                 name,
-                zone,
-                setup: scenario,
-                ability: None,
-                path: vec![],
-            };
-            let (state, object) = setup(&trace, def).unwrap_or_else(|e| panic!("{trace:?} {e}"));
-            let session = Session::from_cube_v1_engine_windows_fixture_state(state);
-            search.queue.push_back(Branch {
-                session,
-                trace,
-                object,
-            });
-            search.branches += 1;
+                &card_def::CARD_DEFS[id as usize],
+                &mut log,
+                &mut current,
+            );
+        }));
+        if let Err(payload) = result {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("panic without a text message");
+            let context = current.map_or_else(|| name.to_owned(), |trace| format!("{trace:?}"));
+            failures.push(format!("{context} {message}"));
         }
-        while let Some(branch) = search.queue.pop_front() {
-            visit(branch, &mut search, &mut log);
-        }
-        assert!(search.acted, "no successful source action for {name}");
     }
-    assert_eq!(names.len(), 540);
-    assert_eq!(ids.len(), 540);
-    assert!(
-        log.resolved_order,
-        "Natural Order must sacrifice, search and resolve"
+    let collisions = log.collisions.values().sum::<usize>();
+    let numbers = log.numbers.values().sum::<usize>();
+    println!(
+        "Cube prompts {} clipped {} pruned {} kinds {:?}",
+        log.prompts, log.clipped, log.pruned, log.kinds
     );
+    println!("Cube suffix prompts {collisions} {:?}", log.collisions);
+    println!("Cube number-only rows {numbers} {:?}", log.numbers);
+    if names.len() != 540 || ids.len() != 540 {
+        failures.push(format!(
+            "Expected 540 distinct names and ids, got {} and {}",
+            names.len(),
+            ids.len()
+        ));
+    }
+    if !log.resolved_order {
+        failures.push("Natural Order must sacrifice, search and resolve".into());
+    }
     for required in [
         "choose_attack_target",
         "choose_blocker_inclusion",
         "choose_spell_mode",
         "choose_cost_target",
     ] {
-        assert!(log.kinds.contains(required), "{required}");
+        if !log.kinds.contains(required) {
+            failures.push(format!("Missing action kind {required}"));
+        }
     }
-    let collisions = log.collisions.values().sum::<usize>();
-    let numbers = log.numbers.values().sum::<usize>();
-    println!(
-        "Cube prompts {} clipped {} kinds {:?}",
-        log.prompts, log.clipped, log.kinds
+    if collisions > MAX_SUFFIX_PROMPTS {
+        failures.push(format!(
+            "{collisions} suffix prompts exceed {MAX_SUFFIX_PROMPTS}"
+        ));
+    }
+    if numbers > MAX_NUMBER_ONLY_ROWS {
+        failures.push(format!(
+            "{numbers} number-only rows exceed {MAX_NUMBER_ONLY_ROWS}"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "Cube census failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
-    println!("Cube suffix prompts {collisions} {:?}", log.collisions);
-    println!("Cube number-only rows {numbers} {:?}", log.numbers);
-    assert_eq!((collisions, numbers), (0, 0));
 }
 
 #[test]
 fn every_cube_card_action_is_listed() {
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(census)
-        .unwrap()
-        .join()
         .unwrap();
+    if let Err(payload) = worker.join() {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 // These paths fail at the input boundary before the label function can
@@ -656,11 +716,7 @@ fn printed_escape_and_both_phasing_routes_fail_before_labels() {
         advance(&mut session, &|a| {
             belongs(a, object) && matches!(a, A::ActivateAbility { .. }) == activate
         });
-        if zone == Zone::Graveyard {
-            let err = crate::rl::policy_observation_extensions_cube_v1(session.game_state(), HUMAN)
-                .unwrap_err();
-            assert_eq!(err.0, "Escape exile cost is absent");
-        } else {
+        if zone != Zone::Graveyard {
             let pass = |a: &A| matches!(a, A::Pass { .. });
             if activate {
                 advance(&mut session, &pass);
@@ -677,30 +733,44 @@ fn printed_escape_and_both_phasing_routes_fail_before_labels() {
             });
             advance(&mut session, &pass);
             advance(&mut session, &pass);
-            let err = crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
-                session.game_state(),
-                &crate::policy_surface_v5::PolicySurfaceV5::new(),
-                HUMAN,
-                0,
-                0,
-                0,
-                1,
-            )
-            .unwrap_err();
-            assert_eq!(
-                err.0,
-                "phased-out permanents require the schema 5 public phasing record"
-            );
         }
         let Response::Decision(d) = session.current_response() else {
             panic!("{name}")
         };
-        assert!(session
-            .human_current_decision_input_v4(d, d.acting_player)
-            .is_err());
+        {
+            // Repeat the producer's specific failure under exactly the same
+            // encoding scope the projector uses, then leave before projection.
+            let _scope = crate::flat_policy_v6::v9_scope_v1();
+            if zone == Zone::Graveyard {
+                let err =
+                    crate::rl::policy_observation_extensions_cube_v1(session.game_state(), HUMAN)
+                        .unwrap_err();
+                assert_eq!(err.0, "Escape exile cost is absent");
+            } else {
+                let err = crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
+                    session.game_state(),
+                    &crate::policy_surface_v5::PolicySurfaceV5::new(),
+                    HUMAN,
+                    0,
+                    0,
+                    0,
+                    1,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.0,
+                    "phased-out permanents require the schema 5 public phasing record"
+                );
+            }
+            assert!(session
+                .human_current_decision_input_v4(d, d.acting_player)
+                .is_err());
+        }
+        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
         assert_eq!(
             Projector::new_v4(d.acting_player).project_current(&session, d),
             Err(Error::StaleDecision)
         );
+        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
     }
 }
