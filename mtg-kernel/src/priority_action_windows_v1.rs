@@ -197,13 +197,13 @@ fn hand_only_source_v1(
     id: ObjectId,
     autopay: &[(ObjectId, crate::mana::ManaColor)],
 ) -> bool {
-    !engine::available_land_type_mana_choices_v1(player, id, state).is_empty()
-        || engine::available_mana_ability_choices(player, id, state)
-            .into_iter()
-            .any(|choice| {
-                !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
-                    || !autopay.contains(&(id, choice))
-            })
+    let (choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
+    !replaced.is_empty()
+        || !engine::available_land_type_mana_choices_v1(player, id, state).is_empty()
+        || choices.into_iter().any(|choice| {
+            !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
+                || !autopay.contains(&(id, choice))
+        })
 }
 
 fn activations_v1(
@@ -215,6 +215,7 @@ fn activations_v1(
     let mut out = Vec::new();
     let mut seen_keys = Vec::new();
     let mut seen_grants = Vec::new();
+    let mut seen_replaced = Vec::new();
     let autopay = if all_sources {
         Vec::new()
     } else {
@@ -231,7 +232,7 @@ fn activations_v1(
                 .iter()
                 .any(|(_, blockers)| blockers.contains(&id));
         let source = (state.objects.get(id).card_def, in_combat.then_some(id));
-        let mut choices = engine::available_mana_ability_choices(player, id, state);
+        let (mut choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
         // Usually one color means one bare tap. Tablet also has a
         // restricted double tap in that same color.
         let single_choice = choices.len() == 1;
@@ -314,6 +315,15 @@ fn activations_v1(
                 seen_grants.push(key);
                 out.push(ManaActivationV1 {
                     action: Action::ActivateLandTypeManaV1(id, color),
+                });
+            }
+        }
+        for (ability, target) in replaced {
+            let key = (source, ability, target);
+            if !seen_replaced.contains(&key) {
+                seen_replaced.push(key);
+                out.push(ManaActivationV1 {
+                    action: Action::ActivateReplacedManaAbilityV1(id, ability, target),
                 });
             }
         }
@@ -697,6 +707,53 @@ mod tests {
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Main1, &state), Some(PlayerId::P0));
         assert!(ruled.suppressions().is_empty());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate() {
+        use crate::engine::ReplacedManaAbilityV1::Printed;
+        use crate::mana::ManaColor;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = game();
+            let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+            let victim = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
+            at(&mut state, Step::Main1, actor, actor);
+            let sacrifice =
+                Action::ActivateReplacedManaAbilityV1(tower, Printed(ManaColor::B), Some(victim));
+            // Eternal searches even the ordinary tap that autopay can use.
+            // Only the sacrifice puts a target for Reanimate in a graveyard.
+            let search: Vec<_> = activations_v1(&state, actor, &[tower], false)
+                .into_iter()
+                .map(|entry| entry.action)
+                .collect();
+            assert_eq!(search, [Action::ActivateManaAbility(tower), sacrifice]);
+            for (action, can_cast) in search.into_iter().zip([false, true]) {
+                let mut game = state.clone();
+                engine::issue_and_step_for_test(&mut game, action).unwrap();
+                let Decision::CastSpellOrPass {
+                    castable_spells, ..
+                } = engine::advance_until_decision(&mut game)
+                else {
+                    panic!("expected priority after tapping Tower");
+                };
+                assert_eq!(castable_spells.contains(&spell), can_cast);
+            }
+            let result = mana_test(&state, actor, &[tower], false);
+            assert!(result.enables && !result.cap_reached);
+            assert_eq!(result.hand_only_sources, 1);
+            let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
+            rules[actor.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
+            let decision = surface(rules).next_decision(&mut state);
+            assert_eq!(asked(&decision, Step::Main1, &state), Some(actor));
+        }
     }
 
     #[cfg(feature = "eternal-fixtures")]

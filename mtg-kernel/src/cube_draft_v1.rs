@@ -1699,6 +1699,7 @@ fn action_source(semantic: &crate::rl::ActionSemanticV1) -> Option<u16> {
         | FinishDivineTargetsV44 { source, .. }
         | ChooseFullRangeCastXValueV59 { source, .. }
         | ActivateManaAbilityWithTwoCostTargetsV1 { source, .. }
+        | ActivateReplacedManaAbilityV1 { source, .. }
         | ActivateLandTypeManaV1 { source, .. }
         | ChooseTextColorWordV1 { source, .. } => Some(source.card_db_id),
         #[cfg(feature = "limited-fdn-fixtures")]

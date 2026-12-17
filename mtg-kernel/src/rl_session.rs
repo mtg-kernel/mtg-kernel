@@ -1118,6 +1118,7 @@ pub(crate) fn action_source_card_db_id_v1(semantic: &ActionSemanticV1) -> Option
         | CastSpell { source, .. }
         | ActivateManaAbility { source, .. }
         | ActivateLandTypeManaV1 { source, .. }
+        | ActivateReplacedManaAbilityV1 { source, .. }
         | ActivateAbility { source, .. }
         | PlotSpell { source, .. }
         | ChooseTarget { source, .. }
@@ -1923,6 +1924,7 @@ where
         | ActionSemanticV1::ChooseDivineTargetV44 { .. }
         | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
         | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+        | ActionSemanticV1::ActivateReplacedManaAbilityV1 { .. }
         | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
         | ActionSemanticV1::FinishDivineTargetsV44 { .. }
         | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
@@ -3240,12 +3242,15 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 {
                     return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
                 }
-                crate::engine::available_mana_ability_choices_into(
+                let replaced = crate::engine::available_mana_ability_choices_into(
                     *player,
                     *object,
                     state,
                     &mut choices,
                 );
+                if !replaced.is_empty() {
+                    return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
+                }
                 let grants =
                     crate::engine::available_land_type_mana_choices_v1(*player, *object, state);
                 if !grants.is_empty() && !accept_cube {
@@ -3304,7 +3309,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 cursor += 1;
             }
             for object in mana_abilities {
-                crate::engine::available_mana_ability_choices_into(
+                let _ = crate::engine::available_mana_ability_choices_into(
                     *player,
                     *object,
                     state,
@@ -4330,6 +4335,7 @@ fn flat_validate_semantic_policy_pair_v1(
             | ActionSemanticV1::ChooseDivineTargetV44 { .. }
             | ActionSemanticV1::ChooseFullRangeCastXValueV59 { .. }
             | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+            | ActionSemanticV1::ActivateReplacedManaAbilityV1 { .. }
             | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
             | ActionSemanticV1::FinishDivineTargetsV44 { .. }
             | ActionSemanticV1::ChooseMeddlingMageNameV1 { .. }
