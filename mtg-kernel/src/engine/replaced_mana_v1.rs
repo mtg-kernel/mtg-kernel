@@ -236,6 +236,37 @@ pub(super) fn replacement(state: &GameState, source: ObjectId) -> Option<Replace
     }
 }
 
+// Sphere needs the original {C} selector even when it cannot fit, so a
+// paid tap cannot take the free tap's place.
+pub(super) fn menu_checks_tap(
+    state: &GameState,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    replacement(state, source)
+        .is_some_and(|effect| color == ManaColor::C || effect.applies(amount >= 2))
+}
+
+pub(super) fn conditional_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    amount == 0
+        || menu_checks_tap(state, source, color, amount)
+        || PLAIN.fits(
+            state,
+            player,
+            source,
+            (color, usize::from(amount)),
+            true,
+            None,
+        )
+}
+
 pub(super) fn menu(
     state: &GameState,
     player: PlayerId,

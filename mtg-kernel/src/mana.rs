@@ -58,6 +58,15 @@ impl ManaColor {
     }
 }
 
+/// Check the complete addition before publishing any part of a mana event.
+pub(crate) fn pool_after_add(mut pool: [u8; 6], colors: &[ManaColor]) -> Option<[u8; 6]> {
+    for &color in colors {
+        let slot = &mut pool[color.pool_index()];
+        *slot = slot.checked_add(1)?;
+    }
+    Some(pool)
+}
+
 /// Fixed-capacity, non-allocating set of mana colors. Bounded by
 /// `ManaColor::ALL.len()`, which every printed mana ability stays within, so
 /// capacity is never exceeded in practice. Exists so hot paths that must not
@@ -1253,7 +1262,9 @@ fn solve_with_tap_bonuses<T>(
         loop {
             let (mut plan, payment) = solve(&sources)?;
             // The solver has restored physical ids and removed Convoke taps.
+            let mut max_yield = 1;
             for (i, source) in sources.iter().enumerate() {
+                max_yield = max_yield.max(source.yield_per_tap);
                 if source.granted_colors == 0 {
                     continue;
                 }
@@ -1264,18 +1275,23 @@ fn solve_with_tap_bonuses<T>(
                     plan.granted_taps.push(id);
                 }
             }
-            let Some(full) = overflowing_tap(_state, _player, &mut plan) else {
+            let source_for = |id| {
+                sources.iter().enumerate().find(|(i, source)| {
+                    !source.choices.is_empty()
+                        && _choices.map_or(source.id == id, |aliases| {
+                            !aliases.convoke[*i] && aliases.aliases[*i] == id
+                        })
+                })
+            };
+            let Some(full) = overflowing_tap(_state, _player, &mut plan, max_yield, |id, color| {
+                source_for(id).map_or(1, |(_, source)| source.yield_for(color))
+            }) else {
                 return Some((plan, payment));
             };
             // Retry without the overflowing mana ability. Keep the physical
             // permanent available to convoke or improvise. Each retry removes
             // a previously available source and never mutates the game.
-            let (index, _) = sources.iter().enumerate().find(|(i, source)| {
-                !source.choices.is_empty()
-                    && _choices.map_or(source.id == full, |aliases| {
-                        !aliases.convoke[*i] && aliases.aliases[*i] == full
-                    })
-            })?;
+            let (index, _) = source_for(full)?;
             sources.to_mut()[index].choices.clear();
         }
     }
@@ -1289,6 +1305,8 @@ fn overflowing_tap(
     state: &GameState,
     player: PlayerId,
     plan: &mut PaymentPlan,
+    max_yield: u8,
+    yield_for: impl Fn(ObjectId, ManaColor) -> u8,
 ) -> Option<ObjectId> {
     let initial = state.players[player.index()].mana_pool;
     let cap = usize::from(u8::MAX);
@@ -1302,7 +1320,7 @@ fn overflowing_tap(
     let upper = plan
         .taps
         .len()
-        .saturating_mul(permanents.saturating_add(MAX_YIELD_PER_TAP as usize));
+        .saturating_mul(permanents.saturating_add(usize::from(max_yield)));
     if plan.taps.is_empty()
         || (0..6).all(|i| {
             (usize::from(initial[i]) + usize::from(plan.surplus[i])).saturating_add(upper) <= cap
@@ -1318,13 +1336,18 @@ fn overflowing_tap(
     for &(id, color) in &plan.taps {
         peak[color.pool_index()] += usize::from(plan.tap_amount(id));
     }
-    for &(id, _) in &plan.taps {
+    for &(id, color) in &plan.taps {
         for (index, extra) in
             crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id))
                 .into_iter()
                 .enumerate()
         {
-            if extra == 0 {
+            // A tap spent in full contributed nothing to ordinary surplus.
+            if extra == 0
+                && (index != color.pool_index()
+                    || credited[index] <= cap
+                    || yield_for(id, color) <= plan.tap_amount(id))
+            {
                 continue;
             }
             credited[index] += extra;
@@ -1408,27 +1431,14 @@ pub fn delve_payment_plan(
     None
 }
 
-/// Lowest and highest per-tap yield the planner will admit. One keeps a
-/// source from ever being free; eight bounds the pool arithmetic (the pool
-/// is `[u8; 6]`) well below overflow for any realistic board, and is far
-/// above the largest printed yield in this pool (3, an assembled Urza's
-/// Tower).
-const MIN_YIELD_PER_TAP: i32 = 1;
-const MAX_YIELD_PER_TAP: i32 = 8;
-
-/// Samples `CardDef::conditional_tap_yield` for a source whose controller is
-/// `controller`. `None` (every card but the three Urza lands) is one, which
-/// is the pre-existing behavior of every mana source in the pool.
-fn conditional_tap_yield(
-    def: &crate::card_def::CardDef,
+/// The planner and the printed tap program share the pool's byte limit.
+pub(crate) fn conditional_tap_yield(
+    value: crate::card_def::DynamicValueDef,
     controller: PlayerId,
     state: &GameState,
 ) -> u8 {
-    let Some(value) = def.conditional_tap_yield else {
-        return 1;
-    };
-    let evaluated = crate::engine::evaluate_dynamic_value(state, value, controller);
-    evaluated.clamp(MIN_YIELD_PER_TAP, MAX_YIELD_PER_TAP) as u8
+    crate::engine::evaluate_dynamic_value(state, value, controller).clamp(0, i32::from(u8::MAX))
+        as u8
 }
 
 pub fn gather_sources(player: PlayerId, state: &GameState) -> Vec<ManaSource> {
@@ -1615,13 +1625,13 @@ fn gather_sources_for_spell_restrictions_v1(
         }
         // An Academy with zero artifacts cannot fund a spell with its
         // printed ability. The land can still tap for a different ability.
-        let printable = def.is_automatic_payment_mana_source();
+        let yield_per_tap = def.conditional_tap_yield.map_or(1, |value| {
+            conditional_tap_yield(value, obj.controller, state)
+        });
+        let printable = def.is_automatic_payment_mana_source() && yield_per_tap > 0;
         #[cfg(feature = "eternal-fixtures")]
-        let printable = printable
-            && !crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, id)
-            && def.conditional_tap_yield.is_none_or(|value| {
-                crate::engine::evaluate_dynamic_value(state, value, obj.controller) > 0
-            });
+        let printable =
+            printable && !crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, id);
         let mut choices = if printable {
             def.primary_mana_ability_choices(obj.mana_choice_color())
         } else {
@@ -1689,7 +1699,7 @@ fn gather_sources_for_spell_restrictions_v1(
             }
         }
         if !choices.is_empty() || !granted_colors.is_empty() || !separate.is_empty() {
-            let yield_per_tap = conditional_tap_yield(def, obj.controller, state);
+            let yield_per_tap = yield_per_tap.max(1);
             // Eldrazi Temple's "{T}: Add {C}{C}" for a colorless Eldrazi spell.
             #[cfg(feature = "eternal-fixtures")]
             let yield_per_tap = crate::eternal_legacy_e5b_v1::eldrazi_spell_yield(
@@ -2145,10 +2155,14 @@ fn solve_pips_with_mana_policy_v72(
             // bit-identical to its pre-yield form for the whole pool.
             let extra = sources[i].yield_for(c).saturating_sub(1);
             let pi = c.pool_index();
+            let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
+            else {
+                continue;
+            };
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
             pool_remaining[pi] += u32::from(extra);
-            plan.surplus[pi] += sources[i].ordinary_credit(extra);
+            plan.surplus[pi] = credit;
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -2326,7 +2340,11 @@ fn pay_generic_with_source_choices_v1(
             if extra > 0 {
                 let pi = c.pool_index();
                 pool_remaining[pi] += u32::from(extra);
-                plan.surplus[pi] += sources[i].ordinary_credit(extra);
+                let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
+                else {
+                    return false;
+                };
+                plan.surplus[pi] = credit;
             }
         }
     }
@@ -2468,6 +2486,9 @@ pub(crate) fn plan_activation_mana_v1(
     )
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod conditional_tap_1325;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2563,7 +2584,7 @@ mod tests {
     #[test]
     fn multi_mana_taps_split_direct_spend_from_pip_credits() {
         for color in ManaColor::ALL {
-            for produced in 1..=MAX_YIELD_PER_TAP as u8 {
+            for produced in 1..=8 {
                 let mut source = src(42, &[color]);
                 source.yield_per_tap = produced;
                 for generic in 1..=produced {

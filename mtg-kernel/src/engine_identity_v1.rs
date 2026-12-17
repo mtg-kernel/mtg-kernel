@@ -18,8 +18,14 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 51 shows the exile cost of a spell cast with Underworld Breach's
-/// escape so the game can continue (#1336).
+/// 51 shows the exile cost when a card without a printed escape ability
+/// is cast using Underworld Breach's escape, so the game can continue
+/// (#1336).
+///
+/// 50 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
+/// more than eight mana in chosen taps and automatic payment. It hides
+/// taps whose output would overfill a color. A mana addition that still
+/// exceeds pool capacity stops the game (#1325).
 ///
 /// 48 keeps distinct tap costs under Damping Sphere and checks capacity
 /// after paying the cost and applying spending restrictions (#1323).
