@@ -343,12 +343,22 @@ pub(super) fn pass(game: &mut FastActorSessionV1) {
     play(game, |a| matches!(a, Action::Pass { .. }));
 }
 
-pub(super) fn resolve(game: &mut FastActorSessionV1, spell: ObjectId, zone: Zone) {
+fn pass_on_spell(game: &mut FastActorSessionV1, spell: ObjectId) {
     assert!(game.game_state().engine.pending_cast.is_none());
     assert_eq!(game.game_state().stack.last().unwrap().source, spell);
     pass(game);
     pass(game);
-    assert_eq!(game.game_state().objects.get(spell).zone, zone);
+}
+
+pub(super) fn resolve(game: &mut FastActorSessionV1, spell: ObjectId, zone: Zone) {
+    pass_on_spell(game, spell);
+    assert_eq!(
+        game.game_state().objects.get(spell).zone,
+        zone,
+        "{spell:?} after both passes, pending {:?} with menu {:?}",
+        decision(game).decision_kind,
+        game.diagnostic_current_action_semantics()
+    );
 }
 
 fn fuel(state: &mut GameState, actor: PlayerId, n: usize) -> Vec<ObjectId> {
@@ -504,7 +514,22 @@ fn tinker_sacrifice_can_supply_a_breach_exile() {
         for id in [artifact, cards[0], cards[1]] {
             pick(&mut game, id);
         }
-        resolve(&mut game, spell, Zone::Graveyard);
+        pass_on_spell(&mut game, spell);
+        // Tinker suspends resolution for an artifact search even in an empty library.
+        assert_eq!(game.game_state().objects.get(spell).zone, Zone::Stack);
+        let search = live(game.game_state(), actor)
+            .extensions
+            .decision_local_library
+            .unwrap();
+        assert_eq!(search.chooser, actor.into());
+        assert!(search.cards.is_empty());
+        assert!(matches!(
+            menu(&game).as_slice(),
+            [Action::FinishEffectSelection { source, selected_count: 0, .. }]
+                if source.arena_id == spell.0
+        ));
+        finish(&mut game);
+        assert_eq!(game.game_state().objects.get(spell).zone, Zone::Graveyard);
         assert!(game.game_state().exile.contains(&artifact));
     }
 }
