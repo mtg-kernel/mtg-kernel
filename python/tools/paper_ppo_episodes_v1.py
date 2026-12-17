@@ -1,7 +1,7 @@
 """Expand RL 06 schedule entries into native episode inputs, offline.
 
 The returned fragments have no launcher, backend, output path or worker
-allocation. Historical per-seat combat requires a compatible trainer.
+allocation. The paper_ppo_v1 trainer binds per-seat combat to the schedule.
 See docs/research/paper_ppo_episodes_v1.md before using any fragment.
 """
 

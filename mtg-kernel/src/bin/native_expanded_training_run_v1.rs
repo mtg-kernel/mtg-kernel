@@ -58,6 +58,17 @@ fn run() -> Result<(), String> {
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
+        Some("--paper-ppo-v1" | "--check-paper-ppo-v1") => {
+            if std::env::args_os().len() != 2 {
+                return Err("the paper driver takes one framed configuration on stdin".into());
+            }
+            let check_only = std::env::args_os().nth(1).unwrap() == "--check-paper-ppo-v1";
+            return mtg_kernel::native_expanded_training_run_v1::paper_ppo_v1::serve(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                check_only,
+            );
+        }
         Some("--settle-vector-tanh") => {
             mtg_kernel::settle_vector_tanh_v1();
             return Ok(());

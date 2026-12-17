@@ -33368,6 +33368,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             crate::standard_cards_v1::release_untapped_locks(state);
             state.players[0].draws_this_turn = 0;
             state.players[1].draws_this_turn = 0;
+            for player in &mut state.players {
+                if player.turn_tallies_v1.enabled {
+                    player.turn_tallies_v1 = crate::state::TurnTalliesV1 {
+                        enabled: true,
+                        ..Default::default()
+                    };
+                }
+            }
             #[cfg(feature = "standard-magezero-fixtures")]
             let previous_active = state
                 .extra_turn_v1
@@ -44872,6 +44880,9 @@ fn pay_spell_plan_wide_v59(
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w03_v1::after_payment(state, player);
@@ -44973,6 +44984,9 @@ fn pay_plan_ordinary(state: &mut GameState, player: PlayerId, plan: &mana::Payme
     #[cfg(not(feature = "standard-magezero-fixtures"))]
     {
         state.players[player.index()].life -= plan.life_paid;
+        state.players[player.index()]
+            .turn_tallies_v1
+            .note_life(0, i64::from(plan.life_paid));
     }
     let pool_spent: u16 = plan.pool_used.iter().map(|&amount| u16::from(amount)).sum();
     u16::try_from(plan.spent_from_taps() + plan.restricted_pool_used.len())
