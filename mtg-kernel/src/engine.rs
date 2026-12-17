@@ -20099,11 +20099,14 @@ fn available_mana_ability_choices_unreplaced_into(
     let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
         return;
     };
+    let plain_tap_fits = |color: ManaColor| {
+        state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
+            || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf)
+    };
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
-            && (state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX
-                || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf))
+            && plain_tap_fits(ManaColor::C)
         {
             out.push(ManaColor::C);
         }
@@ -20120,7 +20123,9 @@ fn available_mana_ability_choices_unreplaced_into(
     }
     if !(object.tapped || creature_summoning_sick(state, source, def)) {
         for color in crate::standard_legends_v1::katilda_mana_colors(state, source) {
-            out.push(color);
+            if plain_tap_fits(color) {
+                out.push(color);
+            }
         }
     }
     // Counters are costs of the printed ability alone.
@@ -20162,23 +20167,6 @@ fn available_mana_ability_choices_unreplaced_into(
                 {
                     continue;
                 }
-            }
-            #[cfg(feature = "eternal-fixtures")]
-            if let Some(
-                value @ (DynamicValueDef::ControlledPermanentsWithType(_)
-                | DynamicValueDef::UrzasLandsIfMetalcraftV1),
-            ) = def.conditional_tap_yield
-            {
-                if !tap_output_fits(state, player, source, color, value) {
-                    continue;
-                }
-            }
-            if crate::heraldic_banner_v1::owns_definition(object.card_def)
-                && state.players[player.index()].mana_pool[color.pool_index()]
-                    .checked_add(1)
-                    .is_none()
-            {
-                continue;
             }
             if let Some(rich) = def.mana_ability_def {
                 if rich.amount == ManaAbilityAmountDef::EachControlledPermanentColor {
@@ -20224,6 +20212,23 @@ fn available_mana_ability_choices_unreplaced_into(
                     {
                         continue;
                     }
+                }
+            } else {
+                #[cfg(not(feature = "eternal-fixtures"))]
+                let fits = plain_tap_fits(color);
+                #[cfg(feature = "eternal-fixtures")]
+                let fits = match def.conditional_tap_yield {
+                    Some(
+                        value @ (DynamicValueDef::ControlledPermanentsWithType(_)
+                        | DynamicValueDef::UrzasLandsIfMetalcraftV1),
+                    ) => tap_output_fits(state, player, source, color, value),
+                    _ => plain_tap_fits(color),
+                };
+                #[cfg(feature = "popular-202612-fixtures")]
+                let fits =
+                    fits || amber_mask == Some(0) || crate::popular_w07_v1::tablet(state, source);
+                if !fits {
+                    continue;
                 }
             }
             if !out.contains(color) {
@@ -20847,18 +20852,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 },
                 source_card_def: card_def,
             };
-            // A replaced unit can fit even at 255 ordinary black. Commit
-            // it to its destination with the original ManaAdded receipt.
-            let production = ProposedEvent::mana_add(player, vec![output]);
-            #[cfg(feature = "eternal-fixtures")]
-            let production = if contaminated {
+            let direct = contaminated
+                || state.players[player.index()].mana_pool[output.pool_index()] == u8::MAX;
+            let production = if direct {
                 ProposedEvent::RestrictedManaAdd {
                     player,
                     units: vec![unit.clone()],
                     touched_by: Vec::new(),
                 }
             } else {
-                production
+                ProposedEvent::mana_add(player, vec![output])
             };
             if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
                 || event::try_propose_and_commit(state, production).is_err()
@@ -20866,7 +20869,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 stop_crossed_at_v1(state, source);
                 return Ok(());
             }
-            if !contaminated {
+            if !direct {
                 state.players[player.index()].mana_pool[output.pool_index()] -= 1;
                 state.players[player.index()]
                     .restricted_mana_pool

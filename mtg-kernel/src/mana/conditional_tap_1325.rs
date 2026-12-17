@@ -247,13 +247,75 @@ fn occupied_pool_reserves_room_before_tapping() {
         assert_eq!(fits.players[0].mana_pool[slot], 255);
 
         state.players[0].mana_pool[slot] = 244;
-        let Decision::CastSpellOrPass { mana_abilities, .. } = advance_until_decision(&mut state)
-        else {
-            panic!("expected priority");
-        };
-        assert!(!mana_abilities.contains(&land));
-        assert!(issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).is_err());
-        assert!(!state.objects.get(land).tapped);
+        assert_tap_refused(&mut state, land);
         assert_eq!(state.players[0].mana_pool[slot], 244);
+    }
+}
+
+fn assert_tap_refused(state: &mut GameState, land: ObjectId) {
+    let Decision::CastSpellOrPass { mana_abilities, .. } = advance_until_decision(state) else {
+        panic!("expected priority");
+    };
+    assert!(!mana_abilities.contains(&land));
+    assert!(issue_and_step_for_test(state, Action::ActivateManaAbility(land)).is_err());
+    assert!(!state.objects.get(land).tapped);
+    assert!(state.engine.halted.is_none());
+}
+
+#[test]
+fn restricted_tap_keeps_ordinary_mana_at_capacity() {
+    for actor in SEATS {
+        for initial in [254, 255] {
+            let mut state = ready_state_for(actor);
+            let land = put(&mut state, actor, "Rockface Village", Zone::Battlefield);
+            state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = initial;
+            issue_and_step_for_test(
+                &mut state,
+                Action::ActivateManaAbilityChoice(land, ManaColor::R),
+            )
+            .unwrap();
+            assert!(state.engine.halted.is_none());
+            assert!(state.objects.get(land).tapped);
+            let player = &state.players[actor.index()];
+            assert_eq!(player.mana_pool, [0, 0, 0, initial, 0, 0]);
+            let units = &player.restricted_mana_pool.0;
+            assert_eq!(units.len(), 1);
+            assert_eq!(units[0].source.object, land);
+            assert_eq!(units[0].color, ManaColor::R);
+            assert_eq!(
+                units[0].restriction,
+                crate::card_def::ManaSpendRestrictionDef::CreatureSpell
+            );
+        }
+    }
+}
+
+#[test]
+fn mountain_checks_the_final_color_before_tapping() {
+    for actor in SEATS {
+        for (red, contaminated) in [(254, false), (255, false), (255, true)] {
+            let mut state = ready_state_for(actor);
+            let land = put(&mut state, actor, "Mountain", Zone::Battlefield);
+            state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = red;
+            if contaminated {
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Contamination",
+                    Zone::Battlefield,
+                );
+            } else if red == 255 {
+                assert_tap_refused(&mut state, land);
+                assert_eq!(state.players[actor.index()].mana_pool, [0, 0, 0, 255, 0, 0]);
+                continue;
+            }
+            issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            assert!(state.objects.get(land).tapped);
+            assert!(state.engine.halted.is_none());
+            assert_eq!(
+                state.players[actor.index()].mana_pool,
+                [0, 0, u8::from(contaminated), 255, 0, 0]
+            );
+        }
     }
 }
