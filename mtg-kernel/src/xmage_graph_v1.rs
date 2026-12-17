@@ -2628,7 +2628,10 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
         (Some(Action::ActivateAbility(o, i)), _) => CandKey::Key(ab_key(*o, &format!("act{i}"))),
         // No independent ability node exists for this grant in the
         // frozen graph. Never fall back to a Debug option with an arena id.
-        (Some(Action::ActivateLandTypeManaV1(..)), _) => CandKey::Invalid,
+        (
+            Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
+            _,
+        ) => CandKey::Invalid,
         (Some(Action::ActivateManaAbilityChoice(o, color)), _)
         | (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {

@@ -9,11 +9,12 @@ import torch
 import paper_ppo_recovery_v1 as recovery
 from paper_paired_ppo_v1 import require
 from .models import Learner, RECIPE
+from .retained import Packed, materialize
 
 
 @dataclass(slots=True)
 class Pick:
-    state: dict
+    state: dict | Packed
     selected: int
     log_probability: float
 
@@ -87,8 +88,9 @@ def update(model: Learner, decisions: list[Decision]):
         model.net.train()
         for indices in recovery.minibatches(model.seed, block, header, recipe=RECIPE):
             batch = [decisions[i] for i in indices]
-            states = [p.state for decision in batch for p in decision.picks]
+            states = materialize([p.state for decision in batch for p in decision.picks])
             parts, values = model.predict(states)
             model.apply(loss(parts, values, batch))
+            del states
             consumed.append(indices)
         model.checkpoint(header, consumed, previous, binding)

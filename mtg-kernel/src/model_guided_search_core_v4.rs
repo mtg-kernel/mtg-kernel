@@ -759,11 +759,9 @@ mod tests {
         search_leaf_v4::V4SearchLeafEvaluatorV1, FrozenPlayPolicyV1,
     };
     fn session(actor: PlayerId) -> FastActorSessionV1 {
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::Zone;
-        let mut s = ready_state();
-        s.active_player = actor;
-        s.priority_player = actor;
+        let mut s = ready_state_with_turn_authority(actor);
         put(&mut s, actor, "Lightning Bolt", Zone::Hand);
         s.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 3;
         for owner in [actor, actor.opponent()] {
@@ -997,12 +995,10 @@ mod tests {
     }
     #[test]
     fn v4_search_core_natural_terminal_sign_both_seats() {
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::Zone;
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state();
-            state.active_player = actor;
-            state.priority_player = actor;
+            let mut state = ready_state_with_turn_authority(actor);
             for owner in [actor, actor.opponent()] {
                 state.players[owner.index()].life = 3;
                 put(&mut state, owner, "Lightning Bolt", Zone::Hand);

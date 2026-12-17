@@ -5,6 +5,7 @@
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
+use mtg_kernel::engine::ReplacedManaAbilityV1::{Printed, Restricted};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::eternal_sideboard_s1g_v1::{alpine_name_options, alpine_option_name};
 use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
@@ -1569,9 +1570,410 @@ fn contamination_replaces_tron_but_does_not_create_mana_for_empty_lands() {
     }
 }
 
-/// Include the implicit action in this list only for lands whose sole
-/// original output is colorless. Check the public choices before stepping.
-fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
+fn reload_mana_game(state: &GameState) -> GameState {
+    let loaded: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(state.state_hash(), loaded.state_hash());
+    loaded
+}
+
+fn reject_tap(state: &GameState, action: Action) {
+    let mut rejected = state.clone();
+    next(&mut rejected);
+    let before = rejected.state_hash();
+    let start = rejected.engine.event_history.len();
+    assert!(engine::step(&mut rejected, action).is_err());
+    assert_eq!(rejected.engine.event_history.len(), start);
+    assert_eq!(rejected.state_hash(), before);
+}
+
+#[test]
+fn contamination_keeps_hatcherys_paid_counter_beside_hamlets_free_black_tap() {
+    use mtg_kernel::eternal_legacy_e9a_v1::statics::hatchling_counters;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        name_with_hamlet(&mut state, actor, "Eumidian Hatchery");
+        let land = put(&mut state, actor, "Eumidian Hatchery", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        let paid = Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), None);
+        reject_tap(&state, paid.clone());
+        put(
+            &mut state,
+            actor.opponent(),
+            "Contamination",
+            Zone::Battlefield,
+        );
+        let free = Action::ActivateManaAbility(land);
+        let expected = [free.clone(), paid.clone()];
+        assert_eq!(land_taps(&mut state, land), expected);
+        let mut restored = reload_mana_game(&state);
+        assert_eq!(land_taps(&mut restored, land), expected);
+        reject_tap(
+            &state,
+            Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::C), None),
+        );
+        reject_tap(
+            &state,
+            Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), Some(land)),
+        );
+        for (mut game, action, cost) in [(state.clone(), free, 0), (restored, paid.clone(), 1)] {
+            let mut events = vec![CommittedEvent::Tap { object: land }];
+            if cost == 1 {
+                events.push(CommittedEvent::LifeLoss {
+                    player: actor,
+                    amount: 1,
+                });
+            }
+            events.extend([added(actor, ManaColor::B), added(actor, ManaColor::G)]);
+            assert_eq!(tap_events(&mut game, action), events);
+            assert_eq!(game.players[actor.index()].life, 20 - cost);
+            assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 1, 0, 1, 0]);
+            assert_eq!(
+                i32::from(hatchling_counters(&reload_mana_game(&game), land)),
+                cost
+            );
+        }
+        state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 255;
+        assert!(land_taps(&mut state, land).is_empty());
+        reject_tap(&state, paid);
+    }
+}
+
+#[test]
+fn contamination_prices_the_filter_before_reserving_black_and_each_trigger() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Skycloud Expanse", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        enchant_with_growth(&mut state, actor, land);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Contamination",
+            Zone::Battlefield,
+        );
+        let tap = Action::ActivateManaAbility(land);
+        assert!(land_taps(&mut state, land).is_empty());
+        for initial in [[0, 0, 255, 0, 254, 0], [0, 0, 255, 0, 0, 1]] {
+            // Either Growth will overflow, or the generic payment will
+            // spend colorless first, leaving no room for the incoming B.
+            state.players[actor.index()].mana_pool = initial;
+            assert!(land_taps(&mut state, land).is_empty());
+            reject_tap(&state, tap.clone());
+        }
+        for green in [0, 253] {
+            let mut game = state.clone();
+            game.players[actor.index()].mana_pool = [0, 0, 255, 0, green, 0];
+            assert_eq!(
+                land_taps(&mut game, land).as_slice(),
+                std::slice::from_ref(&tap)
+            );
+            let mut loaded = reload_mana_game(&game);
+            assert_eq!(
+                tap_events(&mut loaded, tap.clone()),
+                [
+                    CommittedEvent::Tap { object: land },
+                    added(actor, ManaColor::B),
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![ManaColor::G; 2],
+                    },
+                ]
+            );
+            assert_eq!(
+                loaded.players[actor.index()].mana_pool,
+                [0, 0, 255, 0, green + 2, 0]
+            );
+        }
+    }
+}
+
+#[test]
+fn contamination_keeps_the_paid_filter_addressable_when_only_it_fits() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(
+            &mut state,
+            actor,
+            "Talon Gates of Madara",
+            Zone::Battlefield,
+        );
+        put(&mut state, actor, "Contamination", Zone::Battlefield);
+        let paid = Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::W), None);
+        let free = Action::ActivateManaAbility(land);
+        assert_eq!(
+            land_taps(&mut state, land).as_slice(),
+            std::slice::from_ref(&free)
+        );
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 254;
+        assert_eq!(land_taps(&mut state, land), [free.clone(), paid.clone()]);
+        let mut ordinary = state.clone();
+        act(&mut ordinary, free.clone());
+        assert_eq!(mana(&ordinary, actor, ManaColor::B), 255);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 255;
+        assert_eq!(
+            land_taps(&mut state, land).as_slice(),
+            std::slice::from_ref(&paid)
+        );
+        reject_tap(&state, free);
+        reject_tap(
+            &state,
+            Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::U), None),
+        );
+        assert_eq!(
+            tap_events(&mut state, paid),
+            [
+                CommittedEvent::Tap { object: land },
+                added(actor, ManaColor::B)
+            ]
+        );
+        assert_eq!(state.players[actor.index()].mana_pool, [0, 0, 255, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn workshop_floats_in_its_own_pool_through_reload_at_the_ordinary_limit() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        let action = Action::ActivateManaAbility(land);
+        for (contaminated, color, count) in [(false, ManaColor::C, 3), (true, ManaColor::B, 1)] {
+            let mut game = state.clone();
+            if contaminated {
+                put(&mut game, actor, "Contamination", Zone::Battlefield);
+                game.players[actor.index()].mana_pool = [0, 0, 255, 0, 255, 0];
+                assert!(land_taps(&mut game, land).is_empty());
+                reject_tap(&game, action.clone());
+            }
+            game.players[actor.index()].mana_pool = [0, 0, 255, 0, 254, 0];
+            assert_eq!(
+                land_taps(&mut game, land).as_slice(),
+                std::slice::from_ref(&action)
+            );
+            assert_eq!(
+                tap_events(&mut game, action.clone()),
+                [
+                    CommittedEvent::Tap { object: land },
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![color; count]
+                    },
+                    added(actor, ManaColor::G),
+                ]
+            );
+            let restored = reload_mana_game(&game);
+            let seat = &restored.players[actor.index()];
+            assert_eq!(seat.mana_pool, [0, 0, 255, 0, 255, 0]);
+            assert_eq!(seat.restricted_mana_pool.0.len(), count);
+            for unit in &seat.restricted_mana_pool.0 {
+                assert_eq!(unit.color, color);
+                assert_eq!(unit.source.object, land);
+                assert_eq!(
+                    unit.source.zone_change_count,
+                    restored.objects.get(land).zone_change_count
+                );
+                assert_eq!(unit.source_card_def, restored.objects.get(land).card_def);
+                assert_eq!(
+                    unit.restriction,
+                    mtg_kernel::card_def::ManaSpendRestrictionDef::ArtifactSpellV1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn contamination_keeps_creature_sacrifices_explicit_and_out_of_automatic_payment() {
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Phyrexian Tower", ManaColor::B),
+            ("Lazotep Quarry", ManaColor::W),
+        ] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            let creature = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+            let other = put(
+                &mut state,
+                actor.opponent(),
+                "Faerie Miscreant",
+                Zone::Battlefield,
+            );
+            put(&mut state, actor, "Contamination", Zone::Battlefield);
+            let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+            let sacrifice =
+                |target| Action::ActivateReplacedManaAbilityV1(land, Printed(color), target);
+            let free = Action::ActivateManaAbility(land);
+            let paid = sacrifice(Some(creature));
+            assert_eq!(land_taps(&mut state, land), [free.clone(), paid.clone()]);
+            reject_tap(&state, sacrifice(None));
+            reject_tap(&state, sacrifice(Some(other)));
+            reject_tap(
+                &state,
+                Action::ActivateManaAbilityWithCostTarget(land, ManaColor::B, creature),
+            );
+            let mut chosen = reload_mana_game(&state);
+            act(&mut chosen, paid);
+            assert_eq!(chosen.objects.get(creature).zone, Zone::Graveyard);
+            assert_eq!(chosen.objects.get(other).zone, Zone::Battlefield);
+            assert_eq!(chosen.players[actor.index()].mana_pool, [0, 0, 1, 0, 0, 0]);
+            assert!(chosen.objects.get(land).tapped);
+            for manual in [false, true] {
+                let mut game = state.clone();
+                if manual {
+                    act(&mut game, free.clone());
+                }
+                cast(&mut game, ritual, &[]);
+                settled(&mut game);
+                assert!(game.objects.get(land).tapped);
+                assert_eq!(game.objects.get(creature).zone, Zone::Battlefield);
+                assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 3, 0, 0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn contamination_counts_only_the_cubs_left_after_the_land_pays_its_cost() {
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Phyrexian Tower", ManaColor::B),
+            ("Lazotep Quarry", ManaColor::W),
+        ] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            let cub = put(&mut state, actor, "Badgermole Cub", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::G], 1);
+            cast(&mut state, cub, &[]);
+            settled_choosing_first(&mut state);
+            assert!(engine::object_has_type(
+                &state,
+                land,
+                mtg_kernel::card_def::CardType::Creature
+            ));
+            let other = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Contamination",
+                Zone::Battlefield,
+            );
+            let sacrifice =
+                |id| Action::ActivateReplacedManaAbilityV1(land, Printed(color), Some(id));
+            for remaining in [0, 1] {
+                let mut game = state.clone();
+                if remaining == 1 {
+                    put(&mut game, actor, "Badgermole Cub", Zone::Battlefield);
+                }
+                // Exactly enough room for the surviving Cubs. Keeping all
+                // of them would require one more green than the pool holds.
+                game.players[actor.index()].mana_pool = [0, 0, 0, 0, 255 - remaining, 0];
+                let taps = land_taps(&mut game, land);
+                assert!(taps.contains(&sacrifice(cub)));
+                for unavailable in [Action::ActivateManaAbility(land), sacrifice(other)] {
+                    assert!(!taps.contains(&unavailable));
+                    reject_tap(&game, unavailable);
+                }
+                let mut loaded = reload_mana_game(&game);
+                act(&mut loaded, sacrifice(cub));
+                assert_eq!(loaded.objects.get(cub).zone, Zone::Graveyard);
+                assert_eq!(loaded.objects.get(other).zone, Zone::Battlefield);
+                assert!(loaded.objects.get(land).tapped);
+                assert_eq!(
+                    loaded.players[actor.index()].mana_pool,
+                    [0, 0, 1, 0, 255, 0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn contamination_replaces_both_crevice_outputs_but_keeps_the_sacrifice() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Geothermal Crevice", Zone::Battlefield);
+        put(&mut state, actor, "Contamination", Zone::Battlefield);
+        let free = Action::ActivateManaAbility(land);
+        let paid = Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), None);
+        assert_eq!(land_taps(&mut state, land), [free.clone(), paid.clone()]);
+        for (action, zone) in [(free, Zone::Battlefield), (paid, Zone::Graveyard)] {
+            let mut loaded = reload_mana_game(&state);
+            act(&mut loaded, action);
+            assert_eq!(loaded.objects.get(land).zone, zone);
+            assert_eq!(loaded.players[actor.index()].mana_pool, [0, 0, 1, 0, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn contamination_merges_caverns_free_taps_and_preserves_its_spending_rule() {
+    use mtg_kernel::card_def::{ManaSpendRestrictionDef, Subtype};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        put(&mut state, actor, "Faerie Miscreant", Zone::Hand);
+        let land = put(&mut state, actor, "Cavern of Souls", Zone::Hand);
+        act(&mut state, Action::PlayLand(land));
+        let options = mtg_kernel::eternal_cards_v1::e3::cavern_type_options(&state, actor);
+        let index = options
+            .iter()
+            .position(|s| s.same_subtype_as(Subtype::Faerie))
+            .unwrap();
+        act(
+            &mut state,
+            Action::ChooseEffectOption(u16::try_from(index).unwrap()),
+        );
+        settled(&mut state);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        put(
+            &mut state,
+            actor.opponent(),
+            "Contamination",
+            Zone::Battlefield,
+        );
+        let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+        let free = Action::ActivateManaAbility(land);
+        let typed = Action::ActivateReplacedManaAbilityV1(land, Restricted(ManaColor::W), None);
+        assert_eq!(land_taps(&mut state, land), [free.clone(), typed.clone()]);
+        reject_tap(&state, Action::ActivateLandTypeManaV1(land, ManaColor::B));
+        let mut ordinary = state.clone();
+        act(&mut ordinary, free);
+        assert!(castable(&mut ordinary, ritual));
+        assert!(ordinary.players[actor.index()]
+            .restricted_mana_pool
+            .0
+            .is_empty());
+        for initial in [0, 255] {
+            let mut chosen = state.clone();
+            chosen.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = initial;
+            assert_eq!(
+                tap_events(&mut chosen, typed.clone()),
+                [
+                    CommittedEvent::Tap { object: land },
+                    added(actor, ManaColor::B)
+                ]
+            );
+            let mut loaded = reload_mana_game(&chosen);
+            let seat = &loaded.players[actor.index()];
+            assert_eq!(seat.mana_pool, [0, 0, initial, 0, 0, 0]);
+            assert_eq!(seat.restricted_mana_pool.0.len(), 1);
+            let unit = &seat.restricted_mana_pool.0[0];
+            assert_eq!(unit.color, ManaColor::B);
+            assert_eq!(
+                unit.restriction,
+                ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
+            );
+            assert_eq!(unit.source.object, land);
+            assert_eq!(castable(&mut loaded, ritual), initial > 0);
+        }
+    }
+}
+
+fn land_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
     use mtg_kernel::rl::legal_action_candidates_v1;
     use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
 
@@ -1584,14 +1986,32 @@ fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
                 if matches!(
                     &action,
                     Action::ActivateManaAbility(id)
-                        | Action::ActivateManaAbilityChoice(id, ManaColor::C)
-                        | Action::ActivateLandTypeManaV1(id, ManaColor::C)
+                        | Action::ActivateManaAbilityChoice(id, _)
+                        | Action::ActivateManaAbilityWithCostTarget(id, ..)
+                        | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, ..)
+                        | Action::ActivateLandTypeManaV1(id, _)
+                        | Action::ActivateReplacedManaAbilityV1(id, ..)
                         if *id == land
                 ) =>
             {
                 Some(action)
             }
             _ => None,
+        })
+        .collect()
+}
+
+/// The implicit action counts here only for lands with a sole colorless output.
+fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
+    land_taps(state, land)
+        .into_iter()
+        .filter(|action| {
+            matches!(
+                action,
+                Action::ActivateManaAbility(_)
+                    | Action::ActivateManaAbilityChoice(_, ManaColor::C)
+                    | Action::ActivateLandTypeManaV1(_, ManaColor::C)
+            )
         })
         .collect()
 }

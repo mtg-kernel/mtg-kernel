@@ -40,10 +40,11 @@ def _code_identity():
     root = Path(__file__).parent
     sources = list(root.glob("*.py")) + [root.parent / name for name in (
         "paper_paired_ppo_v1.py", "paper_ppo_episodes_v1.py", "paper_ppo_recovery_v1.py",
-        "paper_ppo_bindings_v1.py", "environment_randomization_v2_reference.py", "nine_deck_baseline_v1.py")]
+        "paper_ppo_bindings_v1.py", "environment_randomization_v2_reference.py", "nine_deck_baseline_v1.py",
+        "phase1_breadth_v1/catalog_v1.py")]
     sources.extend(study.ROOT / "python/mtg_kernel_rl" / name for name in (
         "model.py", "determinism.py", "features_v7.py", "features.py", "common_model_snapshot_v1.py",
-        "entity_graph_v1.py", "phase1_fresh_initialization_v1.py"))
+        "entity_graph_v1.py", "phase1_fresh_initialization_v1.py", "features_v6.py", "checkpoint.py"))
     rows = [(p.relative_to(study.ROOT).as_posix(), store.file_digest(p)) for p in sorted(sources)]
     return sha256(canonical(rows).encode()).hexdigest()
 
@@ -84,7 +85,7 @@ class Run:
         model.restore(index, record["progress"], container)
         return model, pin.sha256, record["current"]
 
-    def block(self, number, *, current, previous, g115, output, replay=None):
+    def block(self, number, *, current, previous, g115, output, replay=None, progress=None):
         """Read endpoints b-1 and max(0,b-2). None denotes the verified fresh learner.
 
         Pass a pinned prior result as replay to check it without writing anything.
@@ -102,12 +103,19 @@ class Run:
                    (seed, arm, max(0, number - 2)): {"sha256": before}}
         plan = Schedule.training(arm, seed, number, sources, fixed.source, self.width)
         policies = {"current": model, "previous": prior, "g115": fixed}
-        result = collect(self.binary.path, plan, policies, self.tensor_bytes)
+        if progress is not None:
+            progress("collect")
+        result = collect(self.binary.path, plan, policies, self.tensor_bytes, progress)
         require(len(result.games) == study.GAMES, "incomplete synchronized update")
         # The learner is unchanged through the last action, including any
         # current-policy opponent decisions. Only its designated seat trains.
         del policies, fixed, prior
+        if progress is not None:
+            progress("update", completed=len(result.games), decisions=len(result.decisions),
+                     policy_steps=sum(result.roles.values()))
         update(model, result.decisions)
+        if progress is not None:
+            progress("publish")
         require(model.block == number and identity == self._identity(), "trainer changed during the block")
         record = dict(identity=identity, current=now, previous=before, g115=study.REBOUND["g115"],
                       block=number, games=number * study.GAMES, schedule_sha256=plan.config["schedule_sha256"],

@@ -278,7 +278,7 @@ pub fn run(request: Request) -> Result<ResultRecord, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_observation_v6::tests::{put, ready_state};
+    use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
     use crate::rl::CardStableRefV1;
     use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1};
     use crate::state::Zone;
@@ -578,9 +578,7 @@ mod tests {
         hidden_variant: bool,
         gate: &str,
     ) -> (FastActorSessionV1, crate::ids::ObjectId) {
-        let mut state = ready_state();
-        state.active_player = seat;
-        state.priority_player = seat;
+        let mut state = ready_state_with_turn_authority(seat);
         let opponent = if seat == PlayerId::P0 {
             PlayerId::P1
         } else {
