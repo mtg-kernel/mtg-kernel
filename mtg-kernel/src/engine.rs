@@ -19868,6 +19868,11 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
     choice: mana::ManaColor,
     state: &GameState,
 ) -> Vec<ObjectId> {
+    // Imprisoned in the Moon replaces every printed mana ability with
+    // a plain tap. Do not enumerate costs from the original definition.
+    if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
+        return Vec::new();
+    }
     let primary = mana_ability_cost_targets(player, source, state);
     if !primary.is_empty() {
         // A plain grant does not inherit the cost of another ability.
