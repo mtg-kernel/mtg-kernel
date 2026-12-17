@@ -122,10 +122,6 @@ fn seat(p: PlayerSeatV1) -> PlayerId {
     }
 }
 
-#[cfg(any(
-    not(feature = "limited-fdn-fixtures"),
-    feature = "standard-magezero-fixtures"
-))]
 #[test]
 fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
     use crate::card_def::{card_id_by_name, CARD_DEFS};

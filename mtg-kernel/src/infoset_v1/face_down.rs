@@ -64,6 +64,34 @@ fn hidden_move(st: &mut GameState, id: ObjectId, to: Zone, disguised: bool) {
     st.forget_hand_after_face_down_departure_v1(PlayerId::P0);
 }
 
+fn check_exports(
+    worlds: [&GameState; 2],
+    lists: &[Vec<u16>; 2],
+    check_supported: impl FnOnce([Result<InfosetV1, ExportErrorV1>; 2]),
+) {
+    let results = worlds.map(|s| export_v2(&input(s, lists)));
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        for result in results {
+            let Err(error) = result else {
+                panic!("Limited must not publish a payload");
+            };
+            assert_eq!(
+                error,
+                ExportErrorV1::refuse(RefusalCodeV1::R2, super::export::R2_LIMITED_CATALOG_DETAIL)
+            );
+            assert_eq!(
+                crate::agent_bridge_infoset_v1::export_refusal_subclass_v1(&error),
+                "limited_catalog"
+            );
+        }
+    } else {
+        check_supported(results);
+    }
+}
+
 #[test]
 fn v2_hidden_departures_have_identical_facts_survivors_seams_and_refusals() {
     for (to, disguised) in [
@@ -91,16 +119,18 @@ fn v2_hidden_departures_have_identical_facts_survivors_seams_and_refusals() {
         assert_eq!(p[0].departures, p[1].departures);
         assert!(p[0].departures.is_empty());
         assert_eq!(p[0].departure_known, p[1].departure_known);
-        let a = export_v2(&input(&left, &lists)).unwrap_err();
-        let b = export_v2(&input(&right, &lists)).unwrap_err();
-        assert_eq!(a, b);
-        assert!(matches!(
-            a,
-            ExportErrorV1::Refused {
-                code: RefusalCodeV1::R2,
-                ..
-            }
-        ));
+        check_exports([&left, &right], &lists, |[a, b]| {
+            let a = a.unwrap_err();
+            let b = b.unwrap_err();
+            assert_eq!(a, b);
+            assert!(matches!(
+                a,
+                ExportErrorV1::Refused {
+                    code: RefusalCodeV1::R2,
+                    ..
+                }
+            ));
+        });
         // Sensitivity and compatibility: historical v1 retains its named rule.
         let old = [&left, &right]
             .map(|s| super::projection::project_v1(s, s.observation_journal.notes(), PlayerId::P1));
@@ -125,16 +155,16 @@ fn v2_historical_face_down_exports_resume_after_public_zone_reset() {
             );
             assert_eq!(p.departure_known.len(), 1);
         }
-        let out = worlds
-            .each_ref()
-            .map(|s| export_v2(&input(s, &lists)).unwrap());
-        assert_eq!(out[0].bytes, out[1].bytes);
-        assert_eq!(out[0].sha256, out[1].sha256);
-        assert_eq!(out[0].schema, INFOSET_SCHEMA_V2);
-        assert!(out[0]
-            .handles
-            .iter()
-            .any(|h| matches!(h, HandleV1::H { named: false, .. })));
+        check_exports(worlds.each_ref(), &lists, |results| {
+            let out = results.map(Result::unwrap);
+            assert_eq!(out[0].bytes, out[1].bytes);
+            assert_eq!(out[0].sha256, out[1].sha256);
+            assert_eq!(out[0].schema, INFOSET_SCHEMA_V2);
+            assert!(out[0]
+                .handles
+                .iter()
+                .any(|h| matches!(h, HandleV1::H { named: false, .. })));
+        });
     }
 }
 
@@ -158,10 +188,10 @@ fn v2_turn_up_does_not_rewrite_the_hidden_departure() {
         assert!(p.tracked(departed));
         assert_eq!(p.departure_known.len(), 1);
     }
-    let out = worlds
-        .each_ref()
-        .map(|s| export_v2(&input(s, &lists)).unwrap());
-    assert_eq!(out[0].bytes, out[1].bytes);
+    check_exports(worlds.each_ref(), &lists, |results| {
+        let out = results.map(Result::unwrap);
+        assert_eq!(out[0].bytes, out[1].bytes);
+    });
 }
 
 #[test]
@@ -185,10 +215,10 @@ fn v2_face_down_exile_to_hidden_zones_never_reveals_the_name() {
             assert!(p.entries.is_empty());
             assert!(p.departures.is_empty());
         }
-        let out = worlds
-            .each_ref()
-            .map(|s| export_v2(&input(s, &lists)).unwrap());
-        assert_eq!(out[0].bytes, out[1].bytes);
+        check_exports(worlds.each_ref(), &lists, |results| {
+            let out = results.map(Result::unwrap);
+            assert_eq!(out[0].bytes, out[1].bytes);
+        });
         if to == Zone::Hand {
             // Later explicit reveals remain visible despite the native helper's old row.
             let st = &mut worlds[0];
@@ -284,6 +314,10 @@ fn v2_actual_disguise_and_morph_casts_capture_hidden_visibility() {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v2_visibility_provenance_is_private_and_missing_history_refuses() {
     let (mut st, lists) = fixture();
@@ -307,6 +341,10 @@ fn v2_visibility_provenance_is_private_and_missing_history_refuses() {
     );
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v2_schema_and_payload_digest_are_distinct_while_v1_state_is_unchanged() {
     let live = crate::rl_session::FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(

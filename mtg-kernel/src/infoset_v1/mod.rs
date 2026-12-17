@@ -27,13 +27,7 @@ pub(crate) mod rewrite;
 
 // Limited refuses all exports. Gate whole modules where possible. The mixed
 // modules keep their shared fixtures and independent projection and receipt tests.
-#[cfg(all(
-    test,
-    any(
-        not(feature = "limited-fdn-fixtures"),
-        feature = "standard-magezero-fixtures"
-    )
-))]
+#[cfg(test)]
 mod face_down;
 #[cfg(all(
     test,
