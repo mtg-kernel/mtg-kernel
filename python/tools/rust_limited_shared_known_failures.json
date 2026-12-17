@@ -60,7 +60,6 @@
   "rl_session::flat_action_v4::search_state::sampler_tests::v4_search_sampler_historical_source_crosses_opponent_zones_both_seats",
   "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_hidden_suffix_permutation_is_not_a_selection_signal",
   "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_natural_root_preserves_reveal_menu_and_all_physical_choices",
-  "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_rejects_changed_reveal_choice_and_unrelated_reference",
-  "sideboard_play_policy_v1::tests::from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model"
+  "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_rejects_changed_reveal_choice_and_unrelated_reference"
  ]
 }
