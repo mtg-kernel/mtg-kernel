@@ -1235,7 +1235,12 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         };
-        observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        let observation =
+            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        if scoring && observation.extensions.pending_staged_escape_v1.is_some() {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
+        }
+        Ok(observation)
     }
 
     /// Private human-adapter input. All three values come from the same

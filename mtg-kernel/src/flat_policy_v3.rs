@@ -174,6 +174,24 @@ impl FastActorSessionV1 {
 }
 
 #[cfg(test)]
+pub(crate) fn checked_fixture_v3(
+    view: &crate::policy_observation_v6::ObservationV6,
+) -> Result<
+    (
+        crate::flat_policy_v2::FlatObservationOwnedTablesV2,
+        FlatScoringExtensionsV3,
+    ),
+    FlatDecisionErrorV2,
+> {
+    if view.extensions.pending_staged_escape_v1.is_some() {
+        return Err(
+            crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape.into(),
+        );
+    }
+    crate::flat_policy_v2::encode_observation_owned_tables_for_fixture_v3(view)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{self, Action, Decision};
@@ -779,7 +797,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let (_, extensions) = encode_observation_owned_tables_for_fixture_v3(&observation).unwrap();
+        let (_, extensions) = checked_fixture_v3(&observation).unwrap();
         let cost = extensions.pending_cast_object_cost.unwrap();
         assert_eq!(cost.selected_objects.len(), 3);
         assert_eq!(cost.remaining_count, 0);
@@ -835,7 +853,7 @@ mod tests {
                 .unwrap();
             record.source.controller = crate::rl::PlayerSeatV1::P1;
             assert!(matches!(
-                encode_observation_owned_tables_for_fixture_v3(&forged),
+                checked_fixture_v3(&forged),
                 Err(FlatDecisionErrorV2::InconsistentReference)
             ));
         }
@@ -896,7 +914,7 @@ mod tests {
                     })
                     .unwrap();
                 reference.zone = hidden_zone;
-                assert!(encode_observation_owned_tables_for_fixture_v3(&forged).is_err());
+                assert!(checked_fixture_v3(&forged).is_err());
             }
         }
     }
@@ -1014,8 +1032,7 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .targeting_stack_index = different_index;
-            let (_, extensions) =
-                encode_observation_owned_tables_for_fixture_v3(&alternative).unwrap();
+            let (_, extensions) = checked_fixture_v3(&alternative).unwrap();
             let mut different = decision.clone();
             different.extensions = extensions;
             let mut first = NativeFlatDecisionTensorV3::default();

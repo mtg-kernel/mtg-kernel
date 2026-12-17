@@ -847,6 +847,11 @@ impl crate::rl_session::FastActorSessionV1 {
         let _search_tie =
             SearchTieScopeV1::new(search_tie_rule_active_v1(state, actor, self.is_cube_v1()));
         let observation = self.flat_policy_observation_raw_v4(expected)?;
+        if observation.extensions.pending_staged_escape_v1.is_some() {
+            return Err(
+                crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape.into(),
+            );
+        }
         let extension = extension_v1(state, &observation)?;
         let mut columns = columns_v1(&observation, &extension)?;
         let mut v4 = {

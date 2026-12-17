@@ -21,10 +21,10 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::{
-    DecisionLocalLibraryV6, FinalizedChosenCreatureCostV6, HistoricalPublicSourceV6,
-    HistoricalSourceContextV6, ObservationV6, PendingCastObjectCostV6, PendingChosenCreatureCostV6,
-    PolicyObservationExtensionsV6, QueuedWardPaymentV6, WardPaymentV6,
-    OBSERVATION_SCHEMA_VERSION_V6,
+    DecisionLocalLibraryV6, EscapeGroupV1, EscapeStageV1, FinalizedChosenCreatureCostV6,
+    HistoricalPublicSourceV6, HistoricalSourceContextV6, ObservationV6, PendingCastObjectCostV6,
+    PendingChosenCreatureCostV6, PendingStagedEscapeV1, PolicyObservationExtensionsV6,
+    QueuedWardPaymentV6, WardPaymentV6, OBSERVATION_SCHEMA_VERSION_V6,
 };
 use crate::policy_surface_v5::{
     LimitedAppendixV1, PolicyActionV5, PolicyDecisionV5, PolicySurfaceContextIdsV5,
@@ -7501,7 +7501,8 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             "life-payment Ward requires its typed observation successor".into(),
         ));
     }
-    let pending_cast_object_cost = pending_cast_object_cost_v6(state)?;
+    let (pending_cast_object_cost, pending_staged_escape_v1) =
+        pending_cast_object_cost_v6(state, acting_player)?;
 
     let pending_chosen_creature_cost = state
         .engine
@@ -7779,6 +7780,7 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
     }
     Ok(PolicyObservationExtensionsV6 {
         pending_cast_object_cost,
+        pending_staged_escape_v1,
         decision_local_library,
         historical_public_sources,
         pending_chosen_creature_cost,
@@ -7788,43 +7790,47 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
     })
 }
 
-fn pending_cast_object_cost_v6(state: &GameState) -> Result<Option<PendingCastObjectCostV6>> {
+pub(crate) fn has_staged_escape_v1(state: &GameState) -> bool {
+    state.engine.pending_cast.as_ref().is_some_and(|p| {
+        p.source_contract.cast_method == CastMethodV4::Escape
+            && pending_cast_object_cost_v6(state, p.controller)
+                .is_ok_and(|(_, staged)| staged.is_some())
+    })
+}
+
+fn pending_cast_object_cost_v6(
+    state: &GameState,
+    viewer: PlayerId,
+) -> Result<(
+    Option<PendingCastObjectCostV6>,
+    Option<PendingStagedEscapeV1>,
+)> {
     let Some(pending) = &state.engine.pending_cast else {
-        return Ok(None);
+        return Ok((None, None));
     };
     engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
     if pending.source_contract.cast_method != CastMethodV4::Escape {
-        return Ok(None);
+        return Ok((None, None));
     }
     let definition = CARD_DEFS
         .get(pending.source_contract.card_def as usize)
         .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
-    // A printed escape already has a fixed projection, including its route menu.
-    if definition.escape.is_none() {
-        match engine::staged_escape_v1(state, pending).map_err(RlContractError)? {
-            engine::StagedEscapeV1::ChoosingRoute(_) => {
-                return Err(RlContractError("Escape route is not yet chosen".into()));
-            }
-            engine::StagedEscapeV1::Paying { groups, .. } => {
-                if groups.len() != 1 || !groups[0].escape {
-                    return Err(RlContractError(
-                        "staged Escape has multiple object cost groups".into(),
-                    ));
-                }
-            }
-        }
-    }
     let escape = engine::pending_escape_cost_v1(definition, pending)
         .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
-    let required_count = escape
-        .iter()
-        .find_map(|component| match component {
-            crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
-                Some(u32::from(*count))
-            }
-            _ => None,
-        })
-        .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
+    let count = escape.iter().find_map(|component| match component {
+        crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
+            Some(u32::from(*count))
+        }
+        _ => None,
+    });
+    // Preserve accepted route menus, including a provisional printed count.
+    if definition.escape.is_none() || count.is_none() {
+        if let Some(staged) = pending_staged_escape_v1(state, pending, viewer)? {
+            return Ok((None, Some(staged)));
+        }
+    }
+    let required_count =
+        count.ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
     let mut seen = HashSet::new();
     let selected = pending
         .sacrifice_chosen
@@ -7849,7 +7855,7 @@ fn pending_cast_object_cost_v6(state: &GameState) -> Result<Option<PendingCastOb
     let remaining_count = required_count
         .checked_sub(selected_count)
         .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
-    Ok(Some(PendingCastObjectCostV6 {
+    let fixed = PendingCastObjectCostV6 {
         source: card_ref(state, pending.spell)?,
         controller: pending.controller.into(),
         cast_method: CastMethodV4::Escape,
@@ -7857,6 +7863,75 @@ fn pending_cast_object_cost_v6(state: &GameState) -> Result<Option<PendingCastOb
         required_count,
         selected,
         remaining_count,
+    };
+    Ok((Some(fixed), None))
+}
+
+fn pending_staged_escape_v1(
+    state: &GameState,
+    pending: &engine::PendingCast,
+    viewer: PlayerId,
+) -> Result<Option<PendingStagedEscapeV1>> {
+    let staged = public_staged_escape_v1(state, pending)?;
+    let caster = pending.controller == viewer;
+    let stage = match staged.stage {
+        PublicStagedEscapeStageV1::ChoosingRoute { routes } => EscapeStageV1::ChoosingRoute {
+            routes: caster.then_some(routes),
+        },
+        PublicStagedEscapeStageV1::Paying {
+            breach_escape,
+            costs_chosen,
+            payment_order_chosen,
+            cost_groups,
+            x_options,
+        } => {
+            if matches!(cost_groups.as_slice(), [group] if group.escape && group.count.is_some()) {
+                return Ok(None);
+            }
+            let mut groups = Vec::with_capacity(cost_groups.len());
+            for group in cost_groups {
+                let covered_card_types = group.min_card_types.map(|_| {
+                    crate::eternal_cards_v1::card_type_count(state, &pending.sacrifice_chosen) as u8
+                });
+                if group.finished && covered_card_types < group.min_card_types {
+                    return Err(RlContractError(
+                        "Escape finished below its card type minimum".into(),
+                    ));
+                }
+                let can_finish = group.count.is_none()
+                    && !group.finished
+                    && engine::escape_can_finish_v1(state, pending).map_err(RlContractError)?;
+                // An earlier discard can also fund the later exile. Its identity
+                // remains private in both groups until the payment commits.
+                let selected = group
+                    .selected
+                    .into_iter()
+                    .map(|card| (caster || card.zone != Zone::Hand).then_some(card))
+                    .collect();
+                groups.push(EscapeGroupV1 {
+                    kind: group.kind,
+                    escape: group.escape,
+                    count: group.count,
+                    min_card_types: group.min_card_types,
+                    selected,
+                    covered_card_types,
+                    can_finish,
+                    finished: group.finished,
+                });
+            }
+            EscapeStageV1::Paying {
+                breach: breach_escape,
+                costs_chosen,
+                order_chosen: payment_order_chosen,
+                groups,
+                x_options: if caster { x_options } else { None },
+            }
+        }
+    };
+    Ok(Some(PendingStagedEscapeV1 {
+        source: staged.source,
+        controller: staged.controller,
+        stage,
     }))
 }
 

@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 mod breach_escape;
+mod staged_escape;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 const SAHEELI: &str = "Saheeli, Sublime Artificer";

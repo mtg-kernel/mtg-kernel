@@ -85,6 +85,7 @@ mod throne_tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum V4SearchStateErrorV1 {
     UnsupportedActionContract,
+    UnsupportedStagedEscape,
     NoLiveDecision,
     DecisionLocalLibrary,
     InvalidVisibleBinding,
@@ -256,6 +257,12 @@ fn encode_boundary_scratch(
             format!("{e:?}")
         })
     })?;
+    if observation.extensions.pending_staged_escape_v1.is_some() {
+        return Err(BoundaryFailure::at(
+            "scoring",
+            Error::UnsupportedStagedEscape,
+        )("UnsupportedStagedEscape".into()));
+    }
     if mode == V4SearchSampleMode::Legacy && observation.extensions.decision_local_library.is_some()
     {
         return Err(BoundaryFailure {
@@ -476,6 +483,9 @@ impl FastActorSessionV1 {
         mode: V4SearchSampleMode,
     ) -> PreparedV4SearchRootV1 {
         let inner = (|| -> Result<PreparedV4RootOkV1, Error> {
+            if crate::rl::has_staged_escape_v1(&self.state) {
+                return Err(Error::UnsupportedStagedEscape);
+            }
             if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
                 return Err(Error::UnsupportedActionContract);
             }
@@ -650,6 +660,9 @@ impl FastActorSessionV1 {
         let (after_scoring, after_slice) =
             match encode_boundary_scratch(&copy, d, mode, encoding_failure.is_some(), scratch) {
                 Ok(after) => after,
+                Err(failure) if failure.error == Error::UnsupportedStagedEscape => {
+                    return Err(failure.error)
+                }
                 Err(failure) => {
                     // Recording only (mtg-kernel#380): keep the inner error that
                     // the sampler's rejection kind does not carry.

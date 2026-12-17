@@ -1195,6 +1195,7 @@ pub enum FlatActionDecisionSliceErrorV1 {
     /// no row for (T15 retry-eligible coverage gap). Returned only at
     /// typed return sites, never inferred from diagnostic text.
     UnsupportedLegalAction,
+    UnsupportedStagedEscape,
     InsufficientActionCapacity {
         required: usize,
         available: usize,
@@ -9831,6 +9832,9 @@ impl FastActorSessionV1 {
         use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1 as Error;
         if self.current_response() != FastActorResponseV1::Decision(expected) {
             return Err(Error::InvalidDecision);
+        }
+        if crate::rl::has_staged_escape_v1(&self.state) {
+            return Err(Error::UnsupportedStagedEscape);
         }
         if !matches!(
             self.flat_action_contract_mode,
