@@ -902,6 +902,10 @@ jobs:
         if: matrix.group == 'eternal'
         run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures guide_of_souls_counter_crossing_grants_no_flying_or_angel_type
 
+      - name: Check a counterspell aimed at a Prepare spell that has left the stack
+        if: matrix.group == 'eternal'
+        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures ceased_prepared_recall
+
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
       # every target but the library's unit tests, which run in
