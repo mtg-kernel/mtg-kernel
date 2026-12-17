@@ -18,9 +18,18 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 49 lets a spell or ability that targeted a prepared copy resolve with an
+/// 52 lets a spell or ability that targeted a prepared copy resolve with an
 /// illegal target after that copy has left the stack, instead of halting
 /// (#1229).
+///
+/// 51 shows the exile cost when a card without a printed escape ability
+/// is cast using Underworld Breach's escape, so the game can continue
+/// (#1336).
+///
+/// 50 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
+/// more than eight mana in chosen taps and automatic payment. It hides
+/// taps whose output would overfill a color. A mana addition that still
+/// exceeds pool capacity stops the game (#1325).
 ///
 /// 48 keeps distinct tap costs under Damping Sphere and checks capacity
 /// after paying the cost and applying spending restrictions (#1323).
@@ -167,7 +176,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 49;
+pub const ENGINE_RULES_VERSION_V1: u32 = 52;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
