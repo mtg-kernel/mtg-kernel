@@ -2935,38 +2935,45 @@ mod tests {
             use crate::mana::ManaColor;
 
             for actor in [PlayerId::P0, PlayerId::P1] {
-                let mut state = ready_state_for(actor);
-                let land = put(&mut state, actor, "Geothermal Crevice", Zone::Battlefield);
-                put(&mut state, actor, "Contamination", Zone::Battlefield);
-                put(&mut state, actor, "Dark Ritual", Zone::Hand);
-                let extra =
-                    Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), None);
-                for session in [
-                    FastActorSessionV1::from_v3_fixture_state(state.clone()),
-                    FastActorSessionV1::from_cube_v1_fixture_state(state),
+                for (replacement, name, spell) in [
+                    ("Contamination", "Geothermal Crevice", "Dark Ritual"),
+                    ("Damping Sphere", "Phyrexian Tower", "Sol Ring"),
                 ] {
-                    let current = session.current.as_ref().unwrap();
-                    let row = |action| {
-                        let wanted = PolicyActionV5::Surface(SurfaceAction::Action(action));
-                        current
-                            .candidates
-                            .iter()
-                            .find(|c| c.policy_action == wanted)
-                            .unwrap()
-                    };
-                    let free = row(Action::ActivateManaAbility(land));
-                    let sacrifice = row(extra.clone());
-                    assert_ne!(free.semantic, sacrifice.semantic);
-                    assert_eq!(
-                        flat_validate_semantic_policy_pair_for_contract_v1(&session, sacrifice),
-                        Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
-                    );
-                    assert_eq!(
-                        flat_validate_origin_decision_for_contract_v1(&session, current),
-                        Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
-                    );
-                    assert!(v3_slice(&session).is_err());
-                    assert!(try_encoded_v4(&session).is_err());
+                    let mut state = ready_state_for(actor);
+                    let land = put(&mut state, actor, name, Zone::Battlefield);
+                    put(&mut state, actor, replacement, Zone::Battlefield);
+                    put(&mut state, actor, spell, Zone::Hand);
+                    let victim = (name == "Phyrexian Tower")
+                        .then(|| put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield));
+                    let extra =
+                        Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), victim);
+                    for session in [
+                        FastActorSessionV1::from_v3_fixture_state(state.clone()),
+                        FastActorSessionV1::from_cube_v1_fixture_state(state),
+                    ] {
+                        let current = session.current.as_ref().unwrap();
+                        let row = |action| {
+                            let wanted = PolicyActionV5::Surface(SurfaceAction::Action(action));
+                            current
+                                .candidates
+                                .iter()
+                                .find(|c| c.policy_action == wanted)
+                                .unwrap()
+                        };
+                        let free = row(Action::ActivateManaAbility(land));
+                        let sacrifice = row(extra.clone());
+                        assert_ne!(free.semantic, sacrifice.semantic);
+                        assert_eq!(
+                            flat_validate_semantic_policy_pair_for_contract_v1(&session, sacrifice),
+                            Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                        );
+                        assert_eq!(
+                            flat_validate_origin_decision_for_contract_v1(&session, current),
+                            Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                        );
+                        assert!(v3_slice(&session).is_err());
+                        assert!(try_encoded_v4(&session).is_err());
+                    }
                 }
             }
         }
