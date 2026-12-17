@@ -59579,27 +59579,27 @@ mod tests {
     }
 
     /// New targets for a spell with several can name a ceased Prepare copy
-    /// again. P1 casts Mystic Confluence at Recall and at Emeritus of
-    /// Ideation, then counters Recall. P0 takes the Confluence with
-    /// Commandeer and moves only its second target, which records both.
+    /// again. P1 casts Mystic Confluence at Recall and at P0's Myr Enforcer,
+    /// then counters Recall. P0 takes the Confluence with Commandeer and
+    /// moves only its second target, to P1's Enforcer, which records both.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
         let (p0, p1) = (PlayerId::P0, PlayerId::P1);
         let mut state = ready_game_with_libraries_in_main1(0);
-        let enforcer = put_on_battlefield(&mut state, p1, "Myr Enforcer");
+        let [old, new] =
+            [p0, p1].map(|player| put_on_battlefield(&mut state, player, "Myr Enforcer"));
         let commandeer = put_in_hand(&mut state, p0, "Commandeer");
         let confluence = put_in_hand(&mut state, p1, "Mystic Confluence");
         let counter = put_in_hand(&mut state, p1, "Counterspell");
         fence_pool(&mut state, p1, &[ManaColor::U; 4], 3);
         let recall = cast_prepared_recall_v1(&mut state);
         let recall_id = state.stack[0].v4.stack_item_id;
-        let emeritus = state.players[0].battlefield[0];
         let _ = advance_until_decision(&mut state);
         issue_and_step_for_test(&mut state, Action::CastSpell(confluence)).unwrap();
         // Counter a spell, return a creature and draw a card.
         issue_and_step_for_test(&mut state, Action::ChooseSpellMode(4)).unwrap();
-        for target in [recall, emeritus] {
+        for target in [recall, old] {
             issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
                 .unwrap();
         }
@@ -59609,10 +59609,7 @@ mod tests {
             panic!("only the Confluence is left: {:?}", state.stack);
         };
         assert_eq!(row.source, confluence);
-        assert_eq!(
-            row.targets,
-            [Target::Object(recall), Target::Object(emeritus)]
-        );
+        assert_eq!(row.targets, [Target::Object(recall), Target::Object(old)]);
         let id = row.v4.stack_item_id;
         let departed_at = prepare_departures_v1(&state, recall_id).next().unwrap();
         let check = |altered: &GameState| {
@@ -59653,8 +59650,8 @@ mod tests {
                         assert_eq!(legal_targets, [Target::Object(recall)]);
                         recall
                     } else {
-                        assert!(legal_targets.contains(&Target::Object(emeritus)));
-                        enforcer
+                        assert!(legal_targets.contains(&Target::Object(old)));
+                        new
                     };
                     assert_restores(&state);
                     issue_and_step_for_test(
@@ -59673,16 +59670,13 @@ mod tests {
             panic!("only the Confluence is left: {:?}", state.stack);
         };
         assert_eq!((row.v4.stack_item_id, row.controller), (id, p0));
-        assert_eq!(
-            row.targets,
-            [Target::Object(recall), Target::Object(enforcer)]
-        );
+        assert_eq!(row.targets, [Target::Object(recall), Target::Object(new)]);
         let records = targeted_records_v1(&state, id, recall);
         let &[_, again] = records.as_slice() else {
             panic!("the Confluence names Recall twice: {records:?}");
         };
         assert!(again > departed_at);
-        assert_eq!(targeted_records_v1(&state, id, enforcer), [again + 1]);
+        assert_eq!(targeted_records_v1(&state, id, new), [again + 1]);
         assert_eq!(check(&state), Ok(()));
         assert_eq!(stack_target_legalities(row, &state), Ok(vec![false, true]));
         assert_restores(&state);
@@ -59702,9 +59696,9 @@ mod tests {
         ));
         assert_eq!(state.engine.halted, None);
         assert!(state.stack.is_empty());
-        assert!(state.players[1].hand.contains(&enforcer));
+        assert!(state.players[1].hand.contains(&new));
         assert!(state.players[1].graveyard.contains(&confluence));
-        assert_eq!(state.objects.get(emeritus).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(old).zone, Zone::Battlefield);
         assert_eq!(state.players[0].hand.len(), hand + 1);
         assert_restores(&state);
     }
