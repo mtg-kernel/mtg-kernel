@@ -1480,14 +1480,21 @@ mod tests {
             // order. Historical hand/library counts are not stored by
             // CommittedEvent; those are checked below from the closed
             // alternating-draw formula and final zones.
-            assert_eq!(state.engine.event_history.len(), 14);
+            // The private turn anchor precedes the portable draw sequence.
+            let mut draws = state.engine.event_history.iter();
+            if crate::life_loss_turn_v1::enabled() {
+                assert_eq!(
+                    draws.next(),
+                    Some(&CommittedEvent::LifeLossTurnBeganV1 {
+                        turn: 1,
+                        active_player: PlayerId::P0,
+                    })
+                );
+            }
+            assert_eq!(draws.len(), 14);
             assert_eq!(case.expected_projection.draw_events.len(), 14);
-            for (event_index, (event, record)) in state
-                .engine
-                .event_history
-                .iter()
-                .zip(&case.expected_projection.draw_events)
-                .enumerate()
+            for (event_index, (event, record)) in
+                draws.zip(&case.expected_projection.draw_events).enumerate()
             {
                 assert_eq!(
                     record.global_event_ordinal,

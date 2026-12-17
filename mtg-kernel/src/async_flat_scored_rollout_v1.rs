@@ -4288,6 +4288,7 @@ mod tests {
         derive_native_trainer_opponent_action_seed_v1, NATIVE_TRAINER_SCHEDULE_CONTRACT_V1,
         NATIVE_TRAINER_SCHEDULE_VERSION_V1, PYTHON_REFERENCE_SEED_VERSION_V1,
     };
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -5960,12 +5961,14 @@ mod tests {
         assert_eq!(worker_owned.delay_worker_ms.load(Ordering::SeqCst), 123);
     }
 
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[derive(Default)]
     struct PacketGoldenScorer {
         counts: Vec<[usize; 11]>,
         payloads: Vec<String>,
     }
 
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     impl FlatBatchScorerV1 for PacketGoldenScorer {
         fn score_batch_v1(
             &mut self,
@@ -6026,6 +6029,8 @@ mod tests {
         }
     }
 
+    // The frozen packet digest includes the Pauper card_db_hash in each scorer contract.
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[test]
     fn first_five_scorer_packets_have_exact_safe_golden() {
         let _test_state = acquire_async_flat_scored_test_guard_v1();
