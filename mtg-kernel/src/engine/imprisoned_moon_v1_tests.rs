@@ -572,6 +572,118 @@ fn paid_young_creature_new_colorless_manual_and_automatic_mana_control_restore_b
     }
 }
 #[test]
+fn moon_removes_caretakers_object_cost_only_while_attached_both_seats() {
+    for p in [PlayerId::P0, PlayerId::P1] {
+        let mut s = ready(p, "Forest");
+        // The Caretaker started the turn in play. The newly cast Elf can
+        // help pay its cost even though the Elf cannot tap for mana yet.
+        let host = put(&mut s, p, "Saruli Caretaker", Zone::Battlefield);
+        let elf = spell(&mut s, p, "Llanowar Elves", &[], 1);
+        assert!(s.objects.get(elf).summoning_sick);
+        let plain = Action::ActivateManaAbility(host);
+        let printed = Action::ActivateManaAbilityWithCostTarget(host, ManaColor::G, elf);
+        let check_printed = |mut game: GameState| {
+            priority(&mut game, p);
+            let decision = next(&mut game);
+            assert!(!decision_offers_v1(&game, &decision, &plain));
+            assert!(decision_offers_v1(&game, &decision, &printed));
+            step(&mut game, printed.clone()).unwrap();
+            assert!(game.objects.get(host).tapped && game.objects.get(elf).tapped);
+            assert_eq!(game.players[p.index()].mana_pool, [0, 0, 0, 0, 1, 0]);
+        };
+        check_printed(s.clone());
+
+        let aura = moon(&mut s, p, host);
+        only_land(&s, host);
+        priority(&mut s, p);
+        let decision = next(&mut s);
+        let facts = crate::moon_public_v1::capture(&s, p).unwrap();
+        let mut rows = Vec::new();
+        crate::rl::for_each_mana_action(&s, p, p.into(), host, |semantic, action| {
+            let meaning = crate::moon_consumer_v1::action(Some(&facts), &semantic).unwrap();
+            rows.push((meaning, action));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            [(
+                Some(crate::moon_consumer_v1::ActionV1::TapForColorless),
+                plain.clone(),
+            )]
+        );
+        assert!(decision_offers_v1(&s, &decision, &plain));
+        for invalid in [
+            printed.clone(),
+            Action::ActivateManaAbilityWithCostTarget(host, ManaColor::C, elf),
+        ] {
+            assert!(!decision_offers_v1(&s, &decision, &invalid));
+            let before = s.clone();
+            assert!(step(&mut s, invalid).is_err());
+            assert_eq!(s, before);
+        }
+        // The priority search can skip this source because autopay
+        // already supplies the only legal activation.
+        let search =
+            crate::priority_action_windows_v1::mana_enables_action_v1(&s, p, &[host], false);
+        assert_eq!((search.hand_only_sources, search.activations), (0, 0));
+
+        spell(
+            &mut s,
+            p.opponent(),
+            "Broken Wings",
+            &[Target::Object(aura)],
+            3,
+        );
+        assert_eq!(s.objects.get(aura).zone, Zone::Graveyard);
+        check_printed(restore(&s));
+    }
+}
+
+#[test]
+fn moon_caretaker_manual_and_automatic_payment_after_reload_both_seats() {
+    for p in [PlayerId::P0, PlayerId::P1] {
+        for with_helper in [false, true] {
+            let mut s = ready(p, "Forest");
+            let host = spell(&mut s, p, "Saruli Caretaker", &[], 1);
+            moon(&mut s, p, host);
+            let elf = with_helper.then(|| spell(&mut s, p, "Llanowar Elves", &[], 1));
+            // Leave exactly one Island and the enchanted land to fund Think Twice.
+            let mut island = None;
+            for land in s.players[p.index()].battlefield.clone() {
+                if land != host && object_has_type(&s, land, CardType::Land) {
+                    let object = s.objects.get_mut(land);
+                    if island.is_none() && !object.tapped && object.card_def == id("Island") {
+                        island = Some(land);
+                    } else {
+                        object.tapped = true;
+                    }
+                }
+            }
+            let island = island.unwrap();
+            priority(&mut s, p);
+            let mut manual = s.clone();
+            let mut loaded = restore(&s);
+            for game in [&mut manual, &mut loaded] {
+                issue_and_step_for_test(game, Action::ActivateManaAbility(host)).unwrap();
+                assert_eq!(game.players[p.index()].mana_pool, [0, 0, 0, 0, 0, 1]);
+                assert!(game.objects.get(host).tapped);
+                assert!(!game.objects.get(island).tapped);
+                assert!(elf.is_none_or(|id| !game.objects.get(id).tapped));
+            }
+            assert_eq!(manual, loaded);
+            let mut automatic = restore(&s);
+            for (game, taps) in [(&mut loaded, 1), (&mut automatic, 2)] {
+                spell(game, p, "Think Twice", &[], taps);
+                assert!(game.objects.get(host).tapped && game.objects.get(island).tapped);
+                assert!(elf.is_none_or(|id| !game.objects.get(id).tapped));
+                assert_eq!(game.players[p.index()].mana_pool, [0; 6]);
+            }
+        }
+    }
+}
+
+#[test]
 fn paid_full_native_counter_and_neutral_face_preservation_both_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {
         let mut s = ready(p, "Forest");
