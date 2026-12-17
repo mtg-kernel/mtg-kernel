@@ -839,9 +839,9 @@ fn printed_mana_added(
         ManaAbilityAmountDef::Dynamic(V::Fixed(amount)) if amount > 0 => {
             format!("{amount} {{{mana}}}")
         }
-        // Tolarian Academy. `EffectOp::AddManaDynamic` adds eight at most.
+        // Tolarian Academy counts artifacts as the tap resolves.
         ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Artifact)) => {
-            format!("{{{mana}}} for each artifact you control (at most 8)")
+            format!("{{{mana}}} for each artifact you control")
         }
         ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature)) => {
             format!("{{{mana}}} for each creature you control")
@@ -3065,8 +3065,7 @@ mod printed_tap_mana_tests {
     }
 
     // Tolarian Academy: "{T}: Add {U} for each artifact you control." The
-    // opponent's artifact is not counted; zero artifacts add nothing. The
-    // engine adds eight at most, and the label says so.
+    // opponent's artifact is not counted. Zero artifacts add nothing.
     #[test]
     fn tolarian_academy_labels_blue_for_each_artifact_you_control_for_both_seats() {
         const ACADEMY: &str = "Tolarian Academy";
@@ -3087,15 +3086,12 @@ mod printed_tap_mana_tests {
                     &observation,
                     actor,
                     &[
-                        (
-                            ACADEMY,
-                            "Tap SELF: add {U} for each artifact you control (at most 8)",
-                        ),
+                        (ACADEMY, "Tap SELF: add {U} for each artifact you control"),
                         (MOUNTAIN, "Tap SELF: add 1 {R}"),
                     ],
                 );
                 let after = submit(&base, actor, ACADEMY, academy, ManaColor::U);
-                assert_pool(&after, actor, Some((ManaColor::U, artifacts.min(8))), None);
+                assert_pool(&after, actor, Some((ManaColor::U, artifacts)), None);
                 let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
                 assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
             }
