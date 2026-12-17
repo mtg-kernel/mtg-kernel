@@ -359,3 +359,156 @@ fn cube_resolving_draw_payment_uses_the_offered_amounts() {
         assert_eq!(selected.game_state().players[0].hand.len(), n);
     }
 }
+
+#[test]
+fn cube_activations_keep_printed_slots_and_current_mana() {
+    let mut state = ready_state();
+    let p = PlayerId::P0;
+    state.players[0].mana_pool = [5; 6];
+    let jace = put(&mut state, p, "Jace, the Mind Sculptor", Zone::Battlefield);
+    crate::planeswalker_v1::after_zone_change(&mut state, jace, None);
+    let rock = put(&mut state, p, "Grim Monolith", Zone::Battlefield);
+    state.objects.get_mut(rock).tapped = true;
+    put(&mut state, p, "Forensic Gadgeteer", Zone::Battlefield);
+    put(&mut state, p, "Zirda, the Dawnwaker", Zone::Battlefield);
+    let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+    let menu = prompt(&session);
+    for expected in [
+        "ability 1 of 4, loyalty +2",
+        "ability 2 of 4, loyalty 0",
+        "ability 3 of 4, loyalty -1",
+    ] {
+        assert!(
+            menu.actions
+                .iter()
+                .any(|a| a.label.contains("Jace, the Mind Sculptor") && a.label.contains(expected)),
+            "{expected}"
+        );
+    }
+    let selected = choose(&session, "ability 1 of 1, pay {1}");
+    assert_eq!(
+        selected.game_state().players[0]
+            .mana_pool
+            .iter()
+            .copied()
+            .sum::<u8>(),
+        29
+    );
+    assert_eq!(selected.game_state().stack.last().unwrap().source, rock);
+}
+
+fn cast_to_choice(mut state: crate::state::GameState, name: &str) -> Session {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
+    let source = put(&mut state, PlayerId::P0, name, Zone::Hand);
+    issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    for _ in 0..16 {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            _ => return Session::from_cube_v1_engine_windows_fixture_state(state),
+        }
+    }
+    panic!("no choice after casting {name}")
+}
+
+#[test]
+fn cube_payments_follow_the_actual_card_after_hand_reordering() {
+    for (name, cards, verb, kind) in [
+        (
+            "Mox Diamond",
+            ["Island", "Forest"],
+            "Discard",
+            Zone::Graveyard,
+        ),
+        (
+            "Subtlety",
+            ["Brainstorm", "Counterspell"],
+            "Exile",
+            Zone::Exile,
+        ),
+    ] {
+        let mut baseline = None;
+        for reverse in [false, true] {
+            let mut state = ready_state();
+            let ids = cards.map(|card| put(&mut state, PlayerId::P0, card, Zone::Hand));
+            if reverse {
+                state.players[0].hand.reverse();
+            }
+            let session = cast_to_choice(state, name);
+            let menu = prompt(&session);
+            assert_eq!(baseline.get_or_insert_with(|| menu.clone()), &menu);
+            for (card, id) in cards.into_iter().zip(ids) {
+                let row = menu
+                    .actions
+                    .iter()
+                    .find(|a| a.label.contains(&format!("{verb} {card} [")))
+                    .unwrap();
+                let chosen = choose(&session, &row.label);
+                assert_eq!(chosen.game_state().objects.get(id).zone, kind);
+            }
+        }
+    }
+}
+
+#[test]
+fn cube_spell_modes_match_every_registered_combination() {
+    use crate::card_def::{card_id_by_name, CARD_DEFS};
+    for (name, n) in [
+        ("Mystic Confluence", 10),
+        ("Fiery Confluence", 10),
+        ("Collective Brutality", 7),
+        ("Kolaghan's Command", 6),
+        ("Flame of Anor", 6),
+        ("Sheoldred's Edict", 3),
+        ("Suplex", 2),
+        ("Vraska's Final Mercy", 2),
+        ("Damn", 2),
+        ("Winds of Abandon", 2),
+        ("Brazen Borrower", 2),
+        ("Life // Death", 2),
+        ("Bonecrusher Giant", 2),
+        ("Dead // Gone", 2),
+        ("Detective's Phoenix", 2),
+        ("Embereth Shieldbreaker", 2),
+        ("Gandalf, Goblins' Bane", 2),
+        ("Springheart Nantuko", 2),
+    ] {
+        let def = &CARD_DEFS[usize::from(card_id_by_name(name).unwrap())];
+        let texts: BTreeSet<_> = (0..n)
+            .map(|index| {
+                modes::spell(def, index, n).unwrap_or_else(|| panic!("{name}, form {index}"))
+            })
+            .collect();
+        assert_eq!(texts.len(), usize::from(n), "{name}");
+        assert!(modes::spell(def, n, n).is_none());
+        if name == "Collective Brutality" {
+            assert!(modes::spell(def, 6, n)
+                .unwrap()
+                .ends_with("discard 2 to escalate"));
+        }
+    }
+}
+
+#[test]
+fn cube_trigger_modes_and_same_source_orders_describe_the_effect() {
+    let mut state = ready_state();
+    state.players[0].mana_pool = [5; 6];
+    put(&mut state, PlayerId::P1, "Gurmag Angler", Zone::Battlefield);
+    let modes = prompt(&cast_to_choice(
+        state.clone(),
+        "The Mightstone and Weakstone",
+    ));
+    assert!(modes
+        .actions
+        .iter()
+        .any(|a| a.label.contains("Draw two cards")));
+    assert!(modes.actions.iter().any(|a| a.label.contains("-5/-5")));
+    let orders = prompt(&cast_to_choice(state, "Uro, Titan of Nature's Wrath"));
+    assert_eq!(orders.actions.len(), 2);
+    let mut first = BTreeSet::new();
+    for a in orders.actions {
+        let gain = a.label.find("gain 3 life").unwrap();
+        let sacrifice = a.label.find("sacrifice unless escaped").unwrap();
+        first.insert(gain < sacrifice);
+    }
+    assert_eq!(first.len(), 2);
+}

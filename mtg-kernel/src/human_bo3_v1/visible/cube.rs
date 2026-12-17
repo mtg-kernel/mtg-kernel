@@ -5,6 +5,9 @@ use super::*;
 use crate::engine::OptionalCostChoice;
 use crate::rl::{ActionSemanticV1 as A, CardStableRefV1 as Card};
 
+mod facts;
+mod modes;
+
 pub(in crate::human_bo3_v1) fn project(
     menu: CubeMenu<'_>,
     prompt_seq: u64,
@@ -22,6 +25,7 @@ pub(in crate::human_bo3_v1) fn project(
     handles.order_handles(&initial, BTreeMap::new(), &(), true)?;
     let state = project_state(observation, &mut handles)?;
     let renderer = Renderer {
+        facts: facts::Facts::read(&menu, &handles),
         numbers: crate::engine::x_choices::display(session.game_state(), actions),
         observation,
         handles: &handles,
@@ -32,7 +36,7 @@ pub(in crate::human_bo3_v1) fn project(
             session.game_state(),
             action.clone(),
         );
-        rows.push((renderer.label(&display), index as u32));
+        rows.push((renderer.label(&display, index), index as u32));
     }
     distinguish(&mut rows);
     Ok(publish(state, rows, observation.acting_player, prompt_seq))
@@ -51,6 +55,7 @@ fn distinguish(rows: &mut [(String, u32)]) {
 }
 
 struct Renderer<'a> {
+    facts: facts::Facts,
     numbers: Option<(crate::engine::x_choices::Kind, Vec<u16>)>,
     observation: &'a v6::ObservationV6,
     handles: &'a Handles,
@@ -163,7 +168,13 @@ impl Renderer<'_> {
             PendingTriggerKindV2::TriggeredAbility if trigger.kicked => "kicked ",
             PendingTriggerKindV2::TriggeredAbility => "",
         };
-        format!("{} {kind}{occurrence}", self.card(source))
+        let summary = self
+            .facts
+            .triggers
+            .get(index)
+            .and_then(Option::as_ref)
+            .map_or(String::new(), |text| format!(" ({text})"));
+        format!("{} {kind}{occurrence}{summary}", self.card(source))
     }
 
     fn number(&self, index: u16) -> Option<String> {
@@ -182,7 +193,14 @@ impl Renderer<'_> {
         })
     }
 
-    fn label(&self, action: &A) -> String {
+    fn definition(&self, source: &Card) -> Option<&'static crate::card_def::CardDef> {
+        if !self.visible(source) {
+            return None;
+        }
+        crate::card_def::CARD_DEFS.get(usize::from(source.card_db_id))
+    }
+
+    fn label(&self, action: &A, index: usize) -> String {
         let actor = self.observation.acting_player;
         let context = &self.observation.projection.surface.engine_context;
         let card = |source: &Card| self.card(source);
@@ -271,18 +289,33 @@ impl Renderer<'_> {
                 labels::color(*mana_choice),
                 card(source)
             ),
-            A::ActivateAbility { source, .. } => format!("Activate {}", card(source)),
-            A::ChooseCastMode { source, mode, .. } => format!(
-                "Use {} cost for {}",
-                match mode {
-                    CastMode::Normal => "normal",
-                    CastMode::Alternative => "alternative",
-                },
-                card(source)
-            ),
+            A::ActivateAbility { source, .. } => {
+                let detail = self
+                    .facts
+                    .activations
+                    .get(index)
+                    .and_then(Option::as_deref)
+                    .unwrap_or("ability");
+                format!("Activate {}, {detail}", card(source))
+            }
+            A::ChooseCastMode { source, mode, .. } => {
+                let route = match mode {
+                    CastMode::Normal => "Normal",
+                    CastMode::Alternative => "Alternative",
+                };
+                let cost = self
+                    .definition(source)
+                    .and_then(|def| facts::cast_cost(def, *mode))
+                    .map_or(String::new(), |text| format!(" ({text})"));
+                format!("{route} cost for {}{cost}", card(source))
+            }
             A::ChooseKicker { source, pay, .. } | A::ChooseDivineKickerV44 { source, pay, .. } => {
+                let cost = self
+                    .definition(source)
+                    .and_then(|d| d.kicker_cost)
+                    .map_or(String::new(), |m| format!(" {}", labels::mana(m)));
                 format!(
-                    "{} kicker for {}",
+                    "{} kicker{cost} for {}",
                     answer(*pay, "Pay", "Decline"),
                     card(source)
                 )
@@ -292,11 +325,28 @@ impl Renderer<'_> {
                 mode_index,
                 mode_count,
                 ..
-            } => format!(
-                "{}: choice {} of {mode_count}",
-                card(source),
-                u16::from(*mode_index) + 1
-            ),
+            } => {
+                let text = if self.facts.mightstone && *mode_count == 2 {
+                    Some(answer(
+                        *mode_index == 0,
+                        "Draw two cards",
+                        "Give a creature -5/-5 this turn",
+                    ))
+                } else if context
+                    .pending_cast
+                    .as_ref()
+                    .is_some_and(|p| p.source.as_ref() == Some(source))
+                {
+                    self.definition(source)
+                        .and_then(|def| modes::spell(def, *mode_index, *mode_count))
+                } else {
+                    None
+                };
+                let text = text.unwrap_or_else(|| {
+                    format!("choice {} of {mode_count}", u16::from(*mode_index) + 1)
+                });
+                format!("{}: {text}", card(source))
+            }
             A::ChooseTarget {
                 source,
                 target,
@@ -362,8 +412,13 @@ impl Renderer<'_> {
                     CostKind::ChooseCreatureOrRevealCreature => "Choose",
                 };
                 format!(
-                    "{verb} {} for {} ({remaining} left to pick)",
+                    "{verb} {}{} for {} ({remaining} left to pick)",
                     card(candidate),
+                    match cost_kind {
+                        CostKind::ExileFromHandV1 => " from hand",
+                        CostKind::ExileFromGraveyard => " from your graveyard",
+                        _ => "",
+                    },
                     card(source)
                 )
             }
@@ -412,12 +467,7 @@ impl Renderer<'_> {
                     return format!("{name}: {text}");
                 }
                 if self.visible(source) {
-                    if let Some(text) = labels::cube_entry_option(
-                        source,
-                        *option_index,
-                        *option_count,
-                        self.observation,
-                    ) {
+                    if let Some(text) = self.facts.options.get(usize::from(*option_index)) {
                         return format!("{name}: {text}");
                     }
                     if let Some(PendingEffectChoiceSemanticV4::Options {

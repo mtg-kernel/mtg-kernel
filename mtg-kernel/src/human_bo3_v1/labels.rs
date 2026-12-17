@@ -140,7 +140,7 @@ pub(super) fn color(color: ManaColor) -> &'static str {
     }
 }
 
-fn mana(cost: Cost) -> String {
+pub(super) fn mana(cost: Cost) -> String {
     let mut text = String::new();
     for _ in 0..cost.x_count {
         text.push_str("{X}");
@@ -1077,30 +1077,22 @@ fn actor(action: &A) -> Option<PlayerSeatV1> {
 }
 
 #[cfg(feature = "eternal-fixtures")]
-pub(super) fn cube_entry_option(
+pub(super) fn cube_fetchland(
+    def: &card_def::CardDef,
     source: &CardStableRefV1,
-    index: u16,
-    count: u16,
-    observation: &ObservationV6,
+    index: u8,
+    ability: &card_def::ActivatedAbilityDef,
+    obs: &ObservationV6,
 ) -> Option<String> {
-    let human = observation.acting_player;
-    let input = LabelInput::from_v6(observation);
-    if let Some(fee) = shockland_entry_life_fee(source, count, &input, human)
-        .or_else(|| passage_entry_life_fee(source, count, &input, human))
-    {
-        return match index {
-            0 => Some(format!("Enter tapped without paying {fee} life")),
-            1 => Some(format!("Pay {fee} life")),
-            _ => None,
-        };
-    }
-    if usize::from(count) == PASSAGE_BASIC_LAND_TYPES.len()
-        && passage_entry_card(source, &input, human).is_some()
-    {
-        let (_, land_type, _) = PASSAGE_BASIC_LAND_TYPES.get(usize::from(index))?;
-        return Some(format!("Choose {land_type}"));
-    }
-    None
+    let (first, second) = fetchland_land_types(
+        def,
+        source,
+        index,
+        ability,
+        &LabelInput::from_v6(obs),
+        obs.acting_player,
+    )?;
+    Some(format!("search for a {first} or {second}"))
 }
 
 pub(super) fn label(
