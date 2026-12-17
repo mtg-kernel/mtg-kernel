@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 47 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
-/// more than eight mana in chosen taps and automatic payment (#1325).
+/// more than eight mana in chosen taps and automatic payment. It hides
+/// taps whose output would overfill a color. A mana addition that still
+/// exceeds pool capacity stops the game (#1325).
 ///
 /// 45 preserves distinct costs and effects under Contamination and
 /// checks space for the final ordinary and restricted mana (#1317).

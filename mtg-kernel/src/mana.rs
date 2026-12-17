@@ -1275,18 +1275,23 @@ fn solve_with_tap_bonuses<T>(
                     plan.granted_taps.push(id);
                 }
             }
-            let Some(full) = overflowing_tap(_state, _player, &mut plan, max_yield) else {
+            let source_for = |id| {
+                sources.iter().enumerate().find(|(i, source)| {
+                    !source.choices.is_empty()
+                        && _choices.map_or(source.id == id, |aliases| {
+                            !aliases.convoke[*i] && aliases.aliases[*i] == id
+                        })
+                })
+            };
+            let Some(full) = overflowing_tap(_state, _player, &mut plan, max_yield, |id, color| {
+                source_for(id).map_or(1, |(_, source)| source.yield_for(color))
+            }) else {
                 return Some((plan, payment));
             };
             // Retry without the overflowing mana ability. Keep the physical
             // permanent available to convoke or improvise. Each retry removes
             // a previously available source and never mutates the game.
-            let (index, _) = sources.iter().enumerate().find(|(i, source)| {
-                !source.choices.is_empty()
-                    && _choices.map_or(source.id == full, |aliases| {
-                        !aliases.convoke[*i] && aliases.aliases[*i] == full
-                    })
-            })?;
+            let (index, _) = source_for(full)?;
             sources.to_mut()[index].choices.clear();
         }
     }
@@ -1301,6 +1306,7 @@ fn overflowing_tap(
     player: PlayerId,
     plan: &mut PaymentPlan,
     max_yield: u8,
+    yield_for: impl Fn(ObjectId, ManaColor) -> u8,
 ) -> Option<ObjectId> {
     let initial = state.players[player.index()].mana_pool;
     let cap = usize::from(u8::MAX);
@@ -1336,9 +1342,12 @@ fn overflowing_tap(
                 .into_iter()
                 .enumerate()
         {
-            // Without a bonus, only a tap of this color can be responsible
-            // for an excess from ordinary surplus.
-            if extra == 0 && (index != color.pool_index() || credited[index] <= cap) {
+            // A tap spent in full contributed nothing to ordinary surplus.
+            if extra == 0
+                && (index != color.pool_index()
+                    || credited[index] <= cap
+                    || yield_for(id, color) <= plan.tap_amount(id))
+            {
                 continue;
             }
             credited[index] += extra;

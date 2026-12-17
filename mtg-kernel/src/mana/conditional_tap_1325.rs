@@ -236,6 +236,87 @@ fn tron_keeps_its_printed_yields() {
     }
 }
 
+fn check_colorless_capacity(state: &GameState, actor: PlayerId, source: ObjectId, amount: u8) {
+    let slot = ManaColor::C.pool_index();
+    let mut fits = state.clone();
+    fits.players[actor.index()].mana_pool[slot] = u8::MAX - amount;
+    issue_and_step_for_test(&mut fits, Action::ActivateManaAbility(source)).unwrap();
+    assert!(fits.objects.get(source).tapped);
+    assert!(fits.engine.halted.is_none());
+    assert_eq!(fits.players[actor.index()].mana_pool[slot], u8::MAX);
+
+    let mut full = state.clone();
+    full.players[actor.index()].mana_pool[slot] = u8::MAX - amount + 1;
+    assert_tap_refused(&mut full, source);
+}
+
+#[test]
+fn fixed_taps_require_room_for_the_whole_yield() {
+    for actor in SEATS {
+        for (name, amount) in [("Sol Ring", 2), ("Mana Vault", 3)] {
+            let mut state = ready_state_for(actor);
+            let rock = put(&mut state, actor, name, Zone::Battlefield);
+            check_colorless_capacity(&state, actor, rock, amount);
+        }
+    }
+}
+
+#[test]
+fn assembled_tower_checks_room_after_contamination() {
+    for actor in SEATS {
+        let mut state = ready_state_for(actor);
+        let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+        for name in ["Urza's Mine", "Urza's Power Plant"] {
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            state.objects.get_mut(land).tapped = true;
+        }
+        check_colorless_capacity(&state, actor, tower, 3);
+
+        put(
+            &mut state,
+            actor.opponent(),
+            "Contamination",
+            Zone::Battlefield,
+        );
+        state.players[actor.index()].mana_pool = [0, 0, 254, 0, 0, 255];
+        issue_and_step_for_test(&mut state, Action::ActivateManaAbility(tower)).unwrap();
+        assert!(state.objects.get(tower).tapped);
+        assert!(state.engine.halted.is_none());
+        assert_eq!(
+            state.players[actor.index()].mana_pool,
+            [0, 0, 255, 0, 0, 255]
+        );
+    }
+}
+
+#[test]
+fn academy_surplus_retry_keeps_the_first_island() {
+    for actor in SEATS {
+        let mut state = ready_state_for(actor);
+        let first = put(&mut state, actor, "Island", Zone::Battlefield);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        for _ in 0..9 {
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        }
+        let second = put(&mut state, actor, "Island", Zone::Battlefield);
+        state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 254;
+        let sources = super::gather_sources(actor, &state);
+        assert_eq!(sources[1].id, academy);
+        // Reserve the floating blue so the solver must tap two sources.
+        let plan = super::solve_in_state(
+            &[],
+            2,
+            super::FloatingPool::ordinary([0; 6]),
+            &sources,
+            &state,
+            actor,
+        )
+        .unwrap();
+        assert_eq!(plan.taps, [(first, ManaColor::U), (second, ManaColor::U)]);
+        assert_eq!(plan.surplus, [0; 6]);
+    }
+}
+
 #[test]
 fn occupied_pool_reserves_room_before_tapping() {
     for color in [ManaColor::U, ManaColor::W] {

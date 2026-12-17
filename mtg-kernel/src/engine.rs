@@ -20214,15 +20214,9 @@ fn available_mana_ability_choices_unreplaced_into(
                     }
                 }
             } else {
-                #[cfg(not(feature = "eternal-fixtures"))]
-                let fits = plain_tap_fits(color);
-                #[cfg(feature = "eternal-fixtures")]
                 let fits = match def.conditional_tap_yield {
-                    Some(
-                        value @ (DynamicValueDef::ControlledPermanentsWithType(_)
-                        | DynamicValueDef::UrzasLandsIfMetalcraftV1),
-                    ) => tap_output_fits(state, player, source, color, value),
-                    _ => plain_tap_fits(color),
+                    Some(value) => tap_output_fits(state, player, source, color, value),
+                    None => plain_tap_fits(color),
                 };
                 #[cfg(feature = "popular-202612-fixtures")]
                 let fits =
@@ -20651,9 +20645,6 @@ fn damped_activation_choice(
         .ok_or_else(|| format!("{source} cannot currently produce {{C}}"))
 }
 
-/// The three counting lands and their tap bonuses each add at most
-/// one unit per permanent. Contamination checks its own final output.
-#[cfg(feature = "eternal-fixtures")]
 fn tap_output_fits(
     state: &GameState,
     player: PlayerId,
@@ -20661,33 +20652,46 @@ fn tap_output_fits(
     color: ManaColor,
     value: DynamicValueDef,
 ) -> bool {
-    let mut pool = state.players[player.index()].mana_pool;
-    let permanents = state
-        .players
-        .iter()
-        .map(|p| p.battlefield.len())
-        .sum::<usize>();
-    let upper = permanents.saturating_mul(2);
-    if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper)
-        || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf)
+    let pool = state.players[player.index()].mana_pool;
+    #[cfg(not(feature = "eternal-fixtures"))]
     {
-        return true;
+        // Only Tron has a conditional yield in these catalogs.
+        let _ = source;
+        let room = u8::MAX - pool[color.pool_index()];
+        room >= 3 || mana::conditional_tap_yield(value, player, state) <= room
     }
-    let amount = mana::conditional_tap_yield(value, player, state);
-    let (color, amount) = if amount >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        (ManaColor::C, 1)
-    } else {
-        (color, amount)
-    };
-    let slot = &mut pool[color.pool_index()];
-    let Some(after_tap) = slot.checked_add(amount) else {
-        return false;
-    };
-    *slot = after_tap;
-    crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
-        .into_iter()
-        .zip(pool)
-        .all(|(extra, current)| extra <= usize::from(u8::MAX - current))
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let mut pool = pool;
+        let permanents = state
+            .players
+            .iter()
+            .map(|p| p.battlefield.len())
+            .sum::<usize>();
+        // At most one bonus per permanent, plus a count or up to six printed mana.
+        let upper = permanents.saturating_add(permanents.max(6));
+        if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper)
+            || contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf)
+        {
+            return true;
+        }
+        let amount = mana::conditional_tap_yield(value, player, state);
+        let (color, amount) =
+            if amount >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, source) {
+                (ManaColor::C, 1)
+            } else {
+                (color, amount)
+            };
+        let slot = &mut pool[color.pool_index()];
+        let Some(after_tap) = slot.checked_add(amount) else {
+            return false;
+        };
+        *slot = after_tap;
+        crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
+            .into_iter()
+            .zip(pool)
+            .all(|(extra, current)| extra <= usize::from(u8::MAX - current))
+    }
 }
 
 /// Resolve a plain tap without charging the land's own costs or attaching
