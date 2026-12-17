@@ -2931,6 +2931,28 @@ mod printed_tap_mana_tests {
         );
     }
 
+    #[test]
+    fn canyon_and_grove_show_only_the_tap_and_life_cost_for_both_seats() {
+        for actor in SEATS {
+            for (name, colors) in [
+                ("Sunbaked Canyon", [ManaColor::R, ManaColor::W]),
+                ("Waterlogged Grove", [ManaColor::G, ManaColor::U]),
+            ] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, name, Zone::Battlefield);
+                let (prompt, rows) = project(&mut state, actor);
+                let shown = shown_in(&prompt, name, Zone::Battlefield);
+                for mana in colors {
+                    let label = format!("Tap {shown} and pay 1 life: add 1 {{{}}}", color(mana));
+                    assert_eq!(
+                        issued(&rows, &label),
+                        Action::ActivateManaAbilityChoice(land, mana)
+                    );
+                }
+            }
+        }
+    }
+
     // Sol Ring and Mana Crypt: "{T}: Add {C}{C}." Mana Vault: "{T}: Add
     // {C}{C}{C}." Mountain is the ordinary control.
     #[test]
@@ -5038,7 +5060,7 @@ fn label_common(
             if let Some(extra) = extra_cost {
                 if costs.is_empty() {
                     costs = format!("Pay {}", mana(extra));
-                } else {
+                } else if extra != Cost::zero() {
                     costs.push_str(&format!("; pay {}", mana(extra)));
                 }
             }
