@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 46 counts artifacts and enchantments beyond eight for Tolarian
-/// Academy and Serra's Sanctum in chosen taps and automatic payment (#1325).
+/// 46 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
+/// more than eight mana in chosen taps and automatic payment (#1325).
 ///
 /// 43 keeps the colorless tap granted by Imprisoned in the Moon free
 /// of the enchanted permanent's printed object costs (#1316).

@@ -20106,9 +20106,7 @@ fn available_mana_ability_choices_unreplaced_into(
                 }
             }
             #[cfg(feature = "eternal-fixtures")]
-            if let Some(value @ DynamicValueDef::ControlledPermanentsWithType(_)) =
-                def.conditional_tap_yield
-            {
+            if let Some(value) = def.conditional_tap_yield {
                 if !tap_output_fits(state, player, source, true, color, Some(value)) {
                     continue;
                 }
@@ -20458,8 +20456,7 @@ fn damped_mana_choice(
     {
         match definition.mana_ability_def {
             Some(rich) => rich,
-            // The legacy tap-for-one recipe, or a conditional yield (an
-            // assembled Urza land, Serra's Sanctum, Tolarian Academy).
+            // A plain tap for one or a conditional yield.
             None => {
                 return definition
                     .conditional_tap_yield
@@ -20580,8 +20577,8 @@ fn damped_activation_choice(
         .ok_or_else(|| format!("{source} cannot currently produce {{C}}"))
 }
 
-/// Reserve the land's output and up to one bonus per permanent. Only
-/// count the exact output near capacity. None means Contamination's {B}.
+/// Reserve the source's output and up to one bonus per permanent.
+/// None means Contamination's single {B}.
 #[cfg(feature = "eternal-fixtures")]
 fn tap_output_fits(
     state: &GameState,
@@ -20589,7 +20586,7 @@ fn tap_output_fits(
     source: ObjectId,
     printed: bool,
     color: ManaColor,
-    count: Option<DynamicValueDef>,
+    yield_def: Option<DynamicValueDef>,
 ) -> bool {
     let mut pool = state.players[player.index()].mana_pool;
     let permanents = state
@@ -20597,11 +20594,26 @@ fn tap_output_fits(
         .iter()
         .map(|p| p.battlefield.len())
         .sum::<usize>();
-    let upper = permanents.saturating_add(if count.is_some() { permanents } else { 1 });
+    // Avoid scanning the battlefield for counts or Tron pieces unless
+    // the pool could fill. Fixed amounts can exceed the battlefield size.
+    let maximum = match yield_def {
+        None => 1,
+        Some(
+            DynamicValueDef::ControlledPermanentsWithType(_)
+            | DynamicValueDef::UrzasLandsIfMetalcraftV1,
+        ) => permanents,
+        Some(DynamicValueDef::AmountIfControllerControlsEach {
+            amount_when_met,
+            amount_otherwise,
+            ..
+        }) => usize::from(amount_when_met.max(amount_otherwise)),
+        Some(value) => usize::from(mana::conditional_tap_yield(value, player, state)),
+    };
+    let upper = permanents.saturating_add(maximum);
     if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper) {
         return true;
     }
-    let (color, amount) = if let Some(value) = count {
+    let (color, amount) = if let Some(value) = yield_def {
         // Contamination checks the replacement and bonuses separately.
         if contamination_replaces_tap(state, source, ManaAbilityCostDef::TapSelf) {
             return true;

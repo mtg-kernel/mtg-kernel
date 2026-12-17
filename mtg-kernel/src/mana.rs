@@ -1330,15 +1330,15 @@ fn overflowing_tap(
     for &(id, color) in &plan.taps {
         peak[color.pool_index()] += usize::from(plan.tap_amount(id));
     }
-    for &(id, _) in &plan.taps {
+    for &(id, color) in &plan.taps {
         for (index, extra) in
             crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id))
                 .into_iter()
                 .enumerate()
         {
-            // A large ordinary surplus can need the same debit swap even
-            // when this tap has no triggered bonus.
-            if extra == 0 && credited[index] <= cap {
+            // Without a bonus, only a tap of this color can be responsible
+            // for an excess from ordinary surplus.
+            if extra == 0 && (index != color.pool_index() || credited[index] <= cap) {
                 continue;
             }
             credited[index] += extra;
@@ -1422,18 +1422,14 @@ pub fn delve_payment_plan(
     None
 }
 
-/// The planner and the printed tap program share one byte per color.
-/// Preserve the previous limit for Urza's Workshop under metalcraft.
+/// The planner and the printed tap program share the pool's byte limit.
 pub(crate) fn conditional_tap_yield(
     value: crate::card_def::DynamicValueDef,
     controller: PlayerId,
     state: &GameState,
 ) -> u8 {
-    let maximum = match value {
-        crate::card_def::DynamicValueDef::ControlledPermanentsWithType(_) => i32::from(u8::MAX),
-        _ => 8,
-    };
-    crate::engine::evaluate_dynamic_value(state, value, controller).clamp(0, maximum) as u8
+    crate::engine::evaluate_dynamic_value(state, value, controller).clamp(0, i32::from(u8::MAX))
+        as u8
 }
 
 pub fn gather_sources(player: PlayerId, state: &GameState) -> Vec<ManaSource> {

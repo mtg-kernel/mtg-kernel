@@ -138,21 +138,64 @@ fn byte_limit_and_one_above() {
 }
 
 #[test]
-fn workshop_keeps_its_metalcraft_limit() {
+fn workshop_counts_nine_urzas_lands_only_with_metalcraft() {
+    for actor in SEATS {
+        for (artifacts, name, amount) in [(2, "Sol Ring", 1), (3, PORTAL, 9)] {
+            let mut state = ready_state_for(actor);
+            let land = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
+            for _ in 0..8 {
+                let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+                state.objects.get_mut(tower).tapped = true;
+            }
+            for _ in 0..artifacts {
+                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            let mut chosen = state.clone();
+            issue_and_step_for_test(&mut chosen, Action::ActivateManaAbility(land)).unwrap();
+            assert_eq!(
+                chosen.players[actor.index()].mana_pool,
+                [0, 0, 0, 0, 0, amount]
+            );
+            cast(&mut state, spell);
+            assert!(state.objects.get(land).tapped);
+            assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        }
+    }
+}
+
+#[test]
+fn tron_keeps_its_printed_yields() {
     let actor = PlayerId::P0;
-    let mut state = ready_state_for(actor);
-    let land = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
-    for _ in 0..8 {
-        let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
-        state.objects.get_mut(tower).tapped = true;
+    let pieces = [
+        ("Urza's Tower", 3),
+        ("Urza's Mine", 2),
+        ("Urza's Power Plant", 2),
+    ];
+    for (name, assembled) in pieces {
+        for complete in [false, true] {
+            let mut state = ready_state_for(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            if complete {
+                for (other, _) in pieces {
+                    if other != name {
+                        let id = put(&mut state, actor, other, Zone::Battlefield);
+                        state.objects.get_mut(id).tapped = true;
+                    }
+                }
+            }
+            let amount = if complete { assembled } else { 1 };
+            let sources = super::gather_sources(actor, &state);
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].yield_per_tap, amount);
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = u8::MAX - amount;
+            issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            assert_eq!(
+                state.players[0].mana_pool[ManaColor::C.pool_index()],
+                u8::MAX
+            );
+        }
     }
-    for _ in 0..3 {
-        put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-    }
-    let spell = put(&mut state, actor, PORTAL, Zone::Hand);
-    assert!(issue_and_step_for_test(&mut state, Action::CastSpell(spell)).is_err());
-    issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
-    assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 8);
 }
 
 #[test]
