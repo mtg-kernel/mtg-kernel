@@ -475,12 +475,20 @@ fn a_ceased_prepared_recall_target_needs_its_announcement_during_its_lifetime() 
         assert_eq!(check(&wrong), refused(LACKING));
     }
 
-    // A genuine record cannot mask a late duplicate for a single target.
+    // A genuine record cannot mask a duplicate for a single target, late or not.
     let end = state.engine.event_history.len();
     assert_eq!(
         check(&with_event_again(&state, targeted_at, end)),
         refused(LIFETIME)
     );
+    let mut twice = with_event_again(&state, targeted_at, targeted_at);
+    shift_cast_receipts(&mut twice, &[lower, upper], 1);
+    assert_eq!(
+        named(&twice, lower_id, recall),
+        [targeted_at, targeted_at + 1]
+    );
+    assert_eq!(check(&twice), refused(LIFETIME));
+    assert_eq!(restore(&twice), Err((lower, LIFETIME.into())));
 }
 
 /// Both players pass until Chandra's trigger has copied the Counterspell at
@@ -949,6 +957,9 @@ fn a_confluence_aimed_twice_at_a_ceased_prepared_recall_names_it_once() {
     let twice = with_event_again(&state, records[0], end);
     assert_eq!(check(row, &twice), refused(LIFETIME));
     assert_eq!(restore(&twice), Err((confluence, LIFETIME.into())));
+    let mut twice = with_event_again(&state, records[0], records[0]);
+    shift_cast_receipts(&mut twice, &[confluence, counter], 1);
+    assert_eq!(check(row, &twice), refused(LIFETIME));
 
     // Every target is illegal, so P1 draws nothing.
     let hand = state.players[1].hand.len();
@@ -964,14 +975,9 @@ fn a_confluence_aimed_twice_at_a_ceased_prepared_recall_names_it_once() {
 fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() {
     let (mut state, recall) = prepared_recall_on_the_stack(P0);
     let blue = ManaColor::U;
-    let colors = [ManaColor::R, blue, blue, blue, blue, blue, blue];
-    let cards = [
-        "Lightning Bolt",
-        "Counterspell",
-        "Misdirection",
-        "Counterspell",
-    ];
-    let [bolt, lower, redirect, upper] = give(&mut state, P1, cards, &colors, 3);
+    let colors = [ManaColor::R, blue, blue, blue, blue];
+    let cards = ["Lightning Bolt", "Counterspell", "Misdirection"];
+    let [bolt, lower, redirect] = give(&mut state, P1, cards, &colors, 3);
     cast(&mut state, P1, bolt, &[Target::Player(P0)]);
     cast_at(&mut state, P1, lower, bolt);
     cast_at(&mut state, P1, redirect, lower);
@@ -983,6 +989,8 @@ fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() 
     assert_restores(&state);
     let action = Action::ChooseEffectTarget(Target::Object(recall));
     issue_and_step_for_test(&mut state, action).unwrap();
+    // Only now, since Misdirection could have exiled it as its cost.
+    let [upper] = give(&mut state, P1, ["Counterspell"], &[blue; 2], 0);
     cast_at(&mut state, P1, upper, recall);
     resolve_top(&mut state);
 

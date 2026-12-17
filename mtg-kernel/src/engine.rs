@@ -8897,9 +8897,9 @@ impl CeasedPrepareV1 {
 /// named it before the next one was made. A spell or copy with no record of
 /// its own proves nothing.
 ///
-/// Any earlier action of a copied spell counts, not only its last. An ability
-/// that triggers on the cast (Chandra, Hope's Beacon) copies the targets the
-/// spell had then, even if they changed since.
+/// Any earlier action of a copied spell counts, not only its last. A trigger
+/// that stored the spell at its cast (Chandra, Hope's Beacon) copies the
+/// targets the spell had then, even if they changed before it left (#1331).
 fn inherits_ceased_prepare_target_v1(
     state: &GameState,
     mut origin: SpellCopyOriginV4,
@@ -8944,11 +8944,11 @@ fn inherits_ceased_prepare_target_v1(
 ///   from the one that chose it on names it.
 /// - A spell copy made after the departure has the target from the spell it
 ///   copies ([`inherits_ceased_prepare_target_v1`]). Its first action names it.
-/// - New targets for the whole spell (Commandeer) can name it again after the
-///   departure, since it stays where no other target is legal. Only a change
-///   is recorded, and the new target is never the ceased copy. So that action
-///   names another target too, unless the new one is a player, whom no record
-///   names.
+/// - Only a change of targets is recorded, so no action repeats the one before
+///   it. New targets for the whole spell (Commandeer) can name the Prepare copy
+///   again after the departure, since it stays where no other target is legal.
+///   What changed is another target, so that action names it too, unless it is
+///   a player, whom no record names.
 /// - A spell copy has no action until its targets are final. In a restored
 ///   game, only Storm copies still to be offered new targets have none.
 fn check_ceased_prepare_targeting_v1(
@@ -9015,12 +9015,10 @@ fn check_ceased_prepare_targeting_v1(
     });
     let unchanged = actions.windows(2).any(|pair| {
         let (before, action) = (&pair[0], &pair[1]);
-        let names_another = action
-            .names
-            .iter()
-            .any(|name| *name != prepared.incarnation);
-        let repeats = action.names.len() == slots && action.names == before.names;
-        action.at > prepared.departed_at && (repeats || !(names_another || takes_player))
+        let one_target = action.names.len() == 1 && !takes_player;
+        let shows_every_target = one_target || action.names.len() == slots;
+        (shows_every_target && action.names == before.names)
+            || (one_target && prepared.named_by(action) && action.at > prepared.departed_at)
     });
     if !chosen || !in_order || unchanged {
         return Err("ceased Prepare target was not chosen during its stack lifetime".into());
