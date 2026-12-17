@@ -864,6 +864,7 @@ jobs:
             replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision \
             replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate \
             every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_crossing \
+            t17_r12_special_tests::arena_of_glory_ arena_exert_checkpoint_names_the_arena \
             a_free_forest_tap_keeps_the_response_window_without_filter_mana
 
       - name: Check frozen FlatV2 replays with the Eternal catalog

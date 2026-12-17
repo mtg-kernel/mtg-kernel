@@ -81,7 +81,7 @@ mod compound_cast_cost_v1;
 mod counter_distribution_v1;
 pub(crate) mod manual_payment_v1;
 #[cfg(feature = "eternal-fixtures")]
-mod replaced_mana_v1;
+pub(crate) mod replaced_mana_v1;
 #[path = "spell_costs_v1.rs"]
 #[allow(dead_code)]
 mod spell_costs_v1;
@@ -21357,6 +21357,14 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
                 if !crate::standard_statics_v1::activation_condition_met(state, id, i) {
+                    continue;
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if i == 0 && def.name == crate::eternal_legacy_e7a_v1::ARENA_OF_GLORY {
+                    // The exert tap also needs room for the immediate mana triggers.
+                    if replaced_mana_v1::arena_exert_payment(state, player, id).is_some() {
+                        out.push((id, 0));
+                    }
                     continue;
                 }
                 if can_pay_activation_components(ability.cost, player, id, state)

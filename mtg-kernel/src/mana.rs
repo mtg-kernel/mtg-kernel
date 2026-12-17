@@ -2361,6 +2361,27 @@ fn permits_creature_ability(
     }
 }
 
+/// A tap trigger can require a particular ordinary slot to be freed.
+/// Test that debit with the same spending permissions as the normal plan.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_from_ordinary_color_v1(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    index: usize,
+) -> Option<PaymentPlan> {
+    let mut pool = [0; 6];
+    pool[index] = state.players[player.index()].mana_pool[index];
+    solve_in_state(
+        cost.pips,
+        cost.generic_for_x(0),
+        FloatingPool::ordinary(pool),
+        &[],
+        state,
+        player,
+    )
+}
+
 pub(crate) fn plan_activation_mana_v1(
     cost: &Cost,
     x: u8,
@@ -2400,7 +2421,10 @@ pub(crate) fn plan_activation_mana_v1(
         .iter()
         .enumerate()
         .filter(|(_, unit)| {
-            noncast_payment_admits_v1(unit)
+            // Arena of Glory's units have a source tag for haste, but no
+            // spending restriction. The ordinary planner admits them too.
+            unit.restriction == crate::card_def::ManaSpendRestrictionDef::Unrestricted
+                || noncast_payment_admits_v1(unit)
                 || (eligible && permits_creature_ability(state, source, unit))
         })
         .map(|(index, unit)| (index, unit.color))
