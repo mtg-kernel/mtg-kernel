@@ -73,6 +73,10 @@ No synthetic result measures gameplay, speed or GPU reproducibility.
 
 ## Integration with a supervised run
 
+For a bounded qualification or separately authorized study use the
+[supervisor](paper_ppo_supervisor_v1.md). The following library interface
+expects its caller to own the resource limits, accounting and replay.
+
 Use `python` and `python/tools` on the Python import path. Import `Run`
 and `checked_start` from `paper_ppo_v1.trainer` and `Pin` from
 `paper_ppo_v1.store`. The trusted caller owns a single exclusive process,
@@ -142,8 +146,13 @@ Python owner, without a remote optimizer service or a node cache.
 * Each seat uses its own combat style. Both arms use name-level hand
   knowledge. The [graph encoder](../../mtg-kernel/src/xmage_graph_v1.rs)
   excludes hidden cards before building shared nodes, preserves historical
-  stack occurrences and numbers nodes in visible traversal order. Arena
-  IDs serve only as internal keys. The encoder uses Kernel substitutes for
+  stack occurrences and uses arena IDs as internal keys. The private
+  native packet can list revealed cards in arena order. Before scoring,
+  counting vocabulary rows or drawing dropout masks, the
+  [consumer](../../python/tools/paper_ppo_v1/revealed.py) sorts those
+  siblings by their public name feature and renumbers the graph. It
+  remaps node references without changing action order or Boolean columns.
+  The encoder uses Kernel substitutes for
   some rules text. A shared mana node can give identical logits to different
   costs, including which creature Saruli Caretaker taps. The legal indices,
   their individual probability mass and the selected cost stay distinct.
