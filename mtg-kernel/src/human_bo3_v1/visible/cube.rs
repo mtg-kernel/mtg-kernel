@@ -269,6 +269,27 @@ impl Renderer<'_> {
                     .map_or(String::new(), |c| format!(" using {}", card(c)));
                 format!("Use mana ability of {name}{choice}{payment}")
             }
+            A::ActivateReplacedManaAbilityV1 {
+                source,
+                ability,
+                cost_target,
+                ..
+            } => {
+                use crate::engine::ReplacedManaAbilityV1::{Printed, Restricted};
+                // The color identifies the ability before replacement.
+                let (kind, original) = match ability {
+                    Printed(c) => ("printed", *c),
+                    Restricted(c) => ("restricted", *c),
+                };
+                let payment = cost_target.as_ref().map_or(String::new(), |target| {
+                    format!(", paying with {}", card(target))
+                });
+                format!(
+                    "Tap {} using its {kind} {{{}}} ability{payment} (mana replaced)",
+                    card(source),
+                    labels::color(original)
+                )
+            }
             A::ActivateLandTypeManaV1 {
                 source,
                 mana_choice,

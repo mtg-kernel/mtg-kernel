@@ -190,6 +190,7 @@ fn belongs(a: &A, id: ObjectId) -> bool {
         | A::ActivateAbility { source, .. }
         | A::ActivateManaAbility { source, .. }
         | A::ActivateLandTypeManaV1 { source, .. }
+        | A::ActivateReplacedManaAbilityV1 { source, .. }
         | A::ActivateManaAbilityWithTwoCostTargetsV1 { source, .. } => source.arena_id == id.0,
         A::ChooseAttackerInclusion {
             attacker,

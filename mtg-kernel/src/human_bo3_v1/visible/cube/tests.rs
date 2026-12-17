@@ -362,6 +362,70 @@ fn cube_resolving_draw_payment_uses_the_offered_amounts() {
 }
 
 #[test]
+fn cube_replaced_mana_names_the_original_ability_and_only_visible_cards() {
+    use crate::engine::ReplacedManaAbilityV1::{Printed, Restricted};
+    let mut state = ready_state();
+    let land = put(
+        &mut state,
+        PlayerId::P0,
+        "Plaza of Heroes",
+        Zone::Battlefield,
+    );
+    let payment = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let hidden = put(&mut state, PlayerId::P1, "Mountain", Zone::Hand);
+    let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+    let d = decision(&session);
+    let (observation, _, _) = Projector::new_v4(d.acting_player)
+        .decision_input(&session, d)
+        .unwrap();
+    let handles = Handles::new(&observation).unwrap();
+    // Cube refuses replaced taps at the binding boundary. Exercise the
+    // renderer directly with visible handles from an ordinary position.
+    let renderer = Renderer {
+        facts: facts::Facts::default(),
+        numbers: None,
+        observation: &observation,
+        handles: &handles,
+    };
+    let reference = |id| crate::rl::card_ref(session.game_state(), id).unwrap();
+    let label = |source, ability, target: Option<crate::ids::ObjectId>| {
+        renderer.label(
+            &A::ActivateReplacedManaAbilityV1 {
+                actor: d.acting_player,
+                source: reference(source),
+                ability,
+                cost_target: target.map(reference),
+            },
+            0,
+        )
+    };
+    for (ability, kind) in [
+        (Printed(ManaColor::W), "printed"),
+        (Restricted(ManaColor::W), "restricted"),
+    ] {
+        let tap = format!("Tap Plaza of Heroes [c1] using its {kind} {{W}} ability");
+        assert_eq!(label(land, ability, None), format!("{tap} (mana replaced)"));
+        assert_eq!(
+            label(land, ability, Some(payment)),
+            format!("{tap}, paying with Llanowar Elves [c2] (mana replaced)")
+        );
+        assert_eq!(
+            label(land, ability, Some(hidden)),
+            format!("{tap}, paying with the card (mana replaced)")
+        );
+    }
+    assert_eq!(
+        label(hidden, Printed(ManaColor::R), None),
+        "Tap the card using its printed {R} ability (mana replaced)"
+    );
+}
+
+#[test]
 fn cube_activations_keep_printed_slots_and_current_mana() {
     let mut state = ready_state();
     let p = PlayerId::P0;
