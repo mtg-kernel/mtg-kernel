@@ -2297,6 +2297,46 @@ fn check_stack_x(state: &mut GameState, spell: ObjectId, x: u16, value: u16) {
 }
 
 #[test]
+fn herald_public_escape_options_match_the_ballista_x_announced_after_reload() {
+    for caster in [P0, P1] {
+        let mut state = herald_game(caster, 3);
+        put(&mut state, caster, "Underworld Breach", Zone::Battlefield);
+        let spell = put(&mut state, caster, "Walking Ballista", Zone::Graveyard);
+        let fuel = ["Island", "Forest", "Ponder", "Swamp"]
+            .map(|name| put(&mut state, caster, name, Zone::Graveyard));
+        pool(&mut state, caster, &[], 5);
+        cast(&mut state, spell, &[]);
+        for &card in &fuel[..3] {
+            assert!(matches!(
+                next(&mut state), Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&card)
+            ));
+            act(&mut state, Action::ChooseCostTarget(card));
+        }
+        check_x_menu(&mut state, caster, spell, 4);
+        let mut replay = restored(&state);
+        let mut public = replay.clone();
+        mtg_kernel::rl::enable_public_shroud_v1(&mut public);
+        let surface = mtg_kernel::policy_surface_v5::PolicySurfaceV5::new();
+        let observation =
+            mtg_kernel::rl::observe_policy_v5(&public, &surface, caster, 0, 0, 0, 1).unwrap();
+        let view = serde_json::to_value(observation).unwrap();
+        assert_eq!(
+            view["projection"]["staged_escape"]["stage"]["x_options"],
+            serde_json::json!([0, 1, 2, 4])
+        );
+        act(&mut replay, Action::ChooseEffectOption(3));
+        check_stack_x(&mut replay, spell, 4, 8);
+        assert_eq!(replay.players[caster.index()].mana_pool, [0; 6]);
+        assert!(fuel[..3]
+            .iter()
+            .all(|&card| zone(&replay, card) == Zone::Exile));
+        assert_eq!(zone(&replay, fuel[3]), Zone::Graveyard);
+        settled(&mut replay);
+        assert_eq!(replay.objects.get(spell).counters.plus1_plus1, 4);
+    }
+}
+
+#[test]
 fn herald_can_make_only_the_discounted_x_payable_after_a_tax() {
     for caster in [P0, P1] {
         let mut state = herald_game(caster, 8);
