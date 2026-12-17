@@ -1271,6 +1271,11 @@ fn semantic_category(semantic: &ActionSemanticV1) -> Result<&'static str, String
         ActionSemanticV1::ChooseLondonBottom { .. } => "choose_london_bottom",
         #[cfg(feature = "limited-fdn-fixtures")]
         ActionSemanticV1::ChooseTriggerOrderNext { .. } => "choose_trigger_order_next",
+        ActionSemanticV1::ActivateLandTypeManaV1 { .. } => {
+            return Err(
+                "matched-uniform frozen benchmark does not encode separate land-type taps".into(),
+            );
+        }
         ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. } => {
             return Err("matched-uniform frozen benchmark requires a separate successor for two-object mana costs".into());
         }

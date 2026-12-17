@@ -2805,6 +2805,7 @@ pub(crate) fn paid_with_cavern(
     };
     plan.taps.iter().any(|&(source, color)| {
         color != ManaColor::C
+            && !plan.granted_taps.contains(&source)
             && state.objects.get(source).card_def == cavern
             && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
             && crate::standard_cards_v1::mana_abilities_active(

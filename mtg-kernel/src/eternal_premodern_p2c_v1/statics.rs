@@ -178,11 +178,14 @@ pub(crate) fn land_could_produce(
         return false;
     };
     let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, land);
+    // A Pool's independent tap can seed other Pools without referring
+    // back to their conditional abilities.
+    let (ordinary, separate) = crate::standard_legends_v1::mana_grants_v1(state, land);
+    if ordinary.contains(&color) || separate.contains(color) {
+        return true;
+    }
     if printed && def.name == REFLECTING_POOL {
         return false;
-    }
-    if crate::standard_legends_v1::katilda_mana_colors(state, land).contains(&color) {
-        return true;
     }
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, land) {
         return color == ManaColor::C;

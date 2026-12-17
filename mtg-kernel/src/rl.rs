@@ -1833,6 +1833,13 @@ pub enum ActionSemanticV1 {
         option_index: u16,
         option_count: u16,
     },
+    /// A plain colored mana tap beside the source's own, different
+    /// ability for the same color. No other payment or target is required.
+    ActivateLandTypeManaV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        mana_choice: ManaColor,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16657,6 +16664,18 @@ pub(crate) fn for_each_mana_action(
                 )?;
             }
         }
+    }
+    for &mana_choice in
+        engine::available_land_type_mana_choices_v1(player, source, state).as_slice()
+    {
+        emit(
+            ActionSemanticV1::ActivateLandTypeManaV1 {
+                actor,
+                source: card_ref(state, source)?,
+                mana_choice,
+            },
+            Action::ActivateLandTypeManaV1(source, mana_choice),
+        )?;
     }
     Ok(())
 }

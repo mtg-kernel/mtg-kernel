@@ -1289,6 +1289,299 @@ fn urborg_and_spreading_seas_apply_in_timestamp_order_both_seats() {
     }
 }
 
+/// Mana from a basic type carries no life payment, even when the land's
+/// own ability of that color costs life.
+#[test]
+fn free_taps_preserve_life_and_disappear_with_the_grant_both_seats() {
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Mana Confluence", ManaColor::G),
+            ("Horizon Canopy", ManaColor::G),
+            ("Waterlogged Grove", ManaColor::G),
+            ("Starting Town", ManaColor::G),
+            ("Mana Confluence", ManaColor::B),
+            ("Starting Town", ManaColor::B),
+        ] {
+            let (grant, spell) = if color == ManaColor::B {
+                ("Urborg, Tomb of Yawgmoth", "Dark Ritual")
+            } else {
+                ("Yavimaya, Cradle of Growth", "Veil of Summer")
+            };
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            let source = put(&mut state, actor.opponent(), grant, Zone::Battlefield);
+            let spell = put(&mut state, actor, spell, Zone::Hand);
+            let life = state.players[actor.index()].life;
+            let mut paid = state.clone();
+            cast(&mut paid, spell, &[]);
+            next(&mut paid);
+            assert!(paid.objects.get(land).tapped, "{name}");
+            assert_eq!(paid.players[actor.index()].life, life, "{name}");
+
+            let mut free = state.clone();
+            let action = Action::ActivateLandTypeManaV1(land, color);
+            act(&mut free, action.clone());
+            assert_eq!(free.players[actor.index()].life, life);
+            assert_eq!(mana(&free, actor, color), 1);
+
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(source, Zone::Graveyard),
+            );
+            next(&mut state);
+            assert!(engine::step(&mut state, action).is_err());
+            assert!(!state.objects.get(land).tapped);
+            act(&mut state, Action::ActivateManaAbilityChoice(land, color));
+            assert_eq!(state.players[actor.index()].life, life - 1);
+            assert_eq!(mana(&state, actor, color), 1);
+        }
+    }
+}
+
+#[test]
+fn talon_gates_keep_their_filter_when_both_land_types_are_granted() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let gates = put(
+            &mut state,
+            actor,
+            "Talon Gates of Madara",
+            Zone::Battlefield,
+        );
+        for grant in ["Urborg, Tomb of Yawgmoth", "Yavimaya, Cradle of Growth"] {
+            put(&mut state, actor.opponent(), grant, Zone::Battlefield);
+        }
+        assert_eq!(
+            planned_colors(&state, actor, gates),
+            [ManaColor::B, ManaColor::G, ManaColor::C]
+        );
+        let mut ordinary = state.clone();
+        act(&mut ordinary, Action::ActivateManaAbility(gates));
+        assert_eq!(mana(&ordinary, actor, ManaColor::C), 1);
+        for color in [ManaColor::G, ManaColor::B] {
+            let mut free = state.clone();
+            act(&mut free, Action::ActivateLandTypeManaV1(gates, color));
+            assert_eq!(mana(&free, actor, color), 1);
+            let mut filter = state.clone();
+            next(&mut filter);
+            let paid = Action::ActivateManaAbilityChoice(gates, color);
+            assert!(engine::step(&mut filter, paid.clone()).is_err());
+            pool(&mut filter, actor, &[], 1);
+            act(&mut filter, paid);
+            assert_eq!(mana(&filter, actor, color), 1);
+            assert_eq!(mana(&filter, actor, ManaColor::C), 0);
+        }
+    }
+}
+
+#[test]
+fn cradle_forest_tap_adds_one_regardless_of_creature_count_and_sphere() {
+    for actor in [P0, P1] {
+        for (count, sphere) in [(0u8, false), (3, false), (3, true)] {
+            let mut state = game(actor);
+            let cradle = put(&mut state, actor, "Gaea's Cradle", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            for _ in 0..count {
+                put(&mut state, actor, "Squirrel Token", Zone::Battlefield);
+            }
+            if sphere {
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Damping Sphere",
+                    Zone::Battlefield,
+                );
+            }
+            let mut printed = state.clone();
+            act(&mut printed, Action::ActivateManaAbility(cradle));
+            assert_eq!(
+                mana(&printed, actor, ManaColor::G),
+                if sphere { 0 } else { count }
+            );
+            assert_eq!(mana(&printed, actor, ManaColor::C), u8::from(sphere));
+            act(
+                &mut state,
+                Action::ActivateLandTypeManaV1(cradle, ManaColor::G),
+            );
+            assert_eq!(mana(&state, actor, ManaColor::G), 1);
+            assert_eq!(mana(&state, actor, ManaColor::C), 0);
+        }
+    }
+}
+
+#[test]
+fn a_free_swamp_tap_never_sacrifices_the_creature_for_phyrexian_tower() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Urborg, Tomb of Yawgmoth",
+            Zone::Battlefield,
+        );
+        let mut alone = state.clone();
+        act(
+            &mut alone,
+            Action::ActivateLandTypeManaV1(tower, ManaColor::B),
+        );
+        assert_eq!(mana(&alone, actor, ManaColor::B), 1);
+        let creature = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+        let mut paid = state.clone();
+        act(
+            &mut paid,
+            Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, creature),
+        );
+        assert_eq!(mana(&paid, actor, ManaColor::B), 2);
+        assert_eq!(paid.objects.get(creature).zone, Zone::Graveyard);
+        act(
+            &mut state,
+            Action::ActivateLandTypeManaV1(tower, ManaColor::B),
+        );
+        assert_eq!(mana(&state, actor, ManaColor::B), 1);
+        assert_eq!(state.objects.get(creature).zone, Zone::Battlefield);
+    }
+}
+
+#[test]
+fn a_land_type_seed_on_one_reflecting_pool_is_visible_to_the_other() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let first = put(&mut state, actor, "Reflecting Pool", Zone::Battlefield);
+        let second = put(&mut state, actor, "Reflecting Pool", Zone::Battlefield);
+        assert!(planned_colors(&state, actor, second).is_empty());
+        compass_adds(&mut state, actor, first, 1); // Island
+        assert_eq!(planned_colors(&state, actor, second), [ManaColor::U]);
+        act(
+            &mut state,
+            Action::ActivateLandTypeManaV1(first, ManaColor::U),
+        );
+        act(&mut state, Action::ActivateManaAbility(second));
+        assert_eq!(mana(&state, actor, ManaColor::U), 2);
+    }
+}
+
+#[test]
+fn a_new_forest_keeps_its_plain_tap_beside_a_condition_or_another_grant() {
+    use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1};
+    use mtg_kernel::surface::SurfaceDecision;
+
+    for actor in [P0, P1] {
+        for name in ["Tainted Wood", "Mirrex"] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            state.objects.get_mut(land).v4.entered_battlefield_this_turn = false;
+            put(
+                &mut state,
+                actor.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            // No Swamp and no entry this turn. The land's printed tap
+            // still offers only colorless, using its implicit action.
+            let mut original = state.clone();
+            act(&mut original, Action::ActivateManaAbility(land));
+            assert_eq!(mana(&original, actor, ManaColor::C), 1);
+            act(
+                &mut state,
+                Action::ActivateLandTypeManaV1(land, ManaColor::G),
+            );
+            assert_eq!(mana(&state, actor, ManaColor::G), 1);
+        }
+
+        let mut state = game(actor);
+        let confluence = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Abundant Growth",
+            &[ManaColor::G],
+            0,
+            &[Target::Object(confluence)],
+        );
+        let decision = SurfaceDecision::Decision(next(&mut state));
+        let rows = legal_action_candidates_v1(&decision, &state).unwrap();
+        let mut separate = Vec::new();
+        for row in rows {
+            if let ActionSemanticV1::ActivateLandTypeManaV1 {
+                source,
+                mana_choice,
+                ..
+            } = row.record.semantic
+            {
+                assert_eq!(source.arena_id, confluence.0);
+                separate.push(mana_choice);
+            }
+        }
+        assert_eq!(separate.len(), 5);
+        assert_eq!(sorted(&separate), COLORS[..5]);
+        assert!(engine::step(
+            &mut state,
+            Action::ActivateLandTypeManaV1(forest, ManaColor::G)
+        )
+        .is_err());
+        act(
+            &mut state,
+            Action::ActivateLandTypeManaV1(confluence, ManaColor::U),
+        );
+        assert_eq!(mana(&state, actor, ManaColor::U), 1);
+        assert_eq!(state.players[actor.index()].life, 20);
+    }
+}
+
+#[test]
+fn the_towers_forest_ability_cannot_spend_three_green_even_with_tron() {
+    for actor in [P0, P1] {
+        let (mut state, [tower, mine, plant]) = urza_lands(actor, false);
+        state.objects.get_mut(mine).tapped = true;
+        state.objects.get_mut(plant).tapped = true;
+        put(
+            &mut state,
+            actor.opponent(),
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        let cost = mana::Cost {
+            pips: &[mana::Pip::Colored(ManaColor::G)],
+            generic: 1,
+            x_count: 0,
+        };
+        assert!(mana::can_pay(&cost, 0, actor, &state).is_none());
+        let one = mana::Cost { generic: 0, ..cost };
+        let plan = mana::can_pay(&one, 0, actor, &state).unwrap();
+        assert_eq!(plan.taps, [(tower, ManaColor::G)]);
+        assert_eq!(plan.surplus, [0; 6]);
+        next(&mut state);
+        assert_eq!(tapped_for(&state, tower, ManaColor::G), Some(1));
+        assert_eq!(tapped_for(&state, tower, ManaColor::C), Some(3));
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        next(&mut state);
+        assert_eq!(
+            planned_colors(&state, actor, tower),
+            [ManaColor::G, ManaColor::C]
+        );
+        assert_eq!(tapped_for(&state, tower, ManaColor::G), Some(1));
+        assert_eq!(tapped_for(&state, tower, ManaColor::C), Some(1));
+    }
+}
+
 /// Unchanged: a land whose printed abilities stay keeps its printed colors
 /// beside the land types Urborg and Yavimaya add, and a land with no effect
 /// on it is planned for its printed colors.

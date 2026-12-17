@@ -1980,8 +1980,6 @@ pub(crate) mod statics {
         if extra.is_empty() {
             return Vec::new();
         }
-        let live = state.objects.get(object);
-        let def = &CARD_DEFS[live.card_def as usize];
         let printed_active =
             crate::continuous_characteristics_v1::printed_abilities_active(state, object);
         let type_mana_survives = printed_active
@@ -1996,22 +1994,9 @@ pub(crate) mod statics {
                 Subtype::Forest => ManaColor::G,
                 _ => continue,
             };
-            let granted = if printed_active {
-                let own = def
-                    .primary_mana_ability_choices(live.mana_choice_color())
-                    .contains(&color)
-                    || def
-                        .additional_mana_abilities
-                        .iter()
-                        .any(|ability| ability.colors.contains(&color))
-                    || def
-                        .restricted_mana_abilities
-                        .iter()
-                        .any(|ability| ability.colors.contains(&color));
-                !own
-            } else {
-                type_mana_survives && crate::engine::has_effective_subtype(state, object, subtype)
-            };
+            let granted = printed_active
+                || (type_mana_survives
+                    && crate::engine::has_effective_subtype(state, object, subtype));
             if granted && !colors.contains(&color) {
                 colors.push(color);
             }
