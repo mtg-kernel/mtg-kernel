@@ -66,6 +66,7 @@ pub struct HumanOpeningV1 {
     deck_ids: SessionDeckIdsV1,
     deck_hashes: SessionDeckHashesV1,
     deck_format: Option<DeckFormatV1>,
+    cube: bool,
     max_stack_objects: Option<u32>,
 }
 
@@ -77,6 +78,7 @@ pub(crate) struct ReadyHumanOpeningPartsV1 {
     pub(crate) deck_ids: SessionDeckIdsV1,
     pub(crate) deck_hashes: SessionDeckHashesV1,
     pub(crate) deck_format: Option<DeckFormatV1>,
+    pub(crate) cube: bool,
     pub(crate) max_stack_objects: Option<u32>,
 }
 
@@ -136,7 +138,7 @@ impl HumanOpeningV1 {
         {
             return Err("Cube human games require two 40-card mainboards and a stack cap.".into());
         }
-        Self::new_with_format(
+        let mut opening = Self::new_with_format(
             episode_id,
             pair_environment_seed,
             caps.max_physical_decisions,
@@ -147,7 +149,10 @@ impl HumanOpeningV1 {
             human_seat,
             Some(DeckFormatV1::Limited40V1),
             caps.max_stack_objects,
-        )
+        )?;
+        // Limited40 controls deck size. Only this client opts into Cube actions.
+        opening.cube = true;
+        Ok(opening)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -187,6 +192,7 @@ impl HumanOpeningV1 {
             deck_ids,
             deck_hashes,
             deck_format,
+            cube: false,
             max_stack_objects,
         })
     }
@@ -426,6 +432,7 @@ impl HumanOpeningV1 {
             deck_ids: self.deck_ids,
             deck_hashes: self.deck_hashes,
             deck_format: self.deck_format,
+            cube: self.cube,
             max_stack_objects: self.max_stack_objects,
         })
     }

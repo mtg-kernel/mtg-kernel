@@ -192,6 +192,31 @@ impl HumanDecisionProjectorV1 {
         }
     }
 
+    fn decision_input(
+        &self,
+        session: &FastActorSessionV1,
+        expected: FastActorDecisionV1,
+    ) -> Result<
+        (
+            crate::policy_observation_v6::ObservationV6,
+            Vec<crate::rl::ActionSemanticV1>,
+            FlatActionDecisionBindingV3,
+        ),
+        HumanDecisionErrorV1,
+    > {
+        if self.use_v4_binding {
+            // Validate the same live Cube rows on display and on submission.
+            // Drop the encoding scope before step prepares the next decision.
+            let _scope = session
+                .is_cube_v1()
+                .then(crate::flat_policy_v6::v9_scope_v1);
+            session.human_current_decision_input_v4(expected, self.human_seat)
+        } else {
+            session.human_current_decision_input_v1(expected, self.human_seat)
+        }
+        .map_err(|_| HumanDecisionErrorV1::StaleDecision)
+    }
+
     /// Read-only with respect to game state and RNG. Reprinting the same
     /// validated decision preserves all prompt bytes and request identity.
     pub fn project_current(
@@ -202,12 +227,7 @@ impl HumanDecisionProjectorV1 {
         if expected.acting_player != self.human_seat {
             return Err(HumanDecisionErrorV1::NotHumanTurn);
         }
-        let (observation, actions, binding) = if self.use_v4_binding {
-            session.human_current_decision_input_v4(expected, self.human_seat)
-        } else {
-            session.human_current_decision_input_v1(expected, self.human_seat)
-        }
-        .map_err(|_| HumanDecisionErrorV1::StaleDecision)?;
+        let (observation, actions, binding) = self.decision_input(session, expected)?;
         if let Some(pending) = &self.pending {
             if pending.expected == expected && pending.binding == binding {
                 return Ok(pending.visible.clone());
@@ -266,9 +286,7 @@ impl HumanDecisionProjectorV1 {
         let result = if self.use_v4_binding {
             // V4 has no V3 cache. Revalidate the exact expected decision, origin,
             // legal menu and commitment before applying its private engine index.
-            let (_, _, current_binding) = session
-                .human_current_decision_input_v4(pending.expected, self.human_seat)
-                .map_err(|_| HumanDecisionErrorV1::StaleDecision)?;
+            let (_, _, current_binding) = self.decision_input(session, pending.expected)?;
             if current_binding != pending.binding {
                 return Err(HumanDecisionErrorV1::StaleDecision);
             }
