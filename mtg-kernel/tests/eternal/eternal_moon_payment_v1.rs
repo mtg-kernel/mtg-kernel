@@ -1973,6 +1973,335 @@ fn contamination_merges_caverns_free_taps_and_preserves_its_spending_rule() {
     }
 }
 
+// ---- Damping Sphere keeps the ability behind a one-colorless output -----------------
+
+#[test]
+fn sphere_keeps_every_tower_sacrifice_and_never_chooses_one_for_payment() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+        let first = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+        let second = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+        let other = put(
+            &mut state,
+            actor.opponent(),
+            "Faerie Miscreant",
+            Zone::Battlefield,
+        );
+        let ring = put(&mut state, actor, "Sol Ring", Zone::Hand);
+        let sphere = put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let free = Action::ActivateManaAbility(tower);
+        let pay =
+            |id| Action::ActivateReplacedManaAbilityV1(tower, Printed(ManaColor::B), Some(id));
+        let expected = [free.clone(), pay(first), pay(second)];
+        assert_eq!(land_taps(&mut state, tower), expected);
+        let mut loaded = reload_mana_game(&state);
+        assert_eq!(land_taps(&mut loaded, tower), expected);
+        reject_tap(&loaded, pay(other));
+        reject_tap(
+            &loaded,
+            Action::ActivateReplacedManaAbilityV1(tower, Printed(ManaColor::B), None),
+        );
+        reject_tap(
+            &loaded,
+            Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, first),
+        );
+        for (victim, survivor) in [(first, second), (second, first)] {
+            let mut chosen = loaded.clone();
+            let events = tap_events(&mut chosen, pay(victim));
+            let sacrificed = events
+                .iter()
+                .position(
+                    |e| matches!(e, CommittedEvent::Sacrificed { object, .. } if *object == victim),
+                )
+                .unwrap();
+            let left = events.iter().position(|e| {
+                matches!(e, CommittedEvent::ZoneChange { object, to: Zone::Graveyard, .. } if *object == victim)
+            }).unwrap();
+            assert_eq!(events[0], CommittedEvent::Tap { object: tower });
+            assert!(0 < sacrificed && sacrificed < left);
+            assert_eq!(events[left + 1..], [added(actor, ManaColor::C)]);
+            assert_eq!(chosen.objects.get(victim).zone, Zone::Graveyard);
+            assert_eq!(chosen.objects.get(survivor).zone, Zone::Battlefield);
+            assert_eq!(chosen.players[actor.index()].mana_pool, [0, 0, 0, 0, 0, 1]);
+            cast(&mut chosen, ring, &[]);
+            settled(&mut chosen);
+            assert_eq!(chosen.objects.get(ring).zone, Zone::Battlefield);
+            assert_eq!(chosen.players[actor.index()].mana_pool, [0; 6]);
+        }
+        for manual in [false, true] {
+            let mut game = loaded.clone();
+            if manual {
+                act(&mut game, free.clone());
+            }
+            cast(&mut game, ring, &[]);
+            settled(&mut game);
+            assert!(game.objects.get(tower).tapped);
+            assert_eq!(game.objects.get(ring).zone, Zone::Battlefield);
+            assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+            for id in [first, second] {
+                assert_eq!(game.objects.get(id).zone, Zone::Battlefield);
+            }
+        }
+        event::propose_and_commit(
+            &mut loaded,
+            ProposedEvent::zone_change(sphere, Zone::Graveyard),
+        );
+        reject_tap(&loaded, pay(first));
+        act(
+            &mut loaded,
+            Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, first),
+        );
+        assert_eq!(mana(&loaded, actor, ManaColor::B), 2);
+    }
+}
+
+#[test]
+fn sphere_prices_skycloud_before_adding_colorless_and_growth() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Skycloud Expanse", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let tap = Action::ActivateManaAbility(land);
+        assert!(land_taps(&mut state, land).is_empty());
+        // The printed W and U never enter either of their full lanes.
+        for (initial, final_pool) in [
+            ([0, 0, 0, 0, 0, 255], [0, 0, 0, 0, 1, 255]),
+            ([255, 255, 0, 0, 254, 255], [255, 255, 0, 0, 255, 255]),
+            ([0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 1, 1]),
+        ] {
+            let mut game = state.clone();
+            game.players[actor.index()].mana_pool = initial;
+            assert_eq!(
+                land_taps(&mut game, land).as_slice(),
+                std::slice::from_ref(&tap)
+            );
+            let mut loaded = reload_mana_game(&game);
+            assert_eq!(
+                tap_events(&mut loaded, tap.clone()),
+                [
+                    CommittedEvent::Tap { object: land },
+                    added(actor, ManaColor::C),
+                    added(actor, ManaColor::G),
+                ]
+            );
+            assert_eq!(loaded.players[actor.index()].mana_pool, final_pool);
+        }
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 255, 255];
+        assert!(land_taps(&mut state, land).is_empty());
+        reject_tap(&state, tap);
+    }
+}
+
+#[test]
+fn sphere_workshop_uses_the_restricted_pool_even_at_255_colorless() {
+    use mtg_kernel::card_def::ManaSpendRestrictionDef;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        name_with_hamlet(&mut state, actor, "Mishra's Workshop");
+        let land = put(&mut state, actor, "Mishra's Workshop", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, land);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let own = Action::ActivateManaAbility(land);
+        let grant = Action::ActivateLandTypeManaV1(land, ManaColor::C);
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 254, 254];
+        assert_eq!(land_taps(&mut state, land), [own.clone(), grant.clone()]);
+        let mut plain = state.clone();
+        act(&mut plain, grant.clone());
+        assert_eq!(
+            plain.players[actor.index()].mana_pool,
+            [0, 0, 0, 0, 255, 255]
+        );
+        assert!(plain.players[actor.index()]
+            .restricted_mana_pool
+            .0
+            .is_empty());
+
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 254, 255];
+        assert_eq!(
+            land_taps(&mut state, land).as_slice(),
+            std::slice::from_ref(&own)
+        );
+        reject_tap(&state, grant);
+        let mut game = reload_mana_game(&state);
+        assert_eq!(
+            tap_events(&mut game, own.clone()),
+            [
+                CommittedEvent::Tap { object: land },
+                added(actor, ManaColor::C),
+                added(actor, ManaColor::G),
+            ]
+        );
+        let restored = reload_mana_game(&game);
+        let seat = &restored.players[actor.index()];
+        assert_eq!(seat.mana_pool, [0, 0, 0, 0, 255, 255]);
+        assert_eq!(seat.restricted_mana_pool.0.len(), 1);
+        let unit = &seat.restricted_mana_pool.0[0];
+        assert_eq!(unit.color, ManaColor::C);
+        assert_eq!(unit.restriction, ManaSpendRestrictionDef::ArtifactSpellV1);
+        assert_eq!(unit.source.object, land);
+        assert_eq!(
+            unit.source.zone_change_count,
+            restored.objects.get(land).zone_change_count
+        );
+        assert_eq!(unit.source_card_def, restored.objects.get(land).card_def);
+
+        // Even with room for the granted C, neither tap can fit Growth.
+        for colorless in [254, 255] {
+            state.players[actor.index()].mana_pool = [0, 0, 0, 0, 255, colorless];
+            assert!(land_taps(&mut state, land).is_empty());
+            reject_tap(&state, own.clone());
+            reject_tap(&state, Action::ActivateLandTypeManaV1(land, ManaColor::C));
+        }
+    }
+}
+
+#[test]
+fn sphere_keeps_the_paid_filter_addressable_when_hamlets_free_tap_cannot_fit() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        name_with_hamlet(&mut state, actor, "Skycloud Expanse");
+        let land = put(&mut state, actor, "Skycloud Expanse", Zone::Battlefield);
+        put(&mut state, actor, "Damping Sphere", Zone::Battlefield);
+        let free = Action::ActivateManaAbility(land);
+        let filter = Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::W), None);
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 0, 254];
+        assert_eq!(land_taps(&mut state, land), [free.clone(), filter.clone()]);
+        let mut full = state.clone();
+        act(&mut state, free.clone());
+        assert_eq!(mana(&state, actor, ManaColor::C), 255);
+        full.players[actor.index()].mana_pool = [0, 0, 0, 0, 0, 255];
+        assert_eq!(
+            land_taps(&mut full, land).as_slice(),
+            std::slice::from_ref(&filter)
+        );
+        reject_tap(&full, free);
+        act(&mut full, filter);
+        assert!(full.objects.get(land).tapped);
+        assert_eq!(full.players[actor.index()].mana_pool, [0, 0, 0, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn sphere_keeps_crevices_red_tap_and_its_sacrifice_with_or_without_hamlet() {
+    for actor in [P0, P1] {
+        for granted in [false, true] {
+            let mut state = game(actor);
+            if granted {
+                name_with_hamlet(&mut state, actor, "Geothermal Crevice");
+            }
+            let land = put(&mut state, actor, "Geothermal Crevice", Zone::Battlefield);
+            put(&mut state, actor, "Damping Sphere", Zone::Battlefield);
+            // The original bundle is never credited to these full pools.
+            state.players[actor.index()].mana_pool = [0, 0, 255, 0, 255, 0];
+            let red = Action::ActivateManaAbilityChoice(land, ManaColor::R);
+            let colorless = Action::ActivateManaAbilityChoice(land, ManaColor::C);
+            let sacrifice =
+                Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), None);
+            let rows = land_taps(&mut state, land);
+            assert_eq!(rows.len(), if granted { 3 } else { 2 });
+            assert!(rows.contains(&red) && rows.contains(&colorless));
+            assert_eq!(rows.contains(&sacrifice), granted);
+            let mut normal = state.clone();
+            act(&mut normal, red);
+            assert_eq!(
+                normal.players[actor.index()].mana_pool,
+                [0, 0, 255, 1, 255, 0]
+            );
+            assert_eq!(normal.objects.get(land).zone, Zone::Battlefield);
+            if granted {
+                let mut free = state.clone();
+                act(&mut free, colorless.clone());
+                assert_eq!(
+                    free.players[actor.index()].mana_pool,
+                    [0, 0, 255, 0, 255, 1]
+                );
+                assert_eq!(free.objects.get(land).zone, Zone::Battlefield);
+            }
+            act(&mut state, if granted { sacrifice } else { colorless });
+            assert_eq!(
+                state.players[actor.index()].mana_pool,
+                [0, 0, 255, 0, 255, 1]
+            );
+            assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn sphere_spends_depletion_counters_only_for_the_printed_tap() {
+    use mtg_kernel::eternal_pauper_e8b_v1::depletion_counters;
+    for actor in [P0, P1] {
+        for (name, color) in [
+            ("Hickory Woodlot", ManaColor::G),
+            ("Sandstone Needle", ManaColor::R),
+        ] {
+            let mut state = game(actor.opponent());
+            name_with_hamlet(&mut state, actor.opponent(), name);
+            pass_until(&mut state, |s| {
+                s.active_player == actor && s.step == Step::Main1
+            });
+            let land = put(&mut state, actor, name, Zone::Hand);
+            act(&mut state, Action::PlayLand(land));
+            settled(&mut state);
+            assert_eq!(depletion_counters(&state, land), 2);
+            state.objects.get_mut(land).tapped = false;
+            put(&mut state, actor, "Damping Sphere", Zone::Battlefield);
+            let free = Action::ActivateManaAbility(land);
+            let printed = Action::ActivateReplacedManaAbilityV1(land, Printed(color), None);
+            assert_eq!(land_taps(&mut state, land), [free.clone(), printed.clone()]);
+            for (action, remaining) in [(free, 2), (printed, 1)] {
+                let mut game = reload_mana_game(&state);
+                act(&mut game, action);
+                assert_eq!(depletion_counters(&game, land), remaining);
+                assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 0, 1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn sphere_checks_the_reduced_output_of_a_double_tap_and_a_two_color_bundle() {
+    for actor in [P0, P1] {
+        for (name, life) in [("Ancient Tomb", 18), ("Azorius Chancery", 20)] {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            put(&mut state, actor, "Damping Sphere", Zone::Battlefield);
+            let tap = Action::ActivateManaAbility(land);
+            state.players[actor.index()].mana_pool = [255, 255, 0, 0, 0, 255];
+            assert!(land_taps(&mut state, land).is_empty());
+            reject_tap(&state, tap.clone());
+            state.players[actor.index()].mana_pool = [255, 255, 0, 0, 0, 254];
+            assert_eq!(
+                land_taps(&mut state, land).as_slice(),
+                std::slice::from_ref(&tap)
+            );
+            act(&mut state, tap);
+            assert_eq!(
+                state.players[actor.index()].mana_pool,
+                [255, 255, 0, 0, 0, 255]
+            );
+            assert_eq!(state.players[actor.index()].life, life);
+        }
+    }
+}
+
 fn land_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
     use mtg_kernel::rl::legal_action_candidates_v1;
     use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
