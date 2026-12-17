@@ -67,7 +67,6 @@
   "sideboard_play_policy_v1::public_inputs::evaluation_tests::public_v4_spell_target_features_preserve_zero_control_and_hidden_invariance",
   "sideboard_play_policy_v1::public_inputs::state_only_tests::public_state_only_active_prevention_hidden_invariance_and_replay_both_seats",
   "sideboard_play_policy_v1::tests::from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model",
-  "state::tests::diagnostic_state_hash_contract_and_golden_value_are_frozen",
-  "state::tests::legacy_randomization_bytes_are_sealed"
+  "state::tests::diagnostic_state_hash_contract_and_golden_value_are_frozen"
  ]
 }

@@ -5629,8 +5629,13 @@ mod tests {
             "mtg-kernel-legacy-randomization-bytes/v1"
         );
         let historical_state_json = artifact["state_json"].as_str().expect("state_json");
-        let restored: GameState =
+        let mut restored: GameState =
             serde_json::from_str(historical_state_json).expect("historical state remains readable");
+        // The sealed state predates the Limited turn ledger. Check its defaults
+        // before applying the same catalog initialization as a fresh game.
+        assert!(restored.life_loss_turn_v1.is_none());
+        assert!(restored.engine.event_history.is_empty());
+        crate::life_loss_turn_v1::initialize_for_catalog(&mut restored);
         assert_eq!(
             restored,
             legacy_capture_state(),
