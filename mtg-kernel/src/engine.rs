@@ -59604,7 +59604,16 @@ mod tests {
                 .unwrap();
         }
         cast_at_spell_v1(&mut state, p1, counter, recall);
-        pass_until_one_stack_item_resolves(&mut state);
+        // Counterspell resolves, and P0 gets priority without passing again.
+        let mut decision = advance_until_decision(&mut state);
+        while state.stack.len() > 1 {
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+            decision = advance_until_decision(&mut state);
+        }
         let [row] = state.stack.as_slice() else {
             panic!("only the Confluence is left: {:?}", state.stack);
         };
