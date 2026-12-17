@@ -152,12 +152,21 @@ pub(crate) fn arena_exert_payment(
     let mut excluded = vec![source];
     loop {
         let plan = mana::plan_activation_mana_v1(&cost, 0, player, state, source, &excluded)?;
-        if overflow(pool_after_payment(state, player, &plan)).is_none() {
+        let Some(index) = overflow(pool_after_payment(state, player, &plan)) else {
             return Some(plan);
+        };
+        let payer = plan.taps.first()?.0;
+        // A land whose printed yield leaves too much surplus can still
+        // pay the same cost with a granted one-mana tap.
+        if plan.surplus[index] != 0 {
+            let grant = mana::pay_from_granted_tap_v1(&cost, player, state, payer);
+            if let Some(grant) =
+                grant.filter(|p| overflow(pool_after_payment(state, player, p)).is_none())
+            {
+                return Some(grant);
+            }
         }
-        // The paying land's surplus or trigger used the last slot.
-        // Try the next source without changing the actual battlefield.
-        excluded.push(plan.taps.first()?.0);
+        excluded.push(payer);
     }
 }
 

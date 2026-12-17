@@ -2400,6 +2400,31 @@ pub(crate) fn pay_from_ordinary_color_v1(
     )
 }
 
+/// Retry a single land without its multi-mana ability. Keep the ordinary
+/// solver's color permissions, grant provenance and tap observers.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_from_granted_tap_v1(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    payer: ObjectId,
+) -> Option<PaymentPlan> {
+    let mut land = gather_sources(player, state)
+        .into_iter()
+        .find(|source| source.id == payer)?;
+    let grants = land.granted_colors;
+    land.choices
+        .retain(|color| grants & (1 << color.pool_index()) != 0);
+    solve_in_state(
+        cost.pips,
+        cost.generic_for_x(0),
+        FloatingPool::ordinary([0; 6]),
+        &[land],
+        state,
+        player,
+    )
+}
+
 pub(crate) fn plan_activation_mana_v1(
     cost: &Cost,
     x: u8,
