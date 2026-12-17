@@ -185,6 +185,8 @@ pub(super) struct SelectedSpellManaCostsV1 {
     pub(super) component_groups: Vec<&'static [CostComponent]>,
     pub(super) types: &'static [CardType],
     pub(super) own_generic_reduction: u32,
+    #[cfg(feature = "eternal-fixtures")]
+    herald: Option<crate::eternal_legacy_e5b_v1::HeraldReduction>,
     /// Generic increase for this spell alone (Anointed Peacekeeper).
     pub(super) own_generic_increase: u32,
     pub(super) delve: bool,
@@ -627,6 +629,13 @@ impl SelectedSpellManaCostsV1 {
             .chain(extra_costs.iter().copied())
             .flat_map(|cost| cost.pips.iter().copied())
             .collect::<Vec<_>>();
+        #[cfg(feature = "eternal-fixtures")]
+        let reduction = reduction.saturating_add(
+            self.herald
+                .as_ref()
+                .filter(|h| x >= h.first_x)
+                .map_or(0, |h| h.amount),
+        );
         let generic = self
             .costs
             .iter()
@@ -913,6 +922,8 @@ fn selected_spell_mana_costs_with_escape(
             back.map_or(definition.types, |face| face.types)
         },
         own_generic_reduction: 0,
+        #[cfg(feature = "eternal-fixtures")]
+        herald: None,
         own_generic_increase: 0,
         delve: false,
         convoke: false,
@@ -1182,6 +1193,41 @@ pub(super) fn escape_cost_for_mode_v1(
     escape_cost_v1(definition, breach)
 }
 
+/// A form with a printed mana X can have a second affordable interval.
+/// Reuse the quote's form, colors and printed mana value, never X from a
+/// kicker, a life payment or another additional cost.
+pub(super) fn herald_x_breakpoint_v1(
+    definition: &card_def::CardDef,
+    method: CastMethodV4,
+    mode: u8,
+    player: PlayerId,
+    state: &GameState,
+) -> Option<u16> {
+    if !cfg!(feature = "eternal-fixtures") {
+        return None;
+    }
+    let form = if method == CastMethodV4::Escape
+        && mode == 1
+        && super::escape_supports_second_form_v1(definition)
+    {
+        CastMethodV4::Omen
+    } else {
+        method
+    };
+    if form != CastMethodV4::Omen && definition.cost.x_count == 0 {
+        return None;
+    }
+    let parts =
+        crate::eternal_sideboard_s1a_v1::statics::spell_mana_value_parts(definition, form, mode)?;
+    if parts.1 == 0
+        || parts.0 >= 7
+        || crate::eternal_premodern_p3a_v1::statics::form_colors(state, definition, form, mode) != 0
+    {
+        return None;
+    }
+    crate::eternal_legacy_e5b_v1::herald_reduction(state, player, parts).map(|h| h.first_x)
+}
+
 // Keep selected form, payment and source inputs explicit at this shared quote boundary.
 pub(super) fn selected_spell_mana_costs_for_source_v1(
     source: ObjectId,
@@ -1314,14 +1360,12 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             && selected
                 .spell_subtypes
                 .contains(&card_def::Subtype::Eldrazi.stable_id());
-        let colorless_base_value = if colors == 0 {
-            let (base, _) = crate::eternal_sideboard_s1a_v1::statics::spell_mana_value_parts(
+        if colors == 0 {
+            let parts = crate::eternal_sideboard_s1a_v1::statics::spell_mana_value_parts(
                 definition, form, mode,
             )?;
-            Some(base)
-        } else {
-            None
-        };
+            selected.herald = crate::eternal_legacy_e5b_v1::herald_reduction(state, player, parts);
+        }
         selected.own_generic_reduction = selected
             .own_generic_reduction
             .saturating_add(crate::eternal_pauper_e8b_v1::spell_cost_reduction(
@@ -1332,7 +1376,6 @@ fn selected_spell_mana_costs_for_source_grant_v1(
                 definition,
                 player,
                 selected.colorless_eldrazi,
-                colorless_base_value,
             ));
         selected.own_generic_increase =
             crate::eternal_vintage_v1::spell_tax(state, definition.object_name, player)
@@ -1524,8 +1567,11 @@ pub(super) fn selected_spell_quote_wide_x_v59(
     )
 }
 
+/// Test an offer before X is announced. Only the first value in each
+/// price interval needs a quote. Validation and payment always quote the
+/// exact announcement through the wide-X function below.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn selected_spell_quote_with_grant_v1(
+pub(super) fn selected_spell_offer_with_grant_v1(
     definition: &card_def::CardDef,
     source: ObjectId,
     origin_zone: crate::state::Zone,
@@ -1541,22 +1587,72 @@ pub(super) fn selected_spell_quote_with_grant_v1(
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
-    selected_spell_quote_with_grant_wide_x_v59(
-        definition,
-        source,
-        origin_zone,
-        method,
-        kicked,
-        mode,
-        u16::from(x),
-        targets,
-        chosen_prefix,
-        player,
-        state,
-        reserved_graveyard,
-        grant,
-        meter,
+    let quote = |x| {
+        selected_spell_quote_with_grant_wide_x_v59(
+            definition,
+            source,
+            origin_zone,
+            method,
+            kicked,
+            mode,
+            x,
+            targets,
+            chosen_prefix,
+            player,
+            state,
+            reserved_graveyard,
+            grant,
+            meter,
+        )
+    };
+    let minimum = u16::from(x);
+    quote(minimum).or_else(|| {
+        if meter.crossed() {
+            return None;
+        }
+        let next = herald_offer_x_v1(definition, source, method, mode, player, state, minimum)?;
+        quote(next)
+    })
+}
+
+pub(super) fn herald_offer_x_v1(
+    definition: &card_def::CardDef,
+    source: ObjectId,
+    method: CastMethodV4,
+    mode: u8,
+    player: PlayerId,
+    state: &GameState,
+    minimum: u16,
+) -> Option<u16> {
+    let next = herald_x_breakpoint_v1(definition, method, mode, player, state)?;
+    if next <= minimum {
+        return None;
+    }
+    let (origin, zcc) = match state
+        .engine
+        .pending_cast
+        .as_ref()
+        .filter(|p| p.spell == source)
+    {
+        Some(p) if p.selected_x_v59().is_some() => return None,
+        Some(p) => (
+            p.origin_zone,
+            p.source_contract.zone_change_count.saturating_sub(1),
+        ),
+        None => {
+            let object = state.objects.get(source);
+            (object.zone, object.zone_change_count)
+        }
+    };
+    if crate::eternal_cube_c9b_v1::serra_paragon_x_cap(
+        definition, source, origin, player, zcc, method, state,
     )
+    .is_some()
+    {
+        // The permission ends at mana value three, before Herald can apply.
+        return None;
+    }
+    Some(next)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1926,12 +2022,12 @@ fn selected_spell_quote_branch_grant_v1(
                     super::checked_graveyard_exile_candidates(player, source, state, &[])?,
                 ))
             }
-            // "Exile X cards from your graveyard": the chosen cards are the
-            // X exiled (eternal wave P1a).
+            // At an offer, the affordable X can exceed the chosen prefix.
+            // Require enough eligible cards to complete that exact X.
             CostComponent::ExileXCardsFromOwnGraveyardV1 { blue_only } => {
                 graveyard_family = true;
                 Some((
-                    chosen_prefix.len(),
+                    usize::from(x),
                     super::checked_graveyard_exile_candidates(player, source, state, &[])?
                         .into_iter()
                         .filter(|&card| {
