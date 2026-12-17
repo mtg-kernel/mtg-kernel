@@ -128,6 +128,38 @@ fn v4_search_sampler_historical_source_crosses_opponent_zones_both_seats() {
             crate::kernel_native_search_opponent_v1::player_id_v1(root.acting_player),
             owner.opponent()
         );
+        // With source-type protection, countering Chrysalis records its stack
+        // incarnation. Frozen V4 pins that physical ID even after a zone change.
+        if crate::source_type_hexproof_v1::enabled() {
+            assert!(session
+                .state
+                .engine
+                .event_history
+                .iter()
+                .any(|event| matches!(
+                    event,
+                    crate::event::CommittedEvent::ProtectionSourceColorDepartureV1 { snapshot, .. }
+                        if snapshot.source.source == source && snapshot.source.zone == Zone::Stack
+                )));
+            let before = session.state.clone();
+            for seed in 1..=32 {
+                assert_eq!(
+                    session.kernel_search_redeterminized_clone_v4(seed).err(),
+                    Some(Error::HiddenStateContract)
+                );
+                assert_eq!(
+                    session
+                        .kernel_search_redeterminized_clone_mode_v4(
+                            seed,
+                            V4SearchSampleMode::FutureChanceV3,
+                        )
+                        .err(),
+                    Some(Error::HiddenReferenceConflict)
+                );
+            }
+            assert_eq!(session.state, before);
+            continue;
+        }
         let mut in_hand = false;
         let mut in_library = false;
         for seed in 1..=32 {

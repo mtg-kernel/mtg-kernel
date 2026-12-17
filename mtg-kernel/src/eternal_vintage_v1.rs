@@ -2480,15 +2480,10 @@ pub(crate) fn restrict_produced_mana(
         },
         source_card_def: live.card_def,
     };
-    // Contamination commits directly to the restricted pool. Here only
-    // Damping Sphere reduces the amount to move from the ordinary pool.
-    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        1
-    } else {
-        3
-    };
+    // Replacements commit directly to the restricted pool. Only the
+    // unchanged three-mana ability transfers units here.
     let seat = &mut state.players[player.index()];
-    let produced = seat.mana_pool[color.pool_index()].min(added);
+    let produced = seat.mana_pool[color.pool_index()].min(3);
     seat.mana_pool[color.pool_index()] -= produced;
     for _ in 0..produced {
         seat.restricted_mana_pool.0.push(unit.clone());

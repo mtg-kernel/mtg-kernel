@@ -1840,7 +1840,7 @@ pub enum ActionSemanticV1 {
         source: CardStableRefV1,
         mana_choice: ManaColor,
     },
-    /// Choose an underlying ability when Contamination replaces its mana.
+    /// Choose an underlying ability when a replacement changes its mana.
     ActivateReplacedManaAbilityV1 {
         actor: PlayerSeatV1,
         source: CardStableRefV1,
