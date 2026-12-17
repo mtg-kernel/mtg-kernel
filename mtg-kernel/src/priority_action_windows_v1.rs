@@ -728,17 +728,14 @@ mod tests {
             at(&mut state, Step::Main1, actor, actor);
             let sacrifice =
                 Action::ActivateReplacedManaAbilityV1(tower, Printed(ManaColor::B), Some(victim));
-            // Automatic payment can already tap for B. Only the explicit
-            // sacrifice can put the first legal target into a graveyard.
+            // Eternal searches even the ordinary tap that autopay can use.
+            // Only the sacrifice puts a target for Reanimate in a graveyard.
             let search: Vec<_> = activations_v1(&state, actor, &[tower], false)
                 .into_iter()
                 .map(|entry| entry.action)
                 .collect();
-            assert_eq!(search, [sacrifice.clone()]);
-            for (action, can_cast) in [
-                (Action::ActivateManaAbility(tower), false),
-                (sacrifice, true),
-            ] {
+            assert_eq!(search, [Action::ActivateManaAbility(tower), sacrifice]);
+            for (action, can_cast) in search.into_iter().zip([false, true]) {
                 let mut game = state.clone();
                 engine::issue_and_step_for_test(&mut game, action).unwrap();
                 let Decision::CastSpellOrPass {
