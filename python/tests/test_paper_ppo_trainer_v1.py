@@ -141,6 +141,8 @@ class Learners(unittest.TestCase):
         self.assertEqual(v.grad.tolist(), [-0.5, 0.0, 0.5])
 
     def test_both_adam_layouts_resume_exactly_and_keep_epoch_tails(self):
+        from paper_supervisor_v1.worker import check_restore
+
         for arm in study.ARMS:
             with self.subTest(arm=arm):
                 model = Learner(arm, SEED, "cpu")
@@ -158,15 +160,54 @@ class Learners(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong optimizer publication"):
                     restored.restore(1, one, model.container[:-1] + bytes([model.container[-1] ^ 1]))
                 restored.restore(1, one, model.container)
+                check_restore(restored)
                 update(model, decisions(model, "known_Island", 11))
                 update(restored, decisions(restored, "known_Island", 11))
                 self.assertEqual((restored.block, restored.step), (2, 6))
                 self.assertEqual(restored.saved, model.saved)
                 self.assertEqual(store.sha(restored.container), store.sha(model.container))
+                next(iter(restored.opt.state.values()))["exp_avg"].add_(1.0)
+                with self.assertRaisesRegex(ValueError, "restore differs"):
+                    check_restore(restored)
                 if arm == "entities":
                     self.assertGreater(len(restored.entity.vocab), size)
                 run = dict(arm=arm, training_seed=SEED, publications=[one, restored.saved])
                 study.check_optimizer(run, {}, set())
+
+    def test_compressed_rows_preserve_both_updates_vocab_and_rng(self):
+        from paper_ppo_v1.retained import Store
+        for arm in study.ARMS:
+            with self.subTest(arm=arm):
+                a, b = (Learner(arm, SEED, "cpu") for _ in range(2))
+                inputs = decisions(a)
+                payloads = Store(128 << 20)
+                packed = [Decision([Pick(payloads.keep(p.state), p.selected, p.log_probability)
+                                    for p in d.picks], d.advantage, d.target) for d in inputs]
+                self.assertLess(payloads.retained, payloads.raw)
+                update(a, inputs)
+                update(b, packed)
+                self.assertEqual(a.saved, b.saved)
+                self.assertEqual(a.container, b.container)
+
+    def test_live_batch_counts_against_the_same_tensor_limit(self):
+        from paper_ppo_v1.retained import Store, materialize
+        from paper_ppo_v1.protocol import INTS
+        import numpy as np
+
+        state = flat()
+        state["object_features"] = np.zeros((0, 98), "<f4")
+        state["state"][0, 0] = -0.0
+        for name in INTS:
+            state[name] = np.zeros(0, dtype="<i8")
+        store_rows = Store(100_000)
+        row = store_rows.keep(state)
+        restored, = materialize([row])
+        for key, value in state.items():
+            self.assertEqual((value.shape, value.dtype, value.tobytes()),
+                             (restored[key].shape, restored[key].dtype, restored[key].tobytes()))
+        store_rows.limit = row.size * 2 + store_rows.retained - 1
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            materialize([row, row])
 
     def test_interruption_does_not_consume_dropout_or_publish_progress(self):
         model = Learner("entities", SEED, "cpu")
@@ -193,8 +234,8 @@ class Learners(unittest.TestCase):
     def test_synthetic_complete_block_publishes_and_replays_one_primary_file(self):
         # Exercise the actual orchestration, learner and optimizer. The native
         # process and reference opponent alone are doubles. No game is played.
-        def synthetic(_binary, plan, policies, limit):
-            return collect.exchange(transcript(plan), io.BytesIO(), plan, policies, limit)
+        def synthetic(_binary, plan, policies, limit, progress):
+            return collect.exchange(transcript(plan), io.BytesIO(), plan, policies, limit, progress)
 
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "synthetic"
@@ -207,7 +248,9 @@ class Learners(unittest.TestCase):
             args = dict(current=None, previous=None, g115=path)
             endpoint = path.with_name("primary")
             with patch.object(trainer, "collect", side_effect=synthetic), patch.object(trainer, "Opponent", return_value=stub):
-                report = run.block(1, **args, output=endpoint)
+                phases = []
+                report = run.block(1, **args, output=endpoint, progress=lambda phase, **kw: phases.append(phase))
+                self.assertEqual([p for p in phases if p != "collection"], ["collect", "update", "publish"])
                 self.assertEqual(report["games"], 1620)
                 self.assertEqual(report["optimizer"]["adam_step"], 52)
                 self.assertEqual(report["optimizer"]["decisions"], 1620)

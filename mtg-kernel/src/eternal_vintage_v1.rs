@@ -293,7 +293,7 @@ const CLARION_CONQUEROR: &str = "Clarion Conqueror";
 const KARN: &str = "Karn, the Great Creator";
 const WHITE_PLUME_ADVENTURER: &str = "White Plume Adventurer";
 const SEASONED_DUNGEONEER: &str = "Seasoned Dungeoneer";
-const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
+pub(crate) const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
 const TEZZERET: &str = "Tezzeret, Cruel Captain";
 const URZAS_SAGA: &str = "Urza's Saga";
 const WITCH_ENCHANTER: &str = "Witch Enchanter";
@@ -2480,11 +2480,9 @@ pub(crate) fn restrict_produced_mana(
         },
         source_card_def: live.card_def,
     };
-    // Damping Sphere and Contamination each leave one restricted unit.
-    // Never move earlier floating mana or mana added by a trigger.
-    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source)
-        || crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
-    {
+    // Contamination commits directly to the restricted pool. Here only
+    // Damping Sphere reduces the amount to move from the ordinary pool.
+    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source) {
         1
     } else {
         3

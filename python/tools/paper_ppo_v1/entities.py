@@ -10,6 +10,7 @@ import torch
 import paper_ppo_recovery_v1 as recovery
 from paper_paired_ppo_v1 import require
 from . import features, graph
+from .retained import materialize
 
 MAGEZERO_COMMIT = "ee6876b0ecf6c48fc0eb9dd96b140430613c840d"
 NodeType = graph.NodeType
@@ -97,7 +98,7 @@ class MageZeroNet:
         before = len(self.vocab), len(self.edge_vocab)
         seen = [set(), set()]
         for start in range(0, len(states), 256):
-            d = prepare(states[start:start + 256])
+            d = prepare(materialize(states[start:start + 256]))
             for ids, offsets, counts, keep, found in (
                 (d.ids, d.offsets, self.leaf_counts, d.node_type == NodeType.LEAF, seen[0]),
                 (d.edge_label, d.edge_offsets, self.label_counts, None, seen[1]),
