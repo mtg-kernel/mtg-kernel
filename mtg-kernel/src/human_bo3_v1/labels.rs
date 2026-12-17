@@ -2165,6 +2165,28 @@ fn multiversal_passage_entry_choices_have_a_fixed_seat_human_prompt() {
     }
 }
 
+/// `actions` with the source, color and cost target of the mana row at `index`
+/// changed by `edit`.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+fn edited_mana_row(
+    actions: &[A],
+    index: usize,
+    edit: impl FnOnce(&mut CardStableRefV1, &mut Option<ManaColor>, &mut Option<CardStableRefV1>),
+) -> Vec<A> {
+    let mut edited = actions.to_vec();
+    let A::ActivateManaAbility {
+        source,
+        mana_choice,
+        cost_target,
+        ..
+    } = &mut edited[index]
+    else {
+        unreachable!();
+    };
+    edit(source, mana_choice, cost_target);
+    edited
+}
+
 /// #1223: after its entry choices, the human's untapped Multiversal Passage
 /// offers the mana ability of the basic land type it now visibly has. The
 /// next priority prompt labels that engine row, and submitting it taps the
@@ -2301,24 +2323,6 @@ fn multiversal_passage_typed_mana_has_a_fixed_seat_human_prompt() {
                     Err(Error::UnsupportedPrompt)
                 )
             };
-            let edited = |edit: &dyn Fn(
-                &mut CardStableRefV1,
-                &mut Option<ManaColor>,
-                &mut Option<CardStableRefV1>,
-            )| {
-                let mut edited = actions.clone();
-                let A::ActivateManaAbility {
-                    source,
-                    mana_choice,
-                    cost_target,
-                    ..
-                } = &mut edited[index]
-                else {
-                    unreachable!();
-                };
-                edit(source, mana_choice, cost_target);
-                edited
-            };
             let theirs = observation.projection.surface.battlefield[1 - seat]
                 .iter()
                 .find(|card| card.card_name == PASSAGE)
@@ -2329,11 +2333,17 @@ fn multiversal_passage_typed_mana_has_a_fixed_seat_human_prompt() {
             // Another color, no color, a cost target, the opponent's Passage
             // or a stale incarnation is no mana of this land's type.
             for actions in [
-                edited(&|_, choice, _| *choice = Some(other_color)),
-                edited(&|_, choice, _| *choice = None),
-                edited(&|_, _, target| *target = Some(theirs.clone())),
-                edited(&|source, _, _| *source = theirs.clone()),
-                edited(&|source, _, _| source.zone_change_count += 1),
+                edited_mana_row(&actions, index, |_, choice, _| {
+                    *choice = Some(other_color);
+                }),
+                edited_mana_row(&actions, index, |_, choice, _| *choice = None),
+                edited_mana_row(&actions, index, |_, _, target| {
+                    *target = Some(theirs.clone());
+                }),
+                edited_mana_row(&actions, index, |source, _, _| *source = theirs.clone()),
+                edited_mana_row(&actions, index, |source, _, _| {
+                    source.zone_change_count += 1;
+                }),
             ] {
                 assert!(unsupported(&actions, &observation));
             }
@@ -2397,9 +2407,14 @@ fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
     const B: ManaColor = ManaColor::B;
     const G: ManaColor = ManaColor::G;
     const R: ManaColor = ManaColor::R;
-    // The grants (true: the human controls it), a further land of the human,
-    // and the mana of each of the human's lands.
-    let cases: [(&[(&str, bool)], Option<&str>, &[(&str, &[ManaColor])]); 6] = [
+    /// The grants (true: the human controls it), a further land of the human,
+    /// and the mana of each of the human's lands.
+    type Case = (
+        &'static [(&'static str, bool)],
+        Option<&'static str>,
+        &'static [(&'static str, &'static [ManaColor])],
+    );
+    let cases: [Case; 6] = [
         (&[(URBORG, false)], None, &[(MOUNTAIN, &[B, R])]),
         (&[(YAVIMAYA, false)], None, &[(MOUNTAIN, &[G, R])]),
         (
@@ -2583,29 +2598,17 @@ fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
 
                 // Another color, a cost target, the opponent's Mountain or a
                 // stale incarnation is no mana of this land's granted type.
-                let edited = |edit: &dyn Fn(
-                    &mut CardStableRefV1,
-                    &mut Option<ManaColor>,
-                    &mut Option<CardStableRefV1>,
-                )| {
-                    let mut edited = actions.clone();
-                    let A::ActivateManaAbility {
-                        source,
-                        mana_choice,
-                        cost_target,
-                        ..
-                    } = &mut edited[index]
-                    else {
-                        unreachable!();
-                    };
-                    edit(source, mana_choice, cost_target);
-                    edited
-                };
                 for actions in [
-                    edited(&|_, choice, _| *choice = Some(ManaColor::W)),
-                    edited(&|_, _, target| *target = Some(theirs.clone())),
-                    edited(&|source, _, _| *source = theirs.clone()),
-                    edited(&|source, _, _| source.zone_change_count += 1),
+                    edited_mana_row(&actions, index, |_, choice, _| {
+                        *choice = Some(ManaColor::W);
+                    }),
+                    edited_mana_row(&actions, index, |_, _, target| {
+                        *target = Some(theirs.clone());
+                    }),
+                    edited_mana_row(&actions, index, |source, _, _| *source = theirs.clone()),
+                    edited_mana_row(&actions, index, |source, _, _| {
+                        source.zone_change_count += 1;
+                    }),
                 ] {
                     assert!(unsupported(&actions, &observation));
                 }
@@ -2676,13 +2679,13 @@ fn land_type_grant_mana_has_a_fixed_seat_human_prompt() {
                             && source.controller == human
                             && *choice == lost)
                 };
-                assert!(!after.iter().any(|action| lost_by_mountain(action)));
+                assert!(!after.iter().any(&lost_by_mountain));
                 assert!(super::visible::project_decision(&observation, &after, human, 1).is_ok());
                 let mut stale = after.clone();
                 stale.push(
                     actions
                         .iter()
-                        .find(|action| lost_by_mountain(*action))
+                        .find(|action| lost_by_mountain(action))
                         .unwrap()
                         .clone(),
                 );
