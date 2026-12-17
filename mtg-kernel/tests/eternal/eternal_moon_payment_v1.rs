@@ -2062,6 +2062,172 @@ fn sphere_keeps_every_tower_sacrifice_and_never_chooses_one_for_payment() {
 }
 
 #[test]
+fn tower_checks_black_space_when_karns_animated_sphere_is_the_sacrifice() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let karn = cast_from_pool(&mut state, actor, "Karn, the Great Creator", &[], 4, &[]);
+        let sphere = put(&mut state, actor, "Damping Sphere", Zone::Battlefield);
+        let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+        act(&mut state, Action::ActivateAbility(karn, 0));
+        let target = Target::Object(sphere);
+        match next(&mut state) {
+            Decision::ChooseEffectTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target));
+                act(&mut state, Action::ChooseEffectTarget(target));
+            }
+            other => panic!("expected Karn's optional target, got {other:?}"),
+        }
+        settled(&mut state);
+        assert!(engine::object_has_type(
+            &state,
+            sphere,
+            mtg_kernel::card_def::CardType::Creature
+        ));
+
+        let sacrifice =
+            Action::ActivateReplacedManaAbilityV1(tower, Printed(ManaColor::B), Some(sphere));
+        // Paying the cost removes the only Sphere. Even a full C pool
+        // fits this tap, but the original BB needs two black slots.
+        state.players[actor.index()].mana_pool = [0, 0, 253, 0, 0, 255];
+        assert_eq!(
+            land_taps(&mut state, tower).as_slice(),
+            std::slice::from_ref(&sacrifice)
+        );
+        let mut paid = reload_mana_game(&state);
+        let events = tap_events(&mut paid, sacrifice.clone());
+        assert!(events.contains(&CommittedEvent::ManaAdded {
+            player: actor,
+            colors: vec![ManaColor::B, ManaColor::B],
+        }));
+        assert_eq!(paid.objects.get(sphere).zone, Zone::Graveyard);
+        assert_eq!(
+            paid.players[actor.index()].mana_pool,
+            [0, 0, 255, 0, 0, 255]
+        );
+
+        state.players[actor.index()].mana_pool = [0, 0, 254, 0, 0, 254];
+        assert_eq!(
+            land_taps(&mut state, tower),
+            [Action::ActivateManaAbility(tower)]
+        );
+        reject_tap(&state, sacrifice.clone());
+        // Another Sphere still applies, even when controlled by the other seat.
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        assert_eq!(
+            land_taps(&mut state, tower),
+            [Action::ActivateManaAbility(tower), sacrifice.clone()]
+        );
+        act(&mut state, sacrifice);
+        assert_eq!(
+            state.players[actor.index()].mana_pool,
+            [0, 0, 254, 0, 0, 255]
+        );
+    }
+}
+
+fn animated_contamination(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = game(actor);
+    cast_from_pool(
+        &mut state,
+        actor,
+        "Opalescence",
+        &[ManaColor::W, ManaColor::W],
+        2,
+        &[],
+    );
+    let contamination = put(&mut state, actor, "Contamination", Zone::Battlefield);
+    assert!(engine::object_has_type(
+        &state,
+        contamination,
+        mtg_kernel::card_def::CardType::Creature
+    ));
+    (state, contamination)
+}
+
+#[test]
+fn tower_uses_only_replacements_still_present_after_sacrificing_contamination() {
+    for actor in [P0, P1] {
+        let (mut original, contamination) = animated_contamination(actor);
+        let tower = put(&mut original, actor, "Phyrexian Tower", Zone::Battlefield);
+        let sacrifice = Action::ActivateReplacedManaAbilityV1(
+            tower,
+            Printed(ManaColor::B),
+            Some(contamination),
+        );
+        for (remaining, expected) in [
+            (None, [0, 0, 2, 0, 0, 0]),
+            (Some("Damping Sphere"), [0, 0, 0, 0, 0, 1]),
+            (Some("Contamination"), [0, 0, 1, 0, 0, 0]),
+        ] {
+            let mut state = original.clone();
+            if let Some(name) = remaining {
+                put(&mut state, actor.opponent(), name, Zone::Battlefield);
+            }
+            assert_eq!(
+                land_taps(&mut state, tower),
+                [Action::ActivateManaAbility(tower), sacrifice.clone()]
+            );
+            act(&mut state, sacrifice.clone());
+            assert_eq!(state.objects.get(contamination).zone, Zone::Graveyard);
+            assert_eq!(state.players[actor.index()].mana_pool, expected);
+        }
+    }
+}
+
+#[test]
+fn quarry_restores_five_colors_only_for_the_victim_that_ends_contamination() {
+    for actor in [P0, P1] {
+        let (mut state, contamination) = animated_contamination(actor);
+        let quarry = put(&mut state, actor, "Lazotep Quarry", Zone::Battlefield);
+        let other = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let pay = |color, victim| {
+            Action::ActivateReplacedManaAbilityV1(quarry, Printed(color), Some(victim))
+        };
+        let rows = land_taps(&mut state, quarry);
+        // One ordinary tap, one black-producing sacrifice of the Faerie,
+        // and five actual color choices when Contamination itself leaves.
+        assert_eq!(rows.len(), 7);
+        assert!(rows.contains(&Action::ActivateManaAbility(quarry)));
+        assert!(rows.contains(&pay(ManaColor::W, other)));
+        reject_tap(&state, pay(ManaColor::U, other));
+        for color in [
+            ManaColor::W,
+            ManaColor::U,
+            ManaColor::B,
+            ManaColor::R,
+            ManaColor::G,
+        ] {
+            let action = pay(color, contamination);
+            assert!(rows.contains(&action));
+            let mut game = reload_mana_game(&state);
+            act(&mut game, action);
+            let mut expected = [0; 6];
+            expected[color.pool_index()] = 1;
+            assert_eq!(game.players[actor.index()].mana_pool, expected);
+        }
+        state.players[actor.index()].mana_pool = [0, 0, 255, 0, 0, 0];
+        let available = land_taps(&mut state, quarry);
+        assert_eq!(available.len(), 4);
+        assert!(!available.contains(&pay(ManaColor::B, contamination)));
+        assert!(!available.contains(&pay(ManaColor::W, other)));
+        reject_tap(&state, pay(ManaColor::B, contamination));
+        act(&mut state, pay(ManaColor::U, contamination));
+        assert_eq!(state.players[actor.index()].mana_pool, [0, 1, 255, 0, 0, 0]);
+    }
+}
+
+#[test]
 fn sphere_prices_skycloud_before_adding_colorless_and_growth() {
     for actor in [P0, P1] {
         let mut state = game(actor);

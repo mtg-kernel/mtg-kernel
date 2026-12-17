@@ -20077,7 +20077,7 @@ pub(crate) fn available_mana_ability_choices_into(
         if let Some(replacement) = replaced_mana_v1::replacement(state, source) {
             let menu = replaced_mana_v1::menu(state, player, source, out, replacement);
             *out = menu.colors;
-            return menu.alternatives;
+            return menu.into_alternatives();
         }
     }
     Vec::new()
@@ -20506,6 +20506,7 @@ fn tap_output_will_be_replaced(
 
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
 /// for mana" (106.12). Tapping two other permanents is not the symbol.
+#[cfg(feature = "eternal-fixtures")]
 fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
     matches!(
         cost,
@@ -20578,28 +20579,30 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         _ => None,
     };
     #[cfg(feature = "eternal-fixtures")]
-    let replacement =
-        replaced_mana_v1::replacement(state, source).filter(|_| cost_targets.len() != 2);
-    #[cfg(not(feature = "eternal-fixtures"))]
-    let replacement: Option<ManaColor> = None;
-    if replacement.is_none() && replaced.is_some() {
+    let (choice, output, replaced_output) = if let Some(effect) =
+        replaced_mana_v1::replacement(state, source).filter(|_| cost_targets.len() != 2)
+    {
+        let (original, replacement) = replaced_mana_v1::menu(state, player, source, &raw, effect)
+            .resolve(choice, replaced, cost_targets)?;
+        (
+            original,
+            replacement.unwrap_or(original),
+            replacement.is_some(),
+        )
+    } else if replaced.is_some() {
         return Err("the mana replacement is no longer active".into());
-    }
-    #[cfg(feature = "eternal-fixtures")]
-    let (choice, replacement) = if let Some(effect) = replacement {
-        replaced_mana_v1::menu(state, player, source, &raw, effect).resolve(
-            choice,
-            replaced,
-            cost_targets,
-        )?
     } else {
-        (choice, None)
+        (choice, choice, false)
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let (output, replaced_output) = if replaced.is_some() {
+        return Err("the mana replacement is no longer active".into());
+    } else {
+        (choice, false)
     };
     if !raw.contains(choice) {
         return Err(format!("{source} cannot currently produce {choice:?}"));
     }
-    let output = replacement.unwrap_or(choice);
-    let replaced_output = replacement.is_some();
     let card_def = state.objects.get(source).card_def;
     let chosen_color = state.objects.get(source).mana_choice_color();
     let donated_wall =
