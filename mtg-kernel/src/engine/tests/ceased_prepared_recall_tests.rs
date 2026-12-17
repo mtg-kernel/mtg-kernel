@@ -181,6 +181,173 @@ fn without_event(state: &GameState, at: usize) -> GameState {
     altered
 }
 
+/// The stack items whose records show how `row` got the ceased Prepare copy
+/// `recall` as a target, each with its spell. These are `recall` itself, `row`,
+/// and what it copies for as long as the copy was made after the departure. An
+/// ability has no spell.
+fn proving_items(
+    state: &GameState,
+    row: &StackItem,
+    recall: ObjectId,
+) -> Vec<(Option<ObjectId>, StackItemId)> {
+    let departed_at = departure(state, recall);
+    let cast = detached_cast_publication_v1(state, recall).unwrap();
+    let mut items = vec![(Some(recall), cast.stack_item_id)];
+    if row.kind != StackItemKind::Spell {
+        items.push((None, row.v4.stack_item_id));
+        return items;
+    }
+    let mut spell = (row.source, row.v4.stack_item_id);
+    loop {
+        items.push((Some(spell.0), spell.1));
+        let created = spell_copy_creation_v1(state, spell.0).unwrap();
+        let Some((_, _, origin)) = created.filter(|&(at, _, _)| at > departed_at) else {
+            return items;
+        };
+        let id = if origin.parent_was_copy {
+            let (_, id, _) = spell_copy_creation_v1(state, origin.parent)
+                .unwrap()
+                .unwrap();
+            id
+        } else {
+            let (_, cast) = spell_copy_parent_cast_v1(state, origin).unwrap().unwrap();
+            cast.stack_item_id
+        };
+        spell = (origin.parent, id);
+    }
+}
+
+/// The records of `items` in the history, oldest first: casts, creations as a
+/// copy, targets and the departure of a Prepare copy.
+fn proof(
+    state: &GameState,
+    items: &[(Option<ObjectId>, StackItemId)],
+) -> Vec<(usize, CommittedEvent)> {
+    let made = |object: &ObjectId| items.iter().any(|(spell, _)| *spell == Some(*object));
+    let item = |id: &StackItemId| items.iter().any(|(_, item)| item == id);
+    let history = state.engine.event_history.iter().enumerate();
+    history
+        .filter_map(|(at, event)| {
+            let mut event = event.clone();
+            let proves = match &mut event {
+                CommittedEvent::Targeted {
+                    targeting_stack_item,
+                    ..
+                } => item(targeting_stack_item),
+                CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => item(stack_item_id),
+                CommittedEvent::SpellCopyCreatedV1 { copy, .. } => made(copy),
+                CommittedEvent::SpellCast { spell, .. } => made(spell),
+                CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                    receipt.spell_cast_history_index = 0;
+                    made(&receipt.spell)
+                }
+                _ => false,
+            };
+            proves.then_some((at, event))
+        })
+        .collect()
+}
+
+/// Loads a save of `state` with the event `from` of its history gone, or a
+/// second time at `to`, or moved to `to`. Each receipt still right before its
+/// cast marker names it.
+fn restore_altered(
+    state: &GameState,
+    from: usize,
+    to: Option<usize>,
+    moved: bool,
+) -> (GameState, Result<(), (ObjectId, String)>) {
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let event = history[from].clone();
+    if moved {
+        history.remove(from);
+    }
+    if let Some(to) = to {
+        history.insert(to, event).unwrap();
+    }
+    for at in 1..history.len() {
+        let CommittedEvent::SpellCast { spell, .. } = history[at] else {
+            continue;
+        };
+        if let CommittedEvent::PublishedCastIdentityV1 { receipt } = &mut history[at - 1] {
+            if receipt.spell == spell {
+                receipt.spell_cast_history_index = at as u64;
+            }
+        }
+    }
+    altered.restored_cast_receipts_v1.0 = true;
+    let loaded = validate_restored_cast_receipts_v1(&mut altered);
+    (altered, loaded)
+}
+
+/// Removes, repeats and moves every record that shows how a stack item got the
+/// ceased Prepare copy `recall` as a target, one at a time and to every place
+/// in the history. Returns the changes after which a save still loads though
+/// its records differ: the index of the event, where it stands now as well or
+/// instead, and whether it left its place.
+///
+/// Two changes are left out. A departure that only comes later is one that
+/// play could have left. A cast marker without a receipt of its own is not
+/// read, because older saves have such casts.
+fn altered_saves_that_load(
+    state: &GameState,
+    recall: ObjectId,
+) -> Vec<(usize, Option<usize>, bool)> {
+    let rows = state.stack.iter();
+    let proofs: Vec<_> = rows
+        .filter(|row| row.targets.contains(&Target::Object(recall)))
+        .map(|row| {
+            let items = proving_items(state, row, recall);
+            let records = proof(state, &items);
+            (items, records)
+        })
+        .collect();
+    assert!(!proofs.is_empty());
+    let mut places: Vec<usize> = proofs
+        .iter()
+        .flat_map(|(_, records)| records.iter().map(|(at, _)| *at))
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    let end = state.engine.event_history.len();
+    let mut loaded = Vec::new();
+    for from in places {
+        let event = &state.engine.event_history[from];
+        let ceased = matches!(event, CommittedEvent::PrepareCopyCeasedV1 { .. });
+        let marker = matches!(event, CommittedEvent::SpellCast { .. });
+        let gone = [(None, true)];
+        let again = (0..=end).map(|to| (Some(to), false));
+        let moved = (0..end).map(|to| (Some(to), true));
+        for (to, moved) in gone.into_iter().chain(again).chain(moved) {
+            if (ceased && moved && to > Some(from)) || (marker && !moved) {
+                continue;
+            }
+            let (altered, result) = restore_altered(state, from, to, moved);
+            let same = proofs.iter().all(|(items, before)| {
+                let after = proof(&altered, items);
+                let events = |records: &[(usize, CommittedEvent)]| -> Vec<_> {
+                    records.iter().map(|(_, event)| event.clone()).collect()
+                };
+                events(&after) == events(before)
+            });
+            if result.is_ok() && !same {
+                loaded.push((from, to, moved));
+            }
+        }
+    }
+    loaded
+}
+
+fn assert_one_altered_record_is_refused(state: &GameState, recall: ObjectId) {
+    let loaded = altered_saves_that_load(state, recall);
+    let events: Vec<_> = loaded
+        .iter()
+        .map(|&(from, ..)| &state.engine.event_history[from])
+        .collect();
+    assert!(loaded.is_empty(), "{loaded:?}: {events:#?}");
+}
+
 /// Moves the cast receipts of `spells` by `delta` history positions and checks
 /// that each still names the cast marker after it.
 fn shift_cast_receipts(state: &mut GameState, spells: &[ObjectId], delta: i64) {
@@ -280,6 +447,7 @@ fn a_counterspell_at_a_ceased_prepared_recall_resolves_with_an_illegal_target() 
         ));
         assert_eq!(stack_target_legalities(&row, &state), Ok(vec![false]));
         assert_eq!(stack_targets_still_legal(&row, &state), Ok(false));
+        assert_one_altered_record_is_refused(&state, recall);
 
         let hand = state.players[caster.index()].hand.len();
         resolve_top(&mut state);
@@ -304,10 +472,9 @@ fn a_ceased_prepared_recall_target_needs_its_exact_departure() {
     };
 
     // An older detached save without a departure stays malformed here.
-    assert_eq!(
-        lowest(&without_event(&state, departed_at)),
-        refused(MISSING)
-    );
+    let undeparted = without_event(&state, departed_at);
+    assert_eq!(lowest(&undeparted), refused(MISSING));
+    assert_eq!(restore(&undeparted), Err((lower, MISSING.into())));
 
     let mut wrong = state.clone();
     let lower_id = wrong.stack[0].v4.stack_item_id;
@@ -339,6 +506,7 @@ fn a_ceased_prepared_recall_target_needs_its_exact_departure() {
         Some(lower_cast + 1)
     );
     assert_eq!(lowest(&early), refused(MISSING));
+    assert_eq!(restore(&early), Err((lower, MISSING.into())));
 
     let mut changed = state.clone();
     let published_at = current_spell_cast_marker(&changed, recall).unwrap() - 1;
@@ -566,6 +734,7 @@ fn a_chandra_copy_keeps_a_ceased_prepared_recall_target_and_both_resolve() {
         assert_eq!(stack_target_legalities(row, &state), Ok(vec![false]));
     }
     assert_eq!(priority(&mut state), P0);
+    assert_one_altered_record_is_refused(&state, recall);
 
     // With one target, the copy cannot name Recall a second time.
     let end = state.engine.event_history.len();
@@ -669,6 +838,7 @@ fn a_copy_of_a_copy_keeps_a_ceased_prepared_recall_target() {
     assert_eq!((origin.parent, origin.parent_was_copy), (copy.source, true));
     assert_eq!(check(&child, &state), Ok(()));
     assert_eq!(stack_target_legalities(&child, &state), Ok(vec![false]));
+    assert_one_altered_record_is_refused(&state, recall);
 
     // The copy between them has no creation record.
     let (made_at, _, _) = spell_copy_creation_v1(&state, copy.source)
@@ -679,8 +849,40 @@ fn a_copy_of_a_copy_keeps_a_ceased_prepared_recall_target() {
     assert_eq!(check(&child, &unmade), refused(LIFETIME));
     assert!(restore(&unmade).is_err());
 
-    // It never named Recall.
+    // Each copy is the other's parent. An older check refuses that.
+    let mut circular = state.clone();
+    let CommittedEvent::SpellCopyCreatedV1 { origin, .. } =
+        &mut circular.engine.event_history[made_at]
+    else {
+        unreachable!();
+    };
+    (origin.parent, origin.parent_was_copy) = (child.source, true);
+    let ancestry = "spell copy origin no longer identifies its exact parent ancestry";
+    assert_eq!(check(&child, &circular), refused(ancestry));
+
+    // Lutri's trigger copies the targets that the copy has then. Here it was
+    // aimed at Counterspell before that, or only turned to Recall, too late.
     let copied_at = named(&state, copy.v4.stack_item_id, recall)[0];
+    let (child_made_at, _, _) = spell_copy_creation_v1(&state, child.source)
+        .unwrap()
+        .unwrap();
+    for aimed_away_at in [child_made_at, copied_at] {
+        let mut changed = with_event_again(&state, copied_at, child_made_at);
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            ..
+        } = &mut changed.engine.event_history[aimed_away_at]
+        else {
+            unreachable!();
+        };
+        *target = lower;
+        *target_zone_change_count = state.objects.get(lower).zone_change_count;
+        assert_eq!(check(&child, &changed), refused(LIFETIME));
+        assert!(restore(&changed).is_err());
+    }
+
+    // It never named Recall.
     let mut unnamed = without_event(&state, copied_at);
     shift_cast_receipts(&mut unnamed, &[lutri], -1);
     assert_eq!(check(&child, &unnamed), refused(LIFETIME));
@@ -720,6 +922,7 @@ fn a_copy_of_a_departed_counterspell_keeps_a_ceased_prepared_recall_target() {
     assert_eq!(copy.targets, [Target::Object(recall)]);
     assert_eq!(check(&copy, &state), Ok(()));
     assert_eq!(stack_target_legalities(&copy, &state), Ok(vec![false]));
+    assert_one_altered_record_is_refused(&state, recall);
     resolve_top(&mut state);
     assert!(state.stack.is_empty());
 }
@@ -800,6 +1003,12 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
             }
             assert_restores(&state);
             assert_eq!(restore(&state), Ok(()));
+            for player in [P0, P1] {
+                assert_eq!(observe(&state, player), Ok(()));
+            }
+            if ceased_first {
+                assert_one_altered_record_is_refused(&state, recall);
+            }
             issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             // The answer is not applied yet, so this copy still waits.
             assert_eq!(restore(&state), Ok(()));
@@ -815,6 +1024,7 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
         assert_eq!(priority(&mut state), P0);
         let copies: Vec<_> = state.stack.iter().filter(|row| row.is_copy).collect();
         assert_eq!(copies.len(), 1 + usize::from(ceased_first));
+        let mut expected = Vec::new();
         for copy in copies {
             assert_eq!(copy.targets, [Target::Object(recall)]);
             assert_eq!(stack_target_legalities(copy, &state), Ok(vec![false]));
@@ -837,7 +1047,16 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
                 assert_eq!(check(copy, &altered), refused(LIFETIME));
                 assert!(restore(&altered).is_err());
             }
+            if !ceased_first {
+                // Had Recall left before the copies were made, this one would
+                // have kept it too.
+                let cast = current_spell_cast_marker(&state, fluster).unwrap();
+                let places = cast + 1..=made_at;
+                expected.extend(places.map(|to| (departed_at, Some(to), true)));
+                assert!(!expected.is_empty());
+            }
         }
+        assert_eq!(altered_saves_that_load(&state, recall), expected);
 
         let hand = state.players[0].hand.len();
         while !state.stack.is_empty() {
@@ -931,6 +1150,16 @@ fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
         assert!(again > departed_at);
         assert_eq!(named(&state, id, target).last(), Some(&(again + 1)));
         assert_eq!(priority(&mut state), P0);
+        // An action that a later one replaced is not compared with the modes of
+        // the Confluence. Its two names can stand there the other way round,
+        // and the first action can name Recall alone.
+        let mut expected = vec![(first + 1, None, true)];
+        for replaced in &records[..=taken] {
+            expected.push((*replaced, Some(replaced + 1), true));
+            expected.push((replaced + 1, Some(*replaced), true));
+        }
+        expected.sort_unstable();
+        assert_eq!(altered_saves_that_load(&state, recall), expected);
 
         // Recall's record alone, before or after the real pair or in its place.
         let end = state.engine.event_history.len();
@@ -958,6 +1187,67 @@ fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
     assert!(state.players[1].graveyard.contains(&confluence));
     assert_eq!(state.objects.get(new).zone, Zone::Battlefield);
     assert_eq!(state.players[1].hand.len(), hand + 1);
+}
+
+/// The other target can be a player, whom no record names. P1 casts Jeskai
+/// Revelation at Recall and at P0, then counters Recall. P0 takes the
+/// Revelation with Commandeer and turns it to P1. No permanent or other spell
+/// is left to aim at, so Recall stays a target and is recorded alone again.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again() {
+    let (mut state, recall) = prepared_recall_on_the_stack(P0);
+    let blue = ManaColor::U;
+    let colors = [blue, ManaColor::R, ManaColor::W, blue, blue];
+    let cards = ["Jeskai Revelation", "Counterspell"];
+    let [revelation, counter] = give(&mut state, P1, cards, &colors, 4);
+    let spell = Target::Object(recall);
+    let targets = [spell, Target::Player(P0)];
+    cast(&mut state, P1, revelation, &targets);
+    cast_at(&mut state, P1, counter, recall);
+    resolve_top(&mut state);
+    let departed_at = departure(&state, recall);
+    let [emeritus] = state.players[0].battlefield.as_slice() else {
+        panic!("only Emeritus of Ideation is on the battlefield");
+    };
+    let leaves = ProposedEvent::zone_change(*emeritus, Zone::Graveyard);
+    event::propose_and_commit(&mut state, leaves);
+
+    let cards = ["Commandeer"];
+    let [commandeer] = give(&mut state, P0, cards, &[blue; 2], 5);
+    cast_at(&mut state, P0, commandeer, revelation);
+    for choice in [spell, Target::Player(P1)] {
+        let decision = pass_until_stack_resolves(&mut state);
+        let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
+            panic!("expected Commandeer's target choices: {decision:?}");
+        };
+        assert!(legal_targets.contains(&choice));
+        assert_restores(&state);
+        let action = Action::ChooseEffectTarget(choice);
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    assert_eq!(priority(&mut state), P0);
+    let [row] = state.stack.as_slice() else {
+        panic!("only the Revelation is left: {:?}", state.stack);
+    };
+    assert_eq!((row.source, row.controller), (revelation, P0));
+    assert_eq!(row.targets, [spell, Target::Player(P1)]);
+    assert_eq!(stack_target_legalities(row, &state), Ok(vec![false, true]));
+    let records = named(&state, row.v4.stack_item_id, recall);
+    let &[first, again] = records.as_slice() else {
+        panic!("Recall is named twice: {records:?}");
+    };
+    assert!(first < departed_at && departed_at < again);
+    // Nothing shows that the player changed, so the second record can be gone.
+    let loaded = altered_saves_that_load(&state, recall);
+    assert_eq!(loaded, [(again, None, true)]);
+
+    let life = [0, 1].map(|player| state.players[player].life);
+    resolve_top(&mut state);
+    assert!(state.stack.is_empty());
+    let after = [0, 1].map(|player| state.players[player].life);
+    assert_eq!(after, [life[0] + 4, life[1] - 4]);
+    assert!(state.players[1].graveyard.contains(&revelation));
 }
 
 /// Both counter modes of one Mystic Confluence can have the same target, which
@@ -992,6 +1282,8 @@ fn a_confluence_aimed_twice_at_a_ceased_prepared_recall_names_it_once() {
     let mut twice = with_event_again(&state, records[0], records[0]);
     shift_cast_receipts(&mut twice, &[confluence, counter], 1);
     assert_eq!(check(row, &twice), refused(LIFETIME));
+
+    assert_one_altered_record_is_refused(&state, recall);
 
     // Every target is illegal, so P1 draws nothing.
     let hand = state.players[1].hand.len();
@@ -1040,6 +1332,7 @@ fn a_counterspell_redirected_at_a_ceased_prepared_recall_keeps_its_new_target() 
         panic!("each target is named once: {before:?}, {after:?}");
     };
     assert!(before < after && after < departed_at);
+    assert_one_altered_record_is_refused(&state, recall);
 
     // Without its second record, the Counterspell is still aimed at the Bolt,
     // and without its first it was cast with no target.
@@ -1103,6 +1396,7 @@ fn an_aang_trigger_at_a_ceased_prepared_recall_exiles_nothing() {
         panic!("the trigger names Recall once: {records:?}");
     };
     assert!(at < departed_at);
+    assert_one_altered_record_is_refused(&state, recall);
     let mut unnamed = without_event(&state, at);
     shift_cast_receipts(&mut unnamed, &[counter], -1);
     assert_eq!(check(row, &unnamed), refused(LACKING));
