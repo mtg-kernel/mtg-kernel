@@ -160,7 +160,10 @@ fn unit_plans(
     }
     let sources = mana::gather_sources(player, state);
     for &source in &payer.battlefield {
-        let legal = super::available_mana_ability_choices(player, source, state);
+        let (legal, replaced) = super::mana_activation_choices_v1(player, source, state);
+        if !replaced.is_empty() {
+            return None;
+        }
         let candidate = sources.iter().find(|s| s.id == source);
         if legal.is_empty() && candidate.is_none() {
             continue;

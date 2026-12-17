@@ -1634,12 +1634,26 @@ mod tests {
         assert_eq!(records(&output), vec![error("selection")]);
     }
 
+    const BOT_CARD_DB_HASH: &str = "0777a48028de38d7";
+
+    fn fixture_card_db_hash() -> String {
+        // Only the default catalog is the bot's. Extended builds must
+        // advertise their own identity and never claim the bot's pin.
+        if cfg!(feature = "limited-fdn-fixtures") {
+            let hash = format!("{KERNEL_CARDDB_HASH:016x}");
+            assert_ne!(hash, BOT_CARD_DB_HASH);
+            hash
+        } else {
+            BOT_CARD_DB_HASH.to_owned()
+        }
+    }
+
     #[test]
     fn ready_record_names_the_v4_identity_and_selection() {
         let ready = scorer(SELECTION_SAMPLED_WIDE_V1).ready_record();
         assert_eq!(ready["schema"], SCORER_READY_SCHEMA_V1);
         assert_eq!(ready["feature_contract_digest"], FEATURE_CONTRACT_DIGEST_V4);
-        assert_eq!(ready["card_db_hash"], "0777a48028de38d7");
+        assert_eq!(ready["card_db_hash"], fixture_card_db_hash());
         assert_eq!(ready["selection"], "sampled-wide-v1");
         assert_eq!(
             ready["sampler_identity"],
@@ -1647,9 +1661,8 @@ mod tests {
         );
     }
 
-    /// Every ready-record field but the model's own identity equals the
-    /// literal value Task 5's bot (`kernel_flat_bot.py`) pins or expects.
-    fn assert_ready_pins(ready: &Value, selection: &str) {
+    /// Check the complete wire contract, including the expected catalog.
+    fn assert_ready_pins(ready: &Value, selection: &str, card_db_hash: &str) {
         let keys: BTreeSet<&str> = ready
             .as_object()
             .unwrap()
@@ -1682,7 +1695,7 @@ mod tests {
                 "schema": "mtg-kernel-spellbench-scorer-ready/v1",
                 "feature_contract_digest": "c4af415a3b0cf1e9c9960dbe2bc2d134c63e9f08206a9a364e113121fea5538b",
                 "feature_encoding_digest": "271c0e5a0fdce75663c897e89a9d7280ab1a3bbb6679bd10ecb5f524991952de",
-                "card_db_hash": "0777a48028de38d7",
+                "card_db_hash": card_db_hash,
                 "selection": selection,
                 "sampler_identity": "f32-q8-expq63-hamilton-splitmix64-wide-v1",
                 "float_encoding": "ieee754-binary32-u32-bits",
@@ -1694,8 +1707,9 @@ mod tests {
 
     #[test]
     fn ready_record_carries_exactly_the_values_the_bot_pins() {
+        let catalog = fixture_card_db_hash();
         for selection in [SELECTION_SAMPLED_WIDE_V1, SELECTION_ARGMAX_FIRST_V1] {
-            assert_ready_pins(&scorer(selection).ready_record(), selection);
+            assert_ready_pins(&scorer(selection).ready_record(), selection, &catalog);
         }
     }
 
@@ -1730,7 +1744,7 @@ mod tests {
                 serde_json::from_slice(output.split(|b| *b == b'\n').next().unwrap()).unwrap();
             assert_eq!(ready["model_state_sha256"], state, "{name}");
             assert_eq!(ready["model"]["state_sha256"], state, "{name}");
-            assert_ready_pins(&ready, SELECTION_SAMPLED_WIDE_V1);
+            assert_ready_pins(&ready, SELECTION_SAMPLED_WIDE_V1, BOT_CARD_DB_HASH);
             if name == "g115" {
                 assert_eq!(
                     ready["model"]["model"]["weights_sha256"],

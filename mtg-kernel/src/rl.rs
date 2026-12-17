@@ -1840,6 +1840,13 @@ pub enum ActionSemanticV1 {
         source: CardStableRefV1,
         mana_choice: ManaColor,
     },
+    /// Choose an underlying ability when Contamination replaces its mana.
+    ActivateReplacedManaAbilityV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        ability: engine::ReplacedManaAbilityV1,
+        cost_target: Option<CardStableRefV1>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16590,7 +16597,7 @@ pub(crate) fn for_each_mana_action(
     source: ObjectId,
     mut emit: impl FnMut(ActionSemanticV1, Action) -> Result<()>,
 ) -> Result<()> {
-    let mut choices = engine::available_mana_ability_choices(player, source, state);
+    let (mut choices, replaced) = engine::mana_activation_choices_v1(player, source, state);
     let single_choice = choices.len() == 1;
     // Tablet's one-color outputs differ in both amount and restriction.
     #[cfg(feature = "popular-202612-fixtures")]
@@ -16675,6 +16682,17 @@ pub(crate) fn for_each_mana_action(
                 mana_choice,
             },
             Action::ActivateLandTypeManaV1(source, mana_choice),
+        )?;
+    }
+    for (ability, target) in replaced {
+        emit(
+            ActionSemanticV1::ActivateReplacedManaAbilityV1 {
+                actor,
+                source: card_ref(state, source)?,
+                ability,
+                cost_target: target.map(|id| card_ref(state, id)).transpose()?,
+            },
+            Action::ActivateReplacedManaAbilityV1(source, ability, target),
         )?;
     }
     Ok(())
