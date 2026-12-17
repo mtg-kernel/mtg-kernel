@@ -11,7 +11,6 @@
  },
  "cases": [
   "agent_bridge_flat_v4_encode::tests::extension_tensor_equals_the_harness_tensor_on_live_decisions",
-  "agent_bridge_flat_v4_encode::tests::extension_value_carries_identity_and_row_map",
   "agent_bridge_v1::tests::infoset_v1_preview_keys_match_the_local_walk",
   "agent_bridge_v1::tests::infoset_v1_rides_every_eligible_decision_and_imports",
   "async_flat_scored_rollout_v1::tests::first_five_scorer_packets_have_exact_safe_golden",
