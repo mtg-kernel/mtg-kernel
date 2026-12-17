@@ -53,8 +53,6 @@
   "infoset_v1::tests::released_exports_are_unchanged_by_the_hand_token_fix",
   "kernel_native_search_opponent_v1::library_v3_tests::v3_search_handles_library_roots_in_both_contracts_and_maps_physical_indices",
   "native_search_collection_v3::tests::fresh_learner_and_population_dispatch_bind_library_roots_without_v2_cache",
-  "public_cost_features_v1::tests::compiled_front_cost_rows_include_hybrid_phyrexian_x_and_no_cost",
-  "public_cost_features_v1::tests::stored_rows_reject_misaligned_tokens_and_invalid_public_state",
   "rl_session::flat_action_v4::search_state::chance_tests::v4_chance_v3_empty_partial_and_physical_step",
   "rl_session::flat_action_v4::search_state::chance_tests::v4_chance_v3_preserves_boundary_ignores_real_seed_and_diversifies_shuffles",
   "rl_session::flat_action_v4::search_state::library_tests::v4_library_stale_stored_origin_fails_live_choice_guard",
@@ -63,8 +61,6 @@
   "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_hidden_suffix_permutation_is_not_a_selection_signal",
   "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_natural_root_preserves_reveal_menu_and_all_physical_choices",
   "rl_session::flat_action_v4::search_state::throne_tests::v4_throne_v3_rejects_changed_reveal_choice_and_unrelated_reference",
-  "sideboard_play_policy_v1::public_inputs::evaluation_tests::public_v4_spell_target_features_preserve_zero_control_and_hidden_invariance",
-  "sideboard_play_policy_v1::public_inputs::state_only_tests::public_state_only_active_prevention_hidden_invariance_and_replay_both_seats",
   "sideboard_play_policy_v1::tests::from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model"
  ]
 }
