@@ -202,7 +202,7 @@ pub fn serve_uniform_human_game(
     }
 
     let mut game = opening.into_session()?;
-    let mut projector = HumanDecisionProjectorV1::new(config.human_seat);
+    let mut projector = HumanDecisionProjectorV1::new_v4(config.human_seat);
     let mut rng = SplitMix64::seed(config.action_seed);
     let mut decisions = 0u64;
     loop {
@@ -330,6 +330,9 @@ fn finish(
     transport.send("game_result", view)?;
     Ok(result)
 }
+
+#[cfg(test)]
+mod cube_client_session_tests;
 
 #[cfg(test)]
 mod tests {
