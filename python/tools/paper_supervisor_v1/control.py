@@ -47,6 +47,18 @@ def load_manifest(path, expected):
                 "binary", "binary_sha256", "opponents", "stops", "max_output_bytes", "tensor_bytes",
                 "memory_floor_bytes", "disk_floor_bytes", "min_gpu_free_mib", "max_job_ms", "max_total_ms"}
     formal = m["scope"] == "study"
+    if "cuda_allocator_mib" in m:
+        required.add("cuda_allocator_mib")
+        require(type(m["cuda_allocator_mib"]) is int and m["cuda_allocator_mib"] > 0,
+                "invalid CUDA allocator limit")
+    if "recheck" in m:
+        required.add("recheck")
+        r = m["recheck"]
+        require(not formal and set(r) == {"arm", "allocation", "allocation_sha256", "prior_preflight_ms"}
+                and r["arm"] in study.ARMS and Path(r["allocation"]).is_absolute()
+                and type(r["prior_preflight_ms"]) is int and 0 < r["prior_preflight_ms"] < m["max_total_ms"],
+                "invalid qualification recheck")
+        check_hash(r["allocation_sha256"])
     require(m["scope"] in ("qualify", "study") and m["schema"] == "paper-supervisor/v1"
             and set(m) == (required | ({"study"} if formal else set())), "unknown manifest or scope")
     for field in ("operator", "authorization"):
@@ -126,6 +138,39 @@ def admit(probe, manifest_sha, machine, formal):
     return width_choice(probe["measurements"])
 
 
+def recheck_width(manifest, probe):
+    """Keep the original width and trainer. Never import a prior run as a success."""
+    plan = manifest["recheck"]
+    path = Path(plan["allocation"])
+    allocation = json.loads(Pin(path, plan["allocation_sha256"]).read())
+    root = path.parent
+    old = json.loads(Pin(root / "manifest.json", allocation["manifest_sha256"]).read())
+    prior = json.loads(Pin(root / "probe.json", allocation["probe_sha256"]).read())
+    require(old["scope"] == manifest["scope"] == "qualify" and "recheck" not in old
+            and prior["manifest_sha256"] == allocation["manifest_sha256"]
+            and allocation["machine"] == prior["machine"] == probe["machine"]
+            and prior["starts"] == probe["starts"], "different qualification inputs")
+    for field in ("device", "binary_sha256", "tensor_bytes", "memory_floor_bytes",
+                  "disk_floor_bytes", "min_gpu_free_mib", "max_job_ms", "max_total_ms", "max_output_bytes"):
+        require(old[field] == manifest[field], "changed qualification limits or device")
+
+    def training_inputs(p):
+        components = {k: v for k, v in p["runtime"].items() if k not in ("supervisor", "allocator")}
+        cases = [(r["arm"], r["packet_sha256"], r["samples"][0]["update_sha256"])
+                 for batch in p["measurements"] for r in batch]
+        return components, cases
+
+    require(training_inputs(prior) == training_inputs(probe), "trainer, packet or probe update changed")
+    require(width_choice(prior["measurements"]) == allocation["width"], "prior width changed")
+    require(not (root / (plan["arm"] + "-verified.json")).exists(), "arm already verified")
+    charges = [json.loads(p.read_bytes()) for p in root.glob("charge-*.json")]
+    require(any(c["mode"] == "qualify" and c["status"] == "stopped" for c in charges)
+            and all(c["manifest_sha256"] == allocation["manifest_sha256"]
+                    and type(c["elapsed_ms"]) is int and c["elapsed_ms"] > 0 for c in charges)
+            and sum(c["elapsed_ms"] for c in charges) <= plan["prior_preflight_ms"], "unbilled or unstopped run")
+    return allocation["width"]
+
+
 def checked_qualification(plan, runtime, machine):
     """The opening-menu screen alone cannot admit a study or predict its cost."""
     data = json.loads(Pin(Path(plan["qualification"]), plan["qualification_sha256"]).read())
@@ -146,7 +191,8 @@ class Controller:
         self.root = Path(manifest["output"])
         self.formal = manifest["scope"] == "study"
         self.began = time.monotonic_ns() if start is None else start
-        self.end = self.began + manifest["max_total_ms"] * 1_000_000
+        self.earlier_ms = manifest.get("recheck", {}).get("prior_preflight_ms", 0)
+        self.end = self.began + (manifest["max_total_ms"] - self.earlier_ms) * 1_000_000
         if probing:
             self.root.mkdir(mode=0o700)
             publish(self.root / "manifest.json", manifest)
@@ -205,6 +251,8 @@ class Controller:
     def launch(self, probe_sha):
         probe = json.loads(Pin(self.root / "probe.json", probe_sha).read())
         self.width = admit(probe, self.manifest_sha, self.guard.identity, self.formal)
+        if "recheck" in self.manifest:
+            self.width = recheck_width(self.manifest, probe)
         self.runtime, self.starts = probe["runtime"], probe["starts"]
         require(self.runtime["binary"] == self.manifest["binary_sha256"], "wrong probe binary")
         prior = self.manifest.get("study", {}).get("prior_preflight_ms", 0)
@@ -232,7 +280,11 @@ class Controller:
 
     def qualify(self):
         orders, streams, pins = {}, set(), {}
+        recheck = self.manifest.get("recheck")
+        arms = (recheck["arm"],) if recheck else study.ARMS
         for ordinal, start in enumerate(self.starts):
+            if start["arm"] not in arms:
+                continue
             job = dict(op="block", ordinal=ordinal, attempt=0, block=1, current=None, previous=None)
             published = self.execute(job, self.manifest["max_job_ms"])
             require(published["games"] == study.GAMES and published["block"] == 1, "incomplete qualification")
@@ -240,10 +292,12 @@ class Controller:
             replay = self.execute(dict(job, op="replay", checkpoint=published["checkpoint"]),
                                   self.manifest["max_job_ms"])
             require(canonical(replay) == canonical(published), "qualification replay differs")
+            self.guard(force=True)
+            require(time.monotonic_ns() <= self.end, "qualification deadline exceeded")
             pins[start["arm"]] = published["checkpoint"]
             self.publish(start["arm"] + "-verified.json", dict(manifest_sha256=self.identity,
                          checkpoint=published["checkpoint"], games=study.GAMES, replay=True, restored=True))
-        require(set(pins) == set(study.ARMS) and len(set(pins.values())) == 2, "incomplete qualification")
+        require(set(pins) == set(arms) and len(set(pins.values())) == len(arms), "incomplete qualification")
         self.guard(force=True)
         require(time.monotonic_ns() <= self.end, "qualification deadline exceeded")
         result = dict(status="qualified", manifest_sha256=self.identity, checkpoints=pins,
@@ -251,5 +305,10 @@ class Controller:
                       runtime=self.runtime, width=self.width,
                       games_per_arm=study.GAMES, elapsed_ms=self.elapsed(), min_memory_bytes=self.guard.min_memory,
                       peak_output_bytes=self.guard.peak_bytes)
-        self.publish("qualified.json", result)
+        if recheck:
+            result.update(status="arm_verified", prior_allocation_sha256=recheck["allocation_sha256"])
+            result["preflight_ms"] += self.earlier_ms
+            self.publish("recheck.json", result)
+        else:
+            self.publish("qualified.json", result)
         return result

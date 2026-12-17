@@ -152,6 +152,12 @@ def invoke(directory, label, request, deadline, guard):
                PYTHONNOUSERSITE="1", PYTHONHASHSEED="0", CUBLAS_WORKSPACE_CONFIG=":4096:8",
                OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                NVIDIA_TF32_OVERRIDE="0", CUDA_DEVICE_ORDER="PCI_BUS_ID")
+    if "cuda_allocator_mib" in request["manifest"]:
+        # Set this before the worker imports Torch. Ragged graphs produce many
+        # similar allocation sizes, otherwise cached separately until pressure.
+        env.pop("PYTORCH_ALLOC_CONF", None)
+        env["PYTORCH_CUDA_ALLOC_CONF"] = ("backend:native,roundup_power2_divisions:4,"
+                                           "garbage_collection_threshold:0.7")
     directory = Path(directory)
     command = [sys.executable, "-B", "-P", "-m", "paper_supervisor_v1.worker"]
     incident = directory / (label + ".void.json")

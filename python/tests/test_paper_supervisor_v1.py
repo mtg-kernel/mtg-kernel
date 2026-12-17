@@ -1,6 +1,7 @@
 """No native, GPU or training work. Exercise real files, containment and admission."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from queue import Queue
 import subprocess
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import paper_paired_ppo_v1 as study
-from paper_supervisor_v1 import control, guards, process
+from paper_supervisor_v1 import control, guards, process, worker
 from paper_supervisor_v1.common import WIDTHS, digest, endpoint, supervisor_digest
 from paper_supervisor_v1.study import EnvironmentalVoid
 
@@ -81,8 +82,60 @@ class Supervisor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 control.checked_qualification(dict(plan, **delta), runtime, {})
 
+    def test_allocator_limit_is_per_device_and_refuses_unknown_backends(self):
+        cuda = unittest.mock.Mock()
+        cuda.get_allocator_backend.return_value = "native"
+        cuda.get_device_properties.return_value.total_memory = 8192 << 20
+        self.assertEqual(worker.configure_allocator(cuda, "cuda:1", 3584)["limit_mib"], 3584)
+        cuda.set_per_process_memory_fraction.assert_called_once_with(3584 / 8192, "cuda:1")
+        for cap in (0, 8193):
+            with self.assertRaisesRegex(ValueError, "budget"):
+                worker.configure_allocator(cuda, "cuda:1", cap)
+        cuda.get_allocator_backend.return_value = "other"
+        with self.assertRaisesRegex(ValueError, "allocator"):
+            worker.configure_allocator(cuda, "cuda:1", 3584)
+
+    def test_recheck_preserves_original_qualification_width_inputs_and_charges(self):
+        old = dict(scope="qualify", binary_sha256=digest(0), device="cuda:0", tensor_bytes=300,
+                   disk_floor_bytes=20, memory_floor_bytes=20, min_gpu_free_mib=10,
+                   max_output_bytes=400, max_job_ms=10000, max_total_ms=20000)
+        pin = control.publish(self.root / "manifest.json", old)
+        probe = dict(proof(), manifest_sha256=pin)
+        prior = control.publish(self.root / "probe.json", probe)
+        allocation = self.root / "allocation.json"
+        source = control.publish(allocation, dict(probe_sha256=prior, manifest_sha256=pin,
+                                                  machine=probe["machine"], width=256))
+        control.publish(self.root / "charge-1.json", dict(mode="qualify", manifest_sha256=pin,
+                                                         status="stopped", elapsed_ms=200))
+        plan = dict(arm="entities", allocation=str(allocation), allocation_sha256=source, prior_preflight_ms=200)
+        m = dict(old, recheck=plan, cuda_allocator_mib=3584)
+        current = deepcopy(probe)
+        current["runtime"].update(supervisor=digest("new"), allocator={"limit_mib": 3584})
+        for batch in current["measurements"]:
+            for row in batch:
+                row["samples"][0]["inference_ns"] = 1
+        self.assertEqual(control.width_choice(current["measurements"]), 1)
+        self.assertEqual(control.recheck_width(m, current), 256)
+        for mutate in (
+                lambda r, p: r.update(scope="study"),
+                lambda r, p: r["recheck"].update(prior_preflight_ms=199),
+                lambda r, p: r.update(memory_floor_bytes=10),
+                lambda r, p: r["recheck"].update(allocation_sha256=digest(4)),
+                lambda r, p: p["starts"][1].update(training_seed=4),
+                lambda r, p: p["machine"].update(gpu="Y"),
+                lambda r, p: p["runtime"].update(trainer=digest(1)),
+                lambda r, p: p["measurements"][0][1].update(packet_sha256=digest(8)),
+                lambda r, p: p["measurements"][0][1]["samples"][0].update(update_sha256=digest(8))):
+            damaged, receipt = deepcopy(m), deepcopy(current)
+            mutate(damaged, receipt)
+            with self.assertRaises(ValueError):
+                control.recheck_width(damaged, receipt)
+        control.publish(self.root / "entities-verified.json", {})
+        with self.assertRaisesRegex(ValueError, "already verified"):
+            control.recheck_width(m, current)
+
     def test_no_completion_if_replay_or_post_publication_check_fails(self):
-        for failure in ("digest", "replay", None):
+        for failure in ("digest", "replay", "one-arm", "late", None):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=self.root) as root:
                 c = object.__new__(control.Controller)
                 c.root, c.starts = Path(root), pair()
@@ -92,6 +145,11 @@ class Supervisor(unittest.TestCase):
                 c.end = c.began + 10**10
                 c.guard = unittest.mock.Mock(identity={}, min_memory=1, peak_bytes=100)
                 jobs = []
+                if failure in ("one-arm", "late"):
+                    c.manifest["recheck"] = dict(arm="entities", allocation_sha256=digest(1))
+                    c.earlier_ms = 200
+                if failure == "late":
+                    c.guard.side_effect = ValueError("resource reserve")
 
                 def fake(label, timeout_ms, **request):
                     job = request["job"]
@@ -115,10 +173,23 @@ class Supervisor(unittest.TestCase):
                         block=1, games=1620, checkpoint=pin, optimizer=opt)))
 
                 c.invoke = fake
-                if failure:
+                if failure == "one-arm":
+                    result = c.qualify()
+                    self.assertEqual(result["status"], "arm_verified")
+                    self.assertEqual(set(result["checkpoints"]), {"entities"})
+                    self.assertGreaterEqual(result["preflight_ms"], 201)
+                    self.assertEqual(jobs, [("block", 1), ("replay", 1)])
+                    self.assertFalse((c.root / "qualified.json").exists())
+                    path = c.root / "recheck.json"
+                    self.assertEqual(json.loads(path.read_bytes()), result)
+                    with self.assertRaisesRegex(ValueError, "incomplete qualification"):
+                        control.checked_qualification(dict(qualification=path,
+                            qualification_sha256=control.sha256(path.read_bytes()).hexdigest()), c.runtime, {})
+                elif failure:
                     with self.assertRaises(ValueError):
                         c.qualify()
                     self.assertFalse((c.root / "qualified.json").exists())
+                    self.assertFalse((c.root / "recheck.json").exists())
                 else:
                     self.assertEqual(c.qualify()["status"], "qualified")
                     self.assertEqual(jobs, [("block", 0), ("replay", 0), ("block", 1), ("replay", 1)])

@@ -10,6 +10,19 @@ import time
 from .common import WIDTHS, endpoint, supervisor_digest
 
 
+def configure_allocator(cuda, device, limit_mib):
+    """Limit the worker's caching allocator, including the optimizer and replay."""
+    backend = cuda.get_allocator_backend()
+    if limit_mib is not None:
+        total = cuda.get_device_properties(device).total_memory
+        cap = limit_mib << 20
+        if backend != "native" or not 0 < cap <= total:
+            raise ValueError("unsupported CUDA allocator or budget")
+        cuda.set_per_process_memory_fraction(cap / total, device)
+    return dict(backend=backend, limit_mib=limit_mib,
+                config=os.getenv("PYTORCH_ALLOC_CONF") or os.getenv("PYTORCH_CUDA_ALLOC_CONF"))
+
+
 def execute(request, directory):
     import numpy as np
     import torch
@@ -33,6 +46,7 @@ def execute(request, directory):
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
     torch.cuda.set_device(device)
+    allocator = configure_allocator(torch.cuda, device, manifest.get("cuda_allocator_mib"))
     actual = getattr(torch.cuda.get_device_properties(device), "uuid", None)
     if actual is None:
         require(torch.cuda.device_count() == 1, "cannot verify CUDA ordinal")
@@ -45,6 +59,7 @@ def execute(request, directory):
         return dict(torch=str(torch.__version__), python=platform.python_version(), numpy=np.__version__,
                     cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(device),
                     capability=list(torch.cuda.get_device_capability(device)), supervisor=supervisor_digest(),
+                    allocator=allocator,
                     deterministic=torch.are_deterministic_algorithms_enabled(),
                     warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
                     workspace=os.environ["CUBLAS_WORKSPACE_CONFIG"], attention="math",
@@ -103,6 +118,11 @@ def run_one(run, job, manifest, directory):
         if "retained" in fields:
             retained[0] = max(retained[0], fields["retained"])
         phases.setdefault(phase, time.monotonic_ns())
+        if "cuda_allocator_mib" in manifest:
+            import torch
+            fields.update(cuda_allocated=torch.cuda.memory_allocated(run.device),
+                          cuda_reserved=torch.cuda.memory_reserved(run.device),
+                          cuda_peak=torch.cuda.max_memory_allocated(run.device))
         print(time.time_ns(), phase, json.dumps(fields), flush=True)
 
     progress("setup")

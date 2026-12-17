@@ -65,6 +65,27 @@ vocabulary chunk or one complete minibatch at a time. The input limit
 counts both retained payloads and expanded arrays. The separate system
 memory check covers object overhead, allocator use and working buffers.
 
+## A stopped qualification
+
+An optional positive integer `cuda_allocator_mib` bounds the native PyTorch
+allocator in every worker, including both probes and replay. The worker
+rounds allocation sizes into four divisions per power of two and starts
+reclaiming idle blocks at a threshold of 0.7. The receipt binds the policy.
+Progress records separate active, cached plus active, and peak active bytes.
+The host checks remain necessary for driver allocations and other processes.
+
+To verify just the unfinished arm after a resource stop, preserve the original
+directory and issue a fresh `qualify` manifest with a `recheck` object.
+Set `arm`, `allocation` (absolute path to the earlier `allocation.json`),
+`allocation_sha256` and `prior_preflight_ms` covering all prior work. Keep
+the same limits. Repeat both opening probes. The supervisor checks the
+original allocation, device, starts, trainer, binary, packets, synthetic
+updates and runtime settings except the supervisor and allocator. It uses
+the original width and ordinal. Only the named arm plays and updates,
+starting over from the registered seed. Verify the fresh charge receipt
+and `recheck.json` alongside the original arm's acknowledgements. This mode
+cannot publish `qualified.json` or qualify a study.
+
 ## Separately authorized study
 
 The study requires qualification on the intended Linux host with
