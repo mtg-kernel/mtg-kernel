@@ -557,11 +557,12 @@ fn optional_source<'a>(observation: &LabelInput<'a>) -> Result<&'a CardStableRef
 /// #1221: the life fee of a shockland's as-enters menu ("As this land enters,
 /// you may pay 2 life. If you don't, it enters tapped."). The eternal C2a
 /// entry hook issues it with the land's controller choosing, option 0
-/// declining and option 1 paying, and offers both only while that player
-/// has the life. `None` unless every visible fact matches that issuer and no
-/// pending cast, activation, discard, optional cost, spell copy or effect
-/// could own the menu instead; an arbitrary two-choice menu is never read as
-/// a payment.
+/// declining and option 1 paying. It offers both while that player has the
+/// life. When paying for a land that entered together with this one left too
+/// little, it offers option 0 alone. `None` unless every visible fact matches
+/// that issuer and no pending cast, activation, discard, optional cost, spell
+/// copy or effect could own the menu instead; an arbitrary menu is never read
+/// as a payment.
 fn shockland_entry_life_fee(
     source: &CardStableRefV1,
     option_count: u16,
@@ -581,13 +582,17 @@ fn shockland_entry_life_fee(
         PlayerSeatV1::P0 => 0,
         PlayerSeatV1::P1 => 1,
     };
-    (option_count == 2
+    let offered = if surface.life_totals[seat] >= fee {
+        2
+    } else {
+        1
+    };
+    (option_count == offered
         && source.zone == Zone::Battlefield
         && source.controller == human
         && surface.battlefield[seat]
             .iter()
             .any(|card| card.stable == *source)
-        && surface.life_totals[seat] >= fee
         && context.pending_cast.is_none()
         && context.pending_activation.is_none()
         && context.pending_discard.is_none()
@@ -689,9 +694,11 @@ fn passage_land_type_mana(
 }
 
 /// #1223: Multiversal Passage's life fee, offered only after its type
-/// choice. Its visible incarnation must already be one of the five basic
-/// land types, so a menu on a Passage still without one is never read as a
-/// payment.
+/// choice. Its two options tell it from the five of that choice. Its visible
+/// incarnation must also have a basic land type, as it does once one is
+/// chosen. Its controller always has the life here: the land asks for its
+/// type only when no other entry payment waits, and then enters tapped
+/// without a menu if the life is gone.
 fn passage_entry_life_fee(
     source: &CardStableRefV1,
     option_count: u16,
@@ -832,8 +839,9 @@ fn printed_mana_added(
         ManaAbilityAmountDef::Dynamic(V::Fixed(amount)) if amount > 0 => {
             format!("{amount} {{{mana}}}")
         }
+        // Tolarian Academy. `EffectOp::AddManaDynamic` adds eight at most.
         ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Artifact)) => {
-            format!("{{{mana}}} for each artifact you control")
+            format!("{{{mana}}} for each artifact you control (at most 8)")
         }
         ManaAbilityAmountDef::Dynamic(V::ControlledPermanentsWithType(CardType::Creature)) => {
             format!("{{{mana}}} for each creature you control")
@@ -864,7 +872,10 @@ fn produced_mana_restriction(def: &card_def::CardDef) -> &'static str {
 
 /// Basalt Monolith's "{3}: Untap this artifact." and Grim Monolith's "{4}:
 /// Untap this artifact.": a mana cost alone, untapping its own source. The
-/// same program on any other card has no label here.
+/// same program on any other card has no label here. This is the printed
+/// cost, and the label says so: Forensic Gadgeteer and Zirda, the Dawnwaker
+/// lower what the engine charges, and the observation does not show whether
+/// their abilities are active.
 fn monolith_untap_cost(
     def: &card_def::CardDef,
     ability: &card_def::ActivatedAbilityDef,
@@ -1608,6 +1619,199 @@ fn blood_crypt_below_its_life_fee_enters_tapped_without_an_entry_menu() {
         assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
         assert!(state.objects.get(land).tapped);
         assert_eq!(state.players[actor.index()].life, 1);
+    }
+}
+
+/// #1221: two shocklands that enter together ask one after the other.
+/// Petradon exiles both and returns them at once when it dies. At 3 life,
+/// paying for the first leaves too little for the second, whose menu then
+/// offers only the choice not to pay. Declining the first keeps both choices
+/// for the second.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn second_shockland_without_its_life_fee_has_a_fixed_seat_human_prompt() {
+    use crate::engine::{self, Action, Decision};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::{legal_action_candidates_v1, observe_policy_v6};
+    use crate::state::{GameState, Target};
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+
+    /// Casts `spell` from the pool, gives it and its triggers `targets` in
+    /// turn, and passes until `settled`.
+    fn cast_until(
+        state: &mut GameState,
+        spell: ObjectId,
+        targets: &[ObjectId],
+        settled: impl Fn(&GameState, &Decision) -> bool,
+    ) {
+        let mut targets = targets.iter();
+        let mut action = Action::CastSpell(spell);
+        for _ in 0..24 {
+            engine::issue_and_step_for_test(state, action).unwrap();
+            let decision = engine::advance_until_decision(state);
+            if settled(state, &decision) {
+                assert!(targets.next().is_none());
+                return;
+            }
+            action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    let target = Target::Object(*targets.next().unwrap());
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    Action::ChooseTarget(target)
+                }
+                other => panic!("{other:?}"),
+            };
+        }
+        panic!("the line did not settle");
+    }
+
+    /// The complete entry menu issued for `land`: its labels with the engine
+    /// option behind each, its engine rows and the human's observation.
+    fn entry_menu(
+        state: &mut GameState,
+        actor: PlayerId,
+        land: ObjectId,
+        option_count: u16,
+    ) -> (Vec<(String, Action)>, Vec<A>, ObservationV6) {
+        let decision = engine::advance_until_decision(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: actor,
+                source: land,
+                option_count,
+            }
+        );
+        let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+        let actions = rows
+            .iter()
+            .map(|row| row.record.semantic.clone())
+            .collect::<Vec<_>>();
+        let observation =
+            observe_policy_v6(state, &PolicySurfaceV5::new(), actor, 0, 0, 0, 1).unwrap();
+        let (prompt, indices) =
+            super::visible::project_decision(&observation, &actions, actor.into(), 1).unwrap();
+        let labels = prompt
+            .actions
+            .iter()
+            .zip(&indices)
+            .map(|(action, &index)| {
+                let SurfaceAction::Action(issued) = &rows[index as usize].surface_action else {
+                    unreachable!();
+                };
+                (action.label.clone(), issued.clone())
+            })
+            .collect();
+        (labels, actions, observation)
+    }
+
+    fn assert_declines(row: &(String, Action), name: &str) {
+        assert!(
+            row.0
+                .starts_with(&format!("Do not pay 2 life for {name} ["))
+                && row.0.ends_with("] (enters tapped)"),
+            "{row:?}"
+        );
+        assert_eq!(row.1, Action::ChooseEffectOption(0));
+    }
+
+    fn assert_pays(row: &(String, Action), name: &str) {
+        assert!(
+            row.0.starts_with(&format!("Pay 2 life for {name} ["))
+                && row.0.ends_with("] as it enters"),
+            "{row:?}"
+        );
+        assert_eq!(row.1, Action::ChooseEffectOption(1));
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let seat = actor.index();
+        let human: PlayerSeatV1 = actor.into();
+        let mut state = ready_state_for(actor);
+        state.players[seat].life = 3;
+        let lands = [
+            put(&mut state, actor, "Blood Crypt", Zone::Battlefield),
+            put(&mut state, actor, "Temple Garden", Zone::Battlefield),
+        ];
+        let petradon = put(&mut state, actor, "Petradon", Zone::Hand);
+        let cast_down = put(&mut state, actor, "Cast Down", Zone::Hand);
+        state.players[seat].mana_pool[ManaColor::C.pool_index()] = 6;
+        state.players[seat].mana_pool[ManaColor::R.pool_index()] = 2;
+        cast_until(&mut state, petradon, &lands, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.is_empty()
+                && lands
+                    .iter()
+                    .all(|&land| state.objects.get(land).zone == Zone::Exile)
+        });
+        state.players[seat].mana_pool[ManaColor::C.pool_index()] = 1;
+        state.players[seat].mana_pool[ManaColor::B.pool_index()] = 1;
+        cast_until(&mut state, cast_down, &[petradon], |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert!(lands
+            .iter()
+            .all(|&land| state.objects.get(land).zone == Zone::Battlefield));
+        assert_eq!(state.players[seat].life, 3);
+
+        let Decision::ChooseEffectOption { source: first, .. } =
+            engine::advance_until_decision(&mut state)
+        else {
+            unreachable!();
+        };
+        let second = lands[usize::from(first == lands[0])];
+        let name = |land: ObjectId| ["Blood Crypt", "Temple Garden"][usize::from(land == lands[1])];
+        let (labels, _, _) = entry_menu(&mut state, actor, first, 2);
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_declines(&labels[0], name(first));
+        assert_pays(&labels[1], name(first));
+
+        // Declining keeps the life, so the second menu offers both choices.
+        let mut declined = state.clone();
+        engine::issue_and_step_for_test(&mut declined, labels[0].1.clone()).unwrap();
+        assert!(declined.objects.get(first).tapped);
+        let (both, _, _) = entry_menu(&mut declined, actor, second, 2);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert_declines(&both[0], name(second));
+        assert_pays(&both[1], name(second));
+
+        // Paying leaves 1 life, so the second menu has one choice.
+        engine::issue_and_step_for_test(&mut state, labels[1].1.clone()).unwrap();
+        assert_eq!(state.players[seat].life, 1);
+        assert!(!state.objects.get(first).tapped);
+        let (labels, actions, observation) = entry_menu(&mut state, actor, second, 1);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert_declines(&labels[0], name(second));
+
+        // One choice with enough life, or a second option, matches no entry.
+        let unsupported = |actions: &[A], observation: &ObservationV6| {
+            matches!(
+                super::visible::project_decision(observation, actions, human, 1),
+                Err(Error::UnsupportedPrompt)
+            )
+        };
+        let mut richer = observation.clone();
+        richer.projection.surface.life_totals[seat] = 2;
+        assert!(unsupported(&actions, &richer));
+        let mut invalid = actions.clone();
+        let A::ChooseEffectOption { option_index, .. } = &mut invalid[0] else {
+            unreachable!();
+        };
+        *option_index = 1;
+        assert!(unsupported(&invalid, &observation));
+
+        engine::issue_and_step_for_test(&mut state, labels[0].1.clone()).unwrap();
+        assert_eq!(state.players[seat].life, 1);
+        assert!(state.objects.get(second).tapped);
+        assert!(!state.objects.get(first).tapped);
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+            "{decision:?}"
+        );
     }
 }
 
@@ -2736,20 +2940,39 @@ mod printed_tap_mana_tests {
     // Four floating {C} make each untap affordable from the pool, so the
     // untapped Monolith's complete prompt offers both rows. The tap adds
     // three; each untap spends its own cost from the pool, and resolving it
-    // untaps that Monolith after its tap.
+    // untaps that Monolith after its tap. Forensic Gadgeteer lowers that cost
+    // by {1} and Zirda, the Dawnwaker by {2}. The label keeps the printed cost
+    // and says that it is the printed one.
     #[test]
     fn monoliths_label_their_tap_and_untap_rows_for_both_seats() {
+        const GADGETEER: &str = "Forensic Gadgeteer";
+        const ZIRDA: &str = "Zirda, the Dawnwaker";
         for actor in SEATS {
             let seat = actor.index();
-            for (name, untap) in [("Basalt Monolith", 3), ("Grim Monolith", 4)] {
+            // (Monolith, printed cost, card that lowers it, cost charged)
+            for (name, untap, reducer, charged) in [
+                ("Basalt Monolith", 3, None, 3),
+                ("Grim Monolith", 4, None, 4),
+                ("Basalt Monolith", 3, Some(GADGETEER), 2),
+                ("Grim Monolith", 4, Some(GADGETEER), 3),
+                ("Basalt Monolith", 3, Some(ZIRDA), 1),
+                ("Grim Monolith", 4, Some(ZIRDA), 2),
+            ] {
                 let floating = 4;
                 let mut state = ready_state_for(actor);
                 let monolith = put(&mut state, actor, name, Zone::Battlefield);
+                if let Some(reducer) = reducer {
+                    // Tapped, so that Zirda's own ability is not offered.
+                    let reducer = put(&mut state, actor, reducer, Zone::Battlefield);
+                    state.objects.get_mut(reducer).tapped = true;
+                }
                 put(&mut state, actor.opponent(), MOUNTAIN, Zone::Battlefield);
                 state.players[seat].mana_pool[C.pool_index()] = floating;
                 let base = state.clone();
                 let floating = u32::from(floating);
-                let untap_template = format!("Activate SELF: pay {{{untap}}}: untap SELF");
+                let untap_template = format!(
+                    "Activate SELF: pay {{{untap}}} (printed cost, other cards can change it): untap SELF"
+                );
                 let untap_label = |rows: &[(String, usize)]| {
                     rows.iter()
                         .find(|(label, _)| label.starts_with("Activate "))
@@ -2789,7 +3012,7 @@ mod printed_tap_mana_tests {
                     assert_eq!(state.stack[0].source, monolith);
                     assert_eq!(state.objects.get(monolith).tapped, tapped);
                     assert_eq!(state.players[seat].life, life);
-                    assert_pool(state, actor, Some((C, pool_before - untap)), None);
+                    assert_pool(state, actor, Some((C, pool_before - charged)), None);
 
                     engine::issue_and_step_for_test(state, Action::Pass).unwrap();
                     next_priority(state, actor.opponent());
@@ -2799,7 +3022,7 @@ mod printed_tap_mana_tests {
                     assert!(state.stack.is_empty());
                     assert!(!state.objects.get(monolith).tapped);
                     assert_eq!(state.players[seat].life, life);
-                    assert_pool(state, actor, Some((C, pool_before - untap)), None);
+                    assert_pool(state, actor, Some((C, pool_before - charged)), None);
                 };
 
                 // Untapped: the complete prompt has the tap and the untap.
@@ -2838,13 +3061,14 @@ mod printed_tap_mana_tests {
     }
 
     // Tolarian Academy: "{T}: Add {U} for each artifact you control." The
-    // opponent's artifact is not counted; zero artifacts add nothing.
+    // opponent's artifact is not counted; zero artifacts add nothing. The
+    // engine adds eight at most, and the label says so.
     #[test]
     fn tolarian_academy_labels_blue_for_each_artifact_you_control_for_both_seats() {
         const ACADEMY: &str = "Tolarian Academy";
         const ARTIFACT: &str = "Myr Enforcer";
         for actor in SEATS {
-            for artifacts in [0, 1, 3] {
+            for artifacts in [0_u32, 1, 3, 8, 9] {
                 let mut state = ready_state_for(actor);
                 let academy = put(&mut state, actor, ACADEMY, Zone::Battlefield);
                 for _ in 0..artifacts {
@@ -2859,12 +3083,15 @@ mod printed_tap_mana_tests {
                     &observation,
                     actor,
                     &[
-                        (ACADEMY, "Tap SELF: add {U} for each artifact you control"),
+                        (
+                            ACADEMY,
+                            "Tap SELF: add {U} for each artifact you control (at most 8)",
+                        ),
                         (MOUNTAIN, "Tap SELF: add 1 {R}"),
                     ],
                 );
                 let after = submit(&base, actor, ACADEMY, academy, ManaColor::U);
-                assert_pool(&after, actor, Some((ManaColor::U, artifacts)), None);
+                assert_pool(&after, actor, Some((ManaColor::U, artifacts.min(8))), None);
                 let after = submit(&base, actor, MOUNTAIN, mountain, ManaColor::R);
                 assert_pool(&after, actor, Some((ManaColor::R, 1)), None);
             }
@@ -4535,7 +4762,10 @@ fn label_common(
             let name = handles.name(source)?;
             if granted_ability.is_none() {
                 if let Some(cost) = monolith_untap_cost(def, &ability) {
-                    return Ok(format!("Activate {name}: pay {}: untap {name}", mana(cost)));
+                    return Ok(format!(
+                        "Activate {name}: pay {} (printed cost, other cards can change it): untap {name}",
+                        mana(cost)
+                    ));
                 }
                 if let Some((first, second)) =
                     fetchland_land_types(def, source, *ability_index, &ability, observation, human)
@@ -4940,7 +5170,7 @@ fn label_common(
                         "Do not pay {fee} life for {} (enters tapped)",
                         handles.name(source)?
                     )),
-                    1 => Ok(format!(
+                    1 if *option_count == 2 => Ok(format!(
                         "Pay {fee} life for {} as it enters",
                         handles.name(source)?
                     )),
