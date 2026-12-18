@@ -183,6 +183,11 @@ struct CubeMenu<'a> {
 }
 
 impl HumanDecisionProjectorV1 {
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn engine_indexes_for_test(&self) -> &[u32] {
+        &self.pending.as_ref().unwrap().engine_action_indexes
+    }
+
     fn cube_labels(&self, session: &FastActorSessionV1) -> bool {
         cfg!(feature = "eternal-fixtures") && self.use_v4_binding && session.is_cube_v1()
     }

@@ -37,6 +37,9 @@ use serde_json::{json, Value};
 /// Absorbing Man and Thousand Moons Smithy trigger at precombat main
 /// only while their printed ability is active on the battlefield.
 ///
+/// 54 shows pending escape routes, card types and separate payments
+/// so Cube games can continue through these choices (#1335).
+///
 /// 53 lets a spell or ability that targeted a prepared copy resolve with an
 /// illegal target after that copy has left the stack, instead of halting
 /// (#1229).

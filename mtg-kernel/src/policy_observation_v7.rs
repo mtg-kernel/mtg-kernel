@@ -80,6 +80,7 @@ pub(crate) fn frozen_pending_source_v7(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PolicyObservationExtensionsV7 {
     pub pending_cast_object_cost: Option<PendingCastObjectCostV6>,
+    pub pending_staged_escape_v1: Option<crate::policy_observation_v6::PendingStagedEscapeV1>,
     pub decision_local_library: Option<DecisionLocalLibraryV6>,
     pub historical_public_sources: Vec<HistoricalPublicSourceV7>,
     pub pending_chosen_creature_cost: Option<PendingChosenCreatureCostV6>,
@@ -169,6 +170,7 @@ pub(crate) fn policy_observation_extensions_v7_from_v6(
     }
     Ok(PolicyObservationExtensionsV7 {
         pending_cast_object_cost: v6.pending_cast_object_cost,
+        pending_staged_escape_v1: v6.pending_staged_escape_v1,
         decision_local_library: v6.decision_local_library,
         historical_public_sources,
         pending_chosen_creature_cost: v6.pending_chosen_creature_cost,

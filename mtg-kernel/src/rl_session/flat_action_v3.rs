@@ -1235,7 +1235,12 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         };
-        observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        let observation =
+            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        if scoring {
+            crate::rl_session::check_flat_scoring_v1(&observation)?;
+        }
+        Ok(observation)
     }
 
     /// Private human-adapter input. All three values come from the same
