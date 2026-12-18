@@ -9,10 +9,11 @@ use crate::expanded_deck_training_v1::no_state_digest_v1::InputContractRecordV1;
 use crate::expanded_deck_training_v1::tests::{checkpoint_fixture_v1, replay_fixture};
 use crate::expanded_deck_training_v1::{
     checkpoint_container_v1::with_tensors_v1,
-    record_envelope_v1, serialize_json_v1, trajectory_container_v1,
+    record_envelope_v1, serialize_json_v1, serialize_trajectory_v1, trajectory_container_v1,
     w_learner_v1::{WLearnerSourceV1, W_LEARNER_SOURCE_SCHEMA_V1},
     CardSemanticsSectionV1, ExpandedTrajectoryV1, NativeNamedParameterV1, ParameterBitsRefV1,
-    ParameterBitsV1, PinnedFileV1, SearchPlayedRowV1, TensorBitsV1, MAX_FILE_BYTES,
+    ParameterBitsV1, PinnedFileV1, SearchPlayedRowV1, TensorBitsV1, TrajectoryRecordFormatV1,
+    MAX_FILE_BYTES,
 };
 use crate::rl_session::pauper_london_v1::{
     PauperMulliganModeV1, PauperOpeningRecordV1, PauperOpeningSeatRecordV1, PauperOpeningV1,
@@ -559,8 +560,7 @@ fn collected_strings_and_float_keys_have_the_previous_bytes_v1() {
     assert_same_bytes_v1(&MapOfV1(keys));
 }
 
-/// `serialize_json_v1` against the previous writer, on its first call for a
-/// name and on a second one, whose buffer is presized from the first.
+/// Exercise the generic and collection writers, including repeat publications.
 fn assert_trajectory_bytes_v1(name: &str, trajectory: &ExpandedTrajectoryV1) {
     let expected = reference_v1(trajectory);
     for _ in 0..2 {
@@ -572,8 +572,216 @@ fn assert_trajectory_bytes_v1(name: &str, trajectory: &ExpandedTrajectoryV1) {
         );
     }
     assert_same_capacity_v1(trajectory);
+    let direct_name = format!("direct-{name}");
+    for _ in 0..2 {
+        let direct =
+            serialize_trajectory_v1(&direct_name, trajectory, TrajectoryRecordFormatV1::Json)
+                .unwrap();
+        assert!(
+            direct == expected,
+            "{name}: collection output differs at {:?}",
+            first_difference_v1(&direct, &expected)
+        );
+    }
+    // Growth is observable in the cache. Include a partially filled buffer.
+    for start in [
+        0,
+        128,
+        expected.len() - 1,
+        expected.len(),
+        expected.len() + expected.len() / 16,
+    ] {
+        for prefix in [b"".as_slice(), b"prefix:"] {
+            let mut reference = Vec::with_capacity(start);
+            reference.extend_from_slice(prefix);
+            let mut got = Vec::with_capacity(start);
+            got.extend_from_slice(prefix);
+            serde_json::to_writer(&mut reference, trajectory).unwrap();
+            trajectory_into_v1(&mut got, trajectory).unwrap();
+            assert!(
+                got == reference,
+                "{name}: capacity {start}, first difference at {:?}",
+                first_difference_v1(&got, &reference)
+            );
+            assert_eq!(
+                got.capacity(),
+                reference.capacity(),
+                "{name}: capacity {start}"
+            );
+        }
+    }
     let parsed: ExpandedTrajectoryV1 = serde_json::from_slice(&expected).unwrap();
     assert_eq!(&parsed, trajectory);
+}
+
+fn check_array_v1<T: ArrayIntegerV1 + Serialize>(values: &[T], spare: usize) {
+    let prefix = b"prefix:";
+    let mut reference = Vec::with_capacity(prefix.len() + spare);
+    reference.extend_from_slice(prefix);
+    let mut got = Vec::with_capacity(prefix.len() + spare);
+    got.extend_from_slice(prefix);
+    serde_json::to_writer(&mut reference, values).unwrap();
+    // Poison the block to catch over-copying even in a segment of zeroes.
+    integer_array_v1(&mut got, values, &mut [0xff; ARRAY_BYTES_V1]).unwrap();
+    assert!(
+        got == reference,
+        "count {}, spare {spare}, difference at {:?}",
+        values.len(),
+        first_difference_v1(&got, &reference)
+    );
+    assert_eq!(
+        got.capacity(),
+        reference.capacity(),
+        "count {}, spare {spare}",
+        values.len()
+    );
+}
+
+#[test]
+fn integer_arrays_preserve_growth_across_segment_boundaries_v1() {
+    let unsigned = [0u32, 9, 10, 99, 100, 1_065_353_216, 0x8000_0000, u32::MAX];
+    let signed = [i64::MIN, -10, -9, -1, 0, 1, 9, 10, 1 << 40, i64::MAX];
+    let u: Vec<_> = unsigned.into_iter().cycle().take(513).collect();
+    let i: Vec<_> = signed.into_iter().cycle().take(513).collect();
+    for len in [0, 1, 2, 255, 256, 257, 511, 512, 513] {
+        for spare in (0..=40).chain([128, 2816, 2817, 5376, 5377, 12000]) {
+            check_array_v1(&u[..len], spare);
+            check_array_v1(&i[..len], spare);
+        }
+    }
+
+    // '[' and 256 zeros use 512 bytes. A full second segment of minima
+    // needs all 5,376 scratch bytes. Straddle both that boundary and the
+    // one-element case where the first segment couldn't be batched.
+    let mut values = vec![0i64; 256];
+    values.extend([i64::MIN; 256]);
+    values.push(9);
+    for spare in 5887..=5889 {
+        check_array_v1(&values[..512], spare);
+        check_array_v1(&values, spare);
+    }
+    for spare in 532..=534 {
+        check_array_v1(&values[..257], spare);
+    }
+}
+
+#[test]
+fn trajectory_fields_match_derived_bytes_independently_v1() {
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (mut record, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
+    record.terminal.winner = None;
+    record.decisions[1].sampler_identity = Some("mixed\n\"\\\u{03bb}".into());
+    record.decisions[0].tensor = TensorBitsV1 {
+        state: vec![1],
+        object_features: vec![2],
+        object_card_ids: vec![-3],
+        object_groups: vec![4],
+        object_node_ids: vec![5],
+        edge_features: vec![6],
+        edge_source_indices: vec![-7],
+        edge_target_indices: vec![8],
+        action_features: vec![9],
+        action_ref_features: vec![10],
+        action_ref_card_ids: vec![11],
+        action_ref_action_indices: vec![12],
+        action_ref_node_indices: vec![13],
+        pairing_node_indices: vec![14, 15],
+    };
+    record.decisions[1].tensor = TensorBitsV1::empty_v1();
+    record.search_played = Some(vec![]);
+    record.opponent_tensors_omitted = true;
+    assert_trajectory_bytes_v1("arrays-mixed.json", &record);
+    record.search_played = None;
+    record.decisions.clear();
+    assert_trajectory_bytes_v1("arrays-omitted-only.json", &record);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn late_trajectory_error_keeps_the_partial_bytes_and_length_hint_v1() {
+    use std::ffi::OsString;
+
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (mut record, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
+    record.input_contract = Some(InputContractRecordV1 {
+        contract: "test".into(),
+        state_digest_columns: [0, 1],
+        action_digest_columns: None,
+        conversion: PinnedFileV1 {
+            path: invalid.into(),
+            sha256: "a".repeat(64),
+        },
+    });
+    let mut reference = b"prefix:".to_vec();
+    let mut got = reference.clone();
+    let error = serde_json::to_writer(&mut reference, &record).unwrap_err();
+    let direct = trajectory_into_v1(&mut got, &record).unwrap_err();
+    assert_eq!(direct.to_string(), error.to_string());
+    assert_eq!(direct.classify(), error.classify());
+    assert!(got == reference);
+    assert_eq!(got.capacity(), reference.capacity());
+
+    // A partially written document must not train the per-name size hint.
+    let name = "json-writer-late-error.json";
+    let result = serialize_trajectory_v1(name, &record, TrajectoryRecordFormatV1::Json);
+    assert_eq!(result.unwrap_err(), error.to_string());
+    let small = serialize_json_v1(name, &0u8).unwrap();
+    assert_eq!(small.capacity(), reference_with_v1(&0u8, 128).capacity());
+}
+
+#[test]
+fn collection_record_preserves_plain_sealed_and_binary_publication_v1() {
+    use super::super::{
+        publish_json_shared_in_v1, read_pinned_shared_in_v1, sha,
+        verified_bytes_cache_v1::VerifiedBytesCacheV1, RecordEnvelopeV1,
+    };
+    use std::sync::Arc;
+    let dir = crate::test_temp_dir_v1::TempTestDir::new_v1("trajectory-writer");
+    let cache = VerifiedBytesCacheV1::new_v1(8 << 20, 16);
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (record, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
+    let reference = serde_json::to_vec(&record).unwrap();
+    for (name, envelope) in [
+        ("plain.json", RecordEnvelopeV1::None),
+        ("sealed.json", RecordEnvelopeV1::Zstd1),
+    ] {
+        let expected = envelope.seal_v1(&reference).unwrap();
+        let raw = serialize_trajectory_v1(name, &record, TrajectoryRecordFormatV1::Json).unwrap();
+        let bytes = Arc::new(envelope.seal_owned_v1(raw).unwrap());
+        let pin = publish_json_shared_in_v1(&cache, &dir, name, &bytes).unwrap();
+        assert_eq!(pin.sha256, sha(&expected));
+        assert!(std::fs::read(&pin.path).unwrap() == expected.as_ref());
+        assert!(Arc::ptr_eq(
+            &bytes,
+            &cache.held_v1(&pin.path, &pin.sha256).unwrap()
+        ));
+        let reread = read_pinned_shared_in_v1(&cache, &pin).unwrap();
+        assert!(
+            record_envelope_v1::open_v1(&reread, MAX_FILE_BYTES)
+                .unwrap()
+                .as_ref()
+                == reference
+        );
+    }
+    for format in [
+        TrajectoryRecordFormatV1::BinaryV1,
+        TrajectoryRecordFormatV1::BinaryZstd1,
+        TrajectoryRecordFormatV1::BinaryZstd1LearnerOnly,
+    ] {
+        let expected = trajectory_container_v1::encode_v1(&record, format).unwrap();
+        let bytes = serialize_trajectory_v1("episode-0000.json", &record, format).unwrap();
+        assert!(bytes == expected);
+    }
 }
 
 /// Real decision tensors (`replay_fixture`, with and without seat

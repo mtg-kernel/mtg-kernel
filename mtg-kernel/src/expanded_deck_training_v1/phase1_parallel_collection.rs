@@ -405,11 +405,7 @@ pub(super) fn collect_parallel_v1(
             // the serialized bytes (`record_envelope_v1`), and the sealed
             // bytes are the published and offered ones.
             let name = format!("episode-{index:04}.json");
-            let raw_bytes = if trajectory_format.is_binary() {
-                super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-            } else {
-                serialize_json_v1(&name, &trajectory)?
-            };
+            let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
             let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
             let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
             trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
@@ -689,11 +685,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             let published = slot.result.and_then(|trajectory| {
                 let name = format!("episode-{index:04}.json");
                 let publish = || -> Result<PinnedFileV1, String> {
-                    let raw_bytes = if trajectory_format.is_binary() {
-                        super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-                    } else {
-                        serialize_json_v1(&name, &trajectory)?
-                    };
+                    let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
                     let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
                     let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
                     trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
