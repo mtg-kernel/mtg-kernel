@@ -275,7 +275,7 @@ fn point(game: &FastActorSessionV1) -> Point {
     }
 }
 
-fn submit(game: &mut FastActorSessionV1, index: usize) {
+pub(super) fn submit(game: &mut FastActorSessionV1, index: usize) {
     let d = decision(game);
     let mut projector = HumanDecisionProjectorV1::new_v4(d.acting_player);
     let prompt = projector.project_current(game, d).unwrap();
@@ -437,6 +437,16 @@ fn nethergoyf_counts_grist_as_two_types_and_can_go_past_four() {
         finish(&mut game);
         resolve(&mut game, spell, Zone::Battlefield);
         assert_eq!(game.game_state().exile.len(), 4);
+    }
+}
+
+#[test]
+fn staged_escape_at_search_depth_limit_keeps_its_value() {
+    for actor in SEATS {
+        let (mut state, spell, _) = goyf(actor, 2);
+        state.players[actor.opponent().index()].life = 10;
+        let game = start(actor, state);
+        crate::kernel_native_search_opponent_v1::assert_escape_value_at_cutoff_v1(&game, spell);
     }
 }
 

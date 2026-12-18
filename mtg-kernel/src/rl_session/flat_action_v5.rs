@@ -115,6 +115,9 @@ impl FastActorSessionV1 {
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
         flat_validate_expected_decision_v1(self, current, expected)?;
         validate_current(self, current)?;
+        if crate::eternal_e5a_v1::phasing::any(&self.state) {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedPhasing);
+        }
         let observation = crate::rl::observe_policy_v8_unhashed_for_flat_policy(
             &self.state,
             &self.surface,

@@ -1145,9 +1145,8 @@ pub struct PublicObservationProjectionV5 {
     /// chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_escape: Option<PublicStagedEscapeV1>,
-    /// The phased-out permanents (702.26), under the public shroud contract
-    /// (Limited schema 5, and the registered Premodern ordered profile's
-    /// stable scene), in the order they phased out. A phased-out
+    /// Phased-out permanents (702.26) in phase order for Limited schema 5,
+    /// registered Premodern, Cube and Heartfire history. A phased-out
     /// permanent is in no `battlefield` list but keeps its battlefield
     /// incarnation (702.26d): every reference to it (a stack ability's source,
     /// a target, an attachment or linked-exile relation) names that
@@ -1177,11 +1176,20 @@ pub struct PublicPhasedOutPermanentV1 {
     pub phases_in_attached_to: Option<CardStableRefV1>,
 }
 
-/// Schema 5's phased-out permanents (`PublicObservationProjectionV5::phased_out`).
+/// Project held battlefield incarnations once for all public readers.
 fn public_phased_out_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
 ) -> Result<Option<Vec<PublicPhasedOutPermanentV1>>> {
+    if matches!(
+        text_mode,
+        ObservationTextModeV2::CubeFlatV1 | ObservationTextModeV2::FullArtifact
+    ) && !crate::eternal_e5a_v1::phasing::valid_for_projection(state)
+    {
+        return Err(RlContractError(
+            "invalid phased-out permanent inventory".into(),
+        ));
+    }
     let records = crate::eternal_e5a_v1::phasing::records(state);
     if records.is_empty() {
         return Ok(None);
@@ -1235,12 +1243,15 @@ fn refuse_unrepresented_named_counters(
 }
 
 /// Every observation but those with the schema 5 public projection
-/// (`phased_out`: schema 5's and the registered Premodern ordered profile's)
+/// (including Cube and registered Premodern)
 /// refuses a phased-out permanent: it would read as though the permanent did
 /// not exist, so two states differing only in it (its counters) would read
 /// the same.
 fn refuse_unrepresented_phasing(state: &GameState, text_mode: ObservationTextModeV2) -> Result<()> {
-    if !text_mode.accepts_public_shroud() && crate::eternal_e5a_v1::phasing::any(state) {
+    if text_mode != ObservationTextModeV2::CubeFlatV1
+        && !text_mode.accepts_public_shroud()
+        && crate::eternal_e5a_v1::phasing::any(state)
+    {
         return Err(RlContractError(
             "phased-out permanents require the schema 5 public phasing record".into(),
         ));
@@ -6845,7 +6856,11 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             turn_schedule,
             ward_payments: None,
             staged_escape: None,
-            phased_out: None,
+            phased_out: if cube_contract {
+                public_phased_out_v1(state, text_mode)?
+            } else {
+                None
+            },
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -11697,7 +11712,7 @@ pub(crate) fn card_ref(state: &GameState, id: ObjectId) -> Result<CardStableRefV
     // A phased-out permanent keeps its battlefield incarnation (702.26d).
     // Every public reference to it names that incarnation, as its stack
     // abilities, targets and relations do; schema 5 lists it in
-    // `phased_out`, and every other observation refuses the state.
+    // `phased_out`, as do Cube and history.
     let zone = if object.zone == Zone::Command && crate::state::object_is_phased_out(state, id) {
         Zone::Battlefield
     } else {

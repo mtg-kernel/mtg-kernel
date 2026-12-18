@@ -27,7 +27,7 @@ pub const RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1: [&str; 2] = [
 ];
 
 /// Every kind string [`encoder_refusal_kind_v1`] can return, in enum order.
-pub const ENCODER_REFUSAL_KINDS_V1: [&str; 37] = [
+pub const ENCODER_REFUSAL_KINDS_V1: [&str; 38] = [
     "Action(NoCurrentDecision)",
     "Action(StaleEpisodeBinding)",
     "Action(StaleEnvironmentRevision)",
@@ -43,6 +43,7 @@ pub const ENCODER_REFUSAL_KINDS_V1: [&str; 37] = [
     "Action(CheckedIntegerRange)",
     "Action(DuplicateCanonicalObject)",
     "Action(UnsupportedLegalAction)",
+    "Action(UnsupportedPhasing)",
     "Action(UnsupportedStagedEscape)",
     "Action(InsufficientActionCapacity)",
     "Action(InsufficientRefCapacity)",
@@ -85,6 +86,7 @@ fn action_kind_v1(error: &FlatActionDecisionSliceErrorV1) -> &'static str {
         E::CheckedIntegerRange => "Action(CheckedIntegerRange)",
         E::DuplicateCanonicalObject => "Action(DuplicateCanonicalObject)",
         E::UnsupportedLegalAction => "Action(UnsupportedLegalAction)",
+        E::UnsupportedPhasing => "Action(UnsupportedPhasing)",
         E::UnsupportedStagedEscape => "Action(UnsupportedStagedEscape)",
         E::InsufficientActionCapacity { .. } => "Action(InsufficientActionCapacity)",
         E::InsufficientRefCapacity { .. } => "Action(InsufficientRefCapacity)",
@@ -139,6 +141,7 @@ pub fn is_retry_eligible_encoder_refusal_v1(error: &FlatDecisionErrorV2) -> bool
             | A::HiddenActionReference
             | A::CheckedIntegerRange
             | A::DuplicateCanonicalObject
+            | A::UnsupportedPhasing
             | A::UnsupportedStagedEscape
             | A::InsufficientActionCapacity { .. }
             | A::InsufficientRefCapacity { .. }
@@ -193,6 +196,7 @@ mod tests {
             A::CheckedIntegerRange,
             A::DuplicateCanonicalObject,
             A::UnsupportedLegalAction,
+            A::UnsupportedPhasing,
             A::UnsupportedStagedEscape,
             A::InsufficientActionCapacity {
                 required: c.0,

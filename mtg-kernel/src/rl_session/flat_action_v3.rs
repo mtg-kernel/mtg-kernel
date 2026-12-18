@@ -1209,6 +1209,9 @@ impl FastActorSessionV1 {
         current: &FastActorCurrentDecisionV1,
         scoring: bool,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
+        if !self.is_cube_v1() && crate::eternal_e5a_v1::phasing::any(&self.state) {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedPhasing);
+        }
         let observation = if self.is_cube_v1() {
             crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
                 &self.state,

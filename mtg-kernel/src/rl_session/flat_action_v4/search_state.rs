@@ -85,6 +85,7 @@ mod throne_tests;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum V4SearchStateErrorV1 {
     UnsupportedActionContract,
+    UnsupportedPhasing,
     UnsupportedStagedEscape,
     NoLiveDecision,
     DecisionLocalLibrary,
@@ -246,6 +247,11 @@ fn encode_boundary_scratch(
     ),
     BoundaryFailure,
 > {
+    if crate::eternal_e5a_v1::phasing::any(&s.state) {
+        return Err(BoundaryFailure::at("scoring", Error::UnsupportedPhasing)(
+            "UnsupportedPhasing".into(),
+        ));
+    }
     let invalid = |stage| BoundaryFailure::at(stage, Error::InvalidVisibleBinding);
     let (observation, raw_semantics) = s.diagnostic_current_decision_input_v4(d).map_err(|e| {
         invalid("decision_input")(if diagnose {
@@ -478,14 +484,22 @@ impl FastActorSessionV1 {
             None,
         )
     }
+    pub(crate) fn check_search_position_v4(&self) -> Result<(), Error> {
+        if crate::eternal_e5a_v1::phasing::any(&self.state) {
+            return Err(Error::UnsupportedPhasing);
+        }
+        if crate::rl::has_staged_escape_v1(&self.state) {
+            return Err(Error::UnsupportedStagedEscape);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_v4_search_root_v1(
         &self,
         mode: V4SearchSampleMode,
     ) -> PreparedV4SearchRootV1 {
         let inner = (|| -> Result<PreparedV4RootOkV1, Error> {
-            if crate::rl::has_staged_escape_v1(&self.state) {
-                return Err(Error::UnsupportedStagedEscape);
-            }
+            self.check_search_position_v4()?;
             if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
                 return Err(Error::UnsupportedActionContract);
             }
@@ -622,6 +636,9 @@ impl FastActorSessionV1 {
                 .resample_future_randomness_for_search_v3(future_chance_seed_v3(seed));
         }
         after_sample(&mut copy.state, actor)?;
+        if crate::eternal_e5a_v1::phasing::any(&copy.state) {
+            return Err(Error::UnsupportedPhasing);
+        }
         let mut current = copy.current.take().ok_or(Error::NoLiveDecision)?;
         if let Some(plan) = plan {
             plan.rebuild(&mut copy.state)
@@ -660,7 +677,12 @@ impl FastActorSessionV1 {
         let (after_scoring, after_slice) =
             match encode_boundary_scratch(&copy, d, mode, encoding_failure.is_some(), scratch) {
                 Ok(after) => after,
-                Err(failure) if failure.error == Error::UnsupportedStagedEscape => {
+                Err(failure)
+                    if matches!(
+                        failure.error,
+                        Error::UnsupportedPhasing | Error::UnsupportedStagedEscape
+                    ) =>
+                {
                     return Err(failure.error)
                 }
                 Err(failure) => {

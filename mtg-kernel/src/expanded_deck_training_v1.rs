@@ -2141,6 +2141,34 @@ impl TensorBitsV1 {
         }
     }
 
+    /// Capture before the next score can reuse the acting policy's buffers.
+    /// Never materialize an omitted opponent row, even for a paired scorer.
+    fn capture_scored_v1(policy: &FrozenPlayPolicyV1, record: bool) -> Result<Self, String> {
+        if !record {
+            return Ok(Self::empty_v1());
+        }
+        let identity = policy.feature_identity_v1();
+        if identity.generation != FreshLineageGenerationV1::V4 {
+            return Ok(Self::from_tensor(
+                &policy.last_scored_training_tensor_v3()?.common,
+            ));
+        }
+        let tensor = &policy.last_scored_training_tensor_v4()?.common;
+        if [
+            crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
+            crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+        ]
+        .contains(&identity.feature_contract_digest)
+        {
+            Ok(Self::from_tensor_v8(
+                tensor,
+                policy.last_scored_pairing_v8()?,
+            ))
+        } else {
+            Ok(Self::from_tensor(tensor))
+        }
+    }
+
     fn tensor(&self) -> NativeFlatDecisionTensorV2 {
         NativeFlatDecisionTensorV2 {
             state: floats(&self.state),
@@ -4309,19 +4337,18 @@ fn collect_episode_hooked_with_options_v1(
                 };
                 let record_tensor =
                     !(omit_opponent_tensors && seat(d.acting_player) != episode.learner_seat);
-                let (selected, scores, tensor_bits) =
+                let (selected, scores) =
                     if acting.feature_identity_v1().generation == FreshLineageGenerationV1::V4 {
                         let offset = episode
                             .london_keep_offset
                             .map(london_keep_offset_v1::LondonKeepOffsetV1::resolve_v1)
                             .transpose()?;
-                        let (selected, scores, tensor) = if typed_refusals {
+                        if typed_refusals {
                             let injected =
                                 encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
                             let selection = match injected {
                                 Some(error) => Err(SelectionErrorV1::encoding_v1(error, "V4", d)),
-                                None => acting
-                                    .select_with_training_tensor_offset_typed_v4(&session, offset),
+                                None => acting.select_training_offset_typed_v4(&session, offset),
                             };
                             match selection {
                                 Ok(selected) => selected,
@@ -4342,35 +4369,14 @@ fn collect_episode_hooked_with_options_v1(
                                 }
                             }
                         } else {
-                            acting.select_with_training_tensor_offset_v4(&session, offset)?
-                        };
-                        // FlatV8 rows also record their pairing relation.
-                        let bits = if !record_tensor {
-                            TensorBitsV1::empty_v1()
-                        } else if [
-                            crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
-                            crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
-                        ]
-                        .contains(&acting.feature_identity_v1().feature_contract_digest)
-                        {
-                            TensorBitsV1::from_tensor_v8(
-                                &tensor.common,
-                                acting.last_scored_pairing_v8()?,
-                            )
-                        } else {
-                            TensorBitsV1::from_tensor(&tensor.common)
-                        };
-                        (selected, scores, bits)
+                            acting
+                                .select_training_offset_typed_v4(&session, offset)
+                                .map_err(String::from)?
+                        }
                     } else {
-                        let (selected, scores, tensor) =
-                            acting.select_with_training_tensor_v3(&session)?;
-                        let bits = if !record_tensor {
-                            TensorBitsV1::empty_v1()
-                        } else {
-                            TensorBitsV1::from_tensor(&tensor.common)
-                        };
-                        (selected, scores, bits)
+                        acting.select_training_v3(&session)?
                     };
+                let tensor_bits = TensorBitsV1::capture_scored_v1(acting, record_tensor)?;
                 let logits = bits(&scores.logits);
                 let played = match (hook.as_deref_mut(), pending) {
                     (Some(hook), Some(pending)) => {
@@ -17129,6 +17135,7 @@ pub(crate) mod tests {
         assert_eq!(capped_session.max_stack_objects(), Some(16));
     }
 
+    mod collected_tensor_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod cube_d9_collector_tests;
     pub(crate) mod deck_format_tests;
