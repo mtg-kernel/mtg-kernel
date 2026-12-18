@@ -582,36 +582,66 @@ impl SearchTreeV1 {
 }
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
-pub(crate) fn assert_phasing_at_cutoff_v1(game: &FastActorSessionV1) {
+fn simulate_at_cutoff_v1(
+    game: &FastActorSessionV1,
+    pick: impl Fn(&ActionSemanticV1) -> bool,
+) -> (FastActorSessionV1, Result<i64, KernelNativeSearchErrorV1>) {
     let mut copy = game.clone().into_flat_action_v3();
     let FastActorResponseV1::Decision(d) = copy.current_response() else {
         panic!()
     };
     let actor = player_id_v1(d.acting_player);
-    let pass = copy
+    let index = copy
         .diagnostic_current_action_semantics()
         .unwrap()
         .iter()
-        .position(|a| matches!(a, crate::rl::ActionSemanticV1::Pass { .. }))
+        .position(pick)
         .unwrap();
     let key = copy.kernel_search_visible_key_v4(1).unwrap();
     let mut tree = SearchTreeV1::new(key, actor, d.legal_action_count).unwrap();
     let mut used = 0;
-    assert_eq!(
-        run_simulation_v1(
-            &mut tree,
-            &mut copy,
-            actor,
-            1,
-            1,
-            &mut used,
-            Some(pass as u32),
-            true
-        ),
-        Err(KernelNativeSearchErrorV1::UnsupportedPhasing)
+    // Leave one transition in reserve so only the depth limit ends the search.
+    let result = run_simulation_v1(
+        &mut tree,
+        &mut copy,
+        actor,
+        1,
+        2,
+        &mut used,
+        Some(index as u32),
+        true,
     );
     assert_eq!(used, 1);
-    assert!(crate::eternal_e5a_v1::phasing::any(copy.game_state()));
+    assert!(matches!(
+        copy.current_response(),
+        FastActorResponseV1::Decision(_)
+    ));
+    let value = result.map(|()| {
+        let edge = &tree.nodes[0].actions[index];
+        assert_eq!(edge.visits, 1);
+        edge.value_sum
+    });
+    (copy, value)
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn assert_phasing_at_cutoff_v1(game: &FastActorSessionV1) {
+    let (child, result) =
+        simulate_at_cutoff_v1(game, |a| matches!(a, ActionSemanticV1::Pass { .. }));
+    assert!(crate::eternal_e5a_v1::phasing::any(child.game_state()));
+    assert_eq!(result, Err(KernelNativeSearchErrorV1::UnsupportedPhasing));
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn assert_escape_value_at_cutoff_v1(game: &FastActorSessionV1, spell: ObjectId) {
+    let (child, result) = simulate_at_cutoff_v1(
+        game,
+        |a| matches!(a, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == spell.0),
+    );
+    assert!(crate::rl::has_staged_escape_v1(child.game_state()));
+    let expected = evaluate_state_v1(child.game_state(), game.game_state().active_player);
+    assert_ne!(expected, 0);
+    assert_eq!(result, Ok(i64::from(expected)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,8 +703,6 @@ fn run_simulation_v1(
         edge_path.push((node_index, action_index));
         remaining_depth -= 1;
 
-        // A child at the depth or budget limit never asks for its key.
-        session.check_search_position_v4()?;
         match response {
             FastActorResponseV1::Terminal(terminal) => {
                 value = terminal_value_v1(session, &terminal, root_player)?;
@@ -682,7 +710,12 @@ fn run_simulation_v1(
             }
             FastActorResponseV1::Decision(next_decision) => {
                 if remaining_depth == 0 || *transitions_used >= transition_budget {
-                    value = evaluate_state_v1(session.kernel_search_state_v1(), root_player);
+                    // This leaf skips the key check. Staged escape still gets its usual value.
+                    let state = session.kernel_search_state_v1();
+                    if crate::eternal_e5a_v1::phasing::any(state) {
+                        return Err(KernelNativeSearchErrorV1::UnsupportedPhasing);
+                    }
+                    value = evaluate_state_v1(state, root_player);
                     break;
                 }
                 let next_key =

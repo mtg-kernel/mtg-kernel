@@ -441,6 +441,16 @@ fn nethergoyf_counts_grist_as_two_types_and_can_go_past_four() {
 }
 
 #[test]
+fn staged_escape_at_search_depth_limit_keeps_its_value() {
+    for actor in SEATS {
+        let (mut state, spell, _) = goyf(actor, 2);
+        state.players[actor.opponent().index()].life = 10;
+        let game = start(actor, state);
+        crate::kernel_native_search_opponent_v1::assert_escape_value_at_cutoff_v1(&game, spell);
+    }
+}
+
+#[test]
 fn staged_escape_refuses_scoring_and_search_before_writing() {
     for actor in SEATS {
         let (state, spell, picks) = goyf(actor, 2);
