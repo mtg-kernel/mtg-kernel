@@ -16048,14 +16048,13 @@ fn r9k_facts_v1(
     }
     let mut casts_expected = vec![necromancy_at, necromancy_at + 1];
     let (deciding, route) = if kind == R9kGameV1::UnrelatedLostTarget {
-        let angler = (0..history.len()).find_map(|at| match history.get(at) {
-            Some(CommittedEvent::ZoneChange {
+        let angler = (0..history.len()).find(|&at| {
+            matches!(history.get(at), Some(CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Graveyard,
                 to: Zone::Exile,
                 ..
-            }) if game.objects.get(*object).card_def == card("Gurmag Angler") => Some(at),
-            _ => None,
+            }) if game.objects.get(*object).card_def == card("Gurmag Angler"))
         });
         let Some(lost) = angler.filter(|&lost| necromancy_entry < lost && lost < entry) else {
             return Err(format!(
@@ -17658,9 +17657,9 @@ fn r9l_game_from_v1(
                 }
                 _ => vec![Target::Object(spell)],
             };
-            if !offered.is_empty()
-                && !(offered.len() == expected.len()
-                    && expected.iter().all(|target| offered.contains(target)))
+            if !(offered.is_empty()
+                || (offered.len() == expected.len()
+                    && expected.iter().all(|target| offered.contains(target))))
             {
                 return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
             }
@@ -23245,7 +23244,7 @@ fn r15l_removal_v1(
                 unreachable!("rounds 19c to 22c: in round 16a's counter window only")
             }
             if how == R18aReturnV1::BoltedNecromancy {
-                r19a_bolt_v1(game, player, &trigger_waits);
+                r19a_bolt_v1(game, player, trigger_waits);
             }
             r18a_returner_v1(game, player, how, player)
         }
@@ -29335,7 +29334,8 @@ fn reanimate_above_counter_v1(
         // one is too high.
         let reanimate_offered =
             delivery == Some(R14aSpriteV1::Plague) || offered.contains(&Target::Object(reanimate));
-        if !offered.is_empty() && !(offered.contains(&Target::Object(spell)) && reanimate_offered) {
+        if !(offered.is_empty() || (offered.contains(&Target::Object(spell)) && reanimate_offered))
+        {
             return Err(format!("setup: the Sprite's trigger offered {offered:?}"));
         }
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
@@ -38415,118 +38415,13 @@ fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
     r21l_manifest_v1(false);
 }
 
-/// Imprisoned in the Moon remains visible even after Disenchant. Verify
-/// that the legacy consumer refuses it, then check the retained state
-/// directly at all three B21 seeds and under full identity reversal.
-fn r21m_checks_v1(
-    wrong: &mut Vec<String>,
-    label: &str,
-    result: &Result<GameState, String>,
-    loss: usize,
-    expected: i32,
-) {
-    r20k_loss_edits_v1(wrong, label, result, loss, expected, true);
-    b21_verdict_v1(wrong, label, || {
-        let game = result.as_ref().expect("completed Moon game");
-        assert!(
-            crate::continuous_characteristics_v1::require_land_override_scope(
-                game,
-                PlayerId::P0,
-                None
-            )
-            .is_err()
-        );
-        let trigger = provenance_identities_v1(game, "TokenCopyCreated")[0];
-        check_renumbered_copy_entries_v1(
-            label,
-            None,
-            game,
-            (trigger, last_cast_identity_v1(game)),
-            "TokenCopyCreated",
-            false,
-            &[],
-        );
-    });
-}
-
-/// The land Aura removes abilities without changing the printed name.
-fn r21m_moon_v1(early: bool, on_host: bool) {
-    let actor = PlayerId::P0;
-    let mut game = ready_v1(actor);
-    let host = put(
-        &mut game,
-        actor,
-        "Bloodletter of Aclazotz",
-        Zone::Battlefield,
-    );
-    let target = if on_host {
-        host
-    } else {
-        put(&mut game, actor, "Gurmag Angler", Zone::Battlefield)
-    };
-    let moon = put(&mut game, actor, "Imprisoned in the Moon", Zone::Hand);
-    let imprison = |state: &mut GameState| {
-        add_mana_v1(state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
-        cast_v1(state, moon, &[Target::Object(target)]);
-        settle_choosing_v1(state, None);
-        assert_eq!(
-            state.objects.get(moon).v4.attached_to,
-            Some(live_link_v1(state, target))
-        );
-        assert!(
-            crate::continuous_characteristics_v1::land_override_timestamp(state, target).is_some()
-        );
-        assert_eq!(
-            crate::continuous_characteristics_v1::printed_abilities_active(state, host),
-            !on_host
-        );
-        Ok(())
-    };
-    if early {
-        imprison(&mut game).unwrap();
-    }
-    let game = r21e_response_v1(game);
-    let expected = if early && on_host { 2 } else { 4 };
-    let (loss, paid) = r20k_loss_and_token_v1(&game, expected);
-    let copied = reanimated_v1(&game, actor, paid);
-    let mut wrong = Vec::new();
-    let enchanted = if early {
-        copied
-    } else {
-        copied
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|done| continued_v1(done, imprison))
-    };
-    r21m_checks_v1(&mut wrong, "land Aura", &enchanted, loss, expected);
-    let gone = enchanted.as_ref().map_err(Clone::clone).and_then(|done| {
-        continued_v1(done, |state| {
-            let removal = put(state, actor, "Disenchant", Zone::Hand);
-            add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
-            cast_v1(state, removal, &[Target::Object(moon)]);
-            settle_choosing_v1(state, None);
-            assert_eq!(state.objects.get(moon).zone, Zone::Graveyard);
-            assert!(crate::continuous_characteristics_v1::printed_abilities_active(state, host));
-            Ok(())
-        })
-    });
-    r21m_checks_v1(&mut wrong, "land Aura gone", &gone, loss, expected);
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
+/// Ruling R22a: Imprisoned in the Moon is only in the Foundations catalog,
+/// and no build with copy provenance has it. So the Moon land-override cases
+/// (R21m to R21q) cannot arise in these builds. If the card ever joins this
+/// catalog, this test fails and those cases must be written as real tests.
 #[test]
-fn flat_v9_round21m_eternal_imprisoned_bloodletter_at_reanimate() {
-    r21m_moon_v1(true, true);
-}
-
-#[test]
-fn flat_v9_round21m_eternal_imprisoned_bloodletter_after_reanimate() {
-    r21m_moon_v1(false, true);
-}
-
-#[test]
-fn flat_v9_round21m_eternal_imprisoned_another_creature_at_reanimate() {
-    r21m_moon_v1(true, false);
+fn flat_v9_round22a_eternal_imprisoned_in_the_moon_is_not_in_this_catalog() {
+    assert!(crate::card_def::card_id_by_name("Imprisoned in the Moon").is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56478,7 +56373,7 @@ fn woodland_capture_from_v1(
             shown.card_def
         ));
     }
-    let copied = reanimated_v1(&game, actor, host).and_then(|mut s| {
+    let copied = reanimated_v1(&game, actor, host).map(|mut s| {
         match follow {
             WoodlandFollowV1::Capture | WoodlandFollowV1::Discard => {}
             WoodlandFollowV1::GiveAway => {
@@ -56526,7 +56421,7 @@ fn woodland_capture_from_v1(
                 assert_eq!(kept_ability(record), RetainedAbilityV1::Curie);
             }
         }
-        Ok(s)
+        s
     });
     if follow == WoodlandFollowV1::Discard {
         check_pre_expiration_v1(copied.as_ref().unwrap(), host, true);

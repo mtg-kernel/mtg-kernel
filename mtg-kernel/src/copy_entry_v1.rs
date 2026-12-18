@@ -14504,8 +14504,9 @@ fn spell_takers_v1(
                 let announcement = if taker.copy { first } else { i < taker.cast };
                 if aim.0 == taker.spell
                     || run_row(end)
-                    || (taker.copy && (crime || i < taker.cast))
-                    || (!taker.copy && i < taker.cast && end != taker.cast)
+                    || (taker.copy && crime)
+                    || (taker.copy && i < taker.cast)
+                    || (i < taker.cast && end != taker.cast)
                     || (announcement && taker.controllers != [*targeting_controller])
                 {
                     return None;
@@ -15834,9 +15835,7 @@ fn spell_takers_v1(
         };
         if let Some((k, resolvers)) = departure {
             let taker = &spells[k];
-            let Some(resolvers) = resolvers.filter(|_| taker.announced) else {
-                return None;
-            };
+            let resolvers = resolvers.filter(|_| taker.announced)?;
             let (start, aim, takes) = (start_of(taker), taker.aim, taker.commandeer == Some(true));
             let own = taker.spell;
             spells[k].left = true;
