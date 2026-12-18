@@ -62,7 +62,9 @@ use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1};
+use crate::standard_cards_v1::{
+    SavedCopyFormV1, StandardOpV1, StandardTargetV1, StandardTriggerV1,
+};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, Target, Zone};
 use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
@@ -1025,7 +1027,7 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
         || c8b.saheeli_copies.iter().any(|copy| copy.host == link)
 }
 
-fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
+pub(crate) fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link))
 }
 
@@ -1050,6 +1052,9 @@ pub(crate) fn has_saheeli_copy(state: &GameState, object: ObjectId) -> bool {
     )
 }
 
+/// The copy modifications `object` shows. `current_copy_mods` reads the
+/// stored ones, which stay beneath a newer Assimilation Aegis copy or a
+/// newer copy the permanent became on the battlefield (Curie's ability).
 pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8bCopyModsV1> {
     let live = state.objects.try_get(object)?;
     if live.zone != Zone::Battlefield {
@@ -1062,6 +1067,16 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
     if !has_saheeli_copy_link(state, link)
         && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
     {
+        return None;
+    }
+    // An Assimilation Aegis copy that is the newest copy effect on the
+    // creature gives it the exiled card's own values (707.2, 613.7). The
+    // exceptions of every copy beneath it, such as "an artifact in addition"
+    // on a Vaultborn Tyrant token or under Saheeli's copy, are part of the
+    // values it overwrites (707.9b). They show again when the Aegis copy
+    // ends. The same holds beneath a newer copy the permanent became through
+    // Curie's ability, which lasts until it leaves.
+    if crate::standard_cards_v1::overwriting_copy_on_top(state, link) {
         return None;
     }
     current_copy_mods(state, link)
@@ -1191,22 +1206,80 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
         .and_then(|c8b| c8b.saheeli_copies.iter().position(|copy| copy.host == link))
     {
         let saved = c8b_state(state).saheeli_copies.remove(pos);
-        let obj = state.objects.get_mut(object);
-        obj.card_def = saved.card_def;
-        obj.name = saved.name;
-        obj.v4.effective_color_mask = saved.color_mask;
-        obj.v4.effective_subtype_ids = saved.subtype_ids;
-        obj.v4.face_index = saved.face_index;
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != link);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((link, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, object);
+        end_saheeli_copy(state, saved);
     }
+}
+
+/// Ends the Saheeli copy `saved`, already taken out of `saheeli_copies`, at
+/// cleanup or as its creature leaves. The copy directly above it takes over
+/// the values it saved: a copy the creature became on the battlefield
+/// (Curie's ability), or the oldest Assimilation Aegis copy applied after
+/// it. With no copy above it, the creature gets them back. Either way the
+/// stored copy modifications and the prototype mark return to what they were
+/// before Saheeli's copy.
+fn end_saheeli_copy(state: &mut GameState, saved: C8bTempCopyV1) {
+    let host = saved.host;
+    let form = SavedCopyFormV1 {
+        card_def: saved.card_def,
+        name: saved.name,
+        face_index: saved.face_index,
+        color_mask: saved.color_mask,
+        subtype_ids: saved.subtype_ids,
+    };
+    // Saheeli's copy lay directly above the Aegis copies marked beneath it.
+    let place = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host);
+    let form = crate::eternal_legacy_e7a_v1::temporary_copy_ends(state, host, place, form);
+    if let Some(form) = form {
+        if crate::standard_cards_v1::aegis_copy_above_saheeli(state, host) {
+            crate::standard_cards_v1::aegis_copy_above_saheeli_takes(state, host, form);
+        } else {
+            let obj = state.objects.get_mut(host.object);
+            obj.card_def = form.card_def;
+            obj.name = form.name;
+            obj.v4.effective_color_mask = form.color_mask;
+            obj.v4.effective_subtype_ids = form.subtype_ids;
+            obj.v4.face_index = form.face_index;
+            obj.v4.ward_generic = crate::standard_cards_v1::copy_ward_generic(form.card_def);
+        }
+    }
+    // No Saheeli copy is left on this creature for its Aegis copies to be
+    // beneath.
+    crate::standard_cards_v1::set_aegis_copies_beneath_saheeli(state, host, false);
+    let copy_mods = &mut c8b_state(state).copy_mods;
+    copy_mods.retain(|(link, _)| *link != host);
+    if let Some(prev) = saved.prev_mods {
+        if !prev.is_empty() {
+            copy_mods.push((host, prev));
+        }
+    }
+    crate::copy_entry_v1::set_covered_by_saheeli(state, host.object, false);
+    crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, host.object);
+}
+
+/// Hands `form` to the Saheeli copy on `host` as the values it now saves,
+/// and returns the values it had saved until then. With no Saheeli copy on
+/// `host`, hands `form` back.
+pub(crate) fn saheeli_copy_takes(
+    state: &mut GameState,
+    host: ObjectLinkV4,
+    form: SavedCopyFormV1,
+) -> Result<SavedCopyFormV1, SavedCopyFormV1> {
+    let Some(saved) = state.eternal_v1.as_mut().and_then(|eternal| {
+        eternal
+            .c8b
+            .saheeli_copies
+            .iter_mut()
+            .find(|copy| copy.host == host)
+    }) else {
+        return Err(form);
+    };
+    Ok(SavedCopyFormV1 {
+        card_def: std::mem::replace(&mut saved.card_def, form.card_def),
+        name: std::mem::replace(&mut saved.name, form.name),
+        face_index: std::mem::replace(&mut saved.face_index, form.face_index),
+        color_mask: std::mem::replace(&mut saved.color_mask, form.color_mask),
+        subtype_ids: std::mem::replace(&mut saved.subtype_ids, form.subtype_ids),
+    })
 }
 
 /// Unwinds any permanent as-entry copy (Phantasmal Image, Superior Spider-Man)
@@ -1291,21 +1364,7 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
         if !crate::state::battlefield_incarnation_holds(state, saved.host) {
             continue;
         }
-        let obj = state.objects.get_mut(saved.host.object);
-        obj.card_def = saved.card_def;
-        obj.name = saved.name;
-        obj.v4.effective_color_mask = saved.color_mask;
-        obj.v4.effective_subtype_ids = saved.subtype_ids;
-        obj.v4.face_index = saved.face_index;
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != saved.host);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((saved.host, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, saved.host.object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, saved.host.object);
+        end_saheeli_copy(state, saved);
     }
     if read_state(state).is_some_and(|c8b| !c8b.death_lki.is_empty()) {
         let keep: Vec<bool> = read_state(state)
@@ -1617,7 +1676,41 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
             prev_mods,
         };
         c8b_state(state).saheeli_copies.push(saved);
+    } else {
+        let place = crate::standard_cards_v1::aegis_copies_beneath_saheeli(state, host_link);
+        if crate::standard_cards_v1::aegis_copy_above_saheeli(state, host_link)
+            || crate::eternal_legacy_e7a_v1::copy_lies_above(state, host_link, place)
+        {
+            // Saheeli's copy is renewed over a copy applied after the earlier
+            // one, and becomes the newest copy. The earlier one leaves the
+            // saved chain: the copy directly above it takes what lay beneath
+            // it, a copy the creature became through Curie's ability or the
+            // oldest such Assimilation Aegis copy, and the record saves what
+            // the creature shows now. The first `prev_mods` and saved
+            // prototype mark stay.
+            let live = state.objects.get(target_artifact);
+            let shown = SavedCopyFormV1 {
+                card_def: live.card_def,
+                name: live.name.clone(),
+                face_index: live.v4.face_index,
+                color_mask: live.v4.effective_color_mask,
+                subtype_ids: live.v4.effective_subtype_ids.clone(),
+            };
+            if let Ok(beneath) = saheeli_copy_takes(state, host_link, shown) {
+                let beneath = crate::eternal_legacy_e7a_v1::temporary_copy_ends(
+                    state, host_link, place, beneath,
+                );
+                if let Some(beneath) = beneath {
+                    crate::standard_cards_v1::aegis_copy_above_saheeli_takes(
+                        state, host_link, beneath,
+                    );
+                }
+            }
+        }
     }
+    // Every Assimilation Aegis copy now on the creature was applied before
+    // this copy, so each one sits beneath it.
+    crate::standard_cards_v1::set_aegis_copies_beneath_saheeli(state, host_link, true);
     let mut mods = values.mods;
     mods.added_artifact = true;
     apply_copied_characteristics(
@@ -1627,6 +1720,8 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
         values.face_index,
         mods,
     );
+    state.objects.get_mut(target_artifact).v4.ward_generic =
+        crate::standard_cards_v1::copy_ward_generic(values.card_def);
     crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     if values.prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, target_artifact);

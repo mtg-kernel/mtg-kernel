@@ -517,6 +517,160 @@ fn flat_v9_cr_c_checkpoint_original_world_is_checked_before_its_replay() {
     );
 }
 
+/// #1152 (lead ruling 2026-12-08, item 1): every original world an entry
+/// checkpoint keeps is range-checked by the restore preflight, whatever its
+/// operation, before the checkpoint's own validation or any replay reads
+/// it. Show and Tell's copy-entry checkpoint restores; a seat, a printing or
+/// an object reference outside the nested world's own tables, planted there
+/// alone, is refused by the preflight with the nested world named. The same
+/// world as the original of a Batch operation, which #1135's replay check
+/// does not cover, is refused the same way, by the preflight and by a direct
+/// `linked_aura_operation_v1::validate` (review of PR #1173, finding 3),
+/// and so is the altered game kept as such an original, two deep.
+#[test]
+fn flat_v9_cr_c_checkpoint_original_world_ranges_are_checked_at_the_preflight() {
+    use crate::linked_aura_operation_v1::{CheckpointV1, OperationV1};
+
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut state = cube_ready_v1(actor);
+    let _ = c_candidates_v1(&mut state, actor);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    let spell = put(&mut state, actor, "Show and Tell", Zone::Hand);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 3)]);
+    let mut run = RunV1::cube(
+        label_v1("cr-c-show-and-tell-nested-ranges", actor),
+        actor,
+        state,
+    );
+    run.take("cast Show and Tell", cast_v1(spell));
+    drive_to_copy_menu_v1(&mut run, metamorph, |menu| {
+        menu.iter().position(object_target_v1(elves))
+    });
+    let restore = |state: &GameState| -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    };
+    let live = run.state().clone();
+    assert!(live
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .is_some());
+    assert_eq!(engine::restore_preflight_v1(&restore(&live)), Ok(()));
+    crate::linked_aura_operation_v1::validate(&restore(&live)).unwrap();
+
+    let card = elves;
+    let absent = ObjectId(u32::try_from(live.objects.len()).unwrap() + 7);
+    // Plants an out-of-range value in a world: (world, card, absent object).
+    type Plant = fn(&mut GameState, ObjectId, ObjectId);
+    let cases: [(&str, ObjectId, Plant); 3] = [
+        (
+            "saved card names a player outside the game",
+            card,
+            |world, card, _| world.objects.get_mut(card).controller = PlayerId(2),
+        ),
+        (
+            "saved card names a card printing outside the catalog",
+            card,
+            |world, card, _| {
+                world.objects.get_mut(card).card_def =
+                    u16::try_from(crate::card_def::CARD_DEFS.len()).unwrap();
+            },
+        ),
+        (
+            "saved game names an object outside the game",
+            ObjectId(0),
+            |world, _, absent| world.players[0].graveyard.push(absent),
+        ),
+    ];
+    for (reason, source, plant) in cases {
+        let expected = Err((
+            source,
+            format!("entry operation's original world: {reason}"),
+        ));
+        let mut altered = live.clone();
+        let pending = altered
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_mut()
+            .expect("the copy-entry checkpoint");
+        plant(pending.original.as_mut(), card, absent);
+        let original = pending.original.clone();
+        assert_eq!(
+            engine::restore_preflight_v1(&restore(&altered)),
+            expected,
+            "{reason}"
+        );
+        assert!(
+            matches!(
+                engine::advance_until_decision(&mut restore(&altered)),
+                Decision::Halted { source: halted, .. } if halted == source
+            ),
+            "{reason}"
+        );
+        // The same world as a Batch operation's original, and the altered
+        // game itself as one: a world nested two deep is checked through
+        // its own preflight.
+        let batch_of = |original: Box<GameState>| {
+            let mut batch = live.clone();
+            batch
+                .engine
+                .linked_aura_operation_v1
+                .pending_meddling_mage_v1 = None;
+            batch.engine.linked_aura_operation_v1.pending = Some(Box::new(CheckpointV1 {
+                capture_history_index: original.engine.event_history.len() as u64,
+                choice: crate::linked_aura_return_v1::HostChoiceV1 {
+                    link: crate::state::LinkedExileRecordV4 {
+                        source: crate::state::AbilitySourceContractV4::capture(&live, metamorph),
+                        exiled: card,
+                        exiled_card_def: live.objects.get(card).card_def,
+                        exiled_owner: opponent,
+                        exiled_zone_change_count: live.objects.get(card).zone_change_count,
+                    },
+                    departure_history_index: 0,
+                    owner: opponent,
+                    aura: crate::effect::EffectObjectBinding {
+                        object: card,
+                        expected_zone: live.objects.get(card).zone,
+                        expected_zone_change_count: live.objects.get(card).zone_change_count,
+                    },
+                    original_candidates: vec![],
+                },
+                original,
+                operation: OperationV1::Batch(vec![]),
+                answers: vec![],
+            }));
+            batch
+        };
+        let batch = restore(&batch_of(original));
+        assert_eq!(
+            engine::restore_preflight_v1(&batch),
+            expected,
+            "{reason}, Batch original"
+        );
+        // The direct validation reads a Batch original, which its replay
+        // never range-checks, only after the preflight (review of PR #1173,
+        // finding 3).
+        assert_eq!(
+            crate::linked_aura_operation_v1::validate(&batch),
+            expected.clone().map_err(|(_, error)| error),
+            "{reason}, direct validation of the Batch original"
+        );
+        assert_eq!(
+            engine::restore_preflight_v1(&restore(&batch_of(Box::new(altered.clone())))),
+            Err((
+                source,
+                format!(
+                    "entry operation's original world: entry operation's original world: {reason}"
+                )
+            )),
+            "{reason}, two deep"
+        );
+    }
+}
+
 /// A linked operation's origin digest of `world`, in the version of the
 /// digest `recorded`, as `redigest_checkpoint_v1` recomputes it.
 fn origin_digest_like_v1(world: &GameState, recorded: &str) -> String {

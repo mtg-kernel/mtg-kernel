@@ -36,6 +36,13 @@ pub struct PublicationV1 {
     contract: StackTargetContractV4,
 }
 
+impl PublicationV1 {
+    /// The reflexive trigger owns this target even after it leaves the stack.
+    pub(crate) fn stack_item_id(&self) -> StackItemId {
+        self.item
+    }
+}
+
 fn is_minsc(source: AbilitySourceContractV4) -> bool {
     cfg!(feature = "eternal-fixtures")
         && source.zone == Zone::Battlefield

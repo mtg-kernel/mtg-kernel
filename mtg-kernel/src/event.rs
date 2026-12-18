@@ -2359,11 +2359,15 @@ pub enum CommittedEvent {
     CopyProducerAbilityPublishedV1 {
         publication: Box<crate::copy_entry_v1::AbilityPublicationV1>,
     },
-    /// Issue #1030: an aborted cast returned `restored.object` to its origin
-    /// zone, two zone changes (to the stack and back) that commit no
-    /// `ZoneChange` or `SpellCast` event. A live stack payment or retained
-    /// copy-producer publication names that card and needs both moves for
-    /// generation checks. Harvester writes `HarvesterCastReversedV1` instead.
+    /// Issue #1030: an aborted cast returned `restored.object` to the zone it
+    /// names (its origin, or the graveyard for a failed Madness cast from
+    /// exile), two zone changes (to the stack and back) that commit no
+    /// `ZoneChange` or `SpellCast` event. A live stack payment, a retained
+    /// copy-producer publication or retained copy evidence that rewinds the
+    /// card (rulings 1017-1028 on PR #1173) names that card and needs both
+    /// moves for generation checks; the origin is the destination of the
+    /// card's nearest earlier movement. Harvester writes
+    /// `HarvesterCastReversedV1` instead.
     PaidCostCardCastAbortedV1 {
         restored: crate::effect::EffectObjectBinding,
     },
@@ -6411,7 +6415,7 @@ impl NativeMaterializationV1<'_> {
                     })
                     .copied()
             }
-            Self::Commit(None) => crate::eternal_legacy_e7a_v1::curie::departure(state, id),
+            Self::Commit(None) => crate::eternal_legacy_e7a_v1::curie::departure(state, id, &[]),
         }
     }
 
@@ -6476,7 +6480,8 @@ impl FinalZonePtPlanV1 {
         events: &[ProposedEvent],
         checkpoint_triggers: &[crate::trigger::PendingTrigger],
     ) -> Option<Self> {
-        let curie_departures = crate::eternal_legacy_e7a_v1::curie::capture_batch(state, events);
+        let curie_departures =
+            crate::eternal_legacy_e7a_v1::curie::capture_batch(state, events, checkpoint_triggers);
         let minsc_departures = crate::eternal_vintage_e7b_v1::minsc::capture_batch(state, events);
         let full_text_departures =
             crate::full_text_v1::capture_batch(state, events, checkpoint_triggers);
@@ -6540,7 +6545,11 @@ impl FinalZonePtPlanV1 {
         let events = progenitus_preview.as_deref().unwrap_or(events);
         let mut plan = Self {
             departures: Vec::new(),
-            curie_departures: crate::eternal_legacy_e7a_v1::curie::capture_batch(original, events),
+            curie_departures: crate::eternal_legacy_e7a_v1::curie::capture_batch(
+                original,
+                events,
+                checkpoint_triggers,
+            ),
             minsc_departures: crate::eternal_vintage_e7b_v1::minsc::capture_batch(original, events),
             full_text_departures: crate::full_text_v1::capture_batch(
                 original,

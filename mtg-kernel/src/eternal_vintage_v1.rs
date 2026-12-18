@@ -1226,8 +1226,7 @@ pub(crate) fn enter_as_copy(
     let copied_def = original.card_def;
     #[cfg(feature = "popular-202612-fixtures")]
     let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
-    let copied_prototyped =
-        crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
+    let copied_prototyped = crate::eternal_pauper_pf2c_v1::shows_prototype(state, copied.object);
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
     match MetamorphCopyV1::capture(state, ctx, copied) {
         Ok(Some(copy)) => {
@@ -1447,6 +1446,18 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
     active_copy_index(state, object).is_some()
 }
 
+/// Metamorph's own Artifact exception is part of its entry copy.
+/// A later Aegis, permanent copy or Absorbing Man effect hides it.
+/// The underlying record still restores the physical card on departure.
+pub(crate) fn shows_metamorph_artifact(state: &GameState, link: ObjectLinkV4) -> bool {
+    state
+        .eternal_v1
+        .as_ref()
+        .is_some_and(|eternal| eternal.vintage.copies.iter().any(|copy| copy.host == link))
+        && !crate::standard_cards_v1::overwriting_copy_on_top(state, link)
+        && !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, link.object)
+}
+
 /// A copy leaving the battlefield stops being a copy first, so it arrives
 /// in its new zone as its own card.
 pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId) {
@@ -1462,8 +1473,8 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_subtype_ids = record.subtype_ids;
 }
 
-/// Card-type changes from this module: Karn's and the Tezzeret emblem's
-/// animated artifacts are creatures, and copies and Robots are artifacts.
+/// Karn and the Tezzeret emblem animate artifacts. Robots and a
+/// visible Metamorph entry copy have the Artifact type.
 pub(crate) fn has_type_override(
     state: &GameState,
     object: ObjectId,
@@ -1538,9 +1549,7 @@ pub(crate) fn has_type_override(
         || vintage.robots.contains(&link);
     match card_type {
         CardType::Creature if animated => Some(true),
-        CardType::Artifact if animated || vintage.copies.iter().any(|copy| copy.host == link) => {
-            Some(true)
-        }
+        CardType::Artifact if animated || shows_metamorph_artifact(state, link) => Some(true),
         _ => None,
     }
 }

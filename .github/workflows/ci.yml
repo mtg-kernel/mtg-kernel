@@ -795,8 +795,11 @@ jobs:
             engine::t17_r15_c1_tests::arcane_denial_ \
             engine::t17_r15_c1_tests::portent_retarget_crime_ \
             engine::t17_r16_h2_tests::ad_nauseam_
-          # Check an effect payment above the ordinary pool limit.
-          python python/tools/run_rust_lib_filters.py --features eternal-fixtures mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit
+          # Check a payment above the pool limit and Sage token restores
+          # across phasing and overlapping copy effects.
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            mana::tests::direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit \
+            engine::tests::resolved_sage_token_
           # First overrun in a move, draw, token creation or redirected damage.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
             engine::t17_event_adapter_tests::resolution::incinerate_ \

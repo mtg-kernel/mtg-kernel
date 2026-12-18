@@ -82,8 +82,10 @@ impl WorldV1 {
             .into();
         // A saved world is read like a restored game: its seats, printings
         // and object references must lie inside its own tables before any
-        // replay reads them (#1152). A world the engine captured always does.
-        super::restore_value_ranges::validate(&original)
+        // replay reads them (#1152), and so must those of the worlds it keeps
+        // for a replay (its preflight, review of PR #1173). Decoded from
+        // bytes, it is always checked; a world the engine captured passes.
+        super::restore_preflight_v1(&original)
             .map_err(|(_, error)| format!("end-turn saved world: {error}"))?;
         Ok(original)
     }
@@ -104,6 +106,14 @@ pub struct JournalV1 {
     original: WorldV1,
     operation: OperationV1,
     output: WorldV1,
+}
+
+impl JournalV1 {
+    /// The driver records this operation after it expires effects. The
+    /// preceding discard can leave the phase at Expiration with work due.
+    pub(crate) fn expires_effects(&self) -> bool {
+        matches!(self.operation, OperationV1::Expire)
+    }
 }
 
 fn journal(event: &CommittedEvent) -> Option<&JournalV1> {
@@ -500,6 +510,16 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
 
 pub(crate) fn answer_discard(state: &mut GameState, chosen: Vec<ObjectId>) -> Result<(), String> {
     run(state, OperationV1::Discard { chosen })
+}
+
+/// An end-turn effect can also replace an open cleanup priority window.
+pub(crate) fn awaiting_expiration(state: &GameState) -> bool {
+    state.engine.time_stop_v1.0.as_ref().is_some_and(|owner| {
+        matches!(
+            owner.phase,
+            PhaseV1::BeforeCleanup | PhaseV1::Discard | PhaseV1::Expiration
+        )
+    })
 }
 
 pub(crate) fn at_priority(state: &GameState) -> bool {

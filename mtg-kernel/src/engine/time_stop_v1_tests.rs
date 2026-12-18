@@ -1104,6 +1104,85 @@ fn restore_refuses_time_stop_world_whose_spell_is_outside_it() {
     ));
 }
 
+/// Review of PR #1173 (round 2's advisory, round 3's account): a world Time
+/// Stop's journal decodes is checked through its restore preflight, so a
+/// world it keeps for a replay is range-checked too. The decoded world of
+/// the end-turn disposal is given an entry checkpoint whose original has a
+/// seat outside the game; the journal check refuses it with both worlds
+/// named, without stopping partway.
+#[test]
+fn restore_refuses_time_stop_world_whose_nested_original_is_outside_it() {
+    let player = PlayerId::P0;
+    let mut state = ready(player);
+    cast(&mut state, player, "Thousand-Year Storm", &[], 6);
+    finish(&mut state);
+    cast(&mut state, player, "Think Twice", &[], 2);
+    finish(&mut state);
+    let original = cast(&mut state, player, "Time Stop", &[], 6);
+    until(&mut state, |s| {
+        s.stack.iter().any(|r| {
+            r.is_copy && r.source != original && definition(s.objects.get(r.source).card_def)
+        })
+    });
+    end_turn(&mut state);
+    assert_eq!(validate(&state), Ok(()));
+
+    let mut altered = state.clone();
+    let history = &mut altered.engine.event_history;
+    let at = (0..history.len())
+        .find(|&at| {
+            matches!(
+                &history[at],
+                CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. })
+            )
+        })
+        .expect("the end-turn disposal is recorded");
+    let CommittedEvent::TimeStopJournalV1 { journal } = &mut history[at] else {
+        unreachable!();
+    };
+    let mut world: GameState = serde_json::from_slice(&journal.original.bytes).unwrap();
+    let card = ObjectId(0);
+    let mut inner = world.clone();
+    inner.objects.get_mut(card).controller = PlayerId(2);
+    let live = world.objects.get(card).clone();
+    let source = crate::state::AbilitySourceContractV4::capture(&world, card);
+    world.engine.linked_aura_operation_v1.pending =
+        Some(Box::new(crate::linked_aura_operation_v1::CheckpointV1 {
+            capture_history_index: 0,
+            choice: crate::linked_aura_return_v1::HostChoiceV1 {
+                link: crate::state::LinkedExileRecordV4 {
+                    source,
+                    exiled: card,
+                    exiled_card_def: live.card_def,
+                    exiled_owner: live.owner,
+                    exiled_zone_change_count: live.zone_change_count,
+                },
+                departure_history_index: 0,
+                owner: live.owner,
+                aura: crate::effect::EffectObjectBinding {
+                    object: card,
+                    expected_zone: live.zone,
+                    expected_zone_change_count: live.zone_change_count,
+                },
+                original_candidates: vec![],
+            },
+            original: Box::new(inner),
+            operation: crate::linked_aura_operation_v1::OperationV1::Batch(vec![]),
+            answers: vec![],
+        }));
+    journal.original.bytes = serde_json::to_vec(&world).unwrap();
+
+    let nested = "end-turn saved world: entry operation's original world: \
+                  saved card names a player outside the game";
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validate(&altered)));
+    assert!(
+        matches!(&checked, Ok(Err(error)) if error == nested),
+        "the journal check stopped partway or accepted the world: {:?}",
+        checked.as_ref().map_err(|_| "it stopped partway")
+    );
+}
+
 /// #1093 fixture: several retained Time Stop journals (one Time Stop ends
 /// `player`'s turn, a second ends the opponent's), the first over a Garruk's
 /// Uprising draw trigger it disposes. Every advance's own saved-state checks

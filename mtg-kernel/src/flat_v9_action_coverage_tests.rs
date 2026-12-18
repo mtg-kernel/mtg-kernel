@@ -8559,3 +8559,8 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
 
 #[path = "flat_v9_action_coverage_cr_tests.rs"]
 mod cr;
+
+// ---- #1151: copy-entry provenance across B21 renumbering ----------------------
+
+#[path = "flat_v9_copy_provenance_renumbering_tests.rs"]
+mod copy_provenance;

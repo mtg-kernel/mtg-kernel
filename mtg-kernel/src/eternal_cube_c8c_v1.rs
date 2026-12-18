@@ -1103,8 +1103,9 @@ fn become_absorbing_copy(
     let copied_face = target_live.v4.face_index;
     let copied_card = &CARD_DEFS[usize::from(copied_def)];
     let copied_color_mask = mana_colors_mask(copied_card.colors_for_face(copied_face));
+    let target_link = live_link(state, target);
     let copied_adds_artifact = crate::eternal_cube_c8b_v1::adds_artifact(state, target)
-        || crate::eternal_vintage_v1::active_copy(state, target)
+        || crate::eternal_vintage_v1::shows_metamorph_artifact(state, target_link)
         || absorbing_copy_adds_artifact(state, target);
     let mut copied_subtypes: Vec<u16> = copied_card
         .subtypes_for_face(copied_face)
@@ -1127,7 +1128,6 @@ fn become_absorbing_copy(
     copied_subtypes.dedup();
     let copied_ward = ObjectStateV4::from_card_def(copied_def).ward_generic;
 
-    let target_link = live_link(state, target);
     let link = live_link(state, host);
     let own_def = state.objects.get(host).card_def;
     let existing = absorbing_copy_index(state, host);
