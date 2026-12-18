@@ -8467,15 +8467,23 @@ fn fractured_identity_grant_v1(
 
 /// The target and its generation named by the last `Targeted` row of
 /// `identity` before `before`: the final target a spell or ability with one
-/// target resolves with, after any retarget. Only battlefield targets (and
-/// Zul Ashur's graveyard ones) write that row (`engine.rs`), so the
+/// target resolves with, after any retarget. The engine logs battlefield
+/// and stack objects, but only Zul Ashur's graveyard targets, so the
 /// graveyard returns below never use it (rulings 1229-1241).
 fn last_target_before_v1(
     state: &GameState,
     identity: StackItemId,
     before: usize,
 ) -> Option<(ObjectId, u32)> {
-    state.engine.event_history[..before]
+    last_target_in_v1(state, identity, 0..before)
+}
+
+fn last_target_in_v1(
+    state: &GameState,
+    identity: StackItemId,
+    range: std::ops::Range<usize>,
+) -> Option<(ObjectId, u32)> {
+    state.engine.event_history[range]
         .iter()
         .rev()
         .find_map(|event| match event {
@@ -12452,15 +12460,10 @@ fn take_guide_return_v1(
 ///   bare `SpellCast`) leaves the stack before the entry: none is still
 ///   outstanding above the trigger. A Prepare copy leaves by its own cast
 ///   identity (`PrepareCopyCeasedV1`), with no move of its card.
-/// - Any other move off the stack lies within such a spell's resolution,
-///   while it is still on the stack (a counter or a bounce); with none
-///   there it is something below the trigger resolving first, so the
-///   trigger is stale or spent, unless Spellstutter Sprite's entry trigger
-///   countered it there (`countered_below_v1`, rulings 1600-1609). Round 38
-///   of PR #1173 (rulings 3594-3620): or a spell copy created after the
-///   publication removed it (`copy_removed_v1`, before `entry`), as Lutri's
-///   copy of a Counterspell from below keeping its target does. A Prepare
-///   copy's departure is read so only when its cast is known.
+/// - A lower departure needs the same evidence as above Necromancy:
+///   the aim of the top open response (cast or copy), a demonstrated
+///   retarget that can trigger a counter, or a separate counter trigger.
+///   Read a Prepare departure this way when its cast is known.
 /// - A copy-producer publication after it is a response ability above the
 ///   trigger. One whose registered route returns a card from a graveyard
 ///   must be targeted and never name `card`: an untargeted graveyard return
@@ -12597,9 +12600,13 @@ fn completed_responses_v1(
                         entered.push((*object, generation, i, caster));
                     }
                 } else if matches!(to, Zone::Battlefield | Zone::Stack)
-                    || (open.is_empty()
-                        && !copy_removed_v1(state, published, (i, entry), *object)
-                        && !countered_below_v1(state, published, i, *object, copies))
+                    || (open_leaves_unexplained_v1(
+                        state,
+                        open.last().map(|cast| cast.1),
+                        published,
+                        (i, entry),
+                        *object,
+                    ) && !countered_below_v1(state, published, i, *object, copies))
                 {
                     return None;
                 }
@@ -12616,11 +12623,16 @@ fn completed_responses_v1(
                     if counters && resolved {
                         countered.push(cast_at);
                     }
-                } else if open.is_empty()
-                    && !copy.is_some_and(|copy| {
-                        copy_removed_v1(state, published, (i, entry), copy)
-                            || countered_below_v1(state, published, i, copy, copies)
-                    })
+                } else if copy.map_or(open.is_empty(), |copy| {
+                    open_leaves_unexplained_v1(
+                        state,
+                        open.last().map(|cast| cast.1),
+                        published,
+                        (i, entry),
+                        copy,
+                    )
+                }) && !copy
+                    .is_some_and(|copy| countered_below_v1(state, published, i, copy, copies))
                 {
                     return None;
                 }
@@ -13691,6 +13703,11 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
     )
 }
 
+fn redirector_printing_v1(printing: u16) -> bool {
+    Some(printing) == card_id_by_name("Commandeer")
+        || Some(printing) == card_id_by_name("Misdirection")
+}
+
 /// Round 30a of PR #1173 (rulings 2973-2986, review of 2c7b76e25, finding
 /// 1): whether the row `exit`, the first after a retarget to cast, copy or
 /// remove a spell (`stack_changing_v1`), may be the departure of a writer
@@ -13717,10 +13734,6 @@ fn stack_changing_v1(event: Option<&CommittedEvent>) -> bool {
 /// unread.
 fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
     let history = &state.engine.event_history;
-    let writes = |printing: u16| {
-        Some(printing) == card_id_by_name("Commandeer")
-            || Some(printing) == card_id_by_name("Misdirection")
-    };
     match history.get(exit) {
         Some(CommittedEvent::ZoneChange {
             object,
@@ -13744,7 +13757,7 @@ fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
                     crate::cast_identity_v1::checked_printing(state, position, receipt, owner)
                 });
             match published {
-                Some(Ok(Some(printing))) => writes(printing),
+                Some(Ok(Some(printing))) => redirector_printing_v1(printing),
                 Some(Ok(None)) => false,
                 None | Some(Err(())) => true,
             }
@@ -13763,7 +13776,7 @@ fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
                 } if made == copy && identity == stack_item_id => Some(origin.parent_card_def),
                 _ => None,
             })
-            .is_none_or(writes),
+            .is_none_or(redirector_printing_v1),
         _ => false,
     }
 }
@@ -16188,8 +16201,13 @@ fn unspent_entry_trigger_v1(
                         possibly_spent = true;
                     }
                 } else if matches!(to, Zone::Battlefield | Zone::Stack)
-                    || (open_leaves_unexplained_v1(state, &open, entered, (i, entry), *moved)
-                        && !countered_below_v1(state, entered, i, *moved, copies))
+                    || (open_leaves_unexplained_v1(
+                        state,
+                        open.last().map(|cast| cast.1),
+                        entered,
+                        (i, entry),
+                        *moved,
+                    ) && !countered_below_v1(state, entered, i, *moved, copies))
                 {
                     return None;
                 }
@@ -16206,7 +16224,13 @@ fn unspent_entry_trigger_v1(
                         possibly_spent = true;
                     }
                 } else if copy.map_or(open.is_empty(), |copy| {
-                    open_leaves_unexplained_v1(state, &open, entered, (i, entry), copy)
+                    open_leaves_unexplained_v1(
+                        state,
+                        open.last().map(|cast| cast.1),
+                        entered,
+                        (i, entry),
+                        copy,
+                    )
                 }) && !copy
                     .is_some_and(|copy| countered_below_v1(state, entered, i, copy, copies))
                 {
@@ -16292,27 +16316,10 @@ fn unspent_entry_trigger_v1(
     open.is_empty().then_some(!possibly_spent)
 }
 
-/// Round 35 of PR #1173 (rulings 3506-3514): whether the departure at the
-/// row `at` of `spell`, from below a waiting trigger while the spells in
-/// `open` (each with the row of its cast) are still on the stack, follows a
-/// target row naming `spell` that lies after every one of those casts and is
-/// no spell's (`spell_identity_before_v1`): an ability's, such as a counter
-/// trigger's. That ability went on the stack above every open spell, so
-/// their being open no longer accounts for the departure, and
-/// `unspent_entry_trigger_v1` reads it as with none open
-/// (`countered_below_v1`). Read from the rows alone, by position, never by
-/// identity number; with no such row an open spell still accounts for it.
-/// Round 36 (rulings 3548-3554): read only when the topmost open spell's own
-/// aim cannot be (`open_leaves_unexplained_v1`).
-fn aimed_above_open_v1(
-    state: &GameState,
-    open: &[(ObjectId, usize, bool)],
-    at: usize,
-    spell: ObjectId,
-) -> bool {
-    let Some(latest) = open.iter().map(|&(_, cast_at, _)| cast_at).max() else {
-        return false;
-    };
+/// An ability's target above the last open cast can keep that cast
+/// from explaining the lower departure when its own aim is unknown.
+/// Read by history position, never by identity number (rounds 35-36).
+fn aimed_above_open_v1(state: &GameState, latest: usize, at: usize, spell: ObjectId) -> bool {
     state.engine.event_history[latest + 1..at]
         .iter()
         .any(|row| match row {
@@ -16325,52 +16332,157 @@ fn aimed_above_open_v1(
         })
 }
 
-/// Round 36 of PR #1173 (rulings 3548-3554, review of 6c8138344, findings
-/// 1 to 3): whether the departure at the row `at` of `spell`, from below the
-/// waiting trigger of a Necromancy that entered at the row `entered`, while
-/// the spells in `open` (each with the row of its cast) are still on the
-/// stack, is left unexplained by them, so that `unspent_entry_trigger_v1`
-/// reads it as with none open (`countered_below_v1`). Only the topmost spell
-/// there can be resolving: the last open cast, or a copy created after it
-/// that has neither ceased nor left the stack since. Its own target rows,
-/// by its recorded identity, against the incarnation `spell` leaves
-/// (`top_open_aim_v1`):
-/// - One names that incarnation: that spell can be the removal, as Force of
-///   Will aimed at Brainstorm is, even after an ability's target row naming
-///   Brainstorm above it (round 36a: Lutri's trigger, its copy resolved or
-///   the trigger Stifled). For a printing whose every cast names one target
-///   (`single_target_printing_v1`) only its last row counts, so a
-///   redirected spell is read at its new target. Explained.
-/// - Its printing read and its rows naming only other objects or
-///   incarnations: it cannot remove `spell` (round 36b: Force aimed at
-///   Brainstorm while Dark Ritual leaves), so the departure needs the
-///   counter, and the counter waiting below it cannot have resolved. Nor
-///   can a Commandeer or a Misdirection, which only takes or redirects the
-///   spell it aims at, whatever its rows name.
-/// - Otherwise (a bare cast or an unread physical printing with no
-///   row naming `spell`): as round 35, unexplained only with an ability's
-///   target row naming `spell` after the last open cast
-///   (`aimed_above_open_v1`).
-///
-/// Round 37 (rulings 3580-3586, review of f8941196b): with `open` empty the
-/// topmost is a copy created after `entered` and still there, as Lutri's
-/// copy of a Counterspell from below keeping its target, Dark Ritual, read
-/// as above; it must cease or leave the stack before the row `entry` of the
-/// trigger's return, or it explains nothing. An unreadable copy never
-/// yields to a spell underneath it.
-///
-/// Read by position, exact incarnation and recorded identity, identities
-/// compared for equality only. No counter proof is entered.
+/// Both response lists append in history order and remove in place.
+/// Only the last surviving cast can be on top, unless a still later
+/// copy is waiting. If neither explains the lower departure, it needs
+/// independent counter evidence. A bare or unread cast retains the
+/// round 35 fallback only without an intervening ability aim.
 fn open_leaves_unexplained_v1(
     state: &GameState,
-    open: &[(ObjectId, usize, bool)],
+    cast_at: Option<usize>,
     entered: usize,
     (at, entry): (usize, usize),
     spell: ObjectId,
 ) -> bool {
-    match top_open_aim_v1(state, open, entered, (at, entry), spell) {
+    match top_open_aim_v1(state, cast_at, entered, (at, entry), spell) {
         Some(names) => !names,
-        None => open.is_empty() || aimed_above_open_v1(state, open, at, spell),
+        None => cast_at.is_none_or(|latest| aimed_above_open_v1(state, latest, at, spell)),
+    }
+}
+
+/// A retarget in a removal proof needs a specific writer. Its final aim
+/// names this incarnation, it was above the waiting response or copy,
+/// and it is uncovered at its exit. A cast announces before publication,
+/// a copy after creation. Neither can have an intervening departure.
+fn redirector_exit_v1(
+    state: &GameState,
+    after: usize,
+    target: (ObjectId, u32),
+    aimed: usize,
+    exit: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    let (start, identity, printing, from) = match history.get(exit) {
+        Some(CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            to,
+            ..
+        }) if !matches!(to, Zone::Battlefield | Zone::Stack) => {
+            let Some((cast, receipt)) =
+                (after + 1..aimed).rev().find_map(|i| match history.get(i) {
+                    Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                        if receipt.spell == *object =>
+                    {
+                        Some((i, receipt))
+                    }
+                    _ => None,
+                })
+            else {
+                return false;
+            };
+            let Some(card) = state.objects.try_get(*object) else {
+                return false;
+            };
+            let Ok(Some(printing)) =
+                crate::cast_identity_v1::checked_printing(state, cast, receipt, card.owner)
+            else {
+                return false;
+            };
+            if !stack_incarnation_live_v1(state, (*object, receipt.stack_zone_change_count), exit) {
+                return false;
+            }
+            // A single object target immediately precedes the publication,
+            // with at most the crime it committed between them.
+            let crime = matches!(history.get(cast - 1), Some(CommittedEvent::CrimeCommitted {
+                targeting_stack_item, player,
+            }) if *targeting_stack_item == receipt.stack_item_id && *player == receipt.controller);
+            let Some(from) = cast.checked_sub(1 + usize::from(crime)) else {
+                return false;
+            };
+            (cast, receipt.stack_item_id, printing, from)
+        }
+        Some(CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. }) => {
+            let Some(created) = spell_copy_creation_v1(state, *stack_item_id) else {
+                return false;
+            };
+            if created <= after || created >= aimed {
+                return false;
+            }
+            let Some((printing, ceased)) = ended_spell_copy_v1(state, created, exit + 1) else {
+                return false;
+            };
+            if ceased != exit || !spell_copy_outstanding_v1(state, created, exit) {
+                return false;
+            }
+            (created, *stack_item_id, printing, created + 1)
+        }
+        _ => return false,
+    };
+    from > after
+        && redirector_printing_v1(printing)
+        && last_target_in_v1(state, identity, from..aimed) == Some(target)
+        && !later_spell_outstanding_v1(state, start, exit)
+}
+
+/// An ability target writes no object marker. On a change to an object
+/// the new target must be a live spell of a kind this counter can name.
+/// Read the cast generation or copy origin, never a later battlefield
+/// form. Cast receipts do not select an Adventure/Omen half, so keep
+/// either printed spell form possible. A concealed spell is colorless.
+fn delayed_counter_aim_v1(state: &GameState, name: &str, copy: ObjectId, aimed: usize) -> bool {
+    use crate::card_def::CardType;
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::Targeted {
+        target,
+        target_zone_change_count: generation,
+        ..
+    }) = history.get(aimed)
+    else {
+        return false;
+    };
+    if *target == copy || !stack_incarnation_live_v1(state, (*target, *generation), aimed) {
+        return false;
+    }
+    let Some(card) = state.objects.try_get(*target) else {
+        return false;
+    };
+    let printing = if let Some(origin) = card.spell_copy_origin {
+        origin.parent_card_def
+    } else {
+        let Some((cast, receipt)) = (0..aimed).rev().find_map(|i| match history.get(i) {
+            Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
+                if receipt.spell == *target && receipt.stack_zone_change_count == *generation =>
+            {
+                Some((i, receipt))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        match crate::cast_identity_v1::checked_printing(state, cast, receipt, card.owner) {
+            Ok(Some(printing)) => printing,
+            Ok(None) => return name == "Consign to Memory",
+            Err(()) => return false,
+        }
+    };
+    let Some(definition) = CARD_DEFS.get(usize::from(printing)) else {
+        return false;
+    };
+    match name {
+        // Painter can add color, never remove it. Today's Painter effects
+        // cannot tell us which ones were active when the choice was made.
+        "Consign to Memory" => crate::card_def::mana_colors_mask(definition.colors) == 0,
+        "Spider-Sense" => {
+            let eligible = |types: &[CardType]| {
+                types.contains(&CardType::Instant) || types.contains(&CardType::Sorcery)
+            };
+            eligible(definition.types)
+                || definition
+                    .omen_spell_form()
+                    .is_some_and(|(_, types)| eligible(types))
+        }
+        _ => false,
     }
 }
 
@@ -16396,25 +16508,43 @@ fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(Stac
     {
         return None;
     }
-    // The allocator issues a fresh identity. Even retargeting a copy
-    // cannot write a crime (log_final_targeting_events).
+    // A copy cannot commit a crime or own a cast, another creation,
+    // or an ability publication. Storm's batch also names its copies:
+    // only its trigger field is an ability. Lutri has no such receipt.
     if history
         .of_kinds_v2(&[
             EventKindV1::PublishedCastIdentityV1,
             EventKindV1::SpellCopyCreatedV1,
             EventKindV1::CrimeCommitted,
+            EventKindV1::CopyProducerAbilityPublishedV1,
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::StormTriggerPlacedV1,
+            EventKindV1::StormCopiesCreatedV1,
+            EventKindV1::NivMizzetVisionaryTriggerStackedV1,
+            EventKindV1::AuthorityEntryPublishedV1,
+            EventKindV1::WildwoodTriggerPublishedV1,
+            EventKindV1::CerberusPublishedV1,
+            EventKindV1::GreatwurmPublishedV1,
+            EventKindV1::BanishingPublishedV1,
+            EventKindV1::CopiedTokenSacrificePublishedV1,
         ])
         .any(|(i, row)| match row {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                receipt.stack_item_id == *identity
+            CommittedEvent::StormCopiesCreatedV1 { trigger, .. } => trigger == identity,
+            CommittedEvent::AuthorityEntryPublishedV1 { item, .. }
+            | CommittedEvent::WildwoodTriggerPublishedV1 { item }
+            | CommittedEvent::CerberusPublishedV1 { item, .. }
+            | CommittedEvent::GreatwurmPublishedV1 { item, .. }
+            | CommittedEvent::BanishingPublishedV1 { item } => item.v4.stack_item_id == *identity,
+            CommittedEvent::PublishedCastIdentityV1 { .. }
+            | CommittedEvent::SpellCopyCreatedV1 { .. }
+            | CommittedEvent::CrimeCommitted { .. }
+            | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+            | CommittedEvent::CopyEntryProvenanceV1 { .. }
+            | CommittedEvent::StormTriggerPlacedV1 { .. }
+            | CommittedEvent::NivMizzetVisionaryTriggerStackedV1 { .. }
+            | CommittedEvent::CopiedTokenSacrificePublishedV1 { .. } => {
+                i != created && event_uses_stack_item(row, *identity, false)
             }
-            CommittedEvent::SpellCopyCreatedV1 { stack_item_id, .. } => {
-                i != created && stack_item_id == identity
-            }
-            CommittedEvent::CrimeCommitted {
-                targeting_stack_item,
-                ..
-            } => targeting_stack_item == identity,
             _ => false,
         })
     {
@@ -16449,21 +16579,15 @@ fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(Stac
             start += 1;
         }
     }
-    if (start..first).any(|i| stack_changing_v1(history.get(i))) {
-        // An ability target is a StackItem, so it writes no Targeted row.
-        // Consign to Memory and Spider-Sense can first name an object
-        // when a redirector changes an ability target to a spell. Require
-        // the aim at this copy and the writer's exit after that change.
-        if !matches!(definition.name, "Consign to Memory" | "Spider-Sense")
-            || !history[start..first]
-                .iter()
-                .any(|row| matches!(row, CommittedEvent::Targeted { target, .. } if target == copy))
-            || !(first + 1..at)
-                .find(|&i| stack_changing_v1(history.get(i)))
-                .is_some_and(|exit| uncollected_writer_exit_v1(state, exit))
-        {
-            return None;
-        }
+    // A change from an ability to a spell logs the copy's first object
+    // marker, no crime, then immediately the redirector's departure
+    // (retarget_spell_targets_v1 and finish_resolved_stack_item).
+    if (start..first).any(|i| stack_changing_v1(history.get(i)))
+        && (first + 1 >= at
+            || !redirector_exit_v1(state, created, (*copy, 0), first, first + 1)
+            || !delayed_counter_aim_v1(state, definition.name, *copy, first))
+    {
+        return None;
     }
     Some((*identity, printing))
 }
@@ -16490,60 +16614,71 @@ fn retarget_trigger_above_v1(
     }) else {
         return false;
     };
-    let mut permanent = false;
-    for i in after + 1..at {
-        match history.get(i) {
-            Some(CommittedEvent::Targeted {
+    // A retarget writes one contiguous run of object markers. All are
+    // by the crime's player. Only an opposing permanent can have caused
+    // Ward or Smasher, even when a player target caused the crime.
+    for crime in after + 1..at {
+        let Some(CommittedEvent::CrimeCommitted {
+            player,
+            targeting_stack_item,
+        }) = history.get(crime)
+        else {
+            continue;
+        };
+        if *targeting_stack_item != identity || crime + 1 >= at {
+            continue;
+        }
+        let mut first = crime;
+        let mut opposing = false;
+        while first > after + 1 {
+            let Some(CommittedEvent::Targeted {
                 target,
                 target_zone_change_count,
                 targeting_stack_item,
-                ..
-            }) if *targeting_stack_item == identity => {
-                permanent |= zone_and_zcc_before(state, *target, i)
-                    == Some((Zone::Battlefield, *target_zone_change_count));
+                targeting_controller,
+            }) = history.get(first - 1)
+            else {
+                break;
+            };
+            if *targeting_stack_item != identity {
+                break;
             }
-            Some(CommittedEvent::CrimeCommitted {
-                targeting_stack_item,
-                ..
-            }) if permanent && *targeting_stack_item == identity => {
-                if (i + 1..at)
-                    .find(|&j| stack_changing_v1(history.get(j)))
-                    .is_some_and(|exit| uncollected_writer_exit_v1(state, exit))
-                {
-                    return true;
-                }
-                permanent = false;
+            if targeting_controller != player {
+                opposing = false;
+                break;
             }
-            _ => permanent = false,
+            first -= 1;
+            let host = ObjectLinkV4 {
+                object: *target,
+                zone_change_count: *target_zone_change_count,
+            };
+            // A later transfer can leave control at targeting unknown.
+            // Exclude only a permanent proved to be the player's own.
+            opposing |= zone_and_zcc_before(state, *target, first)
+                == Some((Zone::Battlefield, *target_zone_change_count))
+                && controller_before_history_v1(state, host, first) != Some(*player);
+        }
+        if opposing && redirector_exit_v1(state, after, (spell, generation), first, crime + 1) {
+            return true;
         }
     }
     false
 }
 
-/// Round 36 of PR #1173 (rulings 3548-3554): whether the topmost spell cast
-/// or copied after the row `entered` and still on the stack just before the
-/// row `at`, above every spell in `open` (`open_leaves_unexplained_v1`),
-/// aims at the incarnation `spell` leaves at `at` by its own target rows:
-/// `Some(true)` when they name it, `Some(false)` when its printing is read
-/// and they fail to name it, or the copy evidence fails. Only an unread
-/// physical cast or a missing top spell can leave the aim unknown. With
-/// a cast open, also allow a demonstrated retarget above the top spell
-/// that can itself trigger a counter (`retarget_trigger_above_v1`).
-/// That incarnation is a Prepare copy's by its cast's identity
-/// (`PrepareCopyCeasedV1`), any other's as the history rebuilds it.
-/// Round 37 (rulings 3580-3586): with `open` empty, only a copy created
-/// after `entered` can be that spell. A copy read as the topmost that has
-/// not ceased or left the stack by the row `entry` is `Some(false)`: it was
-/// still above the trigger when the trigger returned its card.
+/// Can the latest open cast or a copy above it explain this departure?
+/// A known single-target spell needs its last aim, other spells can name
+/// several objects. A redirector can trigger a counter but cannot remove
+/// its target itself. With no cast, only a copy created in this window
+/// and gone by its end can explain the departure. Only an unread physical
+/// cast or missing top spell can leave the answer unknown.
 fn top_open_aim_v1(
     state: &GameState,
-    open: &[(ObjectId, usize, bool)],
+    cast_at: Option<usize>,
     entered: usize,
     (at, entry): (usize, usize),
     spell: ObjectId,
 ) -> Option<bool> {
     let history = &state.engine.event_history;
-    let cast_at = open.iter().map(|&(_, cast_at, _)| cast_at).max();
     let floor = cast_at.unwrap_or(entered);
     // A lower permanent cannot resolve through the waiting return, and
     // moving back to the stack is not a removal.
@@ -16571,27 +16706,6 @@ fn top_open_aim_v1(
             })
     } else {
         None
-    };
-    let generation = match history.get(at)? {
-        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .take_while(|(position, _)| *position < at)
-            .filter_map(|(_, event)| match event {
-                CommittedEvent::PublishedCastIdentityV1 { receipt }
-                    if receipt.stack_item_id == *stack_item_id && receipt.spell == spell =>
-                {
-                    Some(receipt.stack_zone_change_count)
-                }
-                _ => None,
-            })
-            .last(),
-        _ => match zone_and_zcc_before(state, spell, at) {
-            Some((Zone::Stack, generation)) => Some(generation),
-            _ => None,
-        },
-    };
-    let Some(generation) = generation else {
-        return copied.map(|_| false);
     };
     let (identity, printing) = match copied {
         Some(created) => {
@@ -16631,36 +16745,67 @@ fn top_open_aim_v1(
             _ => None,
         })
         .collect();
-    let names = |&(target, named): &(ObjectId, u32)| target == spell && named == generation;
-    // Preserve the genuine untargeted-response case without falling
-    // through to a cast underneath the top copy. This is separate evidence
-    // above the response, unavailable to the copy-only removal proof.
-    if rows.is_empty()
-        && !open.is_empty()
-        && !aimed_above_open_v1(state, open, at, spell)
-        && retarget_trigger_above_v1(state, (spell, generation), copied.unwrap_or(floor), at)
-    {
-        return Some(true);
+    let generation = match history.get(at)? {
+        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < at)
+            .filter_map(|(_, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *stack_item_id && receipt.spell == spell =>
+                {
+                    Some(receipt.stack_zone_change_count)
+                }
+                _ => None,
+            })
+            .last(),
+        _ => match zone_and_zcc_before(state, spell, at) {
+            Some((Zone::Stack, generation)) => Some(generation),
+            _ => None,
+        },
+    };
+    // A known cast still has a printing and object aims when a broken
+    // zone chain hides the lower generation. Keep the exact-generation
+    // requirement for a copy. Never defer to a cast underneath it.
+    if generation.is_none() {
+        if copied.is_some() {
+            return Some(false);
+        }
+        printing?;
     }
-    // A Commandeer or a Misdirection only takes or redirects the spell it
-    // aims at (`uncollected_writer_exit_v1`), so its aim explains no
-    // departure.
-    let writer = |printing: u16| {
-        Some(printing) == card_id_by_name("Commandeer")
-            || Some(printing) == card_id_by_name("Misdirection")
+    let names = |&(target, named): &(ObjectId, u32)| {
+        target == spell && generation.is_none_or(|expected| named == expected)
     };
     // Every supported spell that removes just another spell targets it.
     // Ending the turn also disposes of the waiting return or counter.
     // A known printing with no recorded aim cannot defer to a lower cast.
-    match printing {
-        Some(printing) if writer(printing) => Some(false),
+    let direct = match printing {
+        Some(printing) if redirector_printing_v1(printing) => Some(false),
         Some(printing) => Some(match printing_target_count_v1(printing) {
             Some(0) => false,
             Some(1) => rows.last().is_some_and(names),
             _ => rows.iter().any(names),
         }),
         None => rows.iter().any(names).then_some(true),
+    };
+    // A Ward or Smasher trigger can counter the lower spell while
+    // another response waits, even a targeted response (e.g. another
+    // Counterspell above Animate Dead). Require a separate redirect
+    // above that response. No cast underneath a copy is read as its aim.
+    if direct != Some(true) {
+        if let (Some(latest), Some(generation)) = (cast_at, generation) {
+            if !aimed_above_open_v1(state, latest, at, spell)
+                && retarget_trigger_above_v1(
+                    state,
+                    (spell, generation),
+                    copied.unwrap_or(floor),
+                    at,
+                )
+            {
+                return Some(true);
+            }
+        }
     }
+    direct
 }
 
 /// Round 38 of PR #1173 (rulings 3594-3620): whether a spell copy removed
@@ -16684,7 +16829,7 @@ fn copy_removed_v1(
     (at, until): (usize, usize),
     spell: ObjectId,
 ) -> bool {
-    top_open_aim_v1(state, &[], after, (at, until), spell) == Some(true)
+    top_open_aim_v1(state, None, after, (at, until), spell) == Some(true)
 }
 
 /// The live controller of `object` when it can stand for the controller its
