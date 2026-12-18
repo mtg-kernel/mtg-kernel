@@ -477,10 +477,15 @@ fn state_prefix_cache_entries_v1() -> usize {
 const STATE_HEADER_BYTES_V1: usize = STATE_HASH_NAMESPACE_V2.len() + 4;
 /// JSON bytes inside the first checkpoint span; entries sharing fewer
 /// leading bytes cannot share a checkpoint, so they are not compared.
-const STATE_CACHE_KEY_BYTES_V1: usize = 128 * STATE_CHECKPOINT_EVERY_V1 - STATE_HEADER_BYTES_V1;
+const STATE_CACHE_KEY_BYTES_V1: usize = checkpoint_json_bytes_v1(STATE_CHECKPOINT_EVERY_V1);
+
+const fn checkpoint_json_bytes_v1(blocks: usize) -> usize {
+    128 * blocks - STATE_HEADER_BYTES_V1
+}
 
 struct StatePrefixEntryV1 {
     key: u64,
+    /// Only the JSON covered by the last checkpoint, excluding the job header.
     json: Vec<u8>,
     /// `(blocks, six chaining states)`, ascending by `blocks`.
     checkpoints: Vec<(usize, [[u64; 8]; ACTION_HASH_BLOCK_COUNT_V1])>,
@@ -533,54 +538,9 @@ fn state_prefix_cache_key_v1(json: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
-fn common_prefix_len_v1(left: &[u8], right: &[u8]) -> usize {
-    let limit = left.len().min(right.len());
-    let mut index = 0;
-    while index + 64 <= limit && left[index..index + 64] == right[index..index + 64] {
-        index += 64;
-    }
-    while index < limit && left[index] == right[index] {
-        index += 1;
-    }
-    index
-}
-
 fn state_prefix_cache_lookup_v1(json: &[u8], snapshot_prefix: bool) -> Option<StatePrefixResumeV1> {
     let key = state_prefix_cache_key_v1(json)?;
-    let data_blocks = (STATE_HEADER_BYTES_V1 + json.len()) / 128;
-    STATE_PREFIX_CACHE_V1.with(|cell| {
-        let cache = cell.borrow();
-        let mut best: Option<(usize, usize, usize, [[u64; 8]; ACTION_HASH_BLOCK_COUNT_V1])> = None;
-        for (slot_index, entry) in cache.entries.iter().enumerate() {
-            if entry.key != key {
-                continue;
-            }
-            let shared = common_prefix_len_v1(json, &entry.json);
-            // Blocks whose bytes are identical in both messages and hold no
-            // padding in the new one (the entry only records data-only blocks).
-            let usable = ((STATE_HEADER_BYTES_V1 + shared) / 128).min(data_blocks);
-            let deepest = entry
-                .checkpoints
-                .iter()
-                .rposition(|(blocks, _)| *blocks <= usable);
-            if let Some(position) = deepest {
-                let (blocks, states) = entry.checkpoints[position];
-                if best.is_none_or(|(best_blocks, _, _, _)| blocks > best_blocks) {
-                    best = Some((blocks, slot_index, position, states));
-                }
-            }
-        }
-        best.map(
-            |(blocks, slot_index, position, states)| StatePrefixResumeV1 {
-                blocks,
-                states,
-                slot_index,
-                position,
-                copied_prefix: snapshot_prefix
-                    .then(|| cache.entries[slot_index].checkpoints[..=position].to_vec()),
-            },
-        )
-    })
+    STATE_PREFIX_CACHE_V1.with(|cell| cell.borrow().lookup(key, json, snapshot_prefix))
 }
 
 /// `produced` holds the six state jobs' checkpoint lists (one schedule).
@@ -594,34 +554,87 @@ fn state_prefix_cache_insert_v1(
     };
     let capacity = state_prefix_cache_entries_v1();
     STATE_PREFIX_CACHE_V1.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let target_slot = if cache.entries.len() < capacity {
-            let slot = cache.entries.len();
-            cache.entries.push(StatePrefixEntryV1 {
+        cell.borrow_mut()
+            .insert(capacity, key, json, resume, produced);
+    });
+}
+
+impl StatePrefixCacheV1 {
+    fn lookup(&self, key: u64, json: &[u8], snapshot_prefix: bool) -> Option<StatePrefixResumeV1> {
+        let mut best = None;
+        let mut best_bytes = 0;
+        for (slot_index, entry) in self.entries.iter().enumerate() {
+            // Ties keep the first entry. Even a full match cannot improve
+            // on a prefix at least as long as this entry's last checkpoint.
+            if entry.key != key || entry.json.len() <= best_bytes {
+                continue;
+            }
+            // The key only selects candidates. Compare every byte, stopping
+            // at the first unequal or incomplete checkpoint span.
+            let mut start = 0;
+            for (position, &(blocks, _)) in entry.checkpoints.iter().enumerate() {
+                let end = checkpoint_json_bytes_v1(blocks);
+                if end > json.len() || entry.json[start..end] != json[start..end] {
+                    break;
+                }
+                start = end;
+                if end > best_bytes {
+                    best_bytes = end;
+                    best = Some((slot_index, position));
+                }
+            }
+            // After the first checkpoint the next one always takes a full stride.
+            if best.is_some() && json.len() - best_bytes < 128 * STATE_CHECKPOINT_EVERY_V1 {
+                break;
+            }
+        }
+        let (slot_index, position) = best?;
+        let checkpoints = &self.entries[slot_index].checkpoints;
+        let (blocks, states) = checkpoints[position];
+        Some(StatePrefixResumeV1 {
+            blocks,
+            states,
+            slot_index,
+            position,
+            copied_prefix: snapshot_prefix.then(|| checkpoints[..=position].to_vec()),
+        })
+    }
+
+    fn insert(
+        &mut self,
+        capacity: usize,
+        key: u64,
+        json: &[u8],
+        resume: Option<StatePrefixResumeV1>,
+        produced: &[Vec<(usize, [u64; 8])>],
+    ) {
+        let target_slot = if self.entries.len() < capacity {
+            let slot = self.entries.len();
+            self.entries.push(StatePrefixEntryV1 {
                 key: 0,
                 json: Vec::new(),
                 checkpoints: Vec::new(),
             });
             slot
         } else {
-            let slot = cache.next;
-            cache.next = (slot + 1) % capacity;
+            let slot = self.next;
+            self.next = (slot + 1) % capacity;
             slot
         };
         if let Some(hit) = resume {
             if let Some(prefix) = hit.copied_prefix {
-                cache.entries[target_slot].checkpoints = prefix;
+                self.entries[target_slot].checkpoints = prefix;
             } else if hit.slot_index == target_slot {
-                cache.entries[target_slot]
+                self.entries[target_slot]
                     .checkpoints
                     .truncate(hit.position + 1);
             } else {
                 let prefix_len = hit.position + 1;
                 let (left, right) = if hit.slot_index < target_slot {
-                    let (head, tail) = cache.entries.split_at_mut(target_slot);
+                    let (head, tail) = self.entries.split_at_mut(target_slot);
                     (&head[hit.slot_index], &mut tail[0])
                 } else {
-                    let (head, tail) = cache.entries.split_at_mut(hit.slot_index);
+                    let (head, tail) = self.entries.split_at_mut(hit.slot_index);
                     (&tail[0], &mut head[target_slot])
                 };
                 right.checkpoints.clear();
@@ -630,12 +643,10 @@ fn state_prefix_cache_insert_v1(
                     .extend_from_slice(&left.checkpoints[..prefix_len]);
             }
         } else {
-            cache.entries[target_slot].checkpoints.clear();
+            self.entries[target_slot].checkpoints.clear();
         }
-        let entry = &mut cache.entries[target_slot];
+        let entry = &mut self.entries[target_slot];
         entry.key = key;
-        entry.json.clear();
-        entry.json.extend_from_slice(json);
         let first = &produced[0];
         entry.checkpoints.reserve(first.len());
         for (index, (blocks, _)) in first.iter().enumerate() {
@@ -647,7 +658,15 @@ fn state_prefix_cache_insert_v1(
             }
             entry.checkpoints.push((*blocks, states));
         }
-    });
+        // A fully resumed job may add no checkpoints. Include the inherited
+        // prefix, but never copy the tail that cannot be used to resume.
+        let end = entry
+            .checkpoints
+            .last()
+            .map_or(0, |&(blocks, _)| checkpoint_json_bytes_v1(blocks));
+        entry.json.clear();
+        entry.json.extend_from_slice(&json[..end]);
+    }
 }
 
 // --- Whole-message digest memo -------------------------------------------
