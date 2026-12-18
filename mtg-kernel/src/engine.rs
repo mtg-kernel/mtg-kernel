@@ -22032,9 +22032,8 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                         ));
                     }
                 }
-                // Rain of Filth (eternal wave E8a): its lands have
-                // "Sacrifice this land: Add {B}." one index past their
-                // printed abilities.
+                // Rain of Filth grants a separate sacrifice even on a
+                // tapped Stage copy or a land carrying Equipment.
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some(index) =
                     crate::eternal_legacy_e8a_v1::statics::rain_ability_index(state, id)
@@ -36699,7 +36698,7 @@ fn equipped_granted_activated_ability_with_equipment(
     })
 }
 
-fn equipped_granted_activated_ability(
+pub(crate) fn equipped_granted_activated_ability(
     state: &GameState,
     host: ObjectId,
 ) -> Option<card_def::ActivatedAbilityDef> {
@@ -36753,11 +36752,16 @@ fn resolved_pending_activated_ability(
             .ok()
             .flatten();
     }
-    // Chapter I is an immediate mana ability. Its definition is visible
-    // to the session, but a restored announcement cannot put it on the stack.
+    // The session needs the live definitions of immediate mana abilities,
+    // but a restored announcement cannot put them on the stack.
     #[cfg(feature = "eternal-fixtures")]
-    if pending.ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
-        && pending.cauldron_grant.0.is_none()
+    if pending.cauldron_grant.0.is_none()
+        && (pending.ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
+            || crate::eternal_legacy_e8a_v1::statics::is_special_activation(
+                state,
+                pending.source,
+                pending.ability_index,
+            ))
     {
         return None;
     }
@@ -36849,15 +36853,10 @@ pub(crate) fn resolved_activated_ability(
         {
             return Some(granted);
         }
-        if crate::eternal_legacy_e8a_v1::statics::rain_ability_index(state, source)
-            == Some(ability_index)
-        {
-            if let Some(granted) =
-                crate::eternal_legacy_e8a_v1::statics::granted_rain_ability(state, source)
-            {
-                return Some(granted);
-            }
-        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, ability_index) {
+        return crate::eternal_legacy_e8a_v1::statics::granted_rain_ability(state, source);
     }
     let equipment = equipped_granted_activated_ability(state, source);
     let first = equipment_activation_start(state, source, def.activated_abilities.len());
@@ -38996,8 +38995,7 @@ pub(crate) fn step_without_linked_aura_v1(
             // Rain of Filth's granted mana ability never uses the stack; its
             // player keeps priority.
             #[cfg(feature = "eternal-fixtures")]
-            if crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, index) {
-                crate::eternal_legacy_e8a_v1::statics::special_activation(state, p, source)?;
+            if crate::eternal_legacy_e8a_v1::statics::try_rain_activation(state, p, source, index)? {
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }

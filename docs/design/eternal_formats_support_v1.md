@@ -351,8 +351,10 @@ New, each built once in the first wave that needs it:
   generic mana and delves graveyard cards for the rest, plus a graveyard cast permission.
   Teferi, Time Raveler restricts opponents' cast timing and gives sorcery flash; Harbinger
   of the Seas reuses the removal timestamp and land subtype hooks and grants {U}; Back to
-  Basics is an untap-step prohibition; Rain of Filth grants its lands a sacrifice mana
-  ability one index past their printed abilities, performed without the stack. Chandra,
+  Basics is an untap-step prohibition. Rain of Filth lets a player sacrifice a land for
+  {B} without using the stack, even if the land is tapped. The action follows its
+  printed abilities or uses slot 250 when another ability occupies that position,
+  such as a retained Stage copy ability or a Viridian Longbow shot (#1375). Chandra,
   Chill of Compliance adds restricted mana (`ManaSpendRestrictionDef::NoncreatureSpellV1`),
   stun counters and a spell-cast emblem. Once Upon a Time adds
   `AltCostCondition::FirstSpellThisGameV1`. Reconfigure (Lion Sash) is attach and unattach
