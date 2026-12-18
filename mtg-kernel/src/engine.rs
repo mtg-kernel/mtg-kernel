@@ -83,7 +83,7 @@ use x_choices::{staged_x_options_v1, Stage as XStage};
 mod counter_distribution_v1;
 pub(crate) mod manual_payment_v1;
 #[cfg(feature = "eternal-fixtures")]
-mod replaced_mana_v1;
+pub(crate) mod replaced_mana_v1;
 #[path = "spell_costs_v1.rs"]
 #[allow(dead_code)]
 mod spell_costs_v1;
@@ -21411,6 +21411,26 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
                 if !crate::standard_statics_v1::activation_condition_met(state, id, i) {
+                    continue;
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(mana) =
+                    crate::eternal_legacy_e7a_v1::printed_mana_activation(def.name, i)
+                {
+                    use crate::eternal_legacy_e7a_v1::ManaActivation;
+                    // Peacekeeper taxes only nonmana activations. A Guide
+                    // exiles itself from hand and needs one ordinary slot.
+                    let payable = match mana {
+                        ManaActivation::ExertArena => {
+                            replaced_mana_v1::arena_exert_payment(state, player, id).is_some()
+                        }
+                        ManaActivation::ExileGuide(color) => {
+                            state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
+                        }
+                    };
+                    if payable {
+                        out.push((id, 0));
+                    }
                     continue;
                 }
                 if can_pay_activation_components(ability.cost, player, id, state)

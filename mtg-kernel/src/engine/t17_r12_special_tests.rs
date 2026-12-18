@@ -180,6 +180,53 @@ fn arena_of_glory_tap_crossing_leaves_no_exert_mark_or_mana() {
     assert_arena_stops_at_tap(state, arena, arena);
 }
 
+#[test]
+fn arena_of_glory_growth_crossing_keeps_the_exerted_unit_and_stops_before_priority() {
+    for actor in [P0, P1] {
+        let mut state = world();
+        state.active_player = actor;
+        state.priority_player = actor;
+        state.engine.priority_passes[actor.opponent().index()] = true;
+        state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
+        let link = ObjectLinkV4 {
+            object: arena,
+            zone_change_count: state.objects.get(arena).zone_change_count,
+        };
+        state.objects.get_mut(arena).attachments.push(growth);
+        state.objects.get_mut(growth).v4.attached_to = Some(link);
+
+        let ((fit, completed), (crossed, stopped)) = bounded(
+            &state,
+            arena,
+            |state| step_without_linked_aura_v1(state, Action::ActivateAbility(arena, 0)),
+            |event| {
+                matches!(event, CommittedEvent::ManaAdded { player, colors }
+                if *player == actor && colors.as_slice() == [ManaColor::G])
+            },
+        );
+        completed.unwrap();
+        stopped.unwrap();
+        for game in [&fit, &crossed] {
+            let seat = &game.players[actor.index()];
+            assert!(game.objects.get(arena).v4.skip_next_untap);
+            assert_eq!(seat.mana_pool[ManaColor::G.pool_index()], 1);
+            assert_eq!(seat.restricted_mana_pool.0.len(), 1);
+            assert_eq!(seat.restricted_mana_pool.0[0].color, ManaColor::C);
+            assert_eq!(seat.restricted_mana_pool.0[0].source, link);
+        }
+        assert_eq!(fit.engine.priority_passes, [false, false]);
+        assert_eq!(crossed.engine.priority_passes, state.engine.priority_passes);
+    }
+}
+
 // ---- 2. Turning a permanent face up (6a72399ce) -------------------------------------
 
 #[test]
