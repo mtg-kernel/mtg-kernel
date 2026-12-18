@@ -100,6 +100,58 @@ pub struct HumanGameConfig {
     pub caps: GameCaps,
 }
 
+/// Private `game_started` payload. Earlier journals used copy-level knowledge.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanGameStart {
+    pub episode: u64,
+    pub human_seat: PlayerSeatV1,
+    pub environment_seed: u64,
+    pub action_seed: u64,
+    policy: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hand_knowledge_by_name_v2: bool,
+}
+
+impl HumanGameStart {
+    fn human(&self) -> PlayerId {
+        match self.human_seat {
+            PlayerSeatV1::P0 => PlayerId::P0,
+            PlayerSeatV1::P1 => PlayerId::P1,
+        }
+    }
+
+    /// Recreate the deal before applying the journal's opening choices.
+    pub fn opening(&self, decks: [&Deck; 2], caps: GameCaps) -> Result<HumanOpeningV1, String> {
+        if self.policy != "Uniform stand-in" {
+            return Err("Unknown Cube stand-in policy.".into());
+        }
+        HumanOpeningV1::cube_limited_with_hand_knowledge(
+            self.episode,
+            self.environment_seed,
+            caps,
+            decks.map(Deck::card_ids),
+            self.human(),
+            self.hand_knowledge_by_name_v2,
+        )
+    }
+}
+
+fn decision_view(
+    episode: u64,
+    prompt_seq: u64,
+    card_text: &LocalCardText,
+    mut visible: crate::human_bo3_v1::HumanDecisionV1,
+) -> serde_json::Value {
+    visible.prompt_seq = prompt_seq;
+    json!({
+        "episode": episode,
+        "prompt_seq": prompt_seq,
+        "card_text": card_text.render_decision(&visible.state),
+        "decision": visible,
+    })
+}
+
 pub fn serve_uniform_human_game(
     config: HumanGameConfig,
     decks: [&Deck; 2],
@@ -108,28 +160,16 @@ pub fn serve_uniform_human_game(
     input: impl BufRead,
     output: impl Write,
 ) -> Result<HumanGameResult, String> {
-    let human = match config.human_seat {
-        PlayerSeatV1::P0 => PlayerId::P0,
-        PlayerSeatV1::P1 => PlayerId::P1,
+    let start = HumanGameStart {
+        episode: config.episode,
+        human_seat: config.human_seat,
+        environment_seed: config.environment_seed,
+        action_seed: config.action_seed,
+        policy: "Uniform stand-in".into(),
+        hand_knowledge_by_name_v2: true,
     };
-    let mut opening = HumanOpeningV1::new_cube_limited(
-        config.episode,
-        config.environment_seed,
-        config.caps,
-        decks.map(Deck::card_ids),
-        human,
-    )?;
-    journal(
-        private,
-        "game_started",
-        json!({
-            "episode": config.episode,
-            "human_seat": config.human_seat,
-            "environment_seed": config.environment_seed,
-            "action_seed": config.action_seed,
-            "policy": "Uniform stand-in",
-        }),
-    )?;
+    let mut opening = start.opening(decks, config.caps)?;
+    journal(private, "game_started", json!(start))?;
 
     let mut transport = DraftTransport {
         schema: PLAY_SCHEMA,
@@ -138,7 +178,7 @@ pub fn serve_uniform_human_game(
         line: Vec::new(),
     };
     let conceded = HumanGameResult::Win {
-        winner: human.opponent().into(),
+        winner: start.human().opponent().into(),
     };
     let mut prompt_seq = 0u64;
     while opening.view().phase != HumanOpeningPhaseV1::Ready {
@@ -257,19 +297,13 @@ pub fn serve_uniform_human_game(
                         .map_err(|_| "The stand-in action could not be applied.")?;
                 } else {
                     prompt_seq += 1;
-                    let mut visible = projector
+                    let visible = projector
                         .project_current(&game, decision)
                         .map_err(|error| error.to_string())?;
                     let projector_prompt = visible.prompt_seq;
-                    visible.prompt_seq = prompt_seq;
                     transport.send(
                         "decision",
-                        json!({
-                            "episode": config.episode,
-                            "prompt_seq": prompt_seq,
-                            "card_text": card_text.render_decision(&visible.state),
-                            "decision": visible,
-                        }),
+                        decision_view(config.episode, prompt_seq, card_text, visible),
                     )?;
                     loop {
                         match bound_command(&mut transport, config.episode, prompt_seq)? {
