@@ -215,8 +215,9 @@ fn streamed_extensions_preserve_errors_before_common_observation_errors() {
     let v4 = FlatScoringDecisionViewV4::new(common, &v4_extensions);
     let expected = canonical_extensions_v3(v3).unwrap_err();
     assert_eq!(expected, NativeFlatTensorErrorV2::CardTokenRange);
+    let mut partial = br#"{"acting_player":"self","extensions":"#.to_vec();
     assert_eq!(
-        streaming_v3::write_extensions_v3(v3, &mut Vec::new()),
+        streaming_v3::write_extensions_v3(v3, &mut partial),
         Err(expected)
     );
     assert_eq!(
@@ -232,22 +233,80 @@ fn streamed_extensions_preserve_errors_before_common_observation_errors() {
         Err(NativeFlatTensorErrorV2::ObjectOrder),
         "the malformed common observation must have a distinct error"
     );
-    let mut output = Vec::new();
-    let mut base = b"unwritten".to_vec();
+    let mut output = b"previous observation".to_vec();
     assert_eq!(
-        write_canonical_observation_with_streamed_extensions_reusing_v2(
+        write_canonical_observation_with_streamed_extensions_v2(
             common,
             &projection,
             |out| streaming_v3::write_extensions_v3(v3, out),
             &mut output,
-            &mut base,
         ),
         Err(expected)
     );
     assert_eq!(
-        base, b"unwritten",
+        output, partial,
         "extension errors must precede common writes"
     );
+}
+
+#[test]
+fn extended_observation_discards_a_failed_body_and_reuses_the_buffer() {
+    use crate::flat_policy_v4::{
+        FlatLondonPregameV7, FlatScoringDecisionViewV4, FlatScoringExtensionsV4,
+    };
+
+    let projection = build_object_projection_v2(&[]).unwrap();
+    let invalid = FlatGlobalsV2 {
+        priority_player: FlatRelativePlayerV1::None,
+        ..FlatGlobalsV2::default()
+    };
+    let malformed = view(&invalid, &[], &[], &[]);
+    let mut output = Vec::new();
+    assert_eq!(
+        write_canonical_observation_v2(malformed, &projection, &mut output),
+        Err(NativeFlatTensorErrorV2::ObjectShape)
+    );
+    assert!(output.ends_with(br#""priority_player":"#));
+    assert_eq!(
+        write_canonical_observation_with_extensions_v2(
+            malformed,
+            &projection,
+            &serde_json::json!({}),
+            &mut output,
+        ),
+        Err(NativeFlatTensorErrorV2::ObjectShape)
+    );
+    assert_eq!(output, br#"{"acting_player":"self","extensions":{}"#);
+
+    let globals = FlatGlobalsV2::default();
+    let common = view(&globals, &[], &[], &[]);
+    let london = FlatLondonPregameV7 {
+        bottom: true,
+        mulligans_taken: [1, 0],
+        kept: [true, true],
+        announced_mulligan: [false, false],
+    };
+    let extensions = FlatScoringExtensionsV4 {
+        london_pregame: Some(london),
+        ..FlatScoringExtensionsV4::default()
+    };
+    let v4 = FlatScoringDecisionViewV4::new(common, &extensions);
+    let mut expected = canonical_observation_v2(common, &projection).unwrap();
+    expected["extensions"] = canonical_extensions_v4(v4).unwrap();
+    expected["extensions"]["london_pregame"] = serde_json::json!({
+        "phase": "bottom",
+        "mulligans_taken": [1, 0],
+        "kept": [true, true],
+        "announced_mulligan": [false, false],
+    });
+    write_canonical_observation_with_streamed_extensions_v2(
+        common,
+        &projection,
+        |out| write_extensions_london_v7(v4, london, out),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, serde_json::to_vec(&expected).unwrap());
 }
 
 #[test]
