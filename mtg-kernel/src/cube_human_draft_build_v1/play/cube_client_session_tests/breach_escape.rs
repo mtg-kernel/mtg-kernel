@@ -1,14 +1,17 @@
 use super::*;
 use crate::engine::{self, Action as Answer, CostKind, Decision};
-use crate::policy_observation_v6::PendingCastObjectCostV6;
+use crate::policy_observation_v6::{tests::ready_state_for, PendingCastObjectCostV6};
 use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{self, card_ref};
 use crate::state::CastMethodV4;
 
 const FUEL: [&str; 4] = ["Island", "Swamp", "Forest", "Mountain"];
 
-fn graveyard(actor: PlayerId, name: &str) -> (GameState, ObjectId, [ObjectId; 4]) {
-    let mut state = ready_state_for(actor);
+fn graveyard(
+    mut state: GameState,
+    actor: PlayerId,
+    name: &str,
+) -> (GameState, ObjectId, [ObjectId; 4]) {
     put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
     let spell = put(&mut state, actor, name, Zone::Graveyard);
     let fuel = FUEL.map(|land| put(&mut state, actor, land, Zone::Graveyard));
@@ -129,7 +132,7 @@ fn reload(state: &GameState) -> GameState {
 #[test]
 fn breach_uses_the_only_payable_omen_form() {
     let actor = PlayerId::P0;
-    let (mut state, spell, fuel) = graveyard(actor, "Sagu Wildling");
+    let (mut state, spell, fuel) = graveyard(ready_state_for(actor), actor, "Sagu Wildling");
     rl::enable_public_shroud_v1(&mut state);
     put(&mut state, actor, "Forest", Zone::Library);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
@@ -168,7 +171,7 @@ fn refuses(state: &GameState, message: &str) {
 #[test]
 fn breach_refuses_two_groups_from_the_order_choice_through_restore() {
     let actor = PlayerId::P0;
-    let (mut state, spell, fuel) = graveyard(actor, "Abhorrent Oculus");
+    let (mut state, spell, fuel) = graveyard(ready_state_for(actor), actor, "Abhorrent Oculus");
     for _ in 0..6 {
         put(&mut state, actor, "Island", Zone::Graveyard);
     }
@@ -260,7 +263,7 @@ fn titans_keep_fixed_escape_bytes_with_and_without_breach() {
 fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
     for actor in SEATS {
         for name in ["Lotus Petal", "Lightning Bolt"] {
-            let (mut state, spell, fuel) = graveyard(actor, name);
+            let (mut state, spell, fuel) = graveyard(cube_client_state_for(actor), actor, name);
             let target = actor.opponent();
             let life = state.players[target.index()].life;
             if name == "Lightning Bolt" {
@@ -277,13 +280,13 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     actor,
                     Some(&fixed_cost(game.game_state(), spell, 3, &[])),
                 );
-                choose(&mut game, actor, "Target your opponent");
+                choose(&mut game, actor, "Target opponent with Lightning Bolt");
             }
             for (i, land) in FUEL[..3].iter().enumerate() {
                 let cost = fixed_cost(game.game_state(), spell, 3, &fuel[..i]);
                 let before = check(&game, actor, Some(&cost));
-                let label = format!("Exile from your graveyard {land}");
-                let suffix = format!("({} choices remaining)", cost.remaining_count);
+                let label = format!("Exile {land} [");
+                let suffix = format!("({} left to pick)", cost.remaining_count);
                 assert!(before.prompt["actions"]
                     .as_array()
                     .unwrap()
@@ -291,7 +294,7 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     .any(|a| {
                         let text = a["label"].as_str().unwrap();
                         text.starts_with(&label)
-                            && text.contains(&format!("to pay for {name}"))
+                            && text.contains(&format!("] from your graveyard for {name} ["))
                             && text.ends_with(&suffix)
                     }));
                 let snapshot = game.snapshot_v1();
