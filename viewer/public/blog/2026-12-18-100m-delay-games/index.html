@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Kernel Weekly #5</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Article and interactive chart share one reading column. */
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --ink: #12151b;
+  --ink-2: #4a505c;
+  --ink-3: #7a808c;
+  --rule: #dde1e8;
+  --grid: #e9ecf1;
+  --accent: #2a78d6;
+  --accent-soft: rgba(42, 120, 214, 0.13);
+  --mark: #d9532f;
+  --ok: #1f8a5b;
+  --f-display: "Sora", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea; --accent-soft: rgba(75, 147, 234, 0.16);
+  --mark: #f07a4a; --ok: #38b87c; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea; --accent-soft: rgba(75, 147, 234, 0.16);
+  --mark: #f07a4a; --ok: #38b87c; color-scheme: dark }
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 16px; line-height: 1.6; }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 28px; }
+.nav { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; }
+.nav a, .prose a { color: var(--accent); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); display: flex; gap: 12px; flex-wrap: wrap; }
+h1 { font-family: var(--f-display); font-weight: 700; font-size: clamp(30px, 6vw, 46px); line-height: 1.08; margin: 6px 0 0; text-wrap: balance; letter-spacing: -.01em; }
+h1 em { font-style: normal; color: var(--accent); }
+.dek { font-size: 18px; color: var(--ink-2); margin: 12px 0 0; max-width: 60ch; }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; padding: 20px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.chart-head > div:first-child { flex: 1 1 380px; }
+.chart-title { font-family: var(--f-display); font-weight: 500; font-size: 15px; margin: 0; }
+.chart-sub { font-size: 13px; color: var(--ink-3); margin: 2px 0 0; }
+.big { text-align: right; }
+.big .n { font-family: var(--f-display); font-weight: 700; font-size: 40px; line-height: 1; color: var(--accent); font-variant-numeric: tabular-nums; }
+.big .l { font-size: 12px; color: var(--ink-3); }
+.svgbox { position: relative; margin-top: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: var(--f-mono); font-size: 11px; fill: var(--ink-3); }
+svg .lab { fill: var(--ink-2); font-size: 11.5px; }
+svg .val-hi { fill: var(--accent); font-size: 11.5px; font-weight: 500; }
+svg .mark-lab { fill: var(--mark); font-size: 11px; font-weight: 500; }
+svg .ok-lab { fill: var(--ok); font-size: 11px; font-weight: 500; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 16px; height: 3px; border-radius: 2px; background: var(--accent); }
+.sw.mark { width: 10px; height: 10px; border-radius: 50%; background: var(--mark); }
+.sw.ok { width: 16px; height: 0; border-top: 2px dashed var(--ok); border-radius: 0; background: transparent; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-family: var(--f-mono); font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; width: max-content; max-width: 100%; transform: translateY(calc(-100% - 10px)); }
+.controls { display: flex; justify-content: flex-end; margin-top: 8px; }
+button { font: 500 13px var(--f-body); color: var(--accent); background: transparent; border: 1px solid var(--rule); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.intro { background: var(--card); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 10px; padding: 14px 18px; font-size: 15px; color: var(--ink-2); max-width: 64ch; }
+.intro p { margin: 0; }
+.intro b { color: var(--ink); }
+.prose { display: grid; gap: 14px; max-width: 64ch; }
+.prose p { margin: 0; }
+.prose h2 { font-family: var(--f-display); font-size: 20px; margin: 8px 0 0; }
+.foot { font-size: 13px; color: var(--ink-3); border-top: 1px solid var(--rule); padding-top: 16px; display: grid; gap: 8px; }
+.foot p { margin: 0; }
+.foot h3 { font-family: var(--f-display); font-size: 14px; font-weight: 500; color: var(--ink-2); margin: 14px 0 4px; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+.foot, .foot details { min-width: 0; }
+.tbl { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-family: var(--f-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink-3); font-weight: 500; }
+@media (max-width: 560px) { svg text, svg .lab, svg .val-hi, svg .mark-lab, svg .ok-lab { font-size: 12.5px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+<meta name="description" content="Live one-step delayed Pauper training crossed 107 million games and survived a real stall with zero lost data, Vintage Cube gained full playable pods and a 5.69x parser speedup, and entity-graph and paired PPO tooling merged.">
+<link rel="canonical" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-18-100m-delay-games/">
+<link rel="alternate" type="application/atom+xml" title="MTG Kernel Weekly" href="../feed.xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MTG Kernel">
+<meta property="og:title" content="100 million delayed games, playable Cube pods, and entity graphs">
+<meta property="og:description" content="Live one-step delayed Pauper training crossed 107 million games and survived a real stall with zero lost data, Vintage Cube gained full playable pods and a 5.69x parser speedup, and entity-graph and paired PPO tooling merged.">
+<meta property="og:url" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-18-100m-delay-games/">
+<meta property="og:image" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-18-100m-delay-games/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+
+<div class="wrap">
+  <nav class="nav" aria-label="Site"><a href="../">All weekly posts</a><a href="../../studio/">Watch the bot play (replay viewer)</a><a href="https://github.com/mtg-kernel/mtg-kernel">Code on GitHub</a></nav>
+  <header>
+    <div class="eyebrow"><span>MTG Kernel weekly</span><span>#5</span><span>Dec 18, 2026</span></div>
+    <h1>100 million delayed games, <em>playable Cube pods</em>, and entity graphs</h1>
+    <p class="dek">Live one-step delayed training in Pauper crossed 107 million games and recovered cleanly from a real stall. Meanwhile, Vintage Cube gained full playable pods and exhaustive action labels, and entity-graph and paired PPO tooling merged to main.</p>
+  </header>
+
+  <aside class="intro"><p><b>New here?</b> MTG Kernel is an open-source project teaching a computer to play Magic: The Gathering from scratch. It has never watched a human play. The bot learns by playing itself and earlier bots. Its only reward comes from winning. Each week we share one chart about what it learned.</p></aside>
+
+  <section class="card" aria-labelledby="c1t">
+    <div class="chart-head">
+      <div>
+        <p class="chart-title" id="c1t">Live one-step delay Pauper training (Dec 8 to Dec 18, 2026)</p>
+        <p class="chart-sub">Cumulative training games (120 per update) on one dedicated node from Dec 8 launch through 892,384 indexed updates. Orange markers show the Dec 16 stall and verified zero-loss resume at update 743,792.</p>
+      </div>
+      <div class="big"><div class="n" id="bigN">107.1M</div><div class="l" id="bigL">games across 892,384 updates (~500k/h)</div></div>
+    </div>
+    <div class="svgbox" id="box1">
+      <svg id="c1" viewBox="0 0 720 300" role="img" aria-label="Line chart of cumulative Pauper training games on one dedicated node from December 8 to December 18, 2026. The run grew from 0 to 107.09 million games across 892,384 updates, paused for 6.8 hours during a disk-guard stall at 89.26 million games on December 16 with zero lost data, crossed 100 million games on December 17, and completed six automatic continuations."></svg>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <div class="legend">
+      <span><i class="sw"></i>Cumulative games (verified checks)</span>
+      <span><i class="sw mark"></i>Dec 16 stall &amp; clean resume (743,792)</span>
+      <span><i class="sw ok"></i>100M-game milestone</span>
+    </div>
+    <div class="controls"><button id="replay" type="button">Replay the 10-day run</button></div>
+  </section>
+
+  <article class="prose">
+    <h2>One-step delay crosses 100 million live Pauper games</h2>
+    <p>Live one-step delayed Pauper training crossed 107.1 million games by December 18 (892,384 updates since December 8; 73.7 million games and 613,840 updates since December 11), holding near 500,000 games per hour.</p>
+    <p>On December 16, a six-hour disk recount took 2,030 seconds and tripped the driver's 1,800-second wait at update 743,792. It exited cleanly with zero lost data, resumed 6.8 hours later after independent checks, and has since passed six automatic continuations.</p>
+    <p>Last week's pending items moved partway. Stage 2 accepted its blinded Part A interim decision on December 13, then hit a storage-ledger hold on December 17 at sequence 396,928 (results pending). Pooled collection (draft PR #1112) and the resident GPU learner (draft PR #1126) advanced in private checks, integration pending. Spellbench has no new Pauper snapshot after November 26, leaving Basilisk 3 #1 at 1,619.5 Elo.</p>
+
+    <h2>Playable Vintage Cube pods and a 5.7x parser speedup</h2>
+    <p>You can now draft and play an eight-seat Vintage Cube pod in a local browser tab (#1220): three 15-card packs, a 40-card deck, and three Swiss rounds against seven stand-in bots. Follow-up PRs kept games going through planeswalkers, extra turns, shroud, Underworld Breach escapes, and phasing (#1330, #1341, #1351, #1360), tracked revealed opponent hands by name (#1354), and replaced missing action labels (formerly stopping 335 of 540 cards) with an exhaustive labeler (#1222, #1344).</p>
+    <p>Fixing quadratic re-validation in the Cube JSON pod parser cut its 16,839-case check from 3,328.77 s to 585.10 s, a 5.69x byte-identical speedup (#1228). Real Cube play training remains pending final store and restore checks.</p>
+
+    <h2>Entity graphs, paired PPO, and 96 merged PRs</h2>
+    <p>Across 96 PRs merged to main since post #4, we landed a direct entity-graph encoder and native CPU trainer (#1249, #1256, #1264) plus paired PPO tooling (#1283, #1320) that passed eight private baseline checks across 640 ordered pairs with zero differences (study pending). Native controls added step-by-step trigger ordering (shrinking seven triggers from 5,040 rows to 28 choices, #1254), per-seat full priority (#1255), and manual mana choice (#1261), alongside rules fixes and three unmeasured CPU trims (#1358, #1359, #1362).</p>
+
+    <h2>Next week</h2>
+    <p>Next we expect a recovery decision on the Stage 2 hold, continued Pauper training, and Cube readiness checks toward real play.</p>
+    <p>Follow the <a href="../feed.xml">RSS feed</a>, read the <a href="https://github.com/mtg-kernel/mtg-kernel">code on GitHub</a>, or <a href="../../">watch Basilisk 3 play live</a>.</p>
+  </article>
+
+  <footer class="foot">
+    <details>
+      <summary>Show the numbers</summary>
+      <h3>Live one-step delay Pauper checkpoints (Dec 8 to Dec 18, 2026)</h3>
+      <p>120 games per update on one dedicated node, continuing from the prior chain's update 200,944 with a fresh counter starting at 0 on Dec 8 at 20:12:40 UTC. Durable commits reached 892,432 by Dec 18 at 07:01 UTC (892,384 indexed at 07:00 UTC), with 39.1 estimated days of disk headroom remaining. Six automatic continuations ran after the Dec 16 resume (at updates 765,744; 788,128; 810,608; 832,992; 855,136; and 876,848).</p>
+      <div class="tbl"><table id="tbl-checks"><thead><tr><th scope="col">UTC checkpoint</th><th scope="col">Updates</th><th scope="col">Games (M)</th><th scope="col">Window rate</th><th scope="col">Note</th></tr></thead><tbody></tbody></table></div>
+
+      <h3>Key engineering metrics (Dec 11 to Dec 18, 2026)</h3>
+      <div class="tbl"><table><thead><tr><th scope="col">Area</th><th scope="col">Metric</th><th scope="col">Status</th></tr></thead><tbody>
+        <tr><td>Cube JSON pod parser (#1228)</td><td>3,328.77 s to 585.10 s (5.69x, 16,839 cases, 703,319 bytes)</td><td>Merged</td></tr>
+        <tr><td>Cube action labels (#1222, #1344)</td><td>335 of 540 cards previously lacked at least one label</td><td>Merged</td></tr>
+        <tr><td>Step-by-step trigger order (#1254)</td><td>7 triggers: 5,040 menu rows reduced to 28 choices (7 steps)</td><td>Merged</td></tr>
+        <tr><td>Paired PPO baseline checks (#1283)</td><td>8 private comparisons, 640 ordered pairs, 0 diffs (study pending)</td><td>Merged</td></tr>
+        <tr><td>Main branch activity</td><td>96 PRs merged to main after post #4 (103 in Dec 11 to Dec 18)</td><td>Merged</td></tr>
+      </tbody></table></div>
+    </details>
+    <p>Stage 2 results (on storage-ledger hold since Dec 17), resident GPU learner and pooled collector integration (draft PRs #1126, #1112), paired PPO study runs, and real Vintage Cube play training remain pending; no new Spellbench Pauper snapshot was published after Nov 26.</p>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var points = [
+    { d: 0.00, ts: "Dec 8 20:12Z",  u: 0,      g: 0.00,   rate: null,     note: "Launch (from update 200,944)", kind: "normal" },
+    { d: 0.42, ts: "Dec 9 06:10Z",  u: 44000,  g: 5.28,   rate: "535k/h", note: "10 h check", kind: "normal" },
+    { d: 1.00, ts: "Dec 9 20:12Z",  u: 106008, g: 12.72,  rate: "530k/h", note: "First 24 h check (4,417/h avg)", kind: "normal" },
+    { d: 1.75, ts: "Dec 10 14:11Z", u: 184928, g: 22.19,  rate: "528k/h", note: "6 h check", kind: "normal" },
+    { d: 2.42, ts: "Dec 11 06:11Z", u: 252624, g: 30.31,  rate: "540k/h", note: "Peak 6 h window", kind: "normal" },
+    { d: 2.67, ts: "Dec 11 12:13Z", u: 278544, g: 33.43,  rate: "525k/h", note: "Post #4 cutoff day", kind: "normal" },
+    { d: 3.42, ts: "Dec 12 06:18Z", u: 354480, g: 42.54,  rate: "517k/h", note: "6 h check", kind: "normal" },
+    { d: 3.92, ts: "Dec 12 18:12Z", u: 403488, g: 48.42,  rate: "515k/h", note: "6 h check", kind: "normal" },
+    { d: 4.42, ts: "Dec 13 06:12Z", u: 452208, g: 54.26,  rate: "514k/h", note: "6 h check", kind: "normal" },
+    { d: 4.95, ts: "Dec 13 19:06Z", u: 504048, g: 60.49,  rate: "515k/h", note: "6 h check", kind: "normal" },
+    { d: 5.42, ts: "Dec 14 06:14Z", u: 548112, g: 65.77,  rate: "518k/h", note: "6 h check", kind: "normal" },
+    { d: 5.92, ts: "Dec 14 18:15Z", u: 595680, g: 71.48,  rate: "509k/h", note: "6 h check", kind: "normal" },
+    { d: 6.42, ts: "Dec 15 06:13Z", u: 642288, g: 77.07,  rate: "509k/h", note: "6 h check", kind: "normal" },
+    { d: 6.92, ts: "Dec 15 18:13Z", u: 688512, g: 82.62,  rate: "503k/h", note: "6 h check", kind: "normal" },
+    { d: 7.42, ts: "Dec 16 06:14Z", u: 734688, g: 88.16,  rate: "510k/h", note: "Last check before stall", kind: "normal" },
+    { d: 7.51, ts: "Dec 16 08:23Z", u: 743792, g: 89.26,  rate: "515k/h", note: "Stall: recount 2,030 s > 1,800 s wait (0 lost)", kind: "stall" },
+    { d: 7.79, ts: "Dec 16 15:11Z", u: 743792, g: 89.26,  rate: null,     note: "Reviewed resume (6.8 h pause, verified)", kind: "resume" },
+    { d: 7.92, ts: "Dec 16 18:13Z", u: 756544, g: 90.79,  rate: "513k/h", note: "Post-resume check", kind: "normal" },
+    { d: 8.17, ts: "Dec 17 00:14Z", u: 779024, g: 93.48,  rate: "496k/h", note: "Auto-continuation #1 (765,744)", kind: "normal" },
+    { d: 8.42, ts: "Dec 17 06:17Z", u: 801696, g: 96.20,  rate: "497k/h", note: "Auto-continuation #2 (788,128)", kind: "normal" },
+    { d: 8.67, ts: "Dec 17 12:13Z", u: 823792, g: 98.86,  rate: "509k/h", note: "Auto-continuation #3 (810,608)", kind: "normal" },
+    { d: 8.92, ts: "Dec 17 18:16Z", u: 846032, g: 101.52, rate: "505k/h", note: "Crossed 100M; auto-continuation #4", kind: "milestone" },
+    { d: 9.19, ts: "Dec 18 00:46Z", u: 869952, g: 104.39, rate: "499k/h", note: "Auto-continuation #5 (855,136)", kind: "normal" },
+    { d: 9.45, ts: "Dec 18 07:00Z", u: 892384, g: 107.09, rate: "497k/h", note: "Latest check; auto-continuation #6", kind: "end" }
+  ];
+
+  var NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+
+  var svg = document.getElementById("c1");
+  var narrow = svg.parentNode.clientWidth < 520;
+  var W = narrow ? 420 : 720, H = narrow ? 290 : 300;
+  var L = narrow ? 46 : 56, R = narrow ? 20 : 28, T = 26, B = 42;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+  var xMin = 0, xMax = 9.75;
+  var yMin = 0, yMax = 115;
+  function X(d) { return L + (d - xMin) / (xMax - xMin) * (W - L - R); }
+  function Y(g) { return H - B - (g - yMin) / (yMax - yMin) * (H - T - B); }
+
+  // Horizontal grid lines
+  [0, 25, 50, 75, 100].forEach(function (v) {
+    var is100 = v === 100;
+    el("line", {
+      x1: L, x2: W - R, y1: Y(v), y2: Y(v),
+      stroke: is100 ? "var(--ok)" : "var(--grid)",
+      "stroke-width": is100 ? 1.5 : 1,
+      "stroke-dasharray": is100 ? "5 4" : "",
+      "stroke-opacity": is100 ? 0.85 : 1
+    }, svg);
+    el("text", { x: L - 8, y: Y(v) + 4, "text-anchor": "end", class: is100 ? "ok-lab" : "" }, svg).textContent = v + "M";
+  });
+  el("text", { x: L + 6, y: Y(100) - 6, "text-anchor": "start", class: "ok-lab" }, svg).textContent = "100M games";
+
+  // X-axis day ticks (UTC noon/start labels relative to Dec 8 20:12Z)
+  var dayTicks = [
+    { d: 0.16, lab: "Dec 9" },
+    { d: 2.16, lab: "Dec 11" },
+    { d: 4.16, lab: "Dec 13" },
+    { d: 6.16, lab: "Dec 15" },
+    { d: 8.16, lab: "Dec 17" }
+  ];
+  dayTicks.forEach(function (t) {
+    el("line", { x1: X(t.d), x2: X(t.d), y1: T, y2: H - B, stroke: "var(--grid)", "stroke-width": 1, "stroke-opacity": 0.65 }, svg);
+    el("text", { x: X(t.d), y: H - B + 18, "text-anchor": "middle" }, svg).textContent = t.lab;
+  });
+  el("text", { x: (L + W - R) / 2, y: H - 4, "text-anchor": "middle", class: "lab" }, svg).textContent = narrow ? "live production timeline (UTC)" : "live one-step delay production timeline (UTC, 120 games/update)";
+
+  // Stall pause band
+  var stallX1 = X(7.51), stallX2 = X(7.79);
+  el("rect", {
+    x: stallX1, y: T, width: Math.max(3, stallX2 - stallX1), height: H - T - B,
+    fill: "var(--mark)", "fill-opacity": 0.14
+  }, svg);
+
+  // Build area & line paths
+  var areaPath = el("path", { fill: "var(--accent-soft)", stroke: "none" }, svg);
+  var linePath = el("path", { fill: "none", stroke: "var(--accent)", "stroke-width": 2.6, "stroke-linecap": "round", "stroke-linejoin": "round" }, svg);
+
+  var dotGroup = el("g", {}, svg);
+  var dots = points.map(function (p) {
+    var isMark = p.kind === "stall" || p.kind === "resume";
+    var isEnd = p.kind === "end";
+    var r = isEnd ? 5 : (isMark ? 4.2 : 2.8);
+    var fill = isMark ? "var(--mark)" : "var(--accent)";
+    var c = el("circle", { cx: X(p.d), cy: Y(p.g), r: r, fill: fill, stroke: "var(--card)", "stroke-width": isEnd || isMark ? 1.5 : 0.8 }, dotGroup);
+    return { p: p, c: c };
+  });
+
+  // Annotations (placed cleanly in open space below the curve)
+  var annoGroup = el("g", {}, svg);
+  var stallMidX = (X(7.51) + X(7.79)) / 2;
+  var stallNoteX = W - R - 6;
+  var stallNoteY = Y(46);
+  el("line", { x1: stallMidX, y1: Y(89.26) + 7, x2: stallMidX, y2: stallNoteY - 14, stroke: "var(--mark)", "stroke-width": 1.2, "stroke-dasharray": "3 3" }, annoGroup);
+  el("text", { x: stallNoteX, y: stallNoteY, "text-anchor": "end", class: "mark-lab" }, annoGroup).textContent = narrow ? "Dec 16 stall (6.8 h)" : "Dec 16 stall (6.8 h), 0 lost";
+  el("text", { x: stallNoteX, y: stallNoteY + 14, "text-anchor": "end", class: "mark-lab" }, annoGroup).textContent = narrow ? "743,792 + 6 auto-resumes" : "resumed at 743,792 + 6 auto-resumes";
+
+  var endPt = points[points.length - 1];
+  el("text", { x: X(endPt.d) - 10, y: Y(endPt.g) - 10, "text-anchor": "end", class: "val-hi" }, annoGroup).textContent = "107.1M (892k updates)";
+
+  function drawUpTo(count) {
+    var slice = points.slice(0, count);
+    var dLine = slice.map(function (p, i) { return (i === 0 ? "M" : "L") + X(p.d).toFixed(1) + " " + Y(p.g).toFixed(1); }).join(" ");
+    var last = slice[slice.length - 1];
+    var dArea = dLine + " L" + X(last.d).toFixed(1) + " " + Y(0).toFixed(1) + " L" + X(slice[0].d).toFixed(1) + " " + Y(0).toFixed(1) + " Z";
+    linePath.setAttribute("d", dLine);
+    areaPath.setAttribute("d", dArea);
+    dots.forEach(function (item, idx) {
+      item.c.style.opacity = idx < count ? 1 : 0;
+    });
+    annoGroup.style.opacity = count >= points.length ? 1 : 0;
+  }
+  drawUpTo(points.length);
+
+  // Hover indicator and tooltip
+  var hoverRing = el("circle", { cx: 0, cy: 0, r: 6.5, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5, visibility: "hidden" }, svg);
+  var tip = document.getElementById("tip"), box = document.getElementById("box1");
+  function show(evt) {
+    var rect = svg.getBoundingClientRect();
+    var sx = (evt.clientX - rect.left) * W / rect.width;
+    var best = null, bd = 1e9;
+    points.forEach(function (p) {
+      var dist = Math.abs(X(p.d) - sx);
+      if (dist < bd) { bd = dist; best = p; }
+    });
+    if (!best || bd > 44) { tip.hidden = true; hoverRing.setAttribute("visibility", "hidden"); return; }
+    hoverRing.setAttribute("cx", X(best.d));
+    hoverRing.setAttribute("cy", Y(best.g));
+    hoverRing.setAttribute("visibility", "visible");
+    var html = "<b>" + best.ts + "</b><br>Updates: <b>" + best.u.toLocaleString("en-US") + "</b> (" + best.g.toFixed(2) + "M games)";
+    if (best.rate) html += "<br>Window rate: <b>" + best.rate + "</b>";
+    html += "<br>" + best.note;
+    tip.innerHTML = html;
+    tip.hidden = false;
+    var px = X(best.d) * rect.width / W;
+    var py = Y(best.g) * rect.height / H;
+    tip.style.left = Math.max(0, Math.min(px - tip.offsetWidth / 2, box.clientWidth - tip.offsetWidth)) + "px";
+    tip.style.top = Math.max(48, py) + "px";
+  }
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerleave", function () { tip.hidden = true; hoverRing.setAttribute("visibility", "hidden"); });
+
+  // Replay animation
+  var bigN = document.getElementById("bigN"), bigL = document.getElementById("bigL");
+  var timer = null;
+  document.getElementById("replay").addEventListener("click", function () {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    var step = 1;
+    function tick() {
+      drawUpTo(step);
+      var cur = points[step - 1];
+      bigN.textContent = cur.g.toFixed(1) + "M";
+      bigL.textContent = cur.ts + " (" + cur.u.toLocaleString("en-US") + " updates)";
+      if (step >= points.length) {
+        bigN.textContent = "107.1M";
+        bigL.textContent = "games across 892,384 updates (~500k/h)";
+        timer = null;
+        return;
+      }
+      step += 1;
+      timer = setTimeout(tick, 95);
+    }
+    tick();
+  });
+
+  // Table (selected key milestones + weekly checkpoints)
+  var tableIndices = [0, 2, 5, 7, 9, 11, 13, 15, 16, 17, 18, 21, 23];
+  var tb = document.querySelector("#tbl-checks tbody");
+  tableIndices.forEach(function (idx) {
+    var p = points[idx];
+    var tr = tb.insertRow();
+    [p.ts, p.u.toLocaleString("en-US"), p.g.toFixed(2) + "M", p.rate || "n/a", p.note].forEach(function (val) {
+      tr.insertCell().textContent = val;
+    });
+  });
+})();
+</script>
+</body>
+</html>
