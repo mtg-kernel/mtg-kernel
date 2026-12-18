@@ -123,6 +123,12 @@ fn activation(
         return None;
     }
     let def = card_def::CARD_DEFS.get(usize::from(source.card_db_id))?;
+    if grant.is_none()
+        && index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
+        && engine::separate_saga_tap(state, live.controller, id)
+    {
+        return Some("tap to add {C} (Urza's Saga chapter I)".into());
+    }
     let ability = engine::resolved_activated_ability(source.card_db_id, index, state, id)?;
     if ability.activation_zone != source.zone
         || !engine::activated_ability_face_active(state, id, &ability)
@@ -150,7 +156,20 @@ fn activation(
         let pos = slots.iter().position(|&i| i == usize::from(index))? + 1;
         format!("ability {pos} of {}", slots.len())
     } else {
-        format!("available ability {ordinal}")
+        match index {
+            crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX => {
+                let crate::effect::EffectOp::CreateToken {
+                    token_def,
+                    controller: crate::effect::PlayerRef::Controller,
+                } = (ability.effect)()
+                else {
+                    return None;
+                };
+                let token = card_def::CARD_DEFS.get(usize::from(token_def))?;
+                format!("create {} (Urza's Saga chapter II)", token.name)
+            }
+            _ => format!("available ability {ordinal}"),
+        }
     };
     let mut pieces = vec![slot];
     let costs = ability.cost;

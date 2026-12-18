@@ -273,6 +273,12 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
 /// mana ability the engine performs without the stack, which split second
 /// allows.
 fn performed_without_stack(state: &GameState, source: ObjectId, index: u8) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    if index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
+        && crate::engine::separate_saga_tap(state, state.objects.get(source).controller, source)
+    {
+        return true;
+    }
     index == 255
         || crate::eternal_lurrus_v1::is_companion_source(state, source)
         || crate::eternal_pauper_e6a_v1::is_foretell_action(state, source, index)

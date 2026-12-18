@@ -57,7 +57,7 @@ pub struct VintageStateV1 {
     /// whose ability created each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tezzeret_emblems: Vec<(PlayerId, AbilitySourceContractV4)>,
-    /// Urza's Sagas and the highest chapter ability each has gained.
+    /// Highest chapter gained per incarnation, also used by the public view.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saga_abilities: Vec<(ObjectLinkV4, u8)>,
     /// The timestamp of each Urza's Saga chapter grant, by Saga and chapter:
@@ -974,13 +974,22 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let timestamp = crate::engine::next_timestamp(state);
             let vintage = vintage_state(state);
             let abilities = &mut vintage.saga_abilities;
+            let grants = &mut vintage.saga_grant_timestamps.0;
             match abilities.iter_mut().find(|(host, _)| *host == link) {
-                Some((_, gained)) => *gained = (*gained).max(*level),
+                Some((_, gained)) => {
+                    // Before adding the first timestamp to a legacy save,
+                    // retain its earlier grants at the legacy timestamp.
+                    if !grants.iter().any(|(host, _, _)| *host == link) {
+                        for chapter in 1..=(*gained).min(2) {
+                            grants.push((link, chapter, 0));
+                        }
+                    }
+                    *gained = (*gained).max(*level);
+                }
                 None => abilities.push((link, *level)),
             }
             // The latest grant of a chapter's ability is the one that
             // applies last.
-            let grants = &mut vintage.saga_grant_timestamps.0;
             match grants
                 .iter_mut()
                 .find(|(host, chapter, _)| *host == link && chapter == level)
@@ -1577,84 +1586,111 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
     }
 }
 
-/// The highest chapter ability an Urza's Saga gained, or 0.
-fn saga_level(state: &GameState, saga: ObjectId) -> u8 {
-    let Some(live) = state.objects.try_get(saga) else {
-        return 0;
-    };
-    let link = ObjectLinkV4 {
-        object: saga,
-        zone_change_count: live.zone_change_count,
-    };
-    state.eternal_v1.as_ref().map_or(0, |eternal| {
-        eternal
-            .vintage
+// Each chapter grants its own ability to this incarnation. A maximum of
+// II alone says nothing about whether chapter I was countered. Only saves
+// without any timestamps for this host used the old cumulative convention.
+fn saga_grant_timestamp(state: &GameState, link: ObjectLinkV4, level: u8) -> Option<u64> {
+    let vintage = &state.eternal_v1.as_ref()?.vintage;
+    let mut has_records = false;
+    for &(host, chapter, timestamp) in &vintage.saga_grant_timestamps.0 {
+        if host == link {
+            if chapter == level {
+                return Some(timestamp);
+            }
+            has_records = true;
+        }
+    }
+    (!has_records
+        && vintage
             .saga_abilities
             .iter()
-            .find(|(host, _)| *host == link)
-            .map_or(0, |(_, level)| *level)
-    })
+            .any(|&(host, max)| host == link && max >= level))
+    .then_some(0)
 }
 
-/// The timestamp of the grant Urza's Saga's chapter `level` made to `saga`,
-/// or 0 for a grant recorded before grants carried one.
-fn saga_grant_timestamp(state: &GameState, saga: ObjectId, level: u8) -> u64 {
-    let Some(live) = state.objects.try_get(saga) else {
-        return 0;
+/// A copy change or a basic land-type setter (305.7) leaves the grant
+/// intact. A later removal of all abilities can still suppress it (613.7).
+fn saga_grant_applies(state: &GameState, object: ObjectId, level: u8) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
     };
-    let link = ObjectLinkV4 {
-        object: saga,
-        zone_change_count: live.zone_change_count,
-    };
-    state.eternal_v1.as_ref().map_or(0, |eternal| {
-        eternal
-            .vintage
-            .saga_grant_timestamps
-            .0
-            .iter()
-            .find(|(host, chapter, _)| *host == link && *chapter == level)
-            .map_or(0, |(_, _, timestamp)| *timestamp)
-    })
+    live.zone == Zone::Battlefield
+        && live.v4.face_down_v1.is_none()
+        && saga_grant_timestamp(state, live_link(state, object), level).is_some_and(|timestamp| {
+            crate::continuous_characteristics_v1::grant_survives_land_type_setters(
+                state, object, timestamp,
+            )
+        })
 }
 
-/// Whether `object` is a face-up Urza's Saga on the battlefield.
-fn is_urzas_saga(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        live.zone == Zone::Battlefield
-            && live.v4.face_down_v1.is_none()
-            && CARD_DEFS
-                .get(usize::from(live.card_def))
-                .is_some_and(|def| def.name == URZAS_SAGA)
-    })
+pub(crate) fn has_saga_mana(state: &GameState, object: ObjectId) -> bool {
+    saga_grant_applies(state, object, 1)
 }
 
-/// Whether the ability chapter `level` granted `saga`, an Urza's Saga on the
-/// battlefield, still applies. The engine models the two granted abilities
-/// as the card's printed ones, gated by `saga_level`, so this answers for
-/// them while its printed abilities are removed. Its rulings: it "keeps
-/// those abilities for as long as it's on the battlefield". A land-type
-/// setter (Harbinger of the Seas, Blood Moon, Magus of the Moon) removes
-/// only the abilities from its rules text (305.7), so the grants survive it
-/// whatever the timestamps. A removal of all abilities (Alpine Moon's)
-/// removes a grant with an earlier timestamp only (613.7).
-fn saga_grant_applies(state: &GameState, saga: ObjectId, level: u8) -> bool {
-    is_urzas_saga(state, saga)
-        && saga_level(state, saga) >= level
-        && crate::continuous_characteristics_v1::granted_ability_removal_timestamp(state, saga)
-            .is_none_or(|removed_at| saga_grant_timestamp(state, saga, level) > removed_at)
-}
-
-/// Urza's Saga's chapter I ability, "{T}: Add {C}.", while its printed
-/// abilities are removed and the grant still applies: offered as a granted
-/// tap-for-one mana ability beside the setter's own ({R} or {U}).
+/// Saga's definition already supplies the ordinary tap when its text is
+/// active. A renamed host, or a Saga under a setter, needs the grant itself.
 pub(crate) fn saga_granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<ManaColor> {
-    if !is_urzas_saga(state, object)
-        || crate::continuous_characteristics_v1::printed_abilities_active(state, object)
-        || !saga_grant_applies(state, object, 1)
+    if !has_saga_mana(state, object)
+        || (CARD_DEFS[usize::from(state.objects.get(object).card_def)].name == URZAS_SAGA
+            && crate::continuous_characteristics_v1::printed_abilities_active(state, object))
     {
         return Vec::new();
     }
     vec![ManaColor::C]
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) const SAGA_MANA_INDEX: u8 = 251;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) const SAGA_CONSTRUCT_INDEX: u8 = 252;
+
+pub(crate) fn has_saga_construct(state: &GameState, object: ObjectId) -> bool {
+    saga_grant_applies(state, object, 2)
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn construct_ability() -> Option<crate::card_def::ActivatedAbilityDef> {
+    let saga = crate::card_def::card_id_by_name(URZAS_SAGA)?;
+    CARD_DEFS
+        .get(usize::from(saga))?
+        .activated_abilities
+        .first()
+        .copied()
+}
+
+/// A renamed host has its own printed slots and can also have Stage's
+/// retained copy action immediately after them.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn renamed_saga_construct(
+    state: &GameState,
+    object: ObjectId,
+) -> Option<crate::card_def::ActivatedAbilityDef> {
+    if !has_saga_construct(state, object)
+        || CARD_DEFS[usize::from(state.objects.get(object).card_def)].name == URZAS_SAGA
+    {
+        return None;
+    }
+    construct_ability()
+}
+
+/// The source may have copied another land or left play after activation.
+/// Use its frozen definition and the chapter record for that incarnation.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn saga_construct_on_stack(
+    state: &GameState,
+    host: AbilitySourceContractV4,
+) -> Option<crate::card_def::ActivatedAbilityDef> {
+    if host.zone != Zone::Battlefield
+        || CARD_DEFS.get(usize::from(host.card_def))?.name == URZAS_SAGA
+    {
+        return None;
+    }
+    let link = ObjectLinkV4 {
+        object: host.source,
+        zone_change_count: host.zone_change_count,
+    };
+    saga_grant_timestamp(state, link, 2)?;
+    construct_ability()
 }
 
 /// Whether printed activated ability `ability_index` of `source` is one an
@@ -1666,7 +1702,7 @@ pub(crate) fn granted_activated_ability(
     name: &str,
     ability_index: usize,
 ) -> bool {
-    name == URZAS_SAGA && ability_index == 0 && saga_grant_applies(state, source, 2)
+    name == URZAS_SAGA && ability_index == 0 && has_saga_construct(state, source)
 }
 
 /// Mana abilities this module gates: Urza's Saga has "{T}: Add {C}" once
@@ -1677,7 +1713,7 @@ pub(crate) fn mana_abilities_active(
     name: &str,
 ) -> Option<bool> {
     match name {
-        URZAS_SAGA => Some(saga_level(state, object) >= 1),
+        URZAS_SAGA => Some(has_saga_mana(state, object)),
         WITCH_ENCHANTER => Some(state.objects.get(object).v4.face_index == 1),
         _ => crate::eternal_lurrus_v1::mana_abilities_active(state, object, name),
     }
@@ -1694,7 +1730,7 @@ pub(crate) fn activation_allowed(
     // Needle, Hamlet and Flute exempt mana abilities. Restrictions that
     // also cover mana abilities have already run in activations_locked.
     let mana = crate::eternal_legacy_e7a_v1::printed_mana_activation(name, ability_index).is_some();
-    (name != URZAS_SAGA || saga_level(state, source) >= 2)
+    (name != URZAS_SAGA || has_saga_construct(state, source))
         && (mana
             || (crate::eternal_lurrus_v1::activation_allowed(state, source)
                 && crate::eternal_legacy_e5b_v1::activation_allowed(state, source)

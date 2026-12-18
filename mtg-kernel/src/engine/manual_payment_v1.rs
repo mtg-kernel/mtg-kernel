@@ -179,7 +179,7 @@ fn unit_plans(
             return None;
         }
         #[cfg(feature = "eternal-fixtures")]
-        if !super::available_land_type_mana_choices_v1(player, source, state).is_empty()
+        if !super::separate_mana_choices_v1(player, source, state).is_empty()
             || crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true) != [0; 6]
         {
             return None;

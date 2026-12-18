@@ -20471,10 +20471,10 @@ fn active_additional_mana_choice(
         .map(|(_, ability)| *ability)
 }
 
-/// Only the plain taps that would otherwise share a source/color action
-/// with a different printed ability. Keep these out of the old menu: its
-/// length selects the implicit versus explicit printed action.
-pub(crate) fn available_land_type_mana_choices_v1(
+/// Plain taps that would otherwise share a source/color action with a
+/// different printed ability. Their presence must not change whether the
+/// printed action requires an explicit color.
+fn separate_mana_choices_v1(
     player: PlayerId,
     source: ObjectId,
     state: &GameState,
@@ -20509,6 +20509,33 @@ pub(crate) fn available_land_type_mana_choices_v1(
         }
     }
     result
+}
+
+/// Cube's land-type action encodes only WUBRG. Where chapter I overlaps
+/// a distinct printed C tap, expose its own ability slot instead.
+pub(crate) fn available_land_type_mana_choices_v1(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+) -> ManaColorSetV1 {
+    let choices = separate_mana_choices_v1(player, source, state);
+    #[cfg(feature = "eternal-fixtures")]
+    if choices.contains(ManaColor::C) && crate::eternal_vintage_v1::has_saga_mana(state, source) {
+        let mut other = ManaColorSetV1::new();
+        for &color in choices.as_slice() {
+            if color != ManaColor::C {
+                other.push(color);
+            }
+        }
+        return other;
+    }
+    choices
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn separate_saga_tap(state: &GameState, player: PlayerId, source: ObjectId) -> bool {
+    crate::eternal_vintage_v1::has_saga_mana(state, source)
+        && separate_mana_choices_v1(player, source, state).contains(ManaColor::C)
 }
 
 /// Write the ordinary colors without allocating on the flat-action path.
@@ -21915,12 +21942,29 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     crate::eternal_legacy_e7a_v1::retained_stage_ability(state, id)
                 {
                     if let Ok(index) = u8::try_from(def.activated_abilities.len()) {
-                        if !crate::standard_cards_v1::activations_locked(state, id)
+                        if crate::continuous_characteristics_v1::printed_abilities_active(state, id)
+                            && !crate::standard_cards_v1::activations_locked(state, id)
                             && can_pay_activation_components(retained.cost, player, id, state)
                             && activation_target_prefix_can_complete(id, &retained, &[], state)
                         {
                             out.push((id, index));
                         }
+                    }
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if separate_saga_tap(state, player, id) {
+                    out.push((id, crate::eternal_vintage_v1::SAGA_MANA_INDEX));
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(granted) = crate::eternal_vintage_v1::renamed_saga_construct(state, id)
+                {
+                    if !crate::standard_cards_v1::activations_locked(state, id)
+                        && crate::eternal_lurrus_v1::activation_allowed(state, id)
+                        && crate::eternal_legacy_e5b_v1::activation_allowed(state, id)
+                        && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, id)
+                        && can_pay_activation_components(granted.cost, player, id, state)
+                    {
+                        out.push((id, crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX));
                     }
                 }
                 if let Some(granted) = crate::fishing_pole_v39::granted_ability(state, id) {
@@ -36725,6 +36769,12 @@ pub(crate) fn resolved_activated_ability(
         return Some(*ability);
     }
     #[cfg(feature = "eternal-fixtures")]
+    if ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
+        if let Some(granted) = crate::eternal_vintage_v1::renamed_saga_construct(state, source) {
+            return Some(granted);
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
     if ability_index == crate::eternal_cube_c7c_v1::LURKER_GRANTED_INDEX {
         if let Some(granted) = crate::eternal_cube_c7c_v1::granted_lurker_ability(state, source) {
             return Some(granted);
@@ -36740,7 +36790,8 @@ pub(crate) fn resolved_activated_ability(
     if usize::from(ability_index) == def.activated_abilities.len() {
         if let Some(retained) = crate::eternal_legacy_e7a_v1::retained_stage_ability(state, source)
         {
-            return Some(retained);
+            return crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+                .then_some(retained);
         }
         if let Some(granted) =
             crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability(state, source)
@@ -36836,6 +36887,10 @@ fn resolved_stack_activated_ability(
     }
     #[cfg(feature = "eternal-fixtures")]
     if granted_by.is_none() {
+        if ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
+            return crate::eternal_vintage_v1::saga_construct_on_stack(state, host_contract)
+                .ok_or_else(|| "activated source never gained Saga's Construct ability".into());
+        }
         if let Some(retained) = crate::eternal_legacy_e7a_v1::retained_stage_ability_on_stack(
             state,
             host_contract,
@@ -38828,6 +38883,12 @@ pub(crate) fn step_without_linked_aura_v1(
                 return Err(format!("ability {index} on {source} is not activatable by {p:?} right now"));
             }
             if index==255 { return turn_face_up(state,p,source); }
+            #[cfg(feature = "eternal-fixtures")]
+            if index == crate::eternal_vintage_v1::SAGA_MANA_INDEX && separate_saga_tap(state, p, source) {
+                return step_bound_v1::with_processing_object_v1(state, source, |state| {
+                    activate_granted_tap_v1(state, p, source, ManaColor::C, true)
+                });
+            }
             if let Some(text) = crate::full_text_v1::active_text(state, source) {
                 if let Some(selector) = full_text_activation_selector(state, text, index) {
                     return stage_full_text_activation(state, text, selector);
