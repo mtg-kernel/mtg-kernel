@@ -1691,9 +1691,14 @@ pub(crate) fn activation_allowed(
     name: &str,
     ability_index: usize,
 ) -> bool {
+    // Needle, Hamlet and Flute exempt mana abilities. Restrictions that
+    // also cover mana abilities have already run in activations_locked.
+    let mana = crate::eternal_legacy_e7a_v1::printed_mana_activation(name, ability_index).is_some();
     (name != URZAS_SAGA || saga_level(state, source) >= 2)
-        && crate::eternal_lurrus_v1::activation_allowed(state, source)
-        && crate::eternal_legacy_e5b_v1::activation_allowed(state, source)
+        && (mana
+            || (crate::eternal_lurrus_v1::activation_allowed(state, source)
+                && crate::eternal_legacy_e5b_v1::activation_allowed(state, source)
+                && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, source)))
         && crate::eternal_pauper_e6a_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_e5a_v1::statics::activation_allowed(state, source, name)
         && crate::eternal_vintage_e7b_v1::statics::activation_allowed(state, source, name)
@@ -1728,7 +1733,6 @@ pub(crate) fn activation_allowed(
             name,
             ability_index,
         )
-        && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, source)
         && crate::eternal_cube_c2b_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_sideboard_s1q_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_cube_c5c_v1::activation_allowed(state, source, name, ability_index)
