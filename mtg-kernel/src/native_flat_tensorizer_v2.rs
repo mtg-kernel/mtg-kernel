@@ -334,7 +334,6 @@ pub(crate) struct NativeFlatTensorizerV2 {
 #[derive(Default)]
 pub(crate) struct NativeFlatTensorScratchV3 {
     pending: NativeFlatDecisionTensorV2,
-    canonical_base: Vec<u8>,
     slot: DigestSlotV1,
     digests: DigestBatchV1,
 }
@@ -2381,12 +2380,11 @@ fn fill_successor_reusing_v2(
     append_extensions(&objects.projection, &mut edges)?;
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateJson);
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         &objects.projection,
         extensions,
         &mut scratch.slot.state_json,
-        &mut scratch.canonical_base,
     )?;
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateHead);
@@ -4849,12 +4847,11 @@ pub(crate) fn canonical_v3_streamed_and_reference_bytes(
     let decision = view.common();
     let projection = build_object_projection_v3(view).unwrap();
     let mut streamed = Vec::new();
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         &projection,
         |output| streaming_v3::write_extensions_v3(view, output),
         &mut streamed,
-        &mut Vec::new(),
     )
     .unwrap();
     let mut canonical = canonical_observation_v2(decision, &projection).unwrap();
@@ -4865,6 +4862,8 @@ pub(crate) fn canonical_v3_streamed_and_reference_bytes(
     (streamed, serde_json::to_vec(&canonical).unwrap())
 }
 
+const OBSERVATION_HEAD_V2: &[u8] = br#"{"acting_player":"self","#;
+
 /// The bytes of `canonical_observation_v2` with an `"extensions"` member
 /// added, serialized as one sorted object: `"extensions"` sorts directly
 /// after `"acting_player"`, the first member the streamed writer emits.
@@ -4874,52 +4873,33 @@ fn write_canonical_observation_with_extensions_v2(
     extensions: &Value,
     output: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    write_canonical_observation_with_extensions_reusing_v2(
-        decision,
-        projection,
-        extensions,
-        output,
-        &mut Vec::new(),
-    )
-}
-
-fn write_canonical_observation_with_extensions_reusing_v2(
-    decision: FlatScoringDecisionViewV1<'_>,
-    projection: &ObjectProjectionV2,
-    extensions: &Value,
-    output: &mut Vec<u8>,
-    base: &mut Vec<u8>,
-) -> Result<(), NativeFlatTensorErrorV2> {
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         projection,
         |output| append_json_v2(output, extensions),
         output,
-        base,
     )
 }
 
-fn write_canonical_observation_with_streamed_extensions_reusing_v2(
+fn write_canonical_observation_with_streamed_extensions_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
     extensions: impl FnOnce(&mut Vec<u8>) -> Result<(), NativeFlatTensorErrorV2>,
     output: &mut Vec<u8>,
-    base: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    const HEAD: &[u8] = br#"{"acting_player":"self","#;
-    // Extensions were evaluated before the common observation in the Value
-    // caller. Preserve that error precedence while retaining both buffers.
     output.clear();
-    output.extend_from_slice(HEAD);
+    output.extend_from_slice(OBSERVATION_HEAD_V2);
     output.extend_from_slice(br#""extensions":"#);
     extensions(output)?;
-    write_canonical_observation_v2(decision, projection, base)?;
-    if !base.starts_with(HEAD) {
-        return Err(NativeFlatTensorErrorV2::CanonicalJson);
-    }
-    output.reserve(base.len());
+
+    // The common body used to be copied in only after it succeeded. Keep
+    // the extension prefix intact on failure while writing directly to output.
+    let end = output.len();
     output.push(b',');
-    output.extend_from_slice(&base[HEAD.len()..]);
+    if let Err(error) = append_canonical_observation_body_v2(decision, projection, output) {
+        output.truncate(end);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -4929,8 +4909,17 @@ fn write_canonical_observation_v2(
     output: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     output.clear();
+    output.extend_from_slice(OBSERVATION_HEAD_V2);
+    append_canonical_observation_body_v2(decision, projection, output)
+}
+
+fn append_canonical_observation_body_v2(
+    decision: FlatScoringDecisionViewV1<'_>,
+    projection: &ObjectProjectionV2,
+    output: &mut Vec<u8>,
+) -> Result<(), NativeFlatTensorErrorV2> {
     let globals = decision.globals();
-    output.extend_from_slice(br#"{"acting_player":"self","known_hand_cards":"#);
+    output.extend_from_slice(br#""known_hand_cards":"#);
     write_canonical_known_cards_v2(
         decision,
         projection,
