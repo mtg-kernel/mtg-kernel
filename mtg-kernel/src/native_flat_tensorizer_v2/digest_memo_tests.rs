@@ -89,6 +89,96 @@ fn digest_memo_matches_unmemoized_digests() {
 }
 
 #[test]
+fn memo_hits_survive_eviction_and_duplicate_misses_keep_fifo_order() {
+    const N: usize = ACTION_HASH_BLOCK_COUNT_V1;
+    const BUDGET: usize = 2 * (DIGEST_MEMO_ENTRY_OVERHEAD_V1 + 1);
+    fn row(state: u8, actions: &[u8]) -> DigestSlotV1 {
+        DigestSlotV1 {
+            state_json: vec![state],
+            action_json: actions.to_vec(),
+            action_ranges: (0..actions.len()).map(|i| (i, i + 1)).collect(),
+            ..DigestSlotV1::default()
+        }
+    }
+    fn digest(namespace: &[u8], message: &[u8]) -> [[u8; 64]; N] {
+        std::array::from_fn(|counter| {
+            Sha512::new()
+                .chain_update(namespace)
+                .chain_update((counter as u32).to_le_bytes())
+                .chain_update(message)
+                .finalize()
+                .into()
+        })
+    }
+    let state = |message: &[u8]| digest(STATE_HASH_NAMESPACE_V2, message);
+    let action = |message: &[u8]| digest(ACTION_HASH_NAMESPACE_V1, message);
+    let mut memo = DigestMemoV1::default();
+    let mut batch = DigestBatchV1::default();
+    let take_counts = || DIGEST_MEMO_COUNTS_V1.with(|counts| counts.replace((0, 0)));
+    let previous = take_counts();
+    // Warm both namespaces with the same bytes. The first two misses
+    // evict both entries, but the whole batch must still see both hits.
+    hash_prepared_slots_memoized_v2(&[row(b'a', b"a")], &mut batch, &mut memo, BUDGET);
+    assert_eq!(take_counts(), (0, 2));
+    let slots = [
+        row(b'b', b"ac"),
+        row(b'a', b""),
+        row(b'd', b"c"),
+        DigestSlotV1 {
+            state_digest_off: true,
+            ..row(b'a', b"a")
+        },
+        DigestSlotV1 {
+            state_digest_off: true,
+            action_digest_off: true,
+            ..row(b'b', b"c")
+        },
+        row(b'b', b""),
+    ];
+    let offsets = hash_prepared_slots_memoized_v2(&slots, &mut batch, &mut memo, BUDGET);
+    assert_eq!(offsets, [0, 18, 24, 36, 48, 60, 66]);
+    assert_eq!(take_counts(), (3, 5));
+    let expected = [
+        state(b"b"),
+        action(b"a"),
+        action(b"c"),
+        state(b"a"),
+        state(b"d"),
+        action(b"c"),
+        state(b""),
+        action(b"a"),
+        state(b""),
+        [[0; 64]; N],
+        state(b"b"),
+    ];
+    assert_eq!(batch.blocks, expected.as_flattened());
+    // The miss stream is B, c, D, c, B. The second c is still resident,
+    // but the second B has to be reinserted. Hits must not refresh FIFO.
+    let fifo = |memo: &DigestMemoV1| {
+        memo.order
+            .iter()
+            .map(|&(_, i)| {
+                let entry = memo.entries[i].as_ref().unwrap();
+                (entry.namespace, entry.message[0])
+            })
+            .collect::<Vec<_>>()
+    };
+    let remaining = [
+        (STATE_HASH_NAMESPACE_V2, b'd'),
+        (STATE_HASH_NAMESPACE_V2, b'b'),
+    ];
+    assert_eq!(memo.bytes, BUDGET);
+    assert_eq!(fifo(&memo), remaining);
+    let shorter = [row(b'b', b""), row(b'd', b"")];
+    let offsets = hash_prepared_slots_memoized_v2(&shorter, &mut batch, &mut memo, BUDGET);
+    assert_eq!(offsets, [0, 6, 12]);
+    assert_eq!(take_counts(), (2, 0));
+    assert_eq!(batch.blocks, [state(b"b"), state(b"d")].as_flattened());
+    assert_eq!(fifo(&memo), remaining);
+    DIGEST_MEMO_COUNTS_V1.with(|counts| counts.set(previous));
+}
+
+#[test]
 fn digest_memo_separates_namespaces() {
     let mut memo = DigestMemoV1::default();
     let message = b"same bytes";
