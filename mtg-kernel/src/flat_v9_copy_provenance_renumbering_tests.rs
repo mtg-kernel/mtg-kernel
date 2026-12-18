@@ -36781,7 +36781,13 @@ fn r39_verdicts_v1(
     to: usize,
     rewrite: impl Fn(&GameState, bool) -> GameState,
 ) {
-    let relocate = |state: &GameState, from, to| r40_move_v1(state, from, to, 1);
+    let relocate = |state: &GameState, from, to| {
+        if from == to {
+            state.clone()
+        } else {
+            r40_move_v1(state, from, to, 1)
+        }
+    };
     let altered = relocate(&rewrite(game, true), from, to);
     let restored = rewrite(&relocate(&altered, to, from), false);
     assert_eq!(restored.engine.event_history, game.engine.event_history);
@@ -37133,7 +37139,7 @@ fn r40_ability_counter_v1(game: &mut GameState, name: &str, trigger: Target) -> 
 
 /// The first object the copy names is a legal new target, chosen by
 /// Misdirection after Lutri kept the Storm trigger as the copy's target.
-fn r40a_redirect_game_v1(name: &str) {
+fn r40a_redirect_game_v1(name: &str) -> GameState {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let arbor = r39_bestow_v1(&mut game);
@@ -37161,6 +37167,7 @@ fn r40a_redirect_game_v1(name: &str) {
     assert!(aimed + 1 < r40_left_v1(&game, lower) && r40_left_v1(&game, lower) < ceased);
     assert!(ceased < entry);
     crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&game).unwrap();
+    game
 }
 
 #[test]
@@ -37178,12 +37185,23 @@ fn flat_v9_round40a_popular_spider_sense_copy_redirects_from_storm_to_ritual() {
 /// target. Give Misdirection a second Storm trigger to choose instead,
 /// so the copy still writes no object marker and the return survives.
 fn r40a_borrow_v1(name: &str, linked: bool) {
+    r41_borrow_v1(name, linked, false);
+}
+
+fn r41_borrow_v1(name: &str, linked: bool, painted: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let arbor = r39_bestow_v1(&mut game);
+    if painted {
+        r41_painter_v1(&mut game);
+    }
     let storm = r40_storm_v1(&mut game);
     let other = linked.then(|| r40_storm_v1(&mut game));
-    let ritual = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    let lower = if painted {
+        r41_confluence_v1(&mut game)
+    } else {
+        r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[])
+    };
     let parent = r40_ability_counter_v1(&mut game, name, storm);
     r40_necromancy_v1(&mut game, arbor);
     let unrelated = (!linked).then(|| {
@@ -37225,7 +37243,7 @@ fn r40a_borrow_v1(name: &str, linked: bool) {
     );
     r40_wait_v1(&mut game, top, None);
     assert_eq!(game.objects.get(lutri).zone, Zone::Hand);
-    r39_lutri_v1(&mut game, lutri, ritual, None);
+    r39_lutri_v1(&mut game, lutri, lower, None);
     if let Some(target) = other {
         r40_wait_v1(&mut game, copy, Some(target));
         assert_eq!(game.stack.last().unwrap().targets, [target]);
@@ -37234,7 +37252,7 @@ fn r40a_borrow_v1(name: &str, linked: bool) {
     let [(made, first, ceased), (again, _, gone)] = r39_copies_v1(&game)[..] else {
         panic!("the two Lutri copies")
     };
-    let aimed = targeted_after_v1(&game, made + 1, ritual);
+    let aimed = targeted_after_v1(&game, made + 1, lower);
     let Some(CommittedEvent::Targeted {
         targeting_stack_item: trigger,
         ..
@@ -37243,7 +37261,7 @@ fn r40a_borrow_v1(name: &str, linked: bool) {
         unreachable!()
     };
     let exit = r40_left_v1(&game, writer);
-    let left = r40_left_v1(&game, ritual);
+    let left = r40_left_v1(&game, lower);
     assert!(targeted_after_v1(&game, made + 1, copy) < aimed && aimed < again);
     assert!(
         again < gone
@@ -37354,6 +37372,10 @@ fn flat_v9_round40b_eternal_recall_redirect_cannot_explain_bolts_departure() {
 /// Reality Smasher for damage. Only the player accounts for the crime.
 #[test]
 fn flat_v9_round40b_eternal_own_smasher_and_opposing_player_do_not_counter_command() {
+    r41_own_smasher_v1(false);
+}
+
+fn r41_own_smasher_v1(with_saheeli: bool) {
     let actor = PlayerId::P0;
     let mut game = ready_v1(actor);
     let arbor = r39_bestow_v1(&mut game);
@@ -37432,6 +37454,23 @@ fn flat_v9_round40b_eternal_own_smasher_and_opposing_player_do_not_counter_comma
     assert_eq!(redirected_command.targets, redirected);
     let entry = r40_complete_v1(&mut game, arbor);
     assert_eq!(game.objects.get(own).damage, 2);
+    if with_saheeli {
+        // A later ability targets Smasher while Dack is present. Its
+        // receipt identifies the model and the operation as Saheeli's.
+        let dack = put(&mut game, actor, "Dack Fayden", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(&mut game, dack, 3);
+        let stone = put(&mut game, actor, "Mind Stone", Zone::Battlefield);
+        let saheeli = put(
+            &mut game,
+            actor,
+            "Saheeli, Sublime Artificer",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut game, saheeli, 5);
+        saheeli_copy_v1(&mut game, saheeli, stone, own);
+        assert_eq!(game.objects.get(own).controller, actor);
+        assert!(!crate::graveyard_order_v1::enabled(&game));
+    }
     let (_, _, identity, _) = r13d_cast_v1(&game, actor, "Kolaghan's Command");
     let aimed = targeted_row_v1(&game, own, identity);
     let exit = r40_left_v1(&game, writer);
@@ -37607,6 +37646,478 @@ fn flat_v9_round40d_eternal_animate_dead_cannot_lose_both_rituals_under_brainsto
 #[test]
 fn flat_v9_round40d_eternal_zero_value_reanimate_cannot_lose_both_rituals_under_brainstorm() {
     r40d_response_v1(false);
+}
+
+/// Change a copy's creation and cessation together. Leave the original
+/// target markers alone unless the witness explicitly edits them.
+fn r41_rename_v1(
+    game: &GameState,
+    made: usize,
+    gone: usize,
+    id: crate::ids::StackItemId,
+) -> GameState {
+    let state = with_history_row_v1(game, made, |row| {
+        row["SpellCopyCreatedV1"]["stack_item_id"] = serde_json::json!(id);
+    });
+    with_history_row_v1(&state, gone, |row| {
+        row["SpellCopyCeasedV1"]["stack_item_id"] = serde_json::json!(id);
+    })
+}
+
+fn r41_trigger_v1(
+    game: &GameState,
+    from: usize,
+    spell: ObjectId,
+) -> (usize, crate::ids::StackItemId) {
+    let aimed = targeted_after_v1(game, from, spell);
+    let Some(CommittedEvent::Targeted {
+        targeting_stack_item,
+        ..
+    }) = game.engine.event_history.get(aimed)
+    else {
+        unreachable!()
+    };
+    (aimed, *targeting_stack_item)
+}
+
+fn r41_again_v1(
+    game: &mut GameState,
+    lutri: ObjectId,
+    waiting: ObjectId,
+    parent: ObjectId,
+) -> ObjectId {
+    r40_cast_v1(
+        game,
+        "Chain of Vapor",
+        &[(ManaColor::U, 1)],
+        &[Target::Object(lutri)],
+    );
+    r40_wait_v1(game, waiting, None);
+    assert_eq!(game.objects.get(lutri).zone, Zone::Hand);
+    r39_lutri_v1(game, lutri, parent, None)
+}
+
+fn r41_writer_v1(game: &mut GameState) -> (ObjectId, ObjectId) {
+    let recall = r40_cast_v1(
+        game,
+        "Ancestral Recall",
+        &[(ManaColor::U, 1)],
+        &[Target::Player(PlayerId::P0)],
+    );
+    (recall, r40_redirect_v1(game, recall))
+}
+
+#[test]
+fn flat_v9_round41a_eternal_copied_misdirection_cannot_take_lutris_bolt_aim() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    // The Wall survives the Bolt copy, so the moved marker still names
+    // an opposing permanent on the battlefield when Misdirection leaves.
+    let wall = put(
+        &mut game,
+        actor.opponent(),
+        "Wall of Roots",
+        Zone::Battlefield,
+    );
+    let bolt = r40_cast_v1(
+        &mut game,
+        "Lightning Bolt",
+        &[(ManaColor::R, 1)],
+        &[Target::Object(wall)],
+    );
+    r40_necromancy_v1(&mut game, arbor);
+    let (recall, writer) = r41_writer_v1(&mut game);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    let copy = r39_lutri_v1(&mut game, lutri, writer, None);
+    r41_again_v1(&mut game, lutri, copy, bolt);
+    let entry = r40_complete_v1(&mut game, arbor);
+    let [(made, id, exit), (again, _, gone)] = r39_copies_v1(&game)[..] else {
+        panic!("expected Misdirection and Bolt copies")
+    };
+    let (_, _, identity, _) = r13d_cast_v1(&game, actor, "Lightning Bolt");
+    let original = targeted_row_v1(&game, wall, identity);
+    let (aim, trigger) = r41_trigger_v1(&game, made + 1, bolt);
+    let left = r40_left_v1(&game, bolt);
+    assert_eq!(targeted_row_v1(&game, recall, id), made + 1);
+    assert!(matches!(game.engine.event_history.get(original + 1),
+        Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. }) if *targeting_stack_item == identity));
+    assert!(original + 1 < made && made + 1 < aim && aim < again && gone < exit);
+    assert!(exit < r40_left_v1(&game, writer) && exit < entry && entry < left);
+    assert_eq!(
+        crate::copy_entry_v1::zone_and_zcc_from(&game, wall, exit)
+            .unwrap()
+            .0,
+        Zone::Battlefield
+    );
+    r39_verdicts_v1(
+        &game,
+        "the writer copy borrowed Lutri's aim at Bolt",
+        left,
+        exit + 1,
+        |state, change| {
+            if change {
+                let edited = r41_rename_v1(state, made, exit, trigger);
+                r40_move_v1(&edited, original, exit - 2, 2)
+            } else {
+                let back = r40_move_v1(state, exit - 2, original, 2);
+                r41_rename_v1(&back, made, exit, id)
+            }
+        },
+    );
+}
+
+/// Choose the all-token mode. Lutri can copy the colorless instant and
+/// Consign could legally name it when there is no Painter.
+fn r41_confluence_v1(game: &mut GameState) -> ObjectId {
+    let actor = PlayerId::P0;
+    let spell = put(game, actor, "Eldrazi Confluence", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::C, 4)]);
+    cast_v1(game, spell, &[]);
+    let Decision::ChooseSpellMode { legal_modes, .. } = next_v1(game) else {
+        panic!("expected Eldrazi Confluence modes")
+    };
+    let def = &crate::card_def::CARD_DEFS[usize::from(game.objects.get(spell).card_def)];
+    let mode = legal_modes
+        .into_iter()
+        .find(|&mode| {
+            def.printed_mode_target(mode, false) == Some(crate::card_def::TargetSpec::None)
+        })
+        .unwrap();
+    act_v1(game, Action::ChooseSpellMode(mode));
+    r40_wait_v1(game, spell, None);
+    spell
+}
+
+fn r41a_counters_v1(name: &str) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let lower = if name == "Consign to Memory" {
+        r41_confluence_v1(&mut game)
+    } else {
+        r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[])
+    };
+    let storm = r40_storm_v1(&mut game);
+    let parent = r40_ability_counter_v1(&mut game, name, storm);
+    r40_necromancy_v1(&mut game, arbor);
+    let (recall, writer) = r41_writer_v1(&mut game);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    let counter = r39_lutri_v1(&mut game, lutri, parent, None);
+    assert_eq!(game.stack.last().unwrap().targets, [storm]);
+    let redirect = r41_again_v1(&mut game, lutri, counter, writer);
+    r41_again_v1(&mut game, lutri, redirect, counter);
+    r40_wait_v1(&mut game, redirect, None);
+    r41_again_v1(&mut game, lutri, redirect, lower);
+    let entry = r40_complete_v1(&mut game, arbor);
+    let [(made, id, ceased), (written, writer_id, exit), (third, _, gone), (fourth, _, last)] =
+        r39_copies_v1(&game)[..]
+    else {
+        panic!("expected four Lutri copies")
+    };
+    let (first, aimed_counter) = r41_trigger_v1(&game, written + 1, counter);
+    let (aim, aimed_lower) = r41_trigger_v1(&game, gone + 1, lower);
+    let left = r40_left_v1(&game, lower);
+    assert_eq!(targeted_row_v1(&game, recall, writer_id), written + 1);
+    assert!(made < written && written + 1 < first && first < third && gone < aim);
+    assert!(aim < fourth && last < exit && exit < ceased && ceased < entry && entry < left);
+    r39_verdicts_v1(
+        &game,
+        "two copies borrowed two later Lutri aims",
+        left,
+        aim + 2,
+        |state, change| {
+            if change {
+                let edited = r41_rename_v1(state, made, ceased, aimed_lower);
+                let edited = r41_rename_v1(&edited, written, exit, aimed_counter);
+                r40_move_v1(&edited, exit, aim + 1, 1)
+            } else {
+                let back = r40_move_v1(state, aim + 1, exit, 1);
+                let back = r41_rename_v1(&back, written, exit, writer_id);
+                r41_rename_v1(&back, made, ceased, id)
+            }
+        },
+    );
+}
+
+#[test]
+fn flat_v9_round41a_eternal_consign_cannot_borrow_a_copied_misdirection() {
+    r41a_counters_v1("Consign to Memory");
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round41a_popular_spider_sense_cannot_borrow_a_copied_misdirection() {
+    r41a_counters_v1("Spider-Sense");
+}
+
+#[derive(Clone, Copy)]
+enum R41AboveV1 {
+    Brainstorm,
+    Counterspell,
+    CopyOnly,
+    Empty,
+    CopiedWriter,
+}
+
+/// The Bolt copy either resolves above an open response or waits alone
+/// above the return. Only a real redirect to Smasher counters the original.
+fn r41_redirect_v1(route: &str, above: R41AboveV1) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let smasher = put(
+        &mut game,
+        actor.opponent(),
+        "Reality Smasher",
+        Zone::Battlefield,
+    );
+    if route != "Necromancy" {
+        let teferi = put(&mut game, actor, "Teferi, Time Raveler", Zone::Battlefield);
+        crate::planeswalker_v1::add_loyalty_counters(&mut game, teferi, 4);
+        activate_v1(&mut game, teferi, 0, &[]);
+        settle_choosing_v1(&mut game, None);
+    }
+    let bolt = r40_cast_v1(
+        &mut game,
+        "Lightning Bolt",
+        &[(ManaColor::R, 1)],
+        &[Target::Player(actor)],
+    );
+    match route {
+        "Animate Dead" => r40d_animate_v1(&mut game, arbor),
+        "Reanimate" => {
+            r40_cast_v1(
+                &mut game,
+                route,
+                &[(ManaColor::B, 1)],
+                &[Target::Object(arbor)],
+            );
+        }
+        "Necromancy" => r40_necromancy_v1(&mut game, arbor),
+        _ => unreachable!(),
+    }
+    let mut response = None;
+    let mut copy_aim = None;
+    if matches!(above, R41AboveV1::Brainstorm | R41AboveV1::Counterspell) {
+        let waiting = r40_cast_v1(&mut game, "Brainstorm", &[(ManaColor::U, 1)], &[]);
+        response = Some(if matches!(above, R41AboveV1::Counterspell) {
+            r40_cast_v1(
+                &mut game,
+                "Counterspell",
+                &[(ManaColor::U, 2)],
+                &[Target::Object(waiting)],
+            )
+        } else {
+            waiting
+        });
+    }
+    if !matches!(above, R41AboveV1::Empty | R41AboveV1::CopiedWriter) {
+        let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+        let start = game.engine.event_history.len();
+        r39_lutri_v1(&mut game, lutri, bolt, None);
+        copy_aim = Some(targeted_after_v1(&game, start, bolt));
+        if let Some(waiting) = response {
+            r40_wait_v1(&mut game, waiting, None);
+        }
+    }
+    let writer = r40_redirect_v1(&mut game, bolt);
+    if matches!(above, R41AboveV1::CopiedWriter) {
+        let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+        r39_lutri_v1(&mut game, lutri, writer, None);
+    }
+    r40_wait_v1(&mut game, smasher, Some(Target::Object(smasher)));
+    let entry = r40_complete_v1(&mut game, arbor);
+    let (_, _, identity, _) = r13d_cast_v1(&game, actor, "Lightning Bolt");
+    let aimed = targeted_row_v1(&game, smasher, identity);
+    let left = r40_left_v1(&game, bolt);
+    let exit = r40_left_v1(&game, writer);
+    assert!(left < entry && game.objects.get(smasher).damage == 0);
+    if let Some(waiting) = response {
+        assert!(left < r40_left_v1(&game, waiting) && r40_left_v1(&game, waiting) < entry);
+    }
+    let copies = r39_copies_v1(&game);
+    match above {
+        R41AboveV1::CopiedWriter => {
+            let &[(made, id, gone)] = copies.as_slice() else {
+                panic!("one Misdirection copy")
+            };
+            assert_eq!(targeted_row_v1(&game, bolt, id), made + 1);
+            assert_eq!(aimed + 2, gone);
+            assert!(gone < left && left < exit);
+        }
+        _ => {
+            assert_eq!(aimed + 2, exit);
+            assert!(exit < left);
+            if let Some(trigger) = copy_aim {
+                let &[(made, _, gone)] = copies.as_slice() else {
+                    panic!("one Bolt copy")
+                };
+                assert!(trigger < made && made < aimed);
+                if matches!(above, R41AboveV1::CopyOnly) {
+                    assert!(left < gone && gone < entry);
+                } else {
+                    assert!(gone < aimed);
+                }
+            }
+        }
+    }
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&game).unwrap();
+}
+
+#[test]
+fn flat_v9_round41a_eternal_lutri_copies_a_real_misdirection_to_smasher() {
+    r41_redirect_v1("Necromancy", R41AboveV1::CopiedWriter);
+}
+
+#[test]
+fn flat_v9_round41b_eternal_lutri_then_redirect_above_animate_dead() {
+    r41_redirect_v1("Animate Dead", R41AboveV1::Brainstorm);
+}
+
+#[test]
+fn flat_v9_round41b_eternal_lutri_then_redirect_above_zero_value_reanimate() {
+    r41_redirect_v1("Reanimate", R41AboveV1::Brainstorm);
+}
+
+#[test]
+fn flat_v9_round41b_eternal_lutri_then_redirect_above_necromancy() {
+    r41_redirect_v1("Necromancy", R41AboveV1::Brainstorm);
+}
+
+#[test]
+fn flat_v9_round41b_eternal_lutri_then_redirect_above_a_targeted_response() {
+    r41_redirect_v1("Necromancy", R41AboveV1::Counterspell);
+}
+
+#[test]
+fn flat_v9_round41c_eternal_smasher_with_no_response_left_above_the_return() {
+    r41_redirect_v1("Necromancy", R41AboveV1::Empty);
+}
+
+#[test]
+fn flat_v9_round41c_eternal_smasher_with_only_a_copy_above_the_return() {
+    r41_redirect_v1("Necromancy", R41AboveV1::CopyOnly);
+}
+
+fn r41_painter_v1(game: &mut GameState) {
+    r40_cast_v1(game, "Painter's Servant", &[(ManaColor::C, 2)], &[]);
+    settle_choosing_v1(game, None);
+    assert_ne!(crate::eternal_legacy_e9a_v1::statics::painter_mask(game), 0);
+}
+
+#[test]
+fn flat_v9_round41d_eternal_consign_cannot_borrow_lutris_painted_confluence() {
+    r41_borrow_v1("Consign to Memory", true, true);
+}
+
+#[test]
+fn flat_v9_round41d_eternal_painter_after_the_consign_redirect_does_not_change_its_aim() {
+    let mut game = r40a_redirect_game_v1("Consign to Memory");
+    r41_painter_v1(&mut game);
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&game).unwrap();
+}
+
+#[test]
+fn flat_v9_round41d_eternal_counter_copy_cannot_use_standstills_published_trigger() {
+    use crate::eternal_cards_v1::owned_draws_v1::{standstill, JournalV1};
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    put(&mut game, actor, "Standstill", Zone::Battlefield);
+    let arbor = r39_bestow_v1(&mut game);
+    let trigger = game
+        .engine
+        .event_history
+        .iter()
+        .find_map(|row| match row {
+            CommittedEvent::EternalOwnedDrawV1 { journal } => match journal.as_ref() {
+                JournalV1::StandstillV1(standstill::JournalV1::Published { item, .. }) => {
+                    Some(*item)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("Standstill triggered on Nantuko");
+    let ritual = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    let parent = r40_cast_v1(
+        &mut game,
+        "Counterspell",
+        &[(ManaColor::U, 2)],
+        &[Target::Object(ritual)],
+    );
+    r40_necromancy_v1(&mut game, arbor);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    r39_lutri_v1(&mut game, lutri, parent, None);
+    let entry = r40_complete_v1(&mut game, arbor);
+    let [(made, id, gone)] = r39_copies_v1(&game)[..] else {
+        panic!("one Counterspell copy")
+    };
+    let aimed = targeted_row_v1(&game, ritual, id);
+    let left = r40_left_v1(&game, ritual);
+    assert!(made < aimed && aimed < left && left < gone && gone < entry);
+    r39_verdicts_v1(
+        &game,
+        "the copy used Standstill's trigger",
+        left,
+        left,
+        |state, change| {
+            let id = if change { trigger } else { id };
+            let edited = r41_rename_v1(state, made, gone, id);
+            with_history_row_v1(&edited, aimed, |row| {
+                row["Targeted"]["targeting_stack_item"] = serde_json::json!(id);
+            })
+        },
+    );
+}
+
+#[test]
+fn flat_v9_round41e_eternal_bad_destination_does_not_erase_rituals_cast_generation() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let ritual = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    r40_necromancy_v1(&mut game, arbor);
+    let counter = r40_cast_v1(
+        &mut game,
+        "Counterspell",
+        &[(ManaColor::U, 2)],
+        &[Target::Object(ritual)],
+    );
+    let entry = r40_complete_v1(&mut game, arbor);
+    let (_, _, _, generation) = r13d_cast_v1(&game, actor, "Dark Ritual");
+    let (_, _, id, _) = r13d_cast_v1(&game, actor, "Counterspell");
+    let aimed = targeted_row_v1(&game, ritual, id);
+    let left = r40_left_v1(&game, ritual);
+    assert!(aimed < left && left < r40_left_v1(&game, counter) && left < entry);
+    r39_verdicts_v1(
+        &game,
+        "wrong Ritual generation under a broken zone chain",
+        left,
+        left,
+        |state, change| {
+            let edited = with_history_row_v1(state, aimed, |row| {
+                row["Targeted"]["target_zone_change_count"] =
+                    serde_json::json!(if change { generation - 1 } else { generation });
+            });
+            let edited = with_history_row_v1(&edited, left, |row| {
+                row["ZoneChange"]["to"] =
+                    serde_json::json!(if change { Zone::Exile } else { Zone::Graveyard });
+            });
+            if change {
+                assert_eq!(
+                    crate::copy_entry_v1::zone_and_zcc_from(&edited, ritual, left),
+                    None
+                );
+            }
+            edited
+        },
+    );
+}
+
+#[test]
+fn flat_v9_round41f_eternal_saheelis_model_does_not_prove_a_dack_transfer() {
+    r41_own_smasher_v1(true);
 }
 
 /// Round 16a: as the Sprite game, Brainstorm removed instead by a cycled
