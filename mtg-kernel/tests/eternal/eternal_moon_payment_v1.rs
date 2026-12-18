@@ -180,8 +180,9 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
     }
 }
 
-/// Casts `name` from `player`'s hand with exactly its cost in the pool, so
-/// no permanent pays for it, and resolves it.
+/// Casts a permanent from hand using exactly the mana in the pool.
+/// For spells that leave mana floating or resolve to the graveyard, use
+/// `cast` and `settled` and check the expected state at the call site.
 fn cast_from_pool(
     state: &mut GameState,
     player: PlayerId,
@@ -2365,7 +2366,11 @@ fn stage_for_rain(actor: PlayerId, name: &str) -> (GameState, ObjectId) {
 }
 
 fn cast_rain(state: &mut GameState, actor: PlayerId) {
-    cast_from_pool(state, actor, "Rain of Filth", &[ManaColor::B], 0, &[]);
+    let rain = put(state, actor, "Rain of Filth", Zone::Hand);
+    pool(state, actor, &[ManaColor::B], 0);
+    cast(state, rain, &[]);
+    settled(state);
+    assert_eq!(state.objects.get(rain).zone, Zone::Graveyard);
     assert_eq!(mana(state, actor, ManaColor::B), 0);
 }
 
@@ -2471,15 +2476,16 @@ fn rain_and_stage_can_each_use_the_island_copy() {
 
         // Abeyance leaves only mana abilities. It does not make the
         // retained slot available to Rain or remove the sacrifice.
-        cast_from_pool(
-            &mut state,
-            actor,
-            "Abeyance",
-            &[ManaColor::W],
-            0,
-            &[Target::Player(actor)],
-        );
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(abeyance).zone, Zone::Graveyard);
+        assert_eq!(mana(&state, actor, ManaColor::W), 0);
+        assert_eq!(mana(&state, actor, ManaColor::C), 1);
+        assert!(!state.objects.get(stage).tapped);
         pool(&mut state, actor, &[], 1);
+        assert_eq!(mana(&state, actor, ManaColor::C), 2);
         rain_slots(&mut state, stage, &[RAIN_WITH_GRANT]);
         reject_tap(&state, Action::ActivateAbility(stage, 0));
         act(&mut state, Action::ActivateAbility(stage, RAIN_WITH_GRANT));
