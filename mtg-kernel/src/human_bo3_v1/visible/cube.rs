@@ -5,6 +5,7 @@ use super::*;
 use crate::engine::OptionalCostChoice;
 use crate::rl::{ActionSemanticV1 as A, CardStableRefV1 as Card};
 
+mod choices;
 mod facts;
 mod modes;
 
@@ -36,7 +37,11 @@ pub(in crate::human_bo3_v1) fn project(
             session.game_state(),
             action.clone(),
         );
-        rows.push((renderer.label(&display, index), index as u32));
+        let mut text = renderer.label(&display, index);
+        if let Some(extra) = renderer.facts.mana_bonus.get(&index) {
+            text.push_str(extra);
+        }
+        rows.push((text, index as u32));
     }
     distinguish(&mut rows);
     Ok(publish(state, rows, observation.acting_player, prompt_seq))
@@ -181,14 +186,19 @@ impl Renderer<'_> {
         format!("{} {kind}{occurrence}{summary}", self.card(source))
     }
 
-    fn number(&self, index: u16) -> Option<String> {
+    fn number(&self, source: &Card, index: u16) -> Option<String> {
         use crate::engine::x_choices::Kind;
         let (kind, values) = self.numbers.as_ref()?;
         let n = values.get(usize::from(index))?;
         Some(match kind {
             Kind::Mana => format!("X = {n}"),
             Kind::Life => format!("Pay {n} life (X = {n})"),
-            Kind::Kicker => format!("Kicker X = {n}"),
+            // Kicker is the issuer's catch-all for additional X costs.
+            // A splice code must never be presented as a kicker value.
+            Kind::Kicker if self.definition(source)?.kicker_cost?.x_count > 0 => {
+                format!("Kicker X = {n}")
+            }
+            Kind::Kicker => return None,
             Kind::Replicate => format!("Replicate {n} times"),
             Kind::Multikicker => format!("Kick {n} times"),
             Kind::Discard => format!("Discard {n} cards"),
@@ -569,14 +579,18 @@ impl Renderer<'_> {
                 option_count,
                 ..
             } => {
-                let name = card(source);
-                if let Some(text) = self.number(*option_index) {
-                    return format!("{name}: {text}");
+                if let Some(text) = self.number(source, *option_index) {
+                    return format!("{}: {text}", card(source));
                 }
-                if self.visible(source) {
-                    if let Some(text) = self.facts.options.get(usize::from(*option_index)) {
+                // These words are bound to this exact public issuer, which
+                // can be a historical activation from an opponent's hand.
+                if let Some(text) = self.facts.option(source, *option_index) {
+                    if let Ok(name) = self.handles.name(source) {
                         return format!("{name}: {text}");
                     }
+                }
+                let name = card(source);
+                if self.visible(source) {
                     if let Some(PendingEffectChoiceSemanticV4::Options {
                         creature_options: Some(options),
                         player,
@@ -598,11 +612,27 @@ impl Renderer<'_> {
             }
             A::ChooseEffectNumber {
                 source,
+                number: 0,
+                minimum: 0,
+                maximum: 0,
+                ..
+            } if context
+                .pending_cast
+                .as_ref()
+                .is_some_and(|p| p.source.as_ref() == Some(source))
+                && self
+                    .definition(source)
+                    .is_some_and(crate::eternal_pauper_e8b_v1::is_spliceable_arcane) =>
+            {
+                format!("{}: Do not splice", card(source))
+            }
+            A::ChooseEffectNumber {
+                source,
                 number,
                 minimum,
                 maximum,
                 ..
-            } => match self.number(0) {
+            } => match self.number(source, 0) {
                 Some(text) => format!("{}: {text}", card(source)),
                 None => format!(
                     "Choose {number} for {} ({minimum} to {maximum})",

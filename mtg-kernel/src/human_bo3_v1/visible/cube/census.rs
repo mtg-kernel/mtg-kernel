@@ -19,7 +19,7 @@ const OTHER: PlayerId = PlayerId::P1;
 const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
 const MAX_SUFFIX_PROMPTS: usize = 0;
-const MAX_NUMBER_ONLY_ROWS: usize = 405;
+const MAX_NUMBER_ONLY_ROWS: usize = 0;
 const MAX_CLIPPED: usize = 30;
 const LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -413,6 +413,7 @@ struct Search<'a> {
     expanded: HashSet<(Zone, &'static str, Option<u8>, String)>,
     branches: usize,
     acted: bool,
+    hand_root: bool,
 }
 
 fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log) -> Vec<usize> {
@@ -555,7 +556,10 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
         session
             .step(d.episode_id, d.step, index as u32)
             .unwrap_or_else(|err| panic!("{trace:?} {err:?}"));
-        search.acted |= belongs(action, b.object);
+        if belongs(action, b.object) {
+            search.acted = true;
+            search.hand_root |= t.zone == Zone::Hand && t.setup != "attack" && t.path.is_empty();
+        }
         search.queue.push_back(Branch {
             trace,
             session,
@@ -590,7 +594,14 @@ fn search_card<'a>(name: &'a str, def: &CardDef, log: &mut Log, current: &mut Op
         *current = Some(branch.trace.clone());
         visit(branch, &mut search, log);
     }
-    assert!(search.acted, "no successful source action for {name}");
+    if def.types.contains(&CardType::Land) {
+        assert!(search.acted, "no successful source action for {name}");
+    } else {
+        assert!(
+            search.hand_root,
+            "no successful root action from hand for {name}"
+        );
+    }
 }
 
 fn census() {
@@ -635,6 +646,7 @@ fn census() {
     );
     println!("Cube suffix prompts {collisions} {:?}", log.collisions);
     println!("Cube number-only rows {numbers} {:?}", log.numbers);
+    println!("Cube clipped paths {clipped} {:?}", log.clipped);
     if names.len() != 540 || ids.len() != 540 {
         failures.push(format!(
             "Expected 540 distinct names and ids, got {} and {}",
@@ -672,8 +684,13 @@ fn census() {
         ),
     ] {
         if total > limit {
+            let hint = if kind == "number-only rows" {
+                ". Add wording in cube/facts.rs, cube/choices.rs or cube/modes.rs."
+            } else {
+                ""
+            };
             failures.push(format!(
-                "Too many {kind} ({total}, limit {limit}). Counts by card {counts:?}"
+                "Too many {kind} ({total}, limit {limit}). Counts by card {counts:?}{hint}"
             ));
         }
     }
