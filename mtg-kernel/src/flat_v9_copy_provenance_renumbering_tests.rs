@@ -36501,6 +36501,7 @@ enum R39PlayV1 {
     Brainstorm,
     Commandeer,
     Smasher,
+    Ward,
 }
 
 fn r39_finish_v1(game: &mut GameState, entry: usize) {
@@ -36548,31 +36549,35 @@ fn r39_lutri_v1(
     copy
 }
 
-/// Two spells below the return. Lutri copies the second above it,
-/// except in the Smasher game where Brainstorm waits above the return.
-/// Either counter the copy and later its parent, bounce and recast Lutri
-/// while its first copy waits, or let a copied Commandeer resolve.
-fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
+fn r39_bestow_v1(state: &mut GameState) -> ObjectId {
     let actor = PlayerId::P0;
-    let mut game = ready_v1(actor);
-    let state = &mut game;
     let elves = put(state, actor, "Llanowar Elves", Zone::Battlefield);
     let nantuko = put(state, actor, "Springheart Nantuko", Zone::Hand);
     let arbor = put(state, actor.opponent(), "Dryad Arbor", Zone::Graveyard);
-    let smasher = matches!(play, R39PlayV1::Smasher).then(|| {
-        put(
-            state,
-            actor.opponent(),
-            "Reality Smasher",
-            Zone::Battlefield,
-        )
-    });
     add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     assert!(matches!(next_v1(state), Decision::CastSpellOrPass { .. }));
     act_v1(state, Action::CastSpell(nantuko));
     assert!(matches!(next_v1(state), Decision::ChooseSpellMode { .. }));
     act_v1(state, Action::ChooseSpellMode(1));
     settle_choosing_v1(state, Some(elves));
+    arbor
+}
+
+/// Two spells below the return. Lutri copies the second above it,
+/// except when Brainstorm waits above the return for Smasher or Ward.
+/// Either counter the copy and later its parent, bounce and recast Lutri
+/// while its first copy waits, or let a copied Commandeer resolve.
+fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let state = &mut game;
+    let arbor = r39_bestow_v1(state);
+    let defender = match play {
+        R39PlayV1::Smasher => Some("Reality Smasher"),
+        R39PlayV1::Ward => Some("Sedgemoor Witch"),
+        _ => None,
+    }
+    .map(|name| put(state, actor.opponent(), name, Zone::Battlefield));
 
     let (name, color) = if matches!(play, R39PlayV1::Elves) {
         let teferi = put(state, actor, "Teferi, Time Raveler", Zone::Battlefield);
@@ -36606,7 +36611,7 @@ fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
             spell
         }
         R39PlayV1::Commandeer => targeted(state, "Commandeer", 5, lower),
-        R39PlayV1::Smasher => {
+        R39PlayV1::Smasher | R39PlayV1::Ward => {
             let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
             add_mana_v1(state, actor, &[(ManaColor::R, 1)]);
             cast_v1(state, bolt, &[Target::Player(actor)]);
@@ -36684,8 +36689,8 @@ fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
         R39PlayV1::Commandeer => {
             copy(state, Some(lower));
         }
-        R39PlayV1::Smasher => {
-            let smasher = smasher.unwrap();
+        R39PlayV1::Smasher | R39PlayV1::Ward => {
+            let defender = defender.unwrap();
             let brainstorm = put(state, actor, "Brainstorm", Zone::Hand);
             add_mana_v1(state, actor, &[(ManaColor::U, 1)]);
             cast_v1(state, brainstorm, &[]);
@@ -36698,25 +36703,31 @@ fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
                         && state
                             .stack
                             .last()
-                            .is_some_and(|item| item.source == smasher)
+                            .is_some_and(|item| item.source == defender)
                 },
                 |_, decision| match decision {
                     Decision::ChooseEffectTargets { legal_targets, .. }
-                        if legal_targets.contains(&Target::Object(smasher)) =>
+                        if legal_targets.contains(&Target::Object(defender)) =>
                     {
-                        Some(Action::ChooseEffectTarget(Target::Object(smasher)))
+                        Some(Action::ChooseEffectTarget(Target::Object(defender)))
                     }
                     _ => None,
                 },
             );
             wait(state, brainstorm);
             assert_eq!(state.objects.get(parent).zone, Zone::Graveyard);
-            assert_eq!(state.objects.get(smasher).damage, 0);
+            assert_eq!(state.objects.get(defender).damage, 0);
         }
     }
     if !matches!(play, R39PlayV1::Elves) {
         add_mana_v1(state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
     }
+    let entry = r39_complete_v1(state, arbor);
+    (game, lower, entry)
+}
+
+fn r39_complete_v1(state: &mut GameState, arbor: ObjectId) -> usize {
+    let actor = PlayerId::P0;
     settle_choosing_v1(state, None);
     assert_eq!(state.objects.get(arbor).zone, Zone::Battlefield);
     assert_eq!(state.objects.get(arbor).controller, actor);
@@ -36729,7 +36740,7 @@ fn r39_return_v1(play: R39PlayV1) -> (GameState, ObjectId, usize) {
         panic!("one Arbor return")
     };
     r39_finish_v1(state, entry);
-    (game, lower, entry)
+    entry
 }
 
 /// Creations in play order, each paired with its own cessation.
@@ -36770,11 +36781,7 @@ fn r39_verdicts_v1(
     to: usize,
     rewrite: impl Fn(&GameState, bool) -> GameState,
 ) {
-    let relocate = |state: &GameState, from, to| {
-        let row = serde_json::to_value(state.engine.event_history.get(from).unwrap()).unwrap();
-        let removed = with_rows_spliced_v1(state, from, 1, &[]);
-        with_rows_spliced_v1(&removed, to, 0, &[row])
-    };
+    let relocate = |state: &GameState, from, to| r40_move_v1(state, from, to, 1);
     let altered = relocate(&rewrite(game, true), from, to);
     let restored = rewrite(&relocate(&altered, to, from), false);
     assert_eq!(restored.engine.event_history, game.engine.event_history);
@@ -36990,6 +36997,570 @@ fn flat_v9_round39d_eternal_bolt_under_brainstorm_needs_the_smasher_retarget() {
         cast + 2,
         |state, _| state.clone(),
     );
+}
+
+/// Move a run of markers (none owning a history index) to its new first
+/// position. Shift receipt indices in the rest of the history both ways.
+fn r40_move_v1(game: &GameState, from: usize, to: usize, count: usize) -> GameState {
+    let rows: Vec<_> = game.engine.event_history[from..from + count]
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap())
+        .collect();
+    let removed = with_rows_spliced_v1(game, from, count, &[]);
+    with_rows_spliced_v1(&removed, to, 0, &rows)
+}
+
+fn r40_wait_v1(game: &mut GameState, top: ObjectId, choose: Option<Target>) {
+    run_until_v1(
+        game,
+        |state, decision| {
+            matches!(
+                decision,
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ) && state.stack.last().is_some_and(|item| item.source == top)
+        },
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. } => choose
+                .filter(|target| legal_targets.contains(target))
+                .map(Action::ChooseEffectTarget),
+            _ => None,
+        },
+    );
+}
+
+fn r40_cast_v1(
+    state: &mut GameState,
+    name: &str,
+    mana: &[(ManaColor, u8)],
+    targets: &[Target],
+) -> ObjectId {
+    let actor = PlayerId::P0;
+    let spell = put(state, actor, name, Zone::Hand);
+    add_mana_v1(state, actor, mana);
+    cast_v1(state, spell, targets);
+    if let Decision::ChooseCastMode { .. } = next_v1(state) {
+        act_v1(
+            state,
+            Action::ChooseCastMode(crate::engine::CastMode::Normal),
+        );
+    }
+    r40_wait_v1(state, spell, None);
+    spell
+}
+
+fn r40_necromancy_v1(game: &mut GameState, arbor: ObjectId) {
+    let necro = r40_cast_v1(
+        game,
+        "Necromancy",
+        &[(ManaColor::B, 1), (ManaColor::C, 2)],
+        &[],
+    );
+    run_until_v1(
+        game,
+        |state, d| {
+            matches!(
+                d,
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ) && state.stack.last().is_some_and(|item| {
+                item.source == necro
+                    && item.kind == crate::state::StackItemKind::TriggeredAbility
+                    && item.targets == [Target::Object(arbor)]
+            })
+        },
+        |_, d| match d {
+            Decision::ChooseTargets { spell, .. } if *spell == necro => {
+                Some(Action::ChooseTarget(Target::Object(arbor)))
+            }
+            _ => None,
+        },
+    );
+}
+
+fn r40_complete_v1(game: &mut GameState, arbor: ObjectId) -> usize {
+    add_mana_v1(game, PlayerId::P0, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    r39_complete_v1(game, arbor)
+}
+
+fn r40_left_v1(game: &GameState, spell: ObjectId) -> usize {
+    let [left] = r9e_moves_v1(game, spell, 0..game.engine.event_history.len())[..] else {
+        panic!(
+            "expected a single departure for {}",
+            game.objects.get(spell).name
+        )
+    };
+    left
+}
+
+fn r40_redirect_v1(game: &mut GameState, target: ObjectId) -> ObjectId {
+    r40_cast_v1(
+        game,
+        "Misdirection",
+        &[(ManaColor::U, 2), (ManaColor::C, 3)],
+        &[Target::Object(target)],
+    )
+}
+
+fn r40_storm_v1(game: &mut GameState) -> Target {
+    let weather = r40_cast_v1(
+        game,
+        "Weather the Storm",
+        &[(ManaColor::G, 1), (ManaColor::C, 1)],
+        &[],
+    );
+    let trigger = game.stack.last().unwrap();
+    assert_eq!(trigger.source, weather);
+    assert_eq!(trigger.kind, crate::state::StackItemKind::TriggeredAbility);
+    Target::StackItem(trigger.v4.stack_item_id)
+}
+
+fn r40_ability_counter_v1(game: &mut GameState, name: &str, trigger: Target) -> ObjectId {
+    let generic = u8::from(name == "Spider-Sense");
+    let parent = r40_cast_v1(
+        game,
+        name,
+        &[(ManaColor::U, 1), (ManaColor::C, generic)],
+        &[trigger],
+    );
+    assert_eq!(game.stack.last().unwrap().targets, [trigger]);
+    parent
+}
+
+/// The first object the copy names is a legal new target, chosen by
+/// Misdirection after Lutri kept the Storm trigger as the copy's target.
+fn r40a_redirect_game_v1(name: &str) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let lower = if name == "Consign to Memory" {
+        r40_cast_v1(&mut game, "Lotus Petal", &[], &[])
+    } else {
+        r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[])
+    };
+    let storm = r40_storm_v1(&mut game);
+    let parent = r40_ability_counter_v1(&mut game, name, storm);
+    r40_necromancy_v1(&mut game, arbor);
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    let copy = r39_lutri_v1(&mut game, lutri, parent, None);
+    assert_eq!(game.stack.last().unwrap().targets, [storm]);
+    let writer = r40_redirect_v1(&mut game, copy);
+    r40_wait_v1(&mut game, copy, Some(Target::Object(lower)));
+    assert_eq!(game.stack.last().unwrap().targets, [Target::Object(lower)]);
+    let entry = r40_complete_v1(&mut game, arbor);
+    let [(made, identity, ceased)] = r39_copies_v1(&game)[..] else {
+        panic!("the original counter stopped Storm")
+    };
+    let aimed = targeted_row_v1(&game, lower, identity);
+    assert!(targeted_after_v1(&game, made + 1, copy) < aimed);
+    assert_eq!(aimed + 1, r40_left_v1(&game, writer));
+    assert!(aimed + 1 < r40_left_v1(&game, lower) && r40_left_v1(&game, lower) < ceased);
+    assert!(ceased < entry);
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&game).unwrap();
+}
+
+#[test]
+fn flat_v9_round40a_eternal_consign_copy_redirects_from_storm_to_petal() {
+    r40a_redirect_game_v1("Consign to Memory");
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round40a_popular_spider_sense_copy_redirects_from_storm_to_ritual() {
+    r40a_redirect_game_v1("Spider-Sense");
+}
+
+/// In the linked game the waiting Necromancy is itself a legal new
+/// target. Give Misdirection a second Storm trigger to choose instead,
+/// so the copy still writes no object marker and the return survives.
+fn r40a_borrow_v1(name: &str, linked: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let storm = r40_storm_v1(&mut game);
+    let other = linked.then(|| r40_storm_v1(&mut game));
+    let ritual = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    let parent = r40_ability_counter_v1(&mut game, name, storm);
+    r40_necromancy_v1(&mut game, arbor);
+    let unrelated = (!linked).then(|| {
+        let recall = r40_cast_v1(
+            &mut game,
+            "Ancestral Recall",
+            &[(ManaColor::U, 1)],
+            &[Target::Player(actor)],
+        );
+        r40_redirect_v1(&mut game, recall)
+    });
+    let lutri = put(&mut game, actor, "Lutri, the Spellchaser", Zone::Hand);
+    let copy = r39_lutri_v1(&mut game, lutri, parent, None);
+    assert_eq!(game.stack.last().unwrap().targets, [storm]);
+    let (writer, top) = if let Some(writer) = unrelated {
+        let counter = r40_cast_v1(
+            &mut game,
+            "Counterspell",
+            &[(ManaColor::U, 2)],
+            &[Target::Object(copy)],
+        );
+        let opponent = actor.opponent();
+        let force = put(&mut game, opponent, "Force of Will", Zone::Hand);
+        add_mana_v1(&mut game, opponent, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+        act_v1(&mut game, Action::Pass);
+        cast_v1(&mut game, force, &[Target::Object(counter)]);
+        r40_wait_v1(&mut game, copy, None);
+        assert_eq!(game.objects.get(counter).zone, Zone::Graveyard);
+        (writer, copy)
+    } else {
+        let writer = r40_redirect_v1(&mut game, copy);
+        (writer, writer)
+    };
+    r40_cast_v1(
+        &mut game,
+        "Chain of Vapor",
+        &[(ManaColor::U, 1)],
+        &[Target::Object(lutri)],
+    );
+    r40_wait_v1(&mut game, top, None);
+    assert_eq!(game.objects.get(lutri).zone, Zone::Hand);
+    r39_lutri_v1(&mut game, lutri, ritual, None);
+    if let Some(target) = other {
+        r40_wait_v1(&mut game, copy, Some(target));
+        assert_eq!(game.stack.last().unwrap().targets, [target]);
+    }
+    let entry = r40_complete_v1(&mut game, arbor);
+    let [(made, first, ceased), (again, _, gone)] = r39_copies_v1(&game)[..] else {
+        panic!("the two Lutri copies")
+    };
+    let aimed = targeted_after_v1(&game, made + 1, ritual);
+    let Some(CommittedEvent::Targeted {
+        targeting_stack_item: trigger,
+        ..
+    }) = game.engine.event_history.get(aimed)
+    else {
+        unreachable!()
+    };
+    let exit = r40_left_v1(&game, writer);
+    let left = r40_left_v1(&game, ritual);
+    assert!(targeted_after_v1(&game, made + 1, copy) < aimed && aimed < again);
+    assert!(
+        again < gone
+            && gone < exit
+            && gone < ceased
+            && ceased < entry
+            && exit < entry
+            && entry < left
+    );
+    assert!(!game.engine.event_history.iter().any(|row| {
+        matches!(row, CommittedEvent::Targeted { targeting_stack_item, .. } if *targeting_stack_item == first)
+    }));
+    r39_verdicts_v1(
+        &game,
+        "the copy borrowed Lutri's later aim",
+        left,
+        aimed + 2,
+        |state, change| {
+            let (state, id) = if change {
+                (state.clone(), *trigger)
+            } else {
+                (r40_move_v1(state, aimed + 1, exit, 1), first)
+            };
+            let state = with_history_row_v1(&state, made, |row| {
+                row["SpellCopyCreatedV1"]["stack_item_id"] = serde_json::json!(id);
+            });
+            let state = with_history_row_v1(&state, ceased, |row| {
+                row["SpellCopyCeasedV1"]["stack_item_id"] = serde_json::json!(id);
+            });
+            if change {
+                r40_move_v1(&state, exit, aimed + 1, 1)
+            } else {
+                state
+            }
+        },
+    );
+}
+
+#[test]
+fn flat_v9_round40a_eternal_consign_cannot_borrow_an_unrelated_misdirection() {
+    r40a_borrow_v1("Consign to Memory", false);
+}
+
+#[test]
+fn flat_v9_round40a_eternal_misdirected_consign_cannot_take_lutris_ritual() {
+    r40a_borrow_v1("Consign to Memory", true);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn flat_v9_round40a_popular_spider_sense_cannot_borrow_an_unrelated_misdirection() {
+    r40a_borrow_v1("Spider-Sense", false);
+}
+
+#[test]
+fn flat_v9_round40b_eternal_recall_redirect_cannot_explain_bolts_departure() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let elves = put(
+        &mut game,
+        actor.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let bolt = r40_cast_v1(
+        &mut game,
+        "Lightning Bolt",
+        &[(ManaColor::R, 1)],
+        &[Target::Object(elves)],
+    );
+    r40_necromancy_v1(&mut game, arbor);
+    r40_cast_v1(&mut game, "Brainstorm", &[(ManaColor::U, 1)], &[]);
+    let recall = r40_cast_v1(
+        &mut game,
+        "Ancestral Recall",
+        &[(ManaColor::U, 1)],
+        &[Target::Player(actor)],
+    );
+    let writer = r40_redirect_v1(&mut game, recall);
+    let entry = r40_complete_v1(&mut game, arbor);
+    let (cast, _, identity, _) = r13d_cast_v1(&game, actor, "Lightning Bolt");
+    let aimed = targeted_row_v1(&game, elves, identity);
+    assert!(matches!(game.engine.event_history.get(aimed + 1),
+        Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. }) if *targeting_stack_item == identity));
+    let exit = r40_left_v1(&game, writer);
+    let left = r40_left_v1(&game, bolt);
+    assert!(aimed + 1 < cast && cast < exit && exit < r40_left_v1(&game, recall));
+    assert!(r40_left_v1(&game, recall) < entry && entry < left);
+    // The two original markers now look like a retarget just before
+    // Misdirection left, with Recall still above Brainstorm.
+    r39_verdicts_v1(
+        &game,
+        "Bolt borrowed Recall's redirector",
+        left,
+        exit + 1,
+        |state, change| {
+            if change {
+                r40_move_v1(state, aimed, exit - 2, 2)
+            } else {
+                r40_move_v1(state, exit - 2, aimed, 2)
+            }
+        },
+    );
+}
+
+/// Commandeer chooses the opposing player for discard and our own
+/// Reality Smasher for damage. Only the player accounts for the crime.
+#[test]
+fn flat_v9_round40b_eternal_own_smasher_and_opposing_player_do_not_counter_command() {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let own = put(&mut game, actor, "Reality Smasher", Zone::Battlefield);
+    let command = put(&mut game, actor, "Kolaghan's Command", Zone::Hand);
+    add_mana_v1(
+        &mut game,
+        actor,
+        &[(ManaColor::B, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    cast_v1(&mut game, command, &[]);
+    act_v1(&mut game, Action::ChooseSpellMode(4));
+    for _ in 0..2 {
+        act_v1(&mut game, Action::ChooseTarget(Target::Player(actor)));
+    }
+    r40_wait_v1(&mut game, command, None);
+    r40_necromancy_v1(&mut game, arbor);
+    let response = r40_cast_v1(&mut game, "Brainstorm", &[(ManaColor::U, 1)], &[]);
+    let writer = r40_cast_v1(
+        &mut game,
+        "Commandeer",
+        &[(ManaColor::U, 2), (ManaColor::C, 5)],
+        &[Target::Object(command)],
+    );
+    for target in [Target::Player(actor.opponent()), Target::Object(own)] {
+        run_until_v1(
+            &mut game,
+            |_, d| matches!(d, Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets.contains(&target)),
+            |_, _| None,
+        );
+        act_v1(&mut game, Action::ChooseEffectTarget(target));
+    }
+    let entry = r40_complete_v1(&mut game, arbor);
+    assert_eq!(game.objects.get(own).damage, 2);
+    let (_, _, identity, _) = r13d_cast_v1(&game, actor, "Kolaghan's Command");
+    let aimed = targeted_row_v1(&game, own, identity);
+    let exit = r40_left_v1(&game, writer);
+    assert_eq!(exit, aimed + 2);
+    assert!(matches!(game.engine.event_history.get(aimed + 1),
+        Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
+            if *player == actor && *targeting_stack_item == identity));
+    let left = r40_left_v1(&game, command);
+    assert!(exit < r40_left_v1(&game, response) && entry < left);
+    r39_verdicts_v1(
+        &game,
+        "own Smasher countered Command",
+        left,
+        exit + 1,
+        |state, _| state.clone(),
+    );
+}
+
+#[test]
+fn flat_v9_round40c_eternal_wrong_destination_cannot_hide_bolt_under_brainstorm() {
+    let (game, _, entry) = r39_return_v1(R39PlayV1::Smasher);
+    let actor = PlayerId::P0;
+    let (_, bolt, _, generation) = r13d_cast_v1(&game, actor, "Lightning Bolt");
+    let (cast, ..) = r13d_cast_v1(&game, actor, "Brainstorm");
+    let left = r40_left_v1(&game, bolt);
+    assert!(cast + 1 < left && left < entry);
+    assert_eq!(
+        crate::copy_entry_v1::zone_and_zcc_from(&game, bolt, left),
+        Some((Zone::Stack, generation))
+    );
+    r39_verdicts_v1(
+        &game,
+        "early Bolt with an unreadable generation",
+        left,
+        cast + 2,
+        |state, change| {
+            let edited = with_history_row_v1(state, left, |row| {
+                row["ZoneChange"]["to"] =
+                    serde_json::json!(if change { Zone::Exile } else { Zone::Graveyard });
+            });
+            if change {
+                assert_eq!(
+                    crate::copy_entry_v1::zone_and_zcc_from(&edited, bolt, left),
+                    None
+                );
+            }
+            edited
+        },
+    );
+}
+
+/// A real Stack -> Graveyard -> Exile chain rewinds both moves. Ward,
+/// like Reality Smasher, can counter the redirected Bolt above Brainstorm.
+#[test]
+fn flat_v9_round40c_eternal_ward_redirect_then_lion_sash_exiles_bolt() {
+    let (mut game, _, entry) = r39_return_v1(R39PlayV1::Ward);
+    let actor = PlayerId::P0;
+    let (_, bolt, identity, generation) = r13d_cast_v1(&game, actor, "Lightning Bolt");
+    let witch = r9g_named_v1(&game, "Sedgemoor Witch", actor.opponent()).unwrap();
+    let aimed = targeted_row_v1(&game, witch, identity);
+    let left = r40_left_v1(&game, bolt);
+    let (_, response, ..) = r13d_cast_v1(&game, actor, "Brainstorm");
+    assert!(aimed < left && left < r40_left_v1(&game, response) && left < entry);
+    let sash = put(&mut game, actor, "Lion Sash", Zone::Battlefield);
+    add_mana_v1(&mut game, actor, &[(ManaColor::W, 1)]);
+    activate_v1(&mut game, sash, 0, &[Target::Object(bolt)]);
+    settle_choosing_v1(&mut game, None);
+    assert_eq!(game.objects.get(bolt).zone, Zone::Exile);
+    assert_eq!(
+        crate::copy_entry_v1::zone_and_zcc_from(&game, bolt, left),
+        Some((Zone::Stack, generation))
+    );
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::validate_retained(&game).unwrap();
+}
+
+/// Flash Beseech with Teferi and bargain away the Key. Its free cast
+/// puts Animate Dead above the Ritual, without granting the Aura flash.
+fn r40d_animate_v1(game: &mut GameState, arbor: ObjectId) {
+    let actor = PlayerId::P0;
+    let key = put(game, actor, "Voltaic Key", Zone::Battlefield);
+    let aura = library_hit_v1(game, actor, "Animate Dead");
+    let beseech = put(game, actor, "Beseech the Mirror", Zone::Hand);
+    add_mana_v1(game, actor, &[(ManaColor::B, 3), (ManaColor::C, 1)]);
+    cast_v1(game, beseech, &[]);
+    run_until_v1(
+        game,
+        |state, d| {
+            matches!(
+                d,
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ) && state.stack.last().is_some_and(|item| {
+                item.source == aura && item.kind == crate::state::StackItemKind::TriggeredAbility
+            })
+        },
+        |_, d| match d {
+            Decision::ChooseEffectOption { source, .. } if *source == beseech => {
+                Some(Action::ChooseEffectOption(1))
+            }
+            Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&key) => {
+                Some(Action::ChooseCostTarget(key))
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(aura)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(aura)))
+            }
+            Decision::ChooseTargets { spell, .. } if *spell == aura => {
+                Some(Action::ChooseTarget(Target::Object(arbor)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(game.objects.get(key).zone, Zone::Graveyard);
+}
+
+fn r40d_response_v1(animate: bool) {
+    let actor = PlayerId::P0;
+    let mut game = ready_v1(actor);
+    let arbor = r39_bestow_v1(&mut game);
+    let teferi = put(&mut game, actor, "Teferi, Time Raveler", Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut game, teferi, 4);
+    activate_v1(&mut game, teferi, 0, &[]);
+    settle_choosing_v1(&mut game, None);
+    let ritual = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    // The second Ritual really leaves through the return. The first
+    // has no later target marker that would independently prove it live.
+    let second = r40_cast_v1(&mut game, "Dark Ritual", &[(ManaColor::B, 1)], &[]);
+    if animate {
+        r40d_animate_v1(&mut game, arbor);
+    } else {
+        r40_cast_v1(
+            &mut game,
+            "Reanimate",
+            &[(ManaColor::B, 1)],
+            &[Target::Object(arbor)],
+        );
+    }
+    let response = r40_cast_v1(&mut game, "Brainstorm", &[(ManaColor::U, 1)], &[]);
+    let counter = r40_cast_v1(
+        &mut game,
+        "Counterspell",
+        &[(ManaColor::U, 2)],
+        &[Target::Object(second)],
+    );
+    let entry = r40_complete_v1(&mut game, arbor);
+    let (cast, ..) = r13d_cast_v1(&game, actor, "Brainstorm");
+    let aimed = targeted_after_v1(&game, cast + 2, second);
+    let left = r40_left_v1(&game, ritual);
+    let countered = r40_left_v1(&game, second);
+    let exit = r40_left_v1(&game, counter);
+    assert!(cast + 1 < aimed && aimed < countered && countered < exit);
+    let resolved = r40_left_v1(&game, response);
+    assert!(exit < resolved && resolved < entry && entry < left);
+    r39_verdicts_v1(
+        &game,
+        "the first Ritual left under Brainstorm after Counterspell",
+        left,
+        exit + 1,
+        |state, _| state.clone(),
+    );
+}
+
+#[test]
+fn flat_v9_round40d_eternal_animate_dead_cannot_lose_both_rituals_under_brainstorm() {
+    r40d_response_v1(true);
+}
+
+#[test]
+fn flat_v9_round40d_eternal_zero_value_reanimate_cannot_lose_both_rituals_under_brainstorm() {
+    r40d_response_v1(false);
 }
 
 /// Round 16a: as the Sprite game, Brainstorm removed instead by a cycled
