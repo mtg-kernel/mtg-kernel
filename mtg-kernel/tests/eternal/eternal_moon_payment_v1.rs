@@ -2019,6 +2019,181 @@ fn arena_uses_academys_forest_tap_only_when_its_blue_surplus_leaves_no_room() {
     }
 }
 
+// This time the Sprawls are on the payer itself. Academy has its full
+// printed yield and a one-green tap. Leave just one Myr able to convoke.
+fn academy_with_blue_sprawls(actor: PlayerId, count: usize) -> (GameState, ObjectId, ObjectId) {
+    let mut state = game(actor);
+    let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+    put(
+        &mut state,
+        actor.opponent(),
+        "Yavimaya, Cradle of Growth",
+        Zone::Battlefield,
+    );
+    for _ in 0..count {
+        enchant_with_sprawl(&mut state, actor, academy, ManaColor::U);
+    }
+    let myr = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    for _ in 1..255 {
+        let other = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        state.objects.get_mut(other).tapped = true;
+    }
+    (state, academy, myr)
+}
+
+#[test]
+fn academy_retries_its_forest_tap_only_when_its_own_sprawls_overflow() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        for count in [1, 2] {
+            let (mut state, academy, _) = academy_with_blue_sprawls(actor, count);
+            let ring = put(&mut state, actor, "Sol Ring", Zone::Hand);
+            let ponder = put(&mut state, actor, "Ponder", Zone::Hand);
+            let mut game = reload_mana_game(&state);
+            // Green can pay the generic cost, never the blue pip.
+            assert_eq!(castable(&mut game, ponder), count == 1);
+            let cost = &CARD_DEFS[game.objects.get(ring).card_def as usize].cost;
+            let plan = mana::can_pay(cost, 0, actor, &game).unwrap();
+            let color = if count == 1 { U } else { G };
+            assert_eq!(plan.taps, [(academy, color)]);
+            if count == 1 {
+                assert!(plan.granted_taps.is_empty());
+            } else {
+                assert_eq!(plan.granted_taps, [academy]);
+            }
+            let start = game.engine.event_history.len();
+            cast(&mut game, ring, &[]);
+            assert!(matches!(next(&mut game), Decision::CastSpellOrPass { .. }));
+            let loaded = reload_mana_game(&game);
+            assert_eq!(loaded.stack.last().unwrap().source, ring);
+            assert!(loaded.objects.get(academy).tapped);
+            let events = loaded
+                .engine
+                .event_history
+                .range_v2(start..)
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::Tap { .. } | CommittedEvent::ManaAdded { .. }
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut expected = vec![
+                CommittedEvent::Tap { object: academy },
+                added(actor, color),
+                CommittedEvent::ManaAdded {
+                    player: actor,
+                    colors: vec![U; count],
+                },
+            ];
+            if count == 1 {
+                expected.push(CommittedEvent::ManaAdded {
+                    player: actor,
+                    colors: vec![U; 254],
+                });
+            }
+            assert_eq!(events, expected);
+            let blue = if count == 1 { 255 } else { 2 };
+            assert_eq!(
+                loaded.players[actor.index()].mana_pool,
+                [0, blue, 0, 0, 0, 0]
+            );
+        }
+    }
+}
+
+#[test]
+fn academy_grant_keeps_other_payments_first_and_still_checks_trigger_room() {
+    use ManaColor::U;
+    for actor in [P0, P1] {
+        let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
+        let mut other = state.clone();
+        let mountain = put(&mut other, actor, "Mountain", Zone::Battlefield);
+        let ring = put(&mut other, actor, "Sol Ring", Zone::Hand);
+        cast(&mut other, ring, &[]);
+        assert!(matches!(next(&mut other), Decision::CastSpellOrPass { .. }));
+        assert!(!other.objects.get(academy).tapped);
+        assert!(other.objects.get(mountain).tapped);
+        assert_eq!(other.players[actor.index()].mana_pool, [0; 6]);
+
+        // Paying a green pip leaves all the floating blue in the pool.
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
+        state.players[actor.index()].mana_pool[U.pool_index()] = 254;
+        assert!(!castable(&mut state, elves));
+        reject_tap(&state, Action::CastSpell(elves));
+        state.players[actor.index()].mana_pool[U.pool_index()] = 253;
+        cast(&mut state, elves, &[]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert!(state.objects.get(academy).tapped);
+        assert_eq!(mana(&state, actor, U), 255);
+    }
+}
+
+#[test]
+fn academy_grant_pays_for_exert_after_its_own_sprawls_rule_out_blue() {
+    use ManaColor::{G, R, U};
+    for actor in [P0, P1] {
+        let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        assert!(!first_ability_offered(&mut state, arena));
+        put(
+            &mut state,
+            actor.opponent(),
+            "Mycosynth Lattice",
+            Zone::Battlefield,
+        );
+        assert!(first_ability_offered(&mut state, arena));
+        assert_eq!(
+            tap_events(&mut state, Action::ActivateAbility(arena, 0)),
+            [
+                CommittedEvent::Tap { object: academy },
+                added(actor, G),
+                CommittedEvent::ManaAdded {
+                    player: actor,
+                    colors: vec![U, U]
+                },
+                CommittedEvent::Tap { object: arena },
+            ]
+        );
+        let loaded = reload_mana_game(&state);
+        assert_eq!(loaded.players[actor.index()].mana_pool, [0, 2, 0, 0, 0, 0]);
+        check_arena_mana(&loaded, actor, arena, R, 2);
+    }
+}
+
+#[test]
+fn academy_grant_keeps_convoke_separate_from_the_mana_tap() {
+    use engine::CastMode;
+    for actor in [P0, P1] {
+        let (mut state, academy, myr) = academy_with_blue_sprawls(actor, 2);
+        let meeting = put(&mut state, actor, "Meeting of Minds", Zone::Hand);
+        // Paying two generic with blue leaves room for both triggers.
+        // Convoking one of them leaves only one for Academy to pay.
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, meeting, &[]);
+        assert!(matches!(next(&mut state), Decision::ChooseCastMode { .. }));
+        act(&mut state, Action::ChooseCastMode(CastMode::Alternative));
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectTargets { legal_targets, can_finish: false, .. }
+                if legal_targets == [Target::Object(myr)]
+        ));
+        act(&mut state, Action::ChooseEffectTarget(Target::Object(myr)));
+        let mut loaded = reload_mana_game(&state);
+        act(&mut loaded, Action::FinishEffectSelection);
+        assert!(matches!(
+            next(&mut loaded),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(loaded.stack.last().unwrap().source, meeting);
+        assert!(loaded.objects.get(myr).tapped);
+        assert!(loaded.objects.get(academy).tapped);
+        assert_eq!(loaded.players[actor.index()].mana_pool, [0, 2, 0, 0, 0, 0]);
+    }
+}
+
 #[test]
 fn arena_pays_before_sprawl_returns_red_to_a_full_pool() {
     for actor in [P0, P1] {

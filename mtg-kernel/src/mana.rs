@@ -195,6 +195,14 @@ pub struct ManaSource {
 }
 
 impl ManaSource {
+    #[cfg(feature = "eternal-fixtures")]
+    fn retain_granted_choices(&mut self) {
+        let grants = self.granted_colors;
+        self.choices
+            .retain(|color| grants & (1 << color.pool_index()) != 0);
+        self.yield_per_tap = 1;
+    }
+
     fn yield_for(&self, _color: ManaColor) -> u8 {
         #[cfg(feature = "eternal-fixtures")]
         if self.granted_colors & (1 << _color.pool_index()) != 0 {
@@ -1259,8 +1267,20 @@ fn solve_with_tap_bonuses<T>(
     #[cfg(feature = "eternal-fixtures")]
     {
         let mut sources = std::borrow::Cow::Borrowed(sources);
+        let mut deferred_grants = Vec::<(usize, Vec<ManaColor>)>::new();
         loop {
-            let (mut plan, payment) = solve(&sources)?;
+            let Some((mut plan, payment)) = solve(&sources) else {
+                // Preserve every payment found by skipping an overflowing
+                // land. Only if that fails, try its one-mana grants in the
+                // same slots so Convoke and Improvise aliases stay valid.
+                if deferred_grants.is_empty() {
+                    return None;
+                }
+                for (index, choices) in deferred_grants.drain(..) {
+                    sources.to_mut()[index].choices = choices;
+                }
+                continue;
+            };
             // The solver has restored physical ids and removed Convoke taps.
             let mut max_yield = 1;
             for (i, source) in sources.iter().enumerate() {
@@ -1288,11 +1308,21 @@ fn solve_with_tap_bonuses<T>(
             }) else {
                 return Some((plan, payment));
             };
-            // Retry without the overflowing mana ability. Keep the physical
-            // permanent available to convoke or improvise. Each retry removes
-            // a previously available source and never mutates the game.
+            // Each mana source can be removed at most twice. A grant-only
+            // retry has yield one and cannot be deferred again.
             let (index, _) = source_for(full)?;
-            sources.to_mut()[index].choices.clear();
+            let source = &mut sources.to_mut()[index];
+            if source.yield_per_tap > 1
+                && source.granted_colors != 0
+                && !plan.granted_taps.contains(&full)
+            {
+                source.retain_granted_choices();
+                if !source.choices.is_empty() {
+                    deferred_grants.push((index, std::mem::take(&mut source.choices)));
+                }
+            } else {
+                source.choices.clear();
+            }
         }
     }
 }
@@ -2412,9 +2442,7 @@ pub(crate) fn pay_from_granted_tap_v1(
     let mut land = gather_sources(player, state)
         .into_iter()
         .find(|source| source.id == payer)?;
-    let grants = land.granted_colors;
-    land.choices
-        .retain(|color| grants & (1 << color.pool_index()) != 0);
+    land.retain_granted_choices();
     solve_in_state(
         cost.pips,
         cost.generic_for_x(0),
