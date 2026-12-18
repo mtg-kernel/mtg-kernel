@@ -206,29 +206,48 @@ fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
     };
     for actor in [PlayerId::P0, PlayerId::P1] {
         for environment in [false, true] {
-            let state = library_tests::fixture(actor, 1, &names, false, true, true);
-            let root =
-                FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
-            let initial = root.state.clone();
-            let expected = visible(&root);
-            // Resolving the Hawk in Foundations records even an unobserved
-            // battlefield entry. Frozen V4 refuses to sample across that
-            // journal. Require the precise refusal on both RNG paths.
+            // A real Hawk entry records a journal that frozen sampling cannot
+            // rebind. Check both samplers before replaying the staged trigger.
             if crate::garruks_uprising_v1::records_entry_observations() {
+                let state = crate::rl_session::search_library_fixture_v3(
+                    actor, 1, &names, false, true, true,
+                );
+                let live =
+                    FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
+                let initial = live.state.clone();
+                let expected = visible(&live);
                 assert!(initial
                     .engine
                     .event_history
                     .iter()
                     .any(crate::garruks_uprising_v1::is_history));
-                assert_eq!(
-                    root.kernel_search_redeterminized_clone_mode_v4(81, mode)
-                        .err(),
-                    Some(Error::HiddenReferenceConflict)
-                );
-                assert_eq!(root.state, initial);
-                assert_eq!(visible(&root), expected);
-                continue;
+                // Both reject the entry journal before shuffling, but only
+                // FutureChanceV3 classifies a hidden reference separately.
+                for (sampler, refusal) in [
+                    (
+                        V4SearchSampleMode::LibraryChoiceV2,
+                        Error::HiddenStateContract,
+                    ),
+                    (
+                        V4SearchSampleMode::FutureChanceV3,
+                        Error::HiddenReferenceConflict,
+                    ),
+                ] {
+                    assert_eq!(
+                        live.kernel_search_redeterminized_clone_mode_v4(81, sampler)
+                            .err(),
+                        Some(refusal),
+                        "{sampler:?} {actor:?} environment={environment}"
+                    );
+                    assert_eq!(live.state, initial);
+                    assert_eq!(visible(&live), expected);
+                }
             }
+            let state = library_tests::sampling_fixture(actor, 1, &names, false, true, true);
+            let root =
+                FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
+            let initial = root.state.clone();
+            let expected = visible(&root);
             let sample = |seed| {
                 root.kernel_search_redeterminized_clone_mode_v4(seed, mode)
                     .unwrap()

@@ -77,6 +77,8 @@ pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exile
 
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
+pub(crate) mod x_choices;
+use x_choices::{staged_x_options_v1, Stage as XStage};
 #[path = "counter_distribution_v1.rs"]
 mod counter_distribution_v1;
 pub(crate) mod manual_payment_v1;
@@ -15552,6 +15554,17 @@ fn escape_extra_exile_open(state: &GameState) -> bool {
     })
 }
 
+pub(crate) fn pending_escape_cost_v1(
+    definition: &card_def::CardDef,
+    pending: &PendingCast,
+) -> Option<&'static [CostComponent]> {
+    spell_costs_v1::escape_cost_for_mode_v1(
+        definition,
+        pending.source_contract.breach_escape(),
+        pending.mode_chosen.unwrap_or(0),
+    )
+}
+
 /// One object-cost group of a staged Escape cast, in payment order: the
 /// escape cost's own graveyard exile, or a printed cost paid with it (an
 /// additional cost, or a bargain or casualty sacrifice).
@@ -15609,7 +15622,8 @@ fn staged_cast_x_options_v1(
     if payable_splice_codes(def, pending, state).is_some() {
         return Err("a staged Escape cast choosing splices has no cost record".to_string());
     }
-    let options = payable_cast_x(def, pending, state).ok_or("no payable X")?;
+    let (_, options) =
+        staged_x_options_v1(XStage::Cast(state, def, pending)).ok_or("no payable X")?;
     if options.full_range() {
         return Ok(None);
     }
@@ -18547,12 +18561,12 @@ pub(crate) fn validate_full_range_cast_x_v59(
     if pending.controller != player
         || pending.spell != spell
         || pending_cast_action_stage(state, pending)? != PendingCastActionStage::ChooseXValue
-        || !payable_cast_x(
+        || !staged_x_options_v1(XStage::Cast(
+            state,
             &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
             pending,
-            state,
-        )
-        .is_some_and(|options| options.full_range())
+        ))
+        .is_some_and(|(_, options)| options.full_range())
     {
         return Err("full-range X differs from its genuine pending cast".into());
     }
@@ -19616,15 +19630,8 @@ fn rich_mana_ability_amount(
     }
 }
 
-fn fixed_colors_fit_in_pool(mut pool: [u8; 6], colors: &[ManaColor]) -> bool {
-    for &color in colors {
-        let slot = &mut pool[color.pool_index()];
-        let Some(next) = slot.checked_add(1) else {
-            return false;
-        };
-        *slot = next;
-    }
-    true
+fn fixed_colors_fit_in_pool(pool: [u8; 6], colors: &[ManaColor]) -> bool {
+    mana::pool_after_add(pool, colors).is_some()
 }
 
 /// `rich_mana_ability_amount` for an ability of `source`, which also reads the
@@ -20104,11 +20111,23 @@ fn available_mana_ability_choices_unreplaced_into(
     let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
         return;
     };
+    let plain_tap_fits = |color: ManaColor| {
+        if state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX {
+            return true;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            replaced_mana_v1::menu_checks_tap(state, source, color, 1)
+        }
+        #[cfg(not(feature = "eternal-fixtures"))]
+        {
+            false
+        }
+    };
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
-            && (state.players[player.index()].mana_pool[ManaColor::C.pool_index()] < u8::MAX
-                || tap_output_will_be_replaced(state, source, ManaAbilityCostDef::TapSelf, false))
+            && plain_tap_fits(ManaColor::C)
         {
             out.push(ManaColor::C);
         }
@@ -20125,7 +20144,9 @@ fn available_mana_ability_choices_unreplaced_into(
     }
     if !(object.tapped || creature_summoning_sick(state, source, def)) {
         for color in crate::standard_legends_v1::katilda_mana_colors(state, source) {
-            out.push(color);
+            if plain_tap_fits(color) {
+                out.push(color);
+            }
         }
     }
     // Counters are costs of the printed ability alone.
@@ -20167,13 +20188,6 @@ fn available_mana_ability_choices_unreplaced_into(
                 {
                     continue;
                 }
-            }
-            if crate::heraldic_banner_v1::owns_definition(object.card_def)
-                && state.players[player.index()].mana_pool[color.pool_index()]
-                    .checked_add(1)
-                    .is_none()
-            {
-                continue;
             }
             if let Some(rich) = def.mana_ability_def {
                 if rich.amount == ManaAbilityAmountDef::EachControlledPermanentColor {
@@ -20224,6 +20238,17 @@ fn available_mana_ability_choices_unreplaced_into(
                     {
                         continue;
                     }
+                }
+            } else {
+                let fits = match def.conditional_tap_yield {
+                    Some(value) => tap_output_fits(state, player, source, color, value),
+                    None => plain_tap_fits(color),
+                };
+                #[cfg(feature = "popular-202612-fixtures")]
+                let fits =
+                    fits || amber_mask == Some(0) || crate::popular_w07_v1::tablet(state, source);
+                if !fits {
+                    continue;
                 }
             }
             if !out.contains(color) {
@@ -20519,6 +20544,38 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
     )
 }
 
+fn tap_output_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    value: DynamicValueDef,
+) -> bool {
+    let pool = state.players[player.index()].mana_pool;
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        // Only Tron has a conditional yield in these catalogs.
+        let _ = source;
+        let room = u8::MAX - pool[color.pool_index()];
+        room >= 3 || mana::conditional_tap_yield(value, player, state) <= room
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let permanents = state
+            .players
+            .iter()
+            .map(|p| p.battlefield.len())
+            .sum::<usize>();
+        // At most one bonus per permanent, plus a count or up to six printed mana.
+        let upper = permanents.saturating_add(permanents.max(6));
+        if pool.iter().all(|&n| usize::from(u8::MAX - n) >= upper) {
+            return true;
+        }
+        let amount = mana::conditional_tap_yield(value, player, state);
+        replaced_mana_v1::conditional_tap_fits(state, player, source, color, amount)
+    }
+}
+
 /// Resolve a plain tap without charging the land's own costs or attaching
 /// its spend restrictions. Abilities triggered by tapping for mana still see it.
 fn activate_granted_tap_v1(
@@ -20666,18 +20723,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 },
                 source_card_def: card_def,
             };
-            // A replaced unit can fit even with a full ordinary pool. Commit
-            // it to its destination with the original ManaAdded receipt.
-            let production = ProposedEvent::mana_add(player, vec![output]);
-            #[cfg(feature = "eternal-fixtures")]
-            let production = if replaced_output {
+            let direct = replaced_output
+                || state.players[player.index()].mana_pool[output.pool_index()] == u8::MAX;
+            let production = if direct {
                 ProposedEvent::RestrictedManaAdd {
                     player,
                     units: vec![unit.clone()],
                     touched_by: Vec::new(),
                 }
             } else {
-                production
+                ProposedEvent::mana_add(player, vec![output])
             };
             if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
                 || event::try_propose_and_commit(state, production).is_err()
@@ -20685,7 +20740,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 stop_crossed_at_v1(state, source);
                 return Ok(());
             }
-            if !replaced_output {
+            if !direct {
                 state.players[player.index()].mana_pool[output.pool_index()] -= 1;
                 state.players[player.index()]
                     .restricted_mana_pool
@@ -20860,8 +20915,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         };
 
         // Refuse an unrepresentable result before tapping, sacrificing, paying
-        // or recording an activation. Rich dynamic sources can produce more
-        // than the legacy conditional-yield ceiling of eight.
+        // or recording an activation.
         let color_index = output.pool_index();
         #[cfg(feature = "eternal-fixtures")]
         let restriction = replaced_output
@@ -25754,7 +25808,7 @@ fn decide_cast_x(
             option_count: u16::try_from(codes.len()).expect("splice combinations fit within u16"),
         });
     }
-    let Some(options) = payable_cast_x(def, pending, state) else {
+    let Some((_, options)) = staged_x_options_v1(XStage::Cast(state, def, pending)) else {
         let cast_method = finalized_cast_method(pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
         abort_cast(state, pending, cast_method);
@@ -26774,22 +26828,21 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
         );
     }
     if effect::fiend_artisan_v1::ability(ability) && pending.mana_x_v1.is_none() {
-        let maximum = maximum_activation_mana_x_v1(state, &pending, ability)
+        let (_, options) = staged_x_options_v1(XStage::Mana(state, &pending, ability))
             .expect("validated mana-X activation has a payable zero");
         return Some(Decision::ChooseEffectOption {
             player: pending.controller,
             source: pending.source,
-            option_count: u16::from(maximum) + 1,
+            option_count: options.len() as u16,
         });
     }
     if ability.cost.contains(&CostComponent::LoyaltyX) && pending.loyalty_x.is_none() {
-        let maximum = crate::planeswalker_v1::loyalty(state, pending.source)
-            .unwrap_or(0)
-            .min(u32::from(u8::MAX));
+        let (_, options) = staged_x_options_v1(XStage::Loyalty(state, pending.source))
+            .expect("loyalty domain includes zero");
         return Some(Decision::ChooseEffectOption {
             player: pending.controller,
             source: pending.source,
-            option_count: maximum as u16 + 1,
+            option_count: options.len() as u16,
         });
     }
     if let Some(required) = crew_requirement(ability.cost) {
@@ -38558,18 +38611,24 @@ pub(crate) fn step_without_linked_aura_v1(
                 if pending_activation_action_stage(state,pending)? == PendingActivationActionStage::ChooseManaX {
                     let ability = resolved_pending_activated_ability(state, pending)
                         .ok_or("mana-X ability absent")?;
-                    let maximum = maximum_activation_mana_x_v1(state, pending, &ability)
+                    let (_, options) = staged_x_options_v1(XStage::Mana(state, pending, &ability))
                         .ok_or("mana-X cost is no longer payable")?;
-                    let x = u8::try_from(option_index).map_err(|_|"mana X exceeds native payment range")?;
-                    if x > maximum { return Err("mana X is outside the payable range".into()); }
+                    let index = u8::try_from(option_index).map_err(|_| "mana X exceeds native payment range")?;
+                    let x = options.values().nth(usize::from(index))
+                        .ok_or("mana X is outside the payable range")? as u8;
                     state.engine.pending_activation.as_mut().ok_or("activation disappeared")?.mana_x_v1=Some(x);
                     return Ok(());
                 }
                 if pending_activation_action_stage(state,pending)? != PendingActivationActionStage::ChooseLoyaltyX {
                     return Err("activation is not choosing X".into());
                 }
-                let x = u8::try_from(option_index).map_err(|_|"loyalty X exceeds supported range")?;
-                if crate::planeswalker_v1::loyalty(state,pending.source).is_none_or(|n|n<u32::from(x)) { return Err("insufficient loyalty for X".into()); }
+                let index = u8::try_from(option_index).map_err(|_| "loyalty X exceeds supported range")?;
+                let (_, options) = staged_x_options_v1(XStage::Loyalty(state, pending.source))
+                    .ok_or("insufficient loyalty for X")?;
+                let x = options.values().nth(usize::from(index)).ok_or("insufficient loyalty for X")? as u8;
+                if crate::planeswalker_v1::loyalty(state, pending.source).is_none() {
+                    return Err("insufficient loyalty for X".into());
+                }
                 state.engine.pending_activation.as_mut().ok_or("activation disappeared after validation")?.loyalty_x = Some(x);
                 Ok(())
             } else {
@@ -41983,7 +42042,7 @@ fn apply_pending_cast_effect_option(
                     .set_selected_x_v59(u16::from(code));
                 return Ok(());
             }
-            let options = payable_cast_x(def, &pending, state)
+            let (_, options) = staged_x_options_v1(XStage::Cast(state, def, &pending))
                 .ok_or("pending X choice has no payable value")?;
             let x_value = options
                 .values()
@@ -55440,6 +55499,11 @@ mod tests {
         assert_eq!(restored.objects.get(weather).zone, Zone::Stack);
     }
 
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn storm_survives_countering_after_an_opponent_infoset_restore() {
         use crate::infoset_v1::export::canonical_digest_with_schema;
@@ -60520,6 +60584,11 @@ mod tests {
         assert_eq!(restored, state);
     }
 
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn chain_copy_receipt_survives_infoset_export_restore_and_continue() {
         use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
@@ -60618,6 +60687,11 @@ mod tests {
 
     /// The infoset exporter refuses a state its import would refuse on stack
     /// continuation grounds, instead of publishing bytes nobody can load.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_export_refuses_a_detached_optional_cost_spell() {
         use crate::infoset_v1::{export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};

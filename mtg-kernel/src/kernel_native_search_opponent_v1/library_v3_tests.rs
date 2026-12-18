@@ -59,6 +59,25 @@ fn v3_search_handles_library_roots_in_both_contracts_and_maps_physical_indices()
                         .is_err());
                 }
                 let searcher = KernelNativeSearchOpponentV1::new(authority()).unwrap();
+                if form == 1 && crate::garruks_uprising_v1::records_entry_observations() {
+                    let real = crate::rl_session::search_library_fixture_v3(
+                        actor, form, &names, true, false, false,
+                    );
+                    let live = if v2 {
+                        FastActorSessionV1::from_v2_search_fixture_state_v3(real)
+                    } else {
+                        FastActorSessionV1::from_v3_fixture_state(real)
+                    };
+                    let FastActorResponseV1::Decision(decision) = live.current_response() else {
+                        panic!("real Hawk library root")
+                    };
+                    let before = live.privileged_core_environment_hash();
+                    assert_eq!(
+                        searcher.select_action(&live, decision),
+                        Err(KernelNativeSearchErrorV1::DeterminizationReferenceConflict)
+                    );
+                    assert_eq!(live.privileged_core_environment_hash(), before);
+                }
                 let first = searcher.select_action(&session, d).unwrap();
                 assert_eq!(first, searcher.select_action(&session, d).unwrap());
                 assert_eq!(first.root_action_stats.len(), d.legal_action_count as usize);

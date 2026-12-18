@@ -11,8 +11,9 @@ use crate::event::{propose_and_commit, ProposedEvent};
 use crate::human_bo3_v1::HumanDecisionV1;
 use crate::ids::ObjectId;
 use crate::mana::ManaColor;
-use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::policy_observation_v6::tests::put;
 use crate::rl::{ActionSemanticV1 as Action, TargetRefV1};
+use crate::rl_session::human_opening_v1::cube_client_state_for;
 use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1};
 use crate::state::{GameState, ObjectLinkV4, Step, Zone};
 use serde_json::Value;
@@ -22,6 +23,8 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::rc::Rc;
 use std::sync::Mutex;
+
+mod breach_escape;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 const SAHEELI: &str = "Saheeli, Sublime Artificer";
@@ -68,6 +71,16 @@ fn choose_matching(
     let mut projector = HumanDecisionProjectorV1::new_v4(actor.into());
     let prompt = projector.project_current(game, d).unwrap();
     assert!(!crate::flat_policy_v6::in_v9_scope_v1());
+    assert_eq!(prompt.actions.len(), d.legal_action_count as usize);
+    // Verify the binding separately. Only the displayed menu drives play.
+    {
+        let _scope = crate::flat_policy_v6::v9_scope_v1();
+        let (_, rows, _) = game
+            .human_current_decision_input_v4(d, actor.into())
+            .unwrap();
+        assert_eq!(rows, game.diagnostic_current_action_semantics().unwrap());
+    }
+    assert!(!crate::flat_policy_v6::in_v9_scope_v1());
     let action = prompt
         .actions
         .iter()
@@ -84,30 +97,6 @@ fn choose_matching(
     prompt
 }
 
-/// Attack targets, legend keeps and trigger prefixes have no human label
-/// yet (#1326). Check the private V4 rows and play these choices as the
-/// stand-in does. Never substitute a label or an index in the client.
-fn stand_in_rows(game: &FastActorSessionV1, actor: PlayerId) -> Vec<Action> {
-    let d = decision(game);
-    let mut projector = HumanDecisionProjectorV1::new_v4(actor.into());
-    if let Err(error) = projector.project_current(game, d) {
-        assert_eq!(error, HumanDecisionErrorV1::UnsupportedPrompt);
-    }
-    assert!(!crate::flat_policy_v6::in_v9_scope_v1());
-    let _scope = crate::flat_policy_v6::v9_scope_v1();
-    let (_, rows, _) = game
-        .human_current_decision_input_v4(d, actor.into())
-        .unwrap();
-    assert_eq!(rows, game.diagnostic_current_action_semantics().unwrap());
-    rows
-}
-
-fn stand_in_pick(game: &mut FastActorSessionV1, index: usize) {
-    let d = decision(game);
-    game.step(d.episode_id, d.step, index as u32).unwrap();
-    assert_eq!(decision(game).step, d.step + 1);
-}
-
 fn enter(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
     let card = put(state, actor, name, Zone::Hand);
     propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield));
@@ -118,8 +107,8 @@ fn enter(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
 fn planeswalker_on_either_side_preserves_priority() {
     for actor in SEATS {
         for owner in SEATS {
-            let mut state = ready_state_for(actor);
-            // No artifacts, so there is no unlabelled loyalty activation.
+            let mut state = cube_client_state_for(actor);
+            // No artifacts to target with the loyalty ability.
             enter(&mut state, owner, SAHEELI);
             let mut game = client(actor, state);
             let prompt = choose(&mut game, actor, PASS);
@@ -133,7 +122,7 @@ fn planeswalker_on_either_side_preserves_priority() {
 }
 
 fn innocence(actor: PlayerId, copies: usize) -> GameState {
-    let mut state = ready_state_for(actor);
+    let mut state = cube_client_state_for(actor);
     for _ in 0..copies {
         put(&mut state, actor, "Enduring Innocence", Zone::Battlefield);
     }
@@ -159,7 +148,7 @@ fn once_per_turn_trigger_use_is_visible() {
 #[test]
 fn delirious_channeler_must_attack() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         put(
             &mut state,
             actor,
@@ -179,9 +168,9 @@ fn delirious_channeler_must_attack() {
 }
 
 #[test]
-fn greaves_shroud_allows_the_other_player_to_act() {
+fn actor_cannot_target_the_creature_shrouded_by_greaves() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         let owner = actor.opponent();
         let host = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
         let boots = put(&mut state, owner, "Lightning Greaves", Zone::Battlefield);
@@ -194,7 +183,7 @@ fn greaves_shroud_allows_the_other_player_to_act() {
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         let mut game = client(actor, state);
         choose(&mut game, actor, "Begin casting Lightning Bolt");
-        let targets = choose(&mut game, actor, "Target your opponent");
+        let targets = choose(&mut game, actor, "Target opponent with Lightning Bolt");
         assert!(!targets
             .actions
             .iter()
@@ -206,24 +195,22 @@ fn greaves_shroud_allows_the_other_player_to_act() {
 #[test]
 fn attacker_can_choose_the_opposing_planeswalker() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         let attacker = put(&mut state, actor, "Monastery Swiftspear", Zone::Battlefield);
         let walker = enter(&mut state, actor.opponent(), SAHEELI);
         state.step = Step::DeclareAttackers;
         let mut game = client(actor, state);
         choose(&mut game, actor, "Attack with Monastery Swiftspear");
-        let rows = stand_in_rows(&game, actor);
-        assert_eq!(rows.len(), 2);
-        let index = rows
-            .iter()
-            .position(|row| {
-                matches!(row,
-                    Action::ChooseAttackTarget { target: TargetRefV1::Object { object }, .. }
-                    if object.arena_id == walker.0
-                )
-            })
-            .unwrap();
-        stand_in_pick(&mut game, index);
+        let rows = game.diagnostic_current_action_semantics().unwrap();
+        assert!(rows.iter().any(|row| matches!(row,
+            Action::ChooseAttackTarget { target: TargetRefV1::Object { object }, .. }
+            if object.arena_id == walker.0
+        )));
+        let targets = choose(&mut game, actor, "Attack Saheeli, Sublime Artificer [");
+        assert_eq!(targets.actions.len(), 2);
+        assert!(targets.actions.iter().any(|a| a
+            .label
+            .starts_with("Attack opponent with Monastery Swiftspear [")));
         assert_eq!(
             crate::attack_target_v1::attacked_planeswalker(game.game_state(), attacker)
                 .unwrap()
@@ -234,10 +221,107 @@ fn attacker_can_choose_the_opposing_planeswalker() {
     }
 }
 
+// Start after blocks, before the priority passes that open combat damage.
+// Use a non-default split even when both blockers would survive it.
+fn play_damage_split(human: PlayerId, attacker: PlayerId, trample: bool) {
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+    let defender = attacker.opponent();
+    let mut state = cube_client_state_for(attacker);
+    state.step = Step::DeclareBlockers;
+    let (source_name, first_name, interval) = if trample {
+        ("Avenging Hunter", "Llanowar Elves", "1 to 3")
+    } else {
+        ("Myr Enforcer", "Gurmag Angler", "3 to 4")
+    };
+    let source = put(&mut state, attacker, source_name, Zone::Battlefield);
+    let first = put(&mut state, defender, first_name, Zone::Battlefield);
+    let mut blockers = vec![first];
+    let (other, amount) = if trample {
+        (Target::Player(defender), 2)
+    } else {
+        let second = put(&mut state, defender, "Myr Enforcer", Zone::Battlefield);
+        blockers.push(second);
+        (Target::Object(second), 1)
+    };
+    let life = state.players[defender.index()].life;
+    let combat = &mut state.engine.combat;
+    combat.attackers_declared = true;
+    combat.blockers_declared = true;
+    combat.attackers.push(source);
+    combat.blocked_by.push((source, blockers));
+    let mut game = client(human, state);
+    choose(&mut game, attacker, PASS);
+    choose(&mut game, defender, PASS);
+    if human == attacker {
+        for damage in [interval, "3"] {
+            let prompt = choose_matching(&mut game, human, |_, label| {
+                label.starts_with(&format!("Assign {damage} damage from {source_name} ["))
+                    && label.contains(&format!("] to {first_name} ["))
+            });
+            assert_eq!(prompt.actions.len(), 2);
+        }
+    } else {
+        // The client steps the opponent's live indexes without a human
+        // projector. Follow the same two halves to assign three damage.
+        for index in if trample { [0, 1] } else { [1, 0] } {
+            let d = decision(&game);
+            assert_eq!(d.acting_player, attacker.into());
+            assert_eq!(d.legal_action_count, 2);
+            assert!(game
+                .diagnostic_current_action_semantics()
+                .unwrap()
+                .iter()
+                .all(|row| matches!(row, Action::ChooseCombatDamageRange { .. })));
+            game.step(d.episode_id, d.step, index).unwrap();
+        }
+    }
+    let state = game.game_state();
+    let dealt: Vec<_> = state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::Damage {
+                source: from,
+                target,
+                amount,
+            } if *from == source => Some((*target, *amount)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dealt, [(Target::Object(first), 3), (other, amount)]);
+    assert_eq!(
+        state.players[defender.index()].life,
+        life - if trample { 2 } else { 0 }
+    );
+    // Both players get priority again, including a human defender.
+    choose(&mut game, attacker, PASS);
+    choose(&mut game, defender, PASS);
+}
+
+#[test]
+fn double_block_assigns_three_and_one_for_each_seat() {
+    for human in SEATS {
+        for attacker in SEATS {
+            play_damage_split(human, attacker, false);
+        }
+    }
+}
+
+#[test]
+fn blocked_trampler_assigns_three_and_two_for_each_seat() {
+    for human in SEATS {
+        for attacker in SEATS {
+            play_damage_split(human, attacker, true);
+        }
+    }
+}
+
 #[test]
 fn time_walk_gives_the_caster_the_next_turn() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         put(&mut state, actor, "Time Walk", Zone::Hand);
         put(&mut state, actor, "Island", Zone::Library);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 2;
@@ -273,14 +357,27 @@ fn eight_triggers_commit_once_in_the_chosen_order() {
         expected.reverse();
         let mut game = client(actor, state);
         for count in (1..=8).rev() {
-            let rows = stand_in_rows(&game, actor);
+            let rows = game.diagnostic_current_action_semantics().unwrap();
             assert_eq!(rows.len(), count);
             for (index, row) in rows.iter().enumerate() {
                 assert!(matches!(row, Action::ChooseTriggerOrderNext {
                     trigger_index, ordered_prefix, ..
-                } if *trigger_index == index && ordered_prefix.len() == 8 - count));
+                } if *trigger_index == index && ordered_prefix.iter().copied().eq((count..8).rev())));
             }
-            stand_in_pick(&mut game, count - 1);
+            let prompt = choose_matching(&mut game, actor, |prompt, label| {
+                let pending = &prompt.state.public.engine_context.pending_triggers;
+                let source = pending[count - 1].source.as_ref().unwrap();
+                label.starts_with(&format!(
+                    "Place Enduring Innocence [{}] trigger {count} ",
+                    source.handle
+                ))
+            });
+            assert_eq!(prompt.actions.len(), count);
+            let progress = format!("next ({} of 8)", 9 - count);
+            assert!(prompt
+                .actions
+                .iter()
+                .all(|row| row.label.ends_with(&progress)));
         }
         assert_eq!(game.physical_decision_count(), 1);
         let stack: Vec<_> = game
@@ -297,7 +394,7 @@ fn eight_triggers_commit_once_in_the_chosen_order() {
 #[test]
 fn legend_keep_uses_public_battlefield_order() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         let first = put(
             &mut state,
             actor,
@@ -313,12 +410,30 @@ fn legend_keep_uses_public_battlefield_order() {
         state.players[actor.index()].battlefield.reverse();
         assert!(crate::legend_rule_v1::stage(&mut state, &[]));
         let mut game = client(actor, state);
-        let rows = stand_in_rows(&game, actor);
+        let rows = game.diagnostic_current_action_semantics().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(
             matches!(&rows[0], Action::ChooseLegendPermanent { keep, .. } if keep.arena_id == second.0)
         );
-        stand_in_pick(&mut game, 0);
+        // The two identical legends entered the checkpoint in creation
+        // order. The second one is first in the reversed battlefield list.
+        let prompt = choose_matching(&mut game, actor, |prompt, label| {
+            let groups = prompt
+                .state
+                .public
+                .engine_context
+                .pending_legend_rule
+                .as_ref()
+                .unwrap();
+            let keep = &groups[0].candidates[1];
+            label == format!("Keep Ragavan, Nimble Pilferer [{}]", keep.handle)
+        });
+        assert_eq!(prompt.actions.len(), 2);
+        assert_ne!(prompt.actions[0].label, prompt.actions[1].label);
+        assert!(prompt
+            .actions
+            .iter()
+            .all(|a| a.label.starts_with("Keep Ragavan, Nimble Pilferer [")));
         assert_eq!(
             game.game_state().objects.get(second).zone,
             Zone::Battlefield
@@ -331,7 +446,7 @@ fn legend_keep_uses_public_battlefield_order() {
 #[test]
 fn granted_swamp_tap_keeps_the_paid_tap_distinct() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
         put(
             &mut state,
@@ -341,15 +456,20 @@ fn granted_swamp_tap_keeps_the_paid_tap_distinct() {
         );
         let life = state.players[actor.index()].life;
         let mut game = client(actor, state);
-        let black =
-            |label: &str| label.starts_with("Tap Mana Confluence") && label.ends_with("add 1 {B}");
         let prompt = choose_matching(&mut game, actor, |_, label| {
-            black(label) && !label.contains("pay 1 life")
+            label.starts_with("Tap Mana Confluence [")
+                && label.ends_with("for {B} with its land type ability")
+                && !label.contains("pay 1 life")
         });
-        assert!(prompt
-            .actions
-            .iter()
-            .any(|a| black(&a.label) && a.label.contains("pay 1 life")));
+        let handle = &prompt.state.public.battlefield[actor.index()][0]
+            .stable
+            .handle;
+        let paid = format!("Tap Mana Confluence [{handle}] and pay 1 life: add 1 {{B}}");
+        assert!(
+            prompt.actions.iter().any(|a| a.label == paid),
+            "expected {paid:?} among {:?}",
+            prompt.actions
+        );
         let player = &game.game_state().players[actor.index()];
         assert_eq!(player.life, life);
         assert_eq!(player.mana_pool[ManaColor::B.pool_index()], 1);
@@ -374,7 +494,7 @@ fn bolt_the_witch(actor: PlayerId, mut state: GameState) -> FastActorSessionV1 {
 #[test]
 fn fetchland_search_submits_the_displayed_card() {
     for actor in SEATS {
-        let mut state = ready_state_for(actor);
+        let mut state = cube_client_state_for(actor);
         put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
         let other = put(&mut state, actor, "Island", Zone::Library);
         let known = put(&mut state, actor, "Island", Zone::Library);
@@ -395,7 +515,7 @@ fn fetchland_search_submits_the_displayed_card() {
                 .card
                 .stable
                 .handle;
-            label.starts_with(&format!("Select Island [{handle}]"))
+            label.starts_with(&format!("Find Island [{handle}]"))
         });
         assert_eq!(search.actions.len(), 3);
         assert!(!serde_json::to_string(&search)
@@ -415,14 +535,57 @@ fn fetchland_search_submits_the_displayed_card() {
 #[test]
 fn queued_life_ward_allows_both_priority_passes() {
     for actor in SEATS {
-        let mut game = bolt_the_witch(actor, ready_state_for(actor));
+        let mut game = bolt_the_witch(actor, cube_client_state_for(actor));
         let d = decision(&game);
+        // The unscoped negative control must still refuse life Ward.
+        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
         assert!(game
             .human_current_decision_input_v4(d, actor.into())
             .is_err());
         choose(&mut game, actor, PASS);
         choose(&mut game, actor.opponent(), PASS);
         assert!(game.game_state().engine.pending_effect.is_some());
+    }
+}
+
+#[test]
+fn london_bottom_is_known_only_to_the_mulliganing_seat() {
+    for human in SEATS {
+        let mut opening = HumanOpeningV1::new_cube_limited(
+            1,
+            2,
+            A2_GAME_CAPS,
+            [vec![id("Island"); 40], vec![id("Mountain"); 40]],
+            human,
+        )
+        .unwrap();
+        opening.mulligan().unwrap();
+        opening.keep().unwrap();
+        let bottom = opening.view().hand[2].name.clone();
+        opening.bottom(&[2]).unwrap();
+        let mut game = opening.into_session().unwrap();
+        assert!(game.game_state().engine.combat.foundations_v1.is_some());
+        assert!(game.game_state().public_shroud_v1);
+        // The Cube opener always puts P0 on the play. Both seats receive
+        // and submit their first prompt without replacing the dealt state.
+        for seat in SEATS {
+            let prompt = choose(&mut game, seat, PASS);
+            let known = &prompt.state.known_library_cards;
+            assert!(known[human.opponent().index()].is_empty());
+            let own = &known[human.index()];
+            if seat == human {
+                assert_eq!(prompt.state.own_hand.len(), 6);
+                assert_eq!(own.len(), 1);
+                assert_eq!(own[0].card.stable.name, bottom);
+                assert_eq!(
+                    own[0].position as usize + 1,
+                    prompt.state.public.library_counts[human.index()]
+                );
+            } else {
+                assert!(own.is_empty());
+                assert!(!serde_json::to_string(&prompt).unwrap().contains(&bottom));
+            }
+        }
     }
 }
 
@@ -444,6 +607,8 @@ fn ordinary_opening_keeps_the_v3_binding() {
         let mut game = opening.into_session().unwrap();
         let d = decision(&game);
         assert!(!game.is_cube_v1());
+        assert!(game.game_state().engine.combat.foundations_v1.is_none());
+        assert!(!game.game_state().public_shroud_v1);
         let mut projector = HumanDecisionProjectorV1::new(actor.into());
         let prompt = projector.project_current(&game, d).unwrap();
         let request = HumanActionRequestV1 {
@@ -501,12 +666,12 @@ impl Player {
 
         let actions = decision["actions"].as_array().unwrap();
         for prefix in [
-            "Play Ancient Tomb",
-            "Begin casting Black Lotus",
-            "Tap and sacrifice Black Lotus",
-            "Begin casting Saheeli",
-            "Begin casting Time Walk",
-            "Tap Ancient Tomb",
+            "Play Ancient Tomb [",
+            "Begin casting Black Lotus [",
+            "Tap and sacrifice Black Lotus [",
+            "Begin casting Saheeli, Sublime Artificer [",
+            "Begin casting Time Walk [",
+            "Tap Ancient Tomb [",
             PASS,
         ] {
             if let Some(action) = actions.iter().find(|action| {
@@ -598,6 +763,7 @@ fn full_game(actor: PlayerId, spell: &str) -> Player {
         }
     );
     assert!(player.natural);
+    assert!(!crate::flat_policy_v6::in_v9_scope_v1());
     player
 }
 

@@ -223,7 +223,7 @@ pub fn chain_of_smog() -> EffectOp {
 
 /// Collective Brutality's mode `mask` (bit 0 reveal, bit 1 shrink, bit 2
 /// drain), run in printed order.
-fn brutality(mask: u8) -> EffectOp {
+pub(crate) fn brutality(mask: u8) -> EffectOp {
     let mut ops = Vec::new();
     let mut slot = 0;
     if mask & 1 != 0 {

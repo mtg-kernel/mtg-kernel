@@ -152,12 +152,21 @@ pub(crate) fn arena_exert_payment(
     let mut excluded = vec![source];
     loop {
         let plan = mana::plan_activation_mana_v1(&cost, 0, player, state, source, &excluded)?;
-        if overflow(pool_after_payment(state, player, &plan)).is_none() {
+        let Some(index) = overflow(pool_after_payment(state, player, &plan)) else {
             return Some(plan);
+        };
+        let payer = plan.taps.first()?.0;
+        // A land whose printed yield leaves too much surplus can still
+        // pay the same cost with a granted one-mana tap.
+        if plan.surplus[index] != 0 {
+            let grant = mana::pay_from_granted_tap_v1(&cost, player, state, payer);
+            if let Some(grant) =
+                grant.filter(|p| overflow(pool_after_payment(state, player, p)).is_none())
+            {
+                return Some(grant);
+            }
         }
-        // The paying land's surplus or trigger used the last slot.
-        // Try the next source without changing the actual battlefield.
-        excluded.push(plan.taps.first()?.0);
+        excluded.push(payer);
     }
 }
 
@@ -292,6 +301,37 @@ pub(super) fn replacement(state: &GameState, source: ObjectId) -> Option<Replace
     } else {
         None
     }
+}
+
+// Sphere needs the original {C} selector even when it cannot fit, so a
+// paid tap cannot take the free tap's place.
+pub(super) fn menu_checks_tap(
+    state: &GameState,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    replacement(state, source)
+        .is_some_and(|effect| color == ManaColor::C || effect.applies(amount >= 2))
+}
+
+pub(super) fn conditional_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    amount == 0
+        || menu_checks_tap(state, source, color, amount)
+        || PLAIN.fits(
+            state,
+            player,
+            source,
+            (color, usize::from(amount)),
+            true,
+            None,
+        )
 }
 
 pub(super) fn menu(

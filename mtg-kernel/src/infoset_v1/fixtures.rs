@@ -1242,6 +1242,10 @@ fn pairs(name: &str, runs: Vec<(Vec<AtV1>, ScriptV1)>) -> (Vec<Vec<AtV1>>, Vec<P
     (records, reports)
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn spy_versus_terror_engine_fixture() {
     let v = PlayerId::P0;
@@ -1307,6 +1311,10 @@ fn spy_versus_terror_engine_fixture() {
     assert!(reports.iter().all(|r| r.compared > 0 && !r.truncated));
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn fable_bounce_engine_fixture() {
     let v = PlayerId::P1;
@@ -1344,6 +1352,10 @@ fn fable_bounce_engine_fixture() {
     assert!(reports.iter().all(|r| r.compared > 0));
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn cawgates_lorien_engine_fixture() {
     let v = PlayerId::P1;
@@ -1413,6 +1425,10 @@ fn cawgates_lorien_engine_fixture() {
         .all(|r| r.compared > 0 && r.p_refusals.get("R8b").copied().unwrap_or(0) == 0));
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn w_pin_engine_fixtures() {
     let v = PlayerId::P1;
@@ -1479,6 +1495,10 @@ fn w_pin_engine_fixtures() {
 /// bounced Hawk is a known name, not a `C:` copy), while L8 still binds; the
 /// history L8 links to a bound copy is a tombstone in P, so the mechanism
 /// check masks the epoch stored beside such a reference with the reference.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn l8_bound_copies_engine_fixture() {
     let (mut total, mut equal_copies, mut equal_samples) = (0u64, 0u64, 0u64);
@@ -1806,6 +1826,10 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
 
 /// Diagnostic (run by name): the first `same_name_hand` refusal on the
 /// fable-bounce and Lorien fixtures, with the references behind it.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 #[ignore = "diagnostic"]
 fn diag_hand_epoch_refs() {

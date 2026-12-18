@@ -1381,6 +1381,10 @@ fn tally(reports: &[PairReportV1], totals: &mut BTreeMap<String, u64>) -> (u64, 
     (compared, truncated)
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_deal_and_f_slot_on_engine_games() {
     let mutants = super::fixtures::LEAKAGE_V1;
@@ -1435,6 +1439,10 @@ fn game_tag(family: &str, decks: [&str; 2], seed: u64, viewer: PlayerId) -> Stri
 /// `W1_STRICT_DUMP_DIR` set, every pair is dumped for the strict view
 /// (rulings 4 and 5), whose checker applies the same criteria to the
 /// decisions it compares, F-choice included.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn l13_over_the_ac1_engine_families() {
     let mutants = super::fixtures::LEAKAGE_V1;
@@ -1489,6 +1497,10 @@ fn l13_over_the_ac1_engine_families() {
 /// are not V-equivalent. The strict checker reads their dumps (written by
 /// `ac1_f_choice_over_every_engine_family_game`) and requires P equal at
 /// every decision whose transcript is equal; here the pairs must exist.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_wildfire_burn_handle_order_witness() {
     let game = record_game_with(["Wildfire", "Burn"], 12, 300, false);
@@ -1518,6 +1530,10 @@ fn ac1_f_choice_wildfire_burn_handle_order_witness() {
 /// handles where V receives them, and the earlier references become
 /// tombstones: P must agree across the worlds, while mutant L4 (raw history
 /// links) must not.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_wildfire_burn_fireblast_sacrifice_order_witness() {
     // The witness was found without neutral choices; it stays there.
@@ -1631,6 +1647,10 @@ fn spans_start_at_the_current_generation() {
 /// V-equivalence, which the strict checker applies to this test's dumps
 /// (`W1_STRICT_DUMP_DIR`), requiring 0 cross-world P differences among the
 /// decisions it compares.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_over_every_engine_family_game() {
     let (mut compared, mut differs, mut truncated, mut pairs) = (0u64, 0u64, 0u64, 0usize);
@@ -1661,6 +1681,10 @@ fn ac1_f_choice_over_every_engine_family_game() {
     assert!(compared > 0);
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_on_engine_games() {
     let mutants = super::fixtures::LEAKAGE_V1;
@@ -1700,6 +1724,10 @@ fn ac1_f_choice_on_engine_games() {
 /// pair. Checked at every decision of the AC1 engine-family games, both
 /// viewers. If unpinned `U:` generations ever vary, or L2 ever delivers a
 /// payload P does not, this test fails and L2 needs measured witnesses.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn l2_is_vacuous_unpinned_unknown_generations_are_fixed_at_one() {
     let l2 = ExportOptionsV1 {
@@ -1759,6 +1787,10 @@ fn l2_is_vacuous_unpinned_unknown_generations_are_fixed_at_one() {
     assert!(exports > 0 && occupants > 0);
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac3_menu_and_rollout_smoke_from_exported_states() {
     let mut checked = 0;

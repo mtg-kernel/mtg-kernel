@@ -1948,6 +1948,38 @@ fn tsabos_web_waits_until_urzas_saga_gains_the_construct_ability() {
 }
 
 #[test]
+fn tsabos_web_distinguishes_a_later_blood_moon_from_alpine_moon_on_saga() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let saga = saga_after_chapter_two(&mut state, actor);
+        put(&mut state, actor, "Tsabo's Web", Zone::Battlefield);
+        for alpine in [false, true] {
+            let mut branch = state.clone();
+            if alpine {
+                alpine_moon_naming(&mut branch, actor.opponent(), "Urza's Saga");
+            } else {
+                cast_from_pool(&mut branch, actor, "Blood Moon", &[ManaColor::R], 2, &[]);
+            }
+            // Both lands can tap for red. Only Blood Moon leaves the
+            // Construct ability granted by the resolved chapter intact.
+            pool(&mut branch, actor, &[], 2);
+            assert_eq!(first_ability_offered(&mut branch, saga), !alpine);
+            act(
+                &mut branch,
+                Action::ActivateManaAbilityChoice(saga, ManaColor::R),
+            );
+            assert!(branch.objects.get(saga).tapped);
+            assert_eq!(mana(&branch, actor, ManaColor::R), 1);
+            let mut loaded = reload_mana_game(&branch);
+            next_own_upkeep(&mut loaded, actor);
+            assert_eq!(loaded.objects.get(saga).zone, Zone::Battlefield);
+            assert_eq!(loaded.objects.get(saga).counters.lore, 2);
+            assert_eq!(loaded.objects.get(saga).tapped, !alpine);
+        }
+    }
+}
+
+#[test]
 fn naming_a_land_keeps_arenas_mana_ability_but_stops_wastelands_destruction() {
     for actor in [P0, P1] {
         for effect in ["Pithing Needle", "Petrified Hamlet", "Disruptor Flute"] {
@@ -2108,6 +2140,64 @@ fn arena_reserves_both_taps_bonuses_before_paying_and_only_ordinary_mana_needs_r
             [0, 0, 255, 0, 255, 0]
         );
         check_arena_mana(&state, actor, arena, ManaColor::B, 1);
+    }
+}
+
+#[test]
+fn arena_uses_academys_forest_tap_only_when_its_blue_surplus_leaves_no_room() {
+    use ManaColor::{G, R, U};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        for sprawl_count in [1, 2] {
+            enchant_with_sprawl(&mut state, actor, arena, U);
+            let mut board = state.clone();
+            let academy = put(&mut board, actor, "Tolarian Academy", Zone::Battlefield);
+            for _ in 0..255 {
+                put(&mut board, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            // Neither blue nor green pays the red pip until Lattice enters.
+            assert!(!first_ability_offered(&mut board, arena));
+            put(
+                &mut board,
+                actor.opponent(),
+                "Mycosynth Lattice",
+                Zone::Battlefield,
+            );
+            let mut loaded = reload_mana_game(&board);
+            assert!(first_ability_offered(&mut loaded, arena));
+            let events = tap_events(&mut loaded, Action::ActivateAbility(arena, 0));
+            let mut expected = vec![CommittedEvent::Tap { object: academy }];
+            if sprawl_count == 1 {
+                // One blue pays for exert, leaving room for one blue trigger.
+                expected.push(added(actor, U));
+                expected.push(CommittedEvent::ManaAdded {
+                    player: actor,
+                    colors: vec![U; 254],
+                });
+            } else {
+                // Two triggers require the same land's one-green ability.
+                expected.push(added(actor, G));
+            }
+            expected.push(CommittedEvent::Tap { object: arena });
+            expected.push(CommittedEvent::ManaAdded {
+                player: actor,
+                colors: vec![U; sprawl_count],
+            });
+            assert_eq!(events, expected);
+            let blue = if sprawl_count == 1 { 255 } else { 2 };
+            assert_eq!(
+                loaded.players[actor.index()].mana_pool,
+                [0, blue, 0, 0, 0, 0]
+            );
+            check_arena_mana(&loaded, actor, arena, R, 2);
+        }
     }
 }
 

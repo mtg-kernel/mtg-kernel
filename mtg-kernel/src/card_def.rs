@@ -3622,9 +3622,7 @@ pub struct CardDef {
     /// `engine::legal_blockers_for`. Appended so every earlier generated
     /// field identity remains stable.
     pub cant_be_blocked_by_monarchs_creatures: bool,
-    /// How many mana one activation of this card's *primary* printed mana
-    /// ability adds, when that amount is board dependent. `None` (every card
-    /// but the three Urza lands) means the legacy one-per-tap contract.
+    /// Amount added by the primary simple tap. `None` means one mana.
     ///
     /// Deliberately distinct from `mana_ability_def`: a card with a rich
     /// `ManaAbilityDef` is excluded from `is_automatic_payment_mana_source`
@@ -3918,11 +3916,8 @@ impl CardDef {
                 .primary_mana_ability_choices(chosen_color)
                 .contains(&choice))
         .then(|| {
-            // A conditional yield adds the same 1-or-more the automatic
-            // payment planner would have taken from this source, sampled at
-            // activation resolution by the same `DynamicValueDef` the
-            // planner samples at solve time, so a hand-activated Urza's
-            // Tower and an automatically tapped one can never disagree.
+            // Sample the planner's yield at resolution. A chosen tap can
+            // add zero even though the planner skips that ability.
             let add = match self.conditional_tap_yield {
                 Some(amount) => EffectOp::AddManaDynamic {
                     player: PlayerRef::Controller,
