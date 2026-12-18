@@ -13,21 +13,28 @@ use labels::mana;
 
 #[derive(Default)]
 pub(super) struct Facts {
+    pub(super) mana_bonus: BTreeMap<usize, String>,
     pub(super) activations: Vec<Option<String>>,
     pub(super) triggers: Vec<Option<String>>,
     pub(super) mightstone: bool,
-    pub(super) options: Vec<String>,
+    options: Option<(Card, Vec<String>)>,
 }
 
 impl Facts {
+    pub(super) fn option(&self, source: &Card, index: u16) -> Option<&str> {
+        let (issuer, words) = self.options.as_ref()?;
+        (issuer == source).then_some(())?;
+        words.get(usize::from(index)).map(String::as_str)
+    }
+
     pub(super) fn read(menu: &CubeMenu<'_>, handles: &Handles) -> Self {
         let state = menu.session.game_state();
         let mut facts = Self::default();
         let Some(first) = menu.actions.first() else {
             return facts;
         };
-        if matches!(first, A::ChooseEffectOption { .. }) {
-            facts.options = options(state, first, handles).unwrap_or_default();
+        if let A::ChooseEffectOption { source, .. } = first {
+            facts.options = options(menu, first, handles).map(|words| (source.clone(), words));
         }
         if matches!(
             first,
@@ -72,6 +79,9 @@ impl Facts {
         // A granted or copied ability without a proven printed slot gets
         // an ordinal among this permanent's live activations.
         for (index, action) in menu.actions.iter().enumerate() {
+            if let Some(extra) = bonus(state, handles, action) {
+                facts.mana_bonus.insert(index, extra);
+            }
             if let A::ActivateAbility {
                 source,
                 ability_index,
@@ -98,6 +108,97 @@ impl Facts {
         }
         facts
     }
+}
+
+// Only quote bonuses for a productive tap with no object payment that
+// could remove the source or an observer. Keep restricted mana separate.
+fn bonus(state: &GameState, handles: &Handles, action: &A) -> Option<String> {
+    use card_def::{ManaAbilityAmountDef as Amount, ManaAbilityCostDef as Payment};
+    let (source, choice, land_type) = match action {
+        A::ActivateManaAbility {
+            source,
+            mana_choice,
+            cost_target: None,
+            ..
+        } => (source, *mana_choice, false),
+        A::ActivateLandTypeManaV1 {
+            source,
+            mana_choice,
+            ..
+        } => (source, Some(*mana_choice), true),
+        _ => return None,
+    };
+    let id = ObjectId(source.arena_id);
+    if source.zone != Zone::Battlefield
+        || handles.get(source).is_err()
+        || crate::rl::card_ref(state, id).ok()? != *source
+    {
+        return None;
+    }
+    let nissa = crate::eternal_cube_c9c_v1::nissa_mana(state, id);
+    let cubs = crate::eternal_cube_c9a_v1::badgermole_mana(state, id);
+    if nissa + cubs == 0 {
+        return None;
+    }
+    let live = state.objects.try_get(id)?;
+    let def = card_def::CARD_DEFS.get(usize::from(source.card_db_id))?;
+    let choice = choice.or(match def.mana_ability_choices {
+        [c] => Some(*c),
+        _ => None,
+    })?;
+    let printed = !land_type
+        && !crate::continuous_characteristics_v1::land_grants_colorless_mana(state, id)
+        && !engine::granted_tap_mana_choices(state, id).contains(&choice);
+    if printed {
+        if crate::full_text_v1::mana_text(state, id).is_some()
+            || crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, id)
+            || crate::eternal_pauper_e8b_v1::depleted_by_tap(state, id)
+        {
+            return None;
+        }
+        let positive =
+            |value| crate::mana::conditional_tap_yield(value, live.controller, state) > 0;
+        if def
+            .primary_mana_ability_choices(live.mana_choice_color())
+            .contains(&choice)
+        {
+            if let Some(ability) = def.mana_ability_def {
+                if !matches!(ability.cost, Payment::TapSelf | Payment::TapSelfPayLife(_)) {
+                    return None;
+                }
+                match ability.amount {
+                    Amount::Fixed(1..) => {}
+                    Amount::Dynamic(value) if positive(value) => {}
+                    Amount::ChargeCountersOnSourceV1 if live.counters.charge > 0 => {}
+                    _ => return None,
+                }
+            } else if !def.conditional_tap_yield.is_none_or(positive) {
+                return None;
+            }
+        } else if def
+            .additional_mana_abilities
+            .iter()
+            .any(|a| a.colors.contains(&choice))
+            || !def
+                .restricted_mana_abilities
+                .iter()
+                .any(|a| a.colors.contains(&choice))
+        {
+            return None;
+        }
+    }
+    if crate::eternal_pauper_e6b_v1::tap_bonus(state, id, printed)[ManaColor::G.pool_index()]
+        < nissa + cubs
+    {
+        return None;
+    }
+    let mut text = String::new();
+    for (amount, name) in [(nissa, "Nissa"), (cubs, "Badgermole Cub")] {
+        if amount > 0 {
+            text.push_str(&format!(" plus {} from {name}", "{G}".repeat(amount)));
+        }
+    }
+    Some(text)
 }
 
 fn activation(
@@ -129,6 +230,7 @@ fn activation(
     {
         return None;
     }
+    let printed = usize::from(index) < def.activated_abilities.len();
     let slot = if let Some((donor, local)) = grant.as_ref() {
         if donor.zone != Zone::Exile {
             return None;
@@ -139,7 +241,7 @@ fn activation(
             return None;
         }
         format!("ability {} from {donor_name}", u32::from(*local) + 1)
-    } else if usize::from(index) < def.activated_abilities.len() {
+    } else if printed {
         let slots: Vec<_> = def
             .activated_abilities
             .iter()
@@ -149,6 +251,11 @@ fn activation(
             .collect();
         let pos = slots.iter().position(|&i| i == usize::from(index))? + 1;
         format!("ability {pos} of {}", slots.len())
+    } else if usize::from(index) == def.activated_abilities.len()
+        && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, id).is_some()
+        && modes::copies_land(&ability)
+    {
+        "retained Thespian's Stage ability".into()
     } else {
         format!("available ability {ordinal}")
     };
@@ -173,6 +280,20 @@ fn activation(
     }
     if let Some(search) = labels::cube_fetchland(def, source, index, &ability, menu.observation) {
         pieces.push(search);
+    } else if modes::copies_land(&ability) {
+        pieces.push("copy target land".into());
+    } else if printed
+        && grant.is_none()
+        // Avoid constructing unrelated programs, including Tamiyo's whole catalog.
+        && matches!(
+            def.name,
+            "Umezawa's Jitte" | "Retrofitter Foundry" | "Walking Ballista"
+                | "Jace, the Mind Sculptor" | "Deathrite Shaman"
+        )
+    {
+        if let Some(summary) = modes::ability(&ability) {
+            pieces.push(summary);
+        }
     }
     if ability.sorcery_speed_only {
         pieces.push("sorcery speed".into());
@@ -269,8 +390,80 @@ pub(super) fn cast_cost(def: &CardDef, mode: CastMode) -> Option<String> {
     }
 }
 
-fn options(state: &GameState, action: &A, handles: &Handles) -> Option<Vec<String>> {
+// The splice menu uses packed codes, skipping unaffordable combinations.
+// Validate each candidate with the engine's detached cast quote, in issuer
+// order (breaches outside rituals). Never use the menu index as the code.
+fn splice(
+    menu: &CubeMenu<'_>,
+    handles: &Handles,
+    pending: &engine::PendingCast,
+    count: u16,
+) -> Option<Vec<String>> {
+    use crate::eternal_pauper_e8b_v1 as arcane;
+    let state = menu.session.game_state();
+    let def = card_def::CARD_DEFS.get(usize::from(pending.source_contract.card_def))?;
+    if !arcane::is_spliceable_arcane(def)
+        || pending.selected_x_v59().is_some()
+        || pending.cast_mode.is_none()
+        || pending.mode_chosen.is_none()
+        || pending.kicked.is_none()
+        || pending.optional_additional_cost_paid.is_none()
+        || pending.hand_free_cast_v1 == Some(engine::HandFreeCastV1::Undecided)
+        || pending.omniscience_v1.is_some_and(|c| c.free.is_none())
+        || pending.greatwurm_v1.is_some()
+        || pending.mandatory_additional_cost.is_some()
+    {
+        return None;
+    }
+    let (max_r, max_b) = arcane::splice_hand_counts(state, pending.controller, pending.spell);
+    let mut result = Vec::new();
+    let mut candidate = pending.clone();
+    for breaches in 0..=max_b {
+        for rituals in 0..=max_r {
+            let code = arcane::encode_splice(rituals, breaches);
+            candidate.x_value = Some(code);
+            if engine::validate_pending_cast(state, &candidate).is_err() {
+                continue;
+            }
+            let mut parts = Vec::new();
+            let costs = arcane::splice_costs_for_code(u16::from(code));
+            for (n, name, cost) in [
+                (rituals, "Desperate Ritual", costs.first()),
+                (breaches, "Through the Breach", costs.last()),
+            ] {
+                if n == 0 {
+                    continue;
+                }
+                let seen = menu
+                    .observation
+                    .own_hand
+                    .iter()
+                    .filter_map(|c| handles.get(&c.stable).ok())
+                    .filter(|c| c.name == name)
+                    .count();
+                if seen < usize::from(n) {
+                    return None;
+                }
+                let cost = mana(*cost?);
+                parts.push(if n == 1 {
+                    format!("{name} ({cost})")
+                } else {
+                    format!("{n} copies of {name} ({cost} each)")
+                });
+            }
+            result.push(if parts.is_empty() {
+                "Do not splice".into()
+            } else {
+                format!("Splice {}", parts.join(" and "))
+            });
+        }
+    }
+    (result.len() == usize::from(count)).then_some(result)
+}
+
+fn options(menu: &CubeMenu<'_>, action: &A, handles: &Handles) -> Option<Vec<String>> {
     use crate::eternal_cards_v1::e3::{entry_choice_issuer_v1, EntryChoiceIssuerV1 as I};
+    let state = menu.session.game_state();
     let A::ChooseEffectOption {
         source,
         option_count,
@@ -280,9 +473,25 @@ fn options(state: &GameState, action: &A, handles: &Handles) -> Option<Vec<Strin
     else {
         return None;
     };
-    if handles.get(source).is_err()
-        || source.zone == Zone::Library
-        || (source.zone == Zone::Hand && source.owner != *actor)
+    if handles.get(source).is_err() || source.zone == Zone::Library {
+        return None;
+    }
+    // V4 binds a pending effect to its public source at activation or
+    // trigger time. A sacrifice or discard can have moved the card since.
+    let historical = menu
+        .observation
+        .extensions
+        .historical_public_sources
+        .iter()
+        .find(|row| {
+            row.context == v6::HistoricalSourceContextV6::PendingEffect && row.source == *source
+        })
+        .map(|row| row.stack_item_kind);
+    // Channel exposes the activated ability's historical source to the
+    // opponent, never a reference to a card currently in the caster's hand.
+    if source.zone == Zone::Hand
+        && source.owner != *actor
+        && historical != Some(StackItemKindV2::ActivatedAbility)
     {
         return None;
     }
@@ -416,18 +625,39 @@ fn options(state: &GameState, action: &A, handles: &Handles) -> Option<Vec<Strin
             return Some(vec!["Decline to copy".into(), "Copy the spell".into()]);
         }
     }
-    if state.engine.pending_cast.is_some() || state.engine.pending_activation.is_some() {
+    if let Some(p) = &state.engine.pending_cast {
+        if PlayerSeatV1::from(p.controller) != *actor
+            || crate::rl::card_ref(state, p.spell).ok()? != *source
+        {
+            return None;
+        }
+        return splice(menu, handles, p, *option_count);
+    }
+    if state.engine.pending_activation.is_some() {
         return None;
     }
     if let Some(pending) = &state.engine.pending_effect {
-        if pending.resolving_item.source.0 != source.arena_id {
+        if pending.resolving_item.source.0 != source.arena_id
+            || historical != Some(pending.resolving_item.kind.into())
+        {
             return None;
         }
-        if let Some(crate::effect::PendingEffectChoice::ChooseOption { purpose, .. }) =
-            &pending.choice
+        if let Some(crate::effect::PendingEffectChoice::ChooseOption {
+            purpose,
+            player,
+            options,
+            ..
+        }) = &pending.choice
         {
             use crate::effect::EffectOptionChoicePurpose as P;
+            if PlayerSeatV1::from(*player) != *actor || options.len() != usize::from(*option_count)
+            {
+                return None;
+            }
             match purpose {
+                P::Generic | P::StandardManaCombinationV1 { .. } => {
+                    return choices::describe(options, menu.observation, handles)
+                }
                 P::SurveilTopCard { .. } | P::ExploreNonlandTop { .. } => {
                     return Some(vec!["Keep on top".into(), "Put into the graveyard".into()])
                 }

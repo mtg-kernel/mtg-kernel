@@ -1,6 +1,10 @@
 use super::*;
-use crate::card_def::{CardDef, CardType};
-use crate::effect::{CreatureSacrificeFilter as Sac, EffectOp as Op, PlayerRef};
+use crate::card_def::{
+    ActivatedAbilityDef, CardDef, CardType, DynamicValueDef as Value, TargetSpec as T,
+};
+use crate::effect::{
+    CreatureSacrificeFilter as Sac, EffectCond, EffectOp as Op, ObjectRef, PlayerRef, TargetRef,
+};
 use crate::{
     eternal_cube_c1b_v1 as black, eternal_cube_c1c_v1 as command, eternal_lurrus_v1 as flame,
 };
@@ -29,6 +33,7 @@ pub(super) fn spell(def: &CardDef, index: u8, count: u8) -> Option<String> {
     let op = def.printed_mode_effect(index)?;
     let i = usize::from(index);
     let (expected, words) = match def.name {
+        "Abrade" | "Bone Shards" if count == 2 => return removal(def, index, &op),
         "Suplex" if count == 2 => {
             if i == 0 {
                 (
@@ -157,6 +162,205 @@ pub(super) fn spell(def: &CardDef, index: u8, count: u8) -> Option<String> {
         _ => return None,
     };
     (op == expected).then(|| words.into())
+}
+
+pub(super) fn removal(def: &CardDef, index: u8, op: &Op) -> Option<String> {
+    let target = def.printed_mode_target(index, false)?;
+    match (def.name, target, op) {
+        (
+            "Abrade",
+            T::Creature,
+            Op::DealDamage {
+                target: TargetRef::Target(0),
+                amount,
+            },
+        ) => Some(format!("Deal {amount} damage to a creature")),
+        (
+            "Abrade",
+            T::ArtifactPermanent,
+            Op::Conditional {
+                cond: EffectCond::TargetInZone(0, Zone::Battlefield),
+                then,
+                else_,
+            },
+        ) if matches!(
+            **then,
+            Op::DestroyObject {
+                object: ObjectRef::Target(0)
+            }
+        ) && matches!(else_.as_ref(), Op::Sequence(ops) if ops.is_empty()) =>
+        {
+            Some("Destroy an artifact".into())
+        }
+        (
+            "Bone Shards",
+            _,
+            Op::DestroyObject {
+                object: ObjectRef::Target(0),
+            },
+        ) if *op == def.printed_mode_effect(0)?
+            && Some(target) == def.printed_mode_target(0, false) =>
+        {
+            let cost = crate::eternal_cost_choice_v1::cost_words(def, index)?;
+            Some(format!("Additional cost: {cost}"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn copies_land(a: &ActivatedAbilityDef) -> bool {
+    use crate::eternal_cards_v1::EternalOpV1::E7aV1;
+    use crate::eternal_legacy_e7a_v1::E7aOpV1::ThespiansStageV1;
+    use crate::standard_cards_v1::StandardOpV1::EternalV1;
+    a.target_spec == T::Land
+        && matches!(
+            (a.effect)(),
+            Op::StandardV1(EternalV1(E7aV1(ThespiansStageV1)))
+        )
+}
+
+// Use the resolved slot and its active target specification. Two slots can
+// have identical costs (notably the three charge-counter uses of Jitte).
+pub(super) fn ability(a: &ActivatedAbilityDef) -> Option<String> {
+    use crate::eternal_cards_v1::EternalOpV1 as E;
+    use crate::eternal_cube_c6c_v1::C6cOpV1;
+    use crate::standard_cards_v1::StandardOpV1::EternalV1;
+    let op = (a.effect)();
+    Some(match (a.target_spec, &op) {
+        (T::None, Op::BoostAttachedCreatureUntilEndOfTurn { power, toughness }) => {
+            format!("attached creature gets {power:+}/{toughness:+} this turn")
+        }
+        (
+            T::Creature,
+            Op::PumpTargetUntilEndOfTurnDynamic {
+                target: TargetRef::Target(0),
+                power: Value::Fixed(p),
+                toughness: Value::Fixed(t),
+            },
+        ) => format!("target creature gets {p:+}/{t:+} this turn"),
+        (
+            T::None,
+            Op::GainLife {
+                player: PlayerRef::Controller,
+                amount,
+            },
+        ) => format!("gain {amount} life"),
+        (
+            T::ControlledCreature,
+            Op::AttachSourceToTarget {
+                object: ObjectRef::Target(0),
+            },
+        ) if a.sorcery_speed_only => "equip target creature you control".into(),
+        (T::None, Op::AddPlusOneCounterToAbilitySource) => "put a +1/+1 counter on this".into(),
+        (
+            T::AnyTarget,
+            Op::DealDamage {
+                target: TargetRef::Target(0),
+                amount,
+            },
+        ) => format!("deal {amount} damage to any target"),
+        (
+            T::None,
+            Op::CreateToken {
+                controller: PlayerRef::Controller,
+                token_def,
+            },
+        ) => {
+            let token = crate::card_def::CARD_DEFS
+                .get(usize::from(*token_def))
+                .filter(|d| d.is_token)?;
+            format!("create {}", token.object_name)
+        }
+        (
+            T::None,
+            Op::StandardV1(EternalV1(E::VintageV1(
+                crate::eternal_vintage_v1::VintageOpV1::UntapSourceV1,
+            ))),
+        ) => "untap this".into(),
+        (T::AnyPlayer, Op::StandardV1(EternalV1(E::C6cV1(C6cOpV1::JaceLookV1)))) => {
+            "look at the top card of target player's library and you may put it on the bottom"
+                .into()
+        }
+        (T::None, Op::Sequence(ops))
+            if matches!(
+                ops.as_slice(),
+                [
+                    Op::DrawCards {
+                        player: PlayerRef::Controller,
+                        count: 3
+                    },
+                    Op::PutCardsFromHandOnLibraryTop {
+                        player: PlayerRef::Controller,
+                        count: 2
+                    }
+                ]
+            ) =>
+        {
+            "draw 3 and put 2 cards from hand back on top".into()
+        }
+        (
+            T::Creature,
+            Op::MoveAllTargets {
+                to_zone: Zone::Hand,
+            },
+        ) => "return target creature to hand".into(),
+        (T::AnyPlayer, Op::StandardV1(EternalV1(E::C6cV1(C6cOpV1::ExileLibraryShuffleHandV1)))) => {
+            "exile target player's library and shuffle their hand into it".into()
+        }
+        (T::StandardV1(spec), Op::Sequence(steps)) => return exile_ability(spec, steps),
+        _ => return None,
+    })
+}
+
+fn exile_ability(spec: crate::standard_cards_v1::StandardTargetV1, steps: &[Op]) -> Option<String> {
+    use crate::eternal_cards_v1::EternalOpV1::E7bV1;
+    use crate::eternal_vintage_e7b_v1::E7bOpV1::AddManaV1;
+    use crate::standard_cards_v1::{StandardOpV1::EternalV1, StandardTargetV1 as S};
+    let [Op::MoveObject {
+        object: ObjectRef::Target(0),
+        to_zone: Zone::Exile,
+    }, effect] = steps
+    else {
+        return None;
+    };
+    Some(match (spec, effect) {
+        (
+            S::LandCardInAGraveyardV1,
+            Op::Choice {
+                controller: PlayerRef::Controller,
+                options,
+            },
+        ) => {
+            let colors = crate::eternal_legacy_e9a_v1::statics::COLORS;
+            let offers = |c| {
+                let mana = Op::StandardV1(EternalV1(E7bV1(AddManaV1 { color: c })));
+                options.contains(&mana)
+            };
+            if options.len() != colors.len() || !colors.into_iter().all(offers) {
+                return None;
+            }
+            "exile a land card for one mana of any color".into()
+        }
+        (
+            S::InstantOrSorceryCardInAGraveyardV1,
+            Op::LoseLife {
+                player: PlayerRef::Opponent,
+                amount,
+            },
+        ) => {
+            format!("exile an instant or sorcery card, opponent loses {amount} life")
+        }
+        (
+            S::CreatureCardInAGraveyardV1,
+            Op::GainLife {
+                player: PlayerRef::Controller,
+                amount,
+            },
+        ) => {
+            format!("exile a creature card, gain {amount} life")
+        }
+        _ => return None,
+    })
 }
 
 // Match the pending program against its public source's trigger definitions.

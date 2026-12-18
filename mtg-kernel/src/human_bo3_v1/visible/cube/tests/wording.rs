@@ -843,6 +843,48 @@ fn printed_summaries_identify_each_slot_in_the_projected_menu() {
     }
 }
 
+// The live catalog and its effect factories are immutable. Exercise changed
+// definitions directly, in addition to projecting the real slots above.
+#[test]
+fn changed_ability_programs_and_targets_cannot_keep_stale_summaries() {
+    use crate::card_def::TargetSpec;
+    let mut ability = definition("Umezawa's Jitte").activated_abilities[2];
+    ability.effect = || Op::GainLife {
+        player: PlayerRef::Controller,
+        amount: 7,
+    };
+    assert_eq!(modes::ability(&ability).unwrap(), "gain 7 life");
+    ability.effect = || Op::GainLife {
+        player: PlayerRef::Opponent,
+        amount: 7,
+    };
+    assert!(modes::ability(&ability).is_none());
+    let mut ability = definition("Walking Ballista").activated_abilities[1];
+    ability.target_spec = TargetSpec::None;
+    assert!(modes::ability(&ability).is_none());
+    let mut ability = definition("Deathrite Shaman").activated_abilities[2];
+    ability.effect = || {
+        let Op::Sequence(mut steps) = crate::eternal_vintage_e7b_v1::deathrite_gain() else {
+            panic!("changed exile program")
+        };
+        steps[1] = Op::GainLife {
+            player: PlayerRef::Controller,
+            amount: 5,
+        };
+        Op::Sequence(steps)
+    };
+    assert_eq!(
+        modes::ability(&ability).unwrap(),
+        "exile a creature card, gain 5 life"
+    );
+    let mut ability = definition("Thespian's Stage").activated_abilities[0];
+    ability.effect = crate::eternal_e5a_v1::untap_source;
+    assert!(!modes::copies_land(&ability));
+    let abrade = definition("Abrade");
+    assert!(modes::removal(abrade, 0, &abrade.printed_mode_effect(1).unwrap()).is_none());
+    assert!(modes::removal(definition("Bone Shards"), 1, &Op::Sequence(vec![])).is_none());
+}
+
 #[test]
 fn jitte_same_cost_activations_say_what_the_counter_buys() {
     let mut state = fixture("Mountain");
