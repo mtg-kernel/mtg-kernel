@@ -25,6 +25,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 mod breach_escape;
+mod hand_knowledge;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 const SAHEELI: &str = "Saheeli, Sublime Artificer";
@@ -609,6 +610,21 @@ fn ordinary_opening_keeps_the_v3_binding() {
         assert!(!game.is_cube_v1());
         assert!(game.game_state().engine.combat.foundations_v1.is_none());
         assert!(!game.game_state().public_shroud_v1);
+        assert!(!game.game_state().hand_knowledge_by_name_v2);
+        let reference = FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_v1(
+            1, 2, 256, 8192, ["A".into(), "B".into()],
+            [vec![id("Island"); 60], vec![id("Mountain"); 60]], actor,
+        ).unwrap();
+        let mut expected = reference.game_state().clone();
+        // Only the older reset counts the seven pregame draws.
+        for player in &mut expected.players {
+            assert_eq!(player.draws_this_turn, 7);
+            player.draws_this_turn = 0;
+        }
+        assert_eq!(
+            serde_json::to_vec(game.game_state()).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
         let mut projector = HumanDecisionProjectorV1::new(actor.into());
         let prompt = projector.project_current(&game, d).unwrap();
         let request = HumanActionRequestV1 {

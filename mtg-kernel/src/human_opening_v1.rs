@@ -131,6 +131,25 @@ impl HumanOpeningV1 {
         mainboards: [Vec<u16>; 2],
         human_seat: PlayerId,
     ) -> Result<Self, String> {
+        Self::cube_limited_with_hand_knowledge(
+            episode_id,
+            pair_environment_seed,
+            caps,
+            mainboards,
+            human_seat,
+            true,
+        )
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn cube_limited_with_hand_knowledge(
+        episode_id: u64,
+        pair_environment_seed: u64,
+        caps: crate::cube_draft_v1::GameCaps,
+        mainboards: [Vec<u16>; 2],
+        human_seat: PlayerId,
+        hand_knowledge_by_name_v2: bool,
+    ) -> Result<Self, String> {
         if mainboards
             .iter()
             .any(|deck| deck.len() != crate::cube_draft_v1::DECK_CARDS as usize)
@@ -152,6 +171,9 @@ impl HumanOpeningV1 {
         )?;
         // Limited40 controls deck size. Only this client opts into Cube actions.
         opening.cube = true;
+        if hand_knowledge_by_name_v2 {
+            opening.state.enable_hand_knowledge_by_name_v2();
+        }
         Ok(opening)
     }
 
