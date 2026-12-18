@@ -337,7 +337,7 @@ fn boseiju_search_uses_the_public_channel_source_after_discard() {
             Zone::Hand,
             &[
                 "Decline",
-                "Search for a land with a basic land type to put onto the battlefield",
+                "Search your library for a land with a basic land type to put onto the battlefield",
             ],
         );
         assert_eq!(baseline.get_or_insert_with(|| rows.clone()), &rows);
@@ -380,7 +380,10 @@ fn evoked_subtlety_still_offers_both_destinations_after_sacrifice() {
         &session,
         name,
         Zone::Battlefield,
-        &["Put the spell on top", "Put the spell on the bottom"],
+        &[
+            "Put the spell on top of its owner's library",
+            "Put the spell on the bottom of its owner's library",
+        ],
     );
 }
 
@@ -444,6 +447,47 @@ fn program_labels(mut state: GameState) -> impl Fn(&[Op]) -> Vec<String> {
                     .to_owned()
             })
             .collect()
+    }
+}
+
+#[test]
+fn search_wording_requires_the_chooser_to_be_the_searcher() {
+    use crate::eternal_legacy_e8a_v1::E8aOpV1::BasicLandSearchTappedV1;
+    let labels = program_labels(fixture("Mountain"));
+    let search = |player| {
+        [
+            Op::SearchLibraryCardsToDestination {
+                player,
+                filter: Filter::LandWithBasicLandType,
+                max_targets: 1,
+                destination: Destination::Battlefield { tapped: false },
+            },
+            Op::SearchLibraryCardsToDestination {
+                player,
+                filter: Filter::BasicLand,
+                max_targets: 1,
+                destination: Destination::Battlefield { tapped: true },
+            },
+            Op::SearchLibraryToHand {
+                player,
+                filter: Filter::InstantOrSorceryManaValueAtMostV1(2),
+            },
+            Op::SearchLibraryToHandUpTo {
+                player,
+                filter: Filter::ArtifactCreatureOrEnchantmentManaValueAtMost(1),
+                max_targets: 2,
+            },
+        ]
+    };
+    let tapped = |player| eternal(E::E8aV1(BasicLandSearchTappedV1 { player }));
+    let options = |op| labels(&[Op::Sequence(vec![]), op]);
+    for (own, other) in search(PlayerRef::Controller)
+        .into_iter()
+        .zip(search(PlayerRef::Opponent))
+        .chain([(tapped(P0), tapped(P1))])
+    {
+        assert!(options(own)[1].starts_with("Search your library"));
+        assert_eq!(options(other), ["option 1 of 2", "option 2 of 2"]);
     }
 }
 
@@ -546,7 +590,10 @@ fn option_text_follows_the_program_and_preserves_declines() {
                 bottom: true,
             })),
         ],
-        &["Put the spell on top", "Put the spell on the bottom"],
+        &[
+            "Put the spell on top of its owner's library",
+            "Put the spell on the bottom of its owner's library",
+        ],
     );
     check(
         vec![
@@ -566,7 +613,23 @@ fn option_text_follows_the_program_and_preserves_declines() {
                 card: link,
             })),
         ],
-        &["Keep on top", "Put on the bottom"],
+        &[
+            "Keep on top of your opponent's library",
+            "Put on the bottom of your opponent's library",
+        ],
+    );
+    check(
+        vec![
+            empty.clone(),
+            eternal(E::C6cV1(Walker::BottomLookedCardV1 {
+                player: P0,
+                card: link,
+            })),
+        ],
+        &[
+            "Keep on top of your library",
+            "Put on the bottom of your library",
+        ],
     );
     for (op, words) in [
         (
@@ -574,7 +637,7 @@ fn option_text_follows_the_program_and_preserves_declines() {
                 player: PlayerRef::Controller,
                 filter: Filter::InstantOrSorceryManaValueAtMostV1(2),
             },
-            "Search for an instant or sorcery with mana value at most 2",
+            "Search your library for an instant or sorcery with mana value at most 2",
         ),
         (
             Op::SearchLibraryToHandUpTo {
@@ -582,16 +645,16 @@ fn option_text_follows_the_program_and_preserves_declines() {
                 filter: Filter::ArtifactCreatureOrEnchantmentManaValueAtMost(1),
                 max_targets: 2,
             },
-            "Search for up to 2 artifacts, creatures or enchantments with mana value at most 1",
+            "Search your library for up to 2 artifacts, creatures or enchantments with mana value at most 1",
         ),
         (
             Op::SearchLibraryCardsToDestination {
-                player: PlayerRef::Opponent,
+                player: PlayerRef::Controller,
                 filter: Filter::LandWithBasicLandType,
                 max_targets: 1,
                 destination: Destination::Battlefield { tapped: false },
             },
-            "Search for a land with a basic land type to put onto the battlefield",
+            "Search your library for a land with a basic land type to put onto the battlefield",
         ),
         (
             Op::SearchLibraryCardsToDestination {
@@ -600,19 +663,19 @@ fn option_text_follows_the_program_and_preserves_declines() {
                 max_targets: 1,
                 destination: Destination::Battlefield { tapped: true },
             },
-            "Search for a basic land to put onto the battlefield tapped",
+            "Search your library for a basic land to put onto the battlefield tapped",
         ),
         (
             eternal(E::E8aV1(Search::BasicLandSearchTappedV1 { player: P0 })),
-            "Search for a basic land to put onto the battlefield tapped",
+            "Search your library for a basic land to put onto the battlefield tapped",
         ),
         (
             eternal(E::E8aV1(Search::StoneforgeSearchV1)),
-            "Search for an Equipment card to put into hand",
+            "Search your library for an Equipment card to put into your hand",
         ),
         (
             eternal(E::E7aV1(Engineer::EngineerSearchV1)),
-            "Search for an artifact to put into the graveyard",
+            "Search your library for an artifact to put into your graveyard",
         ),
         (
             eternal(E::E7aV1(Engineer::DiscardHandThenDrawV1 { count: 3 })),
@@ -620,7 +683,7 @@ fn option_text_follows_the_program_and_preserves_declines() {
         ),
         (
             eternal(E::E9bV1(Mill::BarrowgoyfMillV1 { amount: 4 })),
-            "Mill 4 cards and you may take a creature card from them",
+            "Mill 4 cards, then you may put a creature card milled this way into your hand",
         ),
         (
             eternal(E::C7bV1(Spy::BlackWidowCounterV1)),
@@ -679,7 +742,7 @@ fn object_options_need_the_exact_visible_incarnation_and_zone() {
             card: exiled,
             zone_change_count: 0
         })),
-        "Put Lightning Bolt [c2] into the graveyard"
+        "Put Lightning Bolt [c2] into its owner's graveyard"
     );
     assert_eq!(
         describe(cascade(exiled)),
@@ -736,7 +799,7 @@ fn karn_names_the_revealed_pair_without_library_positions() {
         assert_eq!(
             *row,
             format!(
-                "{source}: Give {} to opponent and exile {}",
+                "{source}: Put {} into your opponent's hand and exile {}",
                 names[i],
                 names[1 - i]
             )
@@ -783,17 +846,17 @@ fn printed_summaries_identify_each_slot_in_the_projected_menu() {
             "Jace, the Mind Sculptor",
             &[
                 "look at the top card of target player's library and you may put it on the bottom",
-                "draw 3 and put 2 cards from hand back on top",
-                "return target creature to hand",
+                "draw 3 and put 2 cards from your hand on top of your library",
+                "return target creature to its owner's hand",
                 "exile target player's library and shuffle their hand into it",
             ],
         ),
         (
             "Deathrite Shaman",
             &[
-                "exile a land card for one mana of any color",
-                "exile an instant or sorcery card, opponent loses 2 life",
-                "exile a creature card, gain 2 life",
+                "exile a land card from any graveyard for one mana of any color",
+                "exile an instant or sorcery card from any graveyard, opponent loses 2 life",
+                "exile a creature card from any graveyard, gain 2 life",
             ],
         ),
     ] {
@@ -875,7 +938,7 @@ fn changed_ability_programs_and_targets_cannot_keep_stale_summaries() {
     };
     assert_eq!(
         modes::ability(&ability).unwrap(),
-        "exile a creature card, gain 5 life"
+        "exile a creature card from any graveyard, gain 5 life"
     );
     let mut ability = definition("Thespian's Stage").activated_abilities[0];
     ability.effect = crate::eternal_e5a_v1::untap_source;

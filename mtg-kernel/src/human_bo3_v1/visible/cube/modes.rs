@@ -296,14 +296,14 @@ pub(super) fn ability(a: &ActivatedAbilityDef) -> Option<String> {
                 ]
             ) =>
         {
-            "draw 3 and put 2 cards from hand back on top".into()
+            "draw 3 and put 2 cards from your hand on top of your library".into()
         }
         (
             T::Creature,
             Op::MoveAllTargets {
                 to_zone: Zone::Hand,
             },
-        ) => "return target creature to hand".into(),
+        ) => "return target creature to its owner's hand".into(),
         (T::AnyPlayer, Op::StandardV1(EternalV1(E::C6cV1(C6cOpV1::ExileLibraryShuffleHandV1)))) => {
             "exile target player's library and shuffle their hand into it".into()
         }
@@ -339,7 +339,7 @@ fn exile_ability(spec: crate::standard_cards_v1::StandardTargetV1, steps: &[Op])
             if options.len() != colors.len() || !colors.into_iter().all(offers) {
                 return None;
             }
-            "exile a land card for one mana of any color".into()
+            "exile a land card from any graveyard for one mana of any color".into()
         }
         (
             S::InstantOrSorceryCardInAGraveyardV1,
@@ -348,7 +348,9 @@ fn exile_ability(spec: crate::standard_cards_v1::StandardTargetV1, steps: &[Op])
                 amount,
             },
         ) => {
-            format!("exile an instant or sorcery card, opponent loses {amount} life")
+            format!(
+                "exile an instant or sorcery card from any graveyard, opponent loses {amount} life"
+            )
         }
         (
             S::CreatureCardInAGraveyardV1,
@@ -357,7 +359,7 @@ fn exile_ability(spec: crate::standard_cards_v1::StandardTargetV1, steps: &[Op])
                 amount,
             },
         ) => {
-            format!("exile a creature card, gain {amount} life")
+            format!("exile a creature card from any graveyard, gain {amount} life")
         }
         _ => return None,
     })

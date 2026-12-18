@@ -650,13 +650,20 @@ fn options(menu: &CubeMenu<'_>, action: &A, handles: &Handles) -> Option<Vec<Str
         }) = &pending.choice
         {
             use crate::effect::EffectOptionChoicePurpose as P;
-            if PlayerSeatV1::from(*player) != *actor || options.len() != usize::from(*option_count)
+            if PlayerSeatV1::from(*player) != *actor
+                || *actor != menu.observation.acting_player
+                || options.len() != usize::from(*option_count)
             {
                 return None;
             }
             match purpose {
                 P::Generic | P::StandardManaCombinationV1 { .. } => {
-                    return choices::describe(options, menu.observation, handles)
+                    return choices::describe(
+                        options,
+                        pending.ctx.controller,
+                        menu.observation,
+                        handles,
+                    )
                 }
                 P::SurveilTopCard { .. } | P::ExploreNonlandTop { .. } => {
                     return Some(vec!["Keep on top".into(), "Put into the graveyard".into()])

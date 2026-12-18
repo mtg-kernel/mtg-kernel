@@ -684,8 +684,13 @@ fn census() {
         ),
     ] {
         if total > limit {
+            let hint = if kind == "number-only rows" {
+                ". Add wording in cube/facts.rs, cube/choices.rs or cube/modes.rs."
+            } else {
+                ""
+            };
             failures.push(format!(
-                "Too many {kind} ({total}, limit {limit}). Counts by card {counts:?}"
+                "Too many {kind} ({total}, limit {limit}). Counts by card {counts:?}{hint}"
             ));
         }
     }

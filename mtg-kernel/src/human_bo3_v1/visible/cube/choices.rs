@@ -82,16 +82,28 @@ fn visible_object(
 
 pub(super) fn describe(
     options: &[Op],
+    controller: crate::ids::PlayerId,
     obs: &v6::ObservationV6,
     handles: &Handles,
 ) -> Option<Vec<String>> {
-    let decline = if options.iter().any(|op| {
-        matches!(
-            op,
-            Op::StandardV1(EternalV1(E::C6cV1(C6cOpV1::BottomLookedCardV1 { .. })))
-        )
+    // The chooser can be the opponent of the resolving effect's controller.
+    // Match only the two relative references used by these search programs.
+    let chooser = if PlayerSeatV1::from(controller) == obs.acting_player {
+        PlayerRef::Controller
+    } else {
+        PlayerRef::Opponent
+    };
+    let decline = if let Some(own) = options.iter().find_map(|op| match op {
+        Op::StandardV1(EternalV1(E::C6cV1(C6cOpV1::BottomLookedCardV1 { player, .. }))) => {
+            Some(PlayerSeatV1::from(*player) == obs.acting_player)
+        }
+        _ => None,
     }) {
-        "Keep on top"
+        if own {
+            "Keep on top of your library"
+        } else {
+            "Keep on top of your opponent's library"
+        }
     } else if options.iter().any(|op| {
         matches!(
             op,
@@ -106,13 +118,19 @@ pub(super) fn describe(
     };
     options
         .iter()
-        .map(|op| branch(op, decline, obs, handles))
+        .map(|op| branch(op, decline, chooser, obs, handles))
         .collect()
 }
 
-const BASIC: &str = "Search for a basic land to put onto the battlefield tapped";
+const BASIC: &str = "Search your library for a basic land to put onto the battlefield tapped";
 
-fn branch(op: &Op, decline: &str, obs: &v6::ObservationV6, handles: &Handles) -> Option<String> {
+fn branch(
+    op: &Op,
+    decline: &str,
+    chooser: PlayerRef,
+    obs: &v6::ObservationV6,
+    handles: &Handles,
+) -> Option<String> {
     let visible = |zone, link| visible_object(obs, handles, zone, link);
     let link = |object, zone_change_count| ObjectLinkV4 {
         object,
@@ -143,38 +161,39 @@ fn branch(op: &Op, decline: &str, obs: &v6::ObservationV6, handles: &Handles) ->
             return Some(format!("Create {}", token.object_name));
         }
         Op::SearchLibraryToHand {
-            player: PlayerRef::Controller,
+            player,
             filter: Filter::InstantOrSorceryManaValueAtMostV1(limit),
-        } => {
+        } if *player == chooser => {
             return Some(format!(
-                "Search for an instant or sorcery with mana value at most {limit}"
+                "Search your library for an instant or sorcery with mana value at most {limit}"
             ))
         }
         Op::SearchLibraryToHandUpTo {
-            player: PlayerRef::Controller,
+            player,
             filter: Filter::ArtifactCreatureOrEnchantmentManaValueAtMost(limit),
             max_targets,
-        } => {
+        } if *player == chooser => {
             return Some(format!(
-                "Search for up to {max_targets} artifacts, creatures or enchantments with mana value at most {limit}"
+                "Search your library for up to {max_targets} artifacts, creatures or enchantments with mana value at most {limit}"
             ));
         }
         Op::SearchLibraryCardsToDestination {
+            player,
             filter: Filter::LandWithBasicLandType,
             max_targets: 1,
             destination: Destination::Battlefield { tapped: false },
-            ..
-        } => {
+        } if *player == chooser => {
             return Some(
-                "Search for a land with a basic land type to put onto the battlefield".into(),
+                "Search your library for a land with a basic land type to put onto the battlefield"
+                    .into(),
             )
         }
         Op::SearchLibraryCardsToDestination {
+            player,
             filter: Filter::BasicLand,
             max_targets: 1,
             destination: Destination::Battlefield { tapped: true },
-            ..
-        } => return Some(BASIC.into()),
+        } if *player == chooser => return Some(BASIC.into()),
         Op::StandardV1(EternalV1(leaf)) => leaf,
         _ => return None,
     };
@@ -192,26 +211,34 @@ fn branch(op: &Op, decline: &str, obs: &v6::ObservationV6, handles: &Handles) ->
         }
         E::E7bV1(E7bOpV1::SpellToLibraryV1 { bottom, .. }) => answer(
             *bottom,
-            "Put the spell on the bottom",
-            "Put the spell on top",
+            "Put the spell on the bottom of its owner's library",
+            "Put the spell on top of its owner's library",
         ),
         E::E5aV1(E5aOpV1::FlashPayV1 { .. }) => {
             "Try to pay the creature's mana cost reduced by {2}, otherwise sacrifice it".into()
         }
         E::E5aV1(E5aOpV1::FlashSacrificeV1 { .. }) => "Sacrifice the creature".into(),
-        E::C6cV1(C6cOpV1::BottomLookedCardV1 { .. }) => "Put on the bottom".into(),
-        E::E8aV1(E8aOpV1::BasicLandSearchTappedV1 { .. }) => BASIC.into(),
-        E::E8aV1(E8aOpV1::StoneforgeSearchV1) => {
-            "Search for an Equipment card to put into hand".into()
+        E::C6cV1(C6cOpV1::BottomLookedCardV1 { player, .. }) => answer(
+            PlayerSeatV1::from(*player) == obs.acting_player,
+            "Put on the bottom of your library",
+            "Put on the bottom of your opponent's library",
+        ),
+        E::E8aV1(E8aOpV1::BasicLandSearchTappedV1 { player })
+            if PlayerSeatV1::from(*player) == obs.acting_player =>
+        {
+            BASIC.into()
         }
-        E::E7aV1(E7aOpV1::EngineerSearchV1) => {
-            "Search for an artifact to put into the graveyard".into()
+        E::E8aV1(E8aOpV1::StoneforgeSearchV1) if chooser == PlayerRef::Controller => {
+            "Search your library for an Equipment card to put into your hand".into()
+        }
+        E::E7aV1(E7aOpV1::EngineerSearchV1) if chooser == PlayerRef::Controller => {
+            "Search your library for an artifact to put into your graveyard".into()
         }
         E::E7aV1(E7aOpV1::DiscardHandThenDrawV1 { count }) => {
             format!("Discard your hand and draw {count} cards")
         }
         E::E9bV1(E9bOpV1::BarrowgoyfMillV1 { amount }) => {
-            format!("Mill {amount} cards and you may take a creature card from them")
+            format!("Mill {amount} cards, then you may put a creature card milled this way into your hand")
         }
         E::C7bV1(C7bOpV1::BlackWidowCounterV1) => "Put a +1/+1 counter on this creature".into(),
         E::C7bV1(C7bOpV1::BlackWidowGrantCastV1 {
@@ -236,14 +263,14 @@ fn branch(op: &Op, decline: &str, obs: &v6::ObservationV6, handles: &Handles) ->
             card,
             zone_change_count,
         }) => format!(
-            "Put {} into the graveyard",
+            "Put {} into its owner's graveyard",
             visible(Zone::Exile, link(*card, *zone_change_count))?
         ),
         E::C6cV1(C6cOpV1::KarnPartitionV1 {
             hand,
             exile: Some(exile),
         }) => format!(
-            "Give {} to opponent and exile {}",
+            "Put {} into your opponent's hand and exile {}",
             visible(Zone::Library, *hand)?,
             visible(Zone::Library, *exile)?
         ),
