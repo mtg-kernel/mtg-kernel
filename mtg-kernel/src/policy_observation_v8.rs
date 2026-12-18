@@ -42,6 +42,8 @@ pub struct ObservationV8 {
 #[serde(deny_unknown_fields)]
 pub struct PolicyObservationExtensionsV8 {
     pub pending_cast_object_cost: Option<PendingCastObjectCostV6>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_staged_escape_v1: Option<crate::policy_observation_v6::PendingStagedEscapeV1>,
     pub decision_local_library: Option<DecisionLocalLibraryV6>,
     pub historical_public_sources: Vec<HistoricalPublicSourceV8>,
     pub pending_chosen_creature_cost: Option<PendingChosenCreatureCostV6>,
@@ -135,6 +137,16 @@ fn projected_card_sources(base: &crate::rl::PolicyObservationStorageV6) -> Vec<C
     if let Some(cost) = &extensions.pending_cast_object_cost {
         sources.push(cost.source.clone());
         sources.extend(cost.selected.iter().cloned());
+    }
+    if let Some(cost) = &extensions.pending_staged_escape_v1 {
+        sources.push(cost.source.clone());
+        if let crate::policy_observation_v6::EscapeStageV1::Paying { groups, .. } = &cost.stage {
+            sources.extend(
+                groups
+                    .iter()
+                    .flat_map(|g| g.selected.iter().flatten().cloned()),
+            );
+        }
     }
     if let Some(cost) = &extensions.pending_chosen_creature_cost {
         sources.push(cost.source.clone());
@@ -306,6 +318,7 @@ pub(crate) fn observation_storage_v8(
         base,
         extensions: PolicyObservationExtensionsV8 {
             pending_cast_object_cost: v7.pending_cast_object_cost,
+            pending_staged_escape_v1: v7.pending_staged_escape_v1,
             decision_local_library: v7.decision_local_library,
             historical_public_sources: v7
                 .historical_public_sources

@@ -15992,6 +15992,20 @@ pub(crate) fn pending_escape_cost_v1(
     )
 }
 
+/// Only a variable selection at its own decision can be finished now.
+pub(crate) fn escape_can_finish_v1(
+    state: &GameState,
+    pending: &PendingCast,
+) -> Result<bool, String> {
+    Ok(match pending_cast_action_stage(state, pending)? {
+        PendingCastActionStage::ChooseEscapeExileV1 => true,
+        PendingCastActionStage::ChooseConvoke => {
+            standard_cast_convoke::payment(state, pending, &pending.convoke_chosen).is_some()
+        }
+        _ => false,
+    })
+}
+
 /// One object-cost group of a staged Escape cast, in payment order: the
 /// escape cost's own graveyard exile, or a printed cost paid with it (an
 /// additional cost, or a bargain or casualty sacrifice).
