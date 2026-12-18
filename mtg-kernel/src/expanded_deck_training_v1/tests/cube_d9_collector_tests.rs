@@ -315,37 +315,60 @@ fn d9_typed_refusals_keep_the_kind_prefix_and_attribution() {
                 assert!(matches!(refusal.last_acting_seat, Some(2 | 5)));
             }
         }
-        // Through the D9 adapter, the refusal is the pod runner's typed halt.
-        let seed = 0x0d9_0006_u64;
-        encoder_refusal_voids_v1::inject_refusal_for_test_v1(
-            seed,
-            3,
-            FlatDecisionErrorV2::Action(
-                crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedLegalAction,
-            ),
+        assert_adapter_halt(
+            0x0d9_0006,
+            collector,
+            crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedLegalAction,
+            "terminal:encoder_refusal:Action(UnsupportedLegalAction)",
         );
-        let config =
-            D9PilotConfig::for_compiled_kernel(fixture_pin(), D9DecodingMode::SampleTemp1Wide, 0.0);
-        let pilot = D9GamePilot::new(config, collector).unwrap();
-        let decks = [
-            crate::cube_seat_v1::canonical_deck(&deck("Burn")),
-            crate::cube_seat_v1::canonical_deck(&deck("Elves")),
-        ];
-        let spec = AttemptSpec {
-            decks: [&decks[0], &decks[1]],
-            seats: [0, 1],
-            episode: seed,
-            env_seed: seed,
-            action_seed: 9,
-        };
-        let outcome = pilot.play_sampled(&spec, &caps(16_384));
-        assert_eq!(outcome.decisions, 3);
-        assert_eq!(
-            crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
-            Some("terminal:encoder_refusal:Action(UnsupportedLegalAction)")
-        );
-        assert_eq!(outcome.pilot_sample.unwrap().refused_decisions, 1);
     });
+}
+
+#[test]
+fn d9_phasing_halts_the_game_at_the_refused_step() {
+    on_engine_stack(|| {
+        assert_adapter_halt(
+            0x0d9_0946,
+            collector(),
+            crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedPhasing,
+            "terminal:encoder_refusal:Action(UnsupportedPhasing)",
+        );
+    });
+}
+
+fn assert_adapter_halt(
+    seed: u64,
+    collector: M2FastSessionCollectorV1,
+    reason: crate::rl_session::FlatActionDecisionSliceErrorV1,
+    kind: &str,
+) {
+    // Through the D9 adapter, the refusal is the pod runner's typed halt.
+    encoder_refusal_voids_v1::inject_refusal_for_test_v1(
+        seed,
+        3,
+        FlatDecisionErrorV2::Action(reason),
+    );
+    let config =
+        D9PilotConfig::for_compiled_kernel(fixture_pin(), D9DecodingMode::SampleTemp1Wide, 0.0);
+    let pilot = D9GamePilot::new(config, collector).unwrap();
+    let decks = [
+        crate::cube_seat_v1::canonical_deck(&deck("Burn")),
+        crate::cube_seat_v1::canonical_deck(&deck("Elves")),
+    ];
+    let spec = AttemptSpec {
+        decks: [&decks[0], &decks[1]],
+        seats: [0, 1],
+        episode: seed,
+        env_seed: seed,
+        action_seed: 9,
+    };
+    let outcome = pilot.play_sampled(&spec, &caps(16_384));
+    assert_eq!(outcome.decisions, 3);
+    assert_eq!(
+        crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
+        Some(kind)
+    );
+    assert_eq!(outcome.pilot_sample.unwrap().refused_decisions, 1);
 }
 
 /// M3.5: D9 plays only the release decoding with M3's positive-zero offset

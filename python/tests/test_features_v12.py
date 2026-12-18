@@ -421,6 +421,13 @@ class RustParityTests(unittest.TestCase):
     ``flat_policy_v6_tests.rs``) read from ``MTG_KERNEL_FLAT_V9_PARITY_OUT``;
     the checked-in golden fixture follows the contract freeze."""
 
+    def test_flat_v9_refuses_phased_out_projection(self):
+        obs = with_extension(in_game())
+        self.assertNotIn("phased_out", obs["projection"])
+        obs["projection"]["phased_out"] = [{"card": copy.deepcopy(public_cards(obs)[0])}]
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "phased_out"):
+            encode(obs)
+
     def test_rust_cases_match_bit_for_bit(self):
         from flat_v9_exports import export_path
 

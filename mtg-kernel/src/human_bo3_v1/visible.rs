@@ -88,6 +88,7 @@ impl Handles {
         known_library_cards: &[Vec<KnownLibraryCardV4>; 2],
         search: Option<&v6::DecisionLocalLibraryV6>,
     ) -> Result<Self, Error> {
+        let phased = projection.phased_out.iter().flatten().map(|row| &row.card);
         let mut effect_timestamps: Vec<_> = projection
             .surface
             .continuous_effects
@@ -102,6 +103,7 @@ impl Handles {
             .flatten()
             .chain(projection.surface.graveyards.iter().flatten())
             .chain(projection.surface.exile.iter())
+            .chain(phased.clone())
         {
             if let Some(upgrade) = &card.creature_upgrade {
                 effect_timestamps.extend(
@@ -143,6 +145,7 @@ impl Handles {
                 .battlefield
                 .iter()
                 .flatten()
+                .chain(phased.clone())
                 .map(|card| card.stable.clone())
                 .collect(),
             effect_timestamps,
@@ -154,6 +157,9 @@ impl Handles {
             for card in cards {
                 handles.insert(&card.stable)?;
             }
+        }
+        for card in phased {
+            handles.insert(&card.stable)?;
         }
         for cards in &projection.surface.graveyards {
             for card in cards {
@@ -326,7 +332,12 @@ impl Handles {
                 }
             }
         }
-        for card in &state.public.exile {
+        for card in state
+            .public
+            .exile
+            .iter()
+            .chain(state.public.phased_out.iter().flatten().map(|p| &p.card))
+        {
             attributes.insert(card.stable.handle.clone(), without_handles(card)?);
             if !card.attachments.is_empty() {
                 graph_refs.insert(card.stable.handle.clone());
@@ -604,7 +615,7 @@ pub(super) fn project_state_parts(
     handles: &mut Handles,
 ) -> Result<HumanVisibleStateV1, Error> {
     let mut state = HumanVisibleStateV1 {
-        public: projection.surface.project(handles)?,
+        public: projection.project(handles)?,
         own_hand: own_hand.project(handles)?,
         known_library_cards: known_library_cards.project(handles)?,
         known_hand_cards: known_hand_cards.project(handles)?,
@@ -629,6 +640,9 @@ pub(super) fn project_state_parts(
         for card in cards {
             sort_visible(&mut card.attachments);
         }
+    }
+    for row in state.public.phased_out.iter_mut().flatten() {
+        sort_visible(&mut row.card.attachments);
     }
     for card in &mut state.public.exile {
         sort_visible(&mut card.attachments);
@@ -1228,17 +1242,70 @@ record!(HumanPolicyContextV1, PolicySurfaceContextV5, {
     current_stage: crate::policy_surface_v5::PolicySurfaceStageV5,
     private_combat_selection: Option<HumanCombatSelectionV1>,
 });
-record!(HumanPublicProjectionV1, PublicObservationProjectionV2, {
-    turn: u32, phase: ZoneIndependentStepV1, active_player: PlayerSeatV1,
-    priority_player: PlayerSeatV1, initiative: Option<PlayerSeatV1>,
-    life_totals: [i32; 2], mana_pools: [[u8; 6]; 2], hand_counts: [usize; 2], library_counts: [usize; 2],
-    player_status: [PlayerStatusV1; 2], battlefield: [Vec<HumanPublicCardV1>; 2],
-    graveyards: [Vec<HumanPublicCardV1>; 2], exile: Vec<HumanPublicCardV1>,
-    stack: Vec<HumanStackItemV1>, combat: HumanCombatV1,
-    continuous_effects: Vec<HumanContinuousEffectV1>, object_relations: Vec<HumanObjectRelationV1>,
-    exile_play_permissions: Vec<HumanExilePermissionV1>, engine_context: HumanEngineContextV1,
-    surface_context: HumanSurfaceContextV1,
+record!(HumanPhasedOutPermanentV1, PublicPhasedOutPermanentV1, {
+    card: HumanPublicCardV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phased_out_with: Option<HumanCardRefV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phases_in_attached_to: Option<HumanCardRefV1>,
 });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HumanPublicProjectionV1 {
+    pub turn: u32,
+    pub phase: ZoneIndependentStepV1,
+    pub active_player: PlayerSeatV1,
+    pub priority_player: PlayerSeatV1,
+    pub initiative: Option<PlayerSeatV1>,
+    pub life_totals: [i32; 2],
+    pub mana_pools: [[u8; 6]; 2],
+    pub hand_counts: [usize; 2],
+    pub library_counts: [usize; 2],
+    pub player_status: [PlayerStatusV1; 2],
+    pub battlefield: [Vec<HumanPublicCardV1>; 2],
+    pub graveyards: [Vec<HumanPublicCardV1>; 2],
+    pub exile: Vec<HumanPublicCardV1>,
+    pub stack: Vec<HumanStackItemV1>,
+    pub combat: HumanCombatV1,
+    pub continuous_effects: Vec<HumanContinuousEffectV1>,
+    pub object_relations: Vec<HumanObjectRelationV1>,
+    pub exile_play_permissions: Vec<HumanExilePermissionV1>,
+    pub engine_context: HumanEngineContextV1,
+    pub surface_context: HumanSurfaceContextV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phased_out: Option<Vec<HumanPhasedOutPermanentV1>>,
+}
+
+impl Project for PublicObservationProjectionV5 {
+    type Output = HumanPublicProjectionV1;
+    fn project(&self, handles: &mut Handles) -> Result<Self::Output, Error> {
+        let surface = &self.surface;
+        Ok(HumanPublicProjectionV1 {
+            turn: surface.turn.project(handles)?,
+            phase: surface.phase.project(handles)?,
+            active_player: surface.active_player.project(handles)?,
+            priority_player: surface.priority_player.project(handles)?,
+            initiative: surface.initiative.project(handles)?,
+            life_totals: surface.life_totals.project(handles)?,
+            mana_pools: surface.mana_pools.project(handles)?,
+            hand_counts: surface.hand_counts.project(handles)?,
+            library_counts: surface.library_counts.project(handles)?,
+            player_status: surface.player_status.project(handles)?,
+            battlefield: surface.battlefield.project(handles)?,
+            graveyards: surface.graveyards.project(handles)?,
+            exile: surface.exile.project(handles)?,
+            stack: surface.stack.project(handles)?,
+            combat: surface.combat.project(handles)?,
+            continuous_effects: surface.continuous_effects.project(handles)?,
+            object_relations: surface.object_relations.project(handles)?,
+            exile_play_permissions: surface.exile_play_permissions.project(handles)?,
+            engine_context: surface.engine_context.project(handles)?,
+            surface_context: surface.surface_context.project(handles)?,
+            phased_out: self.phased_out.project(handles)?,
+        })
+    }
+}
+
 pub type HumanStagedEscapeV1 = v6::PendingStagedEscapeV1<HumanCardRefV1>;
 
 impl Project for v6::PendingStagedEscapeV1 {

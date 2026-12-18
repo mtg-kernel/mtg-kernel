@@ -18,11 +18,11 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 57 keeps copies valid across donor movement, including aborted casts,
+/// 58 keeps copies valid across donor movement, including aborted casts,
 /// preserves prototype status through phasing, and checks recorded copy
 /// origins during play and restore (#1151).
 ///
-/// 57 also preserves the order of copy effects from Assimilation Aegis,
+/// 58 also preserves the order of copy effects from Assimilation Aegis,
 /// Saheeli and abilities such as Curie's. When a copy ends, the newest remaining
 /// effect determines which abilities, copy modifications and prototype
 /// characteristics the permanent shows (#1211). A resolving Curie or
@@ -36,6 +36,13 @@ use serde_json::{json, Value};
 /// Woodland's expiration does not end a later Curie or Stage copy.
 /// Absorbing Man and Thousand Moons Smithy trigger at precombat main
 /// only while their printed ability is active on the battlefield.
+///
+/// 57 lets spells spend more than 255 mana of one color across the
+/// ordinary pool and eligible restricted units. Shanna's draw payment
+/// keeps its per-color cap and excludes spell-only mana (#1329).
+///
+/// 56 shows phased-out permanents in Cube play and history and refuses
+/// them in scoring and search (#946).
 ///
 /// 55 makes Tsabo's Web check a land's current nonmana abilities at
 /// untap, including the copy ability kept by Thespian's Stage and the
@@ -207,7 +214,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 57;
+pub const ENGINE_RULES_VERSION_V1: u32 = 58;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

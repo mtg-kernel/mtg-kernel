@@ -49,6 +49,7 @@ pub struct ActorGraphV1 {
 pub enum GraphErrorV1 {
     InvalidDecision,
     UnsupportedObservation,
+    UnsupportedPhasing,
     UnsupportedStagedEscape,
     UnsupportedMenu,
     UnresolvedReference,
@@ -88,6 +89,9 @@ pub fn trigger_graph_v1(
     prefix: &[usize],
     remaining: &[usize],
 ) -> Result<ActorGraphV1> {
+    if view.projection.phased_out.is_some() {
+        return Err(Error::UnsupportedPhasing);
+    }
     if view.schema_version != crate::rl::OBSERVATION_SCHEMA_VERSION_V5
         || view.surface_version != crate::surface_v2::H2_PREDICATE_VERSION
         || view.policy_surface_version != crate::policy_surface_v5::POLICY_SURFACE_VERSION
@@ -118,6 +122,9 @@ struct Visible<'a> {
 }
 
 fn encode(view: &ObservationV6, actions: &[Action]) -> Result<ActorGraphV1> {
+    if view.projection.phased_out.is_some() {
+        return Err(Error::UnsupportedPhasing);
+    }
     if view.extensions.pending_staged_escape_v1.is_some() {
         return Err(Error::UnsupportedStagedEscape);
     }
