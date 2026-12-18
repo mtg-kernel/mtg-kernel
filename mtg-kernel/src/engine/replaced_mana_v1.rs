@@ -96,6 +96,89 @@ fn without_victim(state: &GameState, victim: ObjectId) -> GameState {
     after
 }
 
+/// A payment's directly spent taps cancel against the cost. Surplus and
+/// triggered mana remain, and spending a tagged unit frees no ordinary slot.
+fn pool_after_payment(state: &GameState, player: PlayerId, plan: &mana::PaymentPlan) -> [usize; 6] {
+    let mut pool = state.players[player.index()].mana_pool.map(usize::from);
+    for (index, amount) in pool.iter_mut().enumerate() {
+        *amount += usize::from(plan.surplus[index]);
+        *amount -= usize::from(plan.pool_used[index]);
+    }
+    for &(id, _) in &plan.taps {
+        let bonus =
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id));
+        for (amount, extra) in pool.iter_mut().zip(bonus) {
+            *amount += extra;
+        }
+    }
+    pool
+}
+
+/// Arena of Glory's exert tap uses the activated-ability menu. Its own
+/// mana is tagged for haste, so only the observers need ordinary room.
+pub(crate) fn arena_exert_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> Option<mana::PaymentPlan> {
+    let live = state.objects.get(source);
+    let def = &card_def::CARD_DEFS[usize::from(live.card_def)];
+    if live.zone != Zone::Battlefield
+        || live.controller != player
+        || live.tapped
+        || creature_summoning_sick(state, source, def)
+    {
+        return None;
+    }
+    // This is a mana ability even though it uses the activated-ability
+    // menu. Anointed Peacekeeper's nonmana surcharge does not apply.
+    let printed = activation_mana_cost(def.activated_abilities.first()?.cost)?;
+    let cost = crate::standard_cards_v1::spend_as_any_color(state, player, source, *printed);
+    let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true);
+    let overflow = |pool: [usize; 6]| {
+        pool.into_iter()
+            .zip(bonus)
+            .position(|(amount, extra)| amount + extra > usize::from(u8::MAX))
+    };
+    // Exert costs one mana. If Arena's own trigger alone would overflow,
+    // that one payment must free an ordinary slot of the affected color.
+    let initial = state.players[player.index()].mana_pool;
+    if let Some(index) = overflow(initial.map(usize::from)) {
+        let plan = mana::pay_from_ordinary_color_v1(&cost, player, state, index)?;
+        return overflow(pool_after_payment(state, player, &plan))
+            .is_none()
+            .then_some(plan);
+    }
+    let mut excluded = vec![source];
+    loop {
+        let plan = mana::plan_activation_mana_v1(&cost, 0, player, state, source, &excluded)?;
+        let Some(index) = overflow(pool_after_payment(state, player, &plan)) else {
+            return Some(plan);
+        };
+        let payer = plan.taps.first()?.0;
+        // A land whose printed yield leaves too much surplus can still
+        // pay the same cost with a granted one-mana tap.
+        if plan.surplus[index] != 0 {
+            let grant = mana::pay_from_granted_tap_v1(&cost, player, state, payer);
+            if let Some(grant) =
+                grant.filter(|p| overflow(pool_after_payment(state, player, p)).is_none())
+            {
+                return Some(grant);
+            }
+        }
+        excluded.push(payer);
+    }
+}
+
+pub(crate) fn arena_exert_output(state: &GameState, source: ObjectId) -> (ManaColor, usize) {
+    // Both replacements apply to the printed pair. Neither applies to
+    // the additional mana from another permanent.
+    match replacement(state, source) {
+        Some(effect) => (effect.output(), 1),
+        None => (ManaColor::R, 2),
+    }
+}
+
 impl Tap {
     fn fits(
         self,
@@ -109,32 +192,16 @@ impl Tap {
         if self.empty {
             return true;
         }
-        let initial = state.players[player.index()].mana_pool;
-        // Even a full ordinary pool can accept a restricted unit. A filter
-        // pays first. Its payment's direct taps cancel against the cost,
-        // but their surplus and independent triggers remain in the pool.
-        let mut pool = initial.map(usize::from);
-        if self.mana_cost != Cost::zero() {
+        let mut pool = if self.mana_cost == Cost::zero() {
+            state.players[player.index()].mana_pool.map(usize::from)
+        } else {
             let Some(plan) =
                 mana::can_pay_excluding_source(&self.mana_cost, 0, player, state, source)
             else {
                 return false;
             };
-            for (index, amount) in pool.iter_mut().enumerate() {
-                *amount += usize::from(plan.surplus[index]);
-                *amount -= usize::from(plan.pool_used[index]);
-            }
-            for &(id, _) in &plan.taps {
-                let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(
-                    state,
-                    id,
-                    !plan.granted_taps.contains(&id),
-                );
-                for (amount, extra) in pool.iter_mut().zip(bonus) {
-                    *amount += extra;
-                }
-            }
-        }
+            pool_after_payment(state, player, &plan)
+        };
         if self.restriction.is_none() {
             let (color, amount) = production;
             pool[color.pool_index()] += amount;

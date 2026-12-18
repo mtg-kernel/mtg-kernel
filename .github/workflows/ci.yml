@@ -865,6 +865,7 @@ jobs:
             replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision \
             replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate \
             every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_crossing \
+            t17_r12_special_tests::arena_of_glory_ arena_exert_checkpoint_names_the_arena \
             a_free_forest_tap_keeps_the_response_window_without_filter_mana
 
       - name: Check frozen FlatV2 replays with the Eternal catalog
@@ -908,6 +909,10 @@ jobs:
       - name: Check Guide of Souls at the resolution step limit
         if: matrix.group == 'eternal'
         run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures guide_of_souls_counter_crossing_grants_no_flying_or_angel_type
+
+      - name: Check a counterspell aimed at a Prepare spell that has left the stack
+        if: matrix.group == 'eternal'
+        run: python python/tools/run_rust_lib_filters.py --features eternal-fixtures ceased_prepared_recall
 
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
