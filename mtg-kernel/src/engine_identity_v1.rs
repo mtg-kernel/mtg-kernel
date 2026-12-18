@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 58 lets spells spend more than 255 mana of one color across the
-/// ordinary pool and eligible restricted units. Each ordinary pool
-/// still holds at most 255 mana of that color (#1329).
+/// ordinary pool and eligible restricted units. Shanna's draw payment
+/// keeps its per-color cap and excludes spell-only mana (#1329).
 ///
 /// 55 makes Tsabo's Web check a land's current nonmana abilities at
 /// untap, including the copy ability kept by Thespian's Stage and the

@@ -36,7 +36,11 @@ fn opponent_of(player: PlayerId) -> PlayerId {
 /// A first main phase of `actor`, who holds priority. Each library holds
 /// twenty Islands, and both hands and battlefields are empty.
 fn game(actor: PlayerId) -> GameState {
-    let ids = vec![card_id_by_name("Island").unwrap(); 20];
+    game_with_library_size(actor, 20)
+}
+
+fn game_with_library_size(actor: PlayerId, size: usize) -> GameState {
+    let ids = vec![card_id_by_name("Island").unwrap(); size];
     let mut state = GameState::new_from_libraries(
         &ids,
         &ids,
@@ -2957,6 +2961,113 @@ fn sphere_prices_skycloud_before_adding_colorless_and_growth() {
         state.players[actor.index()].mana_pool = [0, 0, 0, 0, 255, 255];
         assert!(land_taps(&mut state, land).is_empty());
         reject_tap(&state, tap);
+    }
+}
+
+fn float_chandra_blue(state: &mut GameState, actor: PlayerId) {
+    let chandra = cast_from_pool(
+        state,
+        actor,
+        "Chandra, Chill of Compliance",
+        &[ManaColor::U, ManaColor::U],
+        1,
+        &[],
+    );
+    act(state, Action::ActivateAbility(chandra, 1));
+    settled(state);
+    assert_eq!(state.players[actor.index()].restricted_mana_pool.0.len(), 1);
+}
+
+#[test]
+fn shannas_draw_payment_keeps_the_noncast_pool_limit_after_reload() {
+    for actor in [P0, P1] {
+        let mut state = game_with_library_size(actor, 260);
+        state.step = Step::Main2;
+        float_chandra_blue(&mut state, actor);
+        let spell_only = state.players[actor.index()].restricted_mana_pool.0[0].clone();
+        let shanna = put(
+            &mut state,
+            actor,
+            "Shanna, Purifying Blade",
+            Zone::Battlefield,
+        );
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 256));
+        pass_until(&mut state, |s| {
+            s.step == Step::End && s.stack.last().is_some_and(|item| item.source == shanna)
+        });
+        state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 255;
+        act(&mut state, Action::ActivateAbility(arena, 0));
+        assert_eq!(mana(&state, actor, ManaColor::R), 254);
+        assert_eq!(state.players[actor.index()].restricted_mana_pool.0.len(), 2);
+
+        // Arena's two tagged units and 254 ordinary red contribute at most
+        // 255 to this resolution payment. A separate land can pay the rest.
+        for (with_land, with_spell_only) in [(false, false), (true, false), (false, true)] {
+            let mut branch = state.clone();
+            if with_spell_only {
+                // The main-phase unit normally empties at the phase change.
+                // Seed it here to check the payment filter independently.
+                branch.players[actor.index()]
+                    .restricted_mana_pool
+                    .0
+                    .push(spell_only.clone());
+            }
+            let mountain =
+                with_land.then(|| put(&mut branch, actor, "Mountain", Zone::Battlefield));
+            let amount = 255 + u16::from(with_land);
+            assert!(matches!(
+                settle(&mut branch),
+                Some(Decision::ChooseEffectOption { option_count, .. }) if option_count == amount + 1
+            ));
+            let mut loaded = reload_mana_game(&branch);
+            act(&mut loaded, Action::ChooseEffectOption(amount));
+            settled(&mut loaded);
+            if let Some(land) = mountain {
+                assert!(loaded.objects.get(land).tapped);
+            }
+            let paid = &loaded.players[actor.index()];
+            assert_eq!(paid.hand.len(), usize::from(amount));
+            assert_eq!(mana(&loaded, actor, ManaColor::R), 1);
+            if with_spell_only {
+                assert_eq!(
+                    paid.restricted_mana_pool.0.as_slice(),
+                    std::slice::from_ref(&spell_only)
+                );
+            } else {
+                assert!(paid.restricted_mana_pool.0.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_spent_academy_credit_does_not_overflow_the_ordinary_spell_debit() {
+    use ManaColor::U;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        float_chandra_blue(&mut state, actor);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        for _ in 0..2 {
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        }
+        let spell = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+        let replicate = mtg_kernel::eternal_cards_v1::replicate_cost("Stream of Thought").unwrap();
+        let mut costs = vec![&CARD_DEFS[usize::from(state.objects.get(spell).card_def)].cost];
+        costs.extend(std::iter::repeat_n(&replicate, 128));
+        // 257 blue pips and 256 generic. Chandra and the ordinary pool pay
+        // 256 blue. Academy pays the last pip and one generic directly.
+        for green in [0, 1] {
+            state.players[actor.index()].mana_pool = [255, 255, 0, 0, green, 0];
+            let plan = mana::can_pay_combined_spell(&costs, 0, actor, &state, false).unwrap();
+            assert_eq!(plan.taps, [(academy, U)]);
+            assert_eq!(plan.extra_spent, [(academy, 1)]);
+            assert_eq!(plan.surplus, [0; 6]);
+            assert_eq!(plan.restricted_pool_used, [0]);
+            assert_eq!(plan.pool_used, [255, 255, 0, 0, 0, 0]);
+        }
+        state.players[actor.index()].mana_pool = [254, 255, 0, 0, 0, 0];
+        assert!(mana::can_pay_combined_spell(&costs, 0, actor, &state, false).is_none());
     }
 }
 

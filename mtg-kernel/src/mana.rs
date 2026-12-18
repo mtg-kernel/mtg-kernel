@@ -283,6 +283,36 @@ impl PaymentPlan {
                 .map(|&(_, n)| usize::from(n))
                 .sum::<usize>()
     }
+
+    /// The floating mana was spent first. If its ordinary debit plus
+    /// consumed pip credits exceeds a byte, bill the excess to the taps
+    /// that produced those credits, in the same order they were spent.
+    fn charge_spent_credits(
+        &mut self,
+        index: usize,
+        mut excess: u8,
+        sources: &[ManaSource],
+        choices: Option<&SpellSourceChoicesV1>,
+    ) -> Option<()> {
+        for &(token, color) in &self.taps {
+            if color.pool_index() != index {
+                continue;
+            }
+            let (source, id) = tapped_source(token, sources, choices);
+            let credit = source.ordinary_credit(source.yield_for(color) - 1);
+            if credit == 0 || self.tap_amount(id) != 1 {
+                continue;
+            }
+            let direct = excess.min(credit);
+            self.extra_spent.push((id, direct));
+            self.surplus[index] = self.surplus[index].checked_sub(direct)?;
+            excess -= direct;
+            if excess == 0 {
+                return Some(());
+            }
+        }
+        None
+    }
 }
 
 /// One floating restricted unit, retaining its producing incarnation after
@@ -373,7 +403,13 @@ impl FloatingPool {
     /// Each tap's direct contribution is already spent. Only its surplus was
     /// credited to the running balance. Spend eligible restricted units in
     /// their original order before narrowing the ordinary portion of the plan.
-    fn record_spending(&self, remaining: [u32; 6], plan: &mut PaymentPlan) -> Option<()> {
+    fn record_spending(
+        &self,
+        remaining: [u32; 6],
+        plan: &mut PaymentPlan,
+        sources: &[ManaSource],
+        choices: Option<&SpellSourceChoicesV1>,
+    ) -> Option<()> {
         let mut spent = self.available;
         for (i, count) in spent.iter_mut().enumerate() {
             *count = count
@@ -387,8 +423,17 @@ impl FloatingPool {
                 plan.restricted_pool_used.push(index);
             }
         }
-        for (amount, count) in plan.pool_used.iter_mut().zip(spent) {
-            *amount = u8::try_from(count).ok()?;
+        for (index, count) in spent.into_iter().enumerate() {
+            // A wide balance can spend a whole ordinary pool before a
+            // later pip tap earns a credit. Keep other lanes unchanged.
+            let cap = u32::from(u8::MAX);
+            plan.pool_used[index] = if count > cap && self.available[index] > cap {
+                let excess = u8::try_from(count - cap).ok()?;
+                plan.charge_spent_credits(index, excess, sources, choices)?;
+                u8::MAX
+            } else {
+                u8::try_from(count).ok()?
+            };
         }
         Some(())
     }
@@ -443,7 +488,6 @@ struct SpellSourceChoicesV1 {
 }
 
 /// Translate a successful solver token before convoke aliases are removed.
-#[cfg(feature = "eternal-fixtures")]
 fn tapped_source<'a>(
     token: ObjectId,
     sources: &'a [ManaSource],
@@ -690,6 +734,7 @@ pub(crate) fn can_pay_owned_from_sources(
     sources: &[ManaSource],
     nonartifact_cast: bool,
 ) -> Option<PaymentPlan> {
+    let generic = u32::from(generic);
     if nonartifact_cast {
         return plan_owned_from_sources_v1(pips, generic, player, state, sources);
     }
@@ -698,9 +743,13 @@ pub(crate) fn can_pay_owned_from_sources(
     })
 }
 
-// Preserve the byte-sized projection used for noncast payments, including
-// unrestricted tagged mana. Spell quotes use the two stores at full width.
-fn noncast_floating_pool(state: &GameState, player: PlayerId) -> FloatingPool {
+fn plan_owned_from_sources_v1(
+    pips: &[Pip],
+    generic: u32,
+    player: PlayerId,
+    state: &GameState,
+    sources: &[ManaSource],
+) -> Option<PaymentPlan> {
     let mut pool = spell_floating_pool(
         state,
         player,
@@ -714,21 +763,12 @@ fn noncast_floating_pool(state: &GameState, player: PlayerId) -> FloatingPool {
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
+    // Resolution payments keep the existing byte-sized projection, even
+    // when unrestricted tagged mana is available alongside ordinary mana.
     if !pool.eligible.is_empty() {
         pool.available = pool.available.map(|amount| amount.min(u32::from(u8::MAX)));
     }
-    pool
-}
-
-fn plan_owned_from_sources_v1(
-    pips: &[Pip],
-    generic: u8,
-    player: PlayerId,
-    state: &GameState,
-    sources: &[ManaSource],
-) -> Option<PaymentPlan> {
-    let pool = noncast_floating_pool(state, player);
-    solve_in_state(pips, u32::from(generic), pool, sources, state, player)
+    solve_in_state(pips, generic, pool, sources, state, player)
 }
 
 /// Like `can_pay`, but checks/solves 2+ costs *together* against the same
@@ -1229,6 +1269,7 @@ fn solve_spell_sources(
         if _colorless_eldrazi_spell {
             record_temple_surplus(state, &mut plan, sources, choices, &pool);
         }
+        floating.record_spending(pool, &mut plan, sources, choices)?;
         let mut convoked = Vec::new();
         if let Some(choices) = choices {
             plan.taps.retain_mut(|(id, _)| {
@@ -1242,7 +1283,6 @@ fn solve_spell_sources(
                 }
             });
         }
-        floating.record_spending(pool, &mut plan)?;
         Some((plan, convoked))
     })
 }
@@ -1799,30 +1839,31 @@ pub fn can_pay_excluding_sources(
     state: &GameState,
     excluded: &[ObjectId],
 ) -> Option<PaymentPlan> {
-    plan_noncast_payment_v1(state, player, |state| {
-        plan_excluding_sources_v1(cost, x_value, player, state, excluded)
-    })
+    plan_noncast_total_v1(
+        cost.pips,
+        cost.generic_for_x(x_value),
+        player,
+        state,
+        excluded,
+    )
 }
 
-fn plan_excluding_sources_v1(
-    cost: &Cost,
-    x_value: u8,
+/// A resolution-time amount (for example, Shanna's X) can exceed 255
+/// without being a spell cost or changing the mana it may spend.
+pub(crate) fn plan_noncast_total_v1(
+    pips: &[Pip],
+    generic: u32,
     player: PlayerId,
     state: &GameState,
     excluded: &[ObjectId],
 ) -> Option<PaymentPlan> {
-    let sources = gather_sources(player, state)
-        .into_iter()
-        .filter(|source| !excluded.contains(&source.id))
-        .collect::<Vec<_>>();
-    solve_in_state(
-        cost.pips,
-        cost.generic_for_x(x_value),
-        noncast_floating_pool(state, player),
-        &sources,
-        state,
-        player,
-    )
+    plan_noncast_payment_v1(state, player, |state| {
+        let sources = gather_sources(player, state)
+            .into_iter()
+            .filter(|source| !excluded.contains(&source.id))
+            .collect::<Vec<_>>();
+        plan_owned_from_sources_v1(pips, generic, player, state, &sources)
+    })
 }
 
 /// One-source convenience wrapper for paid mana abilities whose own tap cost
@@ -1909,7 +1950,7 @@ fn solve_with_policy(
 
     #[cfg(feature = "popular-202612-fixtures")]
     record_tablet_yields(&mut plan, sources, None, &pool_remaining)?;
-    pool.record_spending(pool_remaining, &mut plan)?;
+    pool.record_spending(pool_remaining, &mut plan, sources, None)?;
     Some(plan)
 }
 
@@ -2320,9 +2361,9 @@ fn pay_generic_with_source_choices_v1(
             let produced = sources[i].yield_for(c);
             let spent = u8::try_from(u32::from(produced).min(needed)).expect("bounded by yield");
             needed -= u32::from(spent);
-            // Only a generic tap can pay several units directly. Pip taps
-            // credit extras to the running pool. Tablet is finalized once
-            // the successful path is known, including its generic taps.
+            // Generic taps pay several units directly here. Pip taps
+            // credit the running pool first. Finalize their spent credits
+            // and Tablet's extra mana once the successful path is known.
             let direct_extra = sources[i].ordinary_credit(spent - 1);
             if direct_extra != 0 {
                 let id = source_choices.map_or(sources[i].id, |choices| choices.aliases[i]);
@@ -2654,6 +2695,41 @@ mod tests {
         assert_eq!(plan.spent_from_taps(), 1);
         assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
         assert_eq!(plan.pool_used[ManaColor::C.pool_index()], 2);
+    }
+
+    #[test]
+    fn wide_debits_charge_only_spent_credits_to_the_physical_sources_in_tap_order() {
+        let color = ManaColor::U;
+        let blue = color.pool_index();
+        // Token 0 is the unused Convoke alternative for the first land.
+        let choices = SpellSourceChoicesV1 {
+            aliases: vec![ObjectId(42), ObjectId(42), ObjectId(17)],
+            convoke: vec![true, false, false],
+            require_convoke: false,
+        };
+        let mut sources = [src(0, &[color]), src(1, &[color]), src(2, &[color])];
+        sources[1].yield_per_tap = 2;
+        sources[2].yield_per_tap = 3;
+        let mut pool = FloatingPool::ordinary([0; 6]);
+        pool.available[blue] = 256;
+        pool.eligible.push((4, color));
+        for kept in 0..=2u8 {
+            let mut plan = PaymentPlan {
+                taps: vec![(ObjectId(1), color), (ObjectId(2), color)],
+                ..PaymentPlan::default()
+            };
+            plan.surplus[blue] = 3;
+            let mut remaining = [0; 6];
+            remaining[blue] = u32::from(kept);
+            pool.record_spending(remaining, &mut plan, &sources, Some(&choices))
+                .unwrap();
+            assert_eq!(plan.restricted_pool_used, [4]);
+            assert_eq!(plan.pool_used[blue], 255);
+            assert_eq!(plan.tap_amount(ObjectId(42)), 2);
+            assert_eq!(plan.tap_amount(ObjectId(17)), 3 - kept);
+            assert_eq!(plan.surplus[blue], kept);
+            assert_eq!(plan.spent_from_taps(), usize::from(5 - kept));
+        }
     }
 
     #[cfg(feature = "eternal-fixtures")]
@@ -3260,7 +3336,7 @@ mod tests {
             ) {
                 return None;
             }
-            floating.record_spending(remaining, &mut plan)?;
+            floating.record_spending(remaining, &mut plan, sources, choices)?;
             Some(plan)
         };
         let red = [src(0, &[ManaColor::R])];
