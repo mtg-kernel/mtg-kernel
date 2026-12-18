@@ -19,7 +19,7 @@ const OTHER: PlayerId = PlayerId::P1;
 const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
 const MAX_SUFFIX_PROMPTS: usize = 0;
-const MAX_NUMBER_ONLY_ROWS: usize = 405;
+const MAX_NUMBER_ONLY_ROWS: usize = 0;
 const MAX_CLIPPED: usize = 30;
 const LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
