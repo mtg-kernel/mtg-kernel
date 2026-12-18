@@ -37365,11 +37365,38 @@ fn flat_v9_round40b_eternal_own_smasher_and_opposing_player_do_not_counter_comma
         &[(ManaColor::B, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
     );
     cast_v1(&mut game, command, &[]);
-    act_v1(&mut game, Action::ChooseSpellMode(4));
-    for _ in 0..2 {
-        act_v1(&mut game, Action::ChooseTarget(Target::Player(actor)));
+    // No artifact in play and no creature card in our graveyard. The
+    // engine silently selects discard and damage in this position.
+    let def = &crate::card_def::CARD_DEFS[usize::from(game.objects.get(command).card_def)];
+    let pair = crate::eternal_cube_c1c_v1::kolaghans_command_discard_damage();
+    let discard_damage = |mode| def.printed_mode_effect(mode).as_ref() == Some(&pair);
+    if let Decision::ChooseSpellMode {
+        spell, legal_modes, ..
+    } = next_v1(&mut game)
+    {
+        assert_eq!(spell, command);
+        let mode = legal_modes
+            .into_iter()
+            .find(|&mode| discard_damage(mode))
+            .expect("discard and damage");
+        act_v1(&mut game, Action::ChooseSpellMode(mode));
+    }
+    for remaining in [2, 1] {
+        let target = Target::Player(actor);
+        match next_v1(&mut game) {
+            Decision::ChooseTargets {
+                spell,
+                remaining: count,
+                legal_targets,
+                ..
+            } if spell == command && count == remaining && legal_targets.contains(&target) => {
+                act_v1(&mut game, Action::ChooseTarget(target));
+            }
+            other => panic!("expected Command's target with {remaining} left, got {other:?}"),
+        }
     }
     r40_wait_v1(&mut game, command, None);
+    assert!(discard_damage(game.stack.last().unwrap().mode_chosen));
     r40_necromancy_v1(&mut game, arbor);
     let response = r40_cast_v1(&mut game, "Brainstorm", &[(ManaColor::U, 1)], &[]);
     let writer = r40_cast_v1(
@@ -37378,19 +37405,38 @@ fn flat_v9_round40b_eternal_own_smasher_and_opposing_player_do_not_counter_comma
         &[(ManaColor::U, 2), (ManaColor::C, 5)],
         &[Target::Object(command)],
     );
-    for target in [Target::Player(actor.opponent()), Target::Object(own)] {
+    let redirected = [Target::Player(actor.opponent()), Target::Object(own)];
+    for target in redirected {
         run_until_v1(
             &mut game,
-            |_, d| matches!(d, Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets.contains(&target)),
+            |_, d| !matches!(d, Decision::CastSpellOrPass { .. }),
             |_, _| None,
         );
-        act_v1(&mut game, Action::ChooseEffectTarget(target));
+        match next_v1(&mut game) {
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                ..
+            } if source == writer && legal_targets.contains(&target) => {
+                act_v1(&mut game, Action::ChooseEffectTarget(target));
+            }
+            other => panic!("expected Commandeer to offer {target:?}, got {other:?}"),
+        }
     }
+    r40_wait_v1(&mut game, response, None);
+    let redirected_command = game
+        .stack
+        .iter()
+        .find(|item| item.source == command)
+        .unwrap();
+    assert_eq!(redirected_command.targets, redirected);
     let entry = r40_complete_v1(&mut game, arbor);
     assert_eq!(game.objects.get(own).damage, 2);
     let (_, _, identity, _) = r13d_cast_v1(&game, actor, "Kolaghan's Command");
     let aimed = targeted_row_v1(&game, own, identity);
     let exit = r40_left_v1(&game, writer);
+    // The player adds no object marker. Only Smasher's marker and the
+    // crime for targeting the opponent precede Commandeer's departure.
     assert_eq!(exit, aimed + 2);
     assert!(matches!(game.engine.event_history.get(aimed + 1),
         Some(CommittedEvent::CrimeCommitted { player, targeting_stack_item })
