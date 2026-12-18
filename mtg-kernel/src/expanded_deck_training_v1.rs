@@ -9256,6 +9256,29 @@ const SERIALIZED_LENGTH_NAMES_V1: usize = 4096;
 /// so that large checkpoints do not grow from scratch at every update.
 /// See [`json_writer_v1`] for the integer and short-write paths.
 fn serialize_json_v1<T: Serialize>(name: &str, value: &T) -> Result<Vec<u8>, String> {
+    serialize_presized_v1(name, |bytes| json_writer_v1::to_vec_into_v1(bytes, value))
+}
+
+/// Both collection paths publish the same record for a given format.
+/// Only JSON uses the per-name length history.
+fn serialize_trajectory_v1(
+    name: &str,
+    trajectory: &ExpandedTrajectoryV1,
+    format: TrajectoryRecordFormatV1,
+) -> Result<Vec<u8>, String> {
+    if format.is_binary() {
+        return trajectory_container_v1::encode_v1(trajectory, format);
+    }
+    serialize_presized_v1(name, |bytes| {
+        json_writer_v1::trajectory_into_v1(bytes, trajectory)
+    })
+}
+
+/// Remember a document's length only after the entire write succeeds.
+fn serialize_presized_v1(
+    name: &str,
+    write: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
+) -> Result<Vec<u8>, String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, PoisonError};
     static LENGTHS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -9271,7 +9294,7 @@ fn serialize_json_v1<T: Serialize>(name: &str, value: &T) -> Result<Vec<u8>, Str
         .saturating_add(previous / 16)
         .clamp(128, MAX_FILE_BYTES as usize);
     let mut bytes = Vec::with_capacity(capacity);
-    json_writer_v1::to_vec_into_v1(&mut bytes, value).map_err(err)?;
+    write(&mut bytes).map_err(err)?;
     let mut lengths = lengths.lock().unwrap_or_else(PoisonError::into_inner);
     if lengths.len() < SERIALIZED_LENGTH_NAMES_V1 || lengths.contains_key(name) {
         lengths.insert(name.to_owned(), bytes.len());
