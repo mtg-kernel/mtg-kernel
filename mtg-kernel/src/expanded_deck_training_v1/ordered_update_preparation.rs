@@ -473,10 +473,41 @@ struct ProcessOpponentCacheStateV1 {
     entry_limit: usize,
     budget_bytes: usize,
     entries: VecDeque<CachedOpponentV1>,
+    loading: Vec<Arc<CollectionLoadV1>>,
+}
+
+// A short-lived rendezvous only. No policy, error, or file bytes are
+// passed between callers. Only the normal, budgeted cache can serve a hit.
+struct CollectionLoadV1 {
+    source: ExpandedModelSourceV1,
+    check: bool,
+    owner: thread::ThreadId,
+    finished: OnceLock<()>,
+}
+
+struct LoadingGuardV1<'a> {
+    cache: &'a ProcessOpponentCacheV1,
+    load: Arc<CollectionLoadV1>,
+}
+
+impl Drop for LoadingGuardV1<'_> {
+    fn drop(&mut self) {
+        // End this exact attempt on success, refusal, or unwind. A later
+        // miss for the same source gets its own completion signal.
+        self.cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loading
+            .retain(|load| !Arc::ptr_eq(load, &self.load));
+        let _ = self.load.finished.set(());
+    }
 }
 
 pub(super) struct ProcessOpponentCacheV1 {
     state: Mutex<ProcessOpponentCacheStateV1>,
+    #[cfg(test)]
+    pub(super) collection_probe: Option<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 static OPPONENT_CACHE: OnceLock<ProcessOpponentCacheV1> = OnceLock::new();
@@ -565,7 +596,10 @@ impl ProcessOpponentCacheV1 {
                 entry_limit,
                 budget_bytes,
                 entries: VecDeque::new(),
+                loading: Vec::new(),
             }),
+            #[cfg(test)]
+            collection_probe: None,
         }
     }
 
@@ -669,8 +703,17 @@ impl ProcessOpponentCacheV1 {
         revalidate: bool,
         role: super::loaded_source_profile_v1::LoadRoleV1,
     ) -> Result<(LoadedOpponentV1, bool), String> {
-        if let Some(hit) = self.lookup_v1(source, revalidate)? {
+        // Only verified collection may trust a newly admitted template.
+        // Every replay and fixed-roster hit still checks its own files.
+        let collection =
+            !revalidate && role == super::loaded_source_profile_v1::LoadRoleV1::Opponent;
+        let mut loading = None;
+        if let Some(hit) = self.lookup_v1(source, revalidate, collection.then_some(&mut loading))? {
             return Ok((hit, true));
+        }
+        #[cfg(test)]
+        if let (Some(_), Some(probe)) = (&loading, &self.collection_probe) {
+            probe(true);
         }
         let (policy, identity) = full_load_opponent_v1(source, role)?;
         Ok((self.admit_v1(source, policy, identity)?, false))
@@ -679,10 +722,11 @@ impl ProcessOpponentCacheV1 {
     /// The cache's fork of `source`, or `None` on a miss. `revalidate`: a hit
     /// must first verify every pinned file of the entry on disk.
     #[inline(never)]
-    pub(super) fn lookup_v1(
-        &self,
+    fn lookup_v1<'a>(
+        &'a self,
         source: &ExpandedModelSourceV1,
         revalidate: bool,
+        collection: Option<&mut Option<LoadingGuardV1<'a>>>,
     ) -> Result<Option<LoadedOpponentV1>, String> {
         let stats = &opponent_cache_diagnostics_v1::counters_v1().process_opponent;
         let started = Instant::now();
@@ -692,11 +736,52 @@ impl ProcessOpponentCacheV1 {
                 .state
                 .lock()
                 .map_err(|_| "opponent cache poisoned".to_string())?;
+            let position = |state: &ProcessOpponentCacheStateV1, check| {
+                state.entries.iter().position(|entry| {
+                    &entry.source == source
+                        && entry.no_state_digest_check.is_none_or(|kept| kept == check)
+                })
+            };
             let check = no_state_digest_v1::check_enabled_v1();
-            match state.entries.iter().position(|entry| {
-                &entry.source == source
-                    && entry.no_state_digest_check.is_none_or(|kept| kept == check)
-            }) {
+            let mut index = position(&state, check);
+            if let Some(guard) = collection
+                .filter(|_| index.is_none() && state.entry_limit != 0 && state.budget_bytes != 0)
+            {
+                let owner = thread::current().id();
+                // A nested load must never wait on itself or another loader.
+                if !state.loading.iter().any(|load| load.owner == owner) {
+                    if let Some(load) = state
+                        .loading
+                        .iter()
+                        .find(|load| &load.source == source && load.check == check)
+                        .cloned()
+                    {
+                        // Wait once, with no cache lock held. If the entry was
+                        // evicted, refused or failed, do our own ordinary load.
+                        drop(state);
+                        #[cfg(test)]
+                        if let Some(probe) = &self.collection_probe {
+                            probe(false);
+                        }
+                        load.finished.wait();
+                        state = self
+                            .state
+                            .lock()
+                            .map_err(|_| "opponent cache poisoned".to_string())?;
+                        index = position(&state, no_state_digest_v1::check_enabled_v1());
+                    } else if state.loading.len() < MAX_WORKERS {
+                        let load = Arc::new(CollectionLoadV1 {
+                            source: source.clone(),
+                            check,
+                            owner,
+                            finished: OnceLock::new(),
+                        });
+                        state.loading.push(Arc::clone(&load));
+                        *guard = Some(LoadingGuardV1 { cache: self, load });
+                    }
+                }
+            }
+            match index {
                 Some(index) => {
                     let entry = state.entries.remove(index).ok_or("opponent cache index")?;
                     let policy = Arc::clone(&entry.policy);
@@ -826,9 +911,9 @@ impl ProcessOpponentCacheV1 {
                         behavior,
                     });
                 }
-                // Concurrent collectors can miss the same source before either
-                // load finishes. Keep one template per descriptor rather than
-                // letting duplicate insertions evict the rest of the roster.
+                // Replay and independent misses can still race collection.
+                // Keep one template per descriptor so duplicate insertions
+                // cannot evict the rest of the roster.
                 if let Some(index) = state
                     .entries
                     .iter()
@@ -998,7 +1083,7 @@ pub(super) fn lookup_opponent_cached_v1(
     source: &ExpandedModelSourceV1,
     revalidate: bool,
 ) -> Result<Option<LoadedOpponentV1>, String> {
-    ProcessOpponentCacheV1::global_v1().lookup_v1(source, revalidate)
+    ProcessOpponentCacheV1::global_v1().lookup_v1(source, revalidate, None)
 }
 
 /// Offer a full load to the process cache (`ProcessOpponentCacheV1::admit_v1`).
