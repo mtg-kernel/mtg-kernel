@@ -3852,16 +3852,14 @@ fn red_noncombat_damage_this_turn(state: &GameState, player: PlayerId) -> u32 {
         .map_or(0, |(_, totals)| totals[player.index()])
 }
 
-/// Extra activation restrictions printed on this module's abilities.
+/// Restrictions printed on this module's abilities. The caller checks
+/// the host's locks separately, including for abilities from a donor.
 pub(crate) fn activation_allowed(
     state: &GameState,
     source: ObjectId,
     def: &CardDef,
     ability_index: usize,
 ) -> bool {
-    if activations_locked(state, source) {
-        return false;
-    }
     #[cfg(feature = "eternal-fixtures")]
     if !crate::eternal_vintage_v1::activation_allowed(state, source, def.name, ability_index) {
         return false;

@@ -60,8 +60,8 @@
 pub mod targets;
 
 use crate::card_def::{
-    card_id_by_name, mana_colors_mask, CardDef, CardType, CostComponent, DynamicValueDef, Keywords,
-    Subtype, Supertype, TargetSpec, CARD_DEFS,
+    card_id_by_name, mana_colors_mask, CardDef, CardType, DynamicValueDef, Keywords, Subtype,
+    Supertype, TargetSpec, CARD_DEFS,
 };
 use crate::effect::{
     EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
@@ -885,62 +885,20 @@ pub(crate) fn zirda_companion_condition_met(deck: &[u16]) -> bool {
     })
 }
 
-fn is_special_or_mana_activation(
-    state: &GameState,
-    source: ObjectId,
-    components: &[CostComponent],
-) -> bool {
-    if crate::eternal_lurrus_v1::is_companion_source(state, source) {
-        return true;
-    }
-    let Some(live) = state.objects.try_get(source) else {
-        return false;
-    };
-    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
-        return false;
-    };
-    def.activated_abilities
-        .iter()
-        .enumerate()
-        .any(|(idx, ability)| {
-            let Ok(index) = u8::try_from(idx) else {
-                return false;
-            };
-            ability.activation_zone == live.zone
-                && ability.cost == components
-                && (crate::standard_cards_v1::is_special_action(def, index)
-                    || crate::eternal_pauper_e6a_v1::is_foretell_action(state, source, index)
-                    || crate::eternal_legacy_e7a_v1::is_special_activation(state, source, index)
-                    || crate::eternal_legacy_e8a_v1::statics::is_special_activation(
-                        state, source, index,
-                    )
-                    || (!ability.is_loyalty_ability()
-                        && matches!(ability.target_spec, TargetSpec::None)
-                        && matches!((ability.effect)(), EffectOp::AddMana { .. })))
-        })
-}
-
 /// Zirda, the Dawnwaker: "Abilities you activate that aren't mana abilities
 /// cost {2} less to activate. This effect can't reduce the mana in that cost
 /// to less than one mana." Applies to non-mana activated abilities activated
 /// by `player` in any zone (battlefield, hand, graveyard, exile), reducing
 /// generic mana (including concrete X mana) by up to 2 per active Zirda while
 /// never reducing total mana (colored/hybrid pips plus generic) below 1.
-/// Skips special actions (Foretell, Companion, Suspend) and mana abilities
-/// housed in `activated_abilities`.
+/// The shared activation cost calculation excludes mana abilities and
+/// special actions before applying any increases or reductions.
 pub(crate) fn reduce_nonmana_activation(
     state: &GameState,
     player: PlayerId,
-    source: ObjectId,
-    components: &[CostComponent],
     cost: Cost,
     x_value: u8,
 ) -> Cost {
-    if !cfg!(feature = "eternal-fixtures")
-        || is_special_or_mana_activation(state, source, components)
-    {
-        return cost;
-    }
     let zirdas = active_permanents(state, ZIRDA, Some(player)).count();
     if zirdas == 0 {
         return cost;

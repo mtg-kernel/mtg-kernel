@@ -269,36 +269,6 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
         || split_second_active(state)
 }
 
-/// Whether activating `source`'s ability `index` is a special action or a
-/// mana ability the engine performs without the stack, which split second
-/// allows.
-fn performed_without_stack(state: &GameState, source: ObjectId, index: u8) -> bool {
-    #[cfg(feature = "eternal-fixtures")]
-    if index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
-        && crate::engine::separate_saga_tap(state, state.objects.get(source).controller, source)
-    {
-        return true;
-    }
-    index == 255
-        || crate::eternal_lurrus_v1::is_companion_source(state, source)
-        || crate::eternal_pauper_e6a_v1::is_foretell_action(state, source, index)
-        || crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, index)
-        || crate::eternal_legacy_e7a_v1::is_special_activation(state, source, index)
-}
-
-/// Split second, and Abeyance (Premodern wave P3d): whether they keep
-/// `player` from activating `source`'s ability `index` now. Both allow mana
-/// abilities and special actions.
-pub(crate) fn activation_blocked(
-    state: &GameState,
-    player: PlayerId,
-    source: ObjectId,
-    index: u8,
-) -> bool {
-    (split_second_active(state) || crate::eternal_premodern_p3d_v1::abeyance_active(state, player))
-        && !performed_without_stack(state, source, index)
-}
-
 /// Activation restrictions: Cephalid Coliseum's threshold ("Activate only if
 /// there are seven or more cards in your graveyard."), Tolaria's "Activate
 /// only during any upkeep step." and Broadside Bombardiers' boast

@@ -242,3 +242,39 @@ fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
         assert_eq!(crossed.engine.last_mana_ability_activator, None);
     }
 }
+
+#[test]
+fn gwenna_mana_stops_at_the_tap_or_the_complete_restricted_pair() {
+    let mut state = world();
+    let host = put(&mut state, P0, "Gwenna, Eyes of Gaea", Zone::Battlefield);
+    let green = ManaColor::G.pool_index();
+    state.players[0].mana_pool[green] = u8::MAX;
+    for on_mana in [false, true] {
+        let (fits, crossed) = boundary(
+            &state,
+            host,
+            |s| step_without_linked_aura_v1(s, Action::ActivateAbility(host, 14)),
+            |e| {
+                if on_mana {
+                    matches!(e, CommittedEvent::ManaAdded { player: P0, colors }
+                        if colors.as_slice() == [ManaColor::G, ManaColor::G])
+                } else {
+                    matches!(e, CommittedEvent::Tap { object } if *object == host)
+                }
+            },
+        );
+        let units = &fits.players[0].restricted_mana_pool.0;
+        assert_eq!(units.len(), 2);
+        assert_eq!(fits.players[0].mana_pool[green], u8::MAX);
+        assert_eq!(fits.engine.mana_ability_activations, 1);
+        assert!(crossed.objects.get(host).tapped);
+        assert_eq!(crossed.players[0].mana_pool[green], u8::MAX);
+        if on_mana {
+            assert_eq!(&crossed.players[0].restricted_mana_pool.0, units);
+        } else {
+            assert!(crossed.players[0].restricted_mana_pool.0.is_empty());
+        }
+        assert_eq!(crossed.engine.mana_ability_activations, 0);
+        assert_eq!(crossed.engine.last_mana_ability_activator, None);
+    }
+}
