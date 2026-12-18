@@ -8,14 +8,14 @@ use crate::state::CastMethodV4;
 const FUEL: [&str; 4] = ["Island", "Swamp", "Forest", "Mountain"];
 
 fn graveyard(actor: PlayerId, name: &str) -> (GameState, ObjectId, [ObjectId; 4]) {
-    let mut state = ready_state_for(actor);
+    let mut state = cube_client_state_for(actor);
     put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
     let spell = put(&mut state, actor, name, Zone::Graveyard);
     let fuel = FUEL.map(|land| put(&mut state, actor, land, Zone::Graveyard));
     (state, spell, fuel)
 }
 
-fn fixed_cost(
+pub(super) fn fixed_cost(
     state: &GameState,
     spell: ObjectId,
     required_count: u32,
@@ -35,11 +35,36 @@ fn fixed_cost(
     }
 }
 
-fn public_cost(state: &GameState, expected: Option<&PendingCastObjectCostV6>) -> [[u64; 2]; 2] {
+pub(super) fn public_cost(
+    state: &GameState,
+    expected: Option<&PendingCastObjectCostV6>,
+) -> [[u64; 2]; 2] {
     let surface = PolicySurfaceV5::new();
     SEATS.map(|viewer| {
         // Read the original error before the session maps it to a binding failure.
         let live = rl::observe_policy_v6(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+        assert!(live.extensions.pending_staged_escape_v1.is_none());
+        // Pin the complete pre-#1335 extension, including omission, field
+        // order and nulls, then hash the projection with those exact fields.
+        let bytes = format!(
+            concat!(
+                r#"{{"pending_cast_object_cost":{},"decision_local_library":null,"#,
+                r#""historical_public_sources":[],"pending_chosen_creature_cost":null,"#,
+                r#""finalized_chosen_creature_costs":[]}}"#,
+            ),
+            serde_json::to_string(&expected).unwrap()
+        );
+        assert_eq!(serde_json::to_string(&live.extensions).unwrap(), bytes);
+        let mut original = serde_json::to_value(&live).unwrap();
+        original["extensions"] = serde_json::from_str(&bytes).unwrap();
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("visible_projection_hash");
+        assert_eq!(
+            live.visible_projection_hash,
+            rl::stable_hash_json(&original).unwrap()
+        );
         let history =
             crate::heartfire_history_v1::observe(state, &surface, viewer, 0, 0, 0, 1).unwrap();
         for cost in [
@@ -130,7 +155,6 @@ fn reload(state: &GameState) -> GameState {
 fn breach_uses_the_only_payable_omen_form() {
     let actor = PlayerId::P0;
     let (mut state, spell, fuel) = graveyard(actor, "Sagu Wildling");
-    rl::enable_public_shroud_v1(&mut state);
     put(&mut state, actor, "Forest", Zone::Library);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     engine::issue_and_step_for_test(&mut state, Answer::CastSpell(spell)).unwrap();
@@ -153,70 +177,6 @@ fn breach_uses_the_only_payable_omen_form() {
     assert_eq!(item.v4.cast_method, Some(CastMethodV4::Omen));
 }
 
-fn refuses(state: &GameState, message: &str) {
-    let before = state.clone();
-    for viewer in SEATS {
-        let live = rl::policy_observation_extensions_cube_v1(state, viewer).unwrap_err();
-        let history =
-            rl::heartfire_history_v1::normalization_extensions(state, viewer).unwrap_err();
-        assert_eq!(live.0, message);
-        assert_eq!(history.0, message);
-    }
-    assert_eq!(*state, before);
-}
-
-#[test]
-fn breach_refuses_two_groups_from_the_order_choice_through_restore() {
-    let actor = PlayerId::P0;
-    let (mut state, spell, fuel) = graveyard(actor, "Abhorrent Oculus");
-    for _ in 0..6 {
-        put(&mut state, actor, "Island", Zone::Graveyard);
-    }
-    state.players[0].mana_pool[ManaColor::U.pool_index()] = 3;
-    engine::issue_and_step_for_test(&mut state, Answer::CastSpell(spell)).unwrap();
-    assert!(matches!(
-        engine::advance_until_decision(&mut state),
-        Decision::ChooseEffectOption {
-            option_count: 2,
-            ..
-        }
-    ));
-    let message = "staged Escape has multiple object cost groups";
-    refuses(&state, message);
-    refuses(&reload(&state), message);
-    for order in [0, 1] {
-        let mut ordered = state.clone();
-        engine::step(&mut ordered, Answer::ChooseEffectOption(order)).unwrap();
-        engine::issue_and_step_for_test(&mut ordered, Answer::ChooseCostTarget(fuel[0])).unwrap();
-        let _ = engine::advance_until_decision(&mut ordered);
-        refuses(&ordered, message);
-        refuses(&reload(&ordered), message);
-    }
-}
-
-#[test]
-fn printed_nethergoyf_still_requires_a_card_type_record() {
-    let actor = PlayerId::P0;
-    let mut state = ready_state_for(actor);
-    let spell = put(&mut state, actor, "Nethergoyf", Zone::Graveyard);
-    for name in [
-        "Island",
-        "Lightning Bolt",
-        "Ponder",
-        "Mishra's Bauble",
-        "Forest",
-    ] {
-        put(&mut state, actor, name, Zone::Graveyard);
-    }
-    state.players[0].mana_pool[ManaColor::B.pool_index()] = 3;
-    engine::issue_and_step_for_test(&mut state, Answer::CastSpell(spell)).unwrap();
-    assert!(matches!(
-        engine::advance_until_decision(&mut state),
-        Decision::ChooseCostTargets { .. }
-    ));
-    refuses(&state, "Escape exile cost is absent");
-}
-
 #[test]
 fn titans_keep_fixed_escape_bytes_with_and_without_breach() {
     let actor = PlayerId::P0;
@@ -225,7 +185,7 @@ fn titans_keep_fixed_escape_bytes_with_and_without_breach() {
         ("Phlage, Titan of Fire's Fury", [ManaColor::R, ManaColor::W]),
     ] {
         for route in [None, Some(0), Some(1)] {
-            let mut state = ready_state_for(actor);
+            let mut state = cube_client_state_for(actor);
             if route.is_some() {
                 put(&mut state, actor, "Underworld Breach", Zone::Battlefield);
             }
@@ -237,6 +197,14 @@ fn titans_keep_fixed_escape_bytes_with_and_without_breach() {
             }
             engine::issue_and_step_for_test(&mut state, Answer::CastSpell(spell)).unwrap();
             if let Some(option) = route {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::ChooseEffectOption {
+                        option_count: 2,
+                        ..
+                    }
+                ));
+                public_cost(&state, Some(&fixed_cost(&state, spell, 5, &[])));
                 engine::issue_and_step_for_test(&mut state, Answer::ChooseEffectOption(option))
                     .unwrap();
             }
@@ -277,13 +245,13 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     actor,
                     Some(&fixed_cost(game.game_state(), spell, 3, &[])),
                 );
-                choose(&mut game, actor, "Target your opponent");
+                choose(&mut game, actor, "Target opponent");
             }
             for (i, land) in FUEL[..3].iter().enumerate() {
                 let cost = fixed_cost(game.game_state(), spell, 3, &fuel[..i]);
                 let before = check(&game, actor, Some(&cost));
-                let label = format!("Exile from your graveyard {land}");
-                let suffix = format!("({} choices remaining)", cost.remaining_count);
+                let label = format!("Exile {land}");
+                let suffix = format!("({} left to pick)", cost.remaining_count);
                 assert!(before.prompt["actions"]
                     .as_array()
                     .unwrap()
@@ -291,7 +259,7 @@ fn cube_breach_plays_and_replays_each_payment_from_either_seat() {
                     .any(|a| {
                         let text = a["label"].as_str().unwrap();
                         text.starts_with(&label)
-                            && text.contains(&format!("to pay for {name}"))
+                            && text.contains(&format!("from your graveyard for {name}"))
                             && text.ends_with(&suffix)
                     }));
                 let snapshot = game.snapshot_v1();

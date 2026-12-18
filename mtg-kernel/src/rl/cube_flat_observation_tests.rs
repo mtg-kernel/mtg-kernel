@@ -120,3 +120,142 @@ fn cube_flat_observation_reports_the_extra_turn_schedule() {
     assert!(schedule.is_some());
     assert!(flat(&state).is_err());
 }
+
+use crate::eternal_e5a_v1::phasing::{phase_in, phase_out};
+use crate::heartfire_history_v1 as history;
+
+fn phased_pair() -> (GameState, ObjectId, ObjectId) {
+    let mut state = crate::rl_session::human_opening_v1::cube_client_state_for(PlayerId::P0);
+    let host = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let gear = put(&mut state, PlayerId::P1, "Nettlecyst", Zone::Battlefield);
+    state.objects.get_mut(host).attachments.push(gear);
+    state.objects.get_mut(gear).v4.attached_to = Some(crate::state::ObjectLinkV4 {
+        object: host,
+        zone_change_count: state.objects.get(host).zone_change_count,
+    });
+    phase_out(&mut state, host);
+    (state, host, gear)
+}
+
+fn captured(state: &GameState) -> Result<history::HeartfireHistoryObservationV1> {
+    history::observe(state, &PolicySurfaceV5::new(), PlayerId::P0, 0, 0, 0, 1)
+}
+
+#[test]
+fn cube_phasing_matches_schema_five_and_omits_empty_rows() {
+    let (mut state, host, gear) = phased_pair();
+    assert!(flat(&state).unwrap_err().0.contains("phased-out"));
+    let surface = PolicySurfaceV5::new();
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let schema = observe_policy_v5(&state, &surface, player, 0, 0, 0, 1).unwrap();
+        let view =
+            observe_policy_v6_unhashed_for_cube_flat_policy(&state, &surface, player, 0, 0, 0, 1)
+                .unwrap();
+        let mut rows = schema.projection.phased_out.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].card.attachments, [gear.0]);
+        assert_eq!(rows[1].phased_out_with.as_ref(), Some(&rows[0].card.stable));
+        assert_eq!(
+            rows,
+            history::observe(&state, &surface, player, 0, 0, 0, 1)
+                .unwrap()
+                .projection
+                .phased_out
+                .unwrap()
+        );
+        for row in &mut rows {
+            row.card.card_name.clear();
+        }
+        assert_eq!(view.projection.phased_out.unwrap(), rows);
+    }
+    let old = cube(&state).unwrap().projection;
+    state.objects.get_mut(host).counters.plus1_plus1 = 3;
+    assert_ne!(cube(&state).unwrap().projection, old);
+    phase_in(&mut state, PlayerId::P1);
+    assert_eq!(
+        cube(&state).unwrap().projection.phased_out.unwrap().len(),
+        2
+    );
+    phase_in(&mut state, PlayerId::P0);
+    let view = cube(&state).unwrap();
+    assert!(serde_json::to_value(&view).unwrap()["projection"]
+        .get("phased_out")
+        .is_none());
+    assert!(flat(&state).is_ok());
+    let bytes = serde_json::to_vec(&view).unwrap();
+    phase_out(&mut state, host);
+    phase_in(&mut state, PlayerId::P0);
+    assert_eq!(bytes, serde_json::to_vec(&cube(&state).unwrap()).unwrap());
+}
+
+#[test]
+fn cube_and_history_reject_broken_parked_inventory_on_read() {
+    let (state, host, gear) = phased_pair();
+    for change in 0..9 {
+        let mut bad = state.clone();
+        let rows = &mut bad.eternal_v1.as_mut().unwrap().e5a.phased_out;
+        match change {
+            0 => rows[0].object.zone_change_count += 1,
+            1 => rows.clear(),
+            2 => rows.push(rows[0]),
+            3 => rows[0].controller = PlayerId::P1,
+            4 => rows[1].with = None,
+            5 => rows[1].with.as_mut().unwrap().zone_change_count += 1,
+            6 => bad.objects.get_mut(host).attachments.clear(),
+            7 => bad.command.push(gear),
+            _ => bad.players[0].battlefield.push(host),
+        }
+        let restored = serde_json::from_slice(&serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(cube(&restored).is_err(), "Cube accepted edit {change}");
+        assert!(
+            captured(&restored).is_err(),
+            "history accepted edit {change}"
+        );
+    }
+}
+
+#[test]
+fn rehashed_history_cannot_alias_a_host_or_invent_an_attachment() {
+    let (state, _, _) = phased_pair();
+    let good = captured(&state).unwrap();
+    history::validate(&good).unwrap();
+    for change in 0..9 {
+        let mut bad = good.clone();
+        let p = &mut bad.projection;
+        let rows = p.phased_out.as_mut().unwrap();
+        match change {
+            0 => rows.push(rows[0].clone()),
+            1 => rows[1].phased_out_with = None,
+            2 => rows[1].phased_out_with.as_mut().unwrap().zone_change_count += 1,
+            3 => rows[0].card.attachments.clear(),
+            4 => p.surface.battlefield[0].push(rows[0].card.clone()),
+            5 => rows[1].phases_in_attached_to = Some(rows[0].card.stable.clone()),
+            6 => p.surface.object_relations.clear(),
+            7 => p
+                .surface
+                .object_relations
+                .push(ObjectRelationPublicV4::ExiledBy {
+                    object: rows[0].card.stable.clone(),
+                    exiled_by: rows[1].card.stable.clone(),
+                }),
+            _ => rows.clear(),
+        }
+        let mut json = serde_json::to_value(&bad).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("visible_projection_hash");
+        bad.visible_projection_hash = stable_hash_json(&json).unwrap();
+        assert!(
+            history::validate(&bad)
+                .unwrap_err()
+                .0
+                .contains("phased-out"),
+            "{change}"
+        );
+    }
+}

@@ -461,16 +461,6 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
         });
         return vec![pick.unwrap_or(0)];
     }
-    // Exercise targeting the creature in the dedicated phasing test.
-    // Here continue along the legal zero-target branch.
-    if t.name == "Talon Gates of Madara"
-        && actions.iter().any(|a| matches!(a, A::ChooseTarget { .. }))
-    {
-        return vec![actions
-            .iter()
-            .position(|a| matches!(a, A::FinishTargetSelection { .. }))
-            .unwrap()];
-    }
     let mut picks: Vec<_> = (0..actions.len()).collect();
     picks.sort_by_key(|&i| match &actions[i] {
         A::ChooseEffectBoolean { value: true, .. }
@@ -706,10 +696,8 @@ fn every_cube_card_action_is_listed() {
     }
 }
 
-// These paths fail at the input boundary before the label function can
-// run. Keep the exact contract errors separate from menu regressions.
 #[test]
-fn printed_escape_and_both_phasing_routes_fail_before_labels() {
+fn printed_escape_and_both_phasing_routes_reach_labels() {
     for (name, zone, activate) in [
         ("Nethergoyf", Zone::Graveyard, false),
         ("Talon Gates of Madara", Zone::Hand, false),
@@ -738,7 +726,18 @@ fn printed_escape_and_both_phasing_routes_fail_before_labels() {
         advance(&mut session, &|a| {
             belongs(a, object) && matches!(a, A::ActivateAbility { .. }) == activate
         });
-        if zone != Zone::Graveyard {
+        if zone == Zone::Graveyard {
+            let Response::Decision(d) = session.current_response() else {
+                panic!("{name}")
+            };
+            let (prompt, _) = project(&session, d, &trace);
+            assert!(prompt
+                .actions
+                .iter()
+                .all(|a| a.label.contains("0 card types") && a.label.starts_with("Exile ")));
+            continue;
+        }
+        {
             let pass = |a: &A| matches!(a, A::Pass { .. });
             if activate {
                 advance(&mut session, &pass);
@@ -759,40 +758,10 @@ fn printed_escape_and_both_phasing_routes_fail_before_labels() {
         let Response::Decision(d) = session.current_response() else {
             panic!("{name}")
         };
-        {
-            // Repeat the producer's specific failure under exactly the same
-            // encoding scope the projector uses, then leave before projection.
-            let _scope = crate::flat_policy_v6::v9_scope_v1();
-            if zone == Zone::Graveyard {
-                let err =
-                    crate::rl::policy_observation_extensions_cube_v1(session.game_state(), HUMAN)
-                        .unwrap_err();
-                assert_eq!(err.0, "Escape exile cost is absent");
-            } else {
-                let err = crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
-                    session.game_state(),
-                    &crate::policy_surface_v5::PolicySurfaceV5::new(),
-                    HUMAN,
-                    0,
-                    0,
-                    0,
-                    1,
-                )
-                .unwrap_err();
-                assert_eq!(
-                    err.0,
-                    "phased-out permanents require the schema 5 public phasing record"
-                );
-            }
-            assert!(session
-                .human_current_decision_input_v4(d, d.acting_player)
-                .is_err());
-        }
-        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
-        assert_eq!(
-            Projector::new_v4(d.acting_player).project_current(&session, d),
-            Err(Error::StaleDecision)
-        );
-        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
+        let (prompt, _) = project(&session, d, &trace);
+        let rows = prompt.state.public.phased_out.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].card.stable.name.is_empty());
+        assert!(prompt.actions.iter().any(|a| a.label == "Pass priority"));
     }
 }

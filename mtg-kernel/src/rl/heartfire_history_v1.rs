@@ -56,7 +56,224 @@ pub(crate) fn normalization_extensions(
         true,
     )
 }
+
+fn valid_escape(view: &HeartfireHistoryObservationV1, cost: &PendingStagedEscapeV1) -> bool {
+    let public = &view.projection.surface;
+    let Some(pending) = &public.engine_context.pending_cast else {
+        return false;
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(cost.source.card_db_id)) else {
+        return false;
+    };
+    if view.extensions.pending_cast_object_cost.is_some()
+        || pending.source.as_ref() != Some(&cost.source)
+        || pending.controller != cost.controller
+        || !pending.sacrifice_chosen.is_empty()
+        || !public.stack.iter().any(|item| {
+            item.source == cost.source
+                && item.controller == cost.controller
+                && item.cast_method == Some(CastMethodV4::Escape)
+        })
+    {
+        return false;
+    }
+    let caster = view.acting_player == cost.controller;
+    let (groups, breach) = match &cost.stage {
+        EscapeStageV1::ChoosingRoute { routes } => {
+            use PublicGraveyardCastRouteV1::{BreachEscape, PrintedEscape};
+            return match routes.as_deref() {
+                Some([BreachEscape | PrintedEscape, _, ..]) => caster,
+                None => !caster,
+                _ => false,
+            };
+        }
+        EscapeStageV1::Paying {
+            groups,
+            breach,
+            order_chosen,
+            costs_chosen,
+            x_options,
+        } => {
+            if (!caster && x_options.is_some())
+                || !costs_chosen
+                || (!order_chosen && groups.iter().any(|g| !g.selected.is_empty()))
+            {
+                return false;
+            }
+            (groups, *breach)
+        }
+    };
+    let seat = usize::from(cost.controller == PlayerSeatV1::P1);
+    let yard = &public.graveyards[seat];
+    if groups.iter().filter(|g| g.escape).count() != 1 || groups.len() > 2 {
+        return false;
+    }
+    let mut paid = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut hidden = 0;
+    for group in groups {
+        let hand = matches!(
+            group.kind,
+            CostKind::DiscardCards | CostKind::ExileFromHandV1
+        );
+        let exile = group.kind == CostKind::ExileFromGraveyard;
+        for pick in &group.selected {
+            let Some(card) = pick else {
+                if caster || !(hand || exile && hidden > 0) {
+                    return false;
+                }
+                if hand {
+                    hidden += 1;
+                } else {
+                    hidden -= 1;
+                }
+                continue;
+            };
+            if !seen.insert((exile, card.arena_id)) {
+                return false;
+            }
+            let present = if hand {
+                caster && view.own_hand.iter().any(|c| c.stable == *card)
+            } else if exile {
+                yard.iter().any(|c| c.stable == *card) || paid.contains(card)
+            } else {
+                public.battlefield[seat].iter().any(|c| c.stable == *card)
+            };
+            if !present {
+                return false;
+            }
+            if !exile {
+                paid.insert(card.clone());
+            }
+        }
+        if group.escape && !exile {
+            return false;
+        }
+        if let Some(min) = group.min_card_types {
+            let covered = crate::eternal_cards_v1::card_type_count_by_id(
+                group.selected.iter().flatten().map(|card| card.card_db_id),
+            ) as u8;
+            let payable = covered >= min && group.selected.len() < yard.len();
+            let printed = def.escape.as_ref().is_some_and(|e| {
+                e.cost.iter().any(|c| matches!(c,
+                    crate::card_def::CostComponent::ExileOtherGraveyardCardsWithCardTypesV1(n) if *n == min))
+            });
+            return printed
+                && groups.len() == 1
+                && !breach
+                && group.count.is_none()
+                && group.covered_card_types == Some(covered)
+                && (!group.finished || payable)
+                && group.can_finish == (payable && !group.finished);
+        }
+        if group.covered_card_types.is_some()
+            || !breach
+            || groups.len() != 2
+            || (group.escape && group.count != Some(3))
+            || match group.count {
+                Some(n) => {
+                    n == 0
+                        || group.selected.len() > usize::from(n)
+                        || group.finished
+                        || group.can_finish
+                }
+                None => {
+                    group.kind != CostKind::TapPermanents || (group.finished && group.can_finish)
+                }
+            }
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Hosts precede their indirect children in phase order. Validate both directions
+// against full public references, even when the artifact digest was recomputed.
+fn valid_phasing(
+    view: &HeartfireHistoryObservationV1,
+    rows: &[PublicPhasedOutPermanentV1],
+) -> bool {
+    let public = &view.projection.surface;
+    let board = || public.battlefield.iter().flatten();
+    !rows.is_empty()
+        && rows.iter().enumerate().all(|(i, row)| {
+            let card = &row.card.stable;
+            let id = card.arena_id;
+            let earlier = &rows[..i];
+            let parents = public.object_relations.iter().filter_map(|r| match r {
+                ObjectRelationPublicV4::AttachedTo {
+                    object,
+                    attached_to,
+                } if object.arena_id == id => Some((object, attached_to)),
+                _ => None,
+            });
+            card.zone == Zone::Battlefield
+                && parents.eq(row.phased_out_with.iter().map(|host| (card, host)))
+                && public.object_relations.iter().all(|r| match r {
+                    ObjectRelationPublicV4::ExiledBy { object, exiled_by }
+                        if exiled_by.arena_id == id
+                            && exiled_by.zone_change_count == card.zone_change_count =>
+                    {
+                        exiled_by == card && public.exile.iter().any(|c| c.stable == *object)
+                    }
+                    _ => true,
+                })
+                && !earlier.iter().any(|p| p.card.stable.arena_id == id)
+                && !board()
+                    .chain(public.graveyards.iter().flatten())
+                    .chain(&public.exile)
+                    .any(|c| c.stable.arena_id == id || c.attachments.contains(&id))
+                && !view.own_hand.iter().any(|c| c.stable.arena_id == id)
+                && !view
+                    .known_hand_cards
+                    .iter()
+                    .flatten()
+                    .any(|c| c.stable.arena_id == id)
+                && !view
+                    .known_library_cards
+                    .iter()
+                    .flatten()
+                    .any(|c| c.card.stable.arena_id == id)
+                && row.phased_out_with.as_ref().is_none_or(|host| {
+                    row.phases_in_attached_to.is_none()
+                        && earlier.iter().any(|p| {
+                            p.card.stable == *host
+                                && p.card.attachments.iter().filter(|&&a| a == id).count() == 1
+                        })
+                })
+                && row.phases_in_attached_to.as_ref().is_none_or(|host| {
+                    host.arena_id != id
+                        && (board().any(|p| p.stable == *host)
+                            || rows.iter().any(|p| p.card.stable == *host))
+                })
+                && row.card.attachments.iter().all(|&child| {
+                    rows[i + 1..].iter().any(|p| {
+                        p.card.stable.arena_id == child && p.phased_out_with.as_ref() == Some(card)
+                    })
+                })
+        })
+}
+
 pub(crate) fn validate_artifact(observation: &HeartfireHistoryObservationV1) -> Result<()> {
+    if observation
+        .projection
+        .phased_out
+        .as_deref()
+        .is_some_and(|rows| !valid_phasing(observation, rows))
+    {
+        return Err(RlContractError(
+            "invalid history phased-out inventory".into(),
+        ));
+    }
+    if observation
+        .extensions
+        .pending_staged_escape_v1
+        .as_ref()
+        .is_some_and(|cost| !valid_escape(observation, cost))
+    {
+        return Err(RlContractError("invalid history staged Escape".into()));
+    }
     if observation.schema != crate::heartfire_history_v1::SCHEMA
         || observation.source_sha256 != crate::heartfire_history_v1::source_sha256()
         || observation.card_db_hash != KERNEL_CARDDB_HASH
@@ -339,7 +556,14 @@ fn build(
             .scan_context_for(acting_player)
             .map_err(RlContractError)?,
     )?;
-    let extensions = history_extensions(state, acting_player, &base, extensions)?;
+    let phased_out = public_phased_out_v1(state, text_mode)?;
+    let extensions = history_extensions(
+        state,
+        acting_player,
+        &base,
+        extensions,
+        phased_out.as_deref().unwrap_or_default(),
+    )?;
     Ok(HeartfireHistoryObservationV1 {
         schema: crate::heartfire_history_v1::SCHEMA.into(),
         source_sha256: crate::heartfire_history_v1::source_sha256(),
@@ -384,7 +608,7 @@ fn build(
             turn_schedule: None,
             ward_payments: None,
             staged_escape: None,
-            phased_out: None,
+            phased_out,
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -423,7 +647,8 @@ pub(super) fn normalization_common(
             "life-payment Ward requires its typed observation successor".into(),
         ));
     }
-    let pending_cast_object_cost = pending_cast_object_cost_v6(state)?;
+    let (pending_cast_object_cost, pending_staged_escape_v1) =
+        pending_cast_object_cost_v6(state, acting_player)?;
 
     let pending_chosen_creature_cost = state
         .engine
@@ -618,6 +843,7 @@ pub(super) fn normalization_common(
     }
     Ok(PolicyObservationExtensionsV6 {
         pending_cast_object_cost,
+        pending_staged_escape_v1,
         decision_local_library,
         historical_public_sources,
         pending_chosen_creature_cost,
@@ -661,6 +887,16 @@ fn projected_card_sources(
         sources.push(cost.source.clone());
         sources.extend(cost.selected.iter().cloned());
     }
+    if let Some(cost) = &extensions.pending_staged_escape_v1 {
+        sources.push(cost.source.clone());
+        if let crate::policy_observation_v6::EscapeStageV1::Paying { groups, .. } = &cost.stage {
+            sources.extend(
+                groups
+                    .iter()
+                    .flat_map(|g| g.selected.iter().flatten().cloned()),
+            );
+        }
+    }
     if let Some(cost) = &extensions.pending_chosen_creature_cost {
         sources.push(cost.source.clone());
     }
@@ -675,8 +911,10 @@ fn history_extensions(
     actor: PlayerId,
     base: &HistoryParts,
     extensions: PolicyObservationExtensionsV6,
+    phased_out: &[PublicPhasedOutPermanentV1],
 ) -> Result<PolicyObservationExtensionsV8> {
     let mut sources = projected_card_sources(base, &extensions);
+    sources.extend(phased_out.iter().map(|row| row.card.stable.clone()));
     let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
         state, actor, extensions,
     )?;
@@ -742,6 +980,7 @@ fn history_extensions(
 
     Ok(PolicyObservationExtensionsV8 {
         pending_cast_object_cost: v7.pending_cast_object_cost,
+        pending_staged_escape_v1: v7.pending_staged_escape_v1,
         decision_local_library: v7.decision_local_library,
         historical_public_sources: v7
             .historical_public_sources

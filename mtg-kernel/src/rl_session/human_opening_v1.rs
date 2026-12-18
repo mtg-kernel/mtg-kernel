@@ -28,6 +28,7 @@ fn enable_cube_rules(state: &mut crate::state::GameState) -> Result<(), String> 
 pub(crate) fn cube_client_state_for(actor: PlayerId) -> crate::state::GameState {
     let mut state = crate::policy_observation_v6::tests::ready_state_for(actor);
     enable_cube_rules(&mut state).unwrap();
+    state.enable_hand_knowledge_by_name_v2();
     state
 }
 
@@ -96,6 +97,10 @@ impl FastActorSessionV1 {
         );
         assert!(self.state.engine.combat.foundations_v1.is_some() && self.state.public_shroud_v1);
         assert!(state.engine.combat.foundations_v1.is_some() && state.public_shroud_v1);
+        assert_eq!(
+            self.state.hand_knowledge_by_name_v2,
+            state.hand_knowledge_by_name_v2
+        );
         self.state = state;
         self.current = None;
         self.surface.reset_harness_context_for_test();

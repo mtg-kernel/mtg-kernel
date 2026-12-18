@@ -47,6 +47,16 @@ def decision(seat, episode, seq, labels):
         "exile": [], "stack": [], "object_relations": [], "initiative": None,
         "combat": {"ordered_attackers": [], "attacker_to_ordered_blockers": []},
     }
+    if "Decline the effect" in labels:
+        other = "p1" if seat == "p0" else "p0"
+        token = dict(land, handle="c2", name="Germ", zone="battlefield")
+        gear = dict(token, handle="c3", name="Nettlecyst", owner=other, controller=other)
+        public["phased_out"] = [
+            {"card": {"stable": token, "is_token": True, "tapped": True, "damage": 1,
+                      "counters": {"plus1_plus1": 2}, "attachments": [gear]}},
+            {"card": {"stable": gear, "is_token": False, "tapped": False, "damage": 0,
+                      "counters": {}, "attachments": []}, "phased_out_with": token},
+        ]
     state = {
         "public": public, "own_hand": [{"stable": land}],
         "known_hand_cards": [[], []], "known_library_cards": [[], []],

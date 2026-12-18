@@ -234,6 +234,34 @@ function VisibleCards({ decision }: { decision: Decision }) {
   );
 }
 
+function PhasedOut({ decision }: { decision: Decision }) {
+  const rows = decision.public.phased_out;
+  if (!rows?.length) return null;
+  const counters: Record<string, string> = { plus1_plus1: "+1/+1", minus1_minus1: "-1/-1" };
+  const label = (ref: Decision["hand"][number]) => ref.name + " [" + ref.handle + "]";
+  return (
+    <section aria-label="Phased out">
+      <h3>Phased out</h3>
+      {rows.map(({ card, phased_out_with, phases_in_attached_to }) => (
+        <p key={card.stable.handle}>
+          {label(card.stable)}
+          {card.stable.controller === decision.human_seat ? " · Yours" : " · Theirs"}
+          {card.is_token && " · Token"}
+          {card.tapped && " · Tapped"}
+          {card.damage > 0 && " · " + card.damage + " damage"}
+          {Object.entries(card.counters).map(([name, count]) =>
+            count ? (
+              <span key={name}> · {count} {counters[name] ?? name.replaceAll("_", " ")} counters</span>
+            ) : null,
+          )}
+          {phased_out_with && " · Phased out with " + label(phased_out_with)}
+          {phases_in_attached_to && " · Returns attached to " + label(phases_in_attached_to)}
+        </p>
+      ))}
+    </section>
+  );
+}
+
 function Menu({ decision, busy, submit }: { decision: Decision; busy: boolean; submit: Submit }) {
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(100);
@@ -294,6 +322,7 @@ function Menu({ decision, busy, submit }: { decision: Decision; busy: boolean; s
           </p>
         )),
       )}
+      <PhasedOut decision={decision} />
       <VisibleCards decision={decision} />
       {decision.actions.length > 8 && (
         <input

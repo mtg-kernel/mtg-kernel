@@ -2635,6 +2635,23 @@ impl FrozenPlayPolicyV1 {
         &mut self,
         session: &FastActorSessionV1,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV3), String> {
+        let (selected, scores) = self.select_training_v3(session)?;
+        #[cfg(test)]
+        OWNED_TRAINING_TENSORS_V1.with(|copies| copies.set(copies.get() + 1));
+        let tensor = self
+            .successor
+            .as_ref()
+            .ok_or("missing successor tensor")?
+            .tensor
+            .clone();
+        Ok((selected, scores, tensor))
+    }
+
+    /// Leaves the scored tensor in the policy for immediate capture.
+    pub(crate) fn select_training_v3(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), String> {
         require(
             self.successor.is_some(),
             "training requires explicit successor features",
@@ -2648,13 +2665,7 @@ impl FrozenPlayPolicyV1 {
             decision.acting_player,
             decision.legal_action_count,
         )?;
-        let tensor = self
-            .successor
-            .as_ref()
-            .ok_or("missing successor tensor")?
-            .tensor
-            .clone();
-        Ok((selected, scores, tensor))
+        Ok((selected, scores))
     }
 
     /// V4 sibling of `select_with_training_tensor_v3`, for a policy with an
@@ -2692,6 +2703,23 @@ impl FrozenPlayPolicyV1 {
         >,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV4), SelectionErrorV1>
     {
+        let (selected, scores) =
+            self.select_training_offset_typed_v4(session, london_keep_offset)?;
+        #[cfg(test)]
+        OWNED_TRAINING_TENSORS_V1.with(|copies| copies.set(copies.get() + 1));
+        let tensor = self.last_scored_training_tensor_v4()?.clone();
+        Ok((selected, scores, tensor))
+    }
+
+    /// Borrow the scored tensor for the offset. Sampling advances the seat stream
+    /// and leaves both the tensor and any blocker pairs intact until the next score.
+    pub(crate) fn select_training_offset_typed_v4(
+        &mut self,
+        session: &FastActorSessionV1,
+        london_keep_offset: Option<
+            crate::expanded_deck_training_v1::london_keep_offset_v1::OffsetVectorV1,
+        >,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), SelectionErrorV1> {
         require(
             self.fresh_successor.is_some(),
             "training requires explicit V4 successor features",
@@ -2700,12 +2728,11 @@ impl FrozenPlayPolicyV1 {
             return Err("cannot collect a terminal decision".into());
         };
         let scores = self.score_fast_session_typed_v1(session)?;
-        let tensor = self
+        let tensor = &self
             .fresh_successor
             .as_ref()
             .ok_or("missing fresh successor tensor")?
-            .tensor
-            .clone();
+            .tensor;
         let adjusted = match london_keep_offset {
             Some(offset) => {
                 crate::expanded_deck_training_v1::london_keep_offset_v1::offset_logits_v1(
@@ -2725,7 +2752,7 @@ impl FrozenPlayPolicyV1 {
             decision.legal_action_count,
             adjusted.is_some(),
         )?;
-        Ok((selected, scores, tensor))
+        Ok((selected, scores))
     }
     pub fn embedding_rows_v1(&self) -> &[f32] {
         &self.embeddings
@@ -3902,6 +3929,9 @@ fn cached_forward_v1(
 
 #[cfg(test)]
 thread_local! {
+    /// Number of independent owned training tensors requested by this thread.
+    pub(crate) static OWNED_TRAINING_TENSORS_V1: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// Tests only: whether this thread's search forks skip S's state digest
     /// (on, as in production), so a test can run both paths and compare.
     pub(crate) static S_SEARCH_DIGEST_SKIP_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };

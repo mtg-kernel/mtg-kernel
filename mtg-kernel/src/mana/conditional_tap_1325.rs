@@ -336,7 +336,7 @@ fn academy_surplus_retry_keeps_the_first_island() {
         let plan = super::solve_in_state(
             &[],
             2,
-            super::FloatingPool::ordinary([0; 6]),
+            &super::FloatingPool::ordinary([0; 6]),
             &sources,
             &state,
             actor,
