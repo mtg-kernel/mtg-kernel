@@ -439,8 +439,8 @@ impl FloatingPool {
     }
 
     /// A narrower balance can free room for a tap trigger or use more of
-    /// a land's printed yield. Keep both existing payment choices ahead of
-    /// a grant recovered after overflow. Prefer the wider balance on ties.
+    /// a land's printed yield. For each quoted cost, try both balances
+    /// before using a recovered grant. Prefer the wider balance on ties.
     fn solve_spell<T>(
         mut self,
         solve: impl Fn(&Self) -> Option<TapSolution<T>>,
@@ -978,6 +978,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_v1_typed_v60(
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     )
+    .map(|solution| solution.plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -997,7 +998,7 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
-) -> Option<PaymentPlan> {
+) -> Option<TapSolution<()>> {
     let life = i64::from(state.players[player.index()].life);
     if additional_life != 0 && i64::from(additional_life) > life {
         return None;
@@ -1030,7 +1031,11 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         instant_or_sorcery,
     );
 
-    let (plan, _) = solve_spell_sources(
+    let TapSolution {
+        plan,
+        retried_grant,
+        ..
+    } = solve_spell_sources(
         state,
         player,
         pips,
@@ -1044,7 +1049,11 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         &caverns,
     )?;
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
-    (total_life == 0 || total_life <= i64::from(state.players[player.index()].life)).then_some(plan)
+    (total_life == 0 || total_life <= life).then_some(TapSolution {
+        plan,
+        extra: (),
+        retried_grant,
+    })
 }
 
 /// Solve a determined spell total with Convoke and ordinary mana together.
@@ -1288,6 +1297,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         PipManaPolicyV72::for_spell(state, grant, any_type_mana),
         &caverns,
     )
+    .map(|solution| (solution.plan, solution.extra))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1303,7 +1313,7 @@ fn solve_spell_sources(
     _colorless_eldrazi_spell: bool,
     policy: PipManaPolicyV72,
     caverns: &[ObjectId],
-) -> Option<(PaymentPlan, Vec<ObjectId>)> {
+) -> Option<TapSolution<Vec<ObjectId>>> {
     let solve = |sources: &[ManaSource], floating: &FloatingPool| {
         let mut plan = PaymentPlan::default();
         let mut pool = floating.available;
@@ -1345,23 +1355,21 @@ fn solve_spell_sources(
         }
         Some((plan, convoked))
     };
-    floating
-        .solve_spell(|balance| {
-            // Restart from all sources, including any that overflowed solely
-            // because the first payment left a different color unspent.
-            solve_with_tap_bonuses(state, player, sources, choices, |sources| {
-                solve(sources, balance)
-            })
+    floating.solve_spell(|balance| {
+        // Restart from all sources, including any that overflowed solely
+        // because the first payment left a different color unspent.
+        solve_with_tap_bonuses(state, player, sources, choices, |sources| {
+            solve(sources, balance)
         })
-        .map(|solution| (solution.plan, solution.extra))
+    })
 }
 
-/// Search priority is local to the quote. A grant already selected on the
-/// first pass has the same priority as any other successful payment.
-struct TapSolution<T> {
-    plan: PaymentPlan,
+/// Keep the retry flag only while choosing a payment, including assignments
+/// of selected convokers. A grant selected on the first pass has normal priority.
+pub(crate) struct TapSolution<T> {
+    pub(crate) plan: PaymentPlan,
     extra: T,
-    retried_grant: bool,
+    pub(crate) retried_grant: bool,
 }
 
 /// All state-backed payment routes must account for triggered mana before
@@ -1553,10 +1561,8 @@ fn overflowing_tap(
 /// existing push-order/insertion order -- the first card that entered the
 /// graveyard is exiled first). This fixed, card-name-free order keeps the
 /// plan space to exactly one candidate per `k` instead of `C(graveyard, k)`,
-/// and is deterministic and reproducible across an offer-time affordability
-/// check and the later payment-time re-derivation (both call this function
-/// against the live graveyard, same as every other cast cost in this
-/// engine).
+/// and matches the minimum-exile, oldest-first policy of the live spell
+/// quote, which also accounts for reserved cards and cost modifiers.
 pub fn delve_payment_plan(
     cost: &Cost,
     x_value: u8,

@@ -734,10 +734,11 @@ impl SelectedSpellManaCostsV1 {
         } else {
             Vec::new()
         };
-        // Preserve deterministic minimum-exile, oldest-first Delve payment.
+        // Try recovered grants before exiling another card for Delve.
+        // Exile the oldest eligible cards first.
         let max_exiled = graveyard.len().min(generic as usize);
         for exiled in 0..=max_exiled {
-            if let Some(mana) = mana::plan_spell_mana_total_with_restrictions_with_grant_v72(
+            if let Some(solution) = mana::plan_spell_mana_total_with_restrictions_with_grant_v72(
                 &pips,
                 generic - exiled as u32,
                 player,
@@ -758,7 +759,7 @@ impl SelectedSpellManaCostsV1 {
                     .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
             ) {
                 return Some(SpellManaPaymentV1 {
-                    mana,
+                    mana: solution.plan,
                     delve_exiled: graveyard[..exiled].to_vec(),
                     convoke_tapped: Vec::new(),
                 });
