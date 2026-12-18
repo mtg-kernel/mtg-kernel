@@ -813,6 +813,25 @@ fn observation_extensions_v4(
     }
 }
 
+/// Keep the binding and projection of the decision being checked. The raw
+/// menu replaces the live one, so copying its candidates and caches only
+/// to discard them can be particularly expensive for trigger permutations.
+fn raw_origin_view_v4(
+    current: &FastActorCurrentDecisionV1,
+    candidates: Vec<CorePolicyActionCandidateV1>,
+) -> FastActorCurrentDecisionV1 {
+    FastActorCurrentDecisionV1 {
+        origin_decision: current.origin_decision.clone(),
+        candidates,
+        flat_action_cache: None,
+        flat_action_cache_error: None,
+        flat_action_cache_v2: None,
+        flat_action_cache_error_v2: None,
+        liliana_projection_v73: current.liliana_projection_v73.clone(),
+        ..*current
+    }
+}
+
 /// `current.candidates` is not always in `origin_decision`'s raw,
 /// engine-surfaced shape: `flat_action_v3::prepare_and_build_v3` (run by
 /// `advance_to_decision_or_terminal_profiled` for every physical decision in
@@ -861,12 +880,7 @@ fn validate_origin_decision_against_reordered_candidates_v4(
             eprintln!("V4 original candidate reconstruction: {_error}");
         })
         .map_err(|_| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?;
-    let mut original = current.clone();
-    original.flat_action_cache = None;
-    original.flat_action_cache_error = None;
-    original.flat_action_cache_v2 = None;
-    original.flat_action_cache_error_v2 = None;
-    original.candidates = raw;
+    let mut original = raw_origin_view_v4(current, raw);
     flat_validate_current_binding_header_v1(session, &original).inspect_err(|_error| {
         #[cfg(test)]
         eprintln!("V4 reconstructed binding header: {_error:?}");
@@ -1470,12 +1484,7 @@ impl FastActorSessionV1 {
             Ok(x) => x,
             Err(e) => return format!("origin_candidates {e:?}"),
         };
-        let mut original = current.clone();
-        original.flat_action_cache = None;
-        original.flat_action_cache_error = None;
-        original.flat_action_cache_v2 = None;
-        original.flat_action_cache_error_v2 = None;
-        original.candidates = raw;
+        let mut original = raw_origin_view_v4(current, raw);
         if let Err(e) = flat_validate_current_binding_header_v1(self, &original) {
             return format!("binding_header {e:?}");
         }
@@ -4139,6 +4148,82 @@ mod tests {
             assert!(session.state.engine.combat.attackers.contains(&goaded));
             assert!(!session.state.engine.combat.attackers.contains(&ordinary));
         }
+    }
+
+    #[test]
+    fn raw_origin_view_matches_clone_and_clear_for_filtered_and_hidden_menus() {
+        for state in [
+            goaded_attacker_fixture_state_v3(true).0,
+            hidden_order_triggers_state_v1(2).0,
+        ] {
+            let session = FastActorSessionV1::from_v3_fixture_state(state);
+            let current = session.current.as_ref().unwrap();
+            let raw = crate::rl::core_policy_action_candidates_v5(
+                &current.origin_decision,
+                &session.state,
+            )
+            .unwrap();
+            assert_eq!(raw.len(), 2);
+            if current.flat_action_cache_v2.is_some() {
+                assert_eq!(current.candidates.len(), 1);
+            } else {
+                assert_eq!(
+                    current.flat_action_cache_error_v2,
+                    Some(FlatActionDecisionSliceErrorV1::HiddenActionReference)
+                );
+            }
+
+            let mut reference = current.clone();
+            reference.flat_action_cache = None;
+            reference.flat_action_cache_error = None;
+            reference.flat_action_cache_v2 = None;
+            reference.flat_action_cache_error_v2 = None;
+            reference.candidates = raw.clone();
+            let rows = raw.as_ptr();
+            let view = raw_origin_view_v4(current, raw);
+            assert_eq!(view.candidates.as_ptr(), rows);
+            assert_eq!(view, reference);
+        }
+    }
+
+    #[test]
+    fn v4_rechecks_live_order_and_binding_after_success() {
+        let (state, _, _) = goaded_attacker_fixture_state_v3(false);
+        let mut session = FastActorSessionV1::from_v3_fixture_state(state);
+        let decision = expected(&session);
+        assert_eq!(decision.legal_action_count, 2);
+        let before = session.current.clone();
+        let encoded = encoded_v4(&session);
+
+        // Both actions still have valid semantics. Only their order changed.
+        session.current.as_mut().unwrap().candidates.swap(0, 1);
+        assert_eq!(
+            try_encoded_v4(&session).unwrap_err(),
+            FlatActionDecisionSliceErrorV1::InvalidDecisionRelation
+        );
+        assert_eq!(
+            session
+                .diagnostic_current_decision_input_v4(decision)
+                .unwrap_err(),
+            FlatActionDecisionSliceErrorV1::InvalidDecisionRelation
+        );
+        assert!(session
+            .diagnose_current_decision_input_v4(decision)
+            .starts_with("normalized_differs fresh=2 live=2 at 0:"));
+        session.current.as_mut().unwrap().candidates.swap(0, 1);
+
+        session.current.as_mut().unwrap().bound_policy_step_count ^= 1;
+        assert_eq!(
+            try_encoded_v4(&session).unwrap_err(),
+            FlatActionDecisionSliceErrorV1::CorruptCurrentBinding
+        );
+        assert_eq!(
+            session.diagnose_current_decision_input_v4(decision),
+            "binding_header CorruptCurrentBinding"
+        );
+        session.current.as_mut().unwrap().bound_policy_step_count ^= 1;
+        assert_eq!(encoded_v4(&session), encoded);
+        assert_eq!(session.current, before);
     }
 
     #[test]
