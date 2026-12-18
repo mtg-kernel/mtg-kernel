@@ -3150,7 +3150,8 @@ fn direct_spell_and_delve_quotes_retry_the_same_growth_payment() {
         pool(&mut state, actor, &[R], 0);
         act(&mut state, Action::ActivateAbility(arena, 0));
         check_arena_mana(&state, actor, arena, C, 1);
-        for green in [254, 255] {
+        let fuel = put(&mut state, actor, "Mountain", Zone::Graveyard);
+        for green in [0, 254, 255] {
             state.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 255];
             let plan = mana::can_pay_spell(&cost, 255, actor, &state, false).unwrap();
             let free_slot = u8::from(green == 255);
@@ -3163,6 +3164,14 @@ fn direct_spell_and_delve_quotes_retry_the_same_growth_payment() {
             assert_eq!(delve, plan);
             assert!(exiled.is_empty());
         }
+        // One less ordinary C than the zero-green case forces exactly one exile.
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 0, 254];
+        assert!(mana::can_pay_spell(&cost, 255, actor, &state, false).is_none());
+        let (delve, exiled) = mana::delve_payment_plan(&cost, 255, actor, &state, false).unwrap();
+        assert_eq!(exiled, [fuel]);
+        assert_eq!(delve.taps, [(mountain, R)]);
+        assert_eq!(delve.restricted_pool_used, [0]);
+        assert_eq!(delve.pool_used, [0, 0, 0, 0, 0, 254]);
     }
 }
 
