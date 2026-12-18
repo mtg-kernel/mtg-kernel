@@ -38420,7 +38420,7 @@ fn flat_v9_round21l_eternal_bloodletter_still_manifested_at_reanimate() {
 /// (R21m to R21q) cannot arise in these builds. If the card ever joins this
 /// catalog, this test fails and those cases must be written as real tests.
 #[test]
-fn flat_v9_round22a_eternal_imprisoned_in_the_moon_is_not_in_this_catalog() {
+fn flat_v9_eternal_imprisoned_in_the_moon_is_not_in_copy_provenance_builds() {
     assert!(crate::card_def::card_id_by_name("Imprisoned in the Moon").is_none());
 }
 
