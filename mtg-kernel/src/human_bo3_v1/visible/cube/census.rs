@@ -461,16 +461,6 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
         });
         return vec![pick.unwrap_or(0)];
     }
-    // Exercise targeting the creature in the dedicated phasing test.
-    // Here continue along the legal zero-target branch.
-    if t.name == "Talon Gates of Madara"
-        && actions.iter().any(|a| matches!(a, A::ChooseTarget { .. }))
-    {
-        return vec![actions
-            .iter()
-            .position(|a| matches!(a, A::FinishTargetSelection { .. }))
-            .unwrap()];
-    }
     let mut picks: Vec<_> = (0..actions.len()).collect();
     picks.sort_by_key(|&i| match &actions[i] {
         A::ChooseEffectBoolean { value: true, .. }
@@ -706,10 +696,8 @@ fn every_cube_card_action_is_listed() {
     }
 }
 
-// The escape menu now reaches the renderer. Both phasing paths still
-// fail at the input boundary, before the label function can run.
 #[test]
-fn printed_escape_reaches_labels_and_both_phasing_routes_still_refuse() {
+fn printed_escape_and_both_phasing_routes_reach_labels() {
     for (name, zone, activate) in [
         ("Nethergoyf", Zone::Graveyard, false),
         ("Talon Gates of Madara", Zone::Hand, false),
@@ -770,33 +758,10 @@ fn printed_escape_reaches_labels_and_both_phasing_routes_still_refuse() {
         let Response::Decision(d) = session.current_response() else {
             panic!("{name}")
         };
-        {
-            // Repeat the producer's specific failure under exactly the same
-            // encoding scope the projector uses, then leave before projection.
-            let _scope = crate::flat_policy_v6::v9_scope_v1();
-            let err = crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
-                session.game_state(),
-                &crate::policy_surface_v5::PolicySurfaceV5::new(),
-                HUMAN,
-                0,
-                0,
-                0,
-                1,
-            )
-            .unwrap_err();
-            assert_eq!(
-                err.0,
-                "phased-out permanents require the schema 5 public phasing record"
-            );
-            assert!(session
-                .human_current_decision_input_v4(d, d.acting_player)
-                .is_err());
-        }
-        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
-        assert_eq!(
-            Projector::new_v4(d.acting_player).project_current(&session, d),
-            Err(Error::StaleDecision)
-        );
-        assert!(!crate::flat_policy_v6::in_v9_scope_v1());
+        let (prompt, _) = project(&session, d, &trace);
+        let rows = prompt.state.public.phased_out.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].card.stable.name.is_empty());
+        assert!(prompt.actions.iter().any(|a| a.label == "Pass priority"));
     }
 }

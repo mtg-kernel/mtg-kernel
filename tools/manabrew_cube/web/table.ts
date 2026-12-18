@@ -50,6 +50,11 @@ type Public = {
   hand_counts: Pair<number>;
   library_counts: Pair<number>;
   battlefield: Pair<Permanent[]>;
+  phased_out?: {
+    card: Permanent;
+    phased_out_with?: Ref;
+    phases_in_attached_to?: Ref;
+  }[];
   graveyards: Pair<Permanent[]>;
   exile: Permanent[];
   stack: {

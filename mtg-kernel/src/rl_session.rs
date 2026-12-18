@@ -1197,6 +1197,7 @@ pub enum FlatActionDecisionSliceErrorV1 {
     /// no row for (T15 retry-eligible coverage gap). Returned only at
     /// typed return sites, never inferred from diagnostic text.
     UnsupportedLegalAction,
+    UnsupportedPhasing,
     UnsupportedStagedEscape,
     InsufficientActionCapacity {
         required: usize,
@@ -1216,6 +1217,9 @@ pub enum FlatActionDecisionSliceErrorV1 {
 pub(crate) fn check_flat_scoring_v1(
     view: &crate::policy_observation_v6::ObservationV6,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    if view.projection.phased_out.is_some() {
+        return Err(FlatActionDecisionSliceErrorV1::UnsupportedPhasing);
+    }
     if view.extensions.pending_staged_escape_v1.is_some() {
         return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
     }
@@ -9845,9 +9849,7 @@ impl FastActorSessionV1 {
         if self.current_response() != FastActorResponseV1::Decision(expected) {
             return Err(Error::InvalidDecision);
         }
-        if crate::rl::has_staged_escape_v1(&self.state) {
-            return Err(Error::UnsupportedStagedEscape);
-        }
+        self.check_search_position_v4()?;
         if !matches!(
             self.flat_action_contract_mode,
             FlatActionContractModeV1::V2 | FlatActionContractModeV1::V3

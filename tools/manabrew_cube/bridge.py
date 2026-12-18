@@ -69,6 +69,8 @@ def public_view(event: str, view: dict) -> dict:
             "life_totals", "mana_pools", "hand_counts", "library_counts", "battlefield",
             "graveyards", "exile", "stack", "combat", "object_relations", "initiative",
         )
+        if "phased_out" in state["public"]:
+            public["phased_out"] = state["public"]["phased_out"]
         return {
             "human_seat": decision["human_seat"],
             "public": public,

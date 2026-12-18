@@ -156,9 +156,7 @@ impl FastActorSessionV1 {
     }
 
     pub(crate) fn kernel_search_visible_key_v4(&self, depth: u32) -> Result<[u8; 32], Error> {
-        if crate::rl::has_staged_escape_v1(&self.state) {
-            return Err(Error::UnsupportedStagedEscape);
-        }
+        self.check_search_position_v4()?;
         if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
             return Err(Error::UnsupportedActionContract);
         }
@@ -184,14 +182,12 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<V4SearchActionTokenV1, Error> {
-        if crate::rl::has_staged_escape_v1(&self.state) {
-            return Err(Error::UnsupportedStagedEscape);
-        }
-        if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
-            return Err(Error::UnsupportedActionContract);
-        }
         if self.current_response() != FastActorResponseV1::Decision(expected) {
             return Err(Error::InvalidVisibleBinding);
+        }
+        self.check_search_position_v4()?;
+        if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
+            return Err(Error::UnsupportedActionContract);
         }
         let count = expected.legal_action_count as usize;
         let capacity = count
