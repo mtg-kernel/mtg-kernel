@@ -2374,16 +2374,22 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
 /// Cards outside the stack have only their front-face characteristics.
 /// Kindred is a card type, so a Kindred Instant counts as two.
 pub fn card_type_count(state: &GameState, cards: &[ObjectId]) -> usize {
+    card_type_count_by_id(
+        cards
+            .iter()
+            .filter_map(|&id| state.objects.try_get(id).map(|o| o.card_def)),
+    )
+}
+
+pub(crate) fn card_type_count_by_id(cards: impl Iterator<Item = u16> + Clone) -> usize {
     CardType::ALL
         .iter()
-        .filter(|&&card_type| {
-            cards.iter().any(|&card| {
-                state.objects.try_get(card).is_some_and(|object| {
-                    CARD_DEFS.get(object.card_def as usize).is_some_and(|def| {
-                        def.has_type(card_type)
-                            || (card_type == CardType::Creature
-                                && crate::eternal_cube_c9c_v1::is_grist_card(def.name))
-                    })
+        .filter(|&&kind| {
+            cards.clone().any(|id| {
+                CARD_DEFS.get(usize::from(id)).is_some_and(|def| {
+                    def.has_type(kind)
+                        || (kind == CardType::Creature
+                            && crate::eternal_cube_c9c_v1::is_grist_card(def.name))
                 })
             })
         })

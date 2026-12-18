@@ -49,6 +49,7 @@ pub struct ActorGraphV1 {
 pub enum GraphErrorV1 {
     InvalidDecision,
     UnsupportedObservation,
+    UnsupportedStagedEscape,
     UnsupportedMenu,
     UnresolvedReference,
     AmbiguousEdge,
@@ -117,6 +118,9 @@ struct Visible<'a> {
 }
 
 fn encode(view: &ObservationV6, actions: &[Action]) -> Result<ActorGraphV1> {
+    if view.extensions.pending_staged_escape_v1.is_some() {
+        return Err(Error::UnsupportedStagedEscape);
+    }
     if view.schema_version != crate::policy_observation_v6::OBSERVATION_SCHEMA_VERSION_V6
         || view.surface_version != crate::surface_v2::H2_PREDICATE_VERSION
         || view.policy_surface_version != crate::policy_surface_v5::POLICY_SURFACE_VERSION

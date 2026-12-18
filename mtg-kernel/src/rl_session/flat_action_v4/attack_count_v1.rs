@@ -125,10 +125,7 @@ mod tests {
     use super::*;
     use crate::card_def::{DynamicCountDef, GenericCostReductionDef, CARD_DEFS};
     use crate::engine::{advance_until_decision, Action, Decision};
-    use crate::flat_policy_v2::{
-        encode_observation_owned_tables_for_fixture_v3, FlatDecisionErrorV2,
-        FlatScoringOwnedBuffersV2,
-    };
+    use crate::flat_policy_v2::{FlatDecisionErrorV2, FlatScoringOwnedBuffersV2};
     use crate::ids::{ObjectId, PlayerId};
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::rl::PlayerSeatV1;
@@ -200,7 +197,7 @@ mod tests {
     }
 
     fn encode_error(observation: &ObservationV6) -> Option<FlatDecisionErrorV2> {
-        encode_observation_owned_tables_for_fixture_v3(observation).err()
+        crate::flat_policy_v3::checked_fixture_v3(observation).err()
     }
 
     /// The V4 scorer on the session's own current decision.
