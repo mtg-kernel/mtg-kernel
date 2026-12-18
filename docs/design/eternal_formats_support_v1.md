@@ -2824,6 +2824,12 @@ With timestamps, only recorded chapters count. An older save recording only II
 cannot distinguish a pre-timestamp I from a countered I, so it grants only II.
 The public view still reports the highest chapter gained.
 
+A Stage copying a creature land such as Dryad Arbor reserves the slot after the
+printed abilities for its copy ability, even while Spreading Seas removes it.
+Viridian Longbow uses the next slot on that host. Abilities borrowed through
+Agatha's Soul Cauldron follow both. A Longbow activation keeps the Equipment's
+identity on the stack even if the Equipment leaves before the shot resolves.
+
 Limits:
 
 - Waterbend's tap count is announced with the ability (four abilities in the action list for

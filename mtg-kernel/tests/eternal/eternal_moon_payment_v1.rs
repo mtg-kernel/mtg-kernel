@@ -2176,6 +2176,131 @@ fn tsabos_web_sees_only_the_surviving_construct_grant_on_stage_under_seas() {
     }
 }
 
+fn equip_longbow(state: &mut GameState, actor: PlayerId, host: ObjectId) -> ObjectId {
+    let bow = put(state, actor, "Viridian Longbow", Zone::Battlefield);
+    pool(state, actor, &[], 3);
+    act(state, Action::ActivateAbility(bow, 0));
+    act(state, Action::ChooseTarget(Target::Object(host)));
+    settled(state);
+    assert_eq!(state.objects.get(bow).v4.attached_to.unwrap().object, host);
+    bow
+}
+
+fn borrow_elf_tap(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let cauldron = put(state, actor, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let elves = put(state, actor.opponent(), "Llanowar Elves", Zone::Graveyard);
+    act(state, Action::ActivateAbility(cauldron, 0));
+    act(state, Action::ChooseTarget(Target::Object(elves)));
+    settled_choosing_first(state);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+}
+
+#[test]
+fn a_real_arbor_has_no_stage_slot_for_a_longbow_shot() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        equip_longbow(&mut state, actor, arbor);
+        borrow_elf_tap(&mut state, actor, arbor);
+        assert_eq!(saga_slots(&mut state, arbor), [0, 1]);
+        let mut tap = reload_mana_game(&state);
+        act(&mut tap, Action::ActivateAbility(arbor, 1));
+        assert!(tap.stack.is_empty());
+        assert_eq!(mana(&tap, actor, ManaColor::G), 1);
+
+        act(&mut state, Action::ActivateAbility(arbor, 0));
+        act(
+            &mut state,
+            Action::ChooseTarget(Target::Player(actor.opponent())),
+        );
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        let mut forged = reload_mana_game(&state);
+        forged.stack[0].v4.activated_ability_index = Some(1);
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { source, .. } if source == arbor
+        ));
+        assert_eq!(forged.players[actor.opponent().index()].life, 20);
+        settled(&mut state);
+        assert_eq!(state.players[actor.opponent().index()].life, 19);
+    }
+}
+
+#[test]
+fn equipped_stage_keeps_longbow_separate_from_its_copy_and_saga_abilities() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Dryad Arbor");
+        let bow = equip_longbow(&mut state, actor, stage);
+        next_own_upkeep(&mut state, actor);
+        pass_until(&mut state, |s| s.step == Step::Main1);
+
+        for seas in [false, true] {
+            let mut branch = reload_mana_game(&state);
+            if seas {
+                cast_from_pool(
+                    &mut branch,
+                    actor,
+                    "Spreading Seas",
+                    &[ManaColor::U],
+                    1,
+                    &[Target::Object(stage)],
+                );
+            }
+            pool(&mut branch, actor, &[], 2);
+            let mut slots = saga_slots(&mut branch, stage);
+            slots.sort_unstable();
+            assert_eq!(slots, if seas { vec![1, 252] } else { vec![0, 1, 252] });
+            if seas {
+                reject_tap(&branch, Action::ActivateAbility(stage, 0));
+            } else {
+                let mut copying = branch.clone();
+                let island = put(&mut copying, actor.opponent(), "Island", Zone::Battlefield);
+                copy_land_with_stage(&mut copying, stage, 0, island);
+                settled(&mut copying);
+                assert_eq!(
+                    copying.objects.get(stage).card_def,
+                    card_id_by_name("Island").unwrap()
+                );
+                assert_eq!(mana(&copying, actor, ManaColor::C), 0);
+            }
+            act(&mut branch, Action::ActivateAbility(stage, 1));
+            act(
+                &mut branch,
+                Action::ChooseTarget(Target::Player(actor.opponent())),
+            );
+            next(&mut branch);
+            assert_eq!(branch.stack.len(), 1);
+            assert_eq!(branch.stack[0].v4.granted_by.unwrap().source, bow);
+            assert_eq!(mana(&branch, actor, ManaColor::C), 2);
+            assert!(branch.objects.get(stage).tapped);
+            event::propose_and_commit(
+                &mut branch,
+                ProposedEvent::zone_change(bow, Zone::Graveyard),
+            );
+            let mut loaded = reload_mana_game(&branch);
+            settled(&mut branch);
+            settled(&mut loaded);
+            assert_eq!(loaded.players[actor.opponent().index()].life, 19);
+            assert_eq!(loaded.state_hash(), branch.state_hash());
+        }
+
+        // The first Cauldron grant normally uses slot 1 on a creature
+        // with no printed activations. Here the Longbow already owns it.
+        borrow_elf_tap(&mut state, actor, stage);
+        let mut loaded = reload_mana_game(&state);
+        let mut slots = saga_slots(&mut loaded, stage);
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2]);
+        act(&mut loaded, Action::ActivateAbility(stage, 2));
+        assert!(loaded.stack.is_empty());
+        assert!(loaded.objects.get(stage).tapped);
+        assert_eq!(mana(&loaded, actor, ManaColor::G), 1);
+    }
+}
+
 #[test]
 fn stage_chapter_one_can_pay_a_spell_beside_a_distinct_printed_colorless_tap() {
     for actor in [P0, P1] {

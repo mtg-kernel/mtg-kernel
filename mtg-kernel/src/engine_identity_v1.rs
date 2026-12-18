@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 59 tracks Urza's Saga's two grants independently through changes of
-/// copied land. A countered chapter grants no ability (#1357).
+/// copied land. A countered chapter grants no ability. A creature land
+/// keeps separate Stage, Equipment and Cauldron actions (#1357).
 ///
 /// 58 lets automatic payment retry a land's one-mana grant when its
 /// printed yield and tap triggers would overfill the pool. Delve still

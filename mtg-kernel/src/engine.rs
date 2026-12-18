@@ -21918,15 +21918,15 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     }
                 }
             }
-            // An equipment-granted ability (Viridian Longbow) lives one
-            // index past this object's own printed abilities and is only
-            // ever usable on the battlefield -- see
+            // Equipment grants follow the printed roster and any retained
+            // Stage slot. They are only usable on the battlefield -- see
             // `resolved_activated_ability`'s doc for why this reuses the
             // same `(source, ability_index)` action identity instead of a
             // new candidate/decision kind.
             if zone == Zone::Battlefield {
                 if let Some(granted) = equipped_granted_activated_ability(state, id) {
-                    let granted_index = def.activated_abilities.len() as u8;
+                    let granted_index =
+                        equipment_activation_start(state, id, def.activated_abilities.len()) as u8;
                     if !crate::standard_cards_v1::activations_locked(state, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
                         && activation_target_prefix_can_complete(id, &granted, &[], state)
@@ -21935,8 +21935,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     }
                 }
                 // Thespian's Stage keeps its own ability while it is a copy,
-                // one index past the copied definition's printed abilities
-                // (lands carry no Equipment).
+                // one index past the copied definition's printed abilities.
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some(retained) =
                     crate::eternal_legacy_e7a_v1::retained_stage_ability(state, id)
@@ -21968,8 +21967,9 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     }
                 }
                 if let Some(granted) = crate::fishing_pole_v39::granted_ability(state, id) {
-                    let index = def.activated_abilities.len()
-                        + usize::from(equipped_granted_activated_ability(state, id).is_some());
+                    let index =
+                        equipment_activation_start(state, id, def.activated_abilities.len())
+                            + usize::from(equipped_granted_activated_ability(state, id).is_some());
                     if let Ok(index) = u8::try_from(index) {
                         if !crate::standard_cards_v1::activations_locked(state, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
@@ -36706,6 +36706,32 @@ fn equipped_granted_activated_ability(
     equipped_granted_activated_ability_with_equipment(state, host).map(|(_, ability)| ability)
 }
 
+// A Stage copy can be a creature land. Keep its copy slot reserved even
+// under Spreading Seas, so the same index never becomes a Longbow shot.
+fn equipment_activation_start(state: &GameState, host: ObjectId, printed: usize) -> usize {
+    printed
+        + usize::from(
+            cfg!(feature = "eternal-fixtures")
+                && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, host).is_some(),
+        )
+}
+
+/// Preserve the ordinary one-slot gap. A Stage carrying Equipment needs
+/// room for the copy ability and the grants before the first donor.
+pub(crate) fn cauldron_activation_start(
+    state: &GameState,
+    host: ObjectId,
+    printed: usize,
+) -> usize {
+    let first = equipment_activation_start(state, host, printed);
+    if first == printed {
+        return printed + 1;
+    }
+    first
+        + usize::from(equipped_granted_activated_ability(state, host).is_some())
+        + usize::from(crate::fishing_pole_v39::granted_ability(state, host).is_some())
+}
+
 /// Pending announcements can carry a text producer independent of the host's
 /// physical definition. Keep that binding after the pending item is taken out
 /// of EngineState for payment, as well as during targeting and cost choices.
@@ -36745,8 +36771,7 @@ fn resolved_pending_activated_ability(
 
 /// Resolves `ability_index` for the object whose printed card definition is
 /// `card_def_idx` against that card's own `CardDef::activated_abilities`
-/// first; if `ability_index` names exactly one slot past the printed end,
-/// resolves it as `source`'s current equipment-granted ability instead.
+/// first, then against the host's live grants and retained copy ability.
 /// Centralizing this lookup is what lets a granted ability reuse the
 /// ordinary `Action::ActivateAbility(ObjectId, u8)` action identity end to
 /// end for every *pre-stack* stage -- offer
@@ -36834,8 +36859,12 @@ pub(crate) fn resolved_activated_ability(
             }
         }
     }
-    let pole_index = def.activated_abilities.len()
-        + usize::from(equipped_granted_activated_ability(state, source).is_some());
+    let equipment = equipped_granted_activated_ability(state, source);
+    let first = equipment_activation_start(state, source, def.activated_abilities.len());
+    if usize::from(ability_index) == first && equipment.is_some() {
+        return equipment;
+    }
+    let pole_index = first + usize::from(equipment.is_some());
     if usize::from(ability_index) == pole_index {
         if let Some(ability) = crate::fishing_pole_v39::granted_ability(state, source) {
             return Some(ability);
@@ -36847,7 +36876,7 @@ pub(crate) fn resolved_activated_ability(
             .find(|&(index, _, _, _)| index == ability_index)
             .map(|(_, _, _, ability)| ability);
     }
-    equipped_granted_activated_ability(state, source)
+    None
 }
 
 /// Resolves the `ActivatedAbilityDef` for an *on-stack* activated-ability
@@ -36957,7 +36986,19 @@ fn resolved_stack_activated_ability(
     }
     let fishing_grant = granted_by
         .is_some_and(|grant| crate::fishing_pole_v39::selected_definition(grant.card_def));
-    if ability_index as usize > def.activated_abilities.len() && !fishing_grant {
+    // A Longbow on a Stage copy follows the retained copy slot. Its
+    // history must identify this incarnation even after it leaves play.
+    let stage_equipment = cfg!(feature = "eternal-fixtures")
+        && granted_by.is_some()
+        && usize::from(ability_index) == def.activated_abilities.len() + 1
+        && crate::eternal_legacy_e7a_v1::retained_stage_ability_on_stack(
+            state,
+            host_contract,
+            ability_index - 1,
+        )
+        .is_some();
+    if ability_index as usize > def.activated_abilities.len() && !fishing_grant && !stage_equipment
+    {
         return Err("Cauldron stack item lost frozen ability provenance".into());
     }
     let equipment = granted_by.ok_or("granted activated ability lost its equipment provenance")?;
@@ -44846,19 +44887,14 @@ fn freeze_activation_source(
             .first()
             .expect("validated named Pole cost has its exact selected grant");
         Some(AbilitySourceContractV4::capture(state, chosen.object))
-    } else if cfg!(feature = "eternal-fixtures")
-        && pending.ability_index as usize
-            == card_def::CARD_DEFS[source.card_def as usize]
+    } else if usize::from(pending.ability_index)
+        == equipment_activation_start(
+            state,
+            pending.source,
+            card_def::CARD_DEFS[source.card_def as usize]
                 .activated_abilities
-                .len()
-        && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, pending.source).is_some()
-    {
-        // Thespian's Stage's own ability, kept while it is a copy.
-        None
-    } else if pending.ability_index as usize
-        == card_def::CARD_DEFS[source.card_def as usize]
-            .activated_abilities
-            .len()
+                .len(),
+        )
     {
         match equipped_granted_activated_ability_with_equipment(state, pending.source) {
             Some((equipment, _)) => Some(AbilitySourceContractV4::capture(state, equipment)),
