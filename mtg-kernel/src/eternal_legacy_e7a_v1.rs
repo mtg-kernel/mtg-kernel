@@ -3250,9 +3250,27 @@ pub(crate) fn turn_face_up_cost(state: &GameState, id: ObjectId) -> Option<crate
     def.has_type(CardType::Creature).then_some(def.cost)
 }
 
-/// Whether activating `source`'s ability `index` is one this module
-/// performs without the stack: Arena of Glory's exert mana ability, Gaea's
-/// Will's suspend.
+/// Printed mana abilities offered through ActivateAbility. Keep these
+/// distinct from special actions such as suspend, which also skip the stack.
+pub(crate) enum ManaActivation {
+    ExertArena,
+    ExileGuide(ManaColor),
+}
+
+pub(crate) fn printed_mana_activation(name: &str, index: usize) -> Option<ManaActivation> {
+    match (name, index) {
+        (ARENA_OF_GLORY, 0) => Some(ManaActivation::ExertArena),
+        (crate::eternal_e9b_v1::ELVISH_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::G))
+        }
+        (crate::eternal_legacy_e9a_v1::SIMIAN_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::R))
+        }
+        _ => None,
+    }
+}
+
+/// This module performs the printed mana abilities and suspend without the stack.
 pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: u8) -> bool {
     if index != 0 {
         return false;
@@ -3260,16 +3278,15 @@ pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: 
     let Some(live) = state.objects.try_get(source) else {
         return false;
     };
-    match definition_name(state, source) {
-        Some(ARENA_OF_GLORY) => live.zone == Zone::Battlefield,
-        Some(GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER) => live.zone == Zone::Hand,
-        // Elvish Spirit Guide's (wave E9b) and Simian Spirit Guide's (wave
-        // E9a) mana abilities.
-        _ => {
-            crate::eternal_e9b_v1::is_special_activation(state, source, index)
-                || crate::eternal_legacy_e9a_v1::statics::is_special_activation(
-                    state, source, index,
-                )
+    let Some(name) = definition_name(state, source) else {
+        return false;
+    };
+    match printed_mana_activation(name, usize::from(index)) {
+        Some(ManaActivation::ExertArena) => live.zone == Zone::Battlefield,
+        Some(ManaActivation::ExileGuide(_)) => live.zone == Zone::Hand,
+        None => {
+            live.zone == Zone::Hand
+                && matches!(name, GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER)
         }
     }
 }
@@ -3282,6 +3299,7 @@ pub(crate) fn special_activation(
     source: ObjectId,
 ) -> Result<(), String> {
     match definition_name(state, source) {
+        #[cfg(feature = "eternal-fixtures")]
         Some(ARENA_OF_GLORY) => activate_arena(state, player, source),
         Some(GAEAS_WILL) => suspend(state, player, source, SUSPEND_TIME_COUNTERS),
         Some(crate::eternal_pauper_pf2b_v1::RIFT_SOWER) => {
@@ -3294,22 +3312,12 @@ pub(crate) fn special_activation(
     }
 }
 
-/// Arena of Glory's exert ability: pays {R} from other sources, taps and
-/// exerts the land (it won't untap during its controller's next untap
-/// step) and adds {R}{R}. The two mana remember their source, so a creature
-/// spell paid with them gains haste.
+/// Only the mana produced by Arena itself grants haste, even if a
+/// replacement changed its color or amount (106.12b).
+#[cfg(feature = "eternal-fixtures")]
 fn activate_arena(state: &mut GameState, player: PlayerId, source: ObjectId) -> Result<(), String> {
-    let live = state.objects.get(source);
-    if live.zone != Zone::Battlefield || live.controller != player || live.tapped {
-        return Err("Arena of Glory can't be exerted now".to_string());
-    }
-    let cost = crate::mana::Cost {
-        pips: &[crate::mana::Pip::Colored(ManaColor::R)],
-        generic: 0,
-        x_count: 0,
-    };
-    let plan = crate::mana::can_pay_excluding_source(&cost, 0, player, state, source)
-        .ok_or("Arena of Glory's {R} is not payable")?;
+    let plan = crate::engine::replaced_mana_v1::arena_exert_payment(state, player, source)
+        .ok_or("Arena of Glory can't be exerted now")?;
     crate::engine::pay_plan(state, player, &plan);
     // A crossing in the payment or at the tap ends the activation there: no
     // exert mark and no mana. The crossing stays latched for the engine's
@@ -3320,15 +3328,21 @@ fn activate_arena(state: &mut GameState, player: PlayerId, source: ObjectId) -> 
         return Ok(());
     }
     state.objects.get_mut(source).v4.skip_next_untap = true;
+    let (color, amount) = crate::engine::replaced_mana_v1::arena_exert_output(state, source);
     let unit = crate::mana::RestrictedManaUnitV1 {
-        color: ManaColor::R,
+        color,
         restriction: crate::card_def::ManaSpendRestrictionDef::Unrestricted,
         source: live_link(state, source),
         source_card_def: state.objects.get(source).card_def,
     };
-    let seat = &mut state.players[player.index()];
-    seat.restricted_mana_pool.0.push(unit.clone());
-    seat.restricted_mana_pool.0.push(unit);
+    state.players[player.index()]
+        .restricted_mana_pool
+        .0
+        .extend(std::iter::repeat_n(unit, amount));
+    // Keep Arena's tagged units out of the ordinary pool. Wild Growth,
+    // Utopia Sprawl, Nissa and Badgermole Cub add their own mana there.
+    // The special-action caller checks for a crossing before any more work.
+    crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
     Ok(())
 }
 

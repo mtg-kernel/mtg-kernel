@@ -3,6 +3,9 @@
 //! this boundary. Handles are local to one prompt and never track hidden cards
 //! from a previous prompt.
 
+#[cfg(feature = "eternal-fixtures")]
+pub(super) mod cube;
+
 use super::HumanDecisionErrorV1 as Error;
 use crate::engine::{CastMode, ChosenCreatureCostZoneV1, CostKind};
 use crate::mana::ManaColor;
@@ -279,8 +282,18 @@ impl Handles {
     pub(super) fn canonicalize_parts_with_prepared<E: Serialize, P: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
+        unary_traits: BTreeMap<String, Vec<String>>,
+        prepared: &P,
+    ) -> Result<(), Error> {
+        self.order_handles(state, unary_traits, prepared, false)
+    }
+
+    fn order_handles<E: Serialize, P: Serialize>(
+        &mut self,
+        state: &HumanVisibleStateV1<E>,
         mut unary_traits: BTreeMap<String, Vec<String>>,
         prepared: &P,
+        cube: bool,
     ) -> Result<(), Error> {
         // This JSON is produced solely from the explicit safe DTO above.
         // It is used internally to order safe fields, never to sanitize an
@@ -358,7 +371,9 @@ impl Handles {
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in keyed.windows(2) {
-            if pair[0].0 == pair[1].0
+            // Cube keeps the stable sort's public registration order on ties.
+            if !cube
+                && pair[0].0 == pair[1].0
                 && (pair[0].1 || pair[1].1)
                 && !interchangeable_effect_targets(state, &pair[0].3.handle, &pair[1].3.handle)
             {
@@ -552,6 +567,16 @@ pub(super) fn sort_visible<T: Serialize>(values: &mut [T]) {
     // Serialization of these concrete DTOs is infallible; choosing no output
     // is preferable to putting a hidden reference into a sort key.
     values.sort_by_cached_key(|value| serde_json::to_string(value).expect("human DTO serializes"));
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn cube_state_for_test(view: &v6::ObservationV6) -> HumanVisibleStateV1 {
+    let mut handles = Handles::new(view).unwrap();
+    let initial = project_state(view, &mut handles).unwrap();
+    handles
+        .order_handles(&initial, BTreeMap::new(), &(), true)
+        .unwrap();
+    project_state(view, &mut handles).unwrap()
 }
 
 fn project_state(
@@ -1214,6 +1239,52 @@ record!(HumanPublicProjectionV1, PublicObservationProjectionV2, {
     exile_play_permissions: Vec<HumanExilePermissionV1>, engine_context: HumanEngineContextV1,
     surface_context: HumanSurfaceContextV1,
 });
+pub type HumanStagedEscapeV1 = v6::PendingStagedEscapeV1<HumanCardRefV1>;
+
+impl Project for v6::PendingStagedEscapeV1 {
+    type Output = HumanStagedEscapeV1;
+    fn project(&self, handles: &mut Handles) -> Result<Self::Output, Error> {
+        use v6::EscapeStageV1::{ChoosingRoute, Paying};
+        let stage = match &self.stage {
+            ChoosingRoute { routes } => ChoosingRoute {
+                routes: routes.clone(),
+            },
+            Paying {
+                breach,
+                costs_chosen,
+                order_chosen,
+                groups,
+                x_options,
+            } => Paying {
+                breach: *breach,
+                costs_chosen: *costs_chosen,
+                order_chosen: *order_chosen,
+                x_options: x_options.clone(),
+                groups: groups
+                    .iter()
+                    .map(|g| {
+                        Ok(v6::EscapeGroupV1 {
+                            kind: g.kind,
+                            escape: g.escape,
+                            count: g.count,
+                            min_card_types: g.min_card_types,
+                            selected: g.selected.project(handles)?,
+                            covered_card_types: g.covered_card_types,
+                            can_finish: g.can_finish,
+                            finished: g.finished,
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?,
+            },
+        };
+        Ok(HumanStagedEscapeV1 {
+            source: self.source.project(handles)?,
+            controller: self.controller,
+            stage,
+        })
+    }
+}
+
 record!(HumanCastObjectCostV1, v6::PendingCastObjectCostV6, {
     source: HumanCardRefV1, controller: PlayerSeatV1, cast_method: CastMethodV4,
     cost_kind: CostKind, required_count: u32, selected: Vec<HumanCardRefV1>, remaining_count: u32,
@@ -1231,7 +1302,10 @@ record!(HumanHistoricalSourceV1, v6::HistoricalPublicSourceV6, {
     context: v6::HistoricalSourceContextV6, source: HumanCardRefV1, stack_item_kind: StackItemKindV2,
 });
 record!(HumanExtensionsV1, v6::PolicyObservationExtensionsV6, {
-    pending_cast_object_cost: Option<HumanCastObjectCostV1>, decision_local_library: Option<HumanLibraryChoiceV1>,
+    pending_cast_object_cost: Option<HumanCastObjectCostV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_staged_escape_v1: Option<HumanStagedEscapeV1>,
+    decision_local_library: Option<HumanLibraryChoiceV1>,
     historical_public_sources: Vec<HumanHistoricalSourceV1>, pending_chosen_creature_cost: Option<HumanChosenCreatureCostV1>,
     finalized_chosen_creature_costs: Vec<HumanFinalizedCreatureCostV1>,
     pending_ward_payment: Option<v6::WardPaymentV6>, queued_ward_payments: Vec<v6::QueuedWardPaymentV6>,
@@ -1297,6 +1371,15 @@ pub(super) fn project_decision(
             Some(&choices),
         ));
     }
+    Ok(publish(state, choices, human, prompt_seq))
+}
+
+fn publish(
+    state: HumanVisibleStateV1,
+    choices: Vec<(String, u32)>,
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+) -> (HumanDecisionV1, Vec<u32>) {
     let engine_indexes = choices
         .iter()
         .map(|(_, engine_index)| *engine_index)
@@ -1309,9 +1392,7 @@ pub(super) fn project_decision(
             label,
         })
         .collect();
-    // A complete menu is published atomically; one unsupported label rejects
-    // the whole prompt and never silently removes an engine-legal choice.
-    Ok((
+    (
         HumanDecisionV1 {
             schema: "mtg-kernel-human-decision/v1".into(),
             human_seat: human,
@@ -1320,7 +1401,7 @@ pub(super) fn project_decision(
             actions,
         },
         engine_indexes,
-    ))
+    )
 }
 
 /// Diagnostics preserve the engine vector, including duplicate labels.

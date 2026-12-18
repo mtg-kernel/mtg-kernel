@@ -115,7 +115,7 @@ impl FastActorSessionV1 {
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
         flat_validate_expected_decision_v1(self, current, expected)?;
         validate_current(self, current)?;
-        crate::rl::observe_policy_v8_unhashed_for_flat_policy(
+        let observation = crate::rl::observe_policy_v8_unhashed_for_flat_policy(
             &self.state,
             &self.surface,
             current.actor,
@@ -124,7 +124,11 @@ impl FastActorSessionV1 {
             current.substep_index,
             current.substep_count,
         )
-        .map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        .map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        if observation.extensions.pending_staged_escape_v1.is_some() {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
+        }
+        Ok(observation)
     }
 
     /// Re-derive the bound V5 rows before applying the selected executable

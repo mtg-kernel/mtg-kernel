@@ -42,6 +42,8 @@ pub struct ObservationV6 {
 #[serde(deny_unknown_fields)]
 pub struct PolicyObservationExtensionsV6 {
     pub pending_cast_object_cost: Option<PendingCastObjectCostV6>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_staged_escape_v1: Option<crate::policy_observation_v6::PendingStagedEscapeV1>,
     pub decision_local_library: Option<DecisionLocalLibraryV6>,
     pub historical_public_sources: Vec<HistoricalPublicSourceV6>,
     pub pending_chosen_creature_cost: Option<PendingChosenCreatureCostV6>,
@@ -113,6 +115,46 @@ pub struct PendingCastObjectCostV6 {
     pub required_count: u32,
     pub selected: Vec<CardStableRefV1>,
     pub remaining_count: u32,
+}
+
+/// An open route or a payment the single fixed count cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingStagedEscapeV1<T = CardStableRefV1> {
+    pub source: T,
+    pub controller: PlayerSeatV1,
+    pub stage: EscapeStageV1<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EscapeStageV1<T> {
+    ChoosingRoute {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        routes: Option<Vec<crate::rl::PublicGraveyardCastRouteV1>>,
+    },
+    Paying {
+        breach: bool,
+        costs_chosen: bool,
+        order_chosen: bool,
+        groups: Vec<EscapeGroupV1<T>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x_options: Option<Vec<u16>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscapeGroupV1<T> {
+    pub kind: CostKind,
+    pub escape: bool,
+    pub count: Option<u8>,
+    pub min_card_types: Option<u8>,
+    /// Null preserves a hidden hand pick's position without identifying it.
+    pub selected: Vec<Option<T>>,
+    pub covered_card_types: Option<u8>,
+    pub can_finish: bool,
+    pub finished: bool,
 }
 
 /// The active chooser's matching cards, including selected cards, during this

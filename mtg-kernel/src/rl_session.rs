@@ -867,6 +867,8 @@ pub(crate) use v3_spell_target_adapter_v1::{
     linked_exile_target_fixture_v1, pyroblast_target_fixture_v1,
 };
 mod flat_action_v4;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) use flat_action_v4::frozen_pending_trigger_semantic_v4;
 mod flat_action_v5;
 pub(crate) mod heartfire_history_v1;
 pub(crate) mod heartfire_v12;
@@ -1195,6 +1197,7 @@ pub enum FlatActionDecisionSliceErrorV1 {
     /// no row for (T15 retry-eligible coverage gap). Returned only at
     /// typed return sites, never inferred from diagnostic text.
     UnsupportedLegalAction,
+    UnsupportedStagedEscape,
     InsufficientActionCapacity {
         required: usize,
         available: usize,
@@ -1207,6 +1210,16 @@ pub enum FlatActionDecisionSliceErrorV1 {
         required: usize,
         available: usize,
     },
+}
+
+/// Scorers reject records without frozen columns. Raw menus remain usable.
+pub(crate) fn check_flat_scoring_v1(
+    view: &crate::policy_observation_v6::ObservationV6,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    if view.extensions.pending_staged_escape_v1.is_some() {
+        return Err(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape);
+    }
+    Ok(())
 }
 
 /// Non-wire response for [`FastActorSessionV1`].
@@ -9831,6 +9844,9 @@ impl FastActorSessionV1 {
         use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1 as Error;
         if self.current_response() != FastActorResponseV1::Decision(expected) {
             return Err(Error::InvalidDecision);
+        }
+        if crate::rl::has_staged_escape_v1(&self.state) {
+            return Err(Error::UnsupportedStagedEscape);
         }
         if !matches!(
             self.flat_action_contract_mode,

@@ -5642,14 +5642,10 @@ mod tests {
             .architecture_identity_v1()
     }
 
-    /// Neutralizes wall time in a published episode file so two runs can
-    /// be compared for the bit identity the sketch requires "apart from
-    /// wall-time fields". EVERY record kind's timing surface lives in one
-    /// member literally named `wall_time` precisely so this is one
-    /// substitution and not a field-by-field allowlist that could silently
-    /// miss a new field or a new record kind. The replacement value is
-    /// null rather than a typed default so this rule does not have to know
-    /// which shape of `wall_time` a given record kind carries.
+    /// Neutralizes decision and footer `wall_time` for replay comparison.
+    /// Each decision also reports `search_ceiling_status` outside that
+    /// object. Check it against that decision's own `search_micros` before
+    /// neutralizing both the measurement and its classification.
     ///
     /// The chain link is RE-DERIVED over the neutralized lines rather than
     /// carried through. `previous_record_sha256` covers the previous
@@ -5666,6 +5662,10 @@ mod tests {
     /// recomputed over the NEUTRALIZED bytes instead of blanked. A
     /// reordered or edited episode still changes it.
     fn strip_wall_time_v1(bytes: &[u8]) -> Vec<String> {
+        use crate::model_guided_search_outcome_v4::{
+            EPISODE_FOOTER_RECORD_KIND_V4, SEARCH_DECISION_RECORD_KIND_V4,
+        };
+
         let text = String::from_utf8(bytes.to_vec()).expect("diagnostics are UTF-8");
         let mut previous =
             crate::model_guided_search_outcome_v4::MODEL_GUIDED_SEARCH_OUTCOME_CHAIN_GENESIS_V4
@@ -5674,15 +5674,29 @@ mod tests {
         let mut normalized_content: Vec<u8> = Vec::new();
         for line in text.lines() {
             let mut value: serde_json::Value = serde_json::from_str(line).expect("record is JSON");
+            let is_decision = value["record_kind"] == SEARCH_DECISION_RECORD_KIND_V4;
+            let is_footer = value["record_kind"] == EPISODE_FOOTER_RECORD_KIND_V4;
+            if is_decision {
+                let micros = value["wall_time"]["search_micros"]
+                    .as_u64()
+                    .expect("search_decision requires wall_time.search_micros");
+                let expected = CeilingStatusV4::classify_v4(micros as f64 / 1_000_000.0);
+                assert_eq!(
+                    value["search_ceiling_status"],
+                    serde_json::to_value(expected).unwrap(),
+                    "search_ceiling_status must classify search_micros={micros}"
+                );
+                value["search_ceiling_status"] = serde_json::Value::Null;
+            }
             let object = value.as_object_mut().expect("record is an object");
-            if object.contains_key("wall_time") {
+            if (is_decision || is_footer) && object.contains_key("wall_time") {
                 object.insert("wall_time".to_owned(), serde_json::Value::Null);
             }
             object.insert(
                 "previous_record_sha256".to_owned(),
                 serde_json::Value::String(previous.clone()),
             );
-            if object.contains_key("episode_content_sha256") {
+            if is_footer && object.contains_key("episode_content_sha256") {
                 object.insert(
                     "episode_content_sha256".to_owned(),
                     serde_json::Value::String(lower_hex_sha256_v4(
@@ -5701,6 +5715,72 @@ mod tests {
             normalized_lines.push(normalized);
         }
         normalized_lines
+    }
+
+    fn synthetic_search_decision_v1(micros: u64, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "record_kind": "search_decision",
+            "wall_time": {"search_micros": micros},
+            "search_ceiling_status": status,
+            "chosen_action_index": 2,
+        })
+    }
+
+    #[test]
+    fn replay_normalizes_valid_search_status_across_both_ceilings_v1() {
+        let normalized = |micros, status: &str| {
+            let decision = synthetic_search_decision_v1(micros, status);
+            strip_wall_time_v1(decision.to_string().as_bytes())
+        };
+        let baseline = normalized(3_999_999, "within_slo");
+        for (micros, status) in [
+            (4_000_000, "within_slo"),
+            (4_000_001, "slo_exceeded"),
+            (19_999_999, "slo_exceeded"),
+            (20_000_000, "hard_timeout_exceeded"),
+            (20_000_001, "hard_timeout_exceeded"),
+        ] {
+            assert_eq!(baseline, normalized(micros, status));
+        }
+    }
+
+    #[test]
+    fn replay_rejects_inconsistent_or_incomplete_search_timing_v1() {
+        let valid = synthetic_search_decision_v1(4_000_001, "slo_exceeded");
+        let wrong_status = synthetic_search_decision_v1(4_000_001, "within_slo");
+        let mut missing_status = valid.clone();
+        missing_status
+            .as_object_mut()
+            .unwrap()
+            .remove("search_ceiling_status");
+        let mut missing_time = valid.clone();
+        missing_time["wall_time"] = serde_json::json!({});
+        for invalid in [wrong_status, missing_status, missing_time] {
+            let input = format!("{valid}\n{invalid}\n");
+            assert!(
+                std::panic::catch_unwind(|| strip_wall_time_v1(input.as_bytes())).is_err(),
+                "accepted invalid decision {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_preserves_action_and_unknown_record_differences_v1() {
+        let decision = synthetic_search_decision_v1(1, "within_slo");
+        let mut other = decision.clone();
+        other["record_kind"] = serde_json::json!("other");
+        let normalized = |first: &serde_json::Value, second: &serde_json::Value| {
+            strip_wall_time_v1(format!("{first}\n{second}\n").as_bytes())
+        };
+        let baseline = normalized(&decision, &other);
+        assert_ne!(baseline, normalized(&other, &decision));
+        let mut changed = decision.clone();
+        changed["chosen_action_index"] = serde_json::json!(3);
+        let changed_lines = normalized(&changed, &other);
+        assert_ne!(baseline[0], changed_lines[0]);
+        assert_ne!(baseline[1], changed_lines[1], "chain must bind the action");
+        other["search_ceiling_status"] = serde_json::json!("slo_exceeded");
+        assert_ne!(baseline, normalized(&decision, &other));
     }
 
     /// Drives one short wrapped episode through the production protocol
