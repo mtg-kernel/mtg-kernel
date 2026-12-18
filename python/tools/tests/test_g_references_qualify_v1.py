@@ -1,13 +1,16 @@
 """G(i) qualification pieces that need no reservation or native execution."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import g_references_campaign_v1 as driver
 import g_references_qualify_v1 as qualify
@@ -239,6 +242,46 @@ class QualifyTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             qualify.run_pack([sys.executable, "-c", "import time; time.sleep(60)"], timeout=1, watched=watched)
         self.assertLess(time.monotonic() - started, 30)  # killed, not waited out
+
+    def test_run_pack_timeout_with_an_inherited_stdout_writer(self):
+        # Hold the writer here as a surviving descendant would, so the test owns every handle.
+        # Release it before joining the worker even if run_pack gets stuck waiting for EOF.
+        popen, watched = subprocess.Popen, Mock()
+        argv = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+        child = None
+        with ThreadPoolExecutor(max_workers=1) as worker, ExitStack() as held:
+            stdin, keep_alive = os.pipe()
+            held.callback(os.close, stdin)
+            held.callback(os.close, keep_alive)
+
+            def launch(args, *, stdout, **kwargs):
+                nonlocal child
+                if stdout == subprocess.PIPE:
+                    # Supply the pipe ourselves so we can keep its write end open.
+                    read_fd, writer = os.pipe()
+                    reader = os.fdopen(read_fd, "r")
+                    self.addCleanup(reader.close)
+                else:
+                    reader, writer = None, os.dup(stdout.fileno())
+                held.callback(os.close, writer)
+                child = popen(args, stdin=stdin, stdout=writer, **kwargs)
+                self.addCleanup(child.wait, timeout=10)  # also reap on failure once stdin reaches EOF
+                child.stdout = reader
+                return child
+
+            with patch.object(qualify.subprocess, "Popen", launch):
+                result = worker.submit(qualify.run_pack, argv, timeout=0.1, watched=watched)
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    result.result(timeout=10)
+            self.assertEqual((caught.exception.cmd, caught.exception.timeout), (argv, 0.1))
+            watched.exclude_child.assert_called_once_with(child.pid)
+            self.assertIsNotNone(child.returncode)
+
+    def test_run_pack_preserves_text_and_nonzero_exit(self):
+        argv = [sys.executable, "-c", r"import sys; sys.stdout.buffer.write(b'one\r\ntwo\r'); "
+                r"sys.stderr.buffer.write(b'failed\r\n'); sys.exit(7)"]
+        done = qualify.run_pack(argv, timeout=None, watched=Mock())
+        self.assertEqual((done.args, done.returncode, done.stdout, done.stderr), (argv, 7, "one\ntwo\n", "failed\n"))
 
     def test_an_interrupted_trial_and_pack_are_kept_aside_and_run_again(self):
         """Lease 20261101-2302's release interrupted item 6's history trial: its root has no report, and the
