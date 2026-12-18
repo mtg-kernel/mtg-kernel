@@ -94,20 +94,7 @@ fn compress_zstd1_v1(bytes: &[u8]) -> Result<Vec<u8>, String> {
     compressor
         .set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(true))
         .map_err(|e| e.to_string())?;
-    // The compressor allocates for the worst case (the bound for
-    // the unsealed length) and returns the frame in that
-    // allocation. The frame is kept for a long time (the
-    // verified-bytes cache and the parse-ahead store share it), so
-    // it is copied into an allocation of its own size and the
-    // large one is freed. (Shrinking in place is not enough: the
-    // allocator may keep a block that is still at least half
-    // used.)
-    let sealed = compressor.compress(bytes).map_err(|e| e.to_string())?;
-    Ok(if sealed.capacity() > sealed.len() {
-        sealed.as_slice().to_vec()
-    } else {
-        sealed
-    })
+    compressor.compress(bytes).map_err(|e| e.to_string())
 }
 
 /// Runs the `Zstd1` seal checks around `compress`: refuses input that already
@@ -120,8 +107,16 @@ fn seal_zstd1_with_v1(
     if is_sealed_v1(bytes) {
         return Err("a record envelope seals unsealed record bytes only".into());
     }
-    let sealed = compress(bytes)?;
-    if open_v1(&sealed, bytes.len() as u64)?.as_ref() != bytes {
+    let frame = compress(bytes)?;
+    // The cache and parse-ahead store keep the frame. Copy it to an exact
+    // allocation (an in-place shrink may keep the large block) and reuse
+    // the compressor's worst-case allocation only for this verification.
+    let (sealed, scratch) = if frame.capacity() > frame.len() {
+        (frame.as_slice().to_vec(), Some(frame))
+    } else {
+        (frame, None)
+    };
+    if open_with_scratch_v1(&sealed, bytes.len() as u64, scratch)?.as_ref() != bytes {
         return Err("record envelope round trip differs".into());
     }
     Ok(sealed)
@@ -135,6 +130,14 @@ pub(crate) fn is_sealed_v1(bytes: &[u8]) -> bool {
 /// The record bytes of `bytes`: `bytes` themselves when unsealed, else the
 /// content of their single zstd frame, at most `cap` bytes long.
 pub(crate) fn open_v1(bytes: &[u8], cap: u64) -> Result<Cow<'_, [u8]>, String> {
+    open_with_scratch_v1(bytes, cap, None)
+}
+
+fn open_with_scratch_v1(
+    bytes: &[u8],
+    cap: u64,
+    scratch: Option<Vec<u8>>,
+) -> Result<Cow<'_, [u8]>, String> {
     if !is_sealed_v1(bytes) {
         return Ok(Cow::Borrowed(bytes));
     }
@@ -144,7 +147,21 @@ pub(crate) fn open_v1(bytes: &[u8], cap: u64) -> Result<Cow<'_, [u8]>, String> {
     if frame != bytes.len() {
         return Err("a record envelope is exactly one zstd frame".into());
     }
-    let content = zstd::bulk::decompress(bytes, length).map_err(|e| e.to_string())?;
+    let content = match scratch {
+        Some(mut buffer) if buffer.capacity() >= length => {
+            // Match bulk::decompress's bound even for malformed frames.
+            // Passing a Vec directly would expose its entire capacity.
+            let bound = zstd::bulk::Decompressor::upper_bound(bytes)
+                .unwrap_or(length)
+                .min(length);
+            buffer.resize(bound, 0);
+            let written = zstd::bulk::decompress_to_buffer(bytes, buffer.as_mut_slice())
+                .map_err(|e| e.to_string())?;
+            buffer.truncate(written);
+            buffer
+        }
+        _ => zstd::bulk::decompress(bytes, length).map_err(|e| e.to_string())?,
+    };
     if content.len() != length {
         return Err("record envelope content length differs from its frame".into());
     }
@@ -360,6 +377,61 @@ mod tests {
         frame.extend_from_slice(&declared.to_le_bytes());
         frame.extend_from_slice(&[0x01, 0x00, 0x00]);
         frame
+    }
+
+    #[test]
+    fn seal_reuses_the_compressor_allocation_but_keeps_only_the_exact_frame() {
+        for bytes in [Vec::new(), b"{}".to_vec(), record().repeat(4)] {
+            let scratch = compress_zstd1_v1(&bytes).unwrap();
+            let frame = scratch.as_slice().to_vec();
+            assert!(scratch.capacity() > frame.len());
+            let allocation = scratch.as_ptr();
+            let decoded = open_with_scratch_v1(&frame, bytes.len() as u64, Some(scratch)).unwrap();
+            assert_eq!(decoded.as_ptr(), allocation);
+            assert_eq!(decoded.as_ref(), bytes.as_slice());
+
+            let published = RecordEnvelopeV1::Zstd1.seal_owned_v1(bytes).unwrap();
+            assert_eq!(published, frame);
+            assert_eq!(published.capacity(), published.len());
+        }
+    }
+
+    #[test]
+    fn seal_checks_the_complete_record_and_preserves_bounded_open_errors() {
+        let bytes = record();
+        let mut altered = bytes.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        for wrong in [&bytes[..bytes.len() - 1], altered.as_slice()] {
+            let frame = compress_zstd1_v1(wrong).unwrap();
+            assert_eq!(
+                seal_zstd1_with_v1(&bytes, |_| Ok(frame)).unwrap_err(),
+                "record envelope round trip differs"
+            );
+        }
+
+        // A single raw block with one byte of data but a declared size of
+        // zero. A decoder using all the spare capacity can write past zero.
+        let mut zero = ZSTD_MAGIC_V1.to_vec();
+        zero.extend_from_slice(&[0x20, 0, 9, 0, 0, b'x']);
+        assert_eq!(sealed_content_length_v1(&zero, 0).unwrap(), 0);
+        assert_eq!(
+            zstd::zstd_safe::find_frame_compressed_size(&zero),
+            Ok(zero.len())
+        );
+        let mut corrupt = compress_zstd1_v1(&bytes).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut trailing = compress_zstd1_v1(&bytes).unwrap();
+        trailing.push(0);
+        let nested = compress_zstd1_v1(&compress_zstd1_v1(&bytes).unwrap()).unwrap();
+        for frame in [zero, corrupt, trailing, nested] {
+            let expected = open_v1(&frame, bytes.len() as u64).unwrap_err();
+            let mut oversized = Vec::with_capacity(bytes.len() * 2);
+            oversized.extend_from_slice(&frame);
+            assert_eq!(
+                seal_zstd1_with_v1(&bytes, |_| Ok(oversized)).unwrap_err(),
+                expected
+            );
+        }
     }
 
     #[test]
