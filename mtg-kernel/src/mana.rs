@@ -203,6 +203,26 @@ impl ManaSource {
         self.yield_per_tap = 1;
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    fn grants_after_overflow(&self, state: &GameState, land: ObjectId) -> Option<Self> {
+        if self.yield_per_tap <= 1 {
+            return None;
+        }
+        // The first pass assigns a shared color to the printed ability.
+        // Recover a distinct grant of that color, such as Abundant Growth
+        // giving Tolarian Academy a second way to tap for blue.
+        let (_, separate) = crate::standard_legends_v1::mana_grants_v1(state, land);
+        if self.granted_colors == 0 && separate.is_empty() {
+            return None;
+        }
+        let mut grant = self.clone();
+        for color in separate.as_slice() {
+            grant.granted_colors |= 1 << color.pool_index();
+        }
+        grant.retain_granted_choices();
+        (!grant.choices.is_empty()).then_some(grant)
+    }
+
     fn yield_for(&self, _color: ManaColor) -> u8 {
         #[cfg(feature = "eternal-fixtures")]
         if self.granted_colors & (1 << _color.pool_index()) != 0 {
@@ -418,15 +438,24 @@ impl FloatingPool {
         self.available != full
     }
 
-    /// A wider balance can pay generic costs before reaching a full color
-    /// that needs room for a tap trigger. If the normal search fails, try
-    /// the previous per-color limit once, with the same eligible units.
-    fn solve_spell<T>(mut self, solve: impl Fn(&Self) -> Option<T>) -> Option<T> {
-        let first = solve(&self);
-        if first.is_none() && self.cap_per_color() {
-            solve(&self)
-        } else {
-            first
+    /// A narrower balance can free room for a tap trigger or use more of
+    /// a land's printed yield. Keep both existing payment choices ahead of
+    /// a grant recovered after overflow. Prefer the wider balance on ties.
+    fn solve_spell<T>(
+        mut self,
+        solve: impl Fn(&Self) -> Option<TapSolution<T>>,
+    ) -> Option<TapSolution<T>> {
+        let mut fallback = None;
+        loop {
+            if let Some(solution) = solve(&self) {
+                if !solution.retried_grant {
+                    return Some(solution);
+                }
+                fallback.get_or_insert(solution);
+            }
+            if !self.cap_per_color() {
+                return fallback;
+            }
         }
     }
 
@@ -729,7 +758,7 @@ pub fn can_pay_spell(
         false,
     );
     pool.solve_spell(|balance| {
-        solve_in_state(
+        solve_unaliased(
             cost.pips,
             cost.generic_for_x(x_value),
             balance,
@@ -738,6 +767,7 @@ pub fn can_pay_spell(
             player,
         )
     })
+    .map(|solution| solution.plan)
 }
 
 /// Owned-pip counterpart to `can_pay` for serialized resolution-time costs.
@@ -1315,13 +1345,23 @@ fn solve_spell_sources(
         }
         Some((plan, convoked))
     };
-    floating.solve_spell(|balance| {
-        // Restart from all sources, including any that overflowed solely
-        // because the first payment left a different color unspent.
-        solve_with_tap_bonuses(state, player, sources, choices, |sources| {
-            solve(sources, balance)
+    floating
+        .solve_spell(|balance| {
+            // Restart from all sources, including any that overflowed solely
+            // because the first payment left a different color unspent.
+            solve_with_tap_bonuses(state, player, sources, choices, |sources| {
+                solve(sources, balance)
+            })
         })
-    })
+        .map(|solution| (solution.plan, solution.extra))
+}
+
+/// Search priority is local to the quote. A grant already selected on the
+/// first pass has the same priority as any other successful payment.
+struct TapSolution<T> {
+    plan: PaymentPlan,
+    extra: T,
+    retried_grant: bool,
 }
 
 /// All state-backed payment routes must account for triggered mana before
@@ -1332,15 +1372,20 @@ fn solve_with_tap_bonuses<T>(
     sources: &[ManaSource],
     _choices: Option<&SpellSourceChoicesV1>,
     solve: impl Fn(&[ManaSource]) -> Option<(PaymentPlan, T)>,
-) -> Option<(PaymentPlan, T)> {
+) -> Option<TapSolution<T>> {
     #[cfg(not(feature = "eternal-fixtures"))]
     {
-        solve(sources)
+        solve(sources).map(|(plan, extra)| TapSolution {
+            plan,
+            extra,
+            retried_grant: false,
+        })
     }
     #[cfg(feature = "eternal-fixtures")]
     {
         let mut sources = std::borrow::Cow::Borrowed(sources);
-        let mut deferred_grants = Vec::<(usize, Vec<ManaColor>)>::new();
+        let mut deferred_grants = Vec::<(usize, ManaSource)>::new();
+        let mut retried_grant = false;
         loop {
             let Some((mut plan, payment)) = solve(&sources) else {
                 // Preserve every payment found by skipping an overflowing
@@ -1349,9 +1394,10 @@ fn solve_with_tap_bonuses<T>(
                 if deferred_grants.is_empty() {
                     return None;
                 }
-                for (index, choices) in deferred_grants.drain(..) {
-                    sources.to_mut()[index].choices = choices;
+                for (index, grant) in deferred_grants.drain(..) {
+                    sources.to_mut()[index] = grant;
                 }
+                retried_grant = true;
                 continue;
             };
             // The solver has restored physical ids and removed Convoke taps.
@@ -1379,23 +1425,22 @@ fn solve_with_tap_bonuses<T>(
             let Some(full) = overflowing_tap(_state, _player, &mut plan, max_yield, |id, color| {
                 source_for(id).map_or(1, |(_, source)| source.yield_for(color))
             }) else {
-                return Some((plan, payment));
+                return Some(TapSolution {
+                    plan,
+                    extra: payment,
+                    retried_grant,
+                });
             };
             // Each mana source can be removed at most twice. A grant-only
             // retry has yield one and cannot be deferred again.
             let (index, _) = source_for(full)?;
             let source = &mut sources.to_mut()[index];
-            if source.yield_per_tap > 1
-                && source.granted_colors != 0
-                && !plan.granted_taps.contains(&full)
-            {
-                source.retain_granted_choices();
-                if !source.choices.is_empty() {
-                    deferred_grants.push((index, std::mem::take(&mut source.choices)));
+            if !plan.granted_taps.contains(&full) {
+                if let Some(grant) = source.grants_after_overflow(_state, full) {
+                    deferred_grants.push((index, grant));
                 }
-            } else {
-                source.choices.clear();
             }
+            source.choices.clear();
         }
     }
 }
@@ -1967,11 +2012,23 @@ fn solve_in_state(
     state: &GameState,
     player: PlayerId,
 ) -> Option<PaymentPlan> {
+    solve_unaliased(pips, generic, pool, sources, state, player).map(|solution| solution.plan)
+}
+
+fn solve_unaliased(
+    pips: &[Pip],
+    generic: u32,
+    pool: &FloatingPool,
+    sources: &[ManaSource],
+    state: &GameState,
+    player: PlayerId,
+) -> Option<TapSolution<()>> {
     let policy = PipManaPolicyV72::for_state(state);
-    let (plan, ()) = solve_with_tap_bonuses(state, player, sources, None, |candidates| {
+    let solution = solve_with_tap_bonuses(state, player, sources, None, |candidates| {
         solve_with_policy(pips, generic, pool, candidates, policy).map(|plan| (plan, ()))
     })?;
-    life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
+    life_payment_affordable(solution.plan.life_paid, state.players[player.index()].life)
+        .then_some(solution)
 }
 
 /// `solve` with the spending permission `policy` grants the pips.

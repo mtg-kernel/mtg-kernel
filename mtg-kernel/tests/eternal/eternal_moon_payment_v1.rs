@@ -2291,6 +2291,36 @@ fn academy_retries_its_forest_tap_only_when_its_own_sprawls_overflow() {
 }
 
 #[test]
+fn abundant_growth_can_supply_the_same_blue_pip_as_an_overflowing_academy() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
+        let ponder = put(&mut state, actor, "Ponder", Zone::Hand);
+        // Yavimaya grants green only. A plain blue tap needs its own grant.
+        reject_tap(&state, Action::CastSpell(ponder));
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Abundant Growth",
+            &[G],
+            0,
+            &[Target::Object(academy)],
+        );
+        let mut game = reload_mana_game(&state);
+        let cost = &CARD_DEFS[game.objects.get(ponder).card_def as usize].cost;
+        let plan = mana::can_pay_spell(cost, 0, actor, &game, false).unwrap();
+        assert_eq!(plan.taps, [(academy, U)]);
+        assert_eq!(plan.granted_taps, [academy]);
+        assert_eq!(plan.surplus, [0; 6]);
+        cast(&mut game, ponder, &[]);
+        assert!(matches!(next(&mut game), Decision::CastSpellOrPass { .. }));
+        assert_eq!(game.stack.last().unwrap().source, ponder);
+        assert!(game.objects.get(academy).tapped);
+        assert_eq!(game.players[actor.index()].mana_pool, [0, 2, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
 fn academy_grant_keeps_other_payments_first_and_still_checks_trigger_room() {
     use ManaColor::U;
     for actor in [P0, P1] {
@@ -2314,6 +2344,64 @@ fn academy_grant_keeps_other_payments_first_and_still_checks_trigger_room() {
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         assert!(state.objects.get(academy).tapped);
         assert_eq!(mana(&state, actor, U), 255);
+    }
+}
+
+#[test]
+fn academy_keeps_both_spell_balances_ahead_of_the_granted_tap() {
+    use ManaColor::{G, R, U};
+    // Walking Ballista at X = 128 under Sphere of Resistance costs 257.
+    // Arena leaves 254 ordinary and two tagged red. Academy must pay one
+    // with the full balance or two with the capped balance.
+    let cost = mana::Cost {
+        pips: &[],
+        generic: 1,
+        x_count: 2,
+    };
+    for actor in [P0, P1] {
+        for (sprawls, tap, red_left, blue_left) in [(1, U, 0, 255), (2, U, 1, 255), (3, G, 0, 3)] {
+            let (mut state, academy, _) = academy_with_blue_sprawls(actor, sprawls);
+            let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+            state.players[actor.index()].mana_pool[R.pool_index()] = 255;
+            act(&mut state, Action::ActivateAbility(arena, 0));
+            check_arena_mana(&state, actor, arena, R, 2);
+            assert_eq!(mana(&state, actor, R), 254);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Sphere of Resistance",
+                Zone::Battlefield,
+            );
+            let ballista = put(&mut state, actor, "Walking Ballista", Zone::Hand);
+            let plan = mana::can_pay_spell(&cost, 128, actor, &state, true).unwrap();
+            assert_eq!(plan.taps, [(academy, tap)]);
+            assert_eq!(plan.granted_taps.contains(&academy), tap == G);
+            assert_eq!(plan.restricted_pool_used, [0, 1]);
+            assert_eq!(plan.pool_used[R.pool_index()], 254 - red_left);
+            assert_eq!(
+                mana::can_pay_combined_spell(&[&cost], 128, actor, &state, true),
+                Some(plan)
+            );
+
+            cast(&mut state, ballista, &[]);
+            assert!(matches!(
+                next(&mut state),
+                Decision::ChooseEffectOption { option_count, .. } if option_count > 128
+            ));
+            let mut loaded = reload_mana_game(&state);
+            act(&mut loaded, Action::ChooseEffectOption(128));
+            assert!(matches!(
+                next(&mut loaded),
+                Decision::CastSpellOrPass { .. }
+            ));
+            let item = loaded.stack.last().unwrap();
+            assert_eq!(item.source, ballista);
+            assert_eq!(item.v4.x_value, 128);
+            assert!(loaded.objects.get(academy).tapped);
+            let paid = &loaded.players[actor.index()];
+            assert!(paid.restricted_mana_pool.0.is_empty());
+            assert_eq!(paid.mana_pool, [0, blue_left, 0, red_left, 0, 0]);
+        }
     }
 }
 
