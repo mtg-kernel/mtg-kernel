@@ -8836,6 +8836,432 @@ fn ceased_prepare_cast_v1(
         }))
 }
 
+/// One targeting action of a stack item: where its records start, and the
+/// incarnations they name.
+struct TargetingActionV1 {
+    at: usize,
+    names: Vec<(ObjectId, u32)>,
+}
+
+impl TargetingActionV1 {
+    /// The history position after its records.
+    fn end(&self) -> usize {
+        self.at + self.names.len()
+    }
+}
+
+/// The targeting actions recorded for the stack item `id`, oldest first.
+/// Choosing an item's targets is one action, and so is each later change. An
+/// action records every target on the battlefield or the stack once, in a row
+/// (`log_final_targeting_events`).
+fn targeting_actions_v1(state: &GameState, id: StackItemId) -> Vec<TargetingActionV1> {
+    let mut actions: Vec<TargetingActionV1> = Vec::new();
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+    {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *targeting_stack_item != id {
+            continue;
+        }
+        let name = (*target, *target_zone_change_count);
+        match actions.last_mut() {
+            Some(action) if action.end() == at && !action.names.contains(&name) => {
+                action.names.push(name);
+            }
+            _ => actions.push(TargetingActionV1 {
+                at,
+                names: vec![name],
+            }),
+        }
+    }
+    actions
+}
+
+/// The incarnations that the last targeting action of `item` names: its
+/// present targets on the battlefield or the stack.
+fn recorded_targets_v1(item: &StackItem) -> Vec<(ObjectId, u32)> {
+    let mut names = Vec::new();
+    for contract in &item.v4.target_contracts {
+        if let StackTargetContractV4::Object {
+            object,
+            zone: Zone::Battlefield | Zone::Stack,
+            zone_change_count,
+            ..
+        } = *contract
+        {
+            if !names.contains(&(object, zone_change_count)) {
+                names.push((object, zone_change_count));
+            }
+        }
+    }
+    names
+}
+
+/// A spell as the history names it: its object, its stack item, and where the
+/// receipt of its cast or its creation as a copy is on record.
+struct RecordedSpellV1 {
+    source: ObjectId,
+    id: StackItemId,
+    made_at: usize,
+    is_copy: bool,
+}
+
+/// Whether the first targets of `spell` are on record where play writes them.
+/// A cast does it right before its receipt, with at most the crime they commit
+/// in between. A copy gets its targets after its creation.
+fn first_targets_in_place_v1(
+    state: &GameState,
+    spell: &RecordedSpellV1,
+    actions: &[TargetingActionV1],
+) -> bool {
+    let Some(first) = actions.first() else {
+        return false;
+    };
+    if spell.is_copy {
+        return spell.made_at < first.at;
+    }
+    let crime = matches!(
+        state.engine.event_history.get(first.end()),
+        Some(CommittedEvent::CrimeCommitted { targeting_stack_item, .. })
+            if *targeting_stack_item == spell.id
+    );
+    first.end() + usize::from(crime) == spell.made_at
+}
+
+/// How many spells and abilities targeted `spell` on the stack before `until`.
+/// An effect that changes the targets of a spell (Misdirection, Commandeer)
+/// targets that spell.
+fn times_targeted_v1(state: &GameState, spell: &RecordedSpellV1, until: usize) -> usize {
+    let mut items = Vec::new();
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+    {
+        if let CommittedEvent::Targeted {
+            target,
+            targeting_stack_item,
+            ..
+        } = event
+        {
+            if *target == spell.source
+                && spell.made_at < at
+                && at < until
+                && !items.contains(targeting_stack_item)
+            {
+                items.push(*targeting_stack_item);
+            }
+        }
+    }
+    items.len()
+}
+
+/// A Prepare copy that left the stack, as a target of one spell or ability
+/// and of the spells it is a copy of, which have as many targets.
+#[derive(Clone, Copy)]
+struct CeasedPrepareV1 {
+    /// The incarnation that targeting records name.
+    incarnation: (ObjectId, u32),
+    /// Where the history has its cast and its departure.
+    cast_at: usize,
+    departed_at: usize,
+    /// The number of targets.
+    slots: usize,
+    /// Whether one of them can be a player, whom no record names.
+    takes_player: bool,
+    /// Whether the one target can be an ability instead (Spider-Sense), which
+    /// no record names either.
+    takes_ability: bool,
+}
+
+impl CeasedPrepareV1 {
+    fn named_by(self, action: &TargetingActionV1) -> bool {
+        action.names.contains(&self.incarnation)
+    }
+
+    /// Whether `action` names the Prepare copy after it left the stack.
+    fn named_late_by(self, action: &TargetingActionV1) -> bool {
+        self.named_by(action) && action.at > self.departed_at
+    }
+}
+
+/// Whether play can leave `actions` as the whole targeting record of `spell`,
+/// or of an ability.
+///
+/// - A spell has its first targets on record in their place
+///   ([`first_targets_in_place_v1`]). When an ability was put on the stack is
+///   not looked up.
+/// - Only a change of targets is recorded, so no action repeats the one before
+///   it. What changes the targets of a spell has targeted it before, and events
+///   come between two changes. Nothing changes the targets of an ability.
+/// - A spell whose one target was an ability has no record of it. Its first
+///   action can then be a change, and an action that repeats the one before it
+///   takes two.
+/// - The Prepare copy can be chosen only while it is on the stack. Later it can
+///   only stay a target where no other one is legal. So an action that names it
+///   after its departure follows one that names it too, and has another target
+///   that changed. A player can be that target, and no record names a player.
+///
+/// The modes of the spell are not compared with the names of its actions.
+fn targeting_fits_play_v1(
+    state: &GameState,
+    spell: Option<&RecordedSpellV1>,
+    actions: &[TargetingActionV1],
+    prepared: CeasedPrepareV1,
+) -> bool {
+    let Some(first) = actions.first() else {
+        return false;
+    };
+    let caused = |action: &TargetingActionV1, changes: usize| {
+        spell.is_some_and(|spell| times_targeted_v1(state, spell, action.at) >= changes)
+    };
+    let in_place = spell.is_none_or(|spell| first_targets_in_place_v1(state, spell, actions));
+    let mut changes = usize::from(!in_place);
+    let possible = actions.iter().all(|action| {
+        action.names.len() <= prepared.slots
+            && (action.at > prepared.cast_at || !prepared.named_by(action))
+    });
+    possible
+        && (in_place || (prepared.takes_ability && caused(first, changes)))
+        && actions.windows(2).all(|pair| {
+            let (before, action) = (&pair[0], &pair[1]);
+            let one_target = action.names.len() == 1 && !prepared.takes_player;
+            let shows_every_target = one_target || action.names.len() == prepared.slots;
+            let repeats = shows_every_target && action.names == before.names;
+            changes += 1 + usize::from(repeats);
+            let changed = before.end() < action.at
+                && (!repeats || prepared.takes_ability)
+                && caused(action, changes);
+            let stayed = prepared.named_by(before) && !one_target;
+            changed && (stayed || !prepared.named_late_by(action))
+        })
+}
+
+/// Whether a copy of `origin`'s spell made at `made_at`, after `prepared`
+/// left the stack, can have it as a target. The copied spell had that target
+/// when the copy was made, because it chose the Prepare copy on the stack or
+/// because it is such a copy itself. A spell or copy with no record of its own
+/// proves nothing.
+///
+/// A trigger that stored a spell at its cast (Chandra, Hope's Beacon) copies
+/// the targets that the spell had then, even if they changed since (#1331).
+fn inherits_ceased_prepare_target_v1(
+    state: &GameState,
+    mut origin: SpellCopyOriginV4,
+    mut made_at: usize,
+    prepared: CeasedPrepareV1,
+) -> Result<bool, String> {
+    loop {
+        let parent = if origin.parent_was_copy {
+            spell_copy_creation_v1(state, origin.parent)?
+                .map(|(at, id, parent_origin)| (at, id, Some(parent_origin)))
+        } else {
+            spell_copy_parent_cast_v1(state, origin)?
+                .map(|(at, receipt)| (at, receipt.stack_item_id, None))
+        };
+        let Some((parent_at, id, parent_origin)) = parent else {
+            return Ok(false);
+        };
+        let spell = RecordedSpellV1 {
+            source: origin.parent,
+            id,
+            made_at: parent_at,
+            is_copy: parent_origin.is_some(),
+        };
+        let actions = targeting_actions_v1(state, id);
+        if parent_at >= made_at || !targeting_fits_play_v1(state, Some(&spell), &actions, prepared)
+        {
+            return Ok(false);
+        }
+        let first = &actions[0];
+        let last = actions.iter().rfind(|action| action.at < made_at);
+        let named_at_cast = first.at < parent_at && prepared.named_by(first);
+        if !named_at_cast && !last.is_some_and(|action| prepared.named_by(action)) {
+            return Ok(false);
+        }
+        if !prepared.named_late_by(first) {
+            return Ok(true);
+        }
+        // This copy was made after the departure too, so it has the target
+        // the same way.
+        let Some(parent_origin) = parent_origin.filter(|_| parent_at > prepared.departed_at) else {
+            return Ok(false);
+        };
+        (origin, made_at) = (parent_origin, parent_at);
+    }
+}
+
+/// Holds the targeting records of `item`, which has `prepared` as a target,
+/// to what play can record.
+///
+/// - The records fit play ([`targeting_fits_play_v1`]), and the last action
+///   names the targets that the item has.
+/// - The first action can name the Prepare copy after its departure only for a
+///   spell copy that has the target from the spell it copies
+///   ([`inherits_ceased_prepare_target_v1`]).
+/// - A spell copy has no action until its targets are final. In a restored
+///   game, only Storm copies still to be offered new targets have none.
+fn check_ceased_prepare_targeting_v1(
+    state: &GameState,
+    item: &StackItem,
+    prepared: CeasedPrepareV1,
+) -> Result<(), String> {
+    let id = item.v4.stack_item_id;
+    let is_spell = item.kind == StackItemKind::Spell;
+    let is_copy = is_spell && item.is_copy;
+    let mut inherited = false;
+    let made_at = if is_copy {
+        let created = spell_copy_creation_v1(state, item.source)?.filter(|made| made.1 == id);
+        if let Some((at, _, origin)) = created {
+            inherited = at > prepared.departed_at
+                && inherits_ceased_prepare_target_v1(state, origin, at, prepared)?;
+        }
+        created.map(|(at, _, _)| at)
+    } else {
+        // The receipt of a cast is right before its marker.
+        current_spell_cast_marker(state, item.source).and_then(|at| at.checked_sub(1))
+    };
+    let waits = state
+        .engine
+        .pending_effect
+        .as_ref()
+        .and_then(storm_retarget_step_v1)
+        .is_some_and(|(copy, rest)| copy == id || rest.contains(&id));
+    let actions = targeting_actions_v1(state, id);
+    let Some(last) = actions.last().filter(|action| prepared.named_by(action)) else {
+        let unfinished =
+            actions.is_empty() && inherited && (waits || !state.restored_cast_receipts_v1.0);
+        return if unfinished {
+            Ok(())
+        } else {
+            Err("ceased Prepare target lacks its targeting record".into())
+        };
+    };
+
+    let spell = made_at.filter(|_| is_spell).map(|made_at| RecordedSpellV1 {
+        source: item.source,
+        id,
+        made_at,
+        is_copy,
+    });
+    let chosen = inherited || !prepared.named_late_by(&actions[0]);
+    if waits
+        || !chosen
+        || (is_spell && spell.is_none())
+        || last.names != recorded_targets_v1(item)
+        || !targeting_fits_play_v1(state, spell.as_ref(), &actions, prepared)
+    {
+        return Err("ceased Prepare target was not chosen during its stack lifetime".into());
+    }
+    Ok(())
+}
+
+/// A ceased Prepare copy keeps its final Stack marker and generation without
+/// a row, so a spell or ability that targeted it holds a stale target. This
+/// needs the copy's unique recorded departure after its own cast and, when
+/// the targeting spell's announcement is on record, after that announcement.
+/// Where spell targets are recorded, the item's own records must also show
+/// how it got the target ([`check_ceased_prepare_targeting_v1`]).
+fn ceased_prepare_stack_target_v1(
+    state: &GameState,
+    item: &StackItem,
+    object: ObjectId,
+    live: &crate::state::GameObject,
+    require_targeting_events: bool,
+) -> Result<bool, String> {
+    if live.zone != Zone::Stack
+        || state
+            .stack
+            .iter()
+            .any(|row| row.kind == StackItemKind::Spell && row.source == object)
+        || !ceased_prepare_cast_v1(state, object, live)?
+    {
+        return Ok(false);
+    }
+    let receipt = detached_cast_publication_v1(state, object)?;
+    let mut departures = prepare_departures_v1(state, receipt.stack_item_id);
+    let (Some(departed_at), None) = (departures.next(), departures.next()) else {
+        return Ok(false);
+    };
+    let announced_later = item.kind == StackItemKind::Spell
+        && !item.is_copy
+        && current_spell_cast_marker(state, item.source).is_some_and(|at| at >= departed_at);
+    if departed_at as u64 <= receipt.spell_cast_history_index || announced_later {
+        return Ok(false);
+    }
+    if require_targeting_events && cfg!(feature = "standard-magezero-fixtures") {
+        let slots = item.targets.len();
+        let takes = |contract: StackTargetContractV4| {
+            item.v4.target_spec.is_some_and(|spec| {
+                (0..slots).any(|slot| {
+                    let target = contract.target();
+                    stack_target_contract_is_structurally_valid(state, spec, slot, target, contract)
+                })
+            })
+        };
+        let prepared = CeasedPrepareV1 {
+            incarnation: (object, live.zone_change_count),
+            cast_at: receipt.spell_cast_history_index as usize,
+            departed_at,
+            slots,
+            takes_player: takes(StackTargetContractV4::Player(item.controller)),
+            // The copy's own item stands for an ability here. It left the
+            // stack, so only the filter decides.
+            takes_ability: takes(StackTargetContractV4::StackItem {
+                stack_item_id: receipt.stack_item_id,
+                source: object,
+                card_def: live.card_def,
+                owner: live.owner,
+                controller: live.controller,
+                source_zone: live.zone,
+                source_zone_change_count: live.zone_change_count,
+                kind: StackItemKind::TriggeredAbility,
+            }),
+        };
+        check_ceased_prepare_targeting_v1(state, item, prepared)?;
+    }
+    Ok(true)
+}
+
+/// Holds every stack item of a restored game that targets the ceased Prepare
+/// copy `object` to its records, before live play trusts them.
+fn validate_ceased_prepare_targets_v1(
+    state: &GameState,
+    object: ObjectId,
+    live: &crate::state::GameObject,
+) -> Result<(), (ObjectId, String)> {
+    for item in &state.stack {
+        let targets_it = item.v4.target_contracts.iter().any(|contract| {
+            matches!(contract, StackTargetContractV4::Object {
+                object: target,
+                zone: Zone::Stack,
+                zone_change_count,
+                ..
+            } if *target == object && *zone_change_count == live.zone_change_count)
+        });
+        if targets_it
+            && !ceased_prepare_stack_target_v1(state, item, object, live, true)
+                .map_err(|error| (item.source, error))?
+        {
+            return Err((
+                item.source,
+                "physical stack target lost same-incarnation membership".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The native offers recorded for the stack incarnation `stack_item_id`,
 /// with the row each kept.
 fn native_optional_cost_offers_v1(
@@ -9203,6 +9629,7 @@ fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, S
         }
 
         if ceased_prepare_cast_v1(state, object, source).map_err(|error| (object, error))? {
+            validate_ceased_prepare_targets_v1(state, object, source)?;
             continue;
         }
         if let Some(origin) = source.spell_copy_origin {
@@ -30278,6 +30705,15 @@ fn validated_stack_item_target_metadata(
                 // the stack without a zone transition is malformed.
                 if live.zone_change_count == zone_change_count {
                     let Some(origin) = spell_copy_origin else {
+                        if ceased_prepare_stack_target_v1(
+                            state,
+                            item,
+                            object,
+                            live,
+                            require_targeting_events,
+                        )? {
+                            continue;
+                        }
                         return Err(
                             "physical stack target lost same-incarnation membership".to_string()
                         );
@@ -45306,6 +45742,8 @@ fn finish_crew(state: &mut GameState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "eternal-fixtures")]
+    mod ceased_prepared_recall_tests;
     mod manual_payment_v1_tests;
 
     #[test]
