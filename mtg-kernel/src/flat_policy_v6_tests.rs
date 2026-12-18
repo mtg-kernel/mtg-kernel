@@ -97,6 +97,62 @@ fn v8_tensors_v1(
     Ok((tensor, pairs))
 }
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn assert_staged_escape_refusal(game: &FastActorSessionV1) {
+    use crate::rl_session::{FlatActionDecisionSliceErrorV1, V4SearchStateErrorV1};
+    let mut buffers = OwnedV1::default();
+    let d = decision_v1(game);
+    let error = game
+        .encode_current_flat_scoring_decision_owned_v9(
+            d,
+            &mut FlatDecisionEncoderV4::default(),
+            &mut buffers.buffers(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FlatDecisionErrorV2::Action(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape)
+    );
+    assert_eq!(
+        crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(&error),
+        "Action(UnsupportedStagedEscape)"
+    );
+    assert!(!crate::encoder_refusal_kind_v1::is_retry_eligible_encoder_refusal_v1(&error));
+    assert!(
+        buffers.objects.is_empty()
+            && buffers.relations.is_empty()
+            && buffers.object_subtypes.is_empty()
+            && buffers.ability_uses.is_empty()
+            && buffers.goads.is_empty()
+            && buffers.completed_dungeons.is_empty()
+            && buffers.effect_subtype_changes.is_empty()
+            && buffers.context_path_elements.is_empty()
+            && buffers.actions.is_empty()
+            && buffers.action_refs.is_empty()
+    );
+    assert!(matches!(
+        game.actor_graph_v1(d),
+        Err(crate::actor_graph_v1::GraphErrorV1::UnsupportedStagedEscape)
+    ));
+    use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1;
+    assert!(matches!(
+        game.kernel_search_v4_root_clone_v3(d),
+        Err(KernelNativeSearchErrorV1::UnsupportedStagedEscape)
+    ));
+    assert_eq!(
+        game.kernel_search_visible_key_v4(0),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    );
+    assert!(matches!(
+        game.kernel_search_action_token_v4(d),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    ));
+    assert!(matches!(
+        game.kernel_search_redeterminized_clone_v4(42),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    ));
+}
+
 /// The FlatV9 decision, tensors and pairing of the session's decision.
 pub(crate) fn v9_tensors_v1(
     session: &FastActorSessionV1,

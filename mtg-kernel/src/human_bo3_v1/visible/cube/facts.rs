@@ -199,6 +199,9 @@ fn component(cost: Cost, def: &CardDef) -> Option<String> {
         Cost::PayEnergyV1(n) => format!("pay {n} energy"),
         Cost::DiscardCards(n) => format!("discard {n}"),
         Cost::ExileCardFromHandWithColorV1(c) => format!("exile a {} card from hand", color(c)),
+        Cost::ExileOtherGraveyardCardsWithCardTypesV1(n) => {
+            format!("exile other graveyard cards covering at least {n} card types")
+        }
         Cost::ExileOtherCardsFromOwnGraveyard(n) => {
             format!("exile {n} other cards from your graveyard")
         }
@@ -251,18 +254,18 @@ fn component(cost: Cost, def: &CardDef) -> Option<String> {
     })
 }
 
+fn components(cost: &[Cost], def: &CardDef) -> Option<String> {
+    let parts = cost
+        .iter()
+        .map(|c| component(*c, def))
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join(", "))
+}
+
 pub(super) fn cast_cost(def: &CardDef, mode: CastMode) -> Option<String> {
     match mode {
         CastMode::Normal => Some(format!("base {}", mana(def.cost))),
-        CastMode::Alternative => Some(
-            def.alt_cost
-                .as_ref()?
-                .components
-                .iter()
-                .map(|c| component(*c, def))
-                .collect::<Option<Vec<_>>>()?
-                .join(", "),
-        ),
+        CastMode::Alternative => components(def.alt_cost.as_ref()?.components, def),
     }
 }
 
@@ -282,6 +285,53 @@ fn options(state: &GameState, action: &A, handles: &Handles) -> Option<Vec<Strin
         || (source.zone == Zone::Hand && source.owner != *actor)
     {
         return None;
+    }
+    // The first route can be a legacy fixed cost or printed flashback.
+    // Read the bound menu here, independently of its provisional payment.
+    if let Some(choice) = state
+        .engine
+        .pending_cast
+        .as_ref()
+        .and_then(|p| p.sphinx_lore_v1)
+        .filter(|c| c.selected.is_none())
+    {
+        use engine::sphinx_lore_cast_v1::{options_record, RouteV1 as R};
+        let menu = options_record(state, choice.options_history_index).ok()?;
+        if menu.routes.len() != usize::from(*option_count)
+            || PlayerSeatV1::from(menu.controller) != *actor
+            || crate::rl::card_ref(state, menu.spell).ok()? != *source
+        {
+            return None;
+        }
+        let def = card_def::CARD_DEFS.get(usize::from(menu.card_def))?;
+        let printed = |cost: &[Cost]| components(cost, def);
+        let base = if crate::eternal_lurrus_v1::granted_escape_cost_form1(def).is_some() {
+            "the chosen spell's mana cost".into()
+        } else {
+            format!("base {}", mana(def.cost))
+        };
+        return menu
+            .routes
+            .iter()
+            .map(|r| {
+                Some(match r {
+                    R::PrintedFlashback => format!(
+                        "Printed flashback ({})",
+                        printed(def.flashback.as_ref()?.cost)?
+                    ),
+                    R::Escape => {
+                        format!("Printed escape ({})", printed(def.escape.as_ref()?.cost)?)
+                    }
+                    R::Breach => {
+                        format!("Underworld Breach escape ({base}, exile 3 other graveyard cards)")
+                    }
+                    R::Normal => format!("Cast with graveyard permission ({base})"),
+                    R::Retrace => format!("Retrace ({base}, discard a land)"),
+                    R::Snapcaster => format!("Granted flashback (base {})", mana(def.cost)),
+                    R::Granted { .. } | R::BeamMeUp => return None,
+                })
+            })
+            .collect();
     }
     if let Some((
         issuer,

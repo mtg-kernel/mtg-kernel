@@ -18,6 +18,18 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 55 makes Tsabo's Web check a land's current nonmana abilities at
+/// untap, including the copy ability kept by Thespian's Stage and the
+/// Construct ability granted by Urza's Saga. Arena of Glory's exert
+/// ability produces mana and does not keep it tapped under the Web (#1338).
+///
+/// 54 shows pending escape routes, card types and separate payments
+/// so Cube games can continue through these choices (#1335).
+///
+/// 53 lets a spell or ability that targeted a prepared copy resolve with an
+/// illegal target after that copy has left the stack, instead of halting
+/// (#1229).
+///
 /// 52 applies land mana replacements and triggered mana to Arena of
 /// Glory's exert ability. Name restrictions that exempt mana abilities
 /// allow exert and both Spirit Guides (#1324).
@@ -176,7 +188,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 52;
+pub const ENGINE_RULES_VERSION_V1: u32 = 55;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
