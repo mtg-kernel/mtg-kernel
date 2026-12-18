@@ -2301,6 +2301,259 @@ fn equipped_stage_keeps_longbow_separate_from_its_copy_and_saga_abilities() {
     }
 }
 
+const RAIN_WITH_GRANT: u8 = 250;
+
+fn rain_slots(state: &mut GameState, host: ObjectId, expected: &[u8]) {
+    use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1, PlayerSeatV1};
+    use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
+
+    let decision = next(state);
+    let Decision::CastSpellOrPass {
+        player,
+        activatable_abilities,
+        ..
+    } = &decision
+    else {
+        panic!("expected priority, got {decision:?}");
+    };
+    assert_eq!(*player, state.objects.get(host).controller);
+    let mut slots: Vec<_> = activatable_abilities
+        .iter()
+        .filter_map(|&(id, slot)| (id == host).then_some(slot))
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, expected);
+
+    let rows = legal_action_candidates_v1(&SurfaceDecision::Decision(decision), state).unwrap();
+    let mut encoded = Vec::new();
+    for row in rows {
+        if let ActionSemanticV1::ActivateAbility {
+            actor,
+            source,
+            ability_index,
+            ..
+        } = row.record.semantic
+        {
+            if source.arena_id == host.0 {
+                assert_eq!(actor, PlayerSeatV1::from(state.priority_player));
+                assert_eq!(
+                    row.surface_action,
+                    SurfaceAction::Action(Action::ActivateAbility(host, ability_index))
+                );
+                encoded.push(ability_index);
+            }
+        }
+    }
+    encoded.sort_unstable();
+    assert_eq!(encoded, expected);
+}
+
+fn stage_for_rain(actor: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let mut state = game(actor);
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    let target = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+    pool(&mut state, actor, &[], 2);
+    copy_land_with_stage(&mut state, stage, 0, target);
+    settled(&mut state);
+    assert_eq!(
+        state.objects.get(stage).card_def,
+        state.objects.get(target).card_def
+    );
+    next_own_upkeep(&mut state, actor);
+    pass_until(&mut state, |s| s.step == Step::Main1);
+    (state, stage)
+}
+
+fn cast_rain(state: &mut GameState, actor: PlayerId) {
+    cast_from_pool(state, actor, "Rain of Filth", &[ManaColor::B], 0, &[]);
+    assert_eq!(mana(state, actor, ManaColor::B), 0);
+}
+
+#[test]
+fn rain_sacrifices_a_tapped_arbor_without_losing_its_longbow_shot() {
+    for actor in [P0, P1] {
+        for copied in [false, true] {
+            let (mut state, host) = if copied {
+                stage_for_rain(actor, "Dryad Arbor")
+            } else {
+                let mut state = game(actor);
+                let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+                (state, arbor)
+            };
+            let bow = equip_longbow(&mut state, actor, host);
+            cast_rain(&mut state, actor);
+            pool(&mut state, actor, &[], 2);
+            let shot = u8::from(copied);
+            let slots: &[u8] = if copied {
+                &[0, 1, RAIN_WITH_GRANT]
+            } else {
+                &[0, RAIN_WITH_GRANT]
+            };
+            rain_slots(&mut state, host, slots);
+            let mut loaded = reload_mana_game(&state);
+            rain_slots(&mut loaded, host, slots);
+            act(&mut loaded, Action::ActivateAbility(host, shot));
+            let mut forged = reload_mana_game(&loaded);
+            forged
+                .engine
+                .pending_activation
+                .as_mut()
+                .unwrap()
+                .ability_index = RAIN_WITH_GRANT;
+            assert!(matches!(
+                engine::advance_until_decision(&mut forged),
+                Decision::Halted { source, .. } if source == host
+            ));
+            assert_eq!(forged.objects.get(host).zone, Zone::Battlefield);
+            assert_eq!(mana(&forged, actor, ManaColor::B), 0);
+
+            act(
+                &mut loaded,
+                Action::ChooseTarget(Target::Player(actor.opponent())),
+            );
+            rain_slots(&mut loaded, host, &[RAIN_WITH_GRANT]);
+            assert!(loaded.objects.get(host).tapped);
+            assert_eq!(loaded.stack.len(), 1);
+            assert_eq!(loaded.stack[0].v4.granted_by.unwrap().source, bow);
+            assert_eq!(loaded.stack[0].v4.activated_ability_index, Some(shot));
+            reject_tap(&loaded, Action::ActivateAbility(host, shot));
+            let mut resumed = reload_mana_game(&loaded);
+            for branch in [&mut loaded, &mut resumed] {
+                act(branch, Action::ActivateAbility(host, RAIN_WITH_GRANT));
+                assert_eq!(branch.priority_player, actor);
+                assert_eq!(branch.objects.get(host).zone, Zone::Graveyard);
+                let original = if copied {
+                    "Thespian's Stage"
+                } else {
+                    "Dryad Arbor"
+                };
+                assert_eq!(
+                    branch.objects.get(host).card_def,
+                    card_id_by_name(original).unwrap()
+                );
+                assert_eq!(mana(branch, actor, ManaColor::B), 1);
+                assert_eq!(mana(branch, actor, ManaColor::C), 2);
+                assert_eq!(branch.stack.len(), 1);
+                assert_eq!(branch.stack[0].source, host);
+                assert_eq!(branch.stack[0].v4.granted_by.unwrap().source, bow);
+            }
+            resumed = reload_mana_game(&resumed);
+            settled(&mut loaded);
+            settled(&mut resumed);
+            assert_eq!(resumed.players[actor.opponent().index()].life, 19);
+            assert_eq!(resumed.state_hash(), loaded.state_hash());
+        }
+    }
+}
+
+#[test]
+fn rain_and_stage_can_each_use_the_island_copy() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_for_rain(actor, "Island");
+        cast_rain(&mut state, actor);
+        pool(&mut state, actor, &[], 2);
+        rain_slots(&mut state, stage, &[0, RAIN_WITH_GRANT]);
+        let mut copy = reload_mana_game(&state);
+        let forest = put(&mut copy, actor.opponent(), "Forest", Zone::Battlefield);
+        copy_land_with_stage(&mut copy, stage, 0, forest);
+        settled(&mut copy);
+        assert_eq!(
+            copy.objects.get(stage).card_def,
+            copy.objects.get(forest).card_def
+        );
+        assert!(copy.objects.get(stage).tapped);
+        assert_eq!(mana(&copy, actor, ManaColor::C), 0);
+        rain_slots(&mut copy, stage, &[RAIN_WITH_GRANT]);
+        act(&mut copy, Action::ActivateAbility(stage, RAIN_WITH_GRANT));
+        assert!(copy.stack.is_empty());
+        assert_eq!(copy.objects.get(stage).zone, Zone::Graveyard);
+        assert_eq!(mana(&copy, actor, ManaColor::B), 1);
+
+        // Abeyance leaves only mana abilities. It does not make the
+        // retained slot available to Rain or remove the sacrifice.
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Abeyance",
+            &[ManaColor::W],
+            0,
+            &[Target::Player(actor)],
+        );
+        pool(&mut state, actor, &[], 1);
+        rain_slots(&mut state, stage, &[RAIN_WITH_GRANT]);
+        reject_tap(&state, Action::ActivateAbility(stage, 0));
+        act(&mut state, Action::ActivateAbility(stage, RAIN_WITH_GRANT));
+        assert!(state.stack.is_empty());
+        assert_eq!(state.objects.get(stage).zone, Zone::Graveyard);
+        assert_eq!(mana(&state, actor, ManaColor::B), 1);
+    }
+}
+
+#[test]
+fn rain_keeps_the_cauldron_donor_and_can_fund_a_spell_after_its_tap() {
+    for actor in [P0, P1] {
+        let (mut state, host) = stage_for_rain(actor, "Dryad Arbor");
+        equip_longbow(&mut state, actor, host);
+        borrow_elf_tap(&mut state, actor, host);
+        cast_rain(&mut state, actor);
+        let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+        pool(&mut state, actor, &[], 2);
+        rain_slots(&mut state, host, &[0, 1, 2, RAIN_WITH_GRANT]);
+        let mut loaded = reload_mana_game(&state);
+        act(&mut loaded, Action::ActivateAbility(host, 2));
+        assert_eq!(mana(&loaded, actor, ManaColor::G), 1);
+        assert_eq!(loaded.objects.get(host).zone, Zone::Battlefield);
+        assert!(loaded.objects.get(host).tapped);
+        assert!(loaded.stack.is_empty());
+        rain_slots(&mut loaded, host, &[RAIN_WITH_GRANT]);
+        assert!(!castable(&mut loaded, ritual));
+        act(&mut loaded, Action::ActivateAbility(host, RAIN_WITH_GRANT));
+        assert_eq!(mana(&loaded, actor, ManaColor::B), 1);
+        assert!(loaded.stack.is_empty());
+        cast(&mut loaded, ritual, &[]);
+        settled(&mut loaded);
+        assert_eq!(mana(&loaded, actor, ManaColor::B), 3);
+        assert_eq!(mana(&loaded, actor, ManaColor::G), 1);
+    }
+}
+
+#[test]
+fn rain_checks_room_for_black_before_sacrificing_an_island_or_a_stage_copy() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_for_rain(actor, "Island");
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        cast_rain(&mut state, actor);
+        cast_rain(&mut state, actor);
+        for (land, slot) in [(island, 0), (stage, RAIN_WITH_GRANT)] {
+            let mut game = reload_mana_game(&state);
+            act(&mut game, Action::ActivateManaAbility(land));
+            game.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 254;
+            rain_slots(&mut game, land, &[slot]);
+            let mut full = reload_mana_game(&game);
+            pool(&mut full, actor, &[ManaColor::B], 0);
+            rain_slots(&mut full, land, &[]);
+            reject_tap(&full, Action::ActivateAbility(land, slot));
+            assert_eq!(full.objects.get(land).zone, Zone::Battlefield);
+            act(&mut game, Action::ActivateAbility(land, slot));
+            assert_eq!(game.objects.get(land).zone, Zone::Graveyard);
+            assert_eq!(mana(&game, actor, ManaColor::B), 255);
+            assert_eq!(mana(&game, actor, ManaColor::U), 1);
+            assert!(game.stack.is_empty());
+        }
+
+        // The Rain effect follows the incarnation it saw and expires
+        // before either land gets its controller's next untap.
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(island, Zone::Hand));
+        act(&mut state, Action::PlayLand(island));
+        rain_slots(&mut state, island, &[]);
+        reject_tap(&state, Action::ActivateAbility(island, 0));
+        next_own_upkeep(&mut state, actor);
+        pool(&mut state, actor, &[], 2);
+        rain_slots(&mut state, stage, &[0]);
+        reject_tap(&state, Action::ActivateAbility(stage, RAIN_WITH_GRANT));
+    }
+}
+
 #[test]
 fn stage_chapter_one_can_pay_a_spell_beside_a_distinct_printed_colorless_tap() {
     for actor in [P0, P1] {

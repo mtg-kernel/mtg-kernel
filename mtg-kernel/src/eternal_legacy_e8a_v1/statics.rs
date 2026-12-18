@@ -461,19 +461,34 @@ pub(crate) fn granted_rain_ability(
         .copied()
 }
 
-/// The index the granted ability takes on `land`: one past its printed
-/// abilities. A land that keeps another granted ability there (a Thespian's
-/// Stage copy) is not offered this one, nor is a land whose activated
-/// abilities can't be activated (an animated land under Cursed Totem).
+// The two Saga actions, Crew, Lurker and turning face up use 251..=255.
+// Leave the ordinary Rain index unchanged unless another ability owns it.
+const RAIN_OVERLAP_INDEX: u8 = 250;
+
+/// Reserve the retained copy and Equipment slots even when the host is
+/// tapped. Paying a tap cost must not change which action sacrifices it.
 pub(crate) fn rain_ability_index(state: &GameState, land: ObjectId) -> Option<u8> {
     granted_rain_ability(state, land)?;
-    if crate::eternal_legacy_e7a_v1::retained_stage_ability(state, land).is_some()
-        || crate::standard_cards_v1::activations_locked(state, land)
+    let controller = state.objects.get(land).controller;
+    if crate::standard_cards_v1::activations_locked(state, land)
+        || state.players[controller.index()].mana_pool[ManaColor::B.pool_index()] == u8::MAX
     {
         return None;
     }
-    let def = definition(state, land)?;
-    u8::try_from(def.activated_abilities.len()).ok()
+    let printed = definition(state, land)?.activated_abilities.len();
+    if crate::eternal_legacy_e7a_v1::retained_stage_ability(state, land).is_none()
+        && crate::engine::equipped_granted_activated_ability(state, land).is_none()
+        && crate::fishing_pole_v39::granted_ability(state, land).is_none()
+        && crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability(state, land).is_none()
+    {
+        return u8::try_from(printed).ok();
+    }
+    // Dense Cauldron grants keep their original indices. Never give a
+    // sacrifice the same action as an existing donor.
+    let occupied = crate::standard_cards_v1::cauldron_granted_abilities(state, land)
+        .iter()
+        .any(|&(index, ..)| index == RAIN_OVERLAP_INDEX);
+    (!occupied).then_some(RAIN_OVERLAP_INDEX)
 }
 
 /// Whether activating `source`'s ability `index` is Rain of Filth's granted
@@ -482,25 +497,28 @@ pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: 
     rain_ability_index(state, source) == Some(index)
 }
 
-/// Performs Rain of Filth's granted ability: `player` sacrifices `land` and
-/// adds {B}.
-pub(crate) fn special_activation(
+/// Claim only the offered sacrifice action. Its index can change when
+/// the land becomes a copy or gains an Equipment ability.
+pub(crate) fn try_rain_activation(
     state: &mut GameState,
     player: PlayerId,
     land: ObjectId,
-) -> Result<(), String> {
-    let live = state.objects.get(land);
-    if live.zone != Zone::Battlefield || live.controller != player || !rain_granted(state, land) {
+    index: u8,
+) -> Result<bool, String> {
+    if !is_special_activation(state, land, index) {
+        return Ok(false);
+    }
+    if state.objects.get(land).controller != player {
         return Err("Rain of Filth's ability is not available on that land".to_string());
     }
     if event::log_sacrifice_owned(state, land, None).is_err()
         || event::try_propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard))
             .is_err()
     {
-        return Ok(());
+        return Ok(true);
     }
     event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]));
-    Ok(())
+    Ok(true)
 }
 
 // ---- Hogaak, Arisen Necropolis -----------------------------------------------------------
