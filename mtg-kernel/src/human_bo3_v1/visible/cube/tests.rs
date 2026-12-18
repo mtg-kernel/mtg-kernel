@@ -4,6 +4,8 @@ use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::{put, ready_state};
 use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1 as Session};
 
+mod wording;
+
 fn decision(session: &Session) -> FastActorDecisionV1 {
     let FastActorResponseV1::Decision(d) = session.current_response() else {
         panic!("expected a live menu")
