@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 55 shows phased-out permanents in Cube play and history and refuses
-/// them before scoring or search (#946).
+/// them in scoring and search (#946).
 ///
 /// 54 shows pending escape routes, card types and separate payments
 /// so Cube games can continue through these choices (#1335).

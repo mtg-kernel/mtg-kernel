@@ -636,7 +636,8 @@ fn phasing_precedes_staged_escape_but_human_payment_can_continue() {
         cast(&mut game, spell);
         assert!(crate::rl::has_staged_escape_v1(game.game_state()));
         crate::flat_policy_v6::tests::assert_phasing_refusal(&game);
-        for card in fuel {
+        // The engine selects the last required card when it is the only candidate.
+        for &card in &fuel[..3] {
             play(&mut game, |a| {
                 matches!(a,
                 Action::ChooseCostTarget {candidate, ..}
@@ -646,6 +647,7 @@ fn phasing_precedes_staged_escape_but_human_payment_can_continue() {
             });
         }
         assert!(!crate::rl::has_staged_escape_v1(game.game_state()));
+        assert!(fuel.iter().all(|id| game.game_state().exile.contains(id)));
         resolve(&mut game);
         assert_eq!(game.game_state().objects.get(spell).zone, Zone::Battlefield);
     }
