@@ -18,9 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 52 lets a spell or ability that targeted a prepared copy resolve with an
-/// illegal target after that copy has left the stack, instead of halting
-/// (#1229).
+/// 52 applies land mana replacements and triggered mana to Arena of
+/// Glory's exert ability. Name restrictions that exempt mana abilities
+/// allow exert and both Spirit Guides (#1324).
 ///
 /// 51 shows the exile cost when a card without a printed escape ability
 /// is cast using Underworld Breach's escape, so the game can continue

@@ -5170,6 +5170,36 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     state
 }
 
+/// The state and surface goldens predate the Limited turn ledger.
+/// Only remove the exact initial receipt and ledger on these test copies.
+#[cfg(test)]
+pub(crate) fn prepare_initial_hash_fixture(state: &mut GameState) {
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        assert_eq!((state.turn, state.active_player), (1, PlayerId::P0));
+        assert_eq!(
+            state.life_loss_turn_v1,
+            Some(LifeLossTurnV1 {
+                turn: 1,
+                active_player: PlayerId::P0,
+                players: [false; 2],
+            })
+        );
+        assert_eq!(state.engine.event_history.len(), 1);
+        assert!(matches!(
+            state.engine.event_history.first(),
+            Some(crate::event::CommittedEvent::LifeLossTurnBeganV1 {
+                turn: 1,
+                active_player: PlayerId::P0,
+            })
+        ));
+        state.life_loss_turn_v1 = None;
+        state.engine.event_history.pop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6379,17 +6409,10 @@ mod tests {
         );
     }
 
-    // These envelope bytes predate the Foundations life-loss ledger and turn anchor.
-    #[cfg(any(
-        not(feature = "limited-fdn-fixtures"),
-        feature = "standard-magezero-fixtures"
-    ))]
     #[test]
     fn diagnostic_state_hash_contract_and_golden_value_are_frozen() {
-        let (lib0, lib1) = two_card_libraries();
-        let mut state = GameState::new_from_libraries(&lib0, &lib1, debug_names, 99);
-        state.draw_card(PlayerId::P0);
-        state.draw_card(PlayerId::P1);
+        let mut state = legacy_capture_state();
+        prepare_initial_hash_fixture(&mut state);
 
         assert_eq!(
             DIAGNOSTIC_STATE_HASH_ALGORITHM,

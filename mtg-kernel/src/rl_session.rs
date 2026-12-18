@@ -867,6 +867,8 @@ pub(crate) use v3_spell_target_adapter_v1::{
     linked_exile_target_fixture_v1, pyroblast_target_fixture_v1,
 };
 mod flat_action_v4;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) use flat_action_v4::frozen_pending_trigger_semantic_v4;
 mod flat_action_v5;
 pub(crate) mod heartfire_history_v1;
 pub(crate) mod heartfire_v12;

@@ -404,7 +404,7 @@ struct FlatResolvedActionObjectV4 {
 /// ordinary live `card_ref`, resolving through the normal (non-frozen) path
 /// exactly as it would for V3. Every other `ActionSemanticV1` variant (and
 /// `ChooseSpellMode` during `pending_cast`) passes through unchanged.
-pub(super) fn frozen_pending_trigger_semantic_v4(
+pub(crate) fn frozen_pending_trigger_semantic_v4(
     state: &crate::state::GameState,
     semantic: ActionSemanticV1,
 ) -> ActionSemanticV1 {
@@ -1975,6 +1975,35 @@ mod tests {
         )?;
         objects.truncate(usize::from(result.active_object_count));
         Ok((result, objects))
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    impl FastActorSessionV1 {
+        /// Distinguish a legacy observation refusal from an action binding
+        /// error before the scoring adapter folds both into the same error.
+        pub(crate) fn assert_crystal_observation_refusal_v4(&self) {
+            try_encoded_v4(self).expect("the live action slice is still valid");
+            let current = self.current.as_ref().unwrap();
+            assert!(crate::engine::ordinary_cleanup_v1::pauper_scoring_view(&self.state).is_none());
+            let Err(error) = crate::rl::observe_policy_v6_unhashed_for_flat_policy(
+                &self.state,
+                &self.surface,
+                current.actor,
+                self.policy_step_count,
+                current.physical_decision_id,
+                current.substep_index,
+                current.substep_count,
+            ) else {
+                panic!("the legacy observation must refuse the equipment trigger");
+            };
+            assert_eq!(
+                error.0,
+                "Crystal requires its selected public/Human successor"
+            );
+        }
     }
 
     fn encoded_v4(
