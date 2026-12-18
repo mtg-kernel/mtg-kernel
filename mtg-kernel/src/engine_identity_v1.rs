@@ -18,12 +18,12 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 18 keeps copies valid across donor movement, including aborted casts,
+/// 57 keeps copies valid across donor movement, including aborted casts,
 /// preserves prototype status through phasing, and checks recorded copy
 /// origins during play and restore (#1151).
 ///
-/// 17 preserves the order of copy effects from Assimilation Aegis, Saheeli
-/// and abilities such as Curie's. When a copy ends, the newest remaining
+/// 57 also preserves the order of copy effects from Assimilation Aegis,
+/// Saheeli and abilities such as Curie's. When a copy ends, the newest remaining
 /// effect determines which abilities, copy modifications and prototype
 /// characteristics the permanent shows (#1211). A resolving Curie or
 /// Thespian's Stage ability grants its copy the specified ability even if
@@ -36,6 +36,120 @@ use serde_json::{json, Value};
 /// Woodland's expiration does not end a later Curie or Stage copy.
 /// Absorbing Man and Thousand Moons Smithy trigger at precombat main
 /// only while their printed ability is active on the battlefield.
+///
+/// 53 lets a spell or ability that targeted a prepared copy resolve with an
+/// illegal target after that copy has left the stack, instead of halting
+/// (#1229).
+///
+/// 52 applies land mana replacements and triggered mana to Arena of
+/// Glory's exert ability. Name restrictions that exempt mana abilities
+/// allow exert and both Spirit Guides (#1324).
+///
+/// 51 shows the exile cost when a card without a printed escape ability
+/// is cast using Underworld Breach's escape, so the game can continue
+/// (#1336).
+///
+/// 50 lets Tolarian Academy, Serra's Sanctum and Urza's Workshop add
+/// more than eight mana in chosen taps and automatic payment. It hides
+/// taps whose output would overfill a color. A mana addition that still
+/// exceeds pool capacity stops the game (#1325).
+///
+/// 48 keeps distinct tap costs under Damping Sphere and checks capacity
+/// after paying the cost and applying spending restrictions (#1323).
+///
+/// 45 preserves distinct costs and effects under Contamination and
+/// checks space for the final ordinary and restricted mana (#1317).
+///
+/// 43 keeps the colorless tap granted by Imprisoned in the Moon free
+/// of the enchanted permanent's printed object costs (#1316).
+///
+/// 42 applies Contamination to the land's own mana before independent
+/// triggered mana abilities resolve (#1315).
+///
+/// 41 keeps Petrified Hamlet's colorless tap alongside a named land's
+/// different printed mana ability (#1313).
+///
+/// 40 keeps a separate plain land tap when the same color has a cost,
+/// restriction or different yield. CubeV1 distinguishes the actions (#1309).
+///
+/// 39 applies It That Heralds the End at the announced X and offers only
+/// payable X values when its discount leaves a gap (#1306).
+///
+/// 38 includes castable back faces in the creature types offered by Cavern
+/// of Souls, Secluded Courtyard and Shared Triumph. Case variants share a
+/// stable menu position. Restricted spell mana and stack subtype queries
+/// use the face actually cast (#1305).
+///
+/// 37 uses the chosen spell's effective colors for reductions, taxes and
+/// colorless Eldrazi mana. Overload keeps the printed spell colors when
+/// quoted and on the stack, subject to Painter and Lattice (#1304).
+///
+/// 36 ties Cavern of Souls protection to the selected creature spell and
+/// the restricted mana spent on it, including floated mana (#1302).
+///
+/// 35 checks Veil of Summer against spell colors at the time of the
+/// cast, including split halves and spells that resolve as copies (#1300).
+///
+/// 34 applies Mai, Scornful Striker's life loss to the selected spell
+/// form, including Adventure, Omen and bestow (#1298).
+///
+/// 33 counts noncreature spell forms for Council of Reeds and The
+/// Fantasticar even after the spell leaves the stack (#1296).
+///
+/// 32 checks Meddling Mage, Abeyance and Ranger-Captain of Eos against
+/// the spell form selected through Underworld Breach (#1294).
+///
+/// 31 checks Deafening Silence, Gaddock Teeg and Lavinia against the
+/// selected spell form and counts noncreature spells as cast (#1292).
+///
+/// 30 counts lands entering under Searing Blaze's controller this turn,
+/// including entries from effects and landfall through cleanup priority
+/// (#1290).
+///
+/// 29 checks for illegal attachments when Tough Cookie's animation ends,
+/// even if no hand-size discard was required (#1288).
+///
+/// 28 expires regeneration shields, Incinerate's restriction, Devoted
+/// Caretaker's protection, Circle of Protection shields, Wild Mongrel's
+/// color and land types from Vision Charm and Navigator's Compass before
+/// cleanup priority. It also checks Utopia Sprawl when its land stops
+/// being a Forest (#1286).
+///
+/// 27 ends the effects of Yawgmoth's Will, Gaea's Will, Suplex, Ethereal
+/// Haze, Emry, Shadowspear and Rain of Filth before cleanup priority and
+/// checks for illegal attachments when The Fantasticar stops being a
+/// creature (#1284).
+///
+/// 26 ends Abeyance, Apostle's Blessing and the graveyard cast permission
+/// from Jace, Telepath Unbound before cleanup priority (#1280).
+///
+/// 25 ends temporary color protection, Nomads en-Kor's redirection and the
+/// tap trigger from Legolas's Quick Reflexes before cleanup priority (#1278).
+///
+/// 24 ends Snapcaster Mage's flashback grant and the casting restrictions
+/// from Orim's Chant and Xantid Swarm before cleanup priority (#1276).
+///
+/// 23 checks for illegal attachments in cleanup when a Shifting Woodland
+/// or Saheeli copy expires without a hand-size discard (#1274).
+///
+/// 22 checks for deaths in cleanup when Restless Vinestalk's temporary
+/// base power and toughness expire after the land leaves (#1272).
+///
+/// 21 checks for deaths and triggers when toughness bonuses or power/toughness
+/// switches expire without a hand-size discard in Standard and later catalogs
+/// (#1270).
+///
+/// 20 ends the effects of Veil of Summer and the protection granted by
+/// Seasoned Dungeoneer before players get priority in cleanup (#1268).
+///
+/// 19 checks for state-based actions and triggers when Crew ends in
+/// cleanup without a hand-size discard (#1259).
+///
+/// 18 checks for state-based actions and triggers when a permanent's
+/// own animation ends in cleanup without a hand-size discard (#1246).
+///
+/// 17 ends Liquimetal Coating and Life after the hand-size discard and
+/// before players get priority in each cleanup step (#1219).
 ///
 /// 16 stops an over-limit card move or discard before the effect chooses
 /// a random card or shuffles a library (#1133).
@@ -85,7 +199,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 18;
+pub const ENGINE_RULES_VERSION_V1: u32 = 57;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

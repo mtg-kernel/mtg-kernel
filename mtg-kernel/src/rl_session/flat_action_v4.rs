@@ -47,7 +47,9 @@
 
 use super::*;
 #[cfg(test)]
-pub(crate) use search_state::library_tests::fixture as search_library_fixture_v3;
+pub(crate) use search_state::library_tests::{
+    fixture as search_library_fixture_v3, sampling_fixture as search_sampling_fixture_v3,
+};
 
 /// Census keeps physical slots and may relabel unknown card definitions.
 /// Frozen source provenance must never point at a relabeled incarnation.
@@ -402,7 +404,7 @@ struct FlatResolvedActionObjectV4 {
 /// ordinary live `card_ref`, resolving through the normal (non-frozen) path
 /// exactly as it would for V3. Every other `ActionSemanticV1` variant (and
 /// `ChooseSpellMode` during `pending_cast`) passes through unchanged.
-pub(super) fn frozen_pending_trigger_semantic_v4(
+pub(crate) fn frozen_pending_trigger_semantic_v4(
     state: &crate::state::GameState,
     semantic: ActionSemanticV1,
 ) -> ActionSemanticV1 {
@@ -1975,6 +1977,35 @@ mod tests {
         Ok((result, objects))
     }
 
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    impl FastActorSessionV1 {
+        /// Distinguish a legacy observation refusal from an action binding
+        /// error before the scoring adapter folds both into the same error.
+        pub(crate) fn assert_crystal_observation_refusal_v4(&self) {
+            try_encoded_v4(self).expect("the live action slice is still valid");
+            let current = self.current.as_ref().unwrap();
+            assert!(crate::engine::ordinary_cleanup_v1::pauper_scoring_view(&self.state).is_none());
+            let Err(error) = crate::rl::observe_policy_v6_unhashed_for_flat_policy(
+                &self.state,
+                &self.surface,
+                current.actor,
+                self.policy_step_count,
+                current.physical_decision_id,
+                current.substep_index,
+                current.substep_count,
+            ) else {
+                panic!("the legacy observation must refuse the equipment trigger");
+            };
+            assert_eq!(
+                error.0,
+                "Crystal requires its selected public/Human successor"
+            );
+        }
+    }
+
     fn encoded_v4(
         session: &FastActorSessionV1,
     ) -> (FlatActionDecisionSliceV3, Vec<FlatActionObjectV2>) {
@@ -2924,6 +2955,157 @@ mod tests {
             state.priority_player = actor;
             state.objects.get_mut(mystic).tapped = true;
             (state, mystic)
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision() {
+            use crate::engine::ReplacedManaAbilityV1::Printed;
+            use crate::mana::ManaColor;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                for (replacement, name, spell) in [
+                    ("Contamination", "Geothermal Crevice", "Dark Ritual"),
+                    ("Damping Sphere", "Phyrexian Tower", "Sol Ring"),
+                ] {
+                    let mut state = ready_state_for(actor);
+                    let land = put(&mut state, actor, name, Zone::Battlefield);
+                    put(&mut state, actor, replacement, Zone::Battlefield);
+                    put(&mut state, actor, spell, Zone::Hand);
+                    let victim = (name == "Phyrexian Tower")
+                        .then(|| put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield));
+                    let extra =
+                        Action::ActivateReplacedManaAbilityV1(land, Printed(ManaColor::B), victim);
+                    for session in [
+                        FastActorSessionV1::from_v3_fixture_state(state.clone()),
+                        FastActorSessionV1::from_cube_v1_fixture_state(state),
+                    ] {
+                        let current = session.current.as_ref().unwrap();
+                        let row = |action| {
+                            let wanted = PolicyActionV5::Surface(SurfaceAction::Action(action));
+                            current
+                                .candidates
+                                .iter()
+                                .find(|c| c.policy_action == wanted)
+                                .unwrap()
+                        };
+                        let free = row(Action::ActivateManaAbility(land));
+                        let sacrifice = row(extra.clone());
+                        assert_ne!(free.semantic, sacrifice.semantic);
+                        assert_eq!(
+                            flat_validate_semantic_policy_pair_for_contract_v1(&session, sacrifice),
+                            Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                        );
+                        assert_eq!(
+                            flat_validate_origin_decision_for_contract_v1(&session, current),
+                            Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                        );
+                        assert!(v3_slice(&session).is_err());
+                        assert!(try_encoded_v4(&session).is_err());
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats() {
+            use crate::mana::ManaColor;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Urborg, Tomb of Yawgmoth",
+                    Zone::Battlefield,
+                );
+                put(&mut state, actor, "Veil of Summer", Zone::Hand);
+                put(&mut state, actor, "Dark Ritual", Zone::Hand);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(v3_slice(&frozen).is_err());
+                assert!(try_encoded_v4(&frozen).is_err());
+
+                let cube = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                let current = cube.current.as_ref().unwrap();
+                assert_eq!(current.actor, actor);
+                let (slice, actions, refs, objects) = v3_slice(&cube).unwrap();
+                assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                let index = |action: Action| {
+                    let target = PolicyActionV5::Surface(SurfaceAction::Action(action));
+                    current
+                        .candidates
+                        .iter()
+                        .position(|candidate| candidate.policy_action == target)
+                        .unwrap()
+                };
+                for (color, code) in [(ManaColor::G, 5u8), (ManaColor::B, 3)] {
+                    let paid = index(Action::ActivateManaAbilityChoice(land, color));
+                    let free = index(Action::ActivateLandTypeManaV1(land, color));
+                    let features = |i: usize| &tensors.action_features[i * 195..(i + 1) * 195];
+                    assert_ne!(&features(free)[99..], &features(paid)[99..]);
+                    for (i, marker) in [(paid, 0), (free, 1)] {
+                        let row = &actions[i];
+                        assert_eq!(row.kind, FlatActionKindV1::ActivateManaAbility);
+                        assert_eq!(
+                            (row.mana_choice, row.number, row.ref_len),
+                            (code, marker, 1)
+                        );
+                        let source = &refs[row.ref_start as usize];
+                        assert_eq!(source.role, FlatActionRefRoleV1::Source);
+                        assert_eq!(
+                            objects[usize::from(source.object_index)].controller_relative,
+                            0
+                        );
+                        assert_eq!(features(i)[66], if marker == 0 { 0.0 } else { 1.0 / 16.0 });
+                        assert_eq!(features(i)[70], 1.0);
+                        assert_eq!(features(i)[70 + usize::from(code)], 1.0);
+                        let mut played = cube.clone();
+                        played
+                            .consume_current_flat_action_slice_v3(
+                                slice.binding,
+                                u32::try_from(i).unwrap(),
+                            )
+                            .unwrap();
+                        assert!(played.state.objects.get(land).tapped);
+                        let player = &played.state.players[actor.index()];
+                        assert_eq!(player.mana_pool[color.pool_index()], 1);
+                        assert_eq!(
+                            player.life,
+                            cube.state.players[actor.index()].life - i32::from(i == paid)
+                        );
+                    }
+                    let mut swapped = current.clone();
+                    swapped.candidates[free].policy_action =
+                        current.candidates[paid].policy_action.clone();
+                    assert_eq!(
+                        flat_validate_semantic_policy_pair_for_contract_v1(
+                            &cube,
+                            &swapped.candidates[free]
+                        ),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    assert_eq!(
+                        flat_validate_origin_decision_for_contract_v1(&cube, &swapped),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    for invalid in [0, 6, 7] {
+                        assert!(
+                            v7_tensors_edited(&cube, |rows| rows[free].mana_choice = invalid)
+                                .is_err()
+                        );
+                    }
+                    assert!(v7_tensors_edited(&cube, |rows| rows[free].number = 2).is_err());
+                }
+            }
         }
 
         #[cfg(feature = "eternal-fixtures")]

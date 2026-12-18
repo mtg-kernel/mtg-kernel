@@ -564,6 +564,67 @@ mod tests {
     }
 
     #[test]
+    fn cavern_public_indices_match_both_cast_faces_using_only_the_choosers_deck() {
+        use crate::eternal_cards_v1::e3::{cavern_type_options, cavern_types_for_cards};
+
+        // Exercise the menu binding independently of the sealed actor's
+        // finite printing allowlist. The Curtains can only transform.
+        let cards = [
+            "Cavern of Souls",
+            "Jennifer Walters",
+            "Lunarch Veteran",
+            "Jennifer Walters",
+            "Concealing Curtains",
+            "Humbling Elder",
+        ];
+        let known = cavern_types_for_cards(
+            cards
+                .iter()
+                .map(|name| crate::card_def::card_id_by_name(name).unwrap()),
+        );
+        let mut expected = [
+            Subtype::HumanAllCaps,
+            Subtype::Hero,
+            Subtype::Advisor,
+            Subtype::Gamma,
+            Subtype::Spirit,
+            Subtype::Cleric,
+            Subtype::Wall,
+            Subtype::Monk,
+        ];
+        expected.sort_by_key(|ty| ty.stable_id());
+        assert_eq!(known, expected);
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let land = put(&mut state, player, cards[0], Zone::Battlefield);
+            for name in cards[1..].iter().rev() {
+                put(&mut state, player, name, Zone::Library);
+            }
+            put(
+                &mut state,
+                player.opponent(),
+                "Wastescape Battlemage",
+                Zone::Hand,
+            );
+            assert_eq!(cavern_type_options(&state, player), known);
+            for (index, &ty) in known.iter().enumerate() {
+                let action = crate::rl::ActionSemanticV1::ChooseEffectOption {
+                    actor: player.into(),
+                    source: crate::rl::card_ref(&state, land).unwrap(),
+                    option_index: u16::try_from(index).unwrap(),
+                    option_count: u16::try_from(known.len()).unwrap(),
+                };
+                assert_eq!(
+                    entry_option_v1(&state, &action, Some(&known)).unwrap(),
+                    Some(EntryOptionV1::CreatureType(ty))
+                );
+                assert!(entry_option_v1(&state, &action, None).is_err());
+                assert!(entry_option_v1(&state, &action, Some(&known[..known.len() - 1])).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn issue454_entry_handlers_publish_choices_and_concealed_sources_refuse_uniformly() {
         for player in [PlayerId::P0, PlayerId::P1] {
             let mut state = ready_state_for(player);

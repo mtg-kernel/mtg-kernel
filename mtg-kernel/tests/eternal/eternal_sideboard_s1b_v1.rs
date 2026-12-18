@@ -9,7 +9,7 @@ use mtg_kernel::card_def::{
 use mtg_kernel::engine::{self, Action, CastMode, Decision, OptionalCostChoice};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -1425,6 +1425,219 @@ fn temporary_lockdown_exiles_small_nonland_permanents_until_it_leaves() {
 
 // ---- Cast limits and prohibitions ----------------------------------------------------
 
+fn restricted_main(actor: PlayerId, restriction: &str) -> GameState {
+    let mut state = islands();
+    state.active_player = actor;
+    state.priority_player = actor;
+    put(&mut state, actor.opponent(), restriction, Zone::Battlefield);
+    state
+}
+
+#[test]
+fn deafening_silence_counts_stomp_before_it_enters_and_after_reload() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let opponent = actor.opponent();
+        let silence = put(&mut state, opponent, "Deafening Silence", Zone::Hand);
+        let giant = put(&mut state, actor, "Bonecrusher Giant", Zone::Hand);
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        cast_mode(&mut state, giant, 1, &[Target::Player(opponent)]);
+        settled(&mut state);
+        assert_eq!(life(&state, opponent), 18);
+        assert_eq!(zone(&state, giant), Zone::Exile);
+        mtg_kernel::event::propose_and_commit(
+            &mut state,
+            mtg_kernel::event::ProposedEvent::zone_change(silence, Zone::Battlefield),
+        );
+        pool(&mut state, actor, &[ManaColor::R], 2);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for game in [&mut state, &mut restored] {
+            assert!(!castable(game, bolt));
+            cast(game, giant, &[]);
+            settled(game);
+            assert_eq!(zone(game, giant), Zone::Battlefield);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
+fn deafening_silence_after_bolt_leaves_only_the_creature_form() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        let giant = put(&mut state, actor, "Bonecrusher Giant", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        assert!(!castable(&mut state, giant), "only Stomp is affordable");
+        pool(&mut state, actor, &[], 1);
+        cast(&mut state, giant, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, giant), Zone::Battlefield);
+        assert_eq!(life(&state, actor.opponent()), 17);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    }
+}
+
+fn breach_spell(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    mtg_kernel::rl::enable_public_shroud_v1(state);
+    put(state, actor, "Underworld Breach", Zone::Battlefield);
+    let spell = put(state, actor, name, Zone::Graveyard);
+    for fuel in ["Island", "Swamp", "Forest"] {
+        put(state, actor, fuel, Zone::Graveyard);
+    }
+    spell
+}
+
+#[test]
+fn deafening_silence_checks_the_adventure_quoted_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let giant = breach_spell(&mut state, actor, "Bonecrusher Giant");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        assert!(castable(&mut state, giant), "only Stomp is affordable");
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        assert!(!castable(&mut state, giant));
+        assert_eq!(zone(&state, giant), Zone::Graveyard);
+        assert!(state.exile.is_empty());
+    }
+}
+
+#[test]
+fn grist_is_a_creature_spell_for_silence_and_lavinia() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        // The caster has used their noncreature spell and controls no lands.
+        put(
+            &mut state,
+            actor.opponent(),
+            "Lavinia, Azorius Renegade",
+            Zone::Battlefield,
+        );
+        let grist = put(&mut state, actor, "Grist, the Hunger Tide", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B, ManaColor::G], 1);
+        cast(&mut state, grist, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, grist), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn deafening_silence_stops_madness_before_targets_or_payment() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let temper = put(&mut state, actor, "Fiery Temper", Zone::Hand);
+        let looting = put(&mut state, actor, "Faithless Looting", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R, ManaColor::R], 0);
+        cast(&mut state, looting, &[]);
+        let mut offered = false;
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::Discard { count, choices, .. } => {
+                assert_eq!(count, 2);
+                assert!(choices.contains(&temper));
+                let other = choices.into_iter().find(|&id| id != temper).unwrap();
+                Action::Discard(vec![temper, other])
+            }
+            Decision::ChooseMadnessCast { card, .. } => {
+                assert_eq!(card, temper);
+                offered = true;
+                Action::ChooseMadnessCast(true)
+            }
+            Decision::ChooseTargets { .. } => panic!("Fiery Temper cannot be cast"),
+            other => first_answer(other),
+        });
+        assert!(offered);
+        assert_eq!(zone(&state, temper), Zone::Graveyard);
+        assert_eq!(mana(&state, actor, ManaColor::R), 1);
+        assert_eq!(life(&state, actor.opponent()), 20);
+    }
+}
+
+#[test]
+fn gaddock_teeg_allows_only_the_inexpensive_half_or_door() {
+    for actor in [P0, P1] {
+        for (name, color, value) in [
+            ("Rough // Tumble", ManaColor::R, 2),
+            ("Unholy Annex // Ritual Chamber", ManaColor::B, 3),
+        ] {
+            let mut state = restricted_main(actor, "Gaddock Teeg");
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            // Both halves are affordable. Only the first is legal, so
+            // casting it must not stop at a choice between the halves.
+            pool(&mut state, actor, &[color; 6], 0);
+            cast(&mut state, spell, &[]);
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(engine::object_mana_value(&state, spell), value);
+            settled(&mut state);
+            assert_eq!(u16::from(mana(&state, actor, color)), 6 - value);
+        }
+    }
+}
+
+#[test]
+fn bestow_with_x_counts_for_silence_and_teeg_allows_only_the_creature() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let host = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hydra = put(&mut state, actor, "Nyxborn Hydra", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        cast_mode(&mut state, hydra, 1, &[Target::Object(host)]);
+        announce_x(&mut state, 2);
+        settled(&mut state);
+        assert_eq!(
+            state.objects.get(hydra).v4.attached_to.unwrap().object,
+            host
+        );
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        assert!(!castable(&mut state, bolt));
+
+        let mut state = restricted_main(actor, "Gaddock Teeg");
+        let hydra = put(&mut state, actor, "Nyxborn Hydra", Zone::Hand);
+        // Teeg himself is a legal host. Even X = 0 cannot be bestowed.
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        cast(&mut state, hydra, &[]);
+        announce_x(&mut state, 3);
+        settled(&mut state);
+        assert_eq!(zone(&state, hydra), Zone::Battlefield);
+        assert_eq!(state.objects.get(hydra).counters.plus1_plus1, 3);
+        assert!(state.objects.get(hydra).v4.attached_to.is_none());
+    }
+}
+
+#[test]
+fn gaddock_teeg_uses_printed_mana_value_for_overload() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Gaddock Teeg");
+        let ring = put(&mut state, actor.opponent(), "Sol Ring", Zone::Battlefield);
+        let blast = put(&mut state, actor, "Vandalblast", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 4);
+        cast_mode(&mut state, blast, 1, &[]);
+        assert_eq!(engine::object_mana_value(&state, blast), 1);
+        settled(&mut state);
+        assert_eq!(zone(&state, ring), Zone::Graveyard);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    }
+}
+
 #[test]
 fn deafening_silence_allows_one_noncreature_spell_per_player_each_turn() {
     let mut state = islands();
@@ -1713,6 +1926,178 @@ fn paid_meddling_against(actor: PlayerId, name: &str, library: &[&str]) -> GameS
     state.priority_player = actor;
     state.engine.priority_passes = [false; 2];
     state
+}
+
+fn check_breach_refused(state: &mut GameState, spell: ObjectId) {
+    assert!(!castable(state, spell));
+    let before = state.state_hash();
+    assert!(engine::step(state, Action::CastSpell(spell)).is_err());
+    assert_eq!(state.state_hash(), before);
+    assert_eq!(zone(state, spell), Zone::Graveyard);
+    assert!(state.exile.is_empty());
+}
+
+// A single legal form skips the mode menu. Its escape payment and origin
+// survive even when the finalized spell is an Adventure, Omen or split half.
+fn cast_only_breach_form(
+    state: &mut GameState,
+    spell: ObjectId,
+    targets: &[Target],
+    method: CastMethodV4,
+) {
+    cast(state, spell, targets);
+    // The last card is selected automatically if it is the only one left.
+    for _ in 0..3 {
+        let Decision::ChooseCostTargets {
+            cost_kind: engine::CostKind::ExileFromGraveyard,
+            candidates,
+            ..
+        } = next(state)
+        else {
+            break;
+        };
+        act(state, Action::ChooseCostTarget(candidates[0]));
+    }
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    assert_eq!(item.v4.cast_method, Some(method));
+    assert_eq!(state.players[item.controller.index()].mana_pool, [0; 6]);
+    assert_eq!(
+        state.objects.get(spell).v4.spell_cast_origin.unwrap().route,
+        mtg_kernel::state::SpellCastRouteV4::GraveyardEscape
+    );
+    assert_eq!(state.exile.len(), 3);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    settle_first(state);
+    settle_first(&mut restored);
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+// Only the second form is affordable. Naming it prevents even starting
+// the cast. Naming the first form must still let the second one resolve.
+fn breach_against_mage(
+    actor: PlayerId,
+    printing: &str,
+    first: &str,
+    second: &str,
+    color: ManaColor,
+    generic: u8,
+) -> (GameState, ObjectId) {
+    let prepare = |name| {
+        let mut state = paid_meddling_against(actor, name, &["Island"; 20]);
+        let spell = breach_spell(&mut state, actor, printing);
+        pool(&mut state, actor, &[color], generic);
+        (state, spell)
+    };
+    let (mut blocked, spell) = prepare(second);
+    check_breach_refused(&mut blocked, spell);
+    prepare(first)
+}
+
+#[test]
+fn meddling_mage_checks_stomp_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let giant = "Bonecrusher Giant";
+        let (mut state, spell) = breach_against_mage(actor, giant, giant, "Stomp", ManaColor::R, 1);
+        let target = Target::Player(actor.opponent());
+        cast_only_breach_form(&mut state, spell, &[target], CastMethodV4::Omen);
+        assert_eq!(life(&state, actor.opponent()), 18);
+        assert_eq!(zone(&state, spell), Zone::Exile);
+        assert!(state.objects.get(spell).v4.on_adventure);
+    }
+}
+
+#[test]
+fn meddling_mage_checks_ice_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let (mut state, spell) =
+            breach_against_mage(actor, "Fire // Ice", "Fire", "Ice", ManaColor::U, 1);
+        let mage = state.players[actor.opponent().index()].battlefield[0];
+        let before = state.players[actor.index()].hand.len();
+        cast_only_breach_form(
+            &mut state,
+            spell,
+            &[Target::Object(mage)],
+            CastMethodV4::Omen,
+        );
+        assert!(state.objects.get(mage).tapped);
+        assert_eq!(state.players[actor.index()].hand.len(), before + 1);
+        assert_eq!(zone(&state, spell), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn ice_through_breach_gets_only_the_blue_discount_and_skips_chill() {
+    for actor in [P0, P1] {
+        for (name, discounted) in [("Thornscape Familiar", false), ("Sunscape Familiar", true)] {
+            let mut state = restricted_main(actor, "Chill");
+            let familiar = put(&mut state, actor, name, Zone::Battlefield);
+            let spell = breach_spell(&mut state, actor, "Fire // Ice");
+            pool(&mut state, actor, &[ManaColor::U], 0);
+            if !discounted {
+                check_breach_refused(&mut state, spell);
+                pool(&mut state, actor, &[], 1);
+            }
+            cast_only_breach_form(
+                &mut state,
+                spell,
+                &[Target::Object(familiar)],
+                CastMethodV4::Omen,
+            );
+            assert!(state.objects.get(familiar).tapped);
+            assert_eq!(zone(&state, spell), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn meddling_mage_checks_roost_seek_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let wildling = "Sagu Wildling";
+        let (mut state, spell) =
+            breach_against_mage(actor, wildling, wildling, "Roost Seek", ManaColor::G, 0);
+        cast_only_breach_form(&mut state, spell, &[], CastMethodV4::Omen);
+        assert_eq!(zone(&state, spell), Zone::Library);
+    }
+}
+
+fn check_only_giant_escapes(state: &mut GameState, actor: PlayerId) {
+    let giant = breach_spell(state, actor, "Bonecrusher Giant");
+    pool(state, actor, &[ManaColor::R], 1);
+    check_breach_refused(state, giant);
+    // Now both forms are affordable, but only the creature is legal.
+    pool(state, actor, &[], 1);
+    cast_only_breach_form(state, giant, &[], CastMethodV4::Escape);
+    assert_eq!(zone(state, giant), Zone::Battlefield);
+}
+
+#[test]
+fn abeyance_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn ranger_captain_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Ranger-Captain of Eos");
+        let captain = state.players[actor.opponent().index()].battlefield[0];
+        act(&mut state, Action::Pass);
+        activate(&mut state, captain, 0, &[]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
 }
 
 #[test]
@@ -2397,6 +2782,67 @@ fn show_and_tell_noncast_metamorph_copies_only_preexisting_mind_stone() {
             state.objects.get(metamorph).card_def,
             id("Phyrexian Metamorph")
         );
+    }
+}
+
+#[test]
+fn copied_cavern_keeps_the_choosers_back_face_menu_and_gamma_answer_across_reload() {
+    use mtg_kernel::card_def::Subtype;
+
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        state.public_shroud_v1 = true;
+        let donor = put(&mut state, actor, "Cavern of Souls", Zone::Battlefield);
+        settle_first(&mut state);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        activate(&mut state, coating, 0, &[Target::Object(donor)]);
+        settled(&mut state);
+        put(&mut state, actor, "Jennifer Walters", Zone::Hand);
+        put(&mut state, actor.opponent(), "Lunarch Veteran", Zone::Hand);
+        // The opponent owns Metamorph. The player reanimating it chooses
+        // from their own types, with Hero shared by both castable faces.
+        let metamorph = reanimate_copy(&mut state, actor);
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        assert!(matches!(next(&mut state),
+            Decision::ChooseEffectOption { player, source, option_count: 4, .. }
+                if player == actor && source == metamorph));
+        let options = [
+            Subtype::Hero,
+            Subtype::Human,
+            Subtype::Advisor,
+            Subtype::Gamma,
+        ]
+        .map(|ty| serde_json::json!({"CreatureType": ty.stable_id()}));
+        assert_eq!(
+            shroud_copy_menu(&state, actor)["options"],
+            serde_json::json!(options)
+        );
+        assert!(shroud_copy_menu(&state, actor.opponent())
+            .get("options")
+            .is_none());
+
+        let saved = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectOption(3));
+            settled(game);
+            let copy = game.objects.get(metamorph);
+            assert_eq!(copy.zone, Zone::Battlefield);
+            assert_eq!(copy.card_def, id("Cavern of Souls"));
+            let e3 = game.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+            assert!(e3
+                .cavern_types
+                .iter()
+                .any(|(host, ty)| host.object == metamorph
+                    && host.zone_change_count == copy.zone_change_count
+                    && *ty == Subtype::Gamma));
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
     }
 }
 

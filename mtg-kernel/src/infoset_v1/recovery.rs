@@ -115,6 +115,10 @@ fn departed_public_damage(state: &mut GameState, owner: PlayerId) -> (ObjectId, 
     (source, damage)
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_public_rollback_order_keeps_paid_refs_and_ignores_arena_order_both_seats() {
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -156,6 +160,10 @@ fn v3_public_rollback_order_keeps_paid_refs_and_ignores_arena_order_both_seats()
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_same_owner_rollbacks_still_refuse_and_recover_after_a_visible_move() {
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -178,6 +186,10 @@ fn v3_same_owner_rollbacks_still_refuse_and_recover_after_a_visible_move() {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_unattributed_damage_refuses_across_hidden_owners_and_private_knowledge() {
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -243,6 +255,10 @@ fn v3_damage_owner_receipt_rejects_nominal_public_zone_without_correspondence() 
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_damage_refusal_recovers_when_the_public_operation_finishes() {
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -330,6 +346,10 @@ fn v3_damage_refusal_recovers_when_the_public_operation_finishes() {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_damage_retains_current_and_historical_public_identity() {
     for viewer in [PlayerId::P0, PlayerId::P1] {
@@ -380,6 +400,10 @@ fn v3_damage_retains_current_and_historical_public_identity() {
     }
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn v3_damage_pool_boundary_is_public_and_does_not_limit_ordinary_exports() {
     let outsider = (0..crate::card_def::CARD_DEFS.len())

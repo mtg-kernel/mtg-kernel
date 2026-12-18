@@ -11,6 +11,33 @@ pub(crate) fn fixture(
     known: bool,
     partial: bool,
 ) -> GameState {
+    build_fixture(actor, form, names, reverse, known, partial, false)
+}
+
+// A real Hawk entry in Foundations records an observer journal that frozen
+// V4 must refuse. The replay test exercises that path with fixture(). Start
+// the sampling tests at the same printed trigger on an existing permanent.
+pub(crate) fn sampling_fixture(
+    actor: PlayerId,
+    form: u8,
+    names: &[&str],
+    reverse: bool,
+    known: bool,
+    partial: bool,
+) -> GameState {
+    let stage_hawk = form == 1 && crate::garruks_uprising_v1::records_entry_observations();
+    build_fixture(actor, form, names, reverse, known, partial, stage_hawk)
+}
+
+fn build_fixture(
+    actor: PlayerId,
+    form: u8,
+    names: &[&str],
+    reverse: bool,
+    known: bool,
+    partial: bool,
+    stage_hawk: bool,
+) -> GameState {
     let mut s = ready_state_with_turn_authority(actor);
     let source = put(
         &mut s,
@@ -20,7 +47,7 @@ pub(crate) fn fixture(
             1 => "Squadron Hawk",
             _ => "Twisted Landscape",
         },
-        if form == 2 {
+        if form == 2 || stage_hawk {
             Zone::Battlefield
         } else {
             Zone::Hand
@@ -40,15 +67,37 @@ pub(crate) fn fixture(
     }
     s.players[actor.index()].mana_pool[crate::mana::ManaColor::G.pool_index()] = 4;
     s.players[actor.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
-    engine::issue_and_step_for_test(
-        &mut s,
-        if form == 1 {
+    if stage_hawk {
+        let [ability] = crate::trigger::triggers_for(s.objects.get(source).card_def) else {
+            panic!("expected the Hawk's single search trigger")
+        };
+        let effect = crate::trigger::materialize_trigger_effect(ability, source, &s);
+        let contract = crate::state::AbilitySourceContractV4::capture(&s, source);
+        s.engine
+            .pending_triggers
+            .push(crate::trigger::PendingTrigger {
+                controller: actor,
+                source,
+                effect,
+                is_madness_offer: false,
+                kicked: false,
+                target_spec: crate::card_def::TargetSpec::None,
+                targets: Vec::new(),
+                target_contracts: Vec::new(),
+                placement_ordered: false,
+                source_contract: Some(contract),
+                granted_by: None,
+                optional_additional_cost_paid: None,
+                paid_cost_refs: Vec::new(),
+            });
+    } else {
+        let action = if form == 1 {
             Action::CastSpell(source)
         } else {
             Action::ActivateAbility(source, 0)
-        },
-    )
-    .unwrap();
+        };
+        engine::issue_and_step_for_test(&mut s, action).unwrap();
+    }
     for _ in 0..24 {
         match engine::advance_until_decision(&mut s) {
             Decision::CastSpellOrPass { .. } => {
@@ -104,7 +153,7 @@ fn v4_library_v2_forms_seats_empty_partial_and_boundary() {
             };
             for names in cases {
                 for known in [false, true] {
-                    let s = FastActorSessionV1::from_v3_fixture_state(fixture(
+                    let s = FastActorSessionV1::from_v3_fixture_state(sampling_fixture(
                         actor, form, &names, false, known, false,
                     ));
                     let original = serde_json::to_vec(&s.state).unwrap();
@@ -211,7 +260,7 @@ fn v4_library_v2_forms_seats_empty_partial_and_boundary() {
                         }
                     }
                     if !known {
-                        let reversed = FastActorSessionV1::from_v3_fixture_state(fixture(
+                        let reversed = FastActorSessionV1::from_v3_fixture_state(sampling_fixture(
                             actor, form, &names, true, false, false,
                         ));
                         let r = reversed
@@ -226,7 +275,7 @@ fn v4_library_v2_forms_seats_empty_partial_and_boundary() {
                 }
             }
             if form == 1 {
-                let s = FastActorSessionV1::from_v3_fixture_state(fixture(
+                let s = FastActorSessionV1::from_v3_fixture_state(sampling_fixture(
                     actor,
                     form,
                     &["Squadron Hawk", "Squadron Hawk", "Squadron Hawk", "Forest"],
@@ -486,7 +535,7 @@ fn v4_library_stale_stored_origin_fails_live_choice_guard() {
             } else {
                 vec!["Forest", "Snow-Covered Forest", "Forest", "Lightning Bolt"]
             };
-            let session = FastActorSessionV1::from_v3_fixture_state(fixture(
+            let session = FastActorSessionV1::from_v3_fixture_state(sampling_fixture(
                 actor, form, &names, false, false, false,
             ));
             let stored_origin = session.current.as_ref().unwrap().origin_decision.clone();

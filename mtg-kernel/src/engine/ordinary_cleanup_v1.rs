@@ -218,23 +218,104 @@ fn needs_fdn_cleanup(state: &GameState) -> bool {
     })
 }
 
+// A creature can lose its last point of toughness in 514.2. Match the
+// recipients used by checked_effective_pt, including the incarnation for
+// single-object effects. The normal SBA check decides who actually dies
+// after damage and all the bonuses have gone away together.
+fn has_expiring_toughness_bonus(state: &GameState) -> bool {
+    state
+        .engine
+        .until_end_of_turn
+        .iter()
+        .any(|effect| match effect {
+            UntilEndOfTurnEffect::ResolvedObjectEffect {
+                object_id,
+                object_zone_change_count,
+                toughness,
+                ..
+            } if *toughness > 0 => state.objects.try_get(*object_id).is_some_and(|object| {
+                object.zone == Zone::Battlefield
+                    && object.zone_change_count == *object_zone_change_count
+            }),
+            UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids,
+                toughness,
+                ..
+            } if *toughness > 0 => object_ids.iter().any(|&id| {
+                state
+                    .objects
+                    .try_get(id)
+                    .is_some_and(|object| object.zone == Zone::Battlefield)
+            }),
+            _ => false,
+        })
+}
+
 pub(super) fn needs_stages(state: &GameState) -> bool {
     // Check the raw hand size. Even the ability removing the limit can
-    // expire in 514.2. Necromancy can also open priority and require a
-    // fresh 514.1 check after the player has drawn more cards (514.3a).
+    // expire in 514.2. Necromancy's sacrifice or an Aura losing its legal
+    // host when Life or Coating ends can open priority even with seven
+    // cards or fewer. Check the hand limit again after priority (514.3a).
     #[cfg(feature = "eternal-fixtures")]
-    if state
-        .eternal_v1
-        .as_ref()
-        .is_some_and(|eternal| !eternal.c5c.instant_casts.is_empty())
-    {
+    if state.eternal_v1.as_ref().is_some_and(|eternal| {
+        !eternal.c5c.instant_casts.is_empty()
+            || !eternal.p2c.life_lands.is_empty()
+            || !eternal.s1b.artifact_until.is_empty()
+            // Rancor can lose its creature when a copy or animation ends.
+            // Utopia Sprawl can lose its Forest when Vision Charm or
+            // Navigator's Compass wears off.
+            // A phased-out host takes its Aura with it.
+            || eternal
+                .c5c
+                .woodland_copies
+                .iter()
+                .chain(eternal.c8b.saheeli_copies.iter().map(|copy| &copy.host))
+                .chain(eternal.e5a.animated.iter().filter_map(|(host, effect)| {
+                    effect.current(state).then_some(host)
+                }))
+                .chain(eternal.p1a.land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_legacy_e9a_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .chain(eternal.s1d.extra_land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_sideboard_s1d_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .any(|link| {
+                    state.objects.try_get(link.object).is_some_and(|host| {
+                        host.zone == Zone::Battlefield
+                            && host.zone_change_count == link.zone_change_count
+                    })
+                })
+            // Inside Out can keep a creature alive. Pairs of switches
+            // on the same incarnation cancel.
+            || (!eternal.pf2c.pt_switches.is_empty()
+                && battlefield_objects(state)
+                    .any(|id| crate::eternal_pauper_pf2c_v1::is_pt_switched(state, id)))
+    }) {
         return true;
     }
     if needs_fdn_cleanup(state) {
         return true;
     }
     if state.players[state.active_player.index()].hand.len() <= 7 {
-        return false;
+        // In Standard and later catalogs, check for deaths and illegal
+        // attachments in 514.3a after bonuses and animations expire. Keep
+        // the base Pauper history unchanged for Basilisk Gate.
+        return cfg!(feature = "standard-magezero-fixtures")
+            && (has_expiring_toughness_bonus(state)
+                || crate::standard_cards_v1::has_expiring_crew(state)
+                || battlefield_objects(state)
+                    .filter_map(|id| state.objects.try_get(id))
+                    // Vinestalk's 3/3 effect can outlast the attacking land.
+                    .any(|object| {
+                        object.v4.temporary_base_pt_v1.is_some()
+                            || animation_expires_at_cleanup(object)
+                            // Tough Cookie stores its animation on the target artifact.
+                            || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                                upgrade.temporary_creature.is_some()
+                            })
+                    }));
     }
     // Standard and its successors also keep temporary effects and
     // discard observers in catalog-specific records (Crew, Woodland).

@@ -1,0 +1,523 @@
+//! Mana replacements change production, but the player still chooses the
+//! ability whose cost, restrictions and tap observers apply.
+use super::*;
+use card_def::ManaSpendRestrictionDef as Restriction;
+use ReplacedManaAbilityV1::{Printed, Restricted};
+
+pub(super) struct Menu {
+    pub colors: ManaColorSetV1,
+    // The same activation can have different outputs depending on which
+    // creature it sacrifices. None keeps the printed amount and color.
+    alternatives: Vec<(ReplacedManaChoiceV1, Option<ManaColor>)>,
+    // Keep the original selector behind the ordinary B or C action.
+    implicit: Option<ManaColor>,
+    output: ManaColor,
+    plain: bool,
+}
+
+impl Menu {
+    pub(super) fn into_alternatives(self) -> Vec<ReplacedManaChoiceV1> {
+        self.alternatives
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect()
+    }
+
+    /// Resolve exactly the same choices that were offered, before paying
+    /// anything. Return the original ability color and any replacement.
+    pub(super) fn resolve(
+        &self,
+        choice: ManaColor,
+        selected: Option<ReplacedManaAbilityV1>,
+        targets: &[ObjectId],
+    ) -> Result<(ManaColor, Option<ManaColor>), String> {
+        match selected {
+            Some(ability) if targets.len() <= 1 => {
+                let selected = (ability, targets.first().copied());
+                self.alternatives
+                    .iter()
+                    .find(|(action, _)| *action == selected)
+                    .map(|(_, output)| (ability.original_color(), *output))
+                    .ok_or_else(|| "that replaced mana ability or cost is not available".into())
+            }
+            None if self.colors.contains(choice) => {
+                match self.implicit.filter(|_| choice == self.output) {
+                    Some(color) if targets.is_empty() => Ok((color, Some(self.output))),
+                    Some(_) => Err("the replacement tap takes no cost target".into()),
+                    None => Ok((choice, None)),
+                }
+            }
+            _ => Err("that replaced mana ability or cost is not available".into()),
+        }
+    }
+}
+
+/// Compare the effects that remain after replacement. In particular a
+/// painland's two damaging colors collapse together, but not into its free tap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Tap {
+    cost: ManaAbilityCostDef,
+    mana_cost: Cost,
+    damage: u8,
+    restriction: Option<Restriction>,
+    empty: bool,
+    printed_observer: bool,
+}
+
+const PLAIN: Tap = Tap {
+    cost: ManaAbilityCostDef::TapSelf,
+    mana_cost: Cost::zero(),
+    damage: 0,
+    restriction: None,
+    empty: false,
+    printed_observer: false,
+};
+
+/// These taps carry a spending rule outside restricted_mana_abilities.
+pub(super) fn printed_restriction(name: &str, cost: ManaAbilityCostDef) -> Option<Restriction> {
+    match (name, cost) {
+        (crate::eternal_vintage_v1::MISHRAS_WORKSHOP, ManaAbilityCostDef::TapSelf) => {
+            Some(Restriction::ArtifactSpellV1)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        (crate::popular_w05_v1::GREAT_HALL, ManaAbilityCostDef::TapSelfPayLife(1)) => {
+            Some(Restriction::InstantOrSorcerySpellV1)
+        }
+        _ => None,
+    }
+}
+
+// Project battlefield membership without firing events or paying any cost.
+fn without_victim(state: &GameState, victim: ObjectId) -> GameState {
+    let mut after = state.clone();
+    for seat in &mut after.players {
+        seat.battlefield.retain(|&id| id != victim);
+    }
+    after
+}
+
+/// A payment's directly spent taps cancel against the cost. Surplus and
+/// triggered mana remain, and spending a tagged unit frees no ordinary slot.
+fn pool_after_payment(state: &GameState, player: PlayerId, plan: &mana::PaymentPlan) -> [usize; 6] {
+    let mut pool = state.players[player.index()].mana_pool.map(usize::from);
+    for (index, amount) in pool.iter_mut().enumerate() {
+        *amount += usize::from(plan.surplus[index]);
+        *amount -= usize::from(plan.pool_used[index]);
+    }
+    for &(id, _) in &plan.taps {
+        let bonus =
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id));
+        for (amount, extra) in pool.iter_mut().zip(bonus) {
+            *amount += extra;
+        }
+    }
+    pool
+}
+
+/// Arena of Glory's exert tap uses the activated-ability menu. Its own
+/// mana is tagged for haste, so only the observers need ordinary room.
+pub(crate) fn arena_exert_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> Option<mana::PaymentPlan> {
+    let live = state.objects.get(source);
+    let def = &card_def::CARD_DEFS[usize::from(live.card_def)];
+    if live.zone != Zone::Battlefield
+        || live.controller != player
+        || live.tapped
+        || creature_summoning_sick(state, source, def)
+    {
+        return None;
+    }
+    // This is a mana ability even though it uses the activated-ability
+    // menu. Anointed Peacekeeper's nonmana surcharge does not apply.
+    let printed = activation_mana_cost(def.activated_abilities.first()?.cost)?;
+    let cost = crate::standard_cards_v1::spend_as_any_color(state, player, source, *printed);
+    let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true);
+    let overflow = |pool: [usize; 6]| {
+        pool.into_iter()
+            .zip(bonus)
+            .position(|(amount, extra)| amount + extra > usize::from(u8::MAX))
+    };
+    // Exert costs one mana. If Arena's own trigger alone would overflow,
+    // that one payment must free an ordinary slot of the affected color.
+    let initial = state.players[player.index()].mana_pool;
+    if let Some(index) = overflow(initial.map(usize::from)) {
+        let plan = mana::pay_from_ordinary_color_v1(&cost, player, state, index)?;
+        return overflow(pool_after_payment(state, player, &plan))
+            .is_none()
+            .then_some(plan);
+    }
+    let mut excluded = vec![source];
+    loop {
+        let plan = mana::plan_activation_mana_v1(&cost, 0, player, state, source, &excluded)?;
+        let Some(index) = overflow(pool_after_payment(state, player, &plan)) else {
+            return Some(plan);
+        };
+        let payer = plan.taps.first()?.0;
+        // A land whose printed yield leaves too much surplus can still
+        // pay the same cost with a granted one-mana tap.
+        if plan.surplus[index] != 0 {
+            let grant = mana::pay_from_granted_tap_v1(&cost, player, state, payer);
+            if let Some(grant) =
+                grant.filter(|p| overflow(pool_after_payment(state, player, p)).is_none())
+            {
+                return Some(grant);
+            }
+        }
+        excluded.push(payer);
+    }
+}
+
+pub(crate) fn arena_exert_output(state: &GameState, source: ObjectId) -> (ManaColor, usize) {
+    // Both replacements apply to the printed pair. Neither applies to
+    // the additional mana from another permanent.
+    match replacement(state, source) {
+        Some(effect) => (effect.output(), 1),
+        None => (ManaColor::R, 2),
+    }
+}
+
+impl Tap {
+    fn fits(
+        self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        production: (ManaColor, usize),
+        printed: bool,
+        target: Option<ObjectId>,
+    ) -> bool {
+        if self.empty {
+            return true;
+        }
+        let mut pool = if self.mana_cost == Cost::zero() {
+            state.players[player.index()].mana_pool.map(usize::from)
+        } else {
+            let Some(plan) =
+                mana::can_pay_excluding_source(&self.mana_cost, 0, player, state, source)
+            else {
+                return false;
+            };
+            pool_after_payment(state, player, &plan)
+        };
+        if self.restriction.is_none() {
+            let (color, amount) = production;
+            pool[color.pool_index()] += amount;
+        }
+        let cap = usize::from(u8::MAX);
+        // The observer runs only if the source survived its own cost.
+        if self.cost == ManaAbilityCostDef::TapAndSacrificeSelf || target == Some(source) {
+            return pool.into_iter().all(|n| n <= cap);
+        }
+        let permanents = state
+            .players
+            .iter()
+            .map(|p| p.battlefield.len())
+            .sum::<usize>();
+        if pool.iter().all(|&n| n + permanents <= cap) {
+            return true;
+        }
+        // Sacrifice precedes the tap observers. Only near the limit do
+        // we need their exact battlefield, e.g. a Cub sacrificed to the
+        // land it animated. Project membership without firing events.
+        let after_cost;
+        let observers =
+            if let (ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1, Some(victim)) =
+                (self.cost, target)
+            {
+                after_cost = without_victim(state, victim);
+                &after_cost
+            } else {
+                state
+            };
+        crate::eternal_pauper_e6b_v1::tap_bonus(observers, source, printed)
+            .into_iter()
+            .zip(pool)
+            .all(|(extra, current)| current + extra <= cap)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replacement {
+    Contamination,
+    DampingSphere,
+}
+
+impl Replacement {
+    pub(super) fn applies(self, multiple: bool) -> bool {
+        self == Self::Contamination || multiple
+    }
+
+    fn output(self) -> ManaColor {
+        match self {
+            Self::Contamination => ManaColor::B,
+            Self::DampingSphere => ManaColor::C,
+        }
+    }
+
+    fn source_name(self) -> &'static str {
+        match self {
+            Self::Contamination => crate::eternal_premodern_p2a_v1::CONTAMINATION,
+            Self::DampingSphere => crate::eternal_sideboard_s1g_v1::DAMPING_SPHERE,
+        }
+    }
+
+    pub(super) fn separate_grants(
+        self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        extra: &ManaColorSetV1,
+    ) -> ManaColorSetV1 {
+        let mut result = ManaColorSetV1::new();
+        // Sphere leaves each one-mana grant alone. Its own color and the
+        // independent triggers still need room, even on a restricted land.
+        if self == Self::DampingSphere {
+            for &color in extra.as_slice() {
+                if PLAIN.fits(state, player, source, (color, 1), false, None) {
+                    result.push(color);
+                }
+            }
+        } else if PLAIN.fits(state, player, source, (self.output(), 1), false, None) {
+            let mut raw = ManaColorSetV1::new();
+            available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+            if !menu(state, player, source, &raw, self).plain {
+                result.push(self.output());
+            }
+        }
+        result
+    }
+}
+
+pub(super) fn replacement(state: &GameState, source: ObjectId) -> Option<Replacement> {
+    // Once Contamination has reduced the output to one B, Sphere no longer
+    // applies. In the opposite order Contamination still gives one B.
+    if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source) {
+        Some(Replacement::Contamination)
+    } else if crate::eternal_sideboard_s1g_v1::damps(state, source) {
+        Some(Replacement::DampingSphere)
+    } else {
+        None
+    }
+}
+
+// Sphere needs the original {C} selector even when it cannot fit, so a
+// paid tap cannot take the free tap's place.
+pub(super) fn menu_checks_tap(
+    state: &GameState,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    replacement(state, source)
+        .is_some_and(|effect| color == ManaColor::C || effect.applies(amount >= 2))
+}
+
+pub(super) fn conditional_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    amount: u8,
+) -> bool {
+    amount == 0
+        || menu_checks_tap(state, source, color, amount)
+        || PLAIN.fits(
+            state,
+            player,
+            source,
+            (color, usize::from(amount)),
+            true,
+            None,
+        )
+}
+
+pub(super) fn menu(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    raw: &ManaColorSetV1,
+    replacement: Replacement,
+) -> Menu {
+    let output = replacement.output();
+    let mut result = Menu {
+        colors: ManaColorSetV1::new(),
+        alternatives: Vec::new(),
+        implicit: None,
+        output,
+        plain: false,
+    };
+    let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
+        return result;
+    };
+    let grants = crate::standard_legends_v1::katilda_mana_colors(state, source);
+    let moon = crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source);
+    let mut primary = ManaColorSetV1::new();
+    def.primary_mana_ability_choices_into(
+        state.objects.get(source).mana_choice_color(),
+        &mut primary,
+    );
+    let mut seen = Vec::new();
+    let mut first = true;
+    let mut offer = |result: &mut Menu, ability, tap: Tap, printed: bool, amount: Option<usize>| {
+        let multiple = amount.is_some_and(|n| n >= 2) && mana_ability_cost_taps_source(tap.cost);
+        // An existing C keeps its own action. Remember its cost and effects
+        // when grouping subsequent abilities that Sphere reduces to C.
+        if !replacement.applies(multiple) {
+            if let Printed(color) = ability {
+                if color == ManaColor::C {
+                    first = false;
+                    seen.push(tap);
+                    if !tap.fits(state, player, source, (color, 1), printed, None) {
+                        return;
+                    }
+                }
+                result.colors.push(color);
+            }
+            return;
+        }
+        let duplicate = seen.contains(&tap);
+        if !duplicate {
+            seen.push(tap);
+        }
+        let targets = if let (true, Printed(color)) = (printed, ability) {
+            unreplaced_mana_cost_targets(player, source, color, state)
+        } else {
+            Vec::new()
+        };
+        if !targets.is_empty() {
+            for target in targets {
+                // CR 106.12b: a replacement has to survive paying the cost.
+                // Only a victim supplying this effect warrants a projection.
+                let projected;
+                let (board, victim, after) = if tap.cost
+                    == ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
+                    && card_def::CARD_DEFS[state.objects.get(target).card_def as usize].name
+                        == replacement.source_name()
+                {
+                    projected = without_victim(state, target);
+                    let after = self::replacement(&projected, source)
+                        .filter(|effect| effect.applies(multiple))
+                        .map(Replacement::output);
+                    (&projected, None, after)
+                } else {
+                    (state, Some(target), Some(output))
+                };
+                // Quarry's five colors collapse only while a replacement
+                // still changes their output for this particular victim.
+                let production = match (after, amount) {
+                    (Some(color), _) if !duplicate => (color, 1),
+                    (None, Some(n)) => (ability.original_color(), n),
+                    _ => continue,
+                };
+                if tap.fits(board, player, source, production, printed, victim) {
+                    result.alternatives.push(((ability, Some(target)), after));
+                }
+            }
+        } else if !duplicate {
+            // A full pool must not silently switch a free action to a paid
+            // one. Even if the first tap cannot fit, keep the other selectors.
+            let implicit = first && matches!(ability, Printed(_));
+            first = false;
+            if !tap.fits(state, player, source, (output, 1), printed, None) {
+                return;
+            }
+            result.plain |= tap == PLAIN;
+            if let (true, Printed(color)) = (implicit, ability) {
+                result.implicit = Some(color);
+                result.colors.push(output);
+            } else {
+                result.alternatives.push(((ability, None), Some(output)));
+            }
+        }
+    };
+
+    // Use the same payable colors and order as the unreplaced menu. A
+    // grant in that menu always precedes the printed rows.
+    for &color in raw.as_slice() {
+        if moon || grants.contains(&color) {
+            offer(&mut result, Printed(color), PLAIN, false, Some(1));
+            continue;
+        }
+        let mut tap = PLAIN;
+        let mut amount = Some(1);
+        let rich = if primary.contains(color) {
+            tap.printed_observer =
+                matches!(
+                    def.name,
+                    crate::eternal_premodern_p1a_v1::GEMSTONE_MINE
+                        | crate::eternal_premodern_p2c_v1::UNDISCOVERED_PARADISE
+                ) || crate::eternal_pauper_e8b_v1::depletion_counters(state, source) != 0;
+            if let (None, Some(value)) = (def.mana_ability_def, def.conditional_tap_yield) {
+                amount = usize::try_from(evaluate_dynamic_value(state, value, player)).ok();
+            }
+            def.mana_ability_def
+        } else if let Some(additional) =
+            active_additional_mana_choice(state, player, source, def, color)
+        {
+            tap.mana_cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
+                state,
+                source,
+                additional.mana_cost,
+            );
+            Some(additional.ability)
+        } else {
+            // A restricted tap for one keeps its own color under Sphere.
+            if replacement == Replacement::DampingSphere {
+                result.colors.push(color);
+            }
+            continue;
+        };
+        if let Some(rich) = rich {
+            tap.cost = rich.cost;
+            tap.damage = rich.controller_damage;
+            tap.restriction = printed_restriction(def.name, rich.cost);
+            amount = match rich.amount {
+                ManaAbilityAmountDef::FixedColorsV1(colors) => Some(colors.len()),
+                ManaAbilityAmountDef::EachControlledPermanentColor => {
+                    Some(crate::bloom_tender_mana_v1::colors(state, player).len())
+                }
+                amount => rich_mana_ability_amount_for_source_v1(amount, player, source, state)
+                    .ok()
+                    .map(usize::from),
+            };
+        }
+        tap.empty = amount == Some(0);
+        offer(&mut result, Printed(color), tap, true, amount);
+    }
+
+    // Plaza's conditional plain tap can share every original color with
+    // its restricted ability. Keep the restriction independently addressable.
+    if replacement == Replacement::Contamination
+        && !moon
+        && !def.restricted_mana_abilities.is_empty()
+        && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+        && crate::standard_cards_v1::mana_abilities_active(state, source, def)
+    {
+        for ability in def.restricted_mana_abilities {
+            if let Some(&color) = ability
+                .colors
+                .iter()
+                .find(|&&c| raw.contains(c) && !grants.contains(&c))
+            {
+                if let Some(restriction) =
+                    mana::resolved_source_restriction_v60(state, source, ability.restriction)
+                {
+                    offer(
+                        &mut result,
+                        Restricted(color),
+                        Tap {
+                            restriction: Some(restriction),
+                            ..PLAIN
+                        },
+                        true,
+                        Some(1),
+                    );
+                }
+            }
+        }
+    }
+    result
+}

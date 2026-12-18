@@ -8,12 +8,14 @@
 use crate::engine::{self, Action, Decision};
 use crate::ids::{ObjectId, PlayerId};
 use crate::rl_session::FastActorCurrentCandidateProofV1;
-use crate::state::GameState;
+use crate::state::{GameState, Target};
 use crate::surface_v2::{
     HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SurfaceAction, SurfaceDecision,
 };
 use serde::{Deserialize, Serialize};
 mod hunter_order_v45;
+#[cfg(test)]
+mod xmage_combat_tests;
 pub use hunter_order_v45::TriggerOrderContextV45;
 
 pub const POLICY_SURFACE_VERSION: u32 = 5;
@@ -30,6 +32,22 @@ pub enum PolicySurfaceStageV5 {
     Surface,
     AttackerInclusion,
     BlockerInclusion,
+}
+
+/// How the policy layer asks combat declarations. The engine and H2 keep
+/// their aggregate declarations either way; only the policy questions differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombatDecisionsV1 {
+    /// One include/exclude answer per candidate: attackers in the engine's
+    /// order, blockers attacker by attacker in H2's reshape order.
+    #[default]
+    Legacy,
+    /// XMage's `selectAttackersOneAtATime` / `selectBlockersOneAtATime`: one
+    /// decision per eligible attacker (sorted by id) choosing the defender it
+    /// attacks or none, then one per possible blocker (sorted by id) choosing
+    /// the attacker it blocks or none.
+    Xmage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +79,26 @@ pub enum PolicyDecisionV5 {
         player: PlayerId,
         attacker: ObjectId,
         blocker: ObjectId,
+        candidate_index: u32,
+        candidate_count: u32,
+    },
+    /// XMage attacks: what `attacker` attacks. `options` are exactly the
+    /// answers that keep a legal declaration: `None` (no attack) first when
+    /// offered, then each defender (the player, then their planeswalkers).
+    AttackerTarget {
+        player: PlayerId,
+        attacker: ObjectId,
+        options: Vec<Option<Target>>,
+        candidate_index: u32,
+        candidate_count: u32,
+    },
+    /// XMage blocks: which attacker `blocker` blocks. `options` are exactly
+    /// the answers that keep a legal declaration: `None` (no block) first
+    /// when offered, then attackers by id.
+    BlockerTarget {
+        player: PlayerId,
+        blocker: ObjectId,
+        options: Vec<Option<ObjectId>>,
         candidate_index: u32,
         candidate_count: u32,
     },
@@ -108,7 +146,9 @@ impl PolicyDecisionV5 {
                 }
             },
             PolicyDecisionV5::AttackerInclusion { player, .. }
-            | PolicyDecisionV5::BlockerInclusion { player, .. } => Some(*player),
+            | PolicyDecisionV5::BlockerInclusion { player, .. }
+            | PolicyDecisionV5::AttackerTarget { player, .. }
+            | PolicyDecisionV5::BlockerTarget { player, .. } => Some(*player),
         }
     }
 
@@ -121,6 +161,16 @@ impl PolicyDecisionV5 {
                 ..
             }
             | PolicyDecisionV5::BlockerInclusion {
+                candidate_index,
+                candidate_count,
+                ..
+            }
+            | PolicyDecisionV5::AttackerTarget {
+                candidate_index,
+                candidate_count,
+                ..
+            }
+            | PolicyDecisionV5::BlockerTarget {
                 candidate_index,
                 candidate_count,
                 ..
@@ -152,6 +202,18 @@ pub enum PolicyActionV5 {
         blocker: ObjectId,
         include: bool,
     },
+    /// Answers `PolicyDecisionV5::AttackerTarget`; `None` is no attack.
+    ChooseAttackerTarget {
+        actor: PlayerId,
+        attacker: ObjectId,
+        defender: Option<Target>,
+    },
+    /// Answers `PolicyDecisionV5::BlockerTarget`; `None` is no block.
+    ChooseBlockerTarget {
+        actor: PlayerId,
+        blocker: ObjectId,
+        attacker: Option<ObjectId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,6 +232,30 @@ enum CombatScanV5 {
         ordered_candidates: Vec<ObjectId>,
         cursor: usize,
         selected: Vec<ObjectId>,
+        binding: CombatScanBindingV5,
+    },
+    /// `CombatDecisionsV1::Xmage` attacks: the eligible attackers sorted by
+    /// id, and the defender chosen for each answered one (`None`: no attack).
+    /// The declaration lists the attackers in the engine's `eligible` order,
+    /// as the inclusion scan's does.
+    AttackerTargets {
+        player: PlayerId,
+        eligible: Vec<ObjectId>,
+        ordered_candidates: Vec<ObjectId>,
+        cursor: usize,
+        chosen: Vec<Option<Target>>,
+        binding: CombatScanBindingV5,
+    },
+    /// `CombatDecisionsV1::Xmage` blocks: H2's whole reshape (each attacker
+    /// with its legal blockers, in H2's order), its distinct blockers sorted
+    /// by id, and the attacker chosen for each answered one (`None`: no
+    /// block).
+    BlockerTargets {
+        player: PlayerId,
+        attackers: Vec<(ObjectId, Vec<ObjectId>)>,
+        ordered_candidates: Vec<ObjectId>,
+        cursor: usize,
+        chosen: Vec<Option<ObjectId>>,
         binding: CombatScanBindingV5,
     },
 }
@@ -200,18 +286,73 @@ pub(crate) enum FastActorInPlaceApplyErrorV1 {
 }
 
 impl CombatScanV5 {
+    fn player(&self) -> PlayerId {
+        match self {
+            CombatScanV5::Attackers { player, .. }
+            | CombatScanV5::Blockers { player, .. }
+            | CombatScanV5::AttackerTargets { player, .. }
+            | CombatScanV5::BlockerTargets { player, .. } => *player,
+        }
+    }
+
+    fn binding(&self) -> CombatScanBindingV5 {
+        match self {
+            CombatScanV5::Attackers { binding, .. }
+            | CombatScanV5::Blockers { binding, .. }
+            | CombatScanV5::AttackerTargets { binding, .. }
+            | CombatScanV5::BlockerTargets { binding, .. } => *binding,
+        }
+    }
+
+    fn binding_mut(&mut self) -> &mut CombatScanBindingV5 {
+        match self {
+            CombatScanV5::Attackers { binding, .. }
+            | CombatScanV5::Blockers { binding, .. }
+            | CombatScanV5::AttackerTargets { binding, .. }
+            | CombatScanV5::BlockerTargets { binding, .. } => binding,
+        }
+    }
+
+    /// The scan's candidates in asking order and the cursor into them.
+    fn progress(&self) -> (&[ObjectId], usize) {
+        match self {
+            CombatScanV5::Attackers {
+                ordered_candidates,
+                cursor,
+                ..
+            }
+            | CombatScanV5::Blockers {
+                ordered_candidates,
+                cursor,
+                ..
+            }
+            | CombatScanV5::AttackerTargets {
+                ordered_candidates,
+                cursor,
+                ..
+            }
+            | CombatScanV5::BlockerTargets {
+                ordered_candidates,
+                cursor,
+                ..
+            } => (ordered_candidates, *cursor),
+        }
+    }
+
+    fn is_xmage(&self) -> bool {
+        matches!(
+            self,
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. }
+        )
+    }
+
     fn validate_binding(
         &self,
         state: &GameState,
         surface: &HarnessSurfaceV2,
         mode: EnvironmentBindingModeV5,
     ) -> Result<(), String> {
-        let binding = match self {
-            CombatScanV5::Attackers { binding, .. } | CombatScanV5::Blockers { binding, .. } => {
-                *binding
-            }
-        };
-        let valid = match (binding, mode) {
+        let valid = match (self.binding(), mode) {
             (CombatScanBindingV5::ExactSurfaceHash(expected), EnvironmentBindingModeV5::Exact) => {
                 surface_binding_hash(state, surface)? == expected
             }
@@ -229,12 +370,7 @@ impl CombatScanV5 {
     }
 
     fn rebind_owned_revision(&mut self, revision: u64) -> Result<(), String> {
-        let binding = match self {
-            CombatScanV5::Attackers { binding, .. } | CombatScanV5::Blockers { binding, .. } => {
-                binding
-            }
-        };
-        match binding {
+        match self.binding_mut() {
             CombatScanBindingV5::OwnedEnvironmentRevision(bound) => {
                 *bound = revision;
                 Ok(())
@@ -245,47 +381,50 @@ impl CombatScanV5 {
         }
     }
 
+    /// The units answered with an attack or a block so far, in asking order.
+    fn selected(&self) -> Vec<ObjectId> {
+        match self {
+            CombatScanV5::Attackers { selected, .. } | CombatScanV5::Blockers { selected, .. } => {
+                selected.clone()
+            }
+            CombatScanV5::AttackerTargets {
+                ordered_candidates,
+                chosen,
+                ..
+            } => answered_with_some(ordered_candidates, chosen),
+            CombatScanV5::BlockerTargets {
+                ordered_candidates,
+                chosen,
+                ..
+            } => answered_with_some(ordered_candidates, chosen),
+        }
+    }
+
     fn context_for(&self, observer: PlayerId) -> Result<PolicySurfaceContextIdsV5, String> {
         self.validate_shape()?;
-        let (stage, player, attacker, candidates, cursor, selected) = match self {
-            CombatScanV5::Attackers {
-                player,
-                ordered_candidates,
-                cursor,
-                selected,
-                ..
-            } => (
-                PolicySurfaceStageV5::AttackerInclusion,
-                *player,
-                None,
-                ordered_candidates,
-                *cursor,
-                selected,
-            ),
-            CombatScanV5::Blockers {
-                player,
-                attacker,
-                ordered_candidates,
-                cursor,
-                selected,
-                ..
-            } => (
-                PolicySurfaceStageV5::BlockerInclusion,
-                *player,
-                Some(*attacker),
-                ordered_candidates,
-                *cursor,
-                selected,
-            ),
+        let (candidates, cursor) = self.progress();
+        let (stage, attacker) = match self {
+            CombatScanV5::Attackers { .. } => (PolicySurfaceStageV5::AttackerInclusion, None),
+            CombatScanV5::Blockers { attacker, .. } => {
+                (PolicySurfaceStageV5::BlockerInclusion, Some(*attacker))
+            }
+            // The stage is a frozen contract's (flat-policy-v1 digests its
+            // match), so XMage scans present the attack and block stages.
+            CombatScanV5::AttackerTargets { .. } => (PolicySurfaceStageV5::AttackerInclusion, None),
+            CombatScanV5::BlockerTargets { .. } => (PolicySurfaceStageV5::BlockerInclusion, None),
         };
-        let private_combat_selection = if observer == player {
+        // An XMage scan has no fixed attacker. Its `selected` are the
+        // answered units that attack or block, in asking order; with
+        // `current_candidate` and `remaining_after_current` they partition
+        // the scan. Each answered unit's choice is `xmage_*_progress_v1`.
+        let private_combat_selection = if observer == self.player() {
             Some(PrivateCombatSelectionIdsV5 {
                 attacker,
                 candidate_index: u32::try_from(cursor)
                     .map_err(|_| "combat scan candidate index exceeds u32".to_string())?,
                 candidate_count: u32::try_from(candidates.len())
                     .map_err(|_| "combat scan candidate count exceeds u32".to_string())?,
-                selected: selected.clone(),
+                selected: self.selected(),
                 current_candidate: candidates[cursor],
                 remaining_after_current: candidates[(cursor + 1)..].to_vec(),
             })
@@ -299,28 +438,27 @@ impl CombatScanV5 {
     }
 
     fn validate_shape(&self) -> Result<(), String> {
-        let (candidates, cursor, selected) = match self {
-            CombatScanV5::Attackers {
-                ordered_candidates,
-                cursor,
-                selected,
-                ..
-            }
-            | CombatScanV5::Blockers {
-                ordered_candidates,
-                cursor,
-                selected,
-                ..
-            } => (ordered_candidates, *cursor, selected),
-        };
+        let (candidates, cursor) = self.progress();
         if candidates.is_empty() || cursor >= candidates.len() {
             return Err("invalid empty or exhausted policy combat scan".to_string());
         }
-        if selected.len() > cursor {
-            return Err("invalid policy combat scan selected prefix length".to_string());
-        }
-        if selected.iter().any(|id| !candidates[..cursor].contains(id)) {
-            return Err("invalid policy combat scan selection outside answered prefix".to_string());
+        let answered = match self {
+            CombatScanV5::Attackers { selected, .. } | CombatScanV5::Blockers { selected, .. } => {
+                if selected.len() > cursor {
+                    return Err("invalid policy combat scan selected prefix length".to_string());
+                }
+                if selected.iter().any(|id| !candidates[..cursor].contains(id)) {
+                    return Err(
+                        "invalid policy combat scan selection outside answered prefix".to_string(),
+                    );
+                }
+                return Ok(());
+            }
+            CombatScanV5::AttackerTargets { chosen, .. } => chosen.len(),
+            CombatScanV5::BlockerTargets { chosen, .. } => chosen.len(),
+        };
+        if answered != cursor {
+            return Err("invalid policy combat scan answered prefix length".to_string());
         }
         Ok(())
     }
@@ -329,7 +467,7 @@ impl CombatScanV5 {
     /// the current candidate keeps at least one completion that the engine's
     /// own aggregate validator accepts. Otherwise the engine's refusal of the
     /// largest completion, which names the requirement that can no longer be
-    /// met.
+    /// met. Inclusion scans only; an XMage scan's rule is `xmage_options`.
     ///
     /// Probing the smallest and the largest completion is exact for the
     /// current requirements. Without a cost to attack, attacker legality is
@@ -349,36 +487,367 @@ impl CombatScanV5 {
         surface: &HarnessSurfaceV2,
         include: bool,
     ) -> Result<(), String> {
-        let (candidates, cursor, selected) = match self {
-            CombatScanV5::Attackers {
-                ordered_candidates,
-                cursor,
+        let (candidates, cursor) = self.progress();
+        let rest = &candidates[(cursor + 1)..];
+        match self {
+            CombatScanV5::Attackers { selected, .. } => inclusion_keeps_a_legal_completion(
                 selected,
-                ..
-            }
-            | CombatScanV5::Blockers {
-                ordered_candidates,
-                cursor,
+                candidates[cursor],
+                include,
+                rest,
+                |d| engine::validate_declare_attackers(state, d),
+            ),
+            CombatScanV5::Blockers {
+                attacker, selected, ..
+            } => inclusion_keeps_a_legal_completion(
                 selected,
+                candidates[cursor],
+                include,
+                rest,
+                |d| surface.validate_declare_blockers_for_attacker(state, *attacker, d),
+            ),
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+                Err("an XMage combat scan offers its options directly".to_string())
+            }
+        }
+    }
+
+    /// The options an XMage scan offers its current unit: exactly the
+    /// answers that keep a completion the engine accepts, `None` first.
+    fn xmage_options(&self, state: &GameState) -> Result<XmageOptionsV1, String> {
+        let (candidates, cursor) = self.progress();
+        let current = candidates[cursor];
+        let options = match self {
+            CombatScanV5::AttackerTargets {
+                ordered_candidates,
+                chosen,
                 ..
-            } => (ordered_candidates, *cursor, selected),
-        };
-        let validate = |declared: &[ObjectId]| match self {
-            CombatScanV5::Attackers { .. } => engine::validate_declare_attackers(state, declared),
-            CombatScanV5::Blockers { attacker, .. } => {
-                surface.validate_declare_blockers_for_attacker(state, *attacker, declared)
+            } => {
+                // A defender never changes the declaration's legality, only
+                // whether the attacker is in it: the inclusion rule decides.
+                let selected = answered_with_some(ordered_candidates, chosen);
+                let rest = &candidates[(cursor + 1)..];
+                let keeps = |include| {
+                    inclusion_keeps_a_legal_completion(&selected, current, include, rest, |d| {
+                        engine::validate_declare_attackers(state, d)
+                    })
+                    .is_ok()
+                };
+                let mut options = Vec::new();
+                if keeps(false) {
+                    options.push(None);
+                }
+                if keeps(true) {
+                    options.extend(
+                        crate::attack_target_v1::candidates_for(state, current)
+                            .into_iter()
+                            .map(Some),
+                    );
+                }
+                XmageOptionsV1::Attack(options)
+            }
+            CombatScanV5::BlockerTargets {
+                attackers,
+                ordered_candidates,
+                chosen,
+                ..
+            } => {
+                let mut offered: Vec<ObjectId> = attackers
+                    .iter()
+                    .filter(|(_, blockers)| blockers.contains(&current))
+                    .map(|(attacker, _)| *attacker)
+                    .collect();
+                offered.sort_unstable();
+                let options = std::iter::once(None)
+                    .chain(offered.into_iter().map(Some))
+                    .filter(|option| {
+                        let mut answered = chosen.clone();
+                        answered.push(*option);
+                        blocks_keep_a_legal_completion(
+                            state,
+                            attackers,
+                            ordered_candidates,
+                            &answered,
+                        )
+                    })
+                    .collect();
+                XmageOptionsV1::Block(options)
+            }
+            CombatScanV5::Attackers { .. } | CombatScanV5::Blockers { .. } => {
+                return Err("an inclusion scan offers include or exclude".to_string());
             }
         };
-        let mut smallest = selected.clone();
-        if include {
-            smallest.push(candidates[cursor]);
+        if options.is_empty() {
+            return Err("XMage combat scan has no legal option".to_string());
         }
-        if validate(&smallest).is_ok() {
-            return Ok(());
+        Ok(options)
+    }
+
+    /// Checks that `action` answers this XMage scan's current unit with an
+    /// offered option; returns that answer.
+    fn xmage_answer(
+        &self,
+        state: &GameState,
+        action: &PolicyActionV5,
+    ) -> Result<XmageAnswerV1, String> {
+        let (candidates, cursor) = self.progress();
+        let (actor, unit, answer) = match action {
+            PolicyActionV5::ChooseAttackerTarget {
+                actor,
+                attacker,
+                defender,
+            } => (*actor, *attacker, XmageAnswerV1::Attack(*defender)),
+            PolicyActionV5::ChooseBlockerTarget {
+                actor,
+                blocker,
+                attacker,
+            } => (*actor, *blocker, XmageAnswerV1::Block(*attacker)),
+            _ => return Err("policy action kind does not match active combat scan".to_string()),
+        };
+        if actor != self.player() {
+            return Err("stale policy combat scan actor binding".to_string());
         }
-        let mut largest = smallest;
-        largest.extend_from_slice(&candidates[(cursor + 1)..]);
-        validate(&largest)
+        if unit != candidates[cursor] {
+            return Err("stale policy combat scan candidate binding".to_string());
+        }
+        let offered = match (self.xmage_options(state)?, answer) {
+            (XmageOptionsV1::Attack(options), XmageAnswerV1::Attack(defender)) => {
+                options.contains(&defender)
+            }
+            (XmageOptionsV1::Block(options), XmageAnswerV1::Block(attacker)) => {
+                options.contains(&attacker)
+            }
+            _ => return Err("policy action kind does not match active combat scan".to_string()),
+        };
+        if !offered {
+            return Err("combat option does not keep a legal declaration".to_string());
+        }
+        Ok(answer)
+    }
+
+    /// Records an answer `xmage_answer` accepted; true when it was the last.
+    fn record_xmage_answer(&mut self, answer: XmageAnswerV1) -> Result<bool, String> {
+        match (self, answer) {
+            (
+                CombatScanV5::AttackerTargets {
+                    ordered_candidates,
+                    cursor,
+                    chosen,
+                    ..
+                },
+                XmageAnswerV1::Attack(defender),
+            ) => {
+                chosen.push(defender);
+                *cursor += 1;
+                Ok(*cursor == ordered_candidates.len())
+            }
+            (
+                CombatScanV5::BlockerTargets {
+                    ordered_candidates,
+                    cursor,
+                    chosen,
+                    ..
+                },
+                XmageAnswerV1::Block(attacker),
+            ) => {
+                chosen.push(attacker);
+                *cursor += 1;
+                Ok(*cursor == ordered_candidates.len())
+            }
+            _ => Err("policy action kind does not match active combat scan".to_string()),
+        }
+    }
+
+    /// The declaration a completed XMage scan commits, in the order the
+    /// inclusion scans send it: the attackers (in the engine's eligible
+    /// order) with their defenders, or the engine's `(blocker, attacker)`
+    /// blocks.
+    fn xmage_declaration(&self) -> Result<XmageDeclarationV1, String> {
+        match self {
+            CombatScanV5::AttackerTargets {
+                eligible,
+                ordered_candidates,
+                chosen,
+                ..
+            } if chosen.len() == ordered_candidates.len() => Ok(XmageDeclarationV1::Attacks(
+                eligible
+                    .iter()
+                    .filter_map(|attacker| {
+                        let index = ordered_candidates.binary_search(attacker).ok()?;
+                        chosen[index].map(|defender| (*attacker, defender))
+                    })
+                    .collect(),
+            )),
+            // In H2's attacker order, each attacker's blockers in its legal
+            // order: the order the inclusion scans accumulate.
+            CombatScanV5::BlockerTargets {
+                attackers,
+                ordered_candidates,
+                chosen,
+                ..
+            } if chosen.len() == ordered_candidates.len() => {
+                let blocks = |attacker: ObjectId, blocker: &ObjectId| {
+                    let index = ordered_candidates.binary_search(blocker).ok()?;
+                    (chosen[index] == Some(attacker)).then_some((*blocker, attacker))
+                };
+                Ok(XmageDeclarationV1::Blocks(
+                    attackers
+                        .iter()
+                        .flat_map(|(attacker, legal)| {
+                            legal.iter().filter_map(move |b| blocks(*attacker, b))
+                        })
+                        .collect(),
+                ))
+            }
+            _ => Err("XMage combat scan is not complete".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum XmageOptionsV1 {
+    Attack(Vec<Option<Target>>),
+    Block(Vec<Option<ObjectId>>),
+}
+
+impl XmageOptionsV1 {
+    fn is_empty(&self) -> bool {
+        match self {
+            XmageOptionsV1::Attack(options) => options.is_empty(),
+            XmageOptionsV1::Block(options) => options.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum XmageAnswerV1 {
+    Attack(Option<Target>),
+    Block(Option<ObjectId>),
+}
+
+enum XmageDeclarationV1 {
+    Attacks(Vec<(ObjectId, Target)>),
+    Blocks(Vec<(ObjectId, ObjectId)>),
+}
+
+impl XmageDeclarationV1 {
+    /// The engine's own aggregate validator.
+    fn validate(&self, state: &GameState) -> Result<(), String> {
+        match self {
+            XmageDeclarationV1::Attacks(attacks) => {
+                let attackers: Vec<ObjectId> = attacks.iter().map(|(a, _)| *a).collect();
+                engine::validate_declare_attackers(state, &attackers)
+            }
+            XmageDeclarationV1::Blocks(blocks) => engine::validate_declare_blockers(state, blocks),
+        }
+    }
+}
+
+fn answered_with_some<T>(units: &[ObjectId], chosen: &[Option<T>]) -> Vec<ObjectId> {
+    units
+        .iter()
+        .zip(chosen)
+        .filter(|(_, choice)| choice.is_some())
+        .map(|(unit, _)| *unit)
+        .collect()
+}
+
+/// `Ok` iff some completion of an inclusion prefix (`selected`, then
+/// `include` for `current`, then any subset of `rest`) passes `validate`,
+/// probing the smallest and the largest completion (see
+/// `CombatScanV5::answer_keeps_a_legal_completion`).
+fn inclusion_keeps_a_legal_completion(
+    selected: &[ObjectId],
+    current: ObjectId,
+    include: bool,
+    rest: &[ObjectId],
+    validate: impl Fn(&[ObjectId]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut smallest = selected.to_vec();
+    if include {
+        smallest.push(current);
+    }
+    if validate(&smallest).is_ok() {
+        return Ok(());
+    }
+    let mut largest = smallest;
+    largest.extend_from_slice(rest);
+    validate(&largest)
+}
+
+/// Whether the blocks `chosen` for a prefix of `blockers` (`None`: no
+/// block) extend to a declaration the engine accepts. Its only block
+/// requirement is a minimum count per attacker (zero, or at least the
+/// minimum: `engine::validate_declare_blockers`), so the unanswered
+/// blockers must cover every blocked attacker's deficit, each blocker at
+/// most once: a bipartite matching of deficit slots to blockers able to
+/// block that attacker. Any other blocker can stay home. A requirement of
+/// another shape must extend this check; its tests compare it with the
+/// engine's validator by brute force.
+fn blocks_keep_a_legal_completion(
+    state: &GameState,
+    attackers: &[(ObjectId, Vec<ObjectId>)],
+    blockers: &[ObjectId],
+    chosen: &[Option<ObjectId>],
+) -> bool {
+    let remaining = &blockers[chosen.len()..];
+    let mut slots: Vec<&[ObjectId]> = Vec::new();
+    for (attacker, legal) in attackers {
+        let count = chosen.iter().filter(|c| **c == Some(*attacker)).count();
+        if count > 0 {
+            let deficit = engine::minimum_blockers_required(state, *attacker).saturating_sub(count);
+            slots.extend(std::iter::repeat_n(legal.as_slice(), deficit));
+        }
+    }
+    if slots.len() > remaining.len() {
+        return false;
+    }
+    // Kuhn's augmenting paths: `owner[j]` is the slot remaining blocker j covers.
+    fn augment(
+        slot: usize,
+        slots: &[&[ObjectId]],
+        remaining: &[ObjectId],
+        owner: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for (j, blocker) in remaining.iter().enumerate() {
+            if seen[j] || !slots[slot].contains(blocker) {
+                continue;
+            }
+            seen[j] = true;
+            if owner[j].is_none_or(|other| augment(other, slots, remaining, owner, seen)) {
+                owner[j] = Some(slot);
+                return true;
+            }
+        }
+        false
+    }
+    let mut owner = vec![None; remaining.len()];
+    (0..slots.len()).all(|slot| {
+        let mut seen = vec![false; remaining.len()];
+        augment(slot, &slots, remaining, &mut owner, &mut seen)
+    })
+}
+
+/// An XMage combat scan's progress, for a state encoder: the unit being
+/// asked, each answered unit with its choice (`None`: no attack or no
+/// block), and the units still to ask, all in the scan's id order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct XmageCombatProgressV1<T> {
+    pub current: ObjectId,
+    pub decided: Vec<(ObjectId, Option<T>)>,
+    pub remaining: Vec<ObjectId>,
+}
+
+fn xmage_progress<T: Copy>(
+    units: &[ObjectId],
+    cursor: usize,
+    chosen: &[Option<T>],
+) -> XmageCombatProgressV1<T> {
+    XmageCombatProgressV1 {
+        current: units[cursor],
+        decided: units.iter().copied().zip(chosen.iter().copied()).collect(),
+        remaining: units[(cursor + 1)..].to_vec(),
     }
 }
 
@@ -474,6 +943,8 @@ pub struct PolicySurfaceV5 {
     /// (#1036) and switches off again when that group commits.
     trigger_order_next_open_v1: bool,
     limited_appendix_v1: LimitedAppendixV1,
+    /// How each player (by `PlayerId` index) is asked its combat declarations.
+    combat_decisions_v1: [CombatDecisionsV1; 2],
     /// W1 producer (lead ruling 7 (a)): where each presented decision fell
     /// in the committed stream, as (seat, event-history length, observation
     /// journal length), oldest first. A seat's marks bound the batches its
@@ -982,6 +1453,11 @@ impl PolicySurfaceV5 {
                 selected: selected.clone(),
                 blockers,
             },
+            // The W1 payload carries inclusion scans only: an XMage scan is
+            // refused (`combat_untracked`) like any untracked combat.
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+                return None;
+            }
         };
         Some(SurfaceContextV1 {
             scalars: self.inner.infoset_scalars_with_reshapes_v1()?,
@@ -1112,6 +1588,7 @@ impl PolicySurfaceV5 {
             limited40_trigger_order_next_v1: false,
             trigger_order_next_open_v1: false,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
+            combat_decisions_v1: [CombatDecisionsV1::Legacy; 2],
             infoset_marks_v1: Default::default(),
         }
     }
@@ -1128,6 +1605,7 @@ impl PolicySurfaceV5 {
             limited40_trigger_order_next_v1: false,
             trigger_order_next_open_v1: false,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
+            combat_decisions_v1: [CombatDecisionsV1::Legacy; 2],
             infoset_marks_v1: Default::default(),
         }
     }
@@ -1138,6 +1616,67 @@ impl PolicySurfaceV5 {
 
     pub(crate) fn limited_appendix_v1(&self) -> LimitedAppendixV1 {
         self.limited_appendix_v1
+    }
+
+    /// Selects how combat declarations are asked, for both players. Refused
+    /// while a combat scan is in progress, so a scan never changes style
+    /// midway.
+    #[cfg(test)]
+    pub(crate) fn set_combat_decisions_v1(
+        &mut self,
+        mode: CombatDecisionsV1,
+    ) -> Result<(), String> {
+        self.set_combat_decisions_by_player_v1([mode; 2])
+    }
+
+    /// Selects each player's combat question style (by `PlayerId` index): a
+    /// declaration is asked in the style of the player who answers it (the
+    /// attacker's controller for attacks, the defender for blocks), so a
+    /// player whose policy reads legacy questions gets them whatever its
+    /// opponent's style. The engine's declarations are the same either way.
+    pub(crate) fn set_combat_decisions_by_player_v1(
+        &mut self,
+        modes: [CombatDecisionsV1; 2],
+    ) -> Result<(), String> {
+        if self.scan.is_some() && modes != self.combat_decisions_v1 {
+            return Err("combat decision style cannot change during a combat scan".into());
+        }
+        self.combat_decisions_v1 = modes;
+        Ok(())
+    }
+
+    pub(crate) fn combat_decisions_by_player_v1(&self) -> [CombatDecisionsV1; 2] {
+        self.combat_decisions_v1
+    }
+
+    /// The live XMage attack scan's progress: the attacker being asked,
+    /// each answered attacker with its defender (`None`: no attack), and the
+    /// attackers still to ask. None at every other decision.
+    pub(crate) fn xmage_attack_progress_v1(&self) -> Option<XmageCombatProgressV1<Target>> {
+        match &self.scan {
+            Some(CombatScanV5::AttackerTargets {
+                ordered_candidates,
+                cursor,
+                chosen,
+                ..
+            }) => Some(xmage_progress(ordered_candidates, *cursor, chosen)),
+            _ => None,
+        }
+    }
+
+    /// The live XMage block scan's progress: the blocker being asked, each
+    /// answered blocker with the attacker it blocks (`None`: no block), and
+    /// the blockers still to ask. None at every other decision.
+    pub(crate) fn xmage_block_progress_v1(&self) -> Option<XmageCombatProgressV1<ObjectId>> {
+        match &self.scan {
+            Some(CombatScanV5::BlockerTargets {
+                ordered_candidates,
+                cursor,
+                chosen,
+                ..
+            }) => Some(xmage_progress(ordered_candidates, *cursor, chosen)),
+            _ => None,
+        }
     }
 
     pub fn harness_surface(&self) -> &HarnessSurfaceV2 {
@@ -1176,6 +1715,28 @@ impl PolicySurfaceV5 {
         self.scan.is_some()
     }
 
+    /// Read-only view of an open legacy (include/exclude) combat scan for the
+    /// XMage graph encoder: the candidates answered so far and the ones
+    /// answered "include". None for the XMage scans, which have
+    /// `xmage_attack_progress_v1` / `xmage_block_progress_v1`.
+    pub(crate) fn combat_scan_progress_v1(&self) -> Option<(&[ObjectId], &[ObjectId])> {
+        match self.scan.as_ref()? {
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => None,
+            CombatScanV5::Attackers {
+                ordered_candidates,
+                cursor,
+                selected,
+                ..
+            }
+            | CombatScanV5::Blockers {
+                ordered_candidates,
+                cursor,
+                selected,
+                ..
+            } => Some((&ordered_candidates[..*cursor], selected)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn reset_harness_context_for_test(&mut self) {
         let seats = self.inner.engine_window_seats_v1();
@@ -1201,8 +1762,7 @@ impl PolicySurfaceV5 {
         }
         match &self.scan {
             None => Ok(()),
-            Some(CombatScanV5::Attackers { cursor: 0, .. })
-            | Some(CombatScanV5::Blockers { cursor: 0, .. }) => {
+            Some(scan) if scan.progress().1 == 0 => {
                 self.scan = None;
                 Ok(())
             }
@@ -1254,7 +1814,10 @@ impl PolicySurfaceV5 {
             return Err("a terminal is on record: no cached scan answers".into());
         }
         let scan = self.scan.as_ref().ok_or("no active policy combat scan")?;
-        if policy_decision_for_scan(scan)? != *decision {
+        if scan.is_xmage() {
+            return Err("an XMage combat decision offers its options directly".to_string());
+        }
+        if policy_decision_for_scan(scan, state)? != *decision {
             return Err("decision is not the active policy combat scan step".to_string());
         }
         if matches!(
@@ -1280,8 +1843,7 @@ impl PolicySurfaceV5 {
 
     pub fn privileged_scan_context(&self) -> Result<PolicySurfaceContextIdsV5, String> {
         match &self.scan {
-            Some(scan @ CombatScanV5::Attackers { player, .. })
-            | Some(scan @ CombatScanV5::Blockers { player, .. }) => scan.context_for(*player),
+            Some(scan) => scan.context_for(scan.player()),
             None => Ok(PolicySurfaceContextIdsV5 {
                 current_stage: PolicySurfaceStageV5::Surface,
                 private_combat_selection: None,
@@ -1338,9 +1900,7 @@ impl PolicySurfaceV5 {
             )?;
         }
         if let Some(scan) = self.scan.as_mut() {
-            let (CombatScanV5::Attackers { binding, .. } | CombatScanV5::Blockers { binding, .. }) =
-                scan;
-            *binding = CombatScanBindingV5::OwnedEnvironmentRevision(next);
+            *scan.binding_mut() = CombatScanBindingV5::OwnedEnvironmentRevision(next);
         }
         if let Some(order) = self.hunter_order_v45.as_mut() {
             order.binding = CombatScanBindingV5::OwnedEnvironmentRevision(next);
@@ -1435,39 +1995,84 @@ impl PolicySurfaceV5 {
         }
         if let Some(scan) = &self.scan {
             scan.validate_binding(state, &self.inner, binding_mode)?;
-            return policy_decision_for_scan(scan);
+            return policy_decision_for_scan(scan, state);
         }
 
         let surfaced = self
             .inner
             .next_decision_with_stack_cap(state, max_stack_objects);
+        let xmage =
+            |player: PlayerId| self.combat_decisions_v1[player.index()] == CombatDecisionsV1::Xmage;
         match surfaced {
             SurfaceDecision::Decision(Decision::DeclareAttackers { player, eligible })
                 if !eligible.is_empty() =>
             {
-                self.scan = Some(CombatScanV5::Attackers {
-                    player,
-                    ordered_candidates: eligible,
-                    cursor: 0,
-                    selected: Vec::new(),
-                    binding: scan_binding(state, &self.inner, binding_mode)?,
+                let binding = scan_binding(state, &self.inner, binding_mode)?;
+                self.scan = Some(if xmage(player) {
+                    let mut ordered_candidates = eligible.clone();
+                    ordered_candidates.sort_unstable();
+                    CombatScanV5::AttackerTargets {
+                        player,
+                        eligible,
+                        ordered_candidates,
+                        cursor: 0,
+                        chosen: Vec::new(),
+                        binding,
+                    }
+                } else {
+                    CombatScanV5::Attackers {
+                        player,
+                        ordered_candidates: eligible,
+                        cursor: 0,
+                        selected: Vec::new(),
+                        binding,
+                    }
                 });
-                policy_decision_for_scan(self.scan.as_ref().expect("scan just initialized"))
+                policy_decision_for_scan(self.scan.as_ref().expect("scan just initialized"), state)
             }
             SurfaceDecision::DeclareBlockersForAttacker {
                 attacker,
                 legal_blockers,
             } if !legal_blockers.is_empty() => {
                 let player = state.objects.get(attacker).controller.opponent();
-                self.scan = Some(CombatScanV5::Blockers {
-                    player,
-                    attacker,
-                    ordered_candidates: legal_blockers,
-                    cursor: 0,
-                    selected: Vec::new(),
-                    binding: scan_binding(state, &self.inner, binding_mode)?,
+                let binding = scan_binding(state, &self.inner, binding_mode)?;
+                self.scan = Some(if xmage(player) {
+                    // The whole reshape, asked blocker by blocker: H2 has
+                    // just presented its first attacker, and the rest wait in
+                    // `remaining` with their legal blockers.
+                    let reshape = self
+                        .inner
+                        .public_context()
+                        .blockers
+                        .filter(|b| b.accumulated.is_empty())
+                        .ok_or("XMage blocks start at a fresh blocker reshape")?;
+                    let mut attackers = vec![(attacker, legal_blockers)];
+                    attackers.extend(reshape.remaining);
+                    let mut blockers: Vec<ObjectId> = attackers
+                        .iter()
+                        .flat_map(|(_, blockers)| blockers.iter().copied())
+                        .collect();
+                    blockers.sort_unstable();
+                    blockers.dedup();
+                    CombatScanV5::BlockerTargets {
+                        player,
+                        attackers,
+                        ordered_candidates: blockers,
+                        cursor: 0,
+                        chosen: Vec::new(),
+                        binding,
+                    }
+                } else {
+                    CombatScanV5::Blockers {
+                        player,
+                        attacker,
+                        ordered_candidates: legal_blockers,
+                        cursor: 0,
+                        selected: Vec::new(),
+                        binding,
+                    }
                 });
-                policy_decision_for_scan(self.scan.as_ref().expect("scan just initialized"))
+                policy_decision_for_scan(self.scan.as_ref().expect("scan just initialized"), state)
             }
             other => {
                 let origin = PolicyDecisionV5::Surface(other);
@@ -1585,6 +2190,17 @@ impl PolicySurfaceV5 {
             EnvironmentBindingModeV5::OwnedRevision(current_revision),
         )?;
         scan.validate_shape()?;
+
+        if scan.is_xmage() {
+            // An offered option keeps a legal completion; the last one must
+            // also be the exact declaration the engine accepts.
+            let answer = scan.xmage_answer(state, action)?;
+            let mut answered = scan.clone();
+            if answered.record_xmage_answer(answer)? {
+                answered.xmage_declaration()?.validate(state)?;
+            }
+            return Ok(());
+        }
 
         let include = match (scan, action) {
             (
@@ -1802,6 +2418,21 @@ impl PolicySurfaceV5 {
         scan.validate_binding(state, &self.inner, binding_mode)?;
         scan.validate_shape()?;
 
+        if scan.is_xmage() {
+            let answer = scan.xmage_answer(state, &action)?;
+            if !scan.record_xmage_answer(answer)? {
+                if let Some(next_revision) = next_owned_revision {
+                    scan.rebind_owned_revision(next_revision)?;
+                }
+                return Ok(());
+            }
+            let declaration = scan.xmage_declaration()?;
+            declaration.validate(state)?;
+            self.commit_xmage_declaration(state, declaration)?;
+            self.scan = None;
+            return Ok(());
+        }
+
         let (expected_actor, expected_candidate, include) = match (&*scan, action) {
             (
                 CombatScanV5::Attackers {
@@ -1842,20 +2473,12 @@ impl PolicySurfaceV5 {
         if actor != expected_actor {
             return Err("stale policy combat scan actor binding".to_string());
         }
-        let (current, completes_scan) = match &*scan {
-            CombatScanV5::Attackers {
-                ordered_candidates,
-                cursor,
-                ..
-            }
-            | CombatScanV5::Blockers {
-                ordered_candidates,
-                cursor,
-                ..
-            } => (
-                ordered_candidates[*cursor],
-                *cursor + 1 == ordered_candidates.len(),
-            ),
+        let (current, completes_scan) = {
+            let (ordered_candidates, cursor) = scan.progress();
+            (
+                ordered_candidates[cursor],
+                cursor + 1 == ordered_candidates.len(),
+            )
         };
         if candidate != current {
             return Err("stale policy combat scan candidate binding".to_string());
@@ -1878,6 +2501,9 @@ impl PolicySurfaceV5 {
                 selected,
                 ..
             } => (ordered_candidates, cursor, selected),
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+                return Err("policy action kind does not match active combat scan".to_string());
+            }
         };
         if include {
             selected.push(candidate);
@@ -1898,11 +2524,98 @@ impl PolicySurfaceV5 {
             CombatScanV5::Blockers { selected, .. } => {
                 SurfaceAction::DeclareBlockersForAttacker(selected.clone())
             }
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+                return Err("policy action kind does not match active combat scan".to_string());
+            }
         };
 
         self.inner.apply(state, aggregate)?;
         self.scan = None;
         Ok(())
+    }
+
+    /// Commits a completed XMage scan's validated declaration through H2,
+    /// so the engine receives the same aggregate actions as the inclusion
+    /// scans send.
+    fn commit_xmage_declaration(
+        &mut self,
+        state: &mut GameState,
+        declaration: XmageDeclarationV1,
+    ) -> Result<(), String> {
+        match declaration {
+            XmageDeclarationV1::Attacks(attacks) => {
+                let attackers = attacks.iter().map(|(attacker, _)| *attacker).collect();
+                self.inner.apply(
+                    state,
+                    SurfaceAction::Action(Action::DeclareAttackers(attackers)),
+                )?;
+                // 508.1b: while the defending player controls a planeswalker
+                // the engine then asks each declared attacker's defender, in
+                // declaration order. Otherwise every attacker attacks the
+                // player, the only defender offered.
+                for (attacker, defender) in attacks {
+                    if !crate::attack_target_v1::has_pending(state) {
+                        break;
+                    }
+                    match crate::attack_target_v1::decision(state) {
+                        Some(Decision::ChooseAttackTarget {
+                            attacker: asked, ..
+                        }) if asked == attacker => {}
+                        _ => return Err("attack target order differs from the declaration".into()),
+                    }
+                    self.inner.apply(
+                        state,
+                        SurfaceAction::Action(Action::ChooseAttackTarget(defender)),
+                    )?;
+                }
+                if crate::attack_target_v1::has_pending(state) {
+                    return Err("attack targets remain unanswered".into());
+                }
+                Ok(())
+            }
+            XmageDeclarationV1::Blocks(blocks) => loop {
+                // H2 asks its reshape attacker by attacker: each is answered
+                // with exactly the blockers assigned to it, possibly none.
+                let attacker = self
+                    .inner
+                    .public_context()
+                    .blockers
+                    .and_then(|reshape| reshape.current_attacker)
+                    .ok_or("no DeclareBlockersForAttacker decision is pending")?;
+                let assigned = blocks
+                    .iter()
+                    .filter(|(_, blocked)| *blocked == attacker)
+                    .map(|(blocker, _)| *blocker)
+                    .collect();
+                self.inner
+                    .apply(state, SurfaceAction::DeclareBlockersForAttacker(assigned))?;
+                if self.inner.public_context().blockers.is_none() {
+                    // The last attacker's answer sent the engine the blocks.
+                    return Ok(());
+                }
+                // H2 presents the next queued attacker with an unassigned
+                // legal blocker or, with none left, sends the engine the
+                // accumulated blocks now, so the engine always has the
+                // declaration once the last blocker is answered.
+                match self.inner.next_blockers_subdecision_v1(state) {
+                    Some(SurfaceDecision::DeclareBlockersForAttacker { .. }) => {}
+                    Some(_) => return Err("H2 left its blocker reshape early".into()),
+                    None => {
+                        let declared: usize = state
+                            .engine
+                            .combat
+                            .blocked_by
+                            .iter()
+                            .map(|(_, blockers)| blockers.len())
+                            .sum();
+                        if !state.engine.combat.blockers_declared || declared != blocks.len() {
+                            return Err("XMage blocks name an attacker H2 skips".into());
+                        }
+                        return Ok(());
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -1996,21 +2709,8 @@ pub(crate) fn scan_answer_has_legal_completion_for_test(
     include: bool,
 ) -> bool {
     let scan = surface.scan.as_ref().expect("active scan");
-    let (candidates, cursor, selected) = match scan {
-        CombatScanV5::Attackers {
-            ordered_candidates,
-            cursor,
-            selected,
-            ..
-        }
-        | CombatScanV5::Blockers {
-            ordered_candidates,
-            cursor,
-            selected,
-            ..
-        } => (ordered_candidates, *cursor, selected),
-    };
-    let mut prefix = selected.clone();
+    let (candidates, cursor) = scan.progress();
+    let mut prefix = scan.selected();
     if include {
         prefix.push(candidates[cursor]);
     }
@@ -2032,6 +2732,9 @@ pub(crate) fn scan_answer_has_legal_completion_for_test(
                 .inner
                 .validate_declare_blockers_for_attacker(state, *attacker, &aggregate)
                 .is_ok(),
+            CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+                panic!("an XMage scan has no include answer")
+            }
         }
     })
 }
@@ -2060,38 +2763,51 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn policy_decision_for_scan(scan: &CombatScanV5) -> Result<PolicyDecisionV5, String> {
+fn policy_decision_for_scan(
+    scan: &CombatScanV5,
+    state: &GameState,
+) -> Result<PolicyDecisionV5, String> {
     scan.validate_shape()?;
-    match scan {
-        CombatScanV5::Attackers {
+    let (ordered_candidates, cursor) = scan.progress();
+    let player = scan.player();
+    let current = ordered_candidates[cursor];
+    let candidate_index =
+        u32::try_from(cursor).map_err(|_| "combat scan candidate index exceeds u32".to_string())?;
+    let candidate_count = u32::try_from(ordered_candidates.len())
+        .map_err(|_| "combat scan candidate count exceeds u32".to_string())?;
+    Ok(match scan {
+        CombatScanV5::Attackers { .. } => PolicyDecisionV5::AttackerInclusion {
             player,
-            ordered_candidates,
-            cursor,
-            ..
-        } => Ok(PolicyDecisionV5::AttackerInclusion {
-            player: *player,
-            attacker: ordered_candidates[*cursor],
-            candidate_index: u32::try_from(*cursor)
-                .map_err(|_| "combat scan candidate index exceeds u32".to_string())?,
-            candidate_count: u32::try_from(ordered_candidates.len())
-                .map_err(|_| "combat scan candidate count exceeds u32".to_string())?,
-        }),
-        CombatScanV5::Blockers {
+            attacker: current,
+            candidate_index,
+            candidate_count,
+        },
+        CombatScanV5::Blockers { attacker, .. } => PolicyDecisionV5::BlockerInclusion {
             player,
-            attacker,
-            ordered_candidates,
-            cursor,
-            ..
-        } => Ok(PolicyDecisionV5::BlockerInclusion {
-            player: *player,
             attacker: *attacker,
-            blocker: ordered_candidates[*cursor],
-            candidate_index: u32::try_from(*cursor)
-                .map_err(|_| "combat scan candidate index exceeds u32".to_string())?,
-            candidate_count: u32::try_from(ordered_candidates.len())
-                .map_err(|_| "combat scan candidate count exceeds u32".to_string())?,
-        }),
-    }
+            blocker: current,
+            candidate_index,
+            candidate_count,
+        },
+        CombatScanV5::AttackerTargets { .. } | CombatScanV5::BlockerTargets { .. } => {
+            match scan.xmage_options(state)? {
+                XmageOptionsV1::Attack(options) => PolicyDecisionV5::AttackerTarget {
+                    player,
+                    attacker: current,
+                    options,
+                    candidate_index,
+                    candidate_count,
+                },
+                XmageOptionsV1::Block(options) => PolicyDecisionV5::BlockerTarget {
+                    player,
+                    blocker: current,
+                    options,
+                    candidate_index,
+                    candidate_count,
+                },
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2621,7 +3337,7 @@ mod tests {
                 blocker,
                 include,
             },
-            PolicyDecisionV5::Surface(ref other) => {
+            ref other => {
                 panic!("expected a combat scan step, got {other:?}")
             }
         }
@@ -2922,6 +3638,8 @@ mod tests {
         );
         v2.draw_card(PlayerId::P0);
         v2.draw_card(PlayerId::P1);
+        crate::state::prepare_initial_hash_fixture(&mut legacy);
+        crate::state::prepare_initial_hash_fixture(&mut v2);
         (legacy, v2)
     }
 
@@ -3208,7 +3926,7 @@ mod tests {
             let scan = surface.scan.clone();
             let origin = scan
                 .as_ref()
-                .map(|scan| policy_decision_for_scan(scan).unwrap())
+                .map(|scan| policy_decision_for_scan(scan, &state).unwrap())
                 .unwrap();
             assert!(surface.feasible_scan_answers(&state, &origin).is_ok());
             let mut budget = state.engine.event_history.step_budget_v1();

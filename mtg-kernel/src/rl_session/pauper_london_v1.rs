@@ -20,6 +20,7 @@ use crate::london_mulligan_v1;
 
 #[cfg(test)]
 mod flat_v7_tests;
+pub(crate) mod hand_cast_v1;
 // Binds the Pauper registry (its parity fixture), so the appended-registry
 // builds leave it out.
 #[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
@@ -379,6 +380,16 @@ impl FastActorSessionV1 {
         };
         session.advance_to_decision_or_terminal();
         Ok(session)
+    }
+
+    /// In both openings, count only priority decisions added by the native
+    /// Pauper rule. A different seat's action-window rule can add its own.
+    pub(crate) fn added_pauper_priority_seat_v1(&self) -> Option<PlayerId> {
+        use crate::priority_action_windows_v1::SeatPriorityWindowsV1::PauperFullV1;
+        self.surface.engine_window_v1()?;
+        let actor = self.current.as_ref()?.actor;
+        let rules = self.surface.harness_surface().action_window_seats_v1();
+        matches!(rules[actor.index()], PauperFullV1(_)).then_some(actor)
     }
 
     /// Per-seat modes of a London session; None for every other session.

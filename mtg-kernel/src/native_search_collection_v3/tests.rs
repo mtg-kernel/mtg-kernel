@@ -51,7 +51,7 @@ fn fresh_learner_and_population_dispatch_bind_library_roots_without_v2_cache() {
             } else {
                 vec!["Forest", "Island", "Snow-Covered Forest", "Lightning Bolt"]
             };
-            let state = crate::rl_session::search_library_fixture_v3(
+            let state = crate::rl_session::search_sampling_fixture_v3(
                 actor, form, &names, true, false, false,
             );
             let original_v2 = FastActorSessionV1::from_v2_search_fixture_state_v3(state.clone());
@@ -102,6 +102,32 @@ fn fresh_learner_and_population_dispatch_bind_library_roots_without_v2_cache() {
             let pop = population();
             let slot = pop.0.slot_for_episode_v1(7101, 23).unwrap();
             let search = pop.0.search_authority_for_slot_v1(slot).unwrap();
+            if form == 1 && crate::garruks_uprising_v1::records_entry_observations() {
+                let real = crate::rl_session::search_library_fixture_v3(
+                    actor, form, &names, true, false, false,
+                );
+                let live = FastActorSessionV1::from_v3_fixture_state(real);
+                let FastActorResponseV1::Decision(decision) = live.current_response() else {
+                    panic!("real Hawk library root")
+                };
+                let original = live.privileged_core_environment_hash();
+                let (fallback, rejected) =
+                    select_search_root_for_collection_v3(search, &live, decision, true).unwrap();
+                assert!(rejected);
+                let (adapted, mapping) = live.kernel_search_v4_root_clone_v3(decision).unwrap();
+                let visible = adapted
+                    .kernel_search_canonical_visible_first_v4(decision)
+                    .unwrap();
+                assert_eq!(fallback, mapping[visible as usize]);
+                assert_eq!(live.privileged_core_environment_hash(), original);
+                assert_eq!(
+                    live.current_response(),
+                    FastActorResponseV1::Decision(decision)
+                );
+                live.clone()
+                    .step(decision.episode_id, decision.step, fallback)
+                    .unwrap();
+            }
             let (index, rejected) =
                 select_search_root_for_collection_v3(search, &session, d, true).unwrap();
             assert!(!rejected);

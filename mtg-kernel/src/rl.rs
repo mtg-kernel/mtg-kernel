@@ -1833,6 +1833,20 @@ pub enum ActionSemanticV1 {
         option_index: u16,
         option_count: u16,
     },
+    /// Tap for one mana when the source has a different ability producing
+    /// the same type of mana. No other payment or target is required.
+    ActivateLandTypeManaV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        mana_choice: ManaColor,
+    },
+    /// Choose an underlying ability when a replacement changes its mana.
+    ActivateReplacedManaAbilityV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        ability: engine::ReplacedManaAbilityV1,
+        cost_target: Option<CardStableRefV1>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -7487,66 +7501,7 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             "life-payment Ward requires its typed observation successor".into(),
         ));
     }
-    let pending_cast_object_cost = if let Some(pending) = &state.engine.pending_cast {
-        engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
-        if pending.source_contract.cast_method == CastMethodV4::Escape {
-            let definition = CARD_DEFS
-                .get(pending.source_contract.card_def as usize)
-                .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
-            let escape = if pending.source_contract.breach_escape() {
-                crate::eternal_lurrus_v1::granted_escape_cost(definition)
-            } else {
-                definition.escape.as_ref().map(|escape| escape.cost)
-            }
-            .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
-            let required_count = escape
-                .iter()
-                .find_map(|component| match component {
-                    crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
-                        Some(u32::from(*count))
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
-            let mut seen = HashSet::new();
-            let selected = pending
-                .sacrifice_chosen
-                .iter()
-                .map(|&id| {
-                    let reference = card_ref(state, id)?;
-                    if id == pending.spell
-                        || !seen.insert(id)
-                        || reference.owner != pending.controller.into()
-                        || reference.zone != Zone::Graveyard
-                        || !state.players[pending.controller.index()]
-                            .graveyard
-                            .contains(&id)
-                    {
-                        return Err(RlContractError("invalid Escape selection prefix".into()));
-                    }
-                    Ok(reference)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let selected_count = u32::try_from(selected.len())
-                .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
-            let remaining_count = required_count
-                .checked_sub(selected_count)
-                .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
-            Some(PendingCastObjectCostV6 {
-                source: card_ref(state, pending.spell)?,
-                controller: pending.controller.into(),
-                cast_method: CastMethodV4::Escape,
-                cost_kind: CostKind::ExileFromGraveyard,
-                required_count,
-                selected,
-                remaining_count,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let pending_cast_object_cost = pending_cast_object_cost_v6(state)?;
 
     let pending_chosen_creature_cost = state
         .engine
@@ -7833,6 +7788,78 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
     })
 }
 
+fn pending_cast_object_cost_v6(state: &GameState) -> Result<Option<PendingCastObjectCostV6>> {
+    let Some(pending) = &state.engine.pending_cast else {
+        return Ok(None);
+    };
+    engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
+    if pending.source_contract.cast_method != CastMethodV4::Escape {
+        return Ok(None);
+    }
+    let definition = CARD_DEFS
+        .get(pending.source_contract.card_def as usize)
+        .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
+    // A printed escape already has a fixed projection, including its route menu.
+    if definition.escape.is_none() {
+        match engine::staged_escape_v1(state, pending).map_err(RlContractError)? {
+            engine::StagedEscapeV1::ChoosingRoute(_) => {
+                return Err(RlContractError("Escape route is not yet chosen".into()));
+            }
+            engine::StagedEscapeV1::Paying { groups, .. } => {
+                if groups.len() != 1 || !groups[0].escape {
+                    return Err(RlContractError(
+                        "staged Escape has multiple object cost groups".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let escape = engine::pending_escape_cost_v1(definition, pending)
+        .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
+    let required_count = escape
+        .iter()
+        .find_map(|component| match component {
+            crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
+                Some(u32::from(*count))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
+    let mut seen = HashSet::new();
+    let selected = pending
+        .sacrifice_chosen
+        .iter()
+        .map(|&id| {
+            let reference = card_ref(state, id)?;
+            if id == pending.spell
+                || !seen.insert(id)
+                || reference.owner != pending.controller.into()
+                || reference.zone != Zone::Graveyard
+                || !state.players[pending.controller.index()]
+                    .graveyard
+                    .contains(&id)
+            {
+                return Err(RlContractError("invalid Escape selection prefix".into()));
+            }
+            Ok(reference)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected_count = u32::try_from(selected.len())
+        .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
+    let remaining_count = required_count
+        .checked_sub(selected_count)
+        .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
+    Ok(Some(PendingCastObjectCostV6 {
+        source: card_ref(state, pending.spell)?,
+        controller: pending.controller.into(),
+        cast_method: CastMethodV4::Escape,
+        cost_kind: CostKind::ExileFromGraveyard,
+        required_count,
+        selected,
+        remaining_count,
+    }))
+}
+
 /// V6 commits every field except the commitment field itself, using canonical
 /// JSON object-key order. V5's original field-order hash is left untouched.
 fn visible_projection_hash_v6(observation: &ObservationV6) -> Result<u64> {
@@ -7986,7 +8013,11 @@ fn feasible_core_policy_action_candidates_v5(
     state: &GameState,
 ) -> Result<Vec<CorePolicyActionCandidateV1>> {
     let mut core = core_policy_action_candidates_v5(decision, state)?;
-    if !matches!(decision, PolicyDecisionV5::Surface(_)) {
+    // An XMage combat decision's options are already exactly the feasible ones.
+    if matches!(
+        decision,
+        PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::BlockerInclusion { .. }
+    ) {
         let feasible = surface
             .feasible_scan_answers(state, decision)
             .map_err(RlContractError)?;
@@ -7995,7 +8026,7 @@ fn feasible_core_policy_action_candidates_v5(
             | PolicyActionV5::ChooseBlockerInclusion { include, .. } => {
                 feasible[usize::from(include)]
             }
-            PolicyActionV5::Surface(_) => true,
+            _ => true,
         });
     }
     Ok(core)
@@ -8455,6 +8486,90 @@ pub(crate) fn core_policy_action_candidates_next_five_scoped_v59(
                     }
                 })
                 .collect()
+        }
+        // XMage combat (`CombatDecisionsV1::Xmage`) reuses the inclusion
+        // semantics, so net-8's action rows keep their width, and every
+        // option of one decision gets a distinct row. No attack and an attack
+        // on the defending player are the attacker-inclusion pair; an attack
+        // on a planeswalker is the engine's attack-target semantic.
+        PolicyDecisionV5::AttackerTarget {
+            player,
+            attacker,
+            options,
+            ..
+        } => {
+            let actor = (*player).into();
+            let attacker_ref = card_ref(state, *attacker)?;
+            let defending_player = Target::Player(player.opponent());
+            options
+                .iter()
+                .map(|defender| {
+                    let semantic = match defender {
+                        None => ActionSemanticV1::ChooseAttackerInclusion {
+                            actor,
+                            attacker: attacker_ref.clone(),
+                            include: false,
+                        },
+                        Some(target) if *target == defending_player => {
+                            ActionSemanticV1::ChooseAttackerInclusion {
+                                actor,
+                                attacker: attacker_ref.clone(),
+                                include: true,
+                            }
+                        }
+                        Some(target) => ActionSemanticV1::ChooseAttackTarget {
+                            actor,
+                            attacker: attacker_ref.clone(),
+                            target: target_ref(state, *target)?,
+                        },
+                    };
+                    Ok(CorePolicyActionCandidateV1 {
+                        semantic,
+                        policy_action: PolicyActionV5::ChooseAttackerTarget {
+                            actor: *player,
+                            attacker: *attacker,
+                            defender: *defender,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        // "B blocks A" is the blocker-inclusion semantic (A, B, include).
+        // "B blocks nothing" is (B, B, exclude): the blocker fills its own
+        // attacker slot, which no inclusion decision presents (both refs stay
+        // required by the flat row), so the no-block row differs from every
+        // block row in its include flag and from any inclusion row in its
+        // attacker ref.
+        PolicyDecisionV5::BlockerTarget {
+            player,
+            blocker,
+            options,
+            ..
+        } => {
+            let actor = (*player).into();
+            let blocker_ref = card_ref(state, *blocker)?;
+            options
+                .iter()
+                .map(|attacker| {
+                    let (attacker_ref, include) = match attacker {
+                        Some(attacker) => (card_ref(state, *attacker)?, true),
+                        None => (blocker_ref.clone(), false),
+                    };
+                    Ok(CorePolicyActionCandidateV1 {
+                        semantic: ActionSemanticV1::ChooseBlockerInclusion {
+                            actor,
+                            attacker: attacker_ref,
+                            blocker: blocker_ref.clone(),
+                            include,
+                        },
+                        policy_action: PolicyActionV5::ChooseBlockerTarget {
+                            actor: *player,
+                            blocker: *blocker,
+                            attacker: *attacker,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         }
     };
     validate_core_policy_action_candidates_v5(&out)?;
@@ -16495,7 +16610,7 @@ pub(crate) fn for_each_mana_action(
     source: ObjectId,
     mut emit: impl FnMut(ActionSemanticV1, Action) -> Result<()>,
 ) -> Result<()> {
-    let mut choices = engine::available_mana_ability_choices(player, source, state);
+    let (mut choices, replaced) = engine::mana_activation_choices_v1(player, source, state);
     let single_choice = choices.len() == 1;
     // Tablet's one-color outputs differ in both amount and restriction.
     #[cfg(feature = "popular-202612-fixtures")]
@@ -16569,6 +16684,29 @@ pub(crate) fn for_each_mana_action(
                 )?;
             }
         }
+    }
+    for &mana_choice in
+        engine::available_land_type_mana_choices_v1(player, source, state).as_slice()
+    {
+        emit(
+            ActionSemanticV1::ActivateLandTypeManaV1 {
+                actor,
+                source: card_ref(state, source)?,
+                mana_choice,
+            },
+            Action::ActivateLandTypeManaV1(source, mana_choice),
+        )?;
+    }
+    for (ability, target) in replaced {
+        emit(
+            ActionSemanticV1::ActivateReplacedManaAbilityV1 {
+                actor,
+                source: card_ref(state, source)?,
+                ability,
+                cost_target: target.map(|id| card_ref(state, id)).transpose()?,
+            },
+            Action::ActivateReplacedManaAbilityV1(source, ability, target),
+        )?;
     }
     Ok(())
 }

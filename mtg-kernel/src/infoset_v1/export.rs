@@ -922,7 +922,18 @@ pub fn export_v3(input: &ExportInputV1<'_>) -> Result<InfosetV1, ExportErrorV1> 
 /// transcript can supply hand minima. Old copy rows remain outside this mode's
 /// refill evidence and are never used to select the named hand occupants.
 pub fn export_reveal_v4(input: &ExportInputV1<'_>) -> Result<InfosetV1, ExportErrorV1> {
-    export_reveal_v4_from_journal(input, &input.state.reveal_meaning_v3)
+    export_versioned(
+        input,
+        ExportOptionsV1::default(),
+        true,
+        true,
+        Some(RevealSourceV4::State),
+    )
+}
+
+enum RevealSourceV4<'a> {
+    State,
+    Journal(&'a crate::reveal_meaning_v3::RevealJournalV3),
 }
 
 struct RevealEvidenceV4 {
@@ -944,7 +955,23 @@ pub(crate) fn export_reveal_v4_from_journal(
     input: &ExportInputV1<'_>,
     journal: &crate::reveal_meaning_v3::RevealJournalV3,
 ) -> Result<InfosetV1, ExportErrorV1> {
-    require_curator_legacy_absence(input.state)?;
+    export_versioned(
+        input,
+        ExportOptionsV1::default(),
+        true,
+        true,
+        Some(RevealSourceV4::Journal(journal)),
+    )
+}
+
+fn reveal_evidence_v4(
+    input: &ExportInputV1<'_>,
+    source: RevealSourceV4<'_>,
+) -> Result<RevealEvidenceV4, ExportErrorV1> {
+    let journal = match source {
+        RevealSourceV4::State => &input.state.reveal_meaning_v3,
+        RevealSourceV4::Journal(journal) => journal,
+    };
     let transcript = journal
         .transcript(input.viewer)
         .ok_or_else(|| refuse(RefusalCodeV1::R8, "visible reveal transcript unavailable"))?;
@@ -953,16 +980,10 @@ pub(crate) fn export_reveal_v4_from_journal(
         .absorb(&transcript)
         .map_err(|detail| refuse(RefusalCodeV1::R8, detail))?;
     let possible_eventless_moves = reducer.possible_eventless_moves(input.viewer.opponent());
-    export_versioned(
-        input,
-        ExportOptionsV1::default(),
-        true,
-        true,
-        Some(RevealEvidenceV4 {
-            knowledge: reducer.opponent_knowledge(input.viewer),
-            possible_eventless_moves,
-        }),
-    )
+    Ok(RevealEvidenceV4 {
+        knowledge: reducer.opponent_knowledge(input.viewer),
+        possible_eventless_moves,
+    })
 }
 
 /// The audited W1 pool has no persistent damage-identity custody consumer.
@@ -991,15 +1012,29 @@ fn damage_history_ready_v3(input: &ExportInputV1<'_>) -> bool {
         && state.engine.pending_triggers.is_empty()
 }
 
+pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
+    "Limited history has no viewer-safe infoset projection";
+
 fn export_versioned(
     input: &ExportInputV1<'_>,
     options: ExportOptionsV1,
     visibility_v2: bool,
     recovery_v3: bool,
-    reveal_evidence_v4: Option<RevealEvidenceV4>,
+    reveal_source: Option<RevealSourceV4<'_>>,
 ) -> Result<InfosetV1, ExportErrorV1> {
+    // Limited departure records contain private object snapshots. Refuse by
+    // catalog before reading either the state or the viewer's reveal journal.
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        return Err(refuse(RefusalCodeV1::R2, R2_LIMITED_CATALOG_DETAIL));
+    }
     let state = input.state;
     require_curator_legacy_absence(state)?;
+    let reveal_evidence_v4 = reveal_source
+        .map(|source| reveal_evidence_v4(input, source))
+        .transpose()?;
     let v = input.viewer;
     let opp = v.opponent();
     let mutant = options.mutant;
@@ -2375,6 +2410,19 @@ fn export_versioned(
     if has_reveal_knowledge {
         out.hand_departures_by_name_v1 = false;
         out.hand_knowledge_by_name_v2 = false;
+    }
+    // The pinned W1 pool audited for damage history also has no Searing
+    // Blaze or way to introduce it. Keep its released export bytes by
+    // dropping the unused override only on the canonical copy. The live
+    // game and exports for unrecognized lists retain both entry facts.
+    if out.land_entries_this_turn_v1.is_some()
+        && input.decklists.iter().all(|deck| !deck.is_empty())
+        && damage_pool_audited_v3(
+            input.decklists,
+            crate::runtime_decks::RUNTIME_DECK_CATALOG_FILE_SHA256,
+        )
+    {
+        out.land_entries_this_turn_v1 = None;
     }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     static_assertions(&out, &handles, v)?;

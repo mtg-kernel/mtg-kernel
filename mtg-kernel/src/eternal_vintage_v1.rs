@@ -293,7 +293,7 @@ const CLARION_CONQUEROR: &str = "Clarion Conqueror";
 const KARN: &str = "Karn, the Great Creator";
 const WHITE_PLUME_ADVENTURER: &str = "White Plume Adventurer";
 const SEASONED_DUNGEONEER: &str = "Seasoned Dungeoneer";
-const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
+pub(crate) const MISHRAS_WORKSHOP: &str = "Mishra's Workshop";
 const TEZZERET: &str = "Tezzeret, Cruel Captain";
 const URZAS_SAGA: &str = "Urza's Saga";
 const WITCH_ENCHANTER: &str = "Witch Enchanter";
@@ -1700,9 +1700,14 @@ pub(crate) fn activation_allowed(
     name: &str,
     ability_index: usize,
 ) -> bool {
+    // Needle, Hamlet and Flute exempt mana abilities. Restrictions that
+    // also cover mana abilities have already run in activations_locked.
+    let mana = crate::eternal_legacy_e7a_v1::printed_mana_activation(name, ability_index).is_some();
     (name != URZAS_SAGA || saga_level(state, source) >= 2)
-        && crate::eternal_lurrus_v1::activation_allowed(state, source)
-        && crate::eternal_legacy_e5b_v1::activation_allowed(state, source)
+        && (mana
+            || (crate::eternal_lurrus_v1::activation_allowed(state, source)
+                && crate::eternal_legacy_e5b_v1::activation_allowed(state, source)
+                && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, source)))
         && crate::eternal_pauper_e6a_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_e5a_v1::statics::activation_allowed(state, source, name)
         && crate::eternal_vintage_e7b_v1::statics::activation_allowed(state, source, name)
@@ -1737,7 +1742,6 @@ pub(crate) fn activation_allowed(
             name,
             ability_index,
         )
-        && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, source)
         && crate::eternal_cube_c2b_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_sideboard_s1q_v1::activation_allowed(state, source, name, ability_index)
         && crate::eternal_cube_c5c_v1::activation_allowed(state, source, name, ability_index)
@@ -2469,7 +2473,7 @@ pub(crate) fn blocker_allowed(state: &GameState, attacker: ObjectId, blocker: Ob
 }
 
 /// Mishra's Workshop: "Spend this mana only to cast artifact spells." The
-/// three mana its ability just added become restricted units.
+/// mana its ability just added becomes restricted.
 pub(crate) fn restrict_produced_mana(
     state: &mut GameState,
     player: PlayerId,
@@ -2489,15 +2493,10 @@ pub(crate) fn restrict_produced_mana(
         },
         source_card_def: live.card_def,
     };
-    // "{T}: Add {C}{C}{C}", or one {C} under a Damping Sphere (wave S1g);
-    // the restriction stays on what the ability produced.
-    let added = if crate::eternal_sideboard_s1g_v1::damps(state, source) {
-        1
-    } else {
-        3
-    };
+    // Replacements commit directly to the restricted pool. Only the
+    // unchanged three-mana ability transfers units here.
     let seat = &mut state.players[player.index()];
-    let produced = seat.mana_pool[color.pool_index()].min(added);
+    let produced = seat.mana_pool[color.pool_index()].min(3);
     seat.mana_pool[color.pool_index()] -= produced;
     for _ in 0..produced {
         seat.restricted_mana_pool.0.push(unit.clone());

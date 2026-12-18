@@ -2044,6 +2044,9 @@ pub fn steps_since_decision_v1(state: &GameState) -> u64 {
     state.engine.event_history.step_budget_v1().steps
 }
 
+/// Opt-in policy picks for one issued ordering decision, with a single engine answer.
+pub mod native_trigger_order_v1;
+
 #[cfg(all(test, feature = "eternal-fixtures"))]
 pub(crate) mod receipt_tests_v1 {
     use super::*;

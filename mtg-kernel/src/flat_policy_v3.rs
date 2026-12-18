@@ -306,13 +306,11 @@ mod tests {
         use crate::event::{self, ProposedEvent};
         use crate::ids::PlayerId;
         use crate::mana::ManaColor;
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::Zone;
 
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state();
-            state.active_player = actor;
-            state.priority_player = actor;
+            let mut state = ready_state_with_turn_authority(actor);
             state.starting_player = actor;
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 4;
             let card = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
@@ -577,12 +575,10 @@ mod tests {
     fn blood_fountain_graveyard_target_state(detached: bool) -> GameState {
         use crate::ids::PlayerId;
         use crate::mana::ManaColor;
-        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         use crate::state::{Target, Zone};
 
-        let mut state = ready_state();
-        state.active_player = PlayerId::P1;
-        state.priority_player = PlayerId::P1;
+        let mut state = ready_state_with_turn_authority(PlayerId::P1);
         let fountain = put(
             &mut state,
             PlayerId::P1,
@@ -669,6 +665,79 @@ mod tests {
         assert_eq!(tensors(&baseline), tensors(&permuted));
         assert_eq!(tensors(&baseline), tensors(&hidden_changed));
         assert_eq!(tensors(&baseline), tensors(&renumbered));
+    }
+
+    #[test]
+    fn flat_v3_library_identity_is_visible_only_during_a_tracked_look() {
+        use crate::ids::PlayerId;
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::rl::PlayerSeatV1;
+        use crate::state::Zone;
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let owner = actor.opponent();
+            let world = |top: &str| {
+                // Build both worlds independently, including their object tables.
+                let mut state = ready_state_for(actor);
+                put(&mut state, actor, "Forest", Zone::Hand);
+                put(&mut state, owner, top, Zone::Library);
+                put(&mut state, owner, "Swamp", Zone::Library);
+                state
+            };
+            let snapshot = |state: &GameState| {
+                // Rebuild the session so the menu and the scorer cannot reuse a
+                // binding issued before the reveal or shuffle.
+                let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                let FastActorResponseV1::Decision(decision) = session.current_response() else {
+                    panic!("expected a land play and Pass");
+                };
+                let view = session.flat_policy_observation_v3(decision).unwrap();
+                assert_eq!(view.acting_player, PlayerSeatV1::from(actor));
+                let menu = session.diagnostic_current_action_semantics().unwrap();
+                assert!(menu.len() > 1);
+                (view, menu, tensors(&session))
+            };
+
+            let mut a = world("Island");
+            let mut b = world("Mountain");
+            let hidden = snapshot(&a);
+            assert_eq!(hidden, snapshot(&b));
+            assert!(hidden.0.known_library_cards[owner.index()].is_empty());
+            // A private look by the owner must not populate the actor's view.
+            let mut private = a.clone();
+            private.reveal_library_top(owner, owner, 1);
+            assert_eq!(private.known_library_cards(owner, owner).len(), 1);
+            assert_eq!(snapshot(&private), hidden);
+
+            for state in [&mut a, &mut b] {
+                state.reveal_library_top(actor, owner, 1);
+                assert!(state.known_library_cards(owner, owner).is_empty());
+            }
+            let shown_a = snapshot(&a);
+            let shown_b = snapshot(&b);
+            for (shown, name) in [(&shown_a, "Island"), (&shown_b, "Mountain")] {
+                let known = &shown.0.known_library_cards[owner.index()];
+                assert_eq!(known.len(), 1);
+                assert_eq!(known[0].position, 0);
+                assert_eq!(
+                    known[0].card.stable.card_db_id,
+                    crate::card_def::card_id_by_name(name).unwrap()
+                );
+                assert_eq!(shown.1, hidden.1);
+                assert_ne!(shown.2, hidden.2);
+            }
+            assert_ne!(
+                shown_a.2.common.object_card_ids,
+                shown_b.2.common.object_card_ids
+            );
+
+            for state in [&mut a, &mut b] {
+                state.shuffle_library(owner).unwrap();
+                let shuffled = snapshot(state);
+                assert!(shuffled.0.known_library_cards[owner.index()].is_empty());
+                assert_eq!(shuffled, hidden);
+            }
+        }
     }
 
     #[test]

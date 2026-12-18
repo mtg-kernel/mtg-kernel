@@ -2758,6 +2758,7 @@ pub(crate) enum OrderedJson {
 }
 
 pub(crate) struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2765,6 +2766,7 @@ pub(crate) struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
         JsonParser {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         }
@@ -2890,8 +2892,11 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                // Both views share valid UTF-8, so only the suffix boundary needs checking.
+                let rest = self
+                    .text
+                    .get(self.pos..)
+                    .ok_or("invalid UTF-8 in JSON string")?;
                 let ch = rest.chars().next().ok_or("unexpected end of string")?;
                 if (ch as u32) < 0x20 {
                     return Err(format!(
@@ -3902,6 +3907,44 @@ pub fn validate_pod_record_json(json_text: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod json_parser_tests {
+    use super::{JsonParser, OrderedJson};
+
+    #[test]
+    fn decodes_mixed_unicode_and_escapes() {
+        let input = r#""Aé水🦀\"\\\n\u03bb\uD83D\uDE80終""#;
+        assert_eq!(
+            JsonParser::new(input).parse_root(),
+            Ok(OrderedJson::Str("Aé水🦀\"\\\nλ🚀終".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preserves_string_errors_and_byte_offsets() {
+        for (input, expected) in [
+            (r#""é\q""#, r"invalid escape '\q' at offset 5"),
+            (r#""é\u12x4""#, r"invalid hex escape \u12x4 at offset 5"),
+            (r#""é\u123é""#, "invalid UTF-8 in unicode escape"),
+            (r#""é\uD800""#, "unpaired high surrogate in string"),
+            (r#""é\uD800\u0041""#, "invalid low surrogate in string"),
+            (r#""é\uDC00""#, "invalid unicode scalar"),
+            ("\"水\n\"", "unescaped control character at offset 4"),
+            ("\"é\\", "truncated string escape"),
+            (r#""é\u12"#, "truncated unicode escape at offset 5"),
+            ("\"é", "unterminated JSON string"),
+            (r#"{"é":0,"\u00e9":1}"#, r#"duplicate JSON key "é""#),
+            (r#""🦀" x"#, "trailing bytes at offset 7"),
+        ] {
+            assert_eq!(
+                JsonParser::new(input).parse_root().unwrap_err(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

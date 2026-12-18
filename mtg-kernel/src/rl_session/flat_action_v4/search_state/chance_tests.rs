@@ -35,7 +35,8 @@ fn v4_chance_v3_preserves_boundary_ignores_real_seed_and_diversifies_shuffles() 
                 } else {
                     vec!["Forest", "Forest", "Island", "Mountain"]
                 };
-                let original = library_tests::fixture(actor, form, &names, false, true, false);
+                let original =
+                    library_tests::sampling_fixture(actor, form, &names, false, true, false);
                 let a = FastActorSessionV1::from_v3_fixture_state(with_rng(
                     &original,
                     environment,
@@ -122,6 +123,225 @@ fn v4_chance_v3_preserves_boundary_ignores_real_seed_and_diversifies_shuffles() 
 }
 
 #[test]
+fn v4_search_key_and_scores_track_the_observer_not_the_private_order() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let owner = actor.opponent();
+        let world = |swapped: bool, revealed: bool| {
+            let mut state = super::tests::state(actor);
+            if swapped {
+                state.players[owner.index()].library.swap(0, 1);
+            }
+            if revealed {
+                state.reveal_library_top(actor, owner, 1);
+            }
+            FastActorSessionV1::from_v3_fixture_state(state)
+        };
+        let key = |s: &FastActorSessionV1| s.kernel_search_visible_key_v4(8).unwrap();
+        let inputs = |s: &FastActorSessionV1| {
+            (
+                s.diagnostic_current_action_semantics().unwrap(),
+                s.kernel_search_action_token_v4(decision(s)).unwrap(),
+                super::tests::tensor_and_output(s),
+            )
+        };
+        let hidden = world(false, false);
+        let swapped = world(true, false);
+        assert_ne!(hidden.state, swapped.state);
+        assert_eq!(key(&hidden), key(&swapped));
+        assert_eq!(inputs(&hidden), inputs(&swapped));
+        let known = world(false, true);
+        let other = world(true, true);
+        assert_ne!(key(&hidden), key(&known));
+        assert_ne!(key(&known), key(&other));
+        let (known_tensor, _, _) = super::tests::tensor_and_output(&known);
+        let (other_tensor, _, _) = super::tests::tensor_and_output(&other);
+        assert_ne!(known_tensor, other_tensor);
+        for s in [&hidden, &swapped, &known, &other] {
+            let expected = inputs(s);
+            let mut reassigned = false;
+            for seed in [81, 999] {
+                let sample = s
+                    .kernel_search_redeterminized_clone_mode_v4(
+                        seed,
+                        V4SearchSampleMode::FutureChanceV3,
+                    )
+                    .unwrap();
+                let prior = &s.state.players[owner.index()];
+                let after = &sample.state.players[owner.index()];
+                reassigned |= after.hand != prior.hand || after.library != prior.library;
+                assert_eq!(key(&sample), key(s));
+                assert_eq!(inputs(&sample), expected);
+                assert_eq!(
+                    sample.state.known_library_cards(actor, owner),
+                    s.state.known_library_cards(actor, owner)
+                );
+            }
+            assert!(reassigned, "changing only future RNG is insufficient");
+        }
+    }
+}
+
+#[test]
+fn v4_pending_library_branch_replays_the_prefix_shuffle_and_next_draw() {
+    // One Hawk is selected already. Pick a second, then finish while a third
+    // is still available. The known Forest must survive sampling but lose
+    // its position after the real library shuffle.
+    let names = [
+        "Forest",
+        "Squadron Hawk",
+        "Squadron Hawk",
+        "Squadron Hawk",
+        "Mountain",
+        "Island",
+    ];
+    let mode = V4SearchSampleMode::FutureChanceV3;
+    let visible = |s: &FastActorSessionV1| {
+        let d = decision(s);
+        (
+            s.kernel_search_visible_key_v4(8).unwrap(),
+            s.kernel_search_action_token_v4(d).unwrap(),
+            s.diagnostic_current_action_semantics().unwrap(),
+            super::tests::tensor_and_output(s),
+        )
+    };
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for environment in [false, true] {
+            // A real Hawk entry records a journal that frozen sampling cannot
+            // rebind. Check both samplers before replaying the staged trigger.
+            if crate::garruks_uprising_v1::records_entry_observations() {
+                let state = crate::rl_session::search_library_fixture_v3(
+                    actor, 1, &names, false, true, true,
+                );
+                let live =
+                    FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
+                let initial = live.state.clone();
+                let expected = visible(&live);
+                assert!(initial
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(crate::garruks_uprising_v1::is_history));
+                // Both reject the entry journal before shuffling, but only
+                // FutureChanceV3 classifies a hidden reference separately.
+                for (sampler, refusal) in [
+                    (
+                        V4SearchSampleMode::LibraryChoiceV2,
+                        Error::HiddenStateContract,
+                    ),
+                    (
+                        V4SearchSampleMode::FutureChanceV3,
+                        Error::HiddenReferenceConflict,
+                    ),
+                ] {
+                    assert_eq!(
+                        live.kernel_search_redeterminized_clone_mode_v4(81, sampler)
+                            .err(),
+                        Some(refusal),
+                        "{sampler:?} {actor:?} environment={environment}"
+                    );
+                    assert_eq!(live.state, initial);
+                    assert_eq!(visible(&live), expected);
+                }
+            }
+            let state = library_tests::sampling_fixture(actor, 1, &names, false, true, true);
+            let root =
+                FastActorSessionV1::from_v3_fixture_state(with_rng(&state, environment, 111));
+            let initial = root.state.clone();
+            let expected = visible(&root);
+            let sample = |seed| {
+                root.kernel_search_redeterminized_clone_mode_v4(seed, mode)
+                    .unwrap()
+            };
+            let mut branch = sample(81);
+            let sibling = branch.clone();
+            let saved = sibling.state.clone();
+            assert_eq!(visible(&branch), expected);
+            let known = initial.known_library_cards(actor, actor);
+            assert_eq!(known.len(), 1);
+            assert_eq!(saved.known_library_cards(actor, actor), known);
+
+            let mut prefix = Vec::new();
+            for finish in [false, true] {
+                let d = decision(&branch);
+                let token = branch.kernel_search_action_token_v4(d).unwrap();
+                let menu = branch.diagnostic_current_action_semantics().unwrap();
+                let index = menu
+                    .iter()
+                    .position(|action| match action {
+                        ActionSemanticV1::ChooseEffectTarget { .. } => !finish,
+                        ActionSemanticV1::FinishEffectSelection { .. } => finish,
+                        _ => false,
+                    })
+                    .unwrap() as u32;
+                let response = branch.kernel_search_consume_v4(d, token, index).unwrap();
+                prefix.push((d, token, menu, index, response));
+                assert_eq!(root.state, initial);
+                assert_eq!(sibling.state, saved);
+                assert_eq!(visible(&root), expected);
+                assert_eq!(visible(&sibling), expected);
+            }
+            assert!(branch.state.engine.halted.is_none());
+            assert!(branch.state.known_library_cards(actor, actor).is_empty());
+            assert_eq!(branch.state.players[actor.index()].hand.len(), 2);
+            if environment {
+                let owner = if actor == PlayerId::P0 {
+                    PhysicalOwnerV2::P0
+                } else {
+                    PhysicalOwnerV2::P1
+                };
+                let ordinal = |s: &GameState| {
+                    s.environment_randomization_v2()
+                        .unwrap()
+                        .next_live_shuffle_ordinal(owner)
+                };
+                assert_eq!(ordinal(&branch.state), ordinal(&saved) + 1);
+            } else {
+                assert_ne!(branch.state.legacy_rng(), saved.legacy_rng());
+            }
+
+            // Recreate the sampled world from the original, not from the
+            // advanced session. No menu lookup may substitute a new index.
+            let mut replay = sample(81);
+            assert_eq!(replay.state, saved);
+            for (d, token, menu, index, response) in &prefix {
+                assert_eq!(decision(&replay), *d);
+                assert_eq!(&replay.diagnostic_current_action_semantics().unwrap(), menu);
+                assert_eq!(
+                    &replay.kernel_search_consume_v4(*d, *token, *index).unwrap(),
+                    response
+                );
+            }
+            assert_eq!(branch.state, replay.state);
+            let top = branch.state.players[actor.index()].library[0];
+            assert_eq!(branch.state.draw_card(actor), Some(top));
+            assert_eq!(replay.state.draw_card(actor), Some(top));
+            assert_eq!(branch.state, replay.state);
+            // Hold the actual game seed and choice prefix fixed. A different
+            // sampled world must be able to produce a different card name.
+            let top_def = branch.state.objects.get(top).card_def;
+            assert!((1..=32).any(|seed| {
+                let mut alternate = sample(seed);
+                if alternate.state.players[actor.index()].library
+                    == initial.players[actor.index()].library
+                {
+                    return false;
+                }
+                assert_eq!(alternate.state.known_library_cards(actor, actor), known);
+                for (d, token, _, index, _) in &prefix {
+                    alternate
+                        .kernel_search_consume_v4(*d, *token, *index)
+                        .unwrap();
+                }
+                let drawn = alternate.state.draw_card(actor).unwrap();
+                alternate.state.objects.get(drawn).card_def != top_def
+            }));
+            assert_eq!(root.state, initial);
+            assert_eq!(sibling.state, saved);
+        }
+    }
+}
+
+#[test]
 fn v4_chance_v3_empty_partial_and_physical_step() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         for (form, names, partial) in [
@@ -133,7 +353,7 @@ fn v4_chance_v3_empty_partial_and_physical_step() {
             ),
             (2, vec!["Forest", "Mountain", "Island"], false),
         ] {
-            let state = library_tests::fixture(actor, form, &names, false, false, partial);
+            let state = library_tests::sampling_fixture(actor, form, &names, false, false, partial);
             let s = FastActorSessionV1::from_v3_fixture_state(state);
             let before = s.state.clone();
             let sample = s

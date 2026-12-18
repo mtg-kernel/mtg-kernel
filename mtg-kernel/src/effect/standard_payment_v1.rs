@@ -28,7 +28,7 @@ fn maximum(state: &GameState, player: PlayerId) -> Result<u16, String> {
     Ok(low as u16)
 }
 fn options(maximum: u16) -> Vec<EffectOp> {
-    (0..=maximum)
+    crate::engine::x_choices::draw_amounts(maximum)
         .map(|n| EffectOp::DrawCards {
             player: PlayerRef::Controller,
             count: u32::from(n),

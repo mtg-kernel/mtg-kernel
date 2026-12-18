@@ -258,7 +258,7 @@ const BRIDGEWORKS_BATTLE: &str = "Bridgeworks Battle";
 const CAULDRON_FAMILIAR: &str = "Cauldron Familiar";
 const DAUTHI_VOIDWALKER: &str = "Dauthi Voidwalker";
 const ELDRAZI_REPURPOSER: &str = "Eldrazi Repurposer";
-const ELVISH_SPIRIT_GUIDE: &str = "Elvish Spirit Guide";
+pub(crate) const ELVISH_SPIRIT_GUIDE: &str = "Elvish Spirit Guide";
 const JEWEL_THIEF: &str = "Jewel Thief";
 const MAI: &str = "Mai, Scornful Striker";
 const MOMENTUM_BREAKER: &str = "Momentum Breaker";
@@ -1838,7 +1838,7 @@ fn mai_triggers(state: &mut GameState, spell: ObjectId, caster: PlayerId) {
         .objects
         .try_get(spell)
         .is_none_or(|live| live.zone != Zone::Stack)
-        || is_creature(state, spell)
+        || crate::trigger::selected_spell_types(state, spell).contains(&CardType::Creature)
     {
         return;
     }

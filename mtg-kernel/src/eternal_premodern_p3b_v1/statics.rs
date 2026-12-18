@@ -3,20 +3,21 @@
 //! condition and Dystopia's age counters.
 
 use super::{p3b_state, read_state, ENGINEERED_PLAGUE, GLOOM};
-use crate::card_def::{CardDef, CardType, Subtype, CARD_DEFS};
+use crate::card_def::{CardType, Subtype, CARD_DEFS};
 use crate::eternal_legacy_e9a_v1::{active_named, battlefield, live_link};
-use crate::eternal_premodern_p3a_v1::statics::{active_with_id, form_colors};
+use crate::eternal_premodern_p3a_v1::statics::active_with_id;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::state::{CastMethodV4, GameState, Zone};
+use crate::state::{GameState, Zone};
 
 fn gloom_id() -> Option<u16> {
     static ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     *ID.get_or_init(|| crate::card_def::card_id_by_name(GLOOM))
 }
 
-/// {3} for each active Gloom whose effective color word is in `colors`.
-fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
+/// {3} per matching Gloom, using the selected spell's colors for casts
+/// and the enchantment's current colors for activated abilities.
+pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }
@@ -27,27 +28,6 @@ fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
         })
         .count();
     u32::try_from(glooms).map_or(u32::MAX, |count| count.saturating_mul(3))
-}
-
-// ---- Gloom ------------------------------------------------------------------------------
-
-/// Gloom: "White spells cost {3} more to cast." The generic increase for
-/// casting `definition` as `method`'s form, by that form's colors, as for
-/// wave P3a's Chill.
-pub(crate) fn gloom_spell_tax(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-    mode: u8,
-) -> u32 {
-    if gloom_id().is_none()
-        || active_with_id(state, gloom_id(), GLOOM, None)
-            .next()
-            .is_none()
-    {
-        return 0;
-    }
-    gloom_matching_tax(state, form_colors(state, definition, method, mode))
 }
 
 /// Gloom: "Activated abilities of white enchantments cost {3} more to

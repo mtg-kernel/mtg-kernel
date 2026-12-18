@@ -1590,24 +1590,40 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
             .is_some()
 }
 
-/// The generic reduction `player` gets for casting `source`: Eye of Ugin's
-/// "Colorless Eldrazi spells you cast cost {2} less to cast.", It That
-/// Heralds the End's "Colorless spells you cast with mana value 7 or
-/// greater cost {1} less to cast." and Leyline Binding's domain.
+/// It That Heralds the End checks the selected colorless spell's mana
+/// value, including every printed X. The first qualifying X also marks
+/// the only point where increasing X can lower the total cost.
+pub(crate) struct HeraldReduction {
+    pub(crate) first_x: u16,
+    pub(crate) amount: u32,
+}
+
+pub(crate) fn herald_reduction(
+    state: &GameState,
+    player: PlayerId,
+    (base, x_count): (usize, u8),
+) -> Option<HeraldReduction> {
+    let first_x = if base >= 7 {
+        0
+    } else if x_count != 0 {
+        (7 - base).div_ceil(usize::from(x_count)) as u16
+    } else {
+        return None;
+    };
+    let amount = active_permanents(state, IT_THAT_HERALDS, Some(player)).count() as u32;
+    (amount > 0).then_some(HeraldReduction { first_x, amount })
+}
+
+/// Fixed reductions from Eye of Ugin and Leyline Binding's domain.
 pub(crate) fn spell_cost_reduction(
     state: &GameState,
     definition: &CardDef,
     player: PlayerId,
+    colorless_eldrazi: bool,
 ) -> u32 {
-    // Painter's Servant colors every spell (wave E9a).
-    let colorless = definition.colors.is_empty()
-        && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0;
     let mut reduction = 0;
-    if colorless && definition.subtypes.contains(&Subtype::Eldrazi) {
+    if colorless_eldrazi {
         reduction += 2 * active_permanents(state, EYE_OF_UGIN, Some(player)).count() as u32;
-    }
-    if colorless && definition.mana_value >= 7 {
-        reduction += active_permanents(state, IT_THAT_HERALDS, Some(player)).count() as u32;
     }
     if definition.name == LEYLINE_BINDING {
         reduction += domain(state, player);
@@ -1687,20 +1703,10 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    // A land whose own mana abilities already add {C} keeps them; the
-    // granted ability adds nothing they lack. Once an effect removed those
-    // abilities (Spreading Seas, a moon), the grant is all that adds {C}.
+    // Report the grant independently of the printed ability. The shared
+    // menu can merge identical taps without losing a choice on Ancient Tomb.
     let printed_active =
         crate::continuous_characteristics_v1::printed_abilities_active(state, object);
-    let def = printed(state, object);
-    if printed_active
-        && (def.mana_ability_def.is_some()
-            || def
-                .primary_mana_ability_choices(state.objects.get(object).mana_choice_color())
-                .contains(&ManaColor::C))
-    {
-        return Vec::new();
-    }
     let name = crate::engine::effective_name(state, object);
     let granted_at = e5b
         .hamlet_names

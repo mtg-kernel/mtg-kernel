@@ -61,6 +61,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -183,16 +184,19 @@ def bounded(campaign: driver.Campaign, request: dict) -> dict:
 def run_pack(argv: list[str], timeout, watched) -> subprocess.CompletedProcess:
     """The pack tool as a child of this driver, its own polling left out of the lease's activity (its trials'
     native parts are observed through ``watched``); at ``timeout`` it is killed, then TimeoutExpired."""
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          cwd=str(TOOLS.parents[1])) as process:
-        watched.exclude_child(process.pid)
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            raise
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+    # An inherited stdout or stderr handle can stay open after the direct child exits.
+    # Files let us reap just the pack without waiting for pipe EOF from those other writers.
+    with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
+        with subprocess.Popen(argv, stdout=stdout, stderr=stderr, cwd=str(TOOLS.parents[1])) as process:
+            watched.exclude_child(process.pid)
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(argv, process.returncode, stdout.read(), stderr.read())
 
 
 def set_aside(path: Path, log, reason: str) -> None:

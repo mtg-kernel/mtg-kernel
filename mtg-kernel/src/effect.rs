@@ -1016,13 +1016,6 @@ pub use standard_selection_v1::{
     ObjectSelectionActionV1, ObjectSelectionFilterV1, ObjectSelectionRuleV1,
 };
 
-/// Upper bound on `EffectOp::AddManaDynamic`'s evaluated amount, matching
-/// the planner's own `yield_per_tap` ceiling so an explicitly activated
-/// source and an automatically tapped one can never disagree about how much
-/// an extreme board would produce. Well above the largest printed value in
-/// this pool (3, an assembled Urza's Tower).
-const DYNAMIC_MANA_ADD_MAXIMUM: i32 = 8;
-
 /// Immutable cast-time evidence for one Storm trigger. The printed copy
 /// count is frozen immediately after the source cast, while the historical
 /// contract lets the trigger survive that physical spell leaving the stack.
@@ -1276,10 +1269,8 @@ pub enum EffectCond {
     /// before pushing the spell onto the stack.
     DiscardedNonLandForCost,
     /// True iff `ctx.controller` had a land enter the battlefield under
-    /// their control this turn (Searing Blaze's landfall clause). Reads
-    /// `PlayerState::lands_played_this_turn`, which only tracks land
-    /// *drops* -- an accurate proxy for this pool, since nothing in it puts
-    /// a land onto the battlefield any other way.
+    /// their control this turn (Searing Blaze's landfall clause), including
+    /// lands put onto the battlefield by effects before resolution.
     LandfallThisTurn,
     /// True iff `ctx.targets[idx]` is `Target::Object(id)` and that
     /// object is currently in `zone`. `false` for a `Target::Player` (no
@@ -1304,9 +1295,8 @@ pub enum EffectCond {
     /// Metalcraft (Galvanic Blast): true iff `ctx.controller` currently
     /// controls at least `n` permanents with `CardType::Artifact` (Great
     /// Furnace, Clockwork Percussionist, and Experimental Synthesizer are
-    /// this pool's artifacts). A plain board-state count, not persisted
-    /// anywhere -- recomputed fresh every time it's checked, same as
-    /// `LandfallThisTurn`.
+    /// this pool's artifacts). Recount them on the battlefield each
+    /// time the condition is checked.
     ControlsArtifactCount(u8),
     /// True iff `ctx.controller` currently controls at least `minimum_count`
     /// battlefield permanents with `subtype`, excluding this effect's exact
@@ -5123,11 +5113,26 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                     return Err("Crystal choice requires its authenticated answer reducer".into())
                 }
                 EffectOptionChoicePurpose::PayGenericDrawV1 {
+                    maximum,
+                    canonical_path,
                     expected_remaining_frames,
-                    ..
                 } => {
+                    let Some(amount) = crate::engine::x_choices::draw_amounts(maximum).nth(index)
+                    else {
+                        continuation.choice = Some(PendingEffectChoice::ChooseOption {
+                            player,
+                            path,
+                            options,
+                            purpose: EffectOptionChoicePurpose::PayGenericDrawV1 {
+                                maximum,
+                                canonical_path,
+                                expected_remaining_frames,
+                            },
+                        });
+                        return Err("optional payment answer changed".into());
+                    };
                     continuation.frames.push(EffectFrame::PayGenericDrawV1 {
-                        amount: option_index,
+                        amount,
                         path,
                         expected_remaining_frames,
                     });
@@ -25807,17 +25812,11 @@ fn execute_in_departure_scope_v1(
             amount,
         } => {
             let player = ctx.resolve_player(*player, state);
-            // The evaluator is the single source of truth shared with
-            // `mana::gather_sources`. Clamped the same way the planner
-            // clamps `yield_per_tap`, except that zero is admitted here: a
-            // future card-neutral consumer may legitimately add nothing,
-            // and no current definition can reach that value.
-            let amount = crate::engine::evaluate_dynamic_value(state, *amount, player)
-                .clamp(0, DYNAMIC_MANA_ADD_MAXIMUM);
+            let amount = crate::mana::conditional_tap_yield(*amount, player, state);
             if amount > 0 {
                 event::propose_and_commit(
                     state,
-                    event::ProposedEvent::mana_add(player, vec![*color; amount as usize]),
+                    event::ProposedEvent::mana_add(player, vec![*color; usize::from(amount)]),
                 );
             }
         }
@@ -27624,9 +27623,7 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
             let def_idx = state.objects.get(id).card_def;
             !crate::card_def::CARD_DEFS[def_idx as usize].is_land
         }),
-        EffectCond::LandfallThisTurn => {
-            state.players[ctx.controller.index()].lands_played_this_turn > 0
-        }
+        EffectCond::LandfallThisTurn => state.land_entries_this_turn_v1()[ctx.controller.index()],
         EffectCond::TargetInZone(idx, zone)
             if !ctx.target_incarnation_matches(*idx as usize, state) =>
         {

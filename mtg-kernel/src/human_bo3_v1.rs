@@ -133,6 +133,7 @@ struct BoundHumanDecisionV1 {
     binding: FlatActionDecisionBindingV3,
     visible: HumanDecisionV1,
     engine_action_indexes: Vec<u32>,
+    cube_labels: bool,
 }
 
 /// One adapter belongs to one backend-owned human seat and match session.
@@ -172,7 +173,20 @@ pub(crate) fn project_recorded_decision_v1(
     Ok((visible, public_index))
 }
 
+// Only project_current constructs this, after authenticating the whole
+// ordered candidate vector and the observer on this exact session.
+#[cfg(feature = "eternal-fixtures")]
+struct CubeMenu<'a> {
+    session: &'a FastActorSessionV1,
+    observation: &'a crate::policy_observation_v6::ObservationV6,
+    actions: &'a [crate::rl::ActionSemanticV1],
+}
+
 impl HumanDecisionProjectorV1 {
+    fn cube_labels(&self, session: &FastActorSessionV1) -> bool {
+        cfg!(feature = "eternal-fixtures") && self.use_v4_binding && session.is_cube_v1()
+    }
+
     pub fn new(human_seat: PlayerSeatV1) -> Self {
         Self {
             human_seat,
@@ -192,6 +206,31 @@ impl HumanDecisionProjectorV1 {
         }
     }
 
+    fn decision_input(
+        &self,
+        session: &FastActorSessionV1,
+        expected: FastActorDecisionV1,
+    ) -> Result<
+        (
+            crate::policy_observation_v6::ObservationV6,
+            Vec<crate::rl::ActionSemanticV1>,
+            FlatActionDecisionBindingV3,
+        ),
+        HumanDecisionErrorV1,
+    > {
+        if self.use_v4_binding {
+            // Validate the same live Cube rows on display and on submission.
+            // Drop the encoding scope before step prepares the next decision.
+            let _scope = session
+                .is_cube_v1()
+                .then(crate::flat_policy_v6::v9_scope_v1);
+            session.human_current_decision_input_v4(expected, self.human_seat)
+        } else {
+            session.human_current_decision_input_v1(expected, self.human_seat)
+        }
+        .map_err(|_| HumanDecisionErrorV1::StaleDecision)
+    }
+
     /// Read-only with respect to game state and RNG. Reprinting the same
     /// validated decision preserves all prompt bytes and request identity.
     pub fn project_current(
@@ -202,14 +241,13 @@ impl HumanDecisionProjectorV1 {
         if expected.acting_player != self.human_seat {
             return Err(HumanDecisionErrorV1::NotHumanTurn);
         }
-        let (observation, actions, binding) = if self.use_v4_binding {
-            session.human_current_decision_input_v4(expected, self.human_seat)
-        } else {
-            session.human_current_decision_input_v1(expected, self.human_seat)
-        }
-        .map_err(|_| HumanDecisionErrorV1::StaleDecision)?;
+        let (observation, actions, binding) = self.decision_input(session, expected)?;
+        let cube_labels = self.cube_labels(session);
         if let Some(pending) = &self.pending {
-            if pending.expected == expected && pending.binding == binding {
+            if pending.expected == expected
+                && pending.binding == binding
+                && pending.cube_labels == cube_labels
+            {
                 return Ok(pending.visible.clone());
             }
         }
@@ -217,17 +255,32 @@ impl HumanDecisionProjectorV1 {
             .next_prompt_seq
             .checked_add(1)
             .ok_or(HumanDecisionErrorV1::PromptSequenceExhausted)?;
-        let (visible, engine_action_indexes) = visible::project_decision(
-            &observation,
-            &actions,
-            self.human_seat,
-            self.next_prompt_seq,
-        )?;
+        let project = || {
+            #[cfg(feature = "eternal-fixtures")]
+            if cube_labels {
+                return visible::cube::project(
+                    CubeMenu {
+                        session,
+                        observation: &observation,
+                        actions: &actions,
+                    },
+                    self.next_prompt_seq,
+                );
+            }
+            visible::project_decision(
+                &observation,
+                &actions,
+                self.human_seat,
+                self.next_prompt_seq,
+            )
+        };
+        let (visible, engine_action_indexes) = project()?;
         self.pending = Some(BoundHumanDecisionV1 {
             expected,
             binding,
             visible: visible.clone(),
             engine_action_indexes,
+            cube_labels,
         });
         self.next_prompt_seq = next;
         Ok(visible)
@@ -266,10 +319,10 @@ impl HumanDecisionProjectorV1 {
         let result = if self.use_v4_binding {
             // V4 has no V3 cache. Revalidate the exact expected decision, origin,
             // legal menu and commitment before applying its private engine index.
-            let (_, _, current_binding) = session
-                .human_current_decision_input_v4(pending.expected, self.human_seat)
-                .map_err(|_| HumanDecisionErrorV1::StaleDecision)?;
-            if current_binding != pending.binding {
+            let (_, _, current_binding) = self.decision_input(session, pending.expected)?;
+            if current_binding != pending.binding
+                || self.cube_labels(session) != pending.cube_labels
+            {
                 return Err(HumanDecisionErrorV1::StaleDecision);
             }
             session.step(

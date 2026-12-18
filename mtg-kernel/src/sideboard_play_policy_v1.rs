@@ -3275,6 +3275,10 @@ impl FrozenPlayPolicyV1 {
                         &mut fresh.tensor,
                     )
                     .map_err(|e| format!("V4 visible tensorization: {e:?}"))?;
+                #[cfg(feature = "fixture-flat-v4-json")]
+                crate::spellbench_scorer_v1::fixture_transport_v1::after_fill_v1(
+                    &mut fresh.tensor,
+                )?;
                 (
                     ForwardPathV1::TransferV4,
                     encoded_decision_view_v4(&fresh.tensor),
@@ -4306,6 +4310,80 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(feature = "fixture-flat-v4-json")]
+    #[test]
+    fn fixture_flat_v4_uses_the_decoded_rows_for_forward_cache_and_capture() {
+        use crate::agent_bridge_flat_v4_encode::tensor_bits_v1;
+        use crate::inference_cache_v1::InferenceCacheV1;
+        use crate::spellbench_scorer_v1::fixture_transport_v1::{change_next_wire, Run};
+
+        let (mut state, hunter, _, _) =
+            crate::rl_session::avenging_hunter_undercity_arena_choose_targets_state_v1(false);
+        crate::rl_session::shuffle_trigger_source_into_library_v1(
+            &mut state,
+            hunter,
+            crate::ids::PlayerId::P0,
+        );
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let score_bits = |s: &FrozenPlayDecisionScoresV1| {
+            (
+                s.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                s.value.to_bits(),
+            )
+        };
+        let exercise = |mode: Option<&str>, change_second: bool| {
+            let run = mode.map(|m| Run::new(m).unwrap());
+            let mut policy = FrozenPlayPolicyV1::training_fixture_v4();
+            let cache = InferenceCacheV1::shared(8 << 20);
+            policy.attach_inference_cache_v1(&cache).unwrap();
+            policy.reset_sampling_v1([55, 66]);
+            let episode = run.as_ref().map(|r| r.begin().unwrap());
+            let mut rows = Vec::new();
+            for step in 0..2 {
+                if step == 1 && change_second {
+                    change_next_wire();
+                }
+                let (selected, scores, tensor) =
+                    policy.select_with_training_tensor_v4(&session).unwrap();
+                assert_eq!(policy.last_scored_training_tensor_v4().unwrap(), &tensor);
+                let replay = policy.score_training_tensor_v4(&tensor).unwrap();
+                assert_eq!(score_bits(&scores), score_bits(&replay));
+                rows.push((
+                    selected,
+                    score_bits(&scores),
+                    serde_json::to_vec(&tensor_bits_v1(&tensor)).unwrap(),
+                    policy.seat_rng,
+                ));
+            }
+            if let Some(episode) = episode {
+                episode.finish_v1(rows.len()).unwrap();
+                assert_eq!(
+                    run.as_ref().unwrap().receipt().unwrap(),
+                    json!({
+                        "schema": "mtg-kernel-fixture-flat-v4/v1",
+                        "mode": mode.unwrap(), "recorded": 2, "scored": 2,
+                        "round_trips": if mode == Some("json") { 2 } else { 0 }
+                    })
+                );
+            }
+            let stats = cache.lock().unwrap().stats().clone();
+            assert_eq!(stats.requests, 2);
+            assert_eq!(stats.hits, u64::from(!change_second));
+            assert_eq!(stats.forwards, 2 - stats.hits);
+            (rows, stats)
+        };
+        let ordinary = exercise(None, false);
+        assert_eq!(exercise(Some("direct"), false), ordinary);
+        assert_eq!(exercise(Some("json"), false), ordinary);
+        // Repeat the same menu but change only the serialized state. A scorer
+        // that discards the decoded tensor would reuse the first cache entry.
+        let (changed, _) = exercise(Some("json"), true);
+        assert_eq!(changed[0], ordinary.0[0]);
+        assert_ne!(changed[1].1, ordinary.0[1].1);
+        assert_ne!(changed[1].2, ordinary.0[1].2);
+        assert_eq!(changed[1].3, ordinary.0[1].3);
+    }
+
     #[test]
     fn unclamped_collection_sampler_takes_one_seat_stream_draw_per_decision() {
         let mut legacy = FrozenPlayPolicyV1::training_fixture_v4();
@@ -4731,6 +4809,8 @@ mod tests {
         assert!(validate_card_namespace(&source, &changed).is_err());
     }
 
+    // Fresh transfer requires compiled card IDs to match the embedded Pauper registry.
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[test]
     fn from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model() {
         use crate::native_flat_tensorizer_v3::{
