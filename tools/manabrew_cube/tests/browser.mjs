@@ -49,7 +49,13 @@ try {
   await page.getByText("40 / 40", { exact: true }).waitFor();
   await start.click();
   await action("Keep").click();
+  const phased = page.getByRole("region", { name: "Phased out" });
+  assert.equal(await phased.count(), 0);
   await action("Play Plains [c1] as your land for the turn").click();
+  await phased.waitFor();
+  assert.match(await phased.innerText(), /Germ \[c2\].*Yours.*Token.*Tapped.*1 damage.*2 \+1\/\+1 counters/);
+  assert.match(await phased.innerText(), /Nettlecyst \[c3\].*Theirs.*Phased out with Germ \[c2\]/);
+  assert.equal(await phased.getByRole("button").count(), 0);
   await action("Decline the effect").waitFor();
   // Longer than the client's mana-only auto-pass window.
   await page.waitForTimeout(1700);

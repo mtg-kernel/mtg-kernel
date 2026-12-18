@@ -275,6 +275,7 @@ pub enum KernelNativeSearchErrorV1 {
     InvalidAuthority,
     InvalidDecision,
     UnsupportedFlatActionContract,
+    UnsupportedPhasing,
     UnsupportedStagedEscape,
     BudgetSmallerThanRootActionCount { budget: u32, root_actions: u32 },
     HiddenStateContract,
@@ -310,6 +311,7 @@ impl From<crate::rl_session::V4SearchStateErrorV1> for KernelNativeSearchErrorV1
         match error {
             V4SearchStateErrorV1::UnsupportedActionContract => Self::UnsupportedFlatActionContract,
             V4SearchStateErrorV1::NoLiveDecision => Self::InvalidDecision,
+            V4SearchStateErrorV1::UnsupportedPhasing => Self::UnsupportedPhasing,
             V4SearchStateErrorV1::UnsupportedStagedEscape => Self::UnsupportedStagedEscape,
             V4SearchStateErrorV1::HiddenReferenceConflict => Self::DeterminizationReferenceConflict,
             _ => Self::HiddenStateContract,
@@ -401,6 +403,7 @@ impl KernelNativeSearchOpponentV1 {
         {
             return Err(KernelNativeSearchErrorV1::InvalidDecision);
         }
+        session.check_search_position_v4()?;
         if transition_budget < expected.legal_action_count {
             return Err(
                 KernelNativeSearchErrorV1::BudgetSmallerThanRootActionCount {
@@ -578,6 +581,39 @@ impl SearchTreeV1 {
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn assert_phasing_at_cutoff_v1(game: &FastActorSessionV1) {
+    let mut copy = game.clone().into_flat_action_v3();
+    let FastActorResponseV1::Decision(d) = copy.current_response() else {
+        panic!()
+    };
+    let actor = player_id_v1(d.acting_player);
+    let pass = copy
+        .diagnostic_current_action_semantics()
+        .unwrap()
+        .iter()
+        .position(|a| matches!(a, crate::rl::ActionSemanticV1::Pass { .. }))
+        .unwrap();
+    let key = copy.kernel_search_visible_key_v4(1).unwrap();
+    let mut tree = SearchTreeV1::new(key, actor, d.legal_action_count).unwrap();
+    let mut used = 0;
+    assert_eq!(
+        run_simulation_v1(
+            &mut tree,
+            &mut copy,
+            actor,
+            1,
+            1,
+            &mut used,
+            Some(pass as u32),
+            true
+        ),
+        Err(KernelNativeSearchErrorV1::UnsupportedPhasing)
+    );
+    assert_eq!(used, 1);
+    assert!(crate::eternal_e5a_v1::phasing::any(copy.game_state()));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_simulation_v1(
     tree: &mut SearchTreeV1,
@@ -637,6 +673,8 @@ fn run_simulation_v1(
         edge_path.push((node_index, action_index));
         remaining_depth -= 1;
 
+        // A child at the depth or budget limit never asks for its key.
+        session.check_search_position_v4()?;
         match response {
             FastActorResponseV1::Terminal(terminal) => {
                 value = terminal_value_v1(session, &terminal, root_player)?;
@@ -856,6 +894,7 @@ pub(crate) fn search_node_key_v1(
     decision: FastActorDecisionV1,
     remaining_depth: u16,
 ) -> Result<[u8; 32], KernelNativeSearchErrorV1> {
+    session.check_search_position_v4()?;
     let observation = session.flat_policy_observation_v2(decision)?;
     let semantics = session
         .diagnostic_current_action_semantics()

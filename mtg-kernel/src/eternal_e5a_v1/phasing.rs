@@ -228,6 +228,44 @@ pub(crate) fn validate_attachment_bindings(state: &GameState) -> Result<(), Obje
     Ok(())
 }
 
+/// Cube and history must check the save before records() filters stale links.
+/// Stack abilities can name a parked permanent. A physical spell cannot be one.
+pub(crate) fn valid_for_projection(state: &GameState) -> bool {
+    let rows = read_state(state).map_or(&[][..], |e| e.phased_out.as_slice());
+    for (i, row) in rows.iter().enumerate() {
+        let id = row.object.object;
+        if !row.holds(state)
+            || row.controller != state.objects.get(id).controller
+            || rows[..i].iter().any(|p| p.object.object == id)
+            || row
+                .with
+                .is_some_and(|host| !rows[..i].iter().any(|p| p.object == host))
+            || row.attached_to.is_some_and(|host| host.object == id)
+            || state.command.contains(&id)
+            || state.exile.contains(&id)
+            || state.players.iter().any(|p| {
+                p.battlefield.contains(&id)
+                    || p.hand.contains(&id)
+                    || p.graveyard.contains(&id)
+                    || p.library.contains(&id)
+            })
+            || state
+                .stack
+                .iter()
+                .any(|s| s.kind == crate::state::StackItemKind::Spell && s.source == id)
+        {
+            return false;
+        }
+    }
+    let parked = state
+        .objects
+        .iter()
+        .filter(|(id, o)| o.zone == Zone::Command && !state.command.contains(id))
+        .count();
+    // Both readers already check reciprocal links and cycles in object_relations_public_v4.
+    parked == rows.len()
+}
+
 /// Whether any permanent is phased out.
 pub(crate) fn any(state: &GameState) -> bool {
     read_state(state).is_some_and(|e5a| e5a.phased_out.iter().any(|phased| phased.holds(state)))

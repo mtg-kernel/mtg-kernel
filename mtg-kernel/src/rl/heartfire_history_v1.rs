@@ -188,7 +188,84 @@ fn valid_escape(view: &HeartfireHistoryObservationV1, cost: &PendingStagedEscape
     true
 }
 
+// Hosts precede their indirect children in phase order. Validate both directions
+// against full public references, even when the artifact digest was recomputed.
+fn valid_phasing(
+    view: &HeartfireHistoryObservationV1,
+    rows: &[PublicPhasedOutPermanentV1],
+) -> bool {
+    let public = &view.projection.surface;
+    let board = || public.battlefield.iter().flatten();
+    !rows.is_empty()
+        && rows.iter().enumerate().all(|(i, row)| {
+            let card = &row.card.stable;
+            let id = card.arena_id;
+            let earlier = &rows[..i];
+            let parents = public.object_relations.iter().filter_map(|r| match r {
+                ObjectRelationPublicV4::AttachedTo {
+                    object,
+                    attached_to,
+                } if object.arena_id == id => Some((object, attached_to)),
+                _ => None,
+            });
+            card.zone == Zone::Battlefield
+                && parents.eq(row.phased_out_with.iter().map(|host| (card, host)))
+                && public.object_relations.iter().all(|r| match r {
+                    ObjectRelationPublicV4::ExiledBy { object, exiled_by }
+                        if exiled_by.arena_id == id
+                            && exiled_by.zone_change_count == card.zone_change_count =>
+                    {
+                        exiled_by == card && public.exile.iter().any(|c| c.stable == *object)
+                    }
+                    _ => true,
+                })
+                && !earlier.iter().any(|p| p.card.stable.arena_id == id)
+                && !board()
+                    .chain(public.graveyards.iter().flatten())
+                    .chain(&public.exile)
+                    .any(|c| c.stable.arena_id == id || c.attachments.contains(&id))
+                && !view.own_hand.iter().any(|c| c.stable.arena_id == id)
+                && !view
+                    .known_hand_cards
+                    .iter()
+                    .flatten()
+                    .any(|c| c.stable.arena_id == id)
+                && !view
+                    .known_library_cards
+                    .iter()
+                    .flatten()
+                    .any(|c| c.card.stable.arena_id == id)
+                && row.phased_out_with.as_ref().is_none_or(|host| {
+                    row.phases_in_attached_to.is_none()
+                        && earlier.iter().any(|p| {
+                            p.card.stable == *host
+                                && p.card.attachments.iter().filter(|&&a| a == id).count() == 1
+                        })
+                })
+                && row.phases_in_attached_to.as_ref().is_none_or(|host| {
+                    host.arena_id != id
+                        && (board().any(|p| p.stable == *host)
+                            || rows.iter().any(|p| p.card.stable == *host))
+                })
+                && row.card.attachments.iter().all(|&child| {
+                    rows[i + 1..].iter().any(|p| {
+                        p.card.stable.arena_id == child && p.phased_out_with.as_ref() == Some(card)
+                    })
+                })
+        })
+}
+
 pub(crate) fn validate_artifact(observation: &HeartfireHistoryObservationV1) -> Result<()> {
+    if observation
+        .projection
+        .phased_out
+        .as_deref()
+        .is_some_and(|rows| !valid_phasing(observation, rows))
+    {
+        return Err(RlContractError(
+            "invalid history phased-out inventory".into(),
+        ));
+    }
     if observation
         .extensions
         .pending_staged_escape_v1
@@ -479,7 +556,14 @@ fn build(
             .scan_context_for(acting_player)
             .map_err(RlContractError)?,
     )?;
-    let extensions = history_extensions(state, acting_player, &base, extensions)?;
+    let phased_out = public_phased_out_v1(state, text_mode)?;
+    let extensions = history_extensions(
+        state,
+        acting_player,
+        &base,
+        extensions,
+        phased_out.as_deref().unwrap_or_default(),
+    )?;
     Ok(HeartfireHistoryObservationV1 {
         schema: crate::heartfire_history_v1::SCHEMA.into(),
         source_sha256: crate::heartfire_history_v1::source_sha256(),
@@ -524,7 +608,7 @@ fn build(
             turn_schedule: None,
             ward_payments: None,
             staged_escape: None,
-            phased_out: None,
+            phased_out,
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -827,8 +911,10 @@ fn history_extensions(
     actor: PlayerId,
     base: &HistoryParts,
     extensions: PolicyObservationExtensionsV6,
+    phased_out: &[PublicPhasedOutPermanentV1],
 ) -> Result<PolicyObservationExtensionsV8> {
     let mut sources = projected_card_sources(base, &extensions);
+    sources.extend(phased_out.iter().map(|row| row.card.stable.clone()));
     let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
         state, actor, extensions,
     )?;

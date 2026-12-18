@@ -275,7 +275,7 @@ fn point(game: &FastActorSessionV1) -> Point {
     }
 }
 
-fn submit(game: &mut FastActorSessionV1, index: usize) {
+pub(super) fn submit(game: &mut FastActorSessionV1, index: usize) {
     let d = decision(game);
     let mut projector = HumanDecisionProjectorV1::new_v4(d.acting_player);
     let prompt = projector.project_current(game, d).unwrap();

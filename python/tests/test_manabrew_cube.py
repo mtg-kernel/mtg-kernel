@@ -38,6 +38,18 @@ def submit(pod, choice):
 
 
 class AdapterTest(unittest.TestCase):
+    def test_phased_out_rows_are_visible_without_adding_legal_actions(self):
+        for seat in ("p0", "p1"):
+            clean = decision(seat, 1, 1, ["Pass priority"])["view"]
+            self.assertNotIn("phased_out", public_view("decision", clean)["public"])
+            prompt = decision(seat, 1, 2, ["Pass priority", "Decline the effect"])["view"]
+            view = public_view("decision", prompt)
+            token, gear = view["public"]["phased_out"]
+            self.assertEqual(token["card"]["stable"], gear["phased_out_with"])
+            self.assertEqual(token["card"]["stable"]["controller"], seat)
+            self.assertEqual(view["public"]["battlefield"], [[], []])
+            self.assertEqual(view["actions"], prompt["decision"]["actions"])
+
     def play_to_final_frame(self):
         pod = Pod(BytesIO())
         stream = transcript()
