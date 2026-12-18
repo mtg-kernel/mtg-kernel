@@ -400,6 +400,28 @@ impl FloatingPool {
         }
     }
 
+    /// Limit the combined balance and report whether any color changed.
+    fn cap_per_color(&mut self) -> bool {
+        if self.eligible.is_empty() {
+            return false;
+        }
+        let full = self.available;
+        self.available = full.map(|amount| amount.min(u32::from(u8::MAX)));
+        self.available != full
+    }
+
+    /// A wider balance can pay generic costs before reaching a full color
+    /// that needs room for a tap trigger. If the normal search fails, try
+    /// the previous per-color limit once, with the same eligible units.
+    fn solve_spell<T>(mut self, solve: impl Fn(&Self) -> Option<T>) -> Option<T> {
+        let first = solve(&self);
+        if first.is_none() && self.cap_per_color() {
+            solve(&self)
+        } else {
+            first
+        }
+    }
+
     /// Each tap's direct contribution is already spent. Only its surplus was
     /// credited to the running balance. Spend eligible restricted units in
     /// their original order before narrowing the ordinary portion of the plan.
@@ -698,14 +720,16 @@ pub fn can_pay_spell(
         #[cfg(feature = "popular-202612-fixtures")]
         false,
     );
-    solve_in_state(
-        cost.pips,
-        cost.generic_for_x(x_value),
-        pool,
-        &sources,
-        state,
-        player,
-    )
+    pool.solve_spell(|balance| {
+        solve_in_state(
+            cost.pips,
+            cost.generic_for_x(x_value),
+            balance,
+            &sources,
+            state,
+            player,
+        )
+    })
 }
 
 /// Owned-pip counterpart to `can_pay` for serialized resolution-time costs.
@@ -765,10 +789,8 @@ fn plan_owned_from_sources_v1(
     );
     // Resolution payments keep the existing byte-sized projection, even
     // when unrestricted tagged mana is available alongside ordinary mana.
-    if !pool.eligible.is_empty() {
-        pool.available = pool.available.map(|amount| amount.min(u32::from(u8::MAX)));
-    }
-    solve_in_state(pips, generic, pool, sources, state, player)
+    pool.cap_per_color();
+    solve_in_state(pips, generic, &pool, sources, state, player)
 }
 
 /// Like `can_pay`, but checks/solves 2+ costs *together* against the same
@@ -1244,7 +1266,7 @@ fn solve_spell_sources(
     policy: PipManaPolicyV72,
     caverns: &[ObjectId],
 ) -> Option<(PaymentPlan, Vec<ObjectId>)> {
-    solve_with_tap_bonuses(state, player, sources, choices, |sources| {
+    let solve = |sources: &[ManaSource], floating: &FloatingPool| {
         let mut plan = PaymentPlan::default();
         let mut pool = floating.available;
         let mut used = vec![false; sources.len()];
@@ -1284,6 +1306,13 @@ fn solve_spell_sources(
             });
         }
         Some((plan, convoked))
+    };
+    floating.solve_spell(|balance| {
+        // Restart from all sources, including any that overflowed solely
+        // because the first payment left a different color unspent.
+        solve_with_tap_bonuses(state, player, sources, choices, |sources| {
+            solve(sources, balance)
+        })
     })
 }
 
@@ -1903,14 +1932,14 @@ pub fn solve(
 fn solve_in_state(
     pips: &[Pip],
     generic: u32,
-    pool: FloatingPool,
+    pool: &FloatingPool,
     sources: &[ManaSource],
     state: &GameState,
     player: PlayerId,
 ) -> Option<PaymentPlan> {
     let policy = PipManaPolicyV72::for_state(state);
     let (plan, ()) = solve_with_tap_bonuses(state, player, sources, None, |candidates| {
-        solve_with_policy(pips, generic, &pool, candidates, policy).map(|plan| (plan, ()))
+        solve_with_policy(pips, generic, pool, candidates, policy).map(|plan| (plan, ()))
     })?;
     life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
 }
@@ -2426,7 +2455,7 @@ pub(crate) fn pay_from_ordinary_color_v1(
     solve_in_state(
         cost.pips,
         cost.generic_for_x(0),
-        FloatingPool::ordinary(pool),
+        &FloatingPool::ordinary(pool),
         &[],
         state,
         player,
@@ -2451,7 +2480,7 @@ pub(crate) fn pay_from_granted_tap_v1(
     solve_in_state(
         cost.pips,
         cost.generic_for_x(0),
-        FloatingPool::ordinary([0; 6]),
+        &FloatingPool::ordinary([0; 6]),
         &[land],
         state,
         player,
@@ -2561,7 +2590,7 @@ pub(crate) fn plan_activation_mana_v1(
     solve_in_state(
         cost.pips,
         cost.generic_for_x(x),
-        pool,
+        &pool,
         &sources,
         state,
         player,

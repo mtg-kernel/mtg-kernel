@@ -3041,17 +3041,25 @@ fn shannas_draw_payment_keeps_the_noncast_pool_limit_after_reload() {
     }
 }
 
+fn stream_with_academy(actor: PlayerId, growth: bool) -> (GameState, ObjectId, ObjectId) {
+    let mut state = game(actor);
+    let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+    if growth {
+        enchant_with_growth(&mut state, actor, academy);
+    }
+    float_chandra_blue(&mut state, actor);
+    for _ in 0..2 {
+        put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    }
+    let spell = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+    (state, academy, spell)
+}
+
 #[test]
 fn a_spent_academy_credit_does_not_overflow_the_ordinary_spell_debit() {
     use ManaColor::U;
     for actor in [P0, P1] {
-        let mut state = game(actor);
-        float_chandra_blue(&mut state, actor);
-        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
-        for _ in 0..2 {
-            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-        }
-        let spell = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+        let (mut state, academy, spell) = stream_with_academy(actor, false);
         let replicate = mtg_kernel::eternal_cards_v1::replicate_cost("Stream of Thought").unwrap();
         let mut costs = vec![&CARD_DEFS[usize::from(state.objects.get(spell).card_def)].cost];
         costs.extend(std::iter::repeat_n(&replicate, 128));
@@ -3068,6 +3076,93 @@ fn a_spent_academy_credit_does_not_overflow_the_ordinary_spell_debit() {
         }
         state.players[actor.index()].mana_pool = [254, 255, 0, 0, 0, 0];
         assert!(mana::can_pay_combined_spell(&costs, 0, actor, &state, false).is_none());
+    }
+}
+
+#[test]
+fn replicate_keeps_the_last_academy_payment_when_growth_needs_a_green_slot() {
+    for actor in [P0, P1] {
+        let (state, academy, spell) = stream_with_academy(actor, true);
+        for green in [0, 255] {
+            let mut branch = state.clone();
+            branch.players[actor.index()].mana_pool = [255, 255, 0, 0, green, 0];
+            cast(&mut branch, spell, &[Target::Player(actor.opponent())]);
+            assert!(matches!(
+                next(&mut branch),
+                Decision::ChooseEffectOption {
+                    option_count: 129,
+                    ..
+                }
+            ));
+            let mut loaded = reload_mana_game(&branch);
+            act(&mut loaded, Action::ChooseEffectOption(128));
+            assert!(matches!(
+                next(&mut loaded),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert!(loaded.objects.get(academy).tapped);
+            let paid = &loaded.players[actor.index()];
+            assert!(paid.restricted_mana_pool.0.is_empty());
+            // With room, spend both Academy units. With green full, pay
+            // one generic with green instead, then Wild Growth refills it.
+            assert_eq!(
+                paid.mana_pool,
+                if green == 255 {
+                    [0, 1, 0, 0, 255, 0]
+                } else {
+                    [0, 0, 0, 0, 1, 0]
+                }
+            );
+            let record = loaded
+                .eternal_v1
+                .as_ref()
+                .unwrap()
+                .vintage
+                .cast_mana
+                .iter()
+                .find(|record| record.spell.object == spell)
+                .unwrap();
+            assert_eq!(record.total, 513);
+        }
+    }
+}
+
+#[test]
+fn direct_spell_and_delve_quotes_retry_the_same_growth_payment() {
+    use ManaColor::{C, G, R};
+    // Earthquake at 255 with a one-mana tax. Only the Mountain can pay R.
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Colored(R)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, mountain);
+        let arena = put(&mut state, actor, "Arena of Glory", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        pool(&mut state, actor, &[R], 0);
+        act(&mut state, Action::ActivateAbility(arena, 0));
+        check_arena_mana(&state, actor, arena, C, 1);
+        for green in [254, 255] {
+            state.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 255];
+            let plan = mana::can_pay_spell(&cost, 255, actor, &state, false).unwrap();
+            let free_slot = u8::from(green == 255);
+            assert_eq!(plan.taps, [(mountain, R)]);
+            assert_eq!(plan.restricted_pool_used, [0]);
+            assert_eq!(plan.pool_used[C.pool_index()], 255 - free_slot);
+            assert_eq!(plan.pool_used[G.pool_index()], free_slot);
+            let (delve, exiled) =
+                mana::delve_payment_plan(&cost, 255, actor, &state, false).unwrap();
+            assert_eq!(delve, plan);
+            assert!(exiled.is_empty());
+        }
     }
 }
 
