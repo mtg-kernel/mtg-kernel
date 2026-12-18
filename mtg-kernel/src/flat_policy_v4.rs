@@ -128,6 +128,20 @@ impl FastActorSessionV1 {
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        crate::rl::scoring_extensions_v4::during_score(
+            self.game_state(),
+            crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
+            self.is_cube_v1(),
+            || self.build_flat_scoring_decision_v4(expected, encoder, buffers),
+        )
+    }
+
+    fn build_flat_scoring_decision_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        encoder: &mut FlatDecisionEncoderV4,
+        buffers: &mut FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
         if self.is_cube_v1() {
             let observation = self.flat_policy_observation_v4(expected)?;
             if observation.projection.public_shroud.is_some() {
@@ -261,6 +275,171 @@ mod tests {
                 ),
                 &decision.extensions,
             )
+        }
+    }
+
+    #[test]
+    fn v4_scoped_extensions_match_rebuilt_rows_tensors_and_outputs() {
+        use crate::native_flat_tensorizer_v4::encoded_decision_view_v4;
+        use crate::native_policy_value_net_v1::{
+            NativePolicyValueModelConfigV1, NativePolicyValueNetV1,
+        };
+        use crate::rl::scoring_extensions_v4::take_counts;
+
+        let model =
+            NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())
+                .unwrap();
+        let compare = |session: FastActorSessionV1| {
+            let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                panic!("missing decision");
+            };
+            take_counts();
+            let mut control = OwnedScoringV4::default();
+            let rebuilt = session
+                .build_flat_scoring_decision_v4(
+                    expected,
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut control.buffers(),
+                )
+                .unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            let mut actual = OwnedScoringV4::default();
+            let scored = actual.encode(&session).unwrap();
+            assert_eq!(take_counts(), (1, 2), "one build and two hits in one score");
+            assert_eq!(scored, rebuilt);
+            assert_eq!(actual, control);
+
+            let encode = |view| {
+                let mut tensorizer = NativeFlatTensorizerV4::default();
+                let mut tensor = NativeFlatDecisionTensorV4::default();
+                tensorizer.fill(view, &mut tensor).unwrap();
+                let canonical = tensorizer.canonical_observation_v1().to_vec();
+                assert!(!canonical.is_empty());
+                let output = model
+                    .forward_feature_transfer_v4(encoded_decision_view_v4(&tensor))
+                    .unwrap();
+                assert_eq!(output.logits.len(), expected.legal_action_count as usize);
+                assert!(!output.logits.is_empty());
+                let t = &tensor.common;
+                let bits = t
+                    .state
+                    .iter()
+                    .chain(&t.object_features)
+                    .chain(&t.edge_features)
+                    .chain(&t.action_features)
+                    .chain(&t.action_ref_features)
+                    .chain(&output.logits)
+                    .chain([&output.value])
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>();
+                (canonical, tensor, bits)
+            };
+            assert_eq!(encode(actual.view(&scored)), encode(control.view(&rebuilt)));
+            scored.extensions
+        };
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let state = crate::rl_session::search_library_fixture_v3(
+                actor,
+                0,
+                &["Forest", "Forest", "Island"],
+                false,
+                false,
+                false,
+            );
+            assert!(compare(FastActorSessionV1::from_v3_fixture_state(state))
+                .decision_local_library
+                .is_some());
+        }
+
+        let (mut state, hunter) =
+            crate::rl_session::avenging_hunter_hidden_source_with_stack_historical_rows_state_v1();
+        shuffle_trigger_source_into_library_v1(&mut state, hunter, PlayerId::P0);
+        let rows = compare(FastActorSessionV1::from_v3_fixture_state(state));
+        use HistoricalSourceContextV7::{PendingTrigger, Stack};
+        assert_eq!(
+            rows.historical_public_sources
+                .iter()
+                .map(|row| row.context)
+                .collect::<Vec<_>>(),
+            [
+                Stack { stack_index: 1 },
+                Stack { stack_index: 2 },
+                PendingTrigger { position: 0 }
+            ]
+        );
+    }
+
+    #[test]
+    fn v4_failed_score_drops_the_entry_and_preserves_the_published_rows() {
+        use crate::rl::scoring_extensions_v4::take_counts;
+        let session = FastActorSessionV1::from_v3_fixture_state(public_counter_state_v1().0);
+        let mut control = OwnedScoringV4::default();
+        let expected = control.encode(&session).unwrap();
+        let mut output = OwnedScoringV4::default();
+        assert_eq!(output.encode(&session).unwrap(), expected);
+        take_counts();
+        for (oil, error) in [
+            (0, FlatDecisionErrorV2::UnsupportedVisibleObservation),
+            (1, FlatDecisionErrorV2::ObservationContract),
+        ] {
+            let (mut state, card) = public_counter_state_v1();
+            state.objects.get_mut(card).counters.charge = 1;
+            state.objects.get_mut(card).counters.oil = oil;
+            let bad = FastActorSessionV1::from_v3_fixture_state(state);
+            assert_eq!(output.encode(&bad), Err(error));
+            assert_eq!(take_counts(), (1, 1));
+            assert_eq!(output, control);
+            crate::rl::policy_observation_extensions_v6(bad.game_state(), PlayerId::P0).unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            assert_eq!(output.encode(&session).unwrap(), expected);
+            assert_eq!(take_counts(), (1, 2));
+            assert_eq!(output, control);
+        }
+    }
+
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
+    #[test]
+    fn v4_discard_projection_and_cube_keep_their_own_producers() {
+        use crate::engine::{self, Action};
+        use crate::policy_observation_v6::tests::{advance_to_end_for, put, ready_state};
+        use crate::rl::scoring_extensions_v4::take_counts;
+        let mut state = ready_state();
+        for _ in 0..4 {
+            put(&mut state, PlayerId::P0, "Island", crate::state::Zone::Hand);
+            put(&mut state, PlayerId::P0, "Snap", crate::state::Zone::Hand);
+        }
+        // A large hand alone takes the short cleanup path in the base
+        // catalog. Real damage must remain on the live board at discard.
+        let card = put(
+            &mut state,
+            PlayerId::P0,
+            "Myr Enforcer",
+            crate::state::Zone::Battlefield,
+        );
+        state.objects.get_mut(card).damage = 2;
+        state.players[0].lands_played_this_turn = 1;
+        advance_to_end_for(&mut state, PlayerId::P0);
+        for _ in 0..2 {
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let cleanup = FastActorSessionV1::from_v3_fixture_state(state);
+        assert!(engine::ordinary_cleanup_v1::newly_staged_discard(
+            cleanup.game_state()
+        ));
+        assert_eq!(cleanup.game_state().objects.get(card).damage, 2);
+        let FastActorResponseV1::Decision(discard) = cleanup.current_response() else {
+            panic!("missing discard");
+        };
+        let projected = cleanup.flat_policy_observation_v4(discard).unwrap();
+        assert_eq!(projected.projection.surface.battlefield[0][0].damage, 0);
+        let cube = FastActorSessionV1::from_cube_v1_fixture_state(public_counter_state_v1().0);
+        assert!(cube.is_cube_v1() && cube.game_state().engine.pending_discard.is_none());
+        for session in [&cleanup, &cube] {
+            take_counts();
+            let mut actual = OwnedScoringV4::default();
+            let scored = actual.encode(session).unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            assert_eq!(scored.extensions.cube_flat_action_v1, session.is_cube_v1());
         }
     }
 

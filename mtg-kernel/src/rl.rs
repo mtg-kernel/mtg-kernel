@@ -7,6 +7,7 @@
 //! strength claim.
 
 pub(crate) mod heartfire_history_v1;
+pub(crate) mod scoring_extensions_v4;
 
 use crate::card_def::{
     preflight_fully_supported_deck, CardType, DeckPreflightError, Keywords, CARD_DEFS,
@@ -7373,6 +7374,21 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
     private_scope: LimitedAppendixV1,
 ) -> Result<PolicyObservationExtensionsV6> {
+    // Only the exact frozen V6 request can share the scorer's rows. All
+    // successors and proof-bearing calls run their own validation below.
+    let ordinary = text_mode == ObservationTextModeV2::FlatForbiddenElided
+        && !accept_life_ward
+        && !accept_fishing
+        && accepted_sources == (false, false, false, false)
+        && !accept_conqueror
+        && !accept_fake
+        && conqueror_proof.is_none()
+        && private_scope == LimitedAppendixV1::Legacy;
+    if ordinary {
+        if let Some(rows) = scoring_extensions_v4::lookup(state, acting_player) {
+            return Ok(rows);
+        }
+    }
     if let Some(proof) = conqueror_proof {
         proof.require_state(state)?;
     }
@@ -7793,7 +7809,7 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             stack_item_kind: StackItemKindV2::Spell,
         });
     }
-    Ok(PolicyObservationExtensionsV6 {
+    let rows = PolicyObservationExtensionsV6 {
         pending_cast_object_cost,
         pending_staged_escape_v1,
         decision_local_library,
@@ -7802,7 +7818,11 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
         finalized_chosen_creature_costs,
         pending_ward_payment,
         queued_ward_payments,
-    })
+    };
+    if ordinary {
+        scoring_extensions_v4::remember(state, acting_player, &rows);
+    }
+    Ok(rows)
 }
 
 pub(crate) fn has_staged_escape_v1(state: &GameState) -> bool {
