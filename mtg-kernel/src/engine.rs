@@ -55493,6 +55493,11 @@ mod tests {
         assert_eq!(restored.objects.get(weather).zone, Zone::Stack);
     }
 
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn storm_survives_countering_after_an_opponent_infoset_restore() {
         use crate::infoset_v1::export::canonical_digest_with_schema;
@@ -60573,6 +60578,11 @@ mod tests {
         assert_eq!(restored, state);
     }
 
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn chain_copy_receipt_survives_infoset_export_restore_and_continue() {
         use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
@@ -60671,6 +60681,11 @@ mod tests {
 
     /// The infoset exporter refuses a state its import would refuse on stack
     /// continuation grounds, instead of publishing bytes nobody can load.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_export_refuses_a_detached_optional_cost_spell() {
         use crate::infoset_v1::{export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
