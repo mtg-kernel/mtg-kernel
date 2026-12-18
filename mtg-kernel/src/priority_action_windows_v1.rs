@@ -25,6 +25,7 @@
 //! worth casting.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::engine::{self, Action, Decision};
 use crate::ids::{ObjectId, PlayerId};
@@ -83,10 +84,14 @@ pub struct PriorityOptionsV1<'a> {
 }
 
 impl PriorityOptionsV1<'_> {
-    /// A spell, a non-mana activated ability, a land drop or a plot.
+    /// Raw decision buckets. At a live window, check the host as well:
+    /// chapter I can share the activated-ability list with non-mana actions.
     pub fn has_real_action(&self) -> bool {
+        self.has_non_activation() || !self.activatable_abilities.is_empty()
+    }
+
+    fn has_non_activation(&self) -> bool {
         !self.castable_spells.is_empty()
-            || !self.activatable_abilities.is_empty()
             || !self.land_drops.is_empty()
             || !self.plot_actions.is_empty()
     }
@@ -136,8 +141,8 @@ pub fn withhold_v1(
     options: &PriorityOptionsV1,
 ) -> bool {
     rule == SeatPriorityWindowsV1::ActionWindowsV1
-        && options.is_mana_only()
-        && !enabling_mana_v1(state, options)
+        && (!options.mana_abilities.is_empty() || !options.activatable_abilities.is_empty())
+        && !has_action_or_enabling_mana_v1(state, options)
 }
 
 /// [`SeatPriorityWindowsV1::ActionWindowsEndStepV1`]'s scope.
@@ -145,21 +150,62 @@ pub fn end_step_scope_v1(state: &GameState, player: PlayerId) -> bool {
     state.step == Step::End && (player != state.active_player || !state.stack.is_empty())
 }
 
-fn has_action_or_enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
-    options.has_real_action()
-        || (!options.mana_abilities.is_empty() && enabling_mana_v1(state, options))
+// None means a non-mana activation is available. An overlapping Saga
+// tap can be the only usable ability of the land (e.g. one open C slot).
+// Include that source once, even when its printed tap is listed too.
+fn mana_sources_if_only_taps<'a>(
+    state: &GameState,
+    player: PlayerId,
+    mana: &'a [ObjectId],
+    abilities: &[(ObjectId, u8)],
+) -> Option<Cow<'a, [ObjectId]>> {
+    if abilities.is_empty() {
+        return Some(Cow::Borrowed(mana));
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let mut sources = Cow::Borrowed(mana);
+        for &(id, index) in abilities {
+            if index != crate::eternal_vintage_v1::SAGA_MANA_INDEX
+                || !engine::separate_saga_tap(state, player, id)
+            {
+                return None;
+            }
+            if !sources.contains(&id) {
+                sources.to_mut().push(id);
+            }
+        }
+        Some(sources)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (state, player);
+        None
+    }
 }
 
 // Window decisions need the same search and activation budget, but never
 // the diagnostic pass over the root sources.
-fn enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
-    search_from_sources_v1(
+fn has_action_or_enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
+    if options.has_non_activation() {
+        return true;
+    }
+    let Some(sources) = mana_sources_if_only_taps(
         state,
         options.player,
         options.mana_abilities,
-        false,
-        &mut ManaTestV1::default(),
-    )
+        options.activatable_abilities,
+    ) else {
+        return true;
+    };
+    !sources.is_empty()
+        && search_from_sources_v1(
+            state,
+            options.player,
+            &sources,
+            false,
+            &mut ManaTestV1::default(),
+        )
 }
 
 /// One mana activation the player could make now.
@@ -220,7 +266,7 @@ fn hand_only_source_v1(
     HAND_ONLY_CALLS.set(HAND_ONLY_CALLS.get() + 1);
     let (choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
     !replaced.is_empty()
-        || !engine::available_land_type_mana_choices_v1(player, id, state).is_empty()
+        || !engine::separate_mana_choices_v1(player, id, state).is_empty()
         || choices.into_iter().any(|choice| {
             !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
                 || !autopay.contains(&(id, choice))
@@ -330,10 +376,22 @@ fn activations_v1(
         }
         // A paid or restricted activation of the same color cannot stand
         // in for the plain tap when exploring responses.
-        for &color in engine::available_land_type_mana_choices_v1(player, id, state).as_slice() {
+        for &color in engine::separate_mana_choices_v1(player, id, state).as_slice() {
             let key = (source, color);
             if !seen_grants.contains(&key) {
                 seen_grants.push(key);
+                #[cfg(feature = "eternal-fixtures")]
+                if color == crate::mana::ManaColor::C
+                    && crate::eternal_vintage_v1::has_saga_mana(state, id)
+                {
+                    out.push(ManaActivationV1 {
+                        action: Action::ActivateAbility(
+                            id,
+                            crate::eternal_vintage_v1::SAGA_MANA_INDEX,
+                        ),
+                    });
+                    continue;
+                }
                 out.push(ManaActivationV1 {
                     action: Action::ActivateLandTypeManaV1(id, color),
                 });
@@ -422,15 +480,23 @@ fn search_v1(
                 activatable_abilities,
                 ..
             } if asked == player => {
-                if !castable_spells.is_empty() || !activatable_abilities.is_empty() {
+                if !castable_spells.is_empty() {
                     return true;
                 }
+                let Some(sources) = mana_sources_if_only_taps(
+                    &next,
+                    player,
+                    &mana_abilities,
+                    &activatable_abilities,
+                ) else {
+                    return true;
+                };
                 let hash = next.state_hash();
                 if seen.contains(&hash) {
                     continue;
                 }
                 seen.push(hash);
-                let deeper = activations_v1(&next, player, &mana_abilities, all_sources);
+                let deeper = activations_v1(&next, player, &sources, all_sources);
                 if !deeper.is_empty() && search_v1(&next, player, deeper, all_sources, seen, test) {
                     return true;
                 }

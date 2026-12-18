@@ -257,7 +257,33 @@ fn activation(
     {
         "retained Thespian's Stage ability".into()
     } else {
-        format!("available ability {ordinal}")
+        match index {
+            crate::eternal_vintage_v1::SAGA_MANA_INDEX => {
+                let crate::effect::EffectOp::AddMana {
+                    player: crate::effect::PlayerRef::Controller,
+                    colors,
+                } = (ability.effect)()
+                else {
+                    return None;
+                };
+                if ability.cost != [Cost::Tap] || colors != [ManaColor::C] {
+                    return None;
+                }
+                return Some("tap to add {C} (Urza's Saga chapter I)".into());
+            }
+            crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX => {
+                let crate::effect::EffectOp::CreateToken {
+                    token_def,
+                    controller: crate::effect::PlayerRef::Controller,
+                } = (ability.effect)()
+                else {
+                    return None;
+                };
+                let token = card_def::CARD_DEFS.get(usize::from(token_def))?;
+                format!("create {} (Urza's Saga chapter II)", token.name)
+            }
+            _ => format!("available ability {ordinal}"),
+        }
     };
     let mut pieces = vec![slot];
     let costs = ability.cost;

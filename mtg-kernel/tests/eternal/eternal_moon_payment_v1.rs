@@ -1846,6 +1846,647 @@ fn tsabos_web_allows_arena_to_untap_after_its_one_exert_skip() {
     }
 }
 
+fn saga_slots(state: &mut GameState, host: ObjectId) -> Vec<u8> {
+    let Decision::CastSpellOrPass {
+        activatable_abilities,
+        ..
+    } = next(state)
+    else {
+        panic!("expected priority");
+    };
+    activatable_abilities
+        .into_iter()
+        .filter_map(|(id, index)| (id == host).then_some(index))
+        .collect()
+}
+
+fn finish_saga_chapter(state: &mut GameState, actor: PlayerId, counter: bool) {
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+    if counter {
+        let trigger = Target::StackItem(state.stack[0].v4.stack_item_id);
+        let stifle = put(state, actor, "Stifle", Zone::Hand);
+        pool(state, actor, &[ManaColor::U], 0);
+        cast(state, stifle, &[trigger]);
+    }
+    settled(state);
+}
+
+fn next_saga_chapter(state: &mut GameState, actor: PlayerId) {
+    next_own_upkeep(state, actor);
+    pass_until(state, |s| s.step == Step::Main1 && !s.stack.is_empty());
+    assert_eq!(state.stack.len(), 1);
+}
+
+#[test]
+fn saga_only_gains_the_chapters_that_resolved_on_this_incarnation() {
+    for actor in [P0, P1] {
+        for first in [false, true] {
+            let mut state = game(actor);
+            let saga = put(&mut state, actor, "Urza's Saga", Zone::Hand);
+            act(&mut state, Action::PlayLand(saga));
+            finish_saga_chapter(&mut state, actor, !first);
+            next_saga_chapter(&mut state, actor);
+            for second in [false, true] {
+                let mut branch = reload_mana_game(&state);
+                finish_saga_chapter(&mut branch, actor, !second);
+                let mut loaded = reload_mana_game(&branch);
+                assert_eq!(loaded.objects.get(saga).counters.lore, 2);
+                let expected = if first { vec![ManaColor::C] } else { vec![] };
+                assert_offers(&mut loaded, saga, &expected, "resolved chapter I");
+                pool(&mut loaded, actor, &[], 2);
+                assert_eq!(
+                    saga_slots(&mut loaded, saga),
+                    if second { vec![0] } else { vec![] }
+                );
+                if first || second {
+                    let abilities = &loaded.eternal_v1.as_ref().unwrap().vintage.saga_abilities;
+                    assert_eq!(abilities.len(), 1);
+                    assert_eq!(abilities[0].0.object, saga);
+                    assert_eq!(abilities[0].1, if second { 2 } else { 1 });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_saga_keeps_chapter_one_when_two_supplies_the_first_timestamp() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let saga = put(&mut state, actor, "Urza's Saga", Zone::Hand);
+        act(&mut state, Action::PlayLand(saga));
+        settled(&mut state);
+        state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .vintage
+            .saga_grant_timestamps
+            .0
+            .clear();
+        let mut loaded = reload_mana_game(&state);
+        assert_offers(&mut loaded, saga, &[ManaColor::C], "legacy I");
+        next_saga_chapter(&mut loaded, actor);
+        settled(&mut loaded);
+        for legacy in [false, true] {
+            if legacy {
+                loaded
+                    .eternal_v1
+                    .as_mut()
+                    .unwrap()
+                    .vintage
+                    .saga_grant_timestamps
+                    .0
+                    .clear();
+            }
+            let mut both = reload_mana_game(&loaded);
+            assert_offers(&mut both, saga, &[ManaColor::C], "legacy I and resolved II");
+            pool(&mut both, actor, &[], 2);
+            assert_eq!(saga_slots(&mut both, saga), [0]);
+        }
+    }
+}
+
+fn copy_land_with_stage(state: &mut GameState, stage: ObjectId, slot: u8, land: ObjectId) {
+    act(state, Action::ActivateAbility(stage, slot));
+    act(state, Action::ChooseTarget(Target::Object(land)));
+}
+
+/// Stage became a Saga on the battlefield. It gets no entry counter. Stop
+/// with its second chapter on the stack and Stage untapped.
+fn stage_waiting_for_chapter_two(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = game(actor);
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    let saga = put(
+        &mut state,
+        actor.opponent(),
+        "Urza's Saga",
+        Zone::Battlefield,
+    );
+    pool(&mut state, actor, &[], 2);
+    copy_land_with_stage(&mut state, stage, 0, saga);
+    settled(&mut state);
+    assert_eq!(
+        state.objects.get(stage).card_def,
+        state.objects.get(saga).card_def
+    );
+    assert_eq!(state.objects.get(stage).counters.lore, 0);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(saga, Zone::Graveyard),
+    );
+    next_saga_chapter(&mut state, actor);
+    settled(&mut state);
+    assert_eq!(state.objects.get(stage).counters.lore, 1);
+    next_saga_chapter(&mut state, actor);
+    assert_eq!(state.objects.get(stage).counters.lore, 2);
+    (state, stage)
+}
+
+/// Keep the new land on the opponent's side so it cannot help pay.
+fn change_saga_copy(state: &mut GameState, actor: PlayerId, stage: ObjectId, name: &str) {
+    let land = put(state, actor.opponent(), name, Zone::Battlefield);
+    pool(state, actor, &[], 2);
+    copy_land_with_stage(state, stage, 1, land);
+    settled(state);
+    assert_eq!(
+        state.objects.get(stage).card_def,
+        state.objects.get(land).card_def
+    );
+    assert!(state.objects.get(stage).tapped);
+}
+
+fn saga_construct_count(state: &GameState, actor: PlayerId) -> usize {
+    state.players[actor.index()]
+        .battlefield
+        .iter()
+        .filter(|&&id| {
+            CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == "Karn Construct Token"
+        })
+        .count()
+}
+
+#[test]
+fn stage_keeps_both_saga_grants_and_its_copy_action_after_becoming_an_island() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        pool(&mut state, actor, &[], 2);
+        assert_eq!(saga_slots(&mut state, stage), [0, 1]);
+        let island = put(&mut state, actor.opponent(), "Island", Zone::Battlefield);
+        copy_land_with_stage(&mut state, stage, 1, island);
+        settled(&mut state);
+        let mut loaded = reload_mana_game(&state);
+        for game in [&mut state, &mut loaded] {
+            next_own_upkeep(game, actor);
+            assert_offers(
+                game,
+                stage,
+                &[ManaColor::U, ManaColor::C],
+                "Stage as Island",
+            );
+            pool(game, actor, &[], 1);
+            // Neither ability can tap the host for mana and for its cost.
+            assert!(saga_slots(game, stage).is_empty());
+            pool(game, actor, &[], 1);
+            assert_eq!(saga_slots(game, stage), [0, 252]);
+        }
+        assert_eq!(state.state_hash(), loaded.state_hash());
+
+        let mut copying = loaded.clone();
+        let forest = put(&mut copying, actor.opponent(), "Forest", Zone::Battlefield);
+        copy_land_with_stage(&mut copying, stage, 0, forest);
+        settled(&mut copying);
+        assert_eq!(
+            copying.objects.get(stage).card_def,
+            copying.objects.get(forest).card_def
+        );
+        next_own_upkeep(&mut copying, actor);
+        assert_offers(
+            &mut copying,
+            stage,
+            &[ManaColor::G, ManaColor::C],
+            "Stage as Forest",
+        );
+        pool(&mut copying, actor, &[], 2);
+        assert_eq!(saga_slots(&mut copying, stage), [0, 252]);
+
+        act(&mut state, Action::ActivateAbility(stage, 252));
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, stage);
+        assert!(state.objects.get(stage).tapped);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        assert_eq!(saga_construct_count(&state, actor), 0);
+        let mut resumed = reload_mana_game(&state);
+        settled(&mut state);
+        settled(&mut resumed);
+        assert_eq!(saga_construct_count(&state, actor), 1);
+        assert_eq!(state.state_hash(), resumed.state_hash());
+    }
+}
+
+#[test]
+fn saga_construct_survives_departure_but_the_returning_stage_has_no_grants() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Island");
+        next_own_upkeep(&mut state, actor);
+        pool(&mut state, actor, &[], 2);
+        act(&mut state, Action::ActivateAbility(stage, 252));
+        next(&mut state);
+        let count = state.objects.get(stage).zone_change_count;
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(stage, Zone::Hand));
+        assert_eq!(
+            state.objects.get(stage).card_def,
+            card_id_by_name("Thespian's Stage").unwrap()
+        );
+        assert_eq!(state.stack.len(), 1);
+        let mut loaded = reload_mana_game(&state);
+        settled(&mut loaded);
+        assert_eq!(saga_construct_count(&loaded, actor), 1);
+        pass_until(&mut loaded, |s| s.step == Step::Main1);
+        act(&mut loaded, Action::PlayLand(stage));
+        assert!(loaded.objects.get(stage).zone_change_count > count);
+        pool(&mut loaded, actor, &[], 2);
+        assert_eq!(saga_slots(&mut loaded, stage), [0]);
+        reject_tap(&loaded, Action::ActivateAbility(stage, 252));
+        let island = put(&mut loaded, actor.opponent(), "Island", Zone::Battlefield);
+        copy_land_with_stage(&mut loaded, stage, 0, island);
+        settled(&mut loaded);
+        next_own_upkeep(&mut loaded, actor);
+        assert_offers(&mut loaded, stage, &[ManaColor::U], "new Stage incarnation");
+        pool(&mut loaded, actor, &[], 2);
+        assert_eq!(saga_slots(&mut loaded, stage), [0]);
+    }
+}
+
+#[test]
+fn a_pending_saga_chapter_can_grant_to_stage_after_its_name_changed() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        let island = put(&mut state, actor.opponent(), "Island", Zone::Battlefield);
+        pool(&mut state, actor, &[], 2);
+        assert_eq!(saga_slots(&mut state, stage), [1]);
+        copy_land_with_stage(&mut state, stage, 1, island);
+        pass_until(&mut state, |s| {
+            s.objects.get(stage).card_def == s.objects.get(island).card_def
+        });
+        assert_eq!(state.stack.len(), 1);
+        for counter in [false, true] {
+            let mut branch = reload_mana_game(&state);
+            finish_saga_chapter(&mut branch, actor, counter);
+            next_own_upkeep(&mut branch, actor);
+            assert_offers(
+                &mut branch,
+                stage,
+                &[ManaColor::U, ManaColor::C],
+                "I before copying",
+            );
+            pool(&mut branch, actor, &[], 2);
+            assert_eq!(
+                saga_slots(&mut branch, stage),
+                if counter { vec![0] } else { vec![0, 252] }
+            );
+        }
+    }
+}
+
+#[test]
+fn tsabos_web_sees_only_the_surviving_construct_grant_on_stage_under_seas() {
+    for actor in [P0, P1] {
+        let (state, stage) = stage_waiting_for_chapter_two(actor);
+        for counter in [false, true] {
+            let mut branch = reload_mana_game(&state);
+            finish_saga_chapter(&mut branch, actor, counter);
+            change_saga_copy(&mut branch, actor, stage, "Island");
+            cast_from_pool(
+                &mut branch,
+                actor,
+                "Spreading Seas",
+                &[ManaColor::U],
+                1,
+                &[Target::Object(stage)],
+            );
+            let web = put(
+                &mut branch,
+                actor.opponent(),
+                "Tsabo's Web",
+                Zone::Battlefield,
+            );
+            next_own_upkeep(&mut branch, actor);
+            assert_eq!(branch.objects.get(stage).tapped, !counter);
+            if !counter {
+                // Leave the setter in play, then remove just the Web.
+                event::propose_and_commit(
+                    &mut branch,
+                    ProposedEvent::zone_change(web, Zone::Graveyard),
+                );
+                next_own_upkeep(&mut branch, actor);
+            }
+            assert_offers(&mut branch, stage, &[ManaColor::U, ManaColor::C], "Seas");
+            pool(&mut branch, actor, &[], 2);
+            assert_eq!(
+                saga_slots(&mut branch, stage),
+                if counter { vec![] } else { vec![252] }
+            );
+        }
+    }
+}
+
+fn equip_longbow(state: &mut GameState, actor: PlayerId, host: ObjectId) -> ObjectId {
+    let bow = put(state, actor, "Viridian Longbow", Zone::Battlefield);
+    pool(state, actor, &[], 3);
+    act(state, Action::ActivateAbility(bow, 0));
+    act(state, Action::ChooseTarget(Target::Object(host)));
+    settled(state);
+    assert_eq!(state.objects.get(bow).v4.attached_to.unwrap().object, host);
+    bow
+}
+
+fn borrow_elf_tap(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let cauldron = put(state, actor, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let elves = put(state, actor.opponent(), "Llanowar Elves", Zone::Graveyard);
+    act(state, Action::ActivateAbility(cauldron, 0));
+    act(state, Action::ChooseTarget(Target::Object(elves)));
+    settled_choosing_first(state);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+}
+
+#[test]
+fn a_real_arbor_has_no_stage_slot_for_a_longbow_shot() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        equip_longbow(&mut state, actor, arbor);
+        borrow_elf_tap(&mut state, actor, arbor);
+        assert_eq!(saga_slots(&mut state, arbor), [0, 1]);
+        let mut tap = reload_mana_game(&state);
+        act(&mut tap, Action::ActivateAbility(arbor, 1));
+        assert!(tap.stack.is_empty());
+        assert_eq!(mana(&tap, actor, ManaColor::G), 1);
+
+        act(&mut state, Action::ActivateAbility(arbor, 0));
+        act(
+            &mut state,
+            Action::ChooseTarget(Target::Player(actor.opponent())),
+        );
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        let mut forged = reload_mana_game(&state);
+        forged.stack[0].v4.activated_ability_index = Some(1);
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { source, .. } if source == arbor
+        ));
+        assert_eq!(forged.players[actor.opponent().index()].life, 20);
+        settled(&mut state);
+        assert_eq!(state.players[actor.opponent().index()].life, 19);
+    }
+}
+
+#[test]
+fn equipped_stage_keeps_longbow_separate_from_its_copy_and_saga_abilities() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Dryad Arbor");
+        let bow = equip_longbow(&mut state, actor, stage);
+        next_own_upkeep(&mut state, actor);
+        pass_until(&mut state, |s| s.step == Step::Main1);
+
+        for seas in [false, true] {
+            let mut branch = reload_mana_game(&state);
+            if seas {
+                cast_from_pool(
+                    &mut branch,
+                    actor,
+                    "Spreading Seas",
+                    &[ManaColor::U],
+                    1,
+                    &[Target::Object(stage)],
+                );
+            }
+            pool(&mut branch, actor, &[], 2);
+            let mut slots = saga_slots(&mut branch, stage);
+            slots.sort_unstable();
+            assert_eq!(slots, if seas { vec![1, 252] } else { vec![0, 1, 252] });
+            if seas {
+                reject_tap(&branch, Action::ActivateAbility(stage, 0));
+            } else {
+                let mut copying = branch.clone();
+                let island = put(&mut copying, actor.opponent(), "Island", Zone::Battlefield);
+                copy_land_with_stage(&mut copying, stage, 0, island);
+                settled(&mut copying);
+                assert_eq!(
+                    copying.objects.get(stage).card_def,
+                    card_id_by_name("Island").unwrap()
+                );
+                assert_eq!(mana(&copying, actor, ManaColor::C), 0);
+            }
+            act(&mut branch, Action::ActivateAbility(stage, 1));
+            act(
+                &mut branch,
+                Action::ChooseTarget(Target::Player(actor.opponent())),
+            );
+            next(&mut branch);
+            assert_eq!(branch.stack.len(), 1);
+            assert_eq!(branch.stack[0].v4.granted_by.unwrap().source, bow);
+            assert_eq!(mana(&branch, actor, ManaColor::C), 2);
+            assert!(branch.objects.get(stage).tapped);
+            event::propose_and_commit(
+                &mut branch,
+                ProposedEvent::zone_change(bow, Zone::Graveyard),
+            );
+            let mut loaded = reload_mana_game(&branch);
+            settled(&mut branch);
+            settled(&mut loaded);
+            assert_eq!(loaded.players[actor.opponent().index()].life, 19);
+            assert_eq!(loaded.state_hash(), branch.state_hash());
+        }
+
+        // The first Cauldron grant normally uses slot 1 on a creature
+        // with no printed activations. Here the Longbow already owns it.
+        borrow_elf_tap(&mut state, actor, stage);
+        let mut loaded = reload_mana_game(&state);
+        let mut slots = saga_slots(&mut loaded, stage);
+        slots.sort_unstable();
+        assert_eq!(slots, [1, 2]);
+        act(&mut loaded, Action::ActivateAbility(stage, 2));
+        assert!(loaded.stack.is_empty());
+        assert!(loaded.objects.get(stage).tapped);
+        assert_eq!(mana(&loaded, actor, ManaColor::G), 1);
+    }
+}
+
+#[test]
+fn stage_chapter_one_can_pay_a_spell_beside_a_distinct_printed_colorless_tap() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        for name in ["Ancient Tomb", "City of Traitors", "Mishra's Workshop"] {
+            let mut branch = reload_mana_game(&state);
+            change_saga_copy(&mut branch, actor, stage, name);
+            next_own_upkeep(&mut branch, actor);
+            pass_until(&mut branch, |s| s.step == Step::Main1);
+            assert_eq!(saga_slots(&mut branch, stage), [251]);
+            assert_eq!(
+                colorless_taps(&mut branch, stage),
+                [Action::ActivateManaAbility(stage)]
+            );
+            reject_tap(&branch, Action::ActivateLandTypeManaV1(stage, ManaColor::C));
+            let mut printed = branch.clone();
+            act(&mut printed, Action::ActivateManaAbility(stage));
+            if name == "Mishra's Workshop" {
+                assert_eq!(
+                    printed.players[actor.index()].restricted_mana_pool.0.len(),
+                    3
+                );
+                assert_eq!(mana(&printed, actor, ManaColor::C), 0);
+            } else {
+                assert_eq!(mana(&printed, actor, ManaColor::C), 2);
+                assert_eq!(
+                    printed.players[actor.index()].life,
+                    if name == "Ancient Tomb" { 18 } else { 20 }
+                );
+            }
+
+            let spell = put(&mut branch, actor, "Sol Ring", Zone::Hand);
+            let mut automatic = branch.clone();
+            act(&mut branch, Action::ActivateAbility(stage, 251));
+            assert!(branch.stack.is_empty());
+            assert!(branch.objects.get(stage).tapped);
+            assert_eq!(mana(&branch, actor, ManaColor::C), 1);
+            assert!(branch.players[actor.index()]
+                .restricted_mana_pool
+                .is_empty());
+            assert_eq!(branch.players[actor.index()].life, 20);
+            let mut loaded = reload_mana_game(&branch);
+            cast(&mut loaded, spell, &[]);
+            settled(&mut loaded);
+            assert_eq!(loaded.objects.get(spell).zone, Zone::Battlefield);
+            assert_eq!(loaded.players[actor.index()].mana_pool, [0; 6]);
+
+            // The planner does not pay damage, make restricted mana or
+            // produce a second unit to fund this spell.
+            cast(&mut automatic, spell, &[]);
+            settled(&mut automatic);
+            assert!(automatic.objects.get(stage).tapped);
+            let payer = &automatic.players[actor.index()];
+            assert_eq!(payer.life, 20);
+            assert!(payer.restricted_mana_pool.is_empty());
+            assert_eq!(payer.mana_pool, [0; 6]);
+        }
+    }
+}
+
+#[test]
+fn saga_mana_on_tomb_is_never_a_pending_activation() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Ancient Tomb");
+        next_own_upkeep(&mut state, actor);
+        pool(&mut state, actor, &[], 2);
+        assert_eq!(saga_slots(&mut state, stage), [0, 251, 252]);
+        act(&mut state, Action::ActivateAbility(stage, 252));
+        let mut forged = reload_mana_game(&state);
+        forged
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .ability_index = 251;
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { source, .. } if source == stage
+        ));
+        assert!(forged.stack.is_empty());
+        assert!(!forged.objects.get(stage).tapped);
+        assert_eq!(mana(&forged, actor, ManaColor::C), 2);
+        settled(&mut state);
+        assert_eq!(saga_construct_count(&state, actor), 1);
+    }
+}
+
+#[test]
+fn action_windows_search_the_separate_saga_tap_as_mana() {
+    use mtg_kernel::priority_action_windows_v1::{
+        mana_enables_action_v1, offer_v1, withhold_v1, PriorityOptionsV1,
+        SeatPriorityWindowsV1::ActionWindowsV1,
+    };
+
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Ancient Tomb");
+        next_own_upkeep(&mut state, actor);
+        let check_window = |state: &mut GameState, sources: &[ObjectId], enables: bool| {
+            let Decision::CastSpellOrPass {
+                player,
+                castable_spells,
+                mana_abilities,
+                land_drops,
+                activatable_abilities,
+                plot_actions,
+            } = next(state)
+            else {
+                panic!("expected priority")
+            };
+            assert_eq!(player, actor);
+            assert_eq!(mana_abilities, sources);
+            assert_eq!(activatable_abilities, [(stage, 251)]);
+            assert!(castable_spells.is_empty() && land_drops.is_empty() && plot_actions.is_empty());
+            let options = PriorityOptionsV1 {
+                player,
+                castable_spells: &castable_spells,
+                mana_abilities: &mana_abilities,
+                land_drops: &land_drops,
+                activatable_abilities: &activatable_abilities,
+                plot_actions: &plot_actions,
+            };
+            assert_eq!(offer_v1(ActionWindowsV1, state, &options), enables);
+            assert_eq!(withhold_v1(ActionWindowsV1, state, &options), !enables);
+        };
+
+        // Both one C and two C are legal. Neither can pay an ability
+        // that also needs the tapped land, even after an Island taps.
+        check_window(&mut state, &[stage], false);
+        let search = mana_enables_action_v1(&state, actor, &[stage], false);
+        assert!(!search.enables);
+        assert_eq!(search.activations, 2);
+        let mut more = state.clone();
+        let island = put(&mut more, actor, "Island", Zone::Battlefield);
+        check_window(&mut more, &[stage, island], false);
+
+        // Under Abeyance only the mana ability can be activated. At
+        // 254 C the printed tap no longer fits and the land isn't in
+        // mana_abilities at all. The grant still triggers Wild Growth.
+        pass_until(&mut state, |s| s.step == Step::Main1);
+        enchant_with_growth(&mut state, actor, stage);
+        let island = put(&mut state, actor, "Island", Zone::Hand);
+        act(&mut state, Action::PlayLand(island));
+        act(&mut state, Action::ActivateManaAbility(island));
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        pool(&mut state, actor, &[], 254);
+        check_window(&mut state, &[], false);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
+        check_window(&mut state, &[], true);
+        act(&mut state, Action::ActivateAbility(stage, 251));
+        assert_eq!(mana(&state, actor, ManaColor::C), 255);
+        assert_eq!(mana(&state, actor, ManaColor::G), 1);
+        assert_eq!(state.players[actor.index()].life, 20);
+        cast(&mut state, elves, &[]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(elves).zone, Zone::Battlefield);
+    }
+}
+
+#[test]
+fn stage_as_island_pays_a_strict_colorless_pip_and_never_gets_a_second_mana_slot() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Island");
+        next_own_upkeep(&mut state, actor);
+        pass_until(&mut state, |s| s.step == Step::Main1);
+        let seer = put(&mut state, actor, "Thought-Knot Seer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U; 3], 0);
+        assert_eq!(saga_slots(&mut state, stage), [0, 252]);
+        reject_tap(&state, Action::ActivateAbility(stage, 251));
+        cast(&mut state, seer, &[]);
+        settled_choosing_first(&mut state);
+        assert!(state.objects.get(stage).tapped);
+        assert_eq!(state.objects.get(seer).zone, Zone::Battlefield);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    }
+}
+
 #[test]
 fn tsabos_web_sees_the_copy_ability_stage_keeps_until_it_loses_the_text() {
     for actor in [P0, P1] {

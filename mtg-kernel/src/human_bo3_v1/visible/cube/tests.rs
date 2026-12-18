@@ -464,6 +464,149 @@ fn cube_activations_keep_printed_slots_and_current_mana() {
     assert_eq!(selected.game_state().stack.last().unwrap().source, rock);
 }
 
+#[test]
+fn cube_stage_distinguishes_both_saga_chapters_from_the_printed_tomb_tap() {
+    use crate::engine::{self, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::policy_observation_v6::tests::ready_state_for;
+    use crate::rl_session::{
+        FlatActionCoreV1, FlatActionDecisionSliceBuffersV2, FlatActionKindV1, FlatActionObjectV2,
+        FlatActionRefV2,
+    };
+    use crate::state::{Step, Target};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        for _ in 0..5 {
+            for owner in [actor, actor.opponent()] {
+                put(&mut state, owner, "Island", Zone::Library);
+            }
+        }
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let saga = put(
+            &mut state,
+            actor.opponent(),
+            "Urza's Saga",
+            Zone::Battlefield,
+        );
+        let tomb = put(
+            &mut state,
+            actor.opponent(),
+            "Ancient Tomb",
+            Zone::Battlefield,
+        );
+        let c = ManaColor::C.pool_index();
+        // Copy Saga, earn both grants on consecutive turns, copy Tomb,
+        // then stop with all four abilities payable at once.
+        for (target, slot) in [(saga, 0), (tomb, 1)] {
+            state.players[actor.index()].mana_pool[c] = 2;
+            for action in [
+                Action::ActivateAbility(stage, slot),
+                Action::ChooseTarget(Target::Object(target)),
+                Action::Pass,
+                Action::Pass,
+            ] {
+                engine::issue_and_step_for_test(&mut state, action).unwrap();
+            }
+            // Passing twice yields priority. The next advance resolves
+            // the copy effect before we inspect the land or move its target.
+            assert!(matches!(
+                engine::advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(
+                state.objects.get(stage).card_def,
+                state.objects.get(target).card_def
+            );
+            if target == saga {
+                crate::event::propose_and_commit(
+                    &mut state,
+                    crate::event::ProposedEvent::zone_change(saga, Zone::Graveyard),
+                );
+            }
+            for _ in 0..200 {
+                let d = engine::advance_until_decision(&mut state);
+                if state.active_player == actor
+                    && state.step == Step::Main1
+                    && state.stack.is_empty()
+                    && !state.objects.get(stage).tapped
+                    && state.objects.get(stage).counters.lore == 2
+                {
+                    break;
+                }
+                let pass = match d {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                    other => panic!("unexpected decision {other:?}"),
+                };
+                engine::step(&mut state, pass).unwrap();
+            }
+            assert!(!state.objects.get(stage).tapped);
+        }
+        state.players[actor.index()].mana_pool[c] = 2;
+        // Keep a priority window even after paying for the Construct,
+        // so both session routes stop with the activation on the stack.
+        state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+        let mut actions = vec![FlatActionCoreV1::default(); 32];
+        let mut refs = vec![FlatActionRefV2::default(); 64];
+        let mut objects = vec![FlatActionObjectV2::default(); 64];
+        let slice = session
+            .encode_current_flat_action_slice_v3(
+                decision(&session),
+                &mut FlatActionDecisionSliceBuffersV2 {
+                    actions: &mut actions,
+                    refs: &mut refs,
+                    objects: &mut objects,
+                },
+            )
+            .unwrap();
+        actions.truncate(slice.active_action_count as usize);
+        let row = |kind, index| {
+            let matches: Vec<_> = actions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a.kind == kind && a.ability_index == index).then_some(i))
+                .collect();
+            assert_eq!(matches.len(), 1);
+            u32::try_from(matches[0]).unwrap()
+        };
+        let printed = row(FlatActionKindV1::ActivateManaAbility, 0);
+        let retained = row(FlatActionKindV1::ActivateAbility, 0);
+        assert_ne!(printed, retained);
+        for (slot, text) in [
+            (251, "tap to add {C} (Urza's Saga chapter I)"),
+            (
+                252,
+                "create Karn Construct Token (Urza's Saga chapter II), pay {2}, tap",
+            ),
+        ] {
+            let index = row(FlatActionKindV1::ActivateAbility, slot);
+            let mut encoded = session.clone();
+            encoded
+                .consume_current_flat_action_slice_v3(slice.binding, index)
+                .unwrap();
+            let labeled = choose(&session, text);
+            let after = labeled.game_state();
+            assert_eq!(after.state_hash(), encoded.game_state().state_hash());
+            assert!(after.objects.get(stage).tapped);
+            assert_eq!(after.players[actor.index()].life, 20);
+            assert_eq!(
+                after.players[actor.index()].mana_pool[c],
+                if slot == 251 { 3 } else { 0 }
+            );
+            assert_eq!(after.stack.len(), usize::from(slot == 252));
+        }
+        let mut paid = session.clone();
+        paid.consume_current_flat_action_slice_v3(slice.binding, printed)
+            .unwrap();
+        let payer = &paid.game_state().players[actor.index()];
+        assert_eq!((payer.mana_pool[c], payer.life), (4, 18));
+    }
+}
+
 fn cast_to_choice(mut state: crate::state::GameState, name: &str) -> Session {
     use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
     let source = put(&mut state, PlayerId::P0, name, Zone::Hand);

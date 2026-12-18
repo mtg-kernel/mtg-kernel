@@ -6428,6 +6428,7 @@ pub(crate) fn cauldron_granted_abilities(
         return Vec::new();
     }
     let printed = CARD_DEFS[live.card_def as usize].activated_abilities.len();
+    let first = crate::engine::cauldron_activation_start(state, host, printed);
     let mut granted: Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> = Vec::new();
     for card in cauldron_exiled_creature_cards(state, live.controller) {
         let donor = state.objects.get(card);
@@ -6464,7 +6465,7 @@ pub(crate) fn cauldron_granted_abilities(
             {
                 continue;
             }
-            let index = u8::try_from(printed + 1 + granted.len())
+            let index = u8::try_from(first + granted.len())
                 .expect("distinct Cauldron actions exceed the engine action index capacity");
             assert_ne!(
                 index, 255,

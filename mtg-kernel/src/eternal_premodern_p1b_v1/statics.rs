@@ -404,10 +404,13 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
     let Some(def) = definition(state, object) else {
         return false;
     };
-    // Saga's Construct slot represents a chapter II grant. A land-type
-    // setter removes printed abilities but can leave that grant intact.
+    // Chapter II stays with the host even after its copied name changes.
+    if crate::eternal_vintage_v1::has_saga_construct(state, object) {
+        return true;
+    }
+    // The Saga's sole printed slot only represents that grant.
     if def.name == crate::eternal_vintage_v1::URZAS_SAGA {
-        return crate::eternal_vintage_v1::granted_activated_ability(state, object, def.name, 0);
+        return false;
     }
     printed
         && def

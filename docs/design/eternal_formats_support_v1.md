@@ -1698,8 +1698,9 @@ Known gaps:
   accept a one-card discard as the cost's shape.
 - Decree of Justice's cycling {X} is paid by the automatic mana planner (no choice of
   sources), and X is at most 20.
-- Tsabo's Web reads printed abilities only, so a land that gains a nonmana activated ability
-  still untaps.
+- Tsabo's Web checks printed abilities, the copy ability retained by Thespian's Stage
+  and the Construct ability from Urza's Saga. It still misses the damage ability
+  Viridian Longbow grants to Dryad Arbor (#1356).
 - Dress Down reads printed creature type, so Opalescence's enchantment creatures keep their
   abilities under it.
 - Parallax Wave's leaves trigger does not check whether its abilities were active as it left.
@@ -2814,16 +2815,23 @@ eternal build; the filter arms in
 `standard_cards_v1`, `rules_vector_v1::meaning::targets` and `flagbearer` answer only the new
 filter; `engine::activation_mana_payment` became `pub(crate)` without other change.
 
+Urza's Saga grants its colorless tap and Construct ability independently (#1357).
+Countering a chapter prevents that grant. Each grant stays with that battlefield
+incarnation through a change of copied land or a land-type setter such as Blood Moon
+(305.7). A later Alpine Moon can remove it. A save without chapter timestamps for
+that incarnation retains the old cumulative interpretation of its highest chapter.
+With timestamps, only recorded chapters count. An older save recording only II
+cannot distinguish a pre-timestamp I from a countered I, so it grants only II.
+The public view still reports the highest chapter gained.
+
+A Stage copying a creature land such as Dryad Arbor reserves the slot after the
+printed abilities for its copy ability, even while Spreading Seas removes it.
+Viridian Longbow uses the next slot on that host. Abilities borrowed through
+Agatha's Soul Cauldron follow both. A Longbow activation keeps the Equipment's
+identity on the stack even if the Equipment leaves before the shot resolves.
+
 Limits:
 
-- Urza's Saga under Harbinger of the Seas, Blood Moon or Magus of the Moon loses the abilities
-  its chapters I and II granted it. 305.7 removes only the abilities generated from the land's
-  rules text and "doesn't remove any abilities that were granted to the land by other
-  effects", and the card's ruling says it keeps them for as long as it is on the battlefield.
-  The engine models the two granted abilities as printed abilities gated by the chapter
-  reached (`eternal_vintage_v1::saga_level`), so the ability-removal check that a land-type
-  setter triggers removes them too. This is earlier behavior, not changed by S1q; it is
-  drafted as its own issue.
 - Waterbend's tap count is announced with the ability (four abilities in the action list for
   one printed ability) rather than as a count chosen while paying; the payments offered are
   exactly the legal ones. The exhaust record is not a field of the policy observations; once
@@ -3794,11 +3802,8 @@ tracked in #365.
   cleanup priority window. They remain tied to the old turn until the turn changes. The engine
   repeats cleanup for explicitly handled cases. A Necromancy cast at cleanup priority can miss
   its required subsequent cleanup sacrifice because `begin_cleanup` is not called again.
-- **Saga chapters and simultaneous state-based actions.** Urza's Saga reads the highest
-  chapter gained to decide which mana abilities it has. If Stifle countered chapter I and
-  chapter II later resolves, the engine can expose chapter I's mana ability anyway, including
-  under a compatible Moon effect. The chapter recording in #761 does not fix the shared query.
-  Completed Sagas also take a separate state-based sweep. The #768 review found that the
+- **Simultaneous state-based actions.** Completed Sagas take a separate state-based
+  sweep. The #768 review found that the
   donor audit can see an intermediate graveyard top, name-keyed replacement decisions do not
   share a simultaneous batch with other state-based deaths, the owner's order for simultaneous
   graveyard placement does not cover the Saga, and the sweep does not record the sacrifice
