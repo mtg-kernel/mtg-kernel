@@ -391,9 +391,34 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
     {
         return false;
     }
-    crate::engine::object_has_type(state, object, CardType::Land)
-        && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
-        && definition(state, object).is_some_and(|def| !def.activated_abilities.is_empty())
+    if !crate::engine::object_has_type(state, object, CardType::Land) {
+        return false;
+    }
+    // The Web checks which abilities the land has, even when the land is
+    // tapped or the controller cannot afford the cost. Stage's exception
+    // to the copy effect is part of the copiable text.
+    let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, object);
+    if printed && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, object).is_some() {
+        return true;
+    }
+    let Some(def) = definition(state, object) else {
+        return false;
+    };
+    // Saga's Construct slot represents a chapter II grant. A land-type
+    // setter removes printed abilities but can leave that grant intact.
+    if def.name == crate::eternal_vintage_v1::URZAS_SAGA {
+        return crate::eternal_vintage_v1::granted_activated_ability(state, object, def.name, 0);
+    }
+    printed
+        && def
+            .activated_abilities
+            .iter()
+            .enumerate()
+            .any(|(index, ability)| {
+                crate::engine::activated_ability_face_active(state, object, ability)
+                    && crate::eternal_legacy_e7a_v1::printed_mana_activation(def.name, index)
+                        .is_none()
+            })
 }
 
 // ---- Spell costs --------------------------------------------------------------------
