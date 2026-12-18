@@ -751,12 +751,15 @@ fn collection_record_preserves_plain_sealed_and_binary_publication_v1() {
     let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
     let (record, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
     let reference = serde_json::to_vec(&record).unwrap();
+    // Length hints are shared by filename across directories. Reusing a
+    // checkpoint's name can put even a small record over the cache budget.
     for (name, envelope) in [
-        ("plain.json", RecordEnvelopeV1::None),
-        ("sealed.json", RecordEnvelopeV1::Zstd1),
+        ("json-writer-test-plain.json", RecordEnvelopeV1::None),
+        ("json-writer-test-sealed.json", RecordEnvelopeV1::Zstd1),
     ] {
         let expected = envelope.seal_v1(&reference).unwrap();
         let raw = serialize_trajectory_v1(name, &record, TrajectoryRecordFormatV1::Json).unwrap();
+        assert_eq!(raw.capacity(), reference.capacity(), "{name}");
         let bytes = Arc::new(envelope.seal_owned_v1(raw).unwrap());
         let pin = publish_json_shared_in_v1(&cache, &dir, name, &bytes).unwrap();
         assert_eq!(pin.sha256, sha(&expected));
