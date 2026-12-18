@@ -77,6 +77,8 @@ pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exile
 
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
+pub(crate) mod x_choices;
+use x_choices::{staged_x_options_v1, Stage as XStage};
 #[path = "counter_distribution_v1.rs"]
 mod counter_distribution_v1;
 pub(crate) mod manual_payment_v1;
@@ -15620,7 +15622,8 @@ fn staged_cast_x_options_v1(
     if payable_splice_codes(def, pending, state).is_some() {
         return Err("a staged Escape cast choosing splices has no cost record".to_string());
     }
-    let options = payable_cast_x(def, pending, state).ok_or("no payable X")?;
+    let (_, options) =
+        staged_x_options_v1(XStage::Cast(state, def, pending)).ok_or("no payable X")?;
     if options.full_range() {
         return Ok(None);
     }
@@ -18558,12 +18561,12 @@ pub(crate) fn validate_full_range_cast_x_v59(
     if pending.controller != player
         || pending.spell != spell
         || pending_cast_action_stage(state, pending)? != PendingCastActionStage::ChooseXValue
-        || !payable_cast_x(
+        || !staged_x_options_v1(XStage::Cast(
+            state,
             &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)],
             pending,
-            state,
-        )
-        .is_some_and(|options| options.full_range())
+        ))
+        .is_some_and(|(_, options)| options.full_range())
     {
         return Err("full-range X differs from its genuine pending cast".into());
     }
@@ -25785,7 +25788,7 @@ fn decide_cast_x(
             option_count: u16::try_from(codes.len()).expect("splice combinations fit within u16"),
         });
     }
-    let Some(options) = payable_cast_x(def, pending, state) else {
+    let Some((_, options)) = staged_x_options_v1(XStage::Cast(state, def, pending)) else {
         let cast_method = finalized_cast_method(pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
         abort_cast(state, pending, cast_method);
@@ -26805,22 +26808,21 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
         );
     }
     if effect::fiend_artisan_v1::ability(ability) && pending.mana_x_v1.is_none() {
-        let maximum = maximum_activation_mana_x_v1(state, &pending, ability)
+        let (_, options) = staged_x_options_v1(XStage::Mana(state, &pending, ability))
             .expect("validated mana-X activation has a payable zero");
         return Some(Decision::ChooseEffectOption {
             player: pending.controller,
             source: pending.source,
-            option_count: u16::from(maximum) + 1,
+            option_count: options.len() as u16,
         });
     }
     if ability.cost.contains(&CostComponent::LoyaltyX) && pending.loyalty_x.is_none() {
-        let maximum = crate::planeswalker_v1::loyalty(state, pending.source)
-            .unwrap_or(0)
-            .min(u32::from(u8::MAX));
+        let (_, options) = staged_x_options_v1(XStage::Loyalty(state, pending.source))
+            .expect("loyalty domain includes zero");
         return Some(Decision::ChooseEffectOption {
             player: pending.controller,
             source: pending.source,
-            option_count: maximum as u16 + 1,
+            option_count: options.len() as u16,
         });
     }
     if let Some(required) = crew_requirement(ability.cost) {
@@ -38589,18 +38591,24 @@ pub(crate) fn step_without_linked_aura_v1(
                 if pending_activation_action_stage(state,pending)? == PendingActivationActionStage::ChooseManaX {
                     let ability = resolved_pending_activated_ability(state, pending)
                         .ok_or("mana-X ability absent")?;
-                    let maximum = maximum_activation_mana_x_v1(state, pending, &ability)
+                    let (_, options) = staged_x_options_v1(XStage::Mana(state, pending, &ability))
                         .ok_or("mana-X cost is no longer payable")?;
-                    let x = u8::try_from(option_index).map_err(|_|"mana X exceeds native payment range")?;
-                    if x > maximum { return Err("mana X is outside the payable range".into()); }
+                    let index = u8::try_from(option_index).map_err(|_| "mana X exceeds native payment range")?;
+                    let x = options.values().nth(usize::from(index))
+                        .ok_or("mana X is outside the payable range")? as u8;
                     state.engine.pending_activation.as_mut().ok_or("activation disappeared")?.mana_x_v1=Some(x);
                     return Ok(());
                 }
                 if pending_activation_action_stage(state,pending)? != PendingActivationActionStage::ChooseLoyaltyX {
                     return Err("activation is not choosing X".into());
                 }
-                let x = u8::try_from(option_index).map_err(|_|"loyalty X exceeds supported range")?;
-                if crate::planeswalker_v1::loyalty(state,pending.source).is_none_or(|n|n<u32::from(x)) { return Err("insufficient loyalty for X".into()); }
+                let index = u8::try_from(option_index).map_err(|_| "loyalty X exceeds supported range")?;
+                let (_, options) = staged_x_options_v1(XStage::Loyalty(state, pending.source))
+                    .ok_or("insufficient loyalty for X")?;
+                let x = options.values().nth(usize::from(index)).ok_or("insufficient loyalty for X")? as u8;
+                if crate::planeswalker_v1::loyalty(state, pending.source).is_none() {
+                    return Err("insufficient loyalty for X".into());
+                }
                 state.engine.pending_activation.as_mut().ok_or("activation disappeared after validation")?.loyalty_x = Some(x);
                 Ok(())
             } else {
@@ -42014,7 +42022,7 @@ fn apply_pending_cast_effect_option(
                     .set_selected_x_v59(u16::from(code));
                 return Ok(());
             }
-            let options = payable_cast_x(def, &pending, state)
+            let (_, options) = staged_x_options_v1(XStage::Cast(state, def, &pending))
                 .ok_or("pending X choice has no payable value")?;
             let x_value = options
                 .values()

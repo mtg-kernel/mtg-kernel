@@ -292,7 +292,7 @@ pub(crate) fn stop_if_won() -> EffectOp {
 /// printed order. Counters take the first targets and bounces the next
 /// ones. Each draw is its own instruction of the program, so a draw
 /// replacement can interrupt it.
-fn mystic(modes: [u8; 3]) -> EffectOp {
+pub(crate) fn mystic(modes: [u8; 3]) -> EffectOp {
     let mut counter_slot = 0_u8;
     let counters = modes.iter().filter(|&&mode| mode == 0).count();
     let mut bounce_slot = u8::try_from(counters).unwrap_or(u8::MAX);

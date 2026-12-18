@@ -17,9 +17,23 @@ pub(crate) fn build_opening_state_v1(
     .map_err(|error| error.to_string())
 }
 
+fn enable_cube_rules(state: &mut crate::state::GameState) -> Result<(), String> {
+    crate::combat_damage_v1::enable_foundations_combat_v1(state)?;
+    crate::rl::enable_public_shroud_v1(state);
+    Ok(())
+}
+
+// Select the same rules before a fixture stages any decisions or combat.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn cube_client_state_for(actor: PlayerId) -> crate::state::GameState {
+    let mut state = crate::policy_observation_v6::tests::ready_state_for(actor);
+    enable_cube_rules(&mut state).unwrap();
+    state
+}
+
 impl FastActorSessionV1 {
     pub(crate) fn from_human_opening_v1(opening: HumanOpeningV1) -> Result<Self, String> {
-        let parts = opening.into_ready_parts()?;
+        let mut parts = opening.into_ready_parts()?;
         let mut surface = match parts.deck_format {
             None => PolicySurfaceV5::new_for_session(),
             Some(crate::sideboard::DeckFormatV1::Limited40V1) => {
@@ -32,6 +46,7 @@ impl FastActorSessionV1 {
         // Match the Cube reset before the first advance, retaining the human
         // client's engine priority windows and stack limit.
         let flat_action_contract_mode = if parts.cube {
+            enable_cube_rules(&mut parts.state)?;
             if trigger_order_next_gate_v1(parts.deck_format) {
                 surface.set_limited40_trigger_order_next_v1();
             }
@@ -79,6 +94,8 @@ impl FastActorSessionV1 {
             self.max_stack_objects,
             crate::cube_pod_runner_v1::A2_GAME_CAPS.max_stack_objects
         );
+        assert!(self.state.engine.combat.foundations_v1.is_some() && self.state.public_shroud_v1);
+        assert!(state.engine.combat.foundations_v1.is_some() && state.public_shroud_v1);
         self.state = state;
         self.current = None;
         self.surface.reset_harness_context_for_test();
