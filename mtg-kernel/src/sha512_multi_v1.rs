@@ -155,6 +155,28 @@ pub(crate) struct Sha512CheckpointsV1 {
 }
 
 impl Sha512CheckpointsV1 {
+    fn prepare(&mut self, jobs: &[Sha512JobV1<'_>]) {
+        assert!(self.every > 0);
+        self.states.resize_with(jobs.len(), Vec::new);
+        for (states, job) in self.states.iter_mut().zip(jobs) {
+            // Exactly the multiples of every in (start_block, data_block_count].
+            // Drop an outlier's allocation when the next job is much smaller,
+            // including a full prefix hit that needs no new checkpoints.
+            let blocks = job.data_block_count();
+            let count = if blocks < self.every {
+                0
+            } else {
+                blocks / self.every - job.start_block / self.every
+            };
+            if states.capacity() > 2 * count {
+                *states = Vec::with_capacity(count);
+            } else {
+                states.clear();
+                states.reserve_exact(count);
+            }
+        }
+    }
+
     fn record(
         &mut self,
         job_index: usize,
@@ -203,10 +225,22 @@ pub(crate) fn sha512_jobs_with_mode_v1(
 ) {
     assert_eq!(jobs.len(), out.len());
     if let Some(checkpoints) = checkpoints.as_deref_mut() {
-        assert!(checkpoints.every > 0);
-        checkpoints.states.clear();
-        checkpoints.states.resize(jobs.len(), Vec::new());
+        checkpoints.prepare(jobs);
     }
+    sha512_prepared_jobs_v1(mode, jobs, out, checkpoints);
+}
+
+/// The checkpoint lists, when requested, are empty and in job order.
+fn sha512_prepared_jobs_v1(
+    mode: Sha512ModeV1,
+    jobs: &[Sha512JobV1<'_>],
+    out: &mut [[u8; 64]],
+    mut checkpoints: Option<&mut Sha512CheckpointsV1>,
+) {
+    debug_assert_eq!(jobs.len(), out.len());
+    debug_assert!(checkpoints
+        .as_ref()
+        .is_none_or(|c| c.states.len() == jobs.len()));
     #[cfg(target_arch = "x86_64")]
     {
         if mode != Sha512ModeV1::Scalar && avx2_available_v1() {
@@ -282,9 +316,7 @@ fn sha512_jobs_grouped_tail_v1(
     {
         if mode != Sha512ModeV1::Scalar && shared_schedule_available_v1() {
             if let Some(checkpoints) = checkpoints.as_deref_mut() {
-                assert!(checkpoints.every > 0);
-                checkpoints.states.clear();
-                checkpoints.states.resize(jobs.len(), Vec::new());
+                checkpoints.prepare(jobs);
             }
             let mut grouped = vec![false; jobs.len()];
             for group in groups {
@@ -331,14 +363,19 @@ fn sha512_jobs_grouped_tail_v1(
             }
             let rest_jobs: Vec<Sha512JobV1<'_>> = rest.iter().map(|&index| jobs[index]).collect();
             let mut rest_out = vec![[0u8; 64]; rest.len()];
+            // Gather the prepared lists in the same order as rest_jobs. The
+            // scatter below restores them to their original job indices.
             let mut rest_checkpoints =
                 checkpoints
-                    .as_deref()
+                    .as_deref_mut()
                     .map(|checkpoints| Sha512CheckpointsV1 {
                         every: checkpoints.every,
-                        states: Vec::new(),
+                        states: rest
+                            .iter()
+                            .map(|&index| std::mem::take(&mut checkpoints.states[index]))
+                            .collect(),
                     });
-            sha512_jobs_with_mode_v1(mode, &rest_jobs, &mut rest_out, rest_checkpoints.as_mut());
+            sha512_prepared_jobs_v1(mode, &rest_jobs, &mut rest_out, rest_checkpoints.as_mut());
             for (position, &index) in rest.iter().enumerate() {
                 out[index] = rest_out[position];
             }
@@ -1611,6 +1648,67 @@ mod tests {
         SharedTailV1::Fused,
         SharedTailV1::Wide,
     ];
+
+    #[test]
+    fn checkpoint_lists_follow_jobs_across_reuse_and_regrouping() {
+        let body = [0x47; 11 * 128];
+        let full: [_; 6] = std::array::from_fn(|i| Sha512JobV1::new(b"state", i as u32, &body));
+        let mut mixed = full;
+        mixed[0] = full[0].resumed(11, [17; 8]);
+        mixed[2].body = &body[..128];
+        mixed[3] = full[3].resumed(3, [23; 8]);
+        // The nonsharing pair goes through the compact remainder alongside
+        // job zero. The two singleton groups stay at original indices 4 and 1.
+        let groups = [4..5, 1..2, 2..4, 0..0];
+        let together = [0..4, 4..6];
+        for mode in MODES {
+            for tail in TAILS {
+                let mut stored = Sha512CheckpointsV1 {
+                    every: 2,
+                    states: (0..6).map(|_| Vec::with_capacity(7)).collect(),
+                };
+                let grouped = stored.states[1].as_ptr();
+                let remainder = stored.states[3].as_ptr();
+                for (jobs, ranges, every) in [
+                    (&full[..], &together[..], 2),
+                    (&mixed[..5], &groups[..], 2),
+                    (&mixed[..5], &groups[..], 5),
+                    (&[][..], &[][..], 1),
+                    (&mixed[..5], &groups[..], 3),
+                ] {
+                    let mut fresh = Sha512CheckpointsV1 {
+                        every,
+                        states: vec![Vec::new(); jobs.len()],
+                    };
+                    let expected: Vec<_> = jobs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, job)| scalar_job_v1(i, job, Some(&mut fresh)))
+                        .collect();
+                    stored.every = every;
+                    let mut actual = vec![[0; 64]; jobs.len()];
+                    sha512_jobs_grouped_tail_v1(
+                        mode,
+                        tail,
+                        jobs,
+                        ranges,
+                        &mut actual,
+                        Some(&mut stored),
+                    );
+                    assert_eq!(actual, expected, "{mode:?} {tail:?} every {every}");
+                    assert_eq!(stored.states, fresh.states);
+                    for states in &stored.states {
+                        assert!(states.capacity() <= 2 * states.len());
+                    }
+                    if every == 2 {
+                        assert_eq!(stored.states[1].as_ptr(), grouped);
+                        assert_eq!(stored.states[3].as_ptr(), remainder);
+                        assert_eq!(stored.states[3].capacity(), 7);
+                    }
+                }
+            }
+        }
+    }
 
     /// Whether `SharedTailV1::Wide` is the AVX-512 path on this machine.
     fn wide_is_avx512_v1() -> bool {
