@@ -137,7 +137,7 @@ pub fn withhold_v1(
 ) -> bool {
     rule == SeatPriorityWindowsV1::ActionWindowsV1
         && options.is_mana_only()
-        && !mana_enables_action_v1(state, options.player, options.mana_abilities, false).enables
+        && !enabling_mana_v1(state, options)
 }
 
 /// [`SeatPriorityWindowsV1::ActionWindowsEndStepV1`]'s scope.
@@ -147,13 +147,30 @@ pub fn end_step_scope_v1(state: &GameState, player: PlayerId) -> bool {
 
 fn has_action_or_enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
     options.has_real_action()
-        || (!options.mana_abilities.is_empty()
-            && mana_enables_action_v1(state, options.player, options.mana_abilities, false).enables)
+        || (!options.mana_abilities.is_empty() && enabling_mana_v1(state, options))
+}
+
+// Window decisions need the same search and activation budget, but never
+// the diagnostic pass over the root sources.
+fn enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
+    search_from_sources_v1(
+        state,
+        options.player,
+        options.mana_abilities,
+        false,
+        &mut ManaTestV1::default(),
+    )
 }
 
 /// One mana activation the player could make now.
 struct ManaActivationV1 {
     action: Action,
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTOPAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HAND_ONLY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The (source, color) pairs autopay can pay with for `player` right now,
@@ -174,6 +191,8 @@ fn autopay_pairs_v1(
     state: &GameState,
     player: PlayerId,
 ) -> Vec<(ObjectId, crate::mana::ManaColor)> {
+    #[cfg(test)]
+    AUTOPAY_CALLS.set(AUTOPAY_CALLS.get() + 1);
     if cfg!(feature = "eternal-fixtures") {
         return Vec::new();
     }
@@ -197,6 +216,8 @@ fn hand_only_source_v1(
     id: ObjectId,
     autopay: &[(ObjectId, crate::mana::ManaColor)],
 ) -> bool {
+    #[cfg(test)]
+    HAND_ONLY_CALLS.set(HAND_ONLY_CALLS.get() + 1);
     let (choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
     !replaced.is_empty()
         || !engine::available_land_type_mana_choices_v1(player, id, state).is_empty()
@@ -348,7 +369,6 @@ pub fn mana_enables_action_v1(
     mana_abilities: &[ObjectId],
     all_sources: bool,
 ) -> ManaTestV1 {
-    let root = activations_v1(state, player, mana_abilities, all_sources);
     let autopay = autopay_pairs_v1(state, player);
     let mut test = ManaTestV1 {
         hand_only_sources: mana_abilities
@@ -357,12 +377,23 @@ pub fn mana_enables_action_v1(
             .count() as u32,
         ..ManaTestV1::default()
     };
+    test.enables = search_from_sources_v1(state, player, mana_abilities, all_sources, &mut test);
+    test
+}
+
+fn search_from_sources_v1(
+    state: &GameState,
+    player: PlayerId,
+    mana_abilities: &[ObjectId],
+    all_sources: bool,
+    test: &mut ManaTestV1,
+) -> bool {
+    let root = activations_v1(state, player, mana_abilities, all_sources);
     if root.is_empty() {
-        return test;
+        return false;
     }
     let mut seen = vec![state.state_hash()];
-    test.enables = search_v1(state, player, root, all_sources, &mut seen, &mut test);
-    test
+    search_v1(state, player, root, all_sources, &mut seen, test)
 }
 
 fn search_v1(
@@ -425,6 +456,17 @@ mod tests {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
     }
 
+    fn mana_only_options(player: PlayerId, sources: &[ObjectId]) -> PriorityOptionsV1<'_> {
+        PriorityOptionsV1 {
+            player,
+            castable_spells: &[],
+            mana_abilities: sources,
+            land_drops: &[],
+            activatable_abilities: &[],
+            plot_actions: &[],
+        }
+    }
+
     /// The mana test answers the decision its world stands at, as the
     /// harness calls it right after its driver exposed that decision: a
     /// world a test set up by hand has that decision issued on a copy.
@@ -436,7 +478,14 @@ mod tests {
     ) -> ManaTestV1 {
         let mut issued = state.clone();
         crate::engine::issue_standing_decision_v1(&mut issued).unwrap();
-        mana_enables_action_v1(&issued, player, sources, all_sources)
+        let result = mana_enables_action_v1(&issued, player, sources, all_sources);
+        if !all_sources && !sources.is_empty() {
+            let options = mana_only_options(player, sources);
+            let rule = SeatPriorityWindowsV1::ActionWindowsV1;
+            assert_eq!(offer_v1(rule, &issued, &options), result.enables);
+            assert_eq!(withhold_v1(rule, &issued, &options), !result.enables);
+        }
+        result
     }
 
     fn put(
@@ -542,6 +591,75 @@ mod tests {
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Upkeep, &state), None);
         assert_eq!(ruled.suppressions()[0].reason, SuppressionReason::StepGated);
+    }
+
+    #[test]
+    fn window_checks_skip_the_diagnostic_source_scan() {
+        let player = PlayerId::P0;
+        let mut state = game();
+        let first = put(&mut state, player, "Tinder Wall", Zone::Battlefield);
+        let second = put(&mut state, player, "Tinder Wall", Zone::Battlefield);
+        put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        at(&mut state, Step::Main1, player, player);
+        engine::issue_standing_decision_v1(&mut state).unwrap();
+        let before = state.clone();
+        let sources = [second, first];
+        let options = mana_only_options(player, &sources);
+        let rule = SeatPriorityWindowsV1::ActionWindowsV1;
+
+        // Either Wall pays for Bolt immediately. The search groups them,
+        // while the diagnostic must count both physical sources.
+        AUTOPAY_CALLS.set(0);
+        HAND_ONLY_CALLS.set(0);
+        assert!(offer_v1(rule, &state, &options));
+        assert_eq!((AUTOPAY_CALLS.get(), HAND_ONLY_CALLS.get()), (1, 0));
+        assert!(!withhold_v1(rule, &state, &options));
+        assert_eq!((AUTOPAY_CALLS.get(), HAND_ONLY_CALLS.get()), (2, 0));
+        let expected = ManaTestV1 {
+            enables: true,
+            cap_reached: false,
+            activations: 1,
+            hand_only_sources: 2,
+        };
+        let diagnostic = mana_enables_action_v1(&state, player, &sources, false);
+        assert_eq!(diagnostic, expected);
+        assert_eq!(HAND_ONLY_CALLS.get(), 2);
+        let all = mana_enables_action_v1(&state, player, &sources, true);
+        assert_eq!(all, expected);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn exhausting_exactly_64_activations_does_not_offer_the_window() {
+        let player = PlayerId::P0;
+        let mut state = game();
+        at(&mut state, Step::Main1, player, player);
+        let mut sources = Vec::new();
+        for name in ["Forest", "Island", "Mountain", "Swamp", "Llanowar Elves"] {
+            sources.push(put(&mut state, player, name, Zone::Battlefield));
+            if sources.len() < 4 {
+                continue;
+            }
+            // Order is in the event history. Four distinct taps exhaust
+            // 4 + 12 + 24 + 24 paths. Only a fifth source needs a 65th try.
+            let capped = sources.len() == 5;
+            let all = mana_test(&state, player, &sources, true);
+            assert_eq!(
+                all,
+                ManaTestV1 {
+                    enables: capped,
+                    cap_reached: capped,
+                    activations: 64,
+                    hand_only_sources: sources.len() as u32,
+                }
+            );
+            let ordinary = mana_test(&state, player, &sources, false);
+            if cfg!(feature = "eternal-fixtures") {
+                assert_eq!(ordinary, all);
+            } else {
+                assert_eq!(ordinary, ManaTestV1::default());
+            }
+        }
     }
 
     #[test]
@@ -711,6 +829,57 @@ mod tests {
 
     #[cfg(feature = "eternal-fixtures")]
     #[test]
+    fn empty_autopay_pairs_still_search_a_blue_sprawl_on_a_forest() {
+        use crate::mana::ManaColor;
+
+        let player = PlayerId::P0;
+        let mut state = game();
+        let forest = put(&mut state, player, "Forest", Zone::Battlefield);
+        let sprawl = put(&mut state, player, "Utopia Sprawl", Zone::Battlefield);
+        state.objects.get_mut(sprawl).v4.chosen_color = Some(ManaColor::U);
+        state.attach_object_exact(sprawl, 0, forest, 0).unwrap();
+        let ponder = put(&mut state, player, "Ponder", Zone::Hand);
+        at(&mut state, Step::Main1, player, player);
+        let Decision::CastSpellOrPass {
+            player: asked,
+            castable_spells,
+            mana_abilities,
+            land_drops,
+            activatable_abilities,
+            plot_actions,
+        } = engine::advance_until_decision(&mut state)
+        else {
+            panic!("expected main phase priority");
+        };
+        assert_eq!(asked, player);
+        assert_eq!(state.step, Step::Main1);
+        assert!(castable_spells.is_empty() && activatable_abilities.is_empty());
+        assert!(land_drops.is_empty() && plot_actions.is_empty());
+        assert_eq!(mana_abilities, [forest]);
+        assert_eq!(state.players[0].mana_pool, [0; 6]);
+        assert!(state.players[0].restricted_mana_pool.0.is_empty());
+        assert!(autopay_pairs_v1(&state, player).is_empty());
+        assert_eq!(
+            mana_test(&state, player, &mana_abilities, false),
+            ManaTestV1 {
+                enables: true,
+                cap_reached: false,
+                activations: 1,
+                hand_only_sources: 1,
+            }
+        );
+
+        engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
+        assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 1);
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: next, castable_spells, .. }
+                if next == player && castable_spells == [ponder]
+        ));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
     fn replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate() {
         use crate::engine::ReplacedManaAbilityV1::Printed;
         use crate::mana::ManaColor;
@@ -832,6 +1001,9 @@ mod tests {
                 menu.last(),
                 Some(&Action::ActivateManaAbilityChoice(tablet, ManaColor::R))
             );
+            let result = mana_test(&state, player, &[tablet], false);
+            assert!(!result.enables && !result.cap_reached);
+            assert_eq!(result.activations as usize, menu.len());
             for all in [false, true] {
                 let search: Vec<_> = activations_v1(&state, player, &[tablet], all)
                     .into_iter()
