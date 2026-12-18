@@ -1700,9 +1700,9 @@ pub enum Decision {
         castable_spells: Vec<ObjectId>,
         mana_abilities: Vec<ObjectId>,
         land_drops: Vec<ObjectId>,
-        /// (source, ability_index) pairs for every non-mana activated
-        /// ability currently affordable (Masked Meower's, the Blood
-        /// token's).
+        /// (source, ability_index) pairs for affordable activated abilities.
+        /// Some mana abilities need a distinct index, including Urza's
+        /// Saga's tap alongside a different printed colorless tap.
         activatable_abilities: Vec<(ObjectId, u8)>,
         /// Hand cards with `CardDef::plot_cost` currently affordable at
         /// sorcery speed (Highway Robbery's `PlotAbility`, a `SpecialAction`
@@ -20474,7 +20474,7 @@ fn active_additional_mana_choice(
 /// Plain taps that would otherwise share a source/color action with a
 /// different printed ability. Their presence must not change whether the
 /// printed action requires an explicit color.
-fn separate_mana_choices_v1(
+pub(crate) fn separate_mana_choices_v1(
     player: PlayerId,
     source: ObjectId,
     state: &GameState,
@@ -36727,6 +36727,14 @@ fn resolved_pending_activated_ability(
             .ok()
             .flatten();
     }
+    // Chapter I is an immediate mana ability. Its definition is visible
+    // to the session, but a restored announcement cannot put it on the stack.
+    #[cfg(feature = "eternal-fixtures")]
+    if pending.ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
+        && pending.cauldron_grant.0.is_none()
+    {
+        return None;
+    }
     resolved_activated_ability(
         state.objects.get(pending.source).card_def,
         pending.ability_index,
@@ -36767,6 +36775,24 @@ pub(crate) fn resolved_activated_ability(
     let def = card_def::CARD_DEFS.get(card_def_idx as usize)?;
     if let Some(ability) = def.activated_abilities.get(ability_index as usize) {
         return Some(*ability);
+    }
+    // The flat session validates the activation zone against the live
+    // definition even for mana abilities that resolve without the stack.
+    #[cfg(feature = "eternal-fixtures")]
+    if ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX {
+        let live = state.objects.try_get(source)?;
+        if live.card_def == card_def_idx && separate_saga_tap(state, live.controller, source) {
+            return Some(synthesized_granted_activated_ability(
+                card_def::GrantedActivatedAbilityDef {
+                    cost: &[CostComponent::Tap],
+                    target_spec: TargetSpec::None,
+                    effect: || EffectOp::AddMana {
+                        player: effect::PlayerRef::Controller,
+                        colors: vec![ManaColor::C],
+                    },
+                },
+            ));
+        }
     }
     #[cfg(feature = "eternal-fixtures")]
     if ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {

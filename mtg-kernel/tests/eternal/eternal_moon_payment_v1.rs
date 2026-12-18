@@ -2238,6 +2238,111 @@ fn stage_chapter_one_can_pay_a_spell_beside_a_distinct_printed_colorless_tap() {
 }
 
 #[test]
+fn saga_mana_on_tomb_is_never_a_pending_activation() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Ancient Tomb");
+        next_own_upkeep(&mut state, actor);
+        pool(&mut state, actor, &[], 2);
+        assert_eq!(saga_slots(&mut state, stage), [0, 251, 252]);
+        act(&mut state, Action::ActivateAbility(stage, 252));
+        let mut forged = reload_mana_game(&state);
+        forged
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .ability_index = 251;
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { source, .. } if source == stage
+        ));
+        assert!(forged.stack.is_empty());
+        assert!(!forged.objects.get(stage).tapped);
+        assert_eq!(mana(&forged, actor, ManaColor::C), 2);
+        settled(&mut state);
+        assert_eq!(saga_construct_count(&state, actor), 1);
+    }
+}
+
+#[test]
+fn action_windows_search_the_separate_saga_tap_as_mana() {
+    use mtg_kernel::priority_action_windows_v1::{
+        mana_enables_action_v1, offer_v1, withhold_v1, PriorityOptionsV1,
+        SeatPriorityWindowsV1::ActionWindowsV1,
+    };
+
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+        settled(&mut state);
+        change_saga_copy(&mut state, actor, stage, "Ancient Tomb");
+        next_own_upkeep(&mut state, actor);
+        let check_window = |state: &mut GameState, sources: &[ObjectId], enables: bool| {
+            let Decision::CastSpellOrPass {
+                player,
+                castable_spells,
+                mana_abilities,
+                land_drops,
+                activatable_abilities,
+                plot_actions,
+            } = next(state)
+            else {
+                panic!("expected priority")
+            };
+            assert_eq!(player, actor);
+            assert_eq!(mana_abilities, sources);
+            assert_eq!(activatable_abilities, [(stage, 251)]);
+            assert!(castable_spells.is_empty() && land_drops.is_empty() && plot_actions.is_empty());
+            let options = PriorityOptionsV1 {
+                player,
+                castable_spells: &castable_spells,
+                mana_abilities: &mana_abilities,
+                land_drops: &land_drops,
+                activatable_abilities: &activatable_abilities,
+                plot_actions: &plot_actions,
+            };
+            assert_eq!(offer_v1(ActionWindowsV1, state, &options), enables);
+            assert_eq!(withhold_v1(ActionWindowsV1, state, &options), !enables);
+        };
+
+        // Both one C and two C are legal. Neither can pay an ability
+        // that also needs the tapped land, even after an Island taps.
+        check_window(&mut state, &[stage], false);
+        let search = mana_enables_action_v1(&state, actor, &[stage], false);
+        assert!(!search.enables);
+        assert_eq!(search.activations, 2);
+        let mut more = state.clone();
+        let island = put(&mut more, actor, "Island", Zone::Battlefield);
+        check_window(&mut more, &[stage, island], false);
+
+        // Under Abeyance only the mana ability can be activated. At
+        // 254 C the printed tap no longer fits and the land isn't in
+        // mana_abilities at all. The grant still triggers Wild Growth.
+        pass_until(&mut state, |s| s.step == Step::Main1);
+        enchant_with_growth(&mut state, actor, stage);
+        let island = put(&mut state, actor, "Island", Zone::Hand);
+        act(&mut state, Action::PlayLand(island));
+        act(&mut state, Action::ActivateManaAbility(island));
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        pool(&mut state, actor, &[], 254);
+        check_window(&mut state, &[], false);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
+        check_window(&mut state, &[], true);
+        act(&mut state, Action::ActivateAbility(stage, 251));
+        assert_eq!(mana(&state, actor, ManaColor::C), 255);
+        assert_eq!(mana(&state, actor, ManaColor::G), 1);
+        assert_eq!(state.players[actor.index()].life, 20);
+        cast(&mut state, elves, &[]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(elves).zone, Zone::Battlefield);
+    }
+}
+
+#[test]
 fn stage_as_island_pays_a_strict_colorless_pip_and_never_gets_a_second_mana_slot() {
     for actor in [P0, P1] {
         let (mut state, stage) = stage_waiting_for_chapter_two(actor);

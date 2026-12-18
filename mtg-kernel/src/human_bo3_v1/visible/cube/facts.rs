@@ -123,12 +123,6 @@ fn activation(
         return None;
     }
     let def = card_def::CARD_DEFS.get(usize::from(source.card_db_id))?;
-    if grant.is_none()
-        && index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
-        && engine::separate_saga_tap(state, live.controller, id)
-    {
-        return Some("tap to add {C} (Urza's Saga chapter I)".into());
-    }
     let ability = engine::resolved_activated_ability(source.card_db_id, index, state, id)?;
     if ability.activation_zone != source.zone
         || !engine::activated_ability_face_active(state, id, &ability)
@@ -157,6 +151,19 @@ fn activation(
         format!("ability {pos} of {}", slots.len())
     } else {
         match index {
+            crate::eternal_vintage_v1::SAGA_MANA_INDEX => {
+                let crate::effect::EffectOp::AddMana {
+                    player: crate::effect::PlayerRef::Controller,
+                    colors,
+                } = (ability.effect)()
+                else {
+                    return None;
+                };
+                if ability.cost != [Cost::Tap] || colors != [ManaColor::C] {
+                    return None;
+                }
+                return Some("tap to add {C} (Urza's Saga chapter I)".into());
+            }
             crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX => {
                 let crate::effect::EffectOp::CreateToken {
                     token_def,

@@ -2820,6 +2820,8 @@ Countering a chapter prevents that grant. Each grant stays with that battlefield
 incarnation through a change of copied land or a land-type setter such as Blood Moon
 (305.7). A later Alpine Moon can remove it. A save without chapter timestamps for
 that incarnation retains the old cumulative interpretation of its highest chapter.
+With timestamps, only recorded chapters count. An older save recording only II
+cannot distinguish a pre-timestamp I from a countered I, so it grants only II.
 The public view still reports the highest chapter gained.
 
 Limits:
