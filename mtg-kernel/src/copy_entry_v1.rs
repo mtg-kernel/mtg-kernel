@@ -3826,6 +3826,9 @@ fn lower_spell_removal_aim_v1(state: &GameState, cast: usize, before: usize) -> 
         }) if (*target, *target_zone_change_count) == spell
             && *targeting_stack_item != receipt.stack_item_id
             && stack_item_in_bounds(state, *targeting_stack_item, None)
+            && spell_copy_creation_v1(state, *targeting_stack_item).is_none_or(|made| {
+                made < at && removal_copy_v1(state, made, before).is_some()
+            })
             && stack_incarnation_live_v1(state, spell, at))
     })
 }
@@ -4514,7 +4517,12 @@ fn separate_hand_entry_v1(
                         .flatten()
                 })
             }
-            CommittedEvent::SpellCopyCreatedV1 { origin, .. } => Some(origin.parent_card_def),
+            CommittedEvent::SpellCopyCreatedV1 { origin, .. } => {
+                if copy_announcement_v1(state, at, limit).is_none() {
+                    return false;
+                }
+                Some(origin.parent_card_def)
+            }
             // An older cast with no printing receipt still has to span
             // both entries and leave before the trigger aims.
             CommittedEvent::SpellCast { spell, .. }
@@ -8929,22 +8937,7 @@ fn spell_copy_creation_v1(state: &GameState, identity: StackItemId) -> Option<us
 /// retains the source snapshot even after it ceases to exist.
 fn ended_spell_copy_v1(state: &GameState, created: usize, before: usize) -> Option<(u16, usize)> {
     let history = &state.engine.event_history;
-    let CommittedEvent::SpellCopyCreatedV1 {
-        copy,
-        stack_item_id,
-        origin,
-    } = history.get(created)?
-    else {
-        return None;
-    };
-    let spell = state.objects.try_get(*copy)?;
-    if stack_item_id.0 == 0
-        || stack_item_id.0 > state.engine.next_stack_item_id
-        || spell.spell_copy_origin != Some(*origin)
-        || spell.card_def != origin.parent_card_def
-    {
-        return None;
-    }
+    let announcement = timely_copy_v1(state, created, before)?;
     for i in created + 1..before {
         let Some(CommittedEvent::SpellCopyCeasedV1 {
             copy: object,
@@ -8953,8 +8946,9 @@ fn ended_spell_copy_v1(state: &GameState, created: usize, before: usize) -> Opti
         else {
             continue;
         };
-        if object == copy || id == stack_item_id {
-            return (object == copy && id == stack_item_id).then_some((spell.card_def, i));
+        if *object == announcement.copy || *id == announcement.identity {
+            return (*object == announcement.copy && *id == announcement.identity)
+                .then_some((announcement.printing, i));
         }
     }
     None
@@ -9251,10 +9245,24 @@ fn bloodletter_transfer_possible_v1(state: &GameState, host: ObjectLinkV4, at: u
                         },
                     );
             }
+            // Saheeli's resolved -2 identifies both of its targets. Neither
+            // is a possible Dack, Skydiver, Allure or Oko activation, even
+            // when one of those sources was also on the battlefield.
+            if history
+                .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+                .any(|(_, row)| {
+                    matches!(row, CommittedEvent::CopyEntryProvenanceV1 { journal }
+                    if matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied {
+                        stack_item, host: recipient, model, ..
+                    } if stack_item == id && (*recipient == host || *model == host)))
+                })
+            {
+                return false;
+            }
             let paired = history.of_kinds_v2(&[EventKindV1::Targeted]).any(|(_, row)| {
-            matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
-                if *targeting_stack_item == *id && *other != host.object)
-        });
+                matches!(row, CommittedEvent::Targeted { target: other, targeting_stack_item, .. }
+                    if *targeting_stack_item == *id && *other != host.object)
+            });
             (paired
                 && any_permanent_named_on_battlefield_at(
                     state,
@@ -10831,7 +10839,12 @@ fn spell_identity_before_v1(state: &GameState, identity: StackItemId, at: usize)
 /// a missing object or a publication that fails its check leaves the
 /// printing unread, as round 31a reads a retarget's writer
 /// (`uncollected_writer_exit_v1`).
-fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at: usize) -> bool {
+fn control_taker_identity_before_v1(
+    state: &GameState,
+    identity: StackItemId,
+    target: (ObjectId, u32),
+    at: usize,
+) -> bool {
     let commandeer = card_id_by_name("Commandeer");
     state
         .engine
@@ -10864,7 +10877,12 @@ fn control_taker_identity_before_v1(state: &GameState, identity: StackItemId, at
                 stack_item_id,
                 origin,
                 ..
-            } if *stack_item_id == identity => Some(origin.parent_card_def) == commandeer,
+            } if *stack_item_id == identity => {
+                Some(origin.parent_card_def) == commandeer
+                    && ended_spell_copy_v1(state, position, at + 1)
+                        .is_some_and(|(_, left)| left == at)
+                    && last_target_in_v1(state, identity, position + 1..at) == Some(target)
+            }
             _ => false,
         })
 }
@@ -11322,6 +11340,7 @@ fn permanent_response_entry_v1(state: &GameState, at: usize) -> Option<usize> {
                 ..
             } if copy == object => {
                 if !stack_item_in_bounds(state, *stack_item_id, None)
+                    || timely_copy_v1(state, i, at).is_none()
                     || !sage_trigger_order_v1(state, origin, i)
                     || later_spell_outstanding_v1(state, i, at)
                     || history.iter().enumerate().any(|(j, event)| {
@@ -13335,6 +13354,9 @@ fn copy_parent_aim_v1(
     else {
         return Some(None);
     };
+    if origin.parent_was_copy {
+        timely_copy_v1(state, made, created)?;
+    }
     // Round 33a (rulings 3303-3315, review of 87f316456, finding 1): a
     // snapshot copy made once its physical parent has left the incarnation
     // its origin names keeps the targets that parent was cast with. Its
@@ -13732,7 +13754,12 @@ fn redirector_printing_v1(printing: u16) -> bool {
 /// cast. Such a departure is no writer's. Only no publication, a missing
 /// object or a publication that fails its check leaves the printing
 /// unread.
-fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
+fn uncollected_writer_exit_v1(
+    state: &GameState,
+    own: (ObjectId, u32),
+    aimed: usize,
+    exit: usize,
+) -> bool {
     let history = &state.engine.event_history;
     match history.get(exit) {
         Some(CommittedEvent::ZoneChange {
@@ -13768,15 +13795,21 @@ fn uncollected_writer_exit_v1(state: &GameState, exit: usize) -> bool {
         }) => history
             .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
             .take_while(|(position, _)| *position < exit)
-            .find_map(|(_, event)| match event {
+            .find_map(|(created, event)| match event {
                 CommittedEvent::SpellCopyCreatedV1 {
                     copy: made,
                     stack_item_id: identity,
-                    origin,
-                } if made == copy && identity == stack_item_id => Some(origin.parent_card_def),
+                    ..
+                } if made == copy || identity == stack_item_id => Some(created),
                 _ => None,
             })
-            .is_none_or(redirector_printing_v1),
+            .is_none_or(|created| {
+                created < aimed
+                    && ended_spell_copy_v1(state, created, exit + 1).is_some_and(
+                        |(printing, left)| left == exit && redirector_printing_v1(printing),
+                    )
+                    && last_target_in_v1(state, *stack_item_id, created + 1..aimed) == Some(own)
+            }),
         _ => false,
     }
 }
@@ -13851,7 +13884,7 @@ fn retarget_bound_v1(
     else {
         return Some(None);
     };
-    uncollected_writer_exit_v1(state, exit).then_some(Some(exit))
+    uncollected_writer_exit_v1(state, own, at, exit).then_some(Some(exit))
 }
 
 /// Round 27e of PR #1173 (rulings 2572-2583, review of 1ae4efc98, finding
@@ -14415,35 +14448,16 @@ fn spell_takers_v1(
             left: false,
         });
     }
-    // Round 33d (rulings 3303-3315, review of 87f316456, finding 4): no
-    // crime anywhere in the history is a copy's. The writer logs one only
-    // for a cast (`engine::log_final_targeting_events`, `!item.is_copy`, the
-    // one caller of `event::log_crime`), and a copy's identity is issued at
-    // its creation. So a crime naming a copy collected here, a taker or one
-    // of `spell_copies`, refuses the reader wherever it stands: before the
-    // window, before the copy's creation, or inside the window, where round
-    // 32c read it. One pass over the crime rows, naming collected copies
-    // only; nothing else is replayed or validated.
-    let copy_identities: Vec<StackItemId> = spells
+    // As for a completed writer, check every collected copy, even one
+    // outside the eventual chain. This includes round 33d's history-wide
+    // crime exclusion. The scan below also checks incomplete prefixes.
+    for created in spells
         .iter()
         .filter(|spell| spell.copy)
-        .map(|spell| spell.identity)
-        .chain(spell_copies.iter().map(|(_, identity, ..)| *identity))
-        .collect();
-    if !copy_identities.is_empty()
-        && history
-            .of_kinds_v2(&[EventKindV1::CrimeCommitted])
-            .any(|(_, event)| {
-                matches!(
-                    event,
-                    CommittedEvent::CrimeCommitted {
-                        targeting_stack_item,
-                        ..
-                    } if copy_identities.contains(targeting_stack_item)
-                )
-            })
+        .map(|spell| spell.cast)
+        .chain(spell_copies.iter().map(|(created, ..)| *created))
     {
-        return None;
+        timely_copy_v1(state, created, before)?;
     }
     // The objects each taker's target rows name, read once. Round 24a
     // (rulings 2291-2304, review of 9d93f1059, finding 1): each such row,
@@ -15064,6 +15078,9 @@ fn spell_takers_v1(
                     // finding 1): a creation that contradicts its writer,
                     // None.
                     let copier = if kept {
+                        // This observes control, not a target. A copy can
+                        // have begun on an ability or a player.
+                        copy_announcement_v1(state, position, before)?;
                         copy_creation_v1(state, position)?.0
                     } else {
                         None
@@ -15208,7 +15225,7 @@ fn spell_takers_v1(
                                 resolved
                                     && resolver == Some(*targeting_controller)
                                     && aims.contains(&(taker, target))
-                                    && control_taker_identity_before_v1(state, taker, next)
+                                    && control_taker_identity_before_v1(state, taker, target, next)
                             }) {
                                 return None;
                             }
@@ -15292,7 +15309,7 @@ fn spell_takers_v1(
                     if let Some((cast_at, identity, stacked)) = cast {
                         if aims.contains(&(identity, target))
                             && zone_and_zcc_before(state, *moved, m) == Some((Zone::Stack, stacked))
-                            && control_taker_identity_before_v1(state, identity, m)
+                            && control_taker_identity_before_v1(state, identity, target, m)
                             && !covered(*moved, cast_at + 2, m)
                         {
                             possible.push(*controller_before);
@@ -15303,7 +15320,7 @@ fn spell_takers_v1(
                     copy,
                     stack_item_id,
                 }) if aims.contains(&(*stack_item_id, target))
-                    && control_taker_identity_before_v1(state, *stack_item_id, m) =>
+                    && control_taker_identity_before_v1(state, *stack_item_id, target, m) =>
                 {
                     let created = history
                         .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
@@ -16344,7 +16361,7 @@ fn open_leaves_unexplained_v1(
     (at, entry): (usize, usize),
     spell: ObjectId,
 ) -> bool {
-    match top_open_aim_v1(state, cast_at, entered, (at, entry), spell) {
+    match top_open_aim_v1(state, cast_at, entered, (at, entry), spell, true) {
         Some(names) => !names,
         None => cast_at.is_none_or(|latest| aimed_above_open_v1(state, latest, at, spell)),
     }
@@ -16402,7 +16419,10 @@ fn redirector_exit_v1(
             };
             (cast, receipt.stack_item_id, printing, from)
         }
-        Some(CommittedEvent::SpellCopyCeasedV1 { stack_item_id, .. }) => {
+        Some(CommittedEvent::SpellCopyCeasedV1 {
+            copy,
+            stack_item_id,
+        }) => {
             let Some(created) = spell_copy_creation_v1(state, *stack_item_id) else {
                 return false;
             };
@@ -16415,7 +16435,26 @@ fn redirector_exit_v1(
             if ceased != exit || !spell_copy_outstanding_v1(state, created, exit) {
                 return false;
             }
-            (created, *stack_item_id, printing, created + 1)
+            // Renaming the trigger's marker instead would leave the real
+            // announcement in place. A later aim still counts, but must
+            // itself be a retarget. The copy commits no crime, so its
+            // writer leaves next. retarget_bound_v1 only follows an exit
+            // to ended_spell_copy_v1, never back to this proof.
+            let mut marks = (created + 1..aimed).rev().filter(|&i| {
+                matches!(history.get(i), Some(CommittedEvent::Targeted {
+                    targeting_stack_item, ..
+                }) if targeting_stack_item == stack_item_id)
+            });
+            let Some(last) = marks.next() else {
+                return false;
+            };
+            if marks.next().is_some()
+                && retarget_bound_v1(state, (*copy, 0), *stack_item_id, last, aimed)
+                    != Some(Some(last + 1))
+            {
+                return false;
+            }
+            (created, *stack_item_id, printing, last)
         }
         _ => return false,
     };
@@ -16423,6 +16462,58 @@ fn redirector_exit_v1(
         && redirector_printing_v1(printing)
         && last_target_in_v1(state, identity, from..aimed) == Some(target)
         && !later_spell_outstanding_v1(state, start, exit)
+}
+
+/// A current Painter mask alone says nothing about an earlier choice.
+/// Prove the same physical Painter and its color were already present,
+/// with no intervening copy or possible loss of its printed ability.
+/// As for Bloodletter, unknown suppression or phasing proves nothing.
+fn painter_active_at_v1(state: &GameState, at: usize) -> bool {
+    use crate::eternal_legacy_e9a_v1::{active_permanents, PAINTERS_SERVANT};
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    active_permanents(state, PAINTERS_SERVANT, None).any(|object| {
+        let live = state.objects.get(object);
+        let host = ObjectLinkV4 {
+            object,
+            zone_change_count: live.zone_change_count,
+        };
+        !live.v4.is_token
+            && live
+                .v4
+                .chosen_color
+                .is_some_and(|color| crate::card_def::mana_color_mask(color) != 0)
+            && zone_and_zcc_before(state, object, at)
+                == Some((Zone::Battlefield, host.zone_change_count))
+            && latest_battlefield_entry(state, object, at).is_some_and(|entry| {
+                matches!(
+                    state.engine.event_history[entry],
+                    CommittedEvent::ZoneChange {
+                        from: Zone::Stack,
+                        ..
+                    }
+                )
+            })
+            && physical_printing_v1(state, object) == Some(live.card_def)
+            && !crate::standard_cards_v1::had_card_def_matching(
+                state,
+                object,
+                host.zone_change_count,
+                |def| def != live.card_def,
+            )
+            && bloodletter_face_down_at_v1(state, host, at) == Ok(Some(false))
+            && !phase_possible_at_loss_v1(state, host, at)
+            && [
+                #[cfg(feature = "popular-202612-fixtures")]
+                black_sun_at_loss_v1(state, host, at, None),
+                dress_down_at_loss_v1(state, host, at),
+                bloodletter_aura_at_v1(state, host, at, None),
+                suppression_without_auras_v1(state, host, at, None),
+            ]
+            .iter()
+            .all(|value| *value == Some(false))
+    })
 }
 
 /// An ability target writes no object marker. On a change to an object
@@ -16447,6 +16538,12 @@ fn delayed_counter_aim_v1(state: &GameState, name: &str, copy: ObjectId, aimed: 
     let Some(card) = state.objects.try_get(*target) else {
         return false;
     };
+    // Consign reads the stack object's effective_color_mask and Painter,
+    // not object_color_mask (which also handles Lattice and spell forms).
+    // Painter adds color to concealed spells too.
+    if name == "Consign to Memory" && painter_active_at_v1(state, aimed) {
+        return false;
+    }
     let printing = if let Some(origin) = card.spell_copy_origin {
         origin.parent_card_def
     } else {
@@ -16470,8 +16567,6 @@ fn delayed_counter_aim_v1(state: &GameState, name: &str, copy: ObjectId, aimed: 
         return false;
     };
     match name {
-        // Painter can add color, never remove it. Today's Painter effects
-        // cannot tell us which ones were active when the choice was made.
         "Consign to Memory" => crate::card_def::mana_colors_mask(definition.colors) == 0,
         "Spider-Sense" => {
             let eligible = |types: &[CardType]| {
@@ -16486,9 +16581,120 @@ fn delayed_counter_aim_v1(state: &GameState, name: &str, copy: ObjectId, aimed: 
     }
 }
 
-/// A copy's creation and the timing of its first recorded target, if any.
-/// Failure here never gives the cast underneath it a chance to resolve.
-fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(StackItemId, u16)> {
+/// Identities claimed by a different writer. Match owners, not references:
+/// Storm and Thousand-Year Storm name both the trigger and its copies,
+/// and a copy can have its own resolution and target receipts. A resolved
+/// Lutri or Spellstutter Sprite need not have a publication receipt.
+fn copy_identity_collision_v1(row: &CommittedEvent, identity: StackItemId) -> bool {
+    use crate::effect::thousand_year_storm_v1::JournalV1 as Storm;
+    use crate::eternal_cards_v1::e3::dungeons::occurrences::RoomJournalV1;
+    use crate::eternal_cards_v1::owned_draws_v1::{denial, portent, standstill, JournalV1 as Draw};
+    use crate::event::CommittedEvent as Event;
+    use crate::faebloom_trick_v43::JournalV43;
+    match row {
+        Event::StormCopiesCreatedV1 { trigger, .. }
+        | Event::ThousandYearStormV1 {
+            journal: Storm::Copy { trigger, .. },
+        } => *trigger == identity,
+        Event::ThousandYearStormV1 {
+            journal: Storm::Published { item, .. },
+        }
+        | Event::AshrootDispatchV2 {
+            journal: crate::ashroot_dispatch_v2::JournalV2::Published { item, .. },
+        }
+        | Event::SphinxLoreV1 {
+            journal: crate::effect::sphinx_lore_v1::JournalV1::Published { item, .. },
+        }
+        | Event::AuthorityEntryPublishedV1 { item, .. }
+        | Event::WildwoodTriggerPublishedV1 { item }
+        | Event::CerberusPublishedV1 { item, .. }
+        | Event::GreatwurmPublishedV1 { item, .. }
+        | Event::StromkirkPublishedV2 { item, .. }
+        | Event::VampireGourmandPublishedV2 { item, .. }
+        | Event::GarrukDrawPublishedV1 { item, .. }
+        | Event::ArahboTokenPublishedV1 { item, .. }
+        | Event::SphinxsTutelagePublishedV1 { item, .. }
+        | Event::LathrilCombatPublishedV1 { item, .. }
+        | Event::CuratorPublishedV1 { item, .. }
+        | Event::BanishingPublishedV1 { item } => item.v4.stack_item_id == identity,
+        Event::FishingPoleJournalV39 { journal } => matches!(journal.as_ref(),
+            crate::fishing_pole_v39::lifecycle::JournalV39::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::HighSocietyHunterJournalV45 { journal } => matches!(journal.as_ref(),
+            crate::high_society_hunter_custody_v45::JournalV45::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::FiendishPandaJournalV1 { journal } => matches!(journal.as_ref(),
+            crate::fiendish_panda_v1::custody::JournalV1::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::ConquerorJournalV49 { journal } => matches!(journal.as_ref(),
+            crate::bloodthirsty_conqueror_v49::custody::JournalV49::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::FakeJournalV50 { journal } => matches!(journal.as_ref(),
+            crate::fake_your_own_death_v50::spell_custody::JournalV50::DeathPublished { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::ConquerorJournalV59 { journal } => matches!(journal.as_ref(),
+            crate::snack_wide_life_v59::custody::JournalV59::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::TinybonesV72 { journal } => matches!(journal.as_ref(),
+            crate::engine::tinybones_v72::JournalV72::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::KaitoCunningV75 { journal } => matches!(journal.as_ref(),
+            crate::effect::kaito_cunning_v75::JournalV75::TriggerPublished { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::EtaliPrimalStormReceiptV1 { journal } => matches!(journal.as_ref(),
+            crate::etali_primal_storm_receipts_v1::JournalV1::Published { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::FaebloomJournalV43 { journal } => matches!(journal.as_ref(),
+            JournalV43::TriggerPublished { item, .. } | JournalV43::TargetInput { item, .. }
+                if item.v4.stack_item_id == identity),
+        Event::EternalOwnedDrawV1 { journal } => match journal.as_ref() {
+            // Only abilities use StandardStagedDrawV1 (including Ertai).
+            // Generic draw instructions can also belong to a spell copy.
+            Draw::StandardStagedDrawV1 { item, .. }
+            | Draw::CurieDrawCount { item, .. }
+            | Draw::DenialV1(denial::JournalV1::Published { item, .. })
+            | Draw::PortentV1(portent::JournalV1::Published { item, .. })
+            | Draw::StandstillV1(standstill::JournalV1::Published { item, .. })
+            | Draw::DungeonRoomV1(RoomJournalV1::Published { item, .. }) => *item == identity,
+            _ => other_target_owner_v1(row, identity),
+        },
+        Event::EquipmentDamagePublishedV4 { .. }
+        | Event::GorehornPublishedV1 { .. }
+        | Event::RaidEntryPublishedV1 { .. }
+        | Event::FrenziedGoblinPublishedV1 { .. }
+        | Event::ZulAshurPublishedV1 { .. }
+        | Event::DrakusethDamageSourceV76 { .. }
+        | Event::SourcePowerActivationCommittedV1 { .. } => other_target_owner_v1(row, identity),
+        Event::PublishedCastIdentityV1 { .. }
+        | Event::SpellCopyCreatedV1 { .. }
+        | Event::CrimeCommitted { .. }
+        | Event::CopyProducerAbilityPublishedV1 { .. }
+        | Event::CopyEntryProvenanceV1 { .. }
+        | Event::StormTriggerPlacedV1 { .. }
+        | Event::NivMizzetVisionaryTriggerStackedV1 { .. }
+        | Event::CopiedTokenSacrificePublishedV1 { .. } => {
+            event_uses_stack_item(row, identity, false)
+        }
+        _ => false,
+    }
+}
+
+struct CopyAnnouncementV1 {
+    copy: ObjectId,
+    identity: StackItemId,
+    printing: u16,
+    delayed: Option<usize>,
+}
+
+/// Shared by exit, control and removal proofs. Read only the first marker
+/// here. Later retargets still determine the final aim. Never follow another
+/// writer here, even for a copy whose first object marker came late.
+fn copy_announcement_v1(
+    state: &GameState,
+    created: usize,
+    at: usize,
+) -> Option<CopyAnnouncementV1> {
+    use crate::effect::thousand_year_storm_v1::JournalV1 as Storm;
     let history = &state.engine.event_history;
     let CommittedEvent::SpellCopyCreatedV1 {
         copy,
@@ -16500,69 +16706,39 @@ fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(Stac
     };
     let card = state.objects.try_get(*copy)?;
     let printing = origin.parent_card_def;
-    let definition = CARD_DEFS.get(usize::from(printing))?;
+    CARD_DEFS.get(usize::from(printing))?;
     if identity.0 == 0
         || identity.0 > state.engine.next_stack_item_id
         || card.spell_copy_origin != Some(*origin)
         || (!card.v4.is_token && card.card_def != printing)
+        || history
+            .iter()
+            .enumerate()
+            .any(|(i, row)| i != created && copy_identity_collision_v1(row, *identity))
     {
         return None;
     }
-    // A copy cannot commit a crime or own a cast, another creation,
-    // or an ability publication. Storm's batch also names its copies:
-    // only its trigger field is an ability. Lutri has no such receipt.
-    if history
-        .of_kinds_v2(&[
-            EventKindV1::PublishedCastIdentityV1,
-            EventKindV1::SpellCopyCreatedV1,
-            EventKindV1::CrimeCommitted,
-            EventKindV1::CopyProducerAbilityPublishedV1,
-            EventKindV1::CopyEntryProvenanceV1,
-            EventKindV1::StormTriggerPlacedV1,
-            EventKindV1::StormCopiesCreatedV1,
-            EventKindV1::NivMizzetVisionaryTriggerStackedV1,
-            EventKindV1::AuthorityEntryPublishedV1,
-            EventKindV1::WildwoodTriggerPublishedV1,
-            EventKindV1::CerberusPublishedV1,
-            EventKindV1::GreatwurmPublishedV1,
-            EventKindV1::BanishingPublishedV1,
-            EventKindV1::CopiedTokenSacrificePublishedV1,
-        ])
-        .any(|(i, row)| match row {
-            CommittedEvent::StormCopiesCreatedV1 { trigger, .. } => trigger == identity,
-            CommittedEvent::AuthorityEntryPublishedV1 { item, .. }
-            | CommittedEvent::WildwoodTriggerPublishedV1 { item }
-            | CommittedEvent::CerberusPublishedV1 { item, .. }
-            | CommittedEvent::GreatwurmPublishedV1 { item, .. }
-            | CommittedEvent::BanishingPublishedV1 { item } => item.v4.stack_item_id == *identity,
-            CommittedEvent::PublishedCastIdentityV1 { .. }
-            | CommittedEvent::SpellCopyCreatedV1 { .. }
-            | CommittedEvent::CrimeCommitted { .. }
-            | CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
-            | CommittedEvent::CopyEntryProvenanceV1 { .. }
-            | CommittedEvent::StormTriggerPlacedV1 { .. }
-            | CommittedEvent::NivMizzetVisionaryTriggerStackedV1 { .. }
-            | CommittedEvent::CopiedTokenSacrificePublishedV1 { .. } => {
-                i != created && event_uses_stack_item(row, *identity, false)
-            }
-            _ => false,
-        })
-    {
-        return None;
-    }
-    let Some(first) = history
+    let mut announcement = CopyAnnouncementV1 {
+        copy: *copy,
+        identity: *identity,
+        printing,
+        delayed: None,
+    };
+    let Some((first, controller)) = history
         .of_kinds_v2(&[EventKindV1::Targeted])
         .take_while(|(i, _)| *i < at)
         .find_map(|(i, row)| match row {
             CommittedEvent::Targeted {
                 targeting_stack_item,
+                targeting_controller,
                 ..
-            } if targeting_stack_item == identity => Some(i),
+            } if targeting_stack_item == identity => Some((i, *targeting_controller)),
             _ => None,
         })
     else {
-        // An untargeted copy can wait above a cast, but cannot remove it.
-        return Some((*identity, printing));
+        // Untargeted spells and prefixes still waiting for a choice.
+        // This is never evidence that the copy named a particular target.
+        return Some(announcement);
     };
     if first <= created {
         return None;
@@ -16570,7 +16746,8 @@ fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(Stac
     // Storm creates the entire batch before announcing any copy's
     // targets. Skip only the remainder of that run of creations.
     let mut start = created + 1;
-    if storm_batch_copy_v1(state, created) {
+    let batch = storm_batch_copy_v1(state, created);
+    if batch {
         copy_creation_v1(state, created)?;
         while matches!(
             history.get(start),
@@ -16579,17 +16756,49 @@ fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(Stac
             start += 1;
         }
     }
-    // A change from an ability to a spell logs the copy's first object
-    // marker, no crime, then immediately the redirector's departure
-    // (retarget_spell_targets_v1 and finish_resolved_stack_item).
-    if (start..first).any(|i| stack_changing_v1(history.get(i)))
-        && (first + 1 >= at
-            || !redirector_exit_v1(state, created, (*copy, 0), first, first + 1)
-            || !delayed_counter_aim_v1(state, definition.name, *copy, first))
-    {
-        return None;
+    if redirector_printing_v1(printing) && !batch {
+        // A redirector always targets an object, even when keeping its
+        // parent's target. Lutri logs it immediately. A Thousand-Year
+        // Storm snapshot can publish its own copy records first.
+        if controller != card.owner
+            || (start..first).any(|i| match history.get(i) {
+                Some(CommittedEvent::ThousandYearStormV1 {
+                    journal: Storm::Copy { item, .. },
+                }) => item.v4.stack_item_id != *identity,
+                Some(CommittedEvent::ThousandYearStormV1 {
+                    journal: Storm::TargetFaces { item, .. },
+                }) => item != identity,
+                _ => true,
+            })
+        {
+            return None;
+        }
+    } else if (start..first).any(|i| stack_changing_v1(history.get(i))) {
+        announcement.delayed = Some(first);
     }
-    Some((*identity, printing))
+    Some(announcement)
+}
+
+fn timely_copy_v1(state: &GameState, created: usize, at: usize) -> Option<CopyAnnouncementV1> {
+    let announcement = copy_announcement_v1(state, created, at)?;
+    announcement.delayed.is_none().then_some(announcement)
+}
+
+/// Only removal proofs allow a counter that first targeted an ability.
+/// Its change to a spell logs an object marker, no crime, then immediately
+/// the redirector's departure. The redirector itself cannot use this path.
+fn removal_copy_v1(state: &GameState, created: usize, at: usize) -> Option<(StackItemId, u16)> {
+    let announcement = copy_announcement_v1(state, created, at)?;
+    if let Some(first) = announcement.delayed {
+        let name = CARD_DEFS.get(usize::from(announcement.printing))?.name;
+        if first + 1 >= at
+            || !redirector_exit_v1(state, created, (announcement.copy, 0), first, first + 1)
+            || !delayed_counter_aim_v1(state, name, announcement.copy, first)
+        {
+            return None;
+        }
+    }
+    Some((announcement.identity, announcement.printing))
 }
 
 /// A different reason a spell can leave through an untargeted response:
@@ -16665,18 +16874,41 @@ fn retarget_trigger_above_v1(
     false
 }
 
+/// A bad destination can break the zone rewind without erasing the
+/// lower spell's published generation. Do not cross another departure
+/// or a newer bare cast of that object to find a receipt.
+fn published_generation_v1(state: &GameState, spell: ObjectId, at: usize) -> Option<u32> {
+    let history = &state.engine.event_history;
+    let cast = history[..at].iter().rposition(|event| match event {
+        CommittedEvent::SpellCast { spell: object, .. }
+        | CommittedEvent::ZoneChange { object, .. } => *object == spell,
+        _ => false,
+    })?;
+    let published = cast.checked_sub(1)?;
+    let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(published)? else {
+        return None;
+    };
+    if receipt.spell != spell {
+        return None;
+    }
+    let owner = state.objects.try_get(spell)?.owner;
+    crate::cast_identity_v1::checked_printing(state, published, receipt, owner).ok()?;
+    Some(receipt.stack_zone_change_count)
+}
+
 /// Can the latest open cast or a copy above it explain this departure?
 /// A known single-target spell needs its last aim, other spells can name
 /// several objects. A redirector can trigger a counter but cannot remove
-/// its target itself. With no cast, only a copy created in this window
-/// and gone by its end can explain the departure. Only an unread physical
-/// cast or missing top spell can leave the answer unknown.
+/// its target itself. A return window can also admit a separately proved
+/// Ward or Smasher counter, even with no open cast. A caller asking only
+/// about copy removal must still prove that the copy itself did it.
 fn top_open_aim_v1(
     state: &GameState,
     cast_at: Option<usize>,
     entered: usize,
     (at, entry): (usize, usize),
     spell: ObjectId,
+    return_window: bool,
 ) -> Option<bool> {
     let history = &state.engine.event_history;
     let floor = cast_at.unwrap_or(entered);
@@ -16707,6 +16939,33 @@ fn top_open_aim_v1(
     } else {
         None
     };
+    let generation = match history.get(at)? {
+        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .take_while(|(position, _)| *position < at)
+            .filter_map(|(_, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.stack_item_id == *stack_item_id && receipt.spell == spell =>
+                {
+                    Some(receipt.stack_zone_change_count)
+                }
+                _ => None,
+            })
+            .last(),
+        _ => match zone_and_zcc_before(state, spell, at) {
+            Some((Zone::Stack, generation)) => Some(generation),
+            _ => None,
+        },
+    };
+    // A trigger aiming at the same spell (for example Lutri) neither
+    // causes nor rules out a separate redirect. It remains relevant only
+    // to the unread-cast fallback in open_leaves_unexplained_v1.
+    let retargeted = || {
+        return_window
+            && generation.is_some_and(|g| {
+                retarget_trigger_above_v1(state, (spell, g), copied.unwrap_or(floor), at)
+            })
+    };
     let (identity, printing) = match copied {
         Some(created) => {
             if spell_copy_outstanding_v1(state, created, entry) {
@@ -16718,7 +16977,9 @@ fn top_open_aim_v1(
             (identity, Some(printing))
         }
         None => {
-            let cast_at = cast_at?;
+            let Some(cast_at) = cast_at else {
+                return Some(retargeted());
+            };
             // A bare cast has no identity to read.
             let CommittedEvent::PublishedCastIdentityV1 { receipt } = history.get(cast_at)? else {
                 return None;
@@ -16745,24 +17006,6 @@ fn top_open_aim_v1(
             _ => None,
         })
         .collect();
-    let generation = match history.get(at)? {
-        CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .take_while(|(position, _)| *position < at)
-            .filter_map(|(_, event)| match event {
-                CommittedEvent::PublishedCastIdentityV1 { receipt }
-                    if receipt.stack_item_id == *stack_item_id && receipt.spell == spell =>
-                {
-                    Some(receipt.stack_zone_change_count)
-                }
-                _ => None,
-            })
-            .last(),
-        _ => match zone_and_zcc_before(state, spell, at) {
-            Some((Zone::Stack, generation)) => Some(generation),
-            _ => None,
-        },
-    };
     // A known cast still has a printing and object aims when a broken
     // zone chain hides the lower generation. Keep the exact-generation
     // requirement for a copy. Never defer to a cast underneath it.
@@ -16772,9 +17015,11 @@ fn top_open_aim_v1(
         }
         printing?;
     }
-    let names = |&(target, named): &(ObjectId, u32)| {
-        target == spell && generation.is_none_or(|expected| named == expected)
-    };
+    // A receipt alone narrows the direct match. It cannot resurrect a
+    // failed zone rewind for a copy or for the retarget proof.
+    let expected = generation.or_else(|| published_generation_v1(state, spell, at));
+    let names =
+        |&(target, named): &(ObjectId, u32)| target == spell && expected.is_none_or(|g| named == g);
     // Every supported spell that removes just another spell targets it.
     // Ending the turn also disposes of the waiting return or counter.
     // A known printing with no recorded aim cannot defer to a lower cast.
@@ -16787,23 +17032,8 @@ fn top_open_aim_v1(
         }),
         None => rows.iter().any(names).then_some(true),
     };
-    // A Ward or Smasher trigger can counter the lower spell while
-    // another response waits, even a targeted response (e.g. another
-    // Counterspell above Animate Dead). Require a separate redirect
-    // above that response. No cast underneath a copy is read as its aim.
-    if direct != Some(true) {
-        if let (Some(latest), Some(generation)) = (cast_at, generation) {
-            if !aimed_above_open_v1(state, latest, at, spell)
-                && retarget_trigger_above_v1(
-                    state,
-                    (spell, generation),
-                    copied.unwrap_or(floor),
-                    at,
-                )
-            {
-                return Some(true);
-            }
-        }
+    if direct != Some(true) && retargeted() {
+        return Some(true);
     }
     direct
 }
@@ -16829,7 +17059,7 @@ fn copy_removed_v1(
     (at, until): (usize, usize),
     spell: ObjectId,
 ) -> bool {
-    top_open_aim_v1(state, None, after, (at, until), spell) == Some(true)
+    top_open_aim_v1(state, None, after, (at, until), spell, false) == Some(true)
 }
 
 /// The live controller of `object` when it can stand for the controller its
@@ -17151,7 +17381,7 @@ fn receipt_free_copy_opportunities_v1(
         let start = if virtual_copy {
             // Unlike a cast, a copied spell publishes its own targets AFTER
             // its creation. A counter mode may target the stack first.
-            if marked.0 <= at {
+            if marked.0 <= at || timely_copy_v1(state, at, closes).is_none() {
                 continue;
             }
             let Some((_, original_controller)) =
