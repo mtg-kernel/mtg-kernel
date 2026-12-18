@@ -210,20 +210,37 @@ fn extensions(
     })
 }
 
-/// `pub(super)`, not private: `flat_action_v4.rs` reuses this unmodified to
-/// re-derive the same decision-local-library canonical reordering its own
-/// `current.candidates` must already satisfy (see that module's
-/// `validate_origin_decision_against_reordered_candidates_v4`). Nothing
-/// about this function's behavior changes for the V3 path.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CLONED_NORMALIZATION_ROWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Preparation and error diagnostics need the original rows on failure.
+/// Replace the caller's menu only after all checks and filters succeed.
 pub(super) fn normalize_candidates(
     candidates: &mut Vec<CorePolicyActionCandidateV1>,
     extension: &PolicyObservationExtensionsV6,
     session: &FastActorSessionV1,
     origin: &PolicyDecisionV5,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    let working = candidates.clone();
+    #[cfg(test)]
+    CLONED_NORMALIZATION_ROWS.set(CLONED_NORMALIZATION_ROWS.get() + working.len());
+    *candidates = normalize_owned_candidates(working, extension, session, origin)?;
+    Ok(())
+}
+
+/// FlatV4 rebuilds a private raw menu for validation. Once its binding and
+/// origin are checked, that allocation can be used for normalization.
+pub(super) fn normalize_owned_candidates(
+    mut normalized: Vec<CorePolicyActionCandidateV1>,
+    extension: &PolicyObservationExtensionsV6,
+    session: &FastActorSessionV1,
+    origin: &PolicyDecisionV5,
+) -> Result<Vec<CorePolicyActionCandidateV1>, FlatActionDecisionSliceErrorV1> {
     use crate::rl::CanonicalEffectRowsErrorV1 as RowsError;
     let state = &session.state;
-    let mut normalized = candidates.clone();
     // Preserve the frozen error distinction as well as ordering.
     // CubeV1 also places a Doomsday pile's public graveyard cards after the
     // decision-local library cards (`rl::cube_v1_decision_local_library`).
@@ -231,7 +248,7 @@ pub(super) fn normalize_candidates(
     // scope, a CubeV1 menu whose issuer the engine's own entry-choice chain
     // proves keeps its live source while another effect is suspended.
     let interposed = (session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1())
-        .then(|| crate::flat_policy_v6::interposed_source_v1(state, origin, candidates))
+        .then(|| crate::flat_policy_v6::interposed_source_v1(state, origin, &normalized))
         .flatten()
         .map(|source| source.0);
     // FlatV9 copy entry (C/R addendum v3 B38): an admitted copy menu keeps
@@ -346,8 +363,7 @@ pub(super) fn normalize_candidates(
     if normalized.is_empty() {
         return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
     }
-    *candidates = normalized;
-    Ok(())
+    Ok(normalized)
 }
 
 pub(super) fn prepare_and_build_v3(
@@ -2898,6 +2914,26 @@ mod tests {
             session.validated_v3_cache(stale).unwrap_err(),
             FlatActionDecisionSliceErrorV1::StaleEnvironmentRevision
         );
+    }
+
+    #[test]
+    fn v3_rejected_empty_menu_preserves_the_raw_exclusion() {
+        let (state, _, _) = goaded_attacker_fixture_state_v3(true);
+        let mut session = FastActorSessionV1::from_v3_fixture_state(state);
+        let mut current = session.current.take().unwrap();
+        let mut raw =
+            core_policy_action_candidates_v5(&current.origin_decision, &session.state).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(current.candidates, raw[1..]);
+        // Removing the only legal answer makes the required-attacker filter
+        // empty the working menu before the final check refuses it.
+        raw.truncate(1);
+        current.candidates = raw.clone();
+        assert_eq!(
+            prepare_and_build_v3(&session, &mut current).unwrap_err(),
+            FlatActionDecisionSliceErrorV1::InvalidDecisionRelation
+        );
+        assert_eq!(current.candidates, raw);
     }
 
     #[test]

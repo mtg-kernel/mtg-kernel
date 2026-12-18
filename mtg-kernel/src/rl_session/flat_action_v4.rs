@@ -861,11 +861,11 @@ fn raw_origin_view_v4(
 /// before any in-place normalization -- `advance_to_decision_or_terminal_profiled`
 /// builds it with that exact same call), validate the raw list against both
 /// `flat_validate_current_binding_header_v1` and `flat_validate_origin_decision_v1`,
-/// then apply the identical `normalize_candidates` transform (reused
-/// unmodified from the V3 module, not reimplemented) and require the result
-/// to equal `current.candidates` byte-for-byte, exactly as V3 already proves
-/// for its own cache. Only the origin/shape proof is redone here: the actual
-/// `(actions, refs, objects)` this function returns are still built from
+/// then pass that private menu to the same `normalize_owned_candidates`
+/// transform used by V3 and require the result to equal `current.candidates`
+/// byte-for-byte, exactly as V3 already proves for its own cache.
+/// Only the origin and shape proof is repeated here. The actual
+/// `(actions, refs, objects)` are still built from
 /// `current.candidates` (the real, live decision) below, via
 /// `flat_visible_action_object_v4`/`frozen_pending_trigger_semantic_v4`, not
 /// from this function's `raw` reconstruction.
@@ -880,7 +880,7 @@ fn validate_origin_decision_against_reordered_candidates_v4(
             eprintln!("V4 original candidate reconstruction: {_error}");
         })
         .map_err(|_| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?;
-    let mut original = raw_origin_view_v4(current, raw);
+    let original = raw_origin_view_v4(current, raw);
     flat_validate_current_binding_header_v1(session, &original).inspect_err(|_error| {
         #[cfg(test)]
         eprintln!("V4 reconstructed binding header: {_error:?}");
@@ -889,20 +889,19 @@ fn validate_origin_decision_against_reordered_candidates_v4(
         #[cfg(test)]
         eprintln!("V4 reconstructed decision relation: {_error:?}");
     })?;
-    super::flat_action_v3::normalize_candidates(
-        &mut original.candidates,
+    let normalized = super::flat_action_v3::normalize_owned_candidates(
+        original.candidates,
         extension,
         session,
         &original.origin_decision,
     )?;
-    if original.candidates != current.candidates {
+    if normalized != current.candidates {
         #[cfg(test)]
         eprintln!(
             "V4 normalized candidate mismatch: reconstructed={}, current={}, first_difference={:?}",
-            original.candidates.len(),
+            normalized.len(),
             current.candidates.len(),
-            original
-                .candidates
+            normalized
                 .iter()
                 .zip(&current.candidates)
                 .position(|(a, b)| a != b)
@@ -1484,23 +1483,24 @@ impl FastActorSessionV1 {
             Ok(x) => x,
             Err(e) => return format!("origin_candidates {e:?}"),
         };
-        let mut original = raw_origin_view_v4(current, raw);
+        let original = raw_origin_view_v4(current, raw);
         if let Err(e) = flat_validate_current_binding_header_v1(self, &original) {
             return format!("binding_header {e:?}");
         }
         if let Err(e) = flat_validate_origin_decision_v1(&original, &self.state) {
             return format!("origin_decision {e:?}");
         }
-        if let Err(e) = super::flat_action_v3::normalize_candidates(
-            &mut original.candidates,
+        let fresh = match super::flat_action_v3::normalize_owned_candidates(
+            original.candidates,
             &extension,
             self,
             &original.origin_decision,
         ) {
-            return format!("normalize {e:?}");
-        }
-        if original.candidates != current.candidates {
-            let (fresh, live) = (&original.candidates, &current.candidates);
+            Ok(rows) => rows,
+            Err(e) => return format!("normalize {e:?}"),
+        };
+        if fresh != current.candidates {
+            let live = &current.candidates;
             let i = fresh
                 .iter()
                 .zip(live)
@@ -4183,13 +4183,63 @@ mod tests {
             let view = raw_origin_view_v4(current, raw);
             assert_eq!(view.candidates.as_ptr(), rows);
             assert_eq!(view, reference);
+
+            let extension = observation_extensions_v4(&session, current.actor).unwrap();
+            let normalized = super::super::flat_action_v3::normalize_owned_candidates(
+                view.candidates,
+                &extension,
+                &session,
+                &view.origin_decision,
+            )
+            .unwrap();
+            assert_eq!(normalized.as_ptr(), rows);
+            assert_eq!(normalized, current.candidates);
         }
     }
 
     #[test]
+    fn v4_rebuilt_library_menus_match_the_canonical_live_order() {
+        use crate::policy_observation_v6::tests::forest_search_state;
+
+        let mut reordered = false;
+        for reverse in [false, true] {
+            let session = FastActorSessionV1::from_v3_fixture_state(forest_search_state(
+                reverse,
+                "Lightning Bolt",
+            ));
+            let current = session.current.as_ref().unwrap();
+            let extension = observation_extensions_v4(&session, current.actor).unwrap();
+            assert!(extension.decision_local_library.is_some());
+            let raw = crate::rl::core_policy_action_candidates_v5(
+                &current.origin_decision,
+                &session.state,
+            )
+            .unwrap();
+            assert_eq!(raw.len(), current.candidates.len());
+            // A frozen source can change the semantic alone. Require a real
+            // change in the order of the executable targets.
+            reordered |= raw
+                .iter()
+                .zip(&current.candidates)
+                .any(|(a, b)| a.policy_action != b.policy_action);
+            validate_origin_decision_against_reordered_candidates_v4(&session, current, &extension)
+                .unwrap();
+        }
+        assert!(reordered);
+    }
+
+    #[test]
     fn v4_rechecks_live_order_and_binding_after_success() {
+        use super::super::flat_action_v3::CLONED_NORMALIZATION_ROWS;
+
+        let initial = CLONED_NORMALIZATION_ROWS.get();
         let (state, _, _) = goaded_attacker_fixture_state_v3(false);
         let mut session = FastActorSessionV1::from_v3_fixture_state(state);
+        let prepared = CLONED_NORMALIZATION_ROWS.get();
+        assert!(
+            prepared > initial,
+            "V3 preparation exercises the defensive copy"
+        );
         let decision = expected(&session);
         assert_eq!(decision.legal_action_count, 2);
         let before = session.current.clone();
@@ -4224,6 +4274,7 @@ mod tests {
         session.current.as_mut().unwrap().bound_policy_step_count ^= 1;
         assert_eq!(encoded_v4(&session), encoded);
         assert_eq!(session.current, before);
+        assert_eq!(CLONED_NORMALIZATION_ROWS.get(), prepared);
     }
 
     #[test]
