@@ -145,10 +145,12 @@ fn tower_without_a_replacement_needs_two_black_slots_only_for_its_creature_cost(
         let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
         let victim = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
         let pay = Action::ActivateManaAbilityWithCostTarget(tower, B, victim);
-        for black in [253, 254, 255] {
+        // With two permanents, 251 is the last automatic fit. A closer
+        // check at 252 and 253 must give the same actions in the same order.
+        for black in [0, 251, 252, 253, 254, 255] {
             state.players[actor.index()].mana_pool[B.pool_index()] = black;
             let taps = land_taps(&mut state, tower);
-            if black == 253 {
+            if black <= 253 {
                 assert_eq!(
                     taps,
                     [Action::ActivateManaAbilityChoice(tower, C), pay.clone()]
@@ -156,7 +158,10 @@ fn tower_without_a_replacement_needs_two_black_slots_only_for_its_creature_cost(
                 let mut paid = reload_mana_game(&state);
                 act(&mut paid, pay.clone());
                 assert_eq!(paid.objects.get(victim).zone, Zone::Graveyard);
-                assert_eq!(paid.players[actor.index()].mana_pool, [0, 0, 255, 0, 0, 0]);
+                assert_eq!(
+                    paid.players[actor.index()].mana_pool,
+                    [0, 0, black + 2, 0, 0, 0]
+                );
             } else {
                 assert_eq!(taps, [Action::ActivateManaAbility(tower)]);
                 reject_tap(&state, pay.clone());

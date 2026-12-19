@@ -102,16 +102,64 @@ struct Sacrifice {
     output: Option<ManaColor>,
 }
 
-fn creature_cost(
+struct CreatureCost {
+    colors: &'static [ManaColor],
+    amount: u8,
+    preview_all: bool,
+}
+
+fn projected_creature_cost(
     state: &GameState,
+    player: PlayerId,
     source: ObjectId,
-) -> Option<&'static card_def::AdditionalManaAbilityDef> {
+) -> Option<CreatureCost> {
     // Only printed additional abilities can have this cost. Leave other
     // sources (including Lumberjack's Forest cost) on the ordinary path.
     let object = state.objects.try_get(source)?;
     let def = card_def::CARD_DEFS.get(usize::from(object.card_def))?;
-    def.additional_mana_abilities.iter().find(|ability| {
+    let ability = def.additional_mana_abilities.iter().find(|ability| {
         ability.ability.cost == ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
+    })?;
+    let ManaAbilityAmountDef::Fixed(amount) = ability.ability.amount else {
+        return None;
+    };
+    // As in Tap::fits, each permanent can add at most one bonus mana.
+    // Avoid a clone per creature when the pool has room and nothing can
+    // replace the printed yield. Even an inactive replacement can return.
+    let permanents = state
+        .players
+        .iter()
+        .map(|p| p.battlefield.len())
+        .sum::<usize>();
+    let preview_all = state.players[player.index()]
+        .mana_pool
+        .iter()
+        .any(|&n| usize::from(n) + usize::from(amount) + permanents > usize::from(u8::MAX))
+        || state
+            .players
+            .iter()
+            .flat_map(|p| &p.battlefield)
+            .any(|&id| {
+                matches!(
+                    card_def::CARD_DEFS[state.objects.get(id).card_def as usize].name,
+                    crate::eternal_premodern_p2a_v1::CONTAMINATION
+                        | crate::eternal_sideboard_s1g_v1::DAMPING_SPHERE
+                )
+            });
+
+    // Leave both the color list and the target list alone on an
+    // ordinary board. No need to allocate a second menu in that case.
+    if !preview_all
+        && state.engine.linked_exile_records.is_empty()
+        && crate::eternal_legacy_e8a_v1::read_state(state)
+            .is_none_or(|e8a| e8a.cloak_exiles.is_empty())
+    {
+        return None;
+    }
+    Some(CreatureCost {
+        colors: ability.colors,
+        amount,
+        preview_all,
     })
 }
 
@@ -146,46 +194,19 @@ fn sacrifices(
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
-    ability: &card_def::AdditionalManaAbilityDef,
+    cost: CreatureCost,
     victims: Vec<ObjectId>,
 ) -> Vec<Sacrifice> {
-    let ManaAbilityAmountDef::Fixed(amount) = ability.ability.amount else {
-        return Vec::new();
-    };
     let tap = Tap {
-        cost: ability.ability.cost,
+        cost: ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1,
         ..PLAIN
     };
-    // As in Tap::fits, each permanent can add at most one bonus mana.
-    // Avoid a clone per creature when the pool has room and nothing can
-    // replace the printed yield. Even an inactive replacement can return.
-    let permanents = state
-        .players
-        .iter()
-        .map(|p| p.battlefield.len())
-        .sum::<usize>();
-    let needs_board = state.players[player.index()]
-        .mana_pool
-        .iter()
-        .any(|&n| usize::from(n) + usize::from(amount) + permanents > usize::from(u8::MAX))
-        || state
-            .players
-            .iter()
-            .flat_map(|p| &p.battlefield)
-            .any(|&id| {
-                matches!(
-                    card_def::CARD_DEFS[state.objects.get(id).card_def as usize].name,
-                    crate::eternal_premodern_p2a_v1::CONTAMINATION
-                        | crate::eternal_sideboard_s1g_v1::DAMPING_SPHERE
-                )
-            });
-
     victims
         .into_iter()
         .filter_map(|victim| {
             let mut selectors = ManaColorSetV1::new();
-            if !needs_board && !can_return_cards(state, victim) {
-                for &color in ability.colors {
+            if !cost.preview_all && !can_return_cards(state, victim) {
+                for &color in cost.colors {
                     selectors.push(color);
                 }
                 return Some(Sacrifice {
@@ -198,10 +219,10 @@ fn sacrifices(
             // A land tapped and sacrificed to itself is still the land that
             // was tapped for mana. Its tap observers no longer see it.
             let output = replacement(if victim == source { state } else { &after }, source)
-                .filter(|effect| effect.applies(amount >= 2))
+                .filter(|effect| effect.applies(cost.amount >= 2))
                 .map(Replacement::output);
-            for &color in ability.colors {
-                let production = output.map_or((color, usize::from(amount)), |c| (c, 1));
+            for &color in cost.colors {
+                let production = output.map_or((color, usize::from(cost.amount)), |c| (c, 1));
                 if tap.fits(&after, player, source, production, true, Some(victim)) {
                     selectors.push(color);
                 }
@@ -229,10 +250,10 @@ pub(super) fn filter_cost_targets(
     if targets.is_empty() {
         return targets;
     }
-    let Some(ability) = creature_cost(state, source) else {
+    let Some(cost) = projected_creature_cost(state, player, source) else {
         return targets;
     };
-    sacrifices(state, player, source, ability, targets)
+    sacrifices(state, player, source, cost, targets)
         .into_iter()
         .filter(|row| row.selectors.contains(color))
         .map(|row| row.victim)
@@ -583,7 +604,7 @@ pub(super) fn menu(
         return None;
     }
     let replacement = replacement(state, source);
-    let sacrifice = creature_cost(state, source)
+    let sacrifice = projected_creature_cost(state, player, source)
         .filter(|_| crate::continuous_characteristics_v1::printed_abilities_active(state, source));
     if replacement.is_none() && sacrifice.is_none() {
         return None;
@@ -594,13 +615,13 @@ pub(super) fn menu(
         alternatives: Vec::new(),
         implicit: None,
         sacrifices: sacrifice
-            .filter(|ability| ability.colors.iter().any(|&color| raw.contains(color)))
-            .map_or_else(Vec::new, |ability| {
+            .filter(|cost| cost.colors.iter().any(|&color| raw.contains(color)))
+            .map_or_else(Vec::new, |cost| {
                 sacrifices(
                     state,
                     player,
                     source,
-                    ability,
+                    cost,
                     sacrificeable_mana_cost_creatures(player, state),
                 )
             }),

@@ -20589,8 +20589,8 @@ pub(crate) fn separate_saga_tap(state: &GameState, player: PlayerId, source: Obj
         && separate_mana_choices_v1(player, source, state).contains(ManaColor::C)
 }
 
-/// Write the ordinary colors without allocating on the flat-action path.
-/// Replaced taps with distinct costs or effects have separate actions.
+/// Write ordinary colors into the caller's buffer. Replacements and
+/// creature costs that can change the output need a separate menu.
 pub(crate) fn available_mana_ability_choices_into(
     player: PlayerId,
     source: ObjectId,

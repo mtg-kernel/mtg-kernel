@@ -137,7 +137,16 @@ fn tower_stops_at_the_real_sacrifice_or_return_before_adding_the_quoted_mana() {
         }
         let _ = advance_until_decision(&mut state);
         assert_eq!(state.objects.get(sphere).zone, Zone::Exile);
-        put(&mut state, actor, "Opalescence", Zone::Battlefield);
+        // Opalescence needs its entry timestamp to animate Lockdown.
+        let opalescence = put(&mut state, actor, "Opalescence", Zone::Hand);
+        state.players[actor.index()].mana_pool = [2, 0, 0, 0, 0, 2];
+        for action in [Action::CastSpell(opalescence), Action::Pass, Action::Pass] {
+            issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        let _ = advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(opalescence).zone, Zone::Battlefield);
+        assert!(object_has_type(&state, lockdown, CardType::Creature));
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
         let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 255;
         let activate = |s: &mut GameState| {
