@@ -877,6 +877,11 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
+      - name: Check bound-copy references in Eternal infoset exports
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures --nocapture infoset_v1::fixtures::l8_bound_copies_
+
       - name: Check live and archived optional-cost offers in infoset exports
         if: matrix.group == 'eternal'
         run: |
