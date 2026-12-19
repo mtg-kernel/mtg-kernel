@@ -465,14 +465,29 @@ pub(crate) fn granted_rain_ability(
 // Leave the ordinary Rain index unchanged unless another ability owns it.
 const RAIN_OVERLAP_INDEX: u8 = 250;
 
+// The land is the source of the granted ability. Sacrificing it produces
+// one black even if it was tapped, and causes no tap-for-mana triggers.
+fn rain_payment(
+    state: &GameState,
+    land: ObjectId,
+) -> Result<Option<crate::mana::PaymentPlan>, &'static str> {
+    let ability = granted_rain_ability(state, land).ok_or("no live Rain of Filth grant")?;
+    if crate::standard_cards_v1::activations_locked(state, land) {
+        return Err("cannot activate the land's abilities");
+    }
+    crate::engine::immediate_mana_payment(
+        state,
+        state.objects.get(land).controller,
+        land,
+        ability.cost,
+        Some(ManaColor::B),
+    )
+}
+
 /// Reserve the retained copy and Equipment slots even when the host is
 /// tapped. Paying a tap cost must not change which action sacrifices it.
 pub(crate) fn rain_ability_index(state: &GameState, land: ObjectId) -> Option<u8> {
-    granted_rain_ability(state, land)?;
-    let controller = state.objects.get(land).controller;
-    if crate::standard_cards_v1::activations_locked(state, land)
-        || state.players[controller.index()].mana_pool[ManaColor::B.pool_index()] == u8::MAX
-    {
+    if rain_payment(state, land).is_err() {
         return None;
     }
     let printed = definition(state, land)?.activated_abilities.len();
@@ -510,6 +525,12 @@ pub(crate) fn try_rain_activation(
     }
     if state.objects.get(land).controller != player {
         return Err("Rain of Filth's ability is not available on that land".to_string());
+    }
+    if let Some(plan) = rain_payment(state, land)? {
+        crate::engine::pay_plan(state, player, &plan);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(true);
+        }
     }
     if event::log_sacrifice_owned(state, land, None).is_err()
         || event::try_propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard))
