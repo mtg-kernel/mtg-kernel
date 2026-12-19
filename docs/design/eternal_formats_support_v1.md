@@ -2054,11 +2054,15 @@ Behavior follows each card's current Oracle text, checked against its XMage sour
   object, and only while the Tinkerer is still on the battlefield.
 - Xantid Swarm has flying. Its attack trigger bans the defending player's spells for the turn
   through Orim's Chant's record (wave E9a).
-- Gloom's "White spells cost {3} more to cast" is Chill's tax with white and {3}. "Activated
-  abilities of white enchantments cost {3} more to activate" joins Anointed Peacekeeper's
-  activation tax, for battlefield enchantments that are white now (Painter's Servant counts).
-  An ability without a mana cost now pays the tax too (Seal of Cleansing's sacrifice); before,
-  the payment checked the tax but did not pay it, for Anointed Peacekeeper's tax as well.
+- Gloom adds {3} to white spells and to activated abilities of white enchantments. The
+  engine checks the source's current colors and types. The tax also applies to abilities
+  with no printed mana cost, including Seal of Cleansing's sacrifice and a mana ability
+  borrowed through Agatha's Soul Cauldron (#1339). Forensic Gadgeteer can reduce the
+  activation cost of an artifact to a minimum of one mana.
+- When Painter's Servant makes Urza's Saga white, Gloom taxes its chapter I tap. The player
+  must activate that tap explicitly and pay from other sources. Automatic payment skips
+  the taxed source. The engine checks room for the resulting mana and tap triggers after
+  payment, including when Contamination replaces the land's output (#1382).
 - Engineered Plague's as-enters choice offers every creature type of the closed subtype pool,
   with case twins once, in a fixed order, so the choice reveals nothing hidden and can name the
   opponent's types. All creatures of the chosen type get -1/-1, beside Shared Triumph's boost
@@ -2087,9 +2091,6 @@ interpreter's view, so the copy is offered and checked against the same targets.
 Known gaps:
 - Haunting Echoes exiles every matching library card; the searching player can't choose to
   find fewer (701.19b). Finding fewer never helps its caster in the snapshot decks.
-- A white enchantment creature pays Gloom's tax when it borrows a mana ability through
-  Agatha's Soul Cauldron. Forensic Gadgeteer reduces that tax if the creature is also an
-  artifact. The ordinary land mana path still misses Gloom on a white Urza's Saga (#1382).
 - Plaguebearer's X stops at 8, Pernicious Deed's bound (the largest mana value in the Premodern
   pool).
 - Xantid Swarm's ban, like Orim's Chant's, is checked where casts are offered from hand and by
@@ -3751,12 +3752,10 @@ tracked in #365.
   cited four green from Fanatic of Rhonas at 252 and two colorless from Sol Ring at 254.
   These are boundary examples for the multi-mana checks, without evidence of a registered
   deck reaching either pool balance.
-- **Restricted mana and activation tax.** The existing Powerstone noncast payment is specific
+- **Restricted mana.** The existing Powerstone noncast payment is specific
   to that restriction. The reviewed missing payments include Eldrazi Temple's activated-ability
   clause, mana-ability costs paid with Gwenna or Secluded Courtyard, Chandra's noncreature-spell
-  mana in the total planner, and Mishra's Workshop for an artifact miracle cost. For Gloom,
-  #1339 covers mana abilities a white enchantment creature borrows through the Cauldron.
-  Painter's Servant making Urza's Saga white still exposes a gap for land taps (#1382).
+  mana in the total planner, and Mishra's Workshop for an artifact miracle cost.
 - **Depletion lands.** `mana_ability_blocked` and `after_tapped_for_mana` now require the
   printed abilities to be active. When they are active, those checks still identify the
   source card instead of the particular mana ability used. They can block or consume depletion

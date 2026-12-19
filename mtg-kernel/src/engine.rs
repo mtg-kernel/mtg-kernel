@@ -20546,9 +20546,11 @@ pub(crate) fn separate_mana_choices_v1(
         }
     }
     for &color in extra.as_slice() {
-        if !result.contains(color)
-            && state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
-        {
+        let fits = state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX;
+        #[cfg(feature = "eternal-fixtures")]
+        let fits =
+            replaced_mana_v1::taxed_tap_fits(state, player, source, color, false).unwrap_or(fits);
+        if !result.contains(color) && fits {
             result.push(color);
         }
     }
@@ -20623,7 +20625,16 @@ fn available_mana_ability_choices_unreplaced_into(
     let Some(def) = crate::full_text_v1::mana_definition(state, source) else {
         return;
     };
-    let plain_tap_fits = |color: ManaColor| {
+    let plain_tap_fits = |color: ManaColor, printed: bool| {
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let _ = printed;
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(fits) = replaced_mana_v1::taxed_tap_fits(state, player, source, color, printed)
+        {
+            // A replacement can change the color that needs room. Keep the
+            // original selector until the replacement menu checks its output.
+            return fits || replaced_mana_v1::menu_checks_tap(state, source, color, 1);
+        }
         if state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX {
             return true;
         }
@@ -20639,7 +20650,7 @@ fn available_mana_ability_choices_unreplaced_into(
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
         if !object.tapped
             && !creature_summoning_sick(state, source, def)
-            && plain_tap_fits(ManaColor::C)
+            && plain_tap_fits(ManaColor::C, false)
         {
             out.push(ManaColor::C);
         }
@@ -20656,7 +20667,7 @@ fn available_mana_ability_choices_unreplaced_into(
     }
     if !(object.tapped || creature_summoning_sick(state, source, def)) {
         for color in crate::standard_legends_v1::katilda_mana_colors(state, source) {
-            if plain_tap_fits(color) {
+            if plain_tap_fits(color, false) {
                 out.push(color);
             }
         }
@@ -20754,7 +20765,7 @@ fn available_mana_ability_choices_unreplaced_into(
             } else {
                 let fits = match def.conditional_tap_yield {
                     Some(value) => tap_output_fits(state, player, source, color, value),
-                    None => plain_tap_fits(color),
+                    None => plain_tap_fits(color, true),
                 };
                 #[cfg(feature = "popular-202612-fixtures")]
                 let fits =
@@ -21097,6 +21108,10 @@ fn activate_granted_tap_v1(
     choice: ManaColor,
     checkpoint: bool,
 ) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    if !replaced_mana_v1::pay_tap_tax(state, player, source, choice, false)? {
+        return Ok(());
+    }
     if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
         || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]))
             .is_err()
@@ -21658,6 +21673,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         } else {
             program
         };
+        #[cfg(feature = "eternal-fixtures")]
+        if !replaced_mana_v1::pay_tap_tax(state, player, source, output, true)? {
+            return Ok(());
+        }
         let ctx = ExecCtx::no_targets(source, player);
         effect::execute(&program, &ctx, state);
     }

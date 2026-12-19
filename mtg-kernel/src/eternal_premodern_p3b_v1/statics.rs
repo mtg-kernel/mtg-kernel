@@ -15,6 +15,14 @@ fn gloom_id() -> Option<u16> {
     *ID.get_or_init(|| crate::card_def::card_id_by_name(GLOOM))
 }
 
+/// One check per source inventory keeps the ordinary payment path from
+/// querying every permanent's current types when no Gloom is active.
+pub(crate) fn gloom_active(state: &GameState) -> bool {
+    active_with_id(state, gloom_id(), GLOOM, None)
+        .next()
+        .is_some()
+}
+
 /// {3} per matching Gloom, using the selected spell's colors for casts
 /// and the enchantment's current colors for activated abilities.
 pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
@@ -40,9 +48,7 @@ pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
             .try_get(source)
             .is_some_and(|live| live.zone == Zone::Battlefield)
         || !crate::engine::object_has_type(state, source, CardType::Enchantment)
-        || active_with_id(state, gloom_id(), GLOOM, None)
-            .next()
-            .is_none()
+        || !gloom_active(state)
     {
         return 0;
     }

@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn gloom_mana_tap_stops_at_its_payer_and_never_pays_for_free_during_resolution() {
+    for actor in [P0, P1] {
+        let mut state = world();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let painter = put(&mut state, actor, "Painter's Servant", Zone::Battlefield);
+        state.objects.get_mut(painter).v4.chosen_color = Some(ManaColor::W);
+        state.objects.get_mut(painter).v4.layer_timestamp = Some(1);
+        put(&mut state, actor.opponent(), "Gloom", Zone::Battlefield);
+        let lair = put(&mut state, actor, "Valgavoth's Lair", Zone::Battlefield);
+        state.objects.get_mut(lair).v4.chosen_color = Some(ManaColor::B);
+        state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+        let before = state.state_hash();
+        assert!(!can_pay_effect_mana(actor, &[], 3, &state));
+        assert!(!pay_effect_mana(actor, &[], 3, &mut state).unwrap());
+        assert_eq!(state.state_hash(), before);
+
+        let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+        let mut effect = state.clone();
+        assert!(can_pay_effect_mana(actor, &[], 3, &effect));
+        assert!(pay_effect_mana(actor, &[], 3, &mut effect).unwrap());
+        assert!(!effect.objects.get(lair).tapped);
+        assert!(effect.objects.get(mountain).tapped);
+        assert_eq!(effect.players[actor.index()].mana_pool, [0; 6]);
+
+        let (fits, crossed) = boundary(
+            &state,
+            lair,
+            |s| step_without_linked_aura_v1(s, Action::ActivateManaAbility(lair)),
+            |e| matches!(e, CommittedEvent::Tap { object } if *object == mountain),
+        );
+        assert!(fits.objects.get(mountain).tapped);
+        assert!(fits.objects.get(lair).tapped);
+        assert_eq!(fits.players[actor.index()].mana_pool, [0, 0, 1, 0, 0, 0]);
+        assert!(crossed.objects.get(mountain).tapped);
+        assert!(!crossed.objects.get(lair).tapped);
+        assert_eq!(
+            crossed.players[actor.index()].mana_pool,
+            state.players[actor.index()].mana_pool
+        );
+        assert_eq!(crossed.engine.mana_ability_activations, 0);
+    }
+}
+
+#[test]
 fn activation_stops_on_the_first_of_two_tap_payments() {
     for (name, index) in [("Aang, Swift Savior", 2), ("Esika's Chariot", 0)] {
         let mut state = world();
