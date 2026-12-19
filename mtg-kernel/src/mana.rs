@@ -1501,9 +1501,6 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                 rank: TapRank::GenericRetry,
             })
         };
-        // Other payments keep their final life check outside the search.
-        let retry_life = (generic != 0 && _redirect_pool.is_some())
-            .then(|| _state.players[_player.index()].life);
         let mut redirected = None;
         let mut different_overflow = false;
         // Preserve the original payer and grant search, including its first
@@ -1545,14 +1542,7 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                             source_for(id).map_or(1, |(_, source)| source.yield_for(color))
                         })
                     };
-                    let affordable =
-                        retry_life.is_none_or(|life| life_payment_affordable(plan.life_paid, life));
                     let Some(mut full) = overflow(&mut plan) else {
-                        // An unaffordable unaliased quote must still let a
-                        // deferred one-mana grant pay the Phyrexian pip.
-                        if !affordable {
-                            break;
-                        }
                         return Some(TapSolution {
                             plan,
                             extra: payment,
@@ -1563,7 +1553,7 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                             },
                         });
                     };
-                    if generic != 0 && affordable && redirected.is_none() {
+                    if generic != 0 && redirected.is_none() {
                         if let Some(mut retry) = redirect(&sources, &plan, &payment) {
                             match overflow(&mut retry.plan) {
                                 None if alternate => return Some(retry),
@@ -2161,6 +2151,7 @@ pub fn solve(
         GenericCost::new(cost.generic_for_x(x_value)),
         &FloatingPool::ordinary(pool),
         sources,
+        i64::MAX,
         PipManaPolicyV72::Ordinary,
     )
 }
@@ -2195,19 +2186,28 @@ fn solve_unaliased(
     payment: TapPayment,
 ) -> Option<TapSolution<()>> {
     let policy = PipManaPolicyV72::for_state(state);
+    let life = state.players[player.index()].life;
+    // As in the combined spell search, reject unaffordable Phyrexian
+    // branches before they can discard a payer or displace a deferred
+    // grant, even with no generic cost. Other payments keep the final
+    // life check alone so both resolution passes retain their choices.
+    let (redirect_pool, life_budget) = match payment {
+        TapPayment::SpellOrActivation => (Some(pool), i64::from(life.max(0))),
+        TapPayment::Other => (None, i64::MAX),
+    };
     let solution = solve_with_tap_bonuses(
         state,
         player,
         sources,
         None,
-        matches!(payment, TapPayment::SpellOrActivation).then_some(pool),
+        redirect_pool,
         generic,
         |candidates, cost| {
-            solve_with_policy(pips, cost, pool, candidates, policy).map(|plan| (plan, ()))
+            solve_with_policy(pips, cost, pool, candidates, life_budget, policy)
+                .map(|plan| (plan, ()))
         },
     )?;
-    life_payment_affordable(solution.plan.life_paid, state.players[player.index()].life)
-        .then_some(solution)
+    life_payment_affordable(solution.plan.life_paid, life).then_some(solution)
 }
 
 /// `solve` with the spending permission `policy` grants the pips.
@@ -2216,6 +2216,7 @@ fn solve_with_policy(
     generic_needed: GenericCost<'_>,
     pool: &FloatingPool,
     sources: &[ManaSource],
+    life_budget: i64,
     policy: PipManaPolicyV72,
 ) -> Option<PaymentPlan> {
     let mut plan = PaymentPlan::default();
@@ -2228,6 +2229,7 @@ fn solve_with_policy(
         &mut used,
         &mut pool_remaining,
         &mut plan,
+        life_budget,
         policy,
     ) {
         return None;
@@ -2249,14 +2251,14 @@ fn solve_with_policy(
     Some(plan)
 }
 
-/// Pays every pip of `pips`, with no life limit and no generic total, under
-/// the spending permission `policy`.
+/// Pay pips within the life budget before the separate generic payment.
 fn solve_pips(
     pips: &[Pip],
     sources: &[ManaSource],
     used: &mut [bool],
     pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
+    life_budget: i64,
     policy: PipManaPolicyV72,
 ) -> bool {
     solve_pips_with_mana_policy_v72(
@@ -2266,7 +2268,7 @@ fn solve_pips(
         used,
         pool_remaining,
         plan,
-        i64::MAX,
+        life_budget,
         None,
         None,
         policy,
@@ -3335,6 +3337,59 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[]).expect("should pay via life");
         assert_eq!(plan.life_paid, 2);
         assert!(plan.taps.is_empty());
+    }
+
+    #[test]
+    fn spell_and_activation_backtrack_hybrid_mana_within_the_phyrexian_life_budget() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::{R, U, W};
+
+        let cost = Cost {
+            pips: &[Pip::Hybrid(U, R), Pip::Phyrexian(U), Pip::Phyrexian(W)],
+            ..Cost::zero()
+        };
+        let pool = [0, 1, 0, 1, 0, 0];
+        let first = PaymentPlan {
+            pool_used: [0, 1, 0, 0, 0, 0],
+            life_paid: 4,
+            ..Default::default()
+        };
+        assert_eq!(solve(&cost, 0, pool, &[]).unwrap(), first);
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let source = put(&mut state, player, "Island", Zone::Battlefield);
+            state.objects.get_mut(source).tapped = true;
+            state.players[player.index()].mana_pool = pool;
+            for life in [1, 2, 3, 4] {
+                state.players[player.index()].life = life;
+                // Only white has to cost life. Revisit the hybrid pip to
+                // keep blue for the second pip when four life is too much.
+                let expected = match life {
+                    1 => None,
+                    2 | 3 => Some(PaymentPlan {
+                        pool_used: pool,
+                        life_paid: 2,
+                        ..Default::default()
+                    }),
+                    _ => Some(first.clone()),
+                };
+                assert_eq!(can_pay_spell(&cost, 0, player, &state, false), expected);
+                assert_eq!(
+                    can_pay_combined_spell(&[&cost], 0, player, &state, false),
+                    expected
+                );
+                assert_eq!(
+                    plan_activation_mana_v1(&cost, 0, player, &state, source, &[source]),
+                    expected
+                );
+                // The noncast planner checks life only after choosing its pips.
+                assert_eq!(
+                    can_pay(&cost, 0, player, &state),
+                    (life == 4).then(|| first.clone())
+                );
+            }
+        }
     }
 
     /// The scenario greedy gets wrong: pip 0 (W) is satisfiable by either

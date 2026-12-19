@@ -52,6 +52,10 @@ fn check_growth(state: &GameState, actor: PlayerId, start: usize, mountain: Obje
 }
 
 fn check_cast(state: &mut GameState, spell: ObjectId, total: u16) {
+    check_cast_receipt(state, spell, total, true);
+}
+
+fn check_cast_receipt(state: &mut GameState, spell: ObjectId, total: u16, colored: bool) {
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     assert_eq!(state.stack.last().unwrap().source, spell);
     let receipt = state
@@ -68,7 +72,7 @@ fn check_cast(state: &mut GameState, spell: ObjectId, total: u16) {
         state.objects.get(spell).zone_change_count
     );
     assert_eq!(receipt.total, total);
-    assert!(receipt.colored);
+    assert_eq!(receipt.colored, colored);
 }
 
 #[test]
@@ -902,18 +906,70 @@ fn chandra_can_spend_green_naturally_after_skipping_academys_red_sprawls() {
     }
 }
 
+fn academy_with_blue_grant(actor: PlayerId) -> (GameState, ObjectId) {
+    let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
+    cast_from_pool(
+        &mut state,
+        actor,
+        "Abundant Growth",
+        &[G],
+        0,
+        &[Target::Object(academy)],
+    );
+    (state, academy)
+}
+
+fn cast_probe(
+    game: &mut GameState,
+    actor: PlayerId,
+    start: usize,
+    probe: ObjectId,
+    academy: ObjectId,
+    life: i32,
+    mana_spent: u16,
+) {
+    cast(game, probe, &[Target::Player(actor.opponent())]);
+    if life == 2 {
+        assert_eq!(
+            next(game),
+            Decision::GameOver {
+                winner: Some(actor.opponent())
+            }
+        );
+    } else {
+        check_cast_receipt(game, probe, mana_spent, mana_spent != 0);
+    }
+    let paid = &game.players[actor.index()];
+    assert!(paid.restricted_mana_pool.0.is_empty());
+    assert_eq!(game.objects.get(academy).tapped, life == 1);
+    let losses = game
+        .engine
+        .event_history
+        .range_v2(start..)
+        .iter()
+        .filter(|event| matches!(event, CommittedEvent::LifeLoss { .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+    if life == 1 {
+        assert_eq!(paid.life, 1);
+        assert!(losses.is_empty());
+    } else {
+        assert_eq!(paid.life, life - 2);
+        assert_eq!(
+            losses,
+            [CommittedEvent::LifeLoss {
+                player: actor,
+                amount: 2
+            }]
+        );
+        assert!(payment_events(game, start).is_empty());
+    }
+}
+
 #[test]
 fn taxed_probe_retries_academys_blue_grant_when_life_cannot_pay_the_pip() {
     for actor in [P0, P1] {
-        let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
-        cast_from_pool(
-            &mut state,
-            actor,
-            "Abundant Growth",
-            &[G],
-            0,
-            &[Target::Object(academy)],
-        );
+        let (mut state, academy) = academy_with_blue_grant(actor);
         enchant_with_growth(&mut state, actor, academy);
         put(
             &mut state,
@@ -967,32 +1023,18 @@ fn taxed_probe_retries_academys_blue_grant_when_life_cannot_pay_the_pip() {
                     mana::can_pay_owned(total.pips, total.generic, actor, game),
                     other
                 );
-                cast(game, probe, &[Target::Player(actor.opponent())]);
-                if life == 2 {
-                    assert_eq!(
-                        next(game),
-                        Decision::GameOver {
-                            winner: Some(actor.opponent())
-                        }
-                    );
-                } else {
-                    check_cast(game, probe, if life == 1 { 2 } else { 1 });
-                }
+                cast_probe(
+                    game,
+                    actor,
+                    start,
+                    probe,
+                    academy,
+                    life,
+                    if life == 1 { 2 } else { 1 },
+                );
                 let paid = &game.players[actor.index()];
-                assert!(paid.restricted_mana_pool.0.is_empty());
-                assert_eq!(game.objects.get(academy).tapped, life == 1);
-                let losses = game
-                    .engine
-                    .event_history
-                    .range_v2(start..)
-                    .iter()
-                    .filter(|event| matches!(event, CommittedEvent::LifeLoss { .. }))
-                    .cloned()
-                    .collect::<Vec<_>>();
                 if life == 1 {
-                    assert_eq!(paid.life, 1);
                     assert_eq!(paid.mana_pool, [0, 2, 1, 0, 255, 0]);
-                    assert!(losses.is_empty());
                     assert_eq!(
                         payment_events(game, start),
                         [
@@ -1006,16 +1048,137 @@ fn taxed_probe_retries_academys_blue_grant_when_life_cannot_pay_the_pip() {
                         ]
                     );
                 } else {
-                    assert_eq!(paid.life, life - 2);
                     assert_eq!(paid.mana_pool, [0, 0, 0, 0, 255, 0]);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn unaffordable_phyrexian_life_cannot_drop_the_mountain_before_academys_grant() {
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Phyrexian(U), mana::Pip::Colored(R)],
+        generic: 1,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        let (mut state, academy) = academy_with_blue_grant(actor);
+        let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, mountain);
+        state.players[actor.index()].mana_pool = [0, 0, 1, 0, 255, 0];
+        for life in [1, 2, 3] {
+            state.players[actor.index()].life = life;
+            from_priority(state.clone(), actor, |game, start| {
+                let expected = if life == 1 {
+                    // The printed tap needs both blue and green room.
+                    // Restore the blue grant while Mountain can still pay red.
+                    mana::PaymentPlan {
+                        taps: vec![(academy, U), (mountain, R)],
+                        granted_taps: vec![academy],
+                        pool_used: [0, 0, 0, 0, 1, 0],
+                        tap_bonus_needs_wide_commit: true,
+                        ..Default::default()
+                    }
+                } else {
+                    // Paying life lets Academy's red grant avoid the green
+                    // trigger entirely. This beats a redirected payment.
+                    mana::PaymentPlan {
+                        taps: vec![(academy, R)],
+                        granted_taps: vec![academy],
+                        pool_used: [0, 0, 1, 0, 0, 0],
+                        life_paid: 2,
+                        ..Default::default()
+                    }
+                };
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 0, actor, game, false).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[&cost], 0, actor, game, false).unwrap(),
+                    expected
+                );
+                let other = (life >= 2).then_some(expected);
+                assert_eq!(mana::can_pay(&cost, 0, actor, game), other);
+                assert_eq!(
+                    mana::can_pay_owned(cost.pips, cost.generic, actor, game),
+                    other
+                );
+                assert_eq!(game.players[actor.index()].life, life);
+                assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 1, 0, 255, 0]);
+                assert!(!game.objects.get(academy).tapped);
+                assert!(!game.objects.get(mountain).tapped);
+                assert!(payment_events(game, start).is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn untaxed_probe_recovers_academys_blue_grant_at_one_life() {
+    for actor in [P0, P1] {
+        let (mut state, academy) = academy_with_blue_grant(actor);
+        put(&mut state, actor.opponent(), "Island", Zone::Hand);
+        let probe = put(&mut state, actor, "Gitaxian Probe", Zone::Hand);
+        let cost = &CARD_DEFS[usize::from(state.objects.get(probe).card_def)].cost;
+        assert_eq!(cost.generic, 0);
+        assert_eq!(cost.pips, &[mana::Pip::Phyrexian(U)]);
+        for life in [1, 2, 3] {
+            state.players[actor.index()].life = life;
+            from_priority(state.clone(), actor, |game, start| {
+                assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+                let expected = if life == 1 {
+                    mana::PaymentPlan {
+                        taps: vec![(academy, U)],
+                        granted_taps: vec![academy],
+                        ..Default::default()
+                    }
+                } else {
+                    mana::PaymentPlan {
+                        life_paid: 2,
+                        ..Default::default()
+                    }
+                };
+                assert_eq!(
+                    mana::can_pay_spell(cost, 0, actor, game, false).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[cost], 0, actor, game, false).unwrap(),
+                    expected
+                );
+                let other = (life >= 2).then_some(expected);
+                assert_eq!(mana::can_pay(cost, 0, actor, game), other);
+                assert_eq!(
+                    mana::can_pay_owned(cost.pips, cost.generic, actor, game),
+                    other
+                );
+                cast_probe(
+                    game,
+                    actor,
+                    start,
+                    probe,
+                    academy,
+                    life,
+                    u16::from(life == 1),
+                );
+                let paid = &game.players[actor.index()];
+                if life == 1 {
+                    assert_eq!(paid.mana_pool, [0, 2, 0, 0, 0, 0]);
                     assert_eq!(
-                        losses,
-                        [CommittedEvent::LifeLoss {
-                            player: actor,
-                            amount: 2
-                        }]
+                        payment_events(game, start),
+                        [
+                            CommittedEvent::Tap { object: academy },
+                            added(actor, U),
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![U, U]
+                            },
+                        ]
                     );
-                    assert!(payment_events(game, start).is_empty());
+                } else {
+                    assert_eq!(paid.mana_pool, [0; 6]);
                 }
             });
         }
