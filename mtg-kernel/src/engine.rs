@@ -22008,7 +22008,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 if let Some(granted) = crate::fishing_pole_v39::granted_ability(state, id) {
                     let index =
                         equipment_activation_start(state, id, def.activated_abilities.len())
-                            + usize::from(equipped_granted_activated_ability(state, id).is_some());
+                            + usize::from(equipment_activation_slot_reserved(state, id));
                     if let Ok(index) = u8::try_from(index) {
                         if nonmana_allowed(state, player, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
@@ -36718,32 +36718,50 @@ fn synthesized_granted_activated_ability(
     }
 }
 
-/// `host`'s attached Equipment that grants it an activated ability
-/// (Viridian Longbow's tap-ping), if any, together with that Equipment's
-/// own `ObjectId` -- needed to freeze `StackStateV4::granted_by` at
-/// activation-push time (`push_paid_activation`). `None` for an unequipped
-/// creature or an attached Equipment without a granted ability. At most one
-/// attached Equipment in this pool ever grants an ability, so the first
-/// match wins. Live-state only: correct for every *pre-stack* use (offering
-/// and paying for the activation still requires the ability to currently
-/// exist) but never consulted once the ability is on the stack -- see
-/// `resolved_stack_activated_ability`'s doc for why resolution instead uses
-/// frozen, last-known-information provenance.
+fn attached_equipment_grants(
+    state: &GameState,
+    host: ObjectId,
+) -> impl Iterator<Item = (ObjectId, card_def::GrantedActivatedAbilityDef)> + '_ {
+    attached_equipment_profiles(state, host)
+        .filter_map(|(id, profile)| profile.granted_activated_ability.map(|grant| (id, grant)))
+}
+
+// An ability removal can hide the shot while the Bow stays attached. Keep
+// its slot so an old action cannot select a different grant or sacrifice.
+pub(crate) fn equipment_activation_slot_reserved(state: &GameState, host: ObjectId) -> bool {
+    attached_equipment_grants(state, host).any(|(id, _)| {
+        !crate::fishing_pole_v39::selected_definition(state.objects.get(id).card_def)
+    })
+}
+
+fn live_equipment_grants(
+    state: &GameState,
+    host: ObjectId,
+) -> impl Iterator<Item = (ObjectId, card_def::GrantedActivatedAbilityDef)> + '_ {
+    attached_equipment_grants(state, host).filter(move |(id, _)| {
+        crate::continuous_characteristics_v1::granted_ability_survives(
+            state,
+            host,
+            state.objects.get(*id).v4.layer_timestamp.unwrap_or(0),
+        )
+    })
+}
+
+/// Two Longbows can straddle an ability removal. Freeze the first surviving
+/// granter when pushing the shot. Resolution uses the frozen source even
+/// after the Equipment moves or leaves. Fishing Pole pays its own costs.
 fn equipped_granted_activated_ability_with_equipment(
     state: &GameState,
     host: ObjectId,
 ) -> Option<(ObjectId, card_def::ActivatedAbilityDef)> {
-    attached_equipment_profiles(state, host).find_map(|(equipment_id, equipment)| {
-        if crate::fishing_pole_v39::selected_definition(state.objects.get(equipment_id).card_def) {
-            return None;
-        }
-        equipment
-            .granted_activated_ability
-            .map(|granted| (equipment_id, synthesized_granted_activated_ability(granted)))
-    })
+    live_equipment_grants(state, host)
+        .find(|(id, _)| {
+            !crate::fishing_pole_v39::selected_definition(state.objects.get(*id).card_def)
+        })
+        .map(|(id, grant)| (id, synthesized_granted_activated_ability(grant)))
 }
 
-pub(crate) fn equipped_granted_activated_ability(
+fn equipped_granted_activated_ability(
     state: &GameState,
     host: ObjectId,
 ) -> Option<card_def::ActivatedAbilityDef> {
@@ -36753,24 +36771,14 @@ pub(crate) fn equipped_granted_activated_ability(
 /// Tsabo's Web checks the grant itself, even if its host or Equipment
 /// is tapped, its target is missing, or its mana cost cannot be paid.
 pub(crate) fn has_nonmana_equipment_or_cauldron_grant(state: &GameState, host: ObjectId) -> bool {
-    use crate::continuous_characteristics_v1::granted_ability_survives;
-
     if !object_has_type(state, host, CardType::Creature) {
         return false;
     }
     // The two Equipment grants are Longbow's damage and Fishing Pole's bait.
-    // A later ability removal can erase them, but a land-type setter cannot.
-    if attached_equipment_profiles(state, host).any(|(id, profile)| {
-        profile.granted_activated_ability.is_some()
-            && granted_ability_survives(
-                state,
-                host,
-                state.objects.get(id).v4.layer_timestamp.unwrap_or(0),
-            )
-    }) {
+    if live_equipment_grants(state, host).next().is_some() {
         return true;
     }
-    crate::standard_cards_v1::cauldron_granted_abilities_with(state, host, granted_ability_survives)
+    crate::standard_cards_v1::cauldron_granted_abilities(state, host)
         .into_iter()
         .any(|(_, donor, local, _)| {
             let def = &card_def::CARD_DEFS[state.objects.get(donor).card_def as usize];
@@ -36803,7 +36811,7 @@ pub(crate) fn cauldron_activation_start(
         return printed + 1;
     }
     first
-        + usize::from(equipped_granted_activated_ability(state, host).is_some())
+        + usize::from(equipment_activation_slot_reserved(state, host))
         + usize::from(crate::fishing_pole_v39::granted_ability(state, host).is_some())
 }
 
@@ -36934,12 +36942,13 @@ pub(crate) fn resolved_activated_ability(
     if crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, ability_index) {
         return crate::eternal_legacy_e8a_v1::statics::granted_rain_ability(state, source);
     }
-    let equipment = equipped_granted_activated_ability(state, source);
     let first = equipment_activation_start(state, source, def.activated_abilities.len());
-    if usize::from(ability_index) == first && equipment.is_some() {
-        return equipment;
+    if usize::from(ability_index) == first {
+        if let Some(ability) = equipped_granted_activated_ability(state, source) {
+            return Some(ability);
+        }
     }
-    let pole_index = first + usize::from(equipment.is_some());
+    let pole_index = first + usize::from(equipment_activation_slot_reserved(state, source));
     if usize::from(ability_index) == pole_index {
         if let Some(ability) = crate::fishing_pole_v39::granted_ability(state, source) {
             return Some(ability);
