@@ -1380,41 +1380,29 @@ fn hash_prepared_slots_memoized_v2(
     budget: usize,
 ) -> Vec<usize> {
     const N: usize = ACTION_HASH_BLOCK_COUNT_V1;
-    // Per message (in output order): its memo hash and either the index of
-    // its copied stored digests, its precomputed empty-state blocks, or the
-    // index of its first job.
-    enum Source {
-        EmptyState,
-        ZeroAction,
-        Stored(usize),
-        Jobs(usize),
-    }
+    // Borrow hits until all output has been assembled. An earlier miss
+    // might otherwise evict a later hit and reuse its memo entry.
+    const ZERO_ACTION: [[u8; 64]; N] = [[0; 64]; N];
     let mut offsets = Vec::with_capacity(slots.len() + 1);
-    let mut messages: Vec<(&'static [u8], &[u8], u64, Source)> = Vec::new();
+    // Each None takes the next group of N jobs, in miss order.
+    let mut sources: Vec<Option<&[[u8; 64]; N]>> = Vec::new();
+    let mut misses = Vec::new();
     let mut state_resumes = Vec::new();
     let mut groups = Vec::new();
     let mut jobs = Vec::new();
-    let mut stored: Vec<[[u8; 64]; N]> = Vec::new();
-    let (mut hits, mut misses) = (0u64, 0u64);
+    let mut hits = 0u64;
     let snapshot_prefix = slots.len() > 1;
     for slot in slots {
-        offsets.push(messages.len() * N);
+        offsets.push(sources.len() * N);
         if slot.state_digest_off {
-            messages.push((STATE_HASH_NAMESPACE_V2, &[], 0, Source::EmptyState));
+            sources.push(Some(empty_state_digest_blocks_v1()));
         } else {
             let state = slot.state_message();
             let hash = digest_memo_hash_v1(STATE_HASH_NAMESPACE_V2, state);
             if let Some(blocks) = memo.get(hash, STATE_HASH_NAMESPACE_V2, state) {
                 hits += 1;
-                stored.push(*blocks);
-                messages.push((
-                    STATE_HASH_NAMESPACE_V2,
-                    state,
-                    hash,
-                    Source::Stored(stored.len() - 1),
-                ));
+                sources.push(Some(blocks));
             } else {
-                misses += 1;
                 let resume = state_prefix_cache_lookup_v1(state, snapshot_prefix);
                 let first = jobs.len();
                 groups.push(first..first + N);
@@ -1426,41 +1414,33 @@ fn hash_prepared_slots_memoized_v2(
                     });
                 }
                 state_resumes.push((state, resume, first));
-                messages.push((STATE_HASH_NAMESPACE_V2, state, hash, Source::Jobs(first)));
+                misses.push((hash, STATE_HASH_NAMESPACE_V2, state));
+                sources.push(None);
             }
         }
         if slot.action_digest_off {
-            for _ in 0..slot.action_ranges.len() {
-                messages.push((ACTION_HASH_NAMESPACE_V1, &[], 0, Source::ZeroAction));
-            }
+            sources.resize(sources.len() + slot.action_ranges.len(), Some(&ZERO_ACTION));
         } else {
             for &(start, end) in slot.action_ranges.iter() {
                 let action = &slot.action_json[start..end];
                 let hash = digest_memo_hash_v1(ACTION_HASH_NAMESPACE_V1, action);
                 if let Some(blocks) = memo.get(hash, ACTION_HASH_NAMESPACE_V1, action) {
                     hits += 1;
-                    stored.push(*blocks);
-                    messages.push((
-                        ACTION_HASH_NAMESPACE_V1,
-                        action,
-                        hash,
-                        Source::Stored(stored.len() - 1),
-                    ));
+                    sources.push(Some(blocks));
                 } else {
-                    misses += 1;
-                    let first = jobs.len();
                     for counter in 0..N as u32 {
                         jobs.push(Sha512JobV1::new(ACTION_HASH_NAMESPACE_V1, counter, action));
                     }
-                    messages.push((ACTION_HASH_NAMESPACE_V1, action, hash, Source::Jobs(first)));
+                    misses.push((hash, ACTION_HASH_NAMESPACE_V1, action));
+                    sources.push(None);
                 }
             }
         }
     }
-    offsets.push(messages.len() * N);
+    offsets.push(sources.len() * N);
     DIGEST_MEMO_COUNTS_V1.with(|counts| {
         let (h, m) = counts.get();
-        counts.set((h + hits, m + misses));
+        counts.set((h + hits, m + misses.len() as u64));
     });
     batch.scratch_blocks.clear();
     batch.scratch_blocks.resize(jobs.len(), [0u8; 64]);
@@ -1483,21 +1463,18 @@ fn hash_prepared_slots_memoized_v2(
         }
     }
     batch.blocks.clear();
-    batch.blocks.reserve(messages.len() * N);
-    let empty_blocks = empty_state_digest_blocks_v1();
-    for (namespace, message, hash, source) in messages {
-        match source {
-            Source::EmptyState => batch.blocks.extend_from_slice(empty_blocks),
-            Source::ZeroAction => batch.blocks.resize(batch.blocks.len() + N, [0u8; 64]),
-            Source::Stored(index) => batch.blocks.extend_from_slice(&stored[index]),
-            Source::Jobs(first) => {
-                let blocks: [[u8; 64]; N] = batch.scratch_blocks[first..first + N]
-                    .try_into()
-                    .expect("six digests per message");
-                batch.blocks.extend_from_slice(&blocks);
-                memo.insert(budget, hash, namespace, message, blocks);
-            }
-        }
+    batch.blocks.reserve(sources.len() * N);
+    let (generated, tail) = batch.scratch_blocks.as_chunks::<N>();
+    debug_assert!(tail.is_empty());
+    debug_assert_eq!(generated.len(), misses.len());
+    let mut pending = generated.iter();
+    for source in sources {
+        let blocks = source.unwrap_or_else(|| pending.next().expect("six digests per miss"));
+        batch.blocks.extend_from_slice(blocks);
+    }
+    // Replay even duplicate misses: intervening insertions can evict them.
+    for ((hash, namespace, message), blocks) in misses.into_iter().zip(generated) {
+        memo.insert(budget, hash, namespace, message, *blocks);
     }
     offsets
 }
