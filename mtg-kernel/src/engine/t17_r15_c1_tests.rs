@@ -1010,6 +1010,62 @@ fn arcane_denial_offer(state: &mut GameState) -> (ObjectId, Target) {
 }
 
 #[test]
+fn arcane_denial_borrowed_row_preserves_all_three_membership_checks_after_pop() {
+    let mut state = world();
+    let (source, target) = arcane_denial_offer(&mut state);
+    step(&mut state, Action::ChooseTarget(target)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P1, .. }
+    ));
+    assert!(state.engine.pending_cast.is_none());
+    let row = state.stack.pop().unwrap();
+    assert_eq!(row.source, source);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        journal(event),
+        Some(JournalV1::DenialV1(denial::JournalV1::Paid { item, .. }))
+            if *item == row.v4.stack_item_id
+    )));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(target, Target::Object(state.stack[0].source));
+
+    // Exercise the published source check after removal, beyond the driver's
+    // preflight. The resolving row is the only evidence of membership.
+    let with_loan =
+        |state: &GameState| validate_spell_stack_source_inner(state, &row, true, Some(&row));
+    with_loan(&state).unwrap();
+    assert_eq!(
+        validate_spell_stack_source_inner(&state, &row, true, None).unwrap_err(),
+        "spell source has no live stack membership"
+    );
+
+    // Give the remaining Bolt exactly one of Denial's three identities.
+    let mut same_id = state.clone();
+    same_id.stack[0].v4.stack_item_id = row.v4.stack_item_id;
+    assert_eq!(
+        with_loan(&same_id).unwrap_err(),
+        "spell source has duplicate stack-incarnation membership"
+    );
+
+    let mut same_source = state.clone();
+    let mut other_incarnation = row.v4.source_contract.unwrap();
+    other_incarnation.zone_change_count += 1;
+    same_source.stack[0].source = source;
+    same_source.stack[0].v4.source_contract = Some(other_incarnation);
+    assert_eq!(
+        with_loan(&same_source).unwrap_err(),
+        "spell source has duplicate physical-source membership"
+    );
+
+    let mut same_contract = state;
+    same_contract.stack[0].v4.source_contract = row.v4.source_contract;
+    assert_eq!(
+        with_loan(&same_contract).unwrap_err(),
+        "spell source contract has duplicate live spell membership"
+    );
+}
+
+#[test]
 fn arcane_denial_paid_receipt_crossing_stops_the_cast_dispatch() {
     let mut state = world();
     let (denial, target) = arcane_denial_offer(&mut state);

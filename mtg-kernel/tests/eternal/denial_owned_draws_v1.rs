@@ -554,7 +554,15 @@ fn paid_denial_does_not_lend_a_detached_row_outside_resolution() {
     ctx.paid_cost_refs.clone_from(&row.v4.paid_cost_refs);
     ctx.optional_additional_cost_paid = row.v4.optional_additional_cost_paid;
     let root = mtg_kernel::eternal_e9b_v1::arcane_denial();
-    assert!(effect::begin_resumable_resolution(&root, &ctx, row, &mut state).is_err());
+    let targets = receipt_count(&state, "Target");
+    let refusal = effect::begin_resumable_resolution(&root, &ctx, row, &mut state).unwrap_err();
+    // The paid program reached its counter, but a detached call cannot
+    // supply the missing Denial to Misdirection's target check.
+    assert_eq!(receipt_count(&state, "Target"), targets + 1);
+    assert_eq!(
+        refusal,
+        "physical stack target lost same-incarnation membership"
+    );
     assert_eq!(zone(&state, first), Zone::Stack);
     assert_eq!(receipt_count(&state, "Scheduled"), 0);
 }
@@ -580,19 +588,19 @@ fn paid_denial_rejects_missing_conflicting_and_inexact_reciprocal_rows() {
     assert_eq!(missing.stack.pop().unwrap().source, source);
     rejected(missing);
 
+    // These corrupt live stacks can fail preflight before Denial is popped.
+    // The library test exercises each membership check after the pop.
     let mut duplicate = state.clone();
     duplicate.stack.insert(2, state.stack[2].clone());
     rejected(duplicate);
 
-    // Each alias independently conflicts with Denial. None is a second
-    // complete match for the object, generation and source contract.
     let mut same_id = state.clone();
     same_id.stack[0].v4.stack_item_id = state.stack[2].v4.stack_item_id;
     rejected(same_id);
 
     let mut same_source = state.clone();
     let mut conflicting = state.stack[2].v4.source_contract.unwrap();
-    conflicting.controller = P1;
+    conflicting.zone_change_count += 1;
     same_source.stack[0].source = source;
     same_source.stack[0].v4.source_contract = Some(conflicting);
     rejected(same_source);
@@ -601,6 +609,7 @@ fn paid_denial_rejects_missing_conflicting_and_inexact_reciprocal_rows() {
     same_contract.stack[0].v4.source_contract = state.stack[2].v4.source_contract;
     rejected(same_contract);
 
+    // A future generation can already fail structural target validation.
     for future in [true, false] {
         let mut mismatch = state.clone();
         let StackTargetContractV4::Object {
