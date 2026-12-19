@@ -520,3 +520,291 @@ fn academy_keeps_the_blue_grant_and_redirects_only_if_the_grant_also_overflows()
         }
     }
 }
+
+#[test]
+fn chandra_spends_an_academy_credit_when_her_tag_already_paid_a_blue_pip() {
+    for actor in [P0, P1] {
+        for count in [1, 2, 3] {
+            let (mut state, academy, _) = academy_with_blue_sprawls(actor, count);
+            float_chandra_blue(&mut state, actor);
+            let chandra = put(
+                &mut state,
+                actor,
+                "Chandra, Chill of Compliance",
+                Zone::Hand,
+            );
+            let cost = &CARD_DEFS[usize::from(state.objects.get(chandra).card_def)].cost;
+            state.players[actor.index()].mana_pool = [0, 0, 1, 0, 0, 0];
+            from_priority(state, actor, |game, start| {
+                let quote = mana::can_pay_combined_spell(&[cost], 0, actor, game, false);
+                if count == 3 {
+                    assert!(quote.is_none());
+                    assert!(!castable(game, chandra));
+                    reject_tap(game, Action::CastSpell(chandra));
+                    return;
+                }
+                // With no ordinary blue to exchange for the tag, the second
+                // Sprawl needs a real debit from the 254 Academy credits.
+                let credit = u8::from(count == 2);
+                let plan = quote.unwrap();
+                assert_eq!(plan.taps, [(academy, U)]);
+                assert!(plan.granted_taps.is_empty());
+                assert!(plan.extra_spent.is_empty());
+                assert_eq!(plan.restricted_pool_used, [0]);
+                assert_eq!(plan.surplus, [0, 254, 0, 0, 0, 0]);
+                assert_eq!(plan.pool_used, [0, credit, 1 - credit, 0, 0, 0]);
+                assert!(plan.tap_bonus_needs_wide_commit);
+                cast(game, chandra, &[]);
+                check_cast(game, chandra, 3);
+                assert!(game.objects.get(academy).tapped);
+                assert_eq!(
+                    payment_events(game, start),
+                    [
+                        CommittedEvent::Tap { object: academy },
+                        added(actor, U),
+                        CommittedEvent::ManaAdded {
+                            player: actor,
+                            colors: vec![U; count]
+                        },
+                        CommittedEvent::ManaAdded {
+                            player: actor,
+                            colors: vec![U; 254]
+                        },
+                    ]
+                );
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0, 255, credit, 0, 0, 0]);
+                assert!(paid.restricted_mana_pool.0.is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn redirecting_green_keeps_the_blue_credit_already_charged_to_academy() {
+    for actor in [P0, P1] {
+        let (mut state, academy, _) = academy_with_blue_sprawls(actor, 2);
+        enchant_with_growth(&mut state, actor, academy);
+        float_chandra_blue(&mut state, actor);
+        let spell = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+        state.players[actor.index()].mana_pool = [0, 255, 255, 0, 255, 0];
+        let replicate = mtg_kernel::eternal_cards_v1::replicate_cost("Stream of Thought").unwrap();
+        let mut costs = vec![&CARD_DEFS[usize::from(state.objects.get(spell).card_def)].cost];
+        costs.extend(std::iter::repeat_n(&replicate, 128));
+        from_priority(state, actor, |game, start| {
+            // The 257 blue pips exhaust the tag and ordinary blue, then
+            // tap Academy. Of 256 generic, one must use an Academy credit
+            // for the two Sprawls and another must free a green slot.
+            let plan = mana::can_pay_combined_spell(&costs, 0, actor, game, false).unwrap();
+            assert_eq!(plan.taps, [(academy, U)]);
+            assert_eq!(plan.extra_spent, [(academy, 1)]);
+            assert_eq!(plan.restricted_pool_used, [0]);
+            assert_eq!(plan.surplus, [0, 253, 0, 0, 0, 0]);
+            assert_eq!(plan.pool_used, [0, 255, 254, 0, 1, 0]);
+            cast(game, spell, &[Target::Player(actor.opponent())]);
+            assert!(matches!(
+                next(game),
+                Decision::ChooseEffectOption {
+                    option_count: 256,
+                    ..
+                }
+            ));
+            act(game, Action::ChooseEffectOption(128));
+            check_cast(game, spell, 513);
+            let blue_pair = CommittedEvent::ManaAdded {
+                player: actor,
+                colors: vec![U, U],
+            };
+            assert_eq!(
+                payment_events(game, start),
+                [
+                    CommittedEvent::Tap { object: academy },
+                    blue_pair.clone(),
+                    added(actor, G),
+                    blue_pair,
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![U; 253]
+                    },
+                ]
+            );
+            let paid = &game.players[actor.index()];
+            assert_eq!(paid.mana_pool, [0, 255, 1, 0, 255, 0]);
+            assert!(paid.restricted_mana_pool.0.is_empty());
+        });
+    }
+}
+
+#[test]
+fn chandra_keeps_a_payable_growth_island_when_the_other_island_still_overflows() {
+    for actor in [P0, P1] {
+        for two_red in [true, false] {
+            let mut state = game(actor);
+            let first = put(&mut state, actor, "Island", Zone::Battlefield);
+            enchant_with_growth(&mut state, actor, first);
+            let second = put(&mut state, actor, "Island", Zone::Battlefield);
+            let (growth, skipped) = if two_red {
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
+                for _ in 0..2 {
+                    enchant_with_sprawl(&mut state, actor, second, R);
+                }
+                (first, second)
+            } else {
+                // Both can be saved separately. Keep the first successful
+                // redirect from the original search, which drops Island one.
+                enchant_with_growth(&mut state, actor, second);
+                (second, first)
+            };
+            let chandra = put(
+                &mut state,
+                actor,
+                "Chandra, Chill of Compliance",
+                Zone::Hand,
+            );
+            let cost = &CARD_DEFS[usize::from(state.objects.get(chandra).card_def)].cost;
+            let full = [0, 0, 1, 255, 255, 0];
+            state.players[actor.index()].mana_pool = full;
+            from_priority(state.clone(), actor, |game, _| {
+                assert!(!castable(game, chandra));
+                reject_tap(game, Action::CastSpell(chandra));
+            });
+            let plain = put(&mut state, actor, "Island", Zone::Battlefield);
+            from_priority(state, actor, |game, start| {
+                let plan = mana::can_pay_spell(cost, 0, actor, game, false).unwrap();
+                assert_eq!(plan.taps, [(growth, U), (plain, U)]);
+                assert_eq!(plan.pool_used, [0, 0, 0, 0, 1, 0]);
+                assert!(plan.granted_taps.is_empty());
+                assert!(plan.tap_bonus_needs_wide_commit);
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[cost], 0, actor, game, false),
+                    Some(plan)
+                );
+                cast(game, chandra, &[]);
+                check_cast(game, chandra, 3);
+                assert!(game.objects.get(growth).tapped);
+                assert!(!game.objects.get(skipped).tapped);
+                assert!(game.objects.get(plain).tapped);
+                assert_eq!(
+                    payment_events(game, start),
+                    [
+                        CommittedEvent::Tap { object: growth },
+                        added(actor, U),
+                        added(actor, G),
+                        CommittedEvent::Tap { object: plain },
+                        added(actor, U),
+                    ]
+                );
+                assert_eq!(game.players[actor.index()].mana_pool, full);
+            });
+        }
+    }
+}
+
+#[test]
+fn phyrexian_spell_quotes_agree_on_whether_life_can_replace_a_growth_tap() {
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Phyrexian(R)],
+        generic: 1,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        let (mut state, mountain) = growth_mountain(actor);
+        state.players[actor.index()].mana_pool = [0, 0, 1, 0, 255, 0];
+        for life in [1, 2, 3] {
+            state.players[actor.index()].life = life;
+            from_priority(state.clone(), actor, |game, start| {
+                let expected = if life == 1 {
+                    mana::PaymentPlan {
+                        taps: vec![(mountain, R)],
+                        pool_used: [0, 0, 0, 0, 1, 0],
+                        tap_bonus_needs_wide_commit: true,
+                        ..Default::default()
+                    }
+                } else {
+                    mana::PaymentPlan {
+                        pool_used: [0, 0, 1, 0, 0, 0],
+                        life_paid: 2,
+                        ..Default::default()
+                    }
+                };
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 0, actor, game, false).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[&cost], 0, actor, game, false).unwrap(),
+                    expected
+                );
+                // Neither noncast planner can redirect the generic payment.
+                let other = (life >= 2).then_some(expected);
+                assert_eq!(mana::can_pay(&cost, 0, actor, game), other);
+                assert_eq!(
+                    mana::can_pay_owned(cost.pips, cost.generic, actor, game),
+                    other
+                );
+                assert!(payment_events(game, start).is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn polukranos_uses_growth_only_when_the_phyrexian_life_payment_is_unaffordable() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let plains = put(&mut state, actor, "Plains", Zone::Battlefield);
+        enchant_with_growth(&mut state, actor, plains);
+        let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+        state.players[actor.index()].mana_pool = [0, 0, 6, 0, 255, 0];
+        for life in [1, 3] {
+            state.players[actor.index()].life = life;
+            from_priority(state.clone(), actor, |game, start| {
+                assert!(first_ability_offered(game, hydra));
+                act(game, Action::ActivateAbility(hydra, 0));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                assert_eq!(game.stack.last().unwrap().source, hydra);
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.life, 1);
+                assert_eq!(paid.mana_pool, [0, 0, u8::from(life == 1), 0, 255, 0]);
+                assert_eq!(game.objects.get(plains).tapped, life == 1);
+                let losses = game
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .filter(|event| matches!(event, CommittedEvent::LifeLoss { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if life == 1 {
+                    assert!(losses.is_empty());
+                    assert_eq!(
+                        payment_events(game, start),
+                        [
+                            CommittedEvent::Tap { object: plains },
+                            added(actor, ManaColor::W),
+                            added(actor, G),
+                        ]
+                    );
+                } else {
+                    assert_eq!(
+                        losses,
+                        [CommittedEvent::LifeLoss {
+                            player: actor,
+                            amount: 2
+                        }]
+                    );
+                    assert!(payment_events(game, start).is_empty());
+                }
+                settled(game);
+                let transformed = game.objects.get(hydra);
+                assert_eq!(transformed.v4.face_index, 1);
+                assert_eq!(transformed.name, "Polukranos, Engine of Ruin");
+            });
+        }
+    }
+}

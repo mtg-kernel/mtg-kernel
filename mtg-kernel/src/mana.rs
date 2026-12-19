@@ -457,41 +457,57 @@ impl FloatingPool {
         }
     }
 
-    /// The solver's remaining balance includes eligible tagged mana, which
-    /// occupies no ordinary slots. Leave space for every bonus on these taps.
-    /// The normal spending split and same-color swaps still decide which
-    /// specific units pay and verify the actual ordinary debit.
+    /// Reserve room in tap order. If generic mana runs out, the first
+    /// still-overflowing tap identifies a different payer to try skipping.
     #[cfg(feature = "eternal-fixtures")]
     fn limits_after_bonuses(
         &self,
         state: &GameState,
         player: PlayerId,
         plan: &PaymentPlan,
-    ) -> Option<[u32; 6]> {
-        let mut room = [u8::MAX; 6];
-        for &(id, _) in &plan.taps {
+    ) -> Option<Vec<(usize, u32)>> {
+        let initial = state.players[player.index()].mana_pool;
+        let mut eligible = [0u32; 6];
+        for &(_, color) in &self.eligible {
+            let count = &mut eligible[color.pool_index()];
+            *count = count.saturating_add(1);
+        }
+        // Restore credits billed directly to taps by record_spending.
+        // If a generic tap was needed, all floating mana is spent anyway.
+        let mut surplus = plan.surplus;
+        for &(id, color) in &plan.taps {
+            let amount = &mut surplus[color.pool_index()];
+            *amount = amount.saturating_add(plan.tap_amount(id) - 1);
+        }
+        let mut room = [u32::from(u8::MAX); 6];
+        let mut limits = Vec::new();
+        'taps: for &(id, _) in &plan.taps {
             let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(
                 state,
                 id,
                 !plan.granted_taps.contains(&id),
             );
-            for (left, added) in room.iter_mut().zip(bonus) {
-                *left = left.checked_sub(u8::try_from(added).ok()?)?;
+            for (i, added) in bonus.into_iter().enumerate() {
+                if added == 0 {
+                    continue;
+                }
+                let Some(left) = room[i].checked_sub(u32::try_from(added).ok()?) else {
+                    // No debit can fit this tap. Keep the earlier reservations.
+                    break 'taps;
+                };
+                room[i] = left;
+                let projected = self.available[i].checked_sub(u32::from(initial[i]))?;
+                let mut limit = projected.saturating_add(left);
+                // Same-color swaps stop at the initial ordinary balance.
+                // To spend a tap credit too, record_spending must first
+                // exhaust every eligible tag, even on a capped projection.
+                if u32::from(surplus[i]) > left {
+                    limit = limit.saturating_sub(eligible[i]);
+                }
+                limits.push((i, limit));
             }
         }
-        if room == [u8::MAX; 6] {
-            return None;
-        }
-        let initial = state.players[player.index()].mana_pool;
-        let mut limits = [u32::MAX; 6];
-        for (i, limit) in limits.iter_mut().enumerate() {
-            if room[i] != u8::MAX {
-                *limit = self.available[i]
-                    .checked_sub(u32::from(initial[i]))?
-                    .saturating_add(u32::from(room[i]));
-            }
-        }
-        Some(limits)
+        (!limits.is_empty()).then_some(limits)
     }
 
     /// Each tap's direct contribution is already spent. Only its surplus was
@@ -1465,94 +1481,117 @@ fn solve_with_tap_bonuses<T: PartialEq>(
     }
     #[cfg(feature = "eternal-fixtures")]
     {
-        let mut sources = std::borrow::Cow::Borrowed(sources);
-        let mut deferred_grants = Vec::<(usize, ManaSource)>::new();
-        let mut rank = TapRank::Normal;
+        // Rebuild the receipts from the running balance. The only choice
+        // this retry can change is which floating mana pays generic.
+        let redirect = |sources: &[ManaSource], plan: &PaymentPlan, payment: &T| {
+            let limits = _redirect_pool?.limits_after_bonuses(_state, _player, plan)?;
+            let cost = GenericCost {
+                amount: generic,
+                limits: Some(&limits),
+            };
+            let (mut retry, extra) = solve(sources, cost)?;
+            if retry.taps != plan.taps || retry.life_paid != plan.life_paid || &extra != payment {
+                return None;
+            }
+            retry.granted_taps.clone_from(&plan.granted_taps);
+            Some(TapSolution {
+                plan: retry,
+                extra,
+                rank: TapRank::RedirectedGeneric,
+            })
+        };
+        let life = _state.players[_player.index()].life;
         let mut redirected = None;
-        loop {
-            let Some((mut plan, payment)) = solve(&sources, cost) else {
-                // Preserve every payment found by skipping an overflowing
-                // land. Only if that fails, try its one-mana grants in the
-                // same slots so Convoke and Improvise aliases stay valid.
-                if deferred_grants.is_empty() {
-                    return redirected;
-                }
-                for (index, grant) in deferred_grants.drain(..) {
-                    sources.to_mut()[index] = grant;
-                }
-                rank = TapRank::RecoveredGrant;
-                continue;
-            };
-            // The solver has restored physical ids and removed Convoke taps.
-            let mut max_yield = 1;
-            for (i, source) in sources.iter().enumerate() {
-                max_yield = max_yield.max(source.yield_per_tap);
-                if source.granted_colors == 0 {
-                    continue;
-                }
-                let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
-                if plan.taps.iter().any(|&(tapped, color)| {
-                    tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
-                }) {
-                    plan.granted_taps.push(id);
-                }
+        let mut different_overflow = false;
+        // Preserve the original payer and grant search, including its first
+        // successful redirect. Only if all fail, replay once skipping the
+        // payer that still overflowed after reserving the generic debits.
+        for alternate in [false, true] {
+            if alternate && (redirected.is_some() || !different_overflow) {
+                break;
             }
-            let source_for = |id| {
-                sources.iter().enumerate().find(|(i, source)| {
-                    !source.choices.is_empty()
-                        && _choices.map_or(source.id == id, |aliases| {
-                            !aliases.convoke[*i] && aliases.aliases[*i] == id
-                        })
-                })
-            };
-            let overflow = |plan: &mut PaymentPlan| {
-                overflowing_tap(_state, _player, plan, max_yield, |id, color| {
-                    source_for(id).map_or(1, |(_, source)| source.yield_for(color))
-                })
-            };
-            let Some(full) = overflow(&mut plan) else {
-                return Some(TapSolution {
-                    plan,
-                    extra: payment,
-                    rank,
-                });
-            };
-            // Replay only this failed quote. Rebuild the receipts from the
-            // running balance, including any spent multi-mana credits. Keep
-            // looking for an existing payment with another payer or grant.
-            if generic != 0 && redirected.is_none() {
-                redirected = _redirect_pool.and_then(|pool| {
-                    let limits = pool.limits_after_bonuses(_state, _player, &plan)?;
-                    let cost = GenericCost {
-                        amount: generic,
-                        limits: Some(&limits),
-                    };
-                    let (mut retry, extra) = solve(&sources, cost)?;
-                    if retry.taps != plan.taps
-                        || retry.life_paid != plan.life_paid
-                        || extra != payment
-                    {
-                        return None;
+            let mut sources = std::borrow::Cow::Borrowed(sources);
+            let mut deferred_grants = Vec::<(usize, ManaSource)>::new();
+            let mut rank = TapRank::Normal;
+            loop {
+                let Some((mut plan, payment)) = solve(&sources, cost) else {
+                    // Preserve every payment found by skipping an overflowing
+                    // land. Only if that fails, try its one-mana grants in the
+                    // same slots so Convoke and Improvise aliases stay valid.
+                    if deferred_grants.is_empty() {
+                        break;
                     }
-                    retry.granted_taps.clone_from(&plan.granted_taps);
-                    overflow(&mut retry).is_none().then_some(TapSolution {
-                        plan: retry,
-                        extra,
-                        rank: TapRank::RedirectedGeneric,
-                    })
-                });
-            }
-            // Each mana source can be removed at most twice. A grant-only
-            // retry has yield one and cannot be deferred again.
-            let (index, _) = source_for(full)?;
-            let source = &mut sources.to_mut()[index];
-            if !plan.granted_taps.contains(&full) {
-                if let Some(grant) = source.grants_after_overflow(_state, full) {
-                    deferred_grants.push((index, grant));
+                    for (index, grant) in deferred_grants.drain(..) {
+                        sources.to_mut()[index] = grant;
+                    }
+                    rank = TapRank::RecoveredGrant;
+                    continue;
+                };
+                // The solver has restored physical ids and removed Convoke taps.
+                let mut max_yield = 1;
+                for (i, source) in sources.iter().enumerate() {
+                    max_yield = max_yield.max(source.yield_per_tap);
+                    if source.granted_colors == 0 {
+                        continue;
+                    }
+                    let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
+                    if plan.taps.iter().any(|&(tapped, color)| {
+                        tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
+                    }) {
+                        plan.granted_taps.push(id);
+                    }
                 }
+                let source_for = |id| {
+                    sources.iter().enumerate().find(|(i, source)| {
+                        !source.choices.is_empty()
+                            && _choices.map_or(source.id == id, |aliases| {
+                                !aliases.convoke[*i] && aliases.aliases[*i] == id
+                            })
+                    })
+                };
+                let overflow = |plan: &mut PaymentPlan| {
+                    overflowing_tap(_state, _player, plan, max_yield, |id, color| {
+                        source_for(id).map_or(1, |(_, source)| source.yield_for(color))
+                    })
+                };
+                // An unaliased quote can still be rejected for life after the
+                // search. It must not displace an affordable mana-only retry.
+                let affordable =
+                    _redirect_pool.is_none() || life_payment_affordable(plan.life_paid, life);
+                let Some(mut full) = overflow(&mut plan) else {
+                    // The alternate pass can only rescue a generic redirect.
+                    if !affordable || alternate {
+                        break;
+                    }
+                    return Some(TapSolution {
+                        plan,
+                        extra: payment,
+                        rank,
+                    });
+                };
+                if generic != 0 && affordable && redirected.is_none() {
+                    if let Some(mut retry) = redirect(&sources, &plan, &payment) {
+                        match overflow(&mut retry.plan) {
+                            None if alternate => return Some(retry),
+                            None => redirected = Some(retry),
+                            Some(other) if alternate => full = other,
+                            Some(other) => different_overflow |= other != full,
+                        }
+                    }
+                }
+                // At most two removals per source per pass. A grant-only
+                // retry has yield one and cannot be deferred again.
+                let (index, _) = source_for(full)?;
+                let source = &mut sources.to_mut()[index];
+                if !plan.granted_taps.contains(&full) {
+                    if let Some(grant) = source.grants_after_overflow(_state, full) {
+                        deferred_grants.push((index, grant));
+                    }
+                }
+                source.choices.clear();
             }
-            source.choices.clear();
         }
+        redirected
     }
 }
 
@@ -2559,7 +2598,7 @@ fn finish_spell_generic_payment_v1(
 #[derive(Clone, Copy)]
 struct GenericCost<'a> {
     amount: u32,
-    limits: Option<&'a [u32; 6]>,
+    limits: Option<&'a [(usize, u32)]>,
 }
 
 impl GenericCost<'_> {
@@ -2595,7 +2634,8 @@ fn pay_generic_with_source_choices_v1(
         // the necessary floating debits, then keep the usual order. Even
         // when the limits cannot all be met, spend the same total here so
         // the retry cannot change pip backtracking or add another tap.
-        for (amount, &limit) in pool_remaining.iter_mut().zip(limits) {
+        for &(index, limit) in limits {
+            let amount = &mut pool_remaining[index];
             let spent = needed.min(amount.saturating_sub(limit));
             *amount -= spent;
             needed -= spent;
