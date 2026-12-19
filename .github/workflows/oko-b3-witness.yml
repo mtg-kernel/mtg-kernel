@@ -1,0 +1,214 @@
+name: Compare Oko B3 visits
+
+'on':
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  b3:
+    name: Compare all Oko B3 decisions on both revisions
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'jackmaiorino' &&
+      github.head_ref == 'codex/1120-1124-b3-witness-20261219'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      BASE: 9f1eb84828c293b73f03d4192ebb3c68ac0eedbe
+      CLEAN: 346b479956de7c376543baf0db9370373031d881
+      MATRIX: data/flat_policy_v9/b3_base_matrix_v1.json
+      MATRIX_SHA: 99c299fd4635b9576535d23a286d5f925d0ecb3bf50a535e8da3145d1a6ab9db
+      TEST_FILE: mtg-kernel/src/flat_v9_action_coverage_tests.rs
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Check the witness, clean code and unchanged matrix inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CLEAN"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git diff --name-only "$CLEAN" HEAD)" = '.github/workflows/oko-b3-witness.yml'
+          test "$(git diff --name-only "$BASE" "$CLEAN")" = "$(cat <<'PATHS'
+          mtg-kernel/src/continuous_characteristics_v1.rs
+          mtg-kernel/src/engine.rs
+          mtg-kernel/src/engine_identity_v1.rs
+          mtg-kernel/src/eternal_cube_c9b_v1.rs
+          mtg-kernel/src/eternal_premodern_p3f_v1.rs
+          mtg-kernel/src/eternal_sideboard_s1e_v1.rs
+          mtg-kernel/tests/eternal/eternal_sideboard_s1e_v1.rs
+          PATHS
+          )"
+          git diff --check "$BASE" HEAD
+          git diff --stat "$BASE" "$CLEAN"
+          echo "Witness $(git rev-parse HEAD), clean head $CLEAN, base $BASE"
+          test -z "${MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR+x}"
+          git switch --detach "$BASE"
+
+      - name: Match hosted Eternal build settings
+        run: |
+          set -euo pipefail
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+          rustc --version
+
+      - name: Run the complete strict suite and record each checked visit
+        run: |
+          set -euo pipefail
+          export RECEIPTS="$RUNNER_TEMP/b3"
+          mkdir "$RECEIPTS"
+          for revision in "$BASE" "$CLEAN"; do
+            git switch --detach "$revision"
+            test "$(git rev-parse HEAD)" = "$revision"
+            git diff --exit-code HEAD
+            echo "Checking $revision"
+            echo "$MATRIX_SHA  $MATRIX" | sha256sum --check
+            grep '^pub const ENGINE_RULES_VERSION_V1:' mtg-kernel/src/engine_identity_v1.rs
+            export B3_ROWS="$RECEIPTS/$revision.jsonl"
+            export MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT="$RUNNER_TEMP/$revision-coverage.json"
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          path = Path(os.environ["TEST_FILE"])
+          text = path.read_text()
+          # Append to the normal assertion, after the checks including refusal order.
+          # The corpus-recording mode would skip those checks and is forbidden here.
+          anchor = '\n    }\n}\n\n/// The predecessor outcome of the live decision:'
+          assert text.count(anchor) == 1
+          assert text.index('fn assert_base_matrix_v1(') < text.index("let mut base_refusals") < text.index(anchor)
+          record = '''
+                  {
+                      use std::io::Write;
+                      let mut out = std::fs::OpenOptions::new().create(true).append(true)
+                          .open(std::env::var_os("B3_ROWS").unwrap()).unwrap();
+                      let visits = run.visits.iter().enumerate().map(|(index, v)| {
+                          serde_json::json!({
+                              "index": index, "step": v.step, "seat": v.seat,
+                              "physical_decision_id": v.physical_decision_id,
+                              "substep_index": v.substep_index, "substep_count": v.substep_count,
+                              "substeps": v.substeps, "answer": v.answer, "menu_sha256": v.menu_sha256,
+                              "outcomes": v.live.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>(),
+                              "v9_digest": v.digest,
+                          })
+                      }).collect::<Vec<_>>();
+                      let row = serde_json::json!({"label": run.label, "session": run.session_kind, "visits": visits});
+                      writeln!(out, "{row}").unwrap();
+                  }'''
+          path.write_text(text.replace(anchor, record + anchor))
+          PY
+            test "$(git diff --name-only)" = "$TEST_FILE"
+            git diff --check
+            sha256sum "$TEST_FILE" | tee "$RUNNER_TEMP/$revision-probe.sha"
+            cargo test --release --locked -p mtg-kernel --lib --features eternal-fixtures \
+              'flat_policy_v6::tests::action_coverage::' -- --test-threads=1 | tee "$RECEIPTS/$revision.log"
+            grep -F 'test result: ok. 105 passed; 0 failed; 0 ignored; 0 measured;' "$RECEIPTS/$revision.log"
+            python3 - "$RECEIPTS/$revision.log" <<'PY'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          # Pin all 73 outer and 32 nested cr tests by sorted, newline-terminated name.
+          log = Path(sys.argv[1]).read_text()
+          assert re.findall(r"^running (\d+) tests$", log, re.M) == ["105"]
+          names = sorted(re.findall(r"^test (\S+) \.\.\. ok$", log, re.M))
+          assert len(names) == len(set(names)) == 105, (len(names), len(set(names)))
+          digest = hashlib.sha256(("\n".join(names) + "\n").encode()).hexdigest()
+          assert digest == "a1ffa23dadca1ffd2b992a5a1eaebd27e1c5b8dad8b148cd0dc6fef25e9d39e1", digest
+          print(f"All 105 expected test names passed once, sha256 {digest}")
+          PY
+            grep -F 'action_coverage::flat_v9_b3_holds_the_live_second_substep ... ok' "$RECEIPTS/$revision.log"
+            test -s "$B3_ROWS"
+            test -s "$MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT"
+            git restore --worktree -- "$TEST_FILE"
+            git diff --exit-code HEAD
+          done
+          cmp "$RUNNER_TEMP/$BASE-probe.sha" "$RUNNER_TEMP/$CLEAN-probe.sha"
+          python3 - <<'PY' | tee "$RECEIPTS/comparison.txt"
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          root = Path(os.environ["RECEIPTS"])
+          matrix = Path(os.environ["MATRIX"]).read_bytes()
+          assert sha(matrix) == os.environ["MATRIX_SHA"]
+          expected = json.loads(matrix)["runs"]
+          assert len(expected) == 234 and sum(map(len, expected.values())) == 2272
+
+          def read(rev):
+              found = {}
+              for line in (root / (rev + ".jsonl")).read_text().splitlines():
+                  run = json.loads(line)
+                  key = run["label"]
+                  # Several tests exercise the same label. Every occurrence must agree.
+                  assert found.setdefault(key, run) == run, (rev, key, "conflicting duplicate")
+              assert found.keys() == expected.keys(), (rev, found.keys() ^ expected.keys())
+              original = refused = current = 0
+              for label, rows in expected.items():
+                  visits = found[label]["visits"]
+                  assert len(visits) == len(rows), (rev, label, "visit count")
+                  for index, (visit, pinned) in enumerate(zip(visits, rows, strict=True)):
+                      loc = (rev, label, index, pinned["step"])
+                      assert (visit["index"], visit["step"]) == (index, pinned["step"]), loc
+                      assert len(visit["outcomes"]) == len(pinned["outcomes"]) == 5, loc
+                      assert visit["outcomes"][1:] == pinned["outcomes"][1:], (loc, "predecessor drift")
+                      assert re.fullmatch("[a-f0-9]{64}", visit["menu_sha256"]), loc
+                      if pinned["outcomes"][0] == "Encodes":
+                          original += 1
+                          assert visit["outcomes"][0] == "Encodes" and visit["v9_digest"] == pinned["v9_digest"], (loc, "pinned V9")
+                      else:
+                          refused += 1
+                          assert pinned.get("v9_digest") is None, loc
+                      if visit["outcomes"][0] == "Encodes":
+                          current += 1
+                          assert re.fullmatch("[a-f0-9]{64}", visit["v9_digest"]), loc
+                      else:
+                          assert visit["v9_digest"] is None, loc
+              assert (original, refused) == (1780, 492), (original, refused)
+              digest = sha(json.dumps(found, sort_keys=True, separators=(",", ":")).encode())
+              print(f"{rev} 234 labels, 2272 visits, 9088 predecessor outcomes, {original} pinned V9 digests, {refused} original refusals, {current} live V9 encodes, sha256 {digest}")
+              return found
+
+          base, clean = map(read, (os.environ["BASE"], os.environ["CLEAN"]))
+          for label in sorted(expected):
+              assert base[label]["session"] == clean[label]["session"], label
+              for a, b in zip(base[label]["visits"], clean[label]["visits"], strict=True):
+                  if a != b:
+                      delta = {k: (a.get(k), b.get(k)) for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+                      raise AssertionError((label, a["index"], a["step"], delta))
+          assert base == clean
+          print("B3 equality across both pins, including all 492 originally refused visits. All identities, menus, V9/V4/V7/V8/V3 outcomes and V9 digests match.")
+          PY
+
+      - name: Keep the public test results and per-visit records
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oko-b3-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/b3/
+          if-no-files-found: warn
