@@ -40,8 +40,8 @@ pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
 }
 
 /// Gloom: "Activated abilities of white enchantments cost {3} more to
-/// activate." `source`'s current colors and types count. Mana abilities,
-/// which the engine activates without this cost increase, are a known gap.
+/// activate." Check the current colors and types of the ability's source,
+/// including when a white enchantment borrows a mana ability.
 pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
     if gloom_id().is_none()
         || !state

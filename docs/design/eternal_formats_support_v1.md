@@ -2087,8 +2087,9 @@ interpreter's view, so the copy is offered and checked against the same targets.
 Known gaps:
 - Haunting Echoes exiles every matching library card; the searching player can't choose to
   find fewer (701.19b). Finding fewer never helps its caster in the snapshot decks.
-- Gloom does not tax mana abilities of white enchantments: no white enchantment in the catalog
-  has one.
+- A white enchantment creature pays Gloom's tax when it borrows a mana ability through
+  Agatha's Soul Cauldron. Forensic Gadgeteer reduces that tax if the creature is also an
+  artifact. The ordinary land mana path still misses Gloom on a white Urza's Saga (#1382).
 - Plaguebearer's X stops at 8, Pernicious Deed's bound (the largest mana value in the Premodern
   pool).
 - Xantid Swarm's ban, like Orim's Chant's, is checked where casts are offered from hand and by
@@ -3753,9 +3754,9 @@ tracked in #365.
 - **Restricted mana and activation tax.** The existing Powerstone noncast payment is specific
   to that restriction. The reviewed missing payments include Eldrazi Temple's activated-ability
   clause, mana-ability costs paid with Gwenna or Secluded Courtyard, Chandra's noncreature-spell
-  mana in the total planner, and Mishra's Workshop for an artifact miracle cost. Gloom's
-  activation tax has no mana-ability path. The reviewed catalog had no white enchantment with
-  a mana ability, so that Gloom omission had no registered card witness.
+  mana in the total planner, and Mishra's Workshop for an artifact miracle cost. For Gloom,
+  #1339 covers mana abilities a white enchantment creature borrows through the Cauldron.
+  Painter's Servant making Urza's Saga white still exposes a gap for land taps (#1382).
 - **Depletion lands.** `mana_ability_blocked` and `after_tapped_for_mana` now require the
   printed abilities to be active. When they are active, those checks still identify the
   source card instead of the particular mana ability used. They can block or consume depletion

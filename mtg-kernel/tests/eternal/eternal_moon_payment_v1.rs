@@ -13,6 +13,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{self, ManaColor};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+#[path = "eternal_moon_payment_v1/activation_restrictions.rs"]
+mod activation_restrictions;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
@@ -721,37 +724,47 @@ fn gwenna_mana_leaves_ordinary_room_for_wild_growth_during_an_activation() {
     }
 }
 
-fn name_source(state: &mut GameState, actor: PlayerId, effect: &str, chosen: &str) {
+fn name_source(state: &mut GameState, actor: PlayerId, effect: &str, chosen: &str) -> ObjectId {
     if effect == "Petrified Hamlet" {
-        name_with_hamlet(state, actor, chosen);
-        return;
+        return name_with_hamlet(state, actor, chosen);
     }
     let source = put(state, actor, effect, Zone::Hand);
     match effect {
         "Anointed Peacekeeper" => pool(state, actor, &[ManaColor::W], 2),
-        "Disruptor Flute" => pool(state, actor, &[], 2),
+        "Disruptor Flute" | "Phyrexian Revoker" => pool(state, actor, &[], 2),
         "Pithing Needle" => pool(state, actor, &[], 1),
         _ => panic!("unexpected naming card {effect}"),
     }
     cast(state, source, &[]);
-    if effect == "Pithing Needle" {
+    if matches!(effect, "Pithing Needle" | "Phyrexian Revoker") {
         use mtg_kernel::eternal_lurrus_v1::{needle_name, needle_name_options};
+        use mtg_kernel::eternal_vintage_e7b_v1::statics::revoker_name;
+        let revoker = effect == "Phyrexian Revoker";
         assert!(matches!(
             settle(state),
             Some(Decision::ChooseEffectOption { player, .. }) if player == actor
         ));
         let named = card_id_by_name(chosen).unwrap();
         let option = needle_name_options(state, actor)
-            .iter()
-            .position(|&id| id == named)
+            .into_iter()
+            .filter(|&id| {
+                !revoker
+                    || !CARD_DEFS[usize::from(id)].has_type(mtg_kernel::card_def::CardType::Land)
+            })
+            .position(|id| id == named)
             .unwrap();
         act(
             state,
             Action::ChooseEffectOption(u16::try_from(option).unwrap()),
         );
         settled(state);
-        assert_eq!(needle_name(state, source), Some(named));
-        return;
+        let actual = if revoker {
+            revoker_name(state, source)
+        } else {
+            needle_name(state, source)
+        };
+        assert_eq!(actual, Some(named));
+        return source;
     }
     let (group, name) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
         .iter()
@@ -774,6 +787,7 @@ fn name_source(state: &mut GameState, actor: PlayerId, effect: &str, chosen: &st
     }
     settled(state);
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
+    source
 }
 
 #[test]
@@ -2188,10 +2202,14 @@ fn equip_longbow(state: &mut GameState, actor: PlayerId, host: ObjectId) -> Obje
 }
 
 fn borrow_elf_tap(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    borrow_abilities(state, actor, host, "Llanowar Elves");
+}
+
+fn borrow_abilities(state: &mut GameState, actor: PlayerId, host: ObjectId, creature: &str) {
     let cauldron = put(state, actor, "Agatha's Soul Cauldron", Zone::Battlefield);
-    let elves = put(state, actor.opponent(), "Llanowar Elves", Zone::Graveyard);
+    let donor = put(state, actor.opponent(), creature, Zone::Graveyard);
     act(state, Action::ActivateAbility(cauldron, 0));
-    act(state, Action::ChooseTarget(Target::Object(elves)));
+    act(state, Action::ChooseTarget(Target::Object(donor)));
     settled_choosing_first(state);
     assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
 }
@@ -2349,7 +2367,7 @@ fn rain_slots(state: &mut GameState, host: ObjectId, expected: &[u8]) {
     assert_eq!(encoded, expected);
 }
 
-fn stage_for_rain(actor: PlayerId, name: &str) -> (GameState, ObjectId) {
+fn stage_copy_in_main(actor: PlayerId, name: &str) -> (GameState, ObjectId) {
     let mut state = game(actor);
     let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
     let target = put(&mut state, actor.opponent(), name, Zone::Battlefield);
@@ -2379,7 +2397,7 @@ fn rain_sacrifices_a_tapped_arbor_without_losing_its_longbow_shot() {
     for actor in [P0, P1] {
         for copied in [false, true] {
             let (mut state, host) = if copied {
-                stage_for_rain(actor, "Dryad Arbor")
+                stage_copy_in_main(actor, "Dryad Arbor")
             } else {
                 let mut state = game(actor);
                 let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
@@ -2454,7 +2472,7 @@ fn rain_sacrifices_a_tapped_arbor_without_losing_its_longbow_shot() {
 #[test]
 fn rain_and_stage_can_each_use_the_island_copy() {
     for actor in [P0, P1] {
-        let (mut state, stage) = stage_for_rain(actor, "Island");
+        let (mut state, stage) = stage_copy_in_main(actor, "Island");
         cast_rain(&mut state, actor);
         pool(&mut state, actor, &[], 2);
         rain_slots(&mut state, stage, &[0, RAIN_WITH_GRANT]);
@@ -2498,7 +2516,7 @@ fn rain_and_stage_can_each_use_the_island_copy() {
 #[test]
 fn rain_keeps_the_cauldron_donor_and_can_fund_a_spell_after_its_tap() {
     for actor in [P0, P1] {
-        let (mut state, host) = stage_for_rain(actor, "Dryad Arbor");
+        let (mut state, host) = stage_copy_in_main(actor, "Dryad Arbor");
         equip_longbow(&mut state, actor, host);
         borrow_elf_tap(&mut state, actor, host);
         cast_rain(&mut state, actor);
@@ -2526,7 +2544,7 @@ fn rain_keeps_the_cauldron_donor_and_can_fund_a_spell_after_its_tap() {
 #[test]
 fn rain_checks_room_for_black_before_sacrificing_an_island_or_a_stage_copy() {
     for actor in [P0, P1] {
-        let (mut state, stage) = stage_for_rain(actor, "Island");
+        let (mut state, stage) = stage_copy_in_main(actor, "Island");
         let island = put(&mut state, actor, "Island", Zone::Battlefield);
         cast_rain(&mut state, actor);
         cast_rain(&mut state, actor);

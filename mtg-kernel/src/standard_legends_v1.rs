@@ -2,6 +2,7 @@
 //! exact battlefield incarnations; continuously changing bonuses read the board.
 use crate::card_def::{CardType, Keywords, Supertype, CARD_DEFS};
 use crate::effect::{EffectObjectBinding, EffectOp, ExecCtx};
+use crate::event::{try_propose_and_commit, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Target, Zone};
@@ -911,7 +912,7 @@ pub(crate) fn activate_gwenna_mana(
     player: crate::ids::PlayerId,
     source: ObjectId,
     index: u8,
-) -> Result<bool, String> {
+) -> Result<bool, crate::step_bound_v1::StopV1> {
     let live = state.objects.get(source);
     let Some(ability) =
         crate::engine::resolved_activated_ability(live.card_def, index, state, source)
@@ -927,24 +928,28 @@ pub(crate) fn activate_gwenna_mana(
         object: source,
         zone_change_count: live.zone_change_count,
     };
-    let card_def = live.card_def;
-    crate::event::propose_and_commit(state, crate::event::ProposedEvent::tap(source));
-    crate::event::propose_and_commit(
+    // The two creature-only units never occupy ordinary pool slots.
+    // Publish them together with the same ManaAdded receipt, even if the
+    // ordinary pool of either color is already full.
+    let units = [first, second]
+        .into_iter()
+        .map(|color| crate::mana::RestrictedManaUnitV1 {
+            color,
+            restriction: crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility,
+            source: link,
+            source_card_def: live.card_def,
+        })
+        .collect();
+    crate::engine::pay_creature_tap(state, player, source, ability.cost, None)?;
+    try_propose_and_commit(state, ProposedEvent::tap(source))?;
+    try_propose_and_commit(
         state,
-        crate::event::ProposedEvent::mana_add(player, vec![first, second]),
-    );
-    for color in [first, second] {
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
-        state.players[player.index()].restricted_mana_pool.0.push(
-            crate::mana::RestrictedManaUnitV1 {
-                color,
-                restriction:
-                    crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility,
-                source: link,
-                source_card_def: card_def,
-            },
-        );
-    }
+        ProposedEvent::RestrictedManaAdd {
+            player,
+            units,
+            touched_by: Vec::new(),
+        },
+    )?;
     if let Some(grant) = grant.0 {
         crate::standard_cards_v1::note_cauldron_activation(state, grant);
     }

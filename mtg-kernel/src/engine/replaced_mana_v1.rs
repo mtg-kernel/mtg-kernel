@@ -98,7 +98,11 @@ fn without_victim(state: &GameState, victim: ObjectId) -> GameState {
 
 /// A payment's directly spent taps cancel against the cost. Surplus and
 /// triggered mana remain, and spending a tagged unit frees no ordinary slot.
-fn pool_after_payment(state: &GameState, player: PlayerId, plan: &mana::PaymentPlan) -> [usize; 6] {
+pub(super) fn pool_after_payment(
+    state: &GameState,
+    player: PlayerId,
+    plan: &mana::PaymentPlan,
+) -> [usize; 6] {
     let mut pool = state.players[player.index()].mana_pool.map(usize::from);
     for (index, amount) in pool.iter_mut().enumerate() {
         *amount += usize::from(plan.surplus[index]);
@@ -238,10 +242,8 @@ pub(crate) fn arena_exert_payment(
     {
         return None;
     }
-    // This is a mana ability even though it uses the activated-ability
-    // menu. Anointed Peacekeeper's nonmana surcharge does not apply.
-    let printed = activation_mana_cost(def.activated_abilities.first()?.cost)?;
-    let cost = crate::standard_cards_v1::spend_as_any_color(state, player, source, *printed);
+    let cost =
+        activation_mana_payment(def.activated_abilities.first()?.cost, player, source, state)?;
     let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true);
     let overflow = |pool: [usize; 6]| {
         pool.into_iter()
