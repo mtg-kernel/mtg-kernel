@@ -20,7 +20,9 @@ const DEPTH: usize = 15;
 const BRANCHES: usize = 48;
 const MAX_SUFFIX_PROMPTS: usize = 0;
 const MAX_NUMBER_ONLY_ROWS: usize = 0;
-const MAX_CLIPPED: usize = 30;
+// Chain of Smog can copy itself for free even with empty hands. Keep
+// following those three lines as well as testing an explicit decline.
+const MAX_CLIPPED: usize = 3;
 const LIST: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../data/cube_v1/mtgo_vintage_cube_20261007.json"
@@ -33,6 +35,27 @@ struct Trace<'a> {
     setup: &'static str,
     ability: Option<u8>,
     path: Vec<String>,
+}
+
+// Keep the fork budget and breadth-first traversal through depth 15.
+// Only give extra steps to cards that reached that boundary.
+fn depth_limit(name: &str) -> usize {
+    match name {
+        "Bilbo, Thief in the Night"
+        | "Bolas's Citadel"
+        | "Broadside Bombardiers"
+        | "Chain Lightning"
+        | "Chain of Smog"
+        | "Crabomination"
+        | "Emrakul, the Aeons Torn"
+        | "Force of Vigor"
+        | "Inti, Seneschal of the Sun"
+        | "Lose Focus"
+        | "Oliphaunt"
+        | "Overlord of the Balemurk"
+        | "Six" => 32,
+        _ => DEPTH,
+    }
 }
 
 fn setup(t: &Trace<'_>, d: &CardDef) -> Result<(GameState, ObjectId), String> {
@@ -204,6 +227,88 @@ fn belongs(a: &A, id: ObjectId) -> bool {
     }
 }
 
+// Explore every source action, but credit a nonland only for a spell or
+// a printed hand ability at the root of a hand probe.
+fn covers_card(t: &Trace<'_>, def: &CardDef, id: ObjectId, action: &A) -> bool {
+    if !belongs(action, id) {
+        return false;
+    }
+    if def.types.contains(&CardType::Land) {
+        return true;
+    }
+    if t.zone != Zone::Hand || t.setup == "attack" || !t.path.is_empty() {
+        return false;
+    }
+    match action {
+        A::CastSpell { source, .. } | A::PlotSpell { source, .. } => source.zone == Zone::Hand,
+        A::ActivateAbility {
+            source,
+            ability_index,
+            granted_ability,
+            ..
+        } => {
+            source.zone == Zone::Hand
+                && granted_ability.is_none()
+                && def
+                    .activated_abilities
+                    .get(usize::from(*ability_index))
+                    .is_some_and(|ability| ability.activation_zone == Zone::Hand)
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn hand_roots_distinguish_spells_and_printed_hand_abilities_from_other_actions() {
+    let accepts = |name: &str, zone, make: fn(Card) -> A| {
+        let mut trace = Trace {
+            name,
+            zone,
+            setup: "main",
+            ability: None,
+            path: vec![],
+        };
+        let def = &card_def::CARD_DEFS[usize::from(card_def::card_id_by_name(name).unwrap())];
+        let (state, id) = setup(&trace, def).unwrap();
+        let action = make(crate::rl::card_ref(&state, id).unwrap());
+        assert!(belongs(&action, id));
+        assert!(!covers_card(&trace, def, state.players[0].hand[0], &action));
+        let covered = covers_card(&trace, def, id, &action);
+        if !def.types.contains(&CardType::Land) {
+            trace.path.push("pass".into());
+            assert!(!covers_card(&trace, def, id, &action));
+        }
+        covered
+    };
+    let activate = |source| A::ActivateAbility {
+        actor: PlayerSeatV1::P0,
+        source,
+        ability_index: 0,
+        granted_ability: Default::default(),
+    };
+    let mana = |source| A::ActivateManaAbility {
+        actor: PlayerSeatV1::P0,
+        source,
+        mana_choice: None,
+        cost_target: None,
+    };
+    assert!(!accepts("Walking Ballista", Zone::Hand, activate));
+    assert!(!accepts("Orcish Lumberjack", Zone::Hand, mana));
+    assert!(accepts("Miscalculation", Zone::Hand, activate));
+    assert!(accepts("Lorien Revealed", Zone::Hand, activate));
+    assert!(accepts("Underground Sea", Zone::Battlefield, mana));
+    assert!(accepts("Ponder", Zone::Hand, |source| A::CastSpell {
+        actor: PlayerSeatV1::P0,
+        source,
+    }));
+    assert!(accepts("Slickshot Show-Off", Zone::Hand, |source| {
+        A::PlotSpell {
+            actor: PlayerSeatV1::P0,
+            source,
+        }
+    }));
+}
+
 fn probes(name: &str, d: &CardDef) -> Vec<(Zone, &'static str)> {
     let mut probes = vec![(Zone::Hand, "main")];
     if d.types.iter().any(|ty| {
@@ -285,14 +390,17 @@ fn probes(name: &str, d: &CardDef) -> Vec<(Zone, &'static str)> {
 #[derive(Default)]
 struct Log {
     prompts: usize,
-    // Clipped counts paths stopped at the depth limit and forks skipped at the branch limit.
-    clipped: BTreeMap<String, usize>,
+    at_depth: BTreeMap<String, usize>,
+    beyond_depth: BTreeMap<String, usize>,
+    depth_clips: BTreeMap<String, usize>,
+    branch_clips: BTreeMap<String, usize>,
     // Pruned counts choices skipped by the width limit for a prompt.
     pruned: usize,
     kinds: BTreeSet<String>,
     collisions: BTreeMap<String, usize>,
     numbers: BTreeMap<String, usize>,
     resolved_order: bool,
+    declined_smog: bool,
 }
 
 fn kind(a: &A) -> String {
@@ -376,6 +484,11 @@ fn after(session: &Session, d: Decision, public_index: u32, t: &Trace<'_>) -> Af
 
 fn measure(log: &mut Log, t: &Trace<'_>, session: &Session, d: Decision, prompt: &HumanDecisionV1) {
     log.prompts += 1;
+    if t.path.len() == DEPTH {
+        *log.at_depth.entry(t.name.to_owned()).or_default() += 1;
+    } else if t.path.len() > DEPTH {
+        *log.beyond_depth.entry(t.name.to_owned()).or_default() += 1;
+    }
     let mut groups: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for row in &prompt.actions {
         let text = if let Some((base, _)) = row.label.rsplit_once(" [choice ") {
@@ -412,8 +525,17 @@ struct Search<'a> {
     queue: VecDeque<Branch<'a>>,
     expanded: HashSet<(Zone, &'static str, Option<u8>, String)>,
     branches: usize,
-    acted: bool,
-    hand_root: bool,
+    covered: bool,
+}
+
+fn decline_copy(a: &A) -> bool {
+    matches!(
+        a,
+        A::FinishEffectSelection {
+            selected_count: 0,
+            ..
+        }
+    )
 }
 
 fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log) -> Vec<usize> {
@@ -501,12 +623,23 @@ fn choices(b: &Branch<'_>, actions: &[A], search: &mut Search<'_>, log: &mut Log
         A::ChooseEffectOption { .. } => 3,
         _ => 2,
     };
-    log.pruned += picks.len().saturating_sub(width);
     picks.truncate(width);
+    // Keep the repeated copy path. Also take the exit once beyond the old
+    // bound, where the normal first pick would keep choosing a player.
+    if t.name == "Chain of Smog" && t.path.len() >= DEPTH && !log.declined_smog {
+        if let Some(i) = actions
+            .iter()
+            .position(decline_copy)
+            .filter(|i| !picks.contains(i))
+        {
+            picks.push(i);
+        }
+    }
+    log.pruned += actions.len() - picks.len();
     picks
 }
 
-fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
+fn visit<'a>(b: Branch<'a>, def: &CardDef, search: &mut Search<'a>, log: &mut Log) {
     let t = &b.trace;
     let state = b.session.game_state();
     if t.name == "Natural Order" {
@@ -534,14 +667,19 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
     assert_eq!(actions.len(), indexes.len());
     log.kinds.extend(actions.iter().map(kind));
     measure(log, t, &b.session, d, &prompt);
-    if t.path.len() >= DEPTH {
-        *log.clipped.entry(t.name.to_owned()).or_default() += 1;
+    if t.path.len() >= depth_limit(t.name) {
+        *log.depth_clips.entry(t.name.to_owned()).or_default() += 1;
+        println!("Cube depth limit {t:?}");
         return;
     }
     for (fork, index) in choices(&b, &actions, search, log).into_iter().enumerate() {
         if fork != 0 {
             if search.branches >= BRANCHES {
-                *log.clipped.entry(t.name.to_owned()).or_default() += 1;
+                *log.branch_clips.entry(t.name.to_owned()).or_default() += 1;
+                println!(
+                    "Cube branch limit {t:?}, skipped {} {index}",
+                    kind(&actions[index])
+                );
                 continue;
             }
             search.branches += 1;
@@ -556,9 +694,10 @@ fn visit<'a>(b: Branch<'a>, search: &mut Search<'a>, log: &mut Log) {
         session
             .step(d.episode_id, d.step, index as u32)
             .unwrap_or_else(|err| panic!("{trace:?} {err:?}"));
-        if belongs(action, b.object) {
-            search.acted = true;
-            search.hand_root |= t.zone == Zone::Hand && t.setup != "attack" && t.path.is_empty();
+        search.covered |= covers_card(t, def, b.object, action);
+        if t.name == "Chain of Smog" && t.path.len() >= DEPTH && decline_copy(action) {
+            assert!(session.game_state().stack.is_empty(), "{trace:?}");
+            log.declined_smog = true;
         }
         search.queue.push_back(Branch {
             trace,
@@ -592,16 +731,12 @@ fn search_card<'a>(name: &'a str, def: &CardDef, log: &mut Log, current: &mut Op
     }
     while let Some(branch) = search.queue.pop_front() {
         *current = Some(branch.trace.clone());
-        visit(branch, &mut search, log);
+        visit(branch, def, &mut search, log);
     }
-    if def.types.contains(&CardType::Land) {
-        assert!(search.acted, "no successful source action for {name}");
-    } else {
-        assert!(
-            search.hand_root,
-            "no successful root action from hand for {name}"
-        );
-    }
+    assert!(
+        search.covered,
+        "no successful land action, root cast, plot or hand ability for {name}"
+    );
 }
 
 fn census() {
@@ -637,7 +772,11 @@ fn census() {
             failures.push(format!("{context} {message}"));
         }
     }
-    let clipped = log.clipped.values().sum::<usize>();
+    let clipped = log
+        .depth_clips
+        .values()
+        .chain(log.branch_clips.values())
+        .sum::<usize>();
     let collisions = log.collisions.values().sum::<usize>();
     let numbers = log.numbers.values().sum::<usize>();
     println!(
@@ -646,7 +785,12 @@ fn census() {
     );
     println!("Cube suffix prompts {collisions} {:?}", log.collisions);
     println!("Cube number-only rows {numbers} {:?}", log.numbers);
-    println!("Cube clipped paths {clipped} {:?}", log.clipped);
+    println!(
+        "Cube clipped paths {clipped} depth {:?} branches {:?}",
+        log.depth_clips, log.branch_clips
+    );
+    println!("Cube prompts at depth {DEPTH} {:?}", log.at_depth);
+    println!("Cube prompts beyond depth {DEPTH} {:?}", log.beyond_depth);
     if names.len() != 540 || ids.len() != 540 {
         failures.push(format!(
             "Expected 540 distinct names and ids, got {} and {}",
@@ -656,6 +800,18 @@ fn census() {
     }
     if !log.resolved_order {
         failures.push("Natural Order must sacrifice, search and resolve".into());
+    }
+    if !log.declined_smog {
+        failures.push("Chain of Smog must resolve after declining a repeated copy".into());
+    }
+    if clipped > MAX_CLIPPED
+        || !log.branch_clips.is_empty()
+        || log.depth_clips.keys().any(|name| name != "Chain of Smog")
+    {
+        failures.push(format!(
+            "Only {MAX_CLIPPED} repeated Chain of Smog paths may clip at depth. Depth {:?}, branches {:?}",
+            log.depth_clips, log.branch_clips
+        ));
     }
     for required in [
         "choose_attack_target",
@@ -669,7 +825,6 @@ fn census() {
         }
     }
     for (kind, total, limit, counts) in [
-        ("clipped paths", clipped, MAX_CLIPPED, &log.clipped),
         (
             "suffix prompts",
             collisions,
