@@ -81,6 +81,8 @@ pub(crate) use activation_rules_v1::immediate_mana_payment;
 use activation_rules_v1::Modifiers;
 use activation_rules_v1::{nonmana_allowed, Activation};
 
+mod chandra_copy_v1;
+
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
 pub(crate) mod x_choices;
@@ -30048,9 +30050,7 @@ fn triggered_stack_item_expected_target_spec(
             {
                 return Err("casualty trigger lost its paid source spell".into());
             }
-        } else if card_def::CARD_DEFS[source_card_def as usize].name != "Chandra, Hope's Beacon"
-            || item.controller != spell.controller
-            || ability_source_contract.is_none_or(|source| source.zone != Zone::Battlefield)
+        } else if !chandra_copy_v1::matches_cast(state, item, spell)?
             || !(stack_spell_has_type(state, spell, CardType::Instant)
                 || stack_spell_has_type(state, spell, CardType::Sorcery))
         {
@@ -40762,6 +40762,7 @@ pub(crate) fn gain_control_of_spell_v1(
             }
             return None;
         }
+        chandra_copy_v1::follow_original(state, &before);
     }
     Some(id)
 }
@@ -40836,7 +40837,7 @@ pub(crate) fn retarget_spell_targets_v1(
     }
     let paid_portent =
         crate::eternal_cards_v1::owned_draws_v1::portent::retarget_binding(state, stack_item);
-    let denial_before = item.clone();
+    let before = item.clone();
     let item = state
         .stack
         .iter_mut()
@@ -40850,7 +40851,7 @@ pub(crate) fn retarget_spell_targets_v1(
     {
         retire_unused_storm_cast_v1(state, cast);
     }
-    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)
+    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before)
         .map_err(StopV1::into_native_v1)?;
     log_final_targeting_events(state, stack_item)?;
     // Even a player target can cross on a crime marker. The paid binding
@@ -40862,7 +40863,9 @@ pub(crate) fn retarget_spell_targets_v1(
         state,
         stack_item,
         paid_portent,
-    )
+    )?;
+    chandra_copy_v1::follow_original(state, &before);
+    Ok(())
 }
 
 /// The legal targets `player` could choose for `spec`, with `source` as the
