@@ -109,6 +109,8 @@ pub use encoder_refusal_voids_v1::{
 /// The D9 learned pilot on M2's native collector (M5 PR3).
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_d9_collector_v1;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod cube_m3_dev_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
 mod m3_progress_v1;
