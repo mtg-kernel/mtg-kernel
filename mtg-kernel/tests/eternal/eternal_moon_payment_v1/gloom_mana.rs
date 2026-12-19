@@ -420,7 +420,11 @@ fn rain_ignores_peacekeeper_and_zirda_but_gadgeteer_can_reduce_the_tax() {
         let (mut state, saga) = saga_host(actor, false);
         cast_rain(&mut state, actor);
         enchant_with_growth(&mut state, actor, saga);
-        name_source(&mut state, actor, "Anointed Peacekeeper", "Urza's Saga");
+        // One Peacekeeper's tax would cancel Zirda's reduction if the
+        // sacrifice were incorrectly classified as a nonmana ability.
+        for _ in 0..2 {
+            name_source(&mut state, actor, "Anointed Peacekeeper", "Urza's Saga");
+        }
         coat_saga_under_gloom(&mut state, actor, saga);
         for (count, price) in [(0, 3), (1, 2), (3, 1)] {
             let mut game = state.clone();
