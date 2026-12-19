@@ -15,6 +15,8 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone
 
 #[path = "eternal_moon_payment_v1/activation_restrictions.rs"]
 mod activation_restrictions;
+#[path = "eternal_moon_payment_v1/generic_tap_bonus.rs"]
+mod generic_tap_bonus;
 #[path = "eternal_moon_payment_v1/gloom_mana.rs"]
 mod gloom_mana;
 #[path = "eternal_moon_payment_v1/grant_lifetimes.rs"]
