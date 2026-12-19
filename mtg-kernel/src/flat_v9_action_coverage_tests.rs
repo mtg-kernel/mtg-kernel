@@ -8562,3 +8562,6 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
 
 #[path = "flat_v9_action_coverage_cr_tests.rs"]
 mod cr;
+
+#[path = "flat_v9_hand_knowledge_tests.rs"]
+mod hand_knowledge;
