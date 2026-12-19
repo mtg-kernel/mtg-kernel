@@ -18264,11 +18264,14 @@ fn payable_pending_spell_modes(
 }
 
 /// Both an explicit choice and a forced singleton commit to the same
-/// payment. Tapping for a library spell uses the independent mana permission.
-fn select_pending_cast_mode(state: &mut GameState, mode: CastMode) {
+/// payment. Only a printed tap payment switches to the mana permission.
+fn select_pending_cast_mode(state: &mut GameState, def: &card_def::CardDef, mode: CastMode) {
     let pending = state.engine.pending_cast.as_mut().expect("pending cast");
     pending.cast_mode = Some(mode);
-    if mode == CastMode::Alternative && pending.origin_zone == Zone::Library {
+    if mode == CastMode::Alternative
+        && pending.origin_zone == Zone::Library
+        && printed_tap_payment(def)
+    {
         let (spell, player) = (pending.spell, pending.controller);
         crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, player);
     }
@@ -18280,10 +18283,13 @@ fn payable_cast_modes(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<CastMode> {
-    if crate::eternal_legacy_e8a_v1::graveyard_life_choice(
+    if crate::eternal_legacy_e8a_v1::independent_life_choice(
         def,
+        pending.spell,
         pending.origin_zone,
         pending.source_contract.cast_method,
+        pending.controller,
+        state,
     ) {
         return [CastMode::Normal, CastMode::Alternative]
             .into_iter()
@@ -23707,6 +23713,11 @@ pub(crate) fn finalized_cast_method(
                 pending.origin_zone,
                 staged_method,
             )
+            && !crate::eternal_legacy_e8a_v1::bitter_triumph_from_library(
+                def,
+                pending.origin_zone,
+                staged_method,
+            )
         {
             CastMethodV4::Alternative
         } else {
@@ -26091,6 +26102,20 @@ pub(crate) fn validate_pending_cast_metered(
             pending.controller,
             pending.spell,
         );
+    let library_triumph =
+        crate::eternal_legacy_e8a_v1::bitter_triumph_from_library(def, pending.origin_zone, method);
+    let citadel_choice = library_triumph && citadel_cast;
+    if library_triumph
+        && crate::eternal_e5a_v1::permissions::library_cast_payment(state, pending.controller, def)
+            != Some(citadel_cast)
+    {
+        return Err("Bitter Triumph's library payment disagrees with its permission".into());
+    }
+    if citadel_choice
+        && pending_cast_quote_metered_v1(def, pending, method, false, 0, state, meter).is_none()
+    {
+        return Err("Bitter Triumph's additional cost and Citadel payment are not payable".into());
+    }
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
         && (!citadel_cast || library_tap)
@@ -26099,13 +26124,15 @@ pub(crate) fn validate_pending_cast_metered(
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
     if pending.origin_zone == Zone::Library
+        && !citadel_choice
         && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
             || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
     {
         return Err("library cast lacks a matching tap payment permission".into());
     }
+    let independent_choice = graveyard_choice || citadel_choice;
     let seeded_cast_mode =
-        if (method == CastMethodV4::Normal && has_cast_mode_choice) || graveyard_choice {
+        if (method == CastMethodV4::Normal && has_cast_mode_choice) || independent_choice {
             None
         } else {
             Some(CastMode::Normal)
@@ -26121,9 +26148,8 @@ pub(crate) fn validate_pending_cast_metered(
         pending.optional_additional_cost_paid.is_none()
     } && pending.optional_additional_cost_chosen.is_empty()
         && !pending.optional_additional_cost_selection_finished;
-    // Earlier snapshots preselected discard for a flashback or escape.
-    let old_discard_seed = graveyard_choice
-        && method != CastMethodV4::Normal
+    // Earlier snapshots preselected discard for flashback, escape or Citadel.
+    let old_discard_seed = (citadel_choice || (graveyard_choice && method != CastMethodV4::Normal))
         && pending.cast_mode == Some(CastMode::Normal);
     let later_fields_are_seeded = |require_seeded_cast_mode: bool| {
         (!require_seeded_cast_mode || pending.cast_mode == seeded_cast_mode || old_discard_seed)
@@ -26170,7 +26196,7 @@ pub(crate) fn validate_pending_cast_metered(
         return Err("pending cast advanced past incomplete targeting".to_string());
     }
     if (method == CastMethodV4::Normal && has_cast_mode_choice
-        || graveyard_choice && pending.cast_mode == Some(CastMode::Alternative))
+        || independent_choice && pending.cast_mode == Some(CastMode::Alternative))
         && pending.cast_mode.is_some()
         && (pending.kicked.is_none()
             || pending.mode_chosen.is_none()
@@ -26668,7 +26694,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             abort_cast(state, pending, cast_method);
             return None;
         };
-        select_pending_cast_mode(state, mode);
+        select_pending_cast_mode(state, def, mode);
         return drain_pending_cast_or_decide(state);
     }
     if pending.cast_mode == Some(CastMode::Normal)
@@ -39271,7 +39297,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
                 );
             }
-            select_pending_cast_mode(state, mode);
+            select_pending_cast_mode(state, def, mode);
             Ok(())
         }
         Action::ChooseKicker(kicked) => {
@@ -43315,24 +43341,28 @@ fn materialize_begin_cast_with_quote_v1(
     });
     let free_room_door_choice = without_mana_cost
         && crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative).is_some();
-    let cast_mode =
-        if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
-            None
-        } else if (without_mana_cost && !free_room_door_choice)
-            || (citadel_cast
-                && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
-                    state, player, spell_id,
-                ))
-            || airbent_cast
-            || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
-            || cast_method != CastMethodV4::Normal
-            || crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some()
-            || def.alt_cost.is_none()
-        {
-            Some(CastMode::Normal)
-        } else {
-            None
-        };
+    let cast_mode = if crate::eternal_legacy_e8a_v1::independent_life_choice(
+        def,
+        spell_id,
+        origin_zone,
+        cast_method,
+        player,
+        state,
+    ) {
+        None
+    } else if (without_mana_cost && !free_room_door_choice)
+        || (citadel_cast
+            && !crate::eternal_e5a_v1::permissions::library_tap_allowed(state, player, spell_id))
+        || airbent_cast
+        || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
+        || cast_method != CastMethodV4::Normal
+        || crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some()
+        || def.alt_cost.is_none()
+    {
+        Some(CastMode::Normal)
+    } else {
+        None
+    };
     let additional_cost_discarded = if def.additional_cost.is_none() {
         Some(vec![])
     } else {

@@ -2700,6 +2700,27 @@ pub(crate) fn graveyard_life_choice(def: &CardDef, zone: Zone, method: CastMetho
         && bitter_triumph_life_cost(def).is_some()
 }
 
+/// The printed life branch never changes a library spell's cast method.
+/// Offering that branch also requires the Citadel payment below.
+pub(crate) fn bitter_triumph_from_library(def: &CardDef, zone: Zone, method: CastMethodV4) -> bool {
+    zone == Zone::Library
+        && method == CastMethodV4::Normal
+        && bitter_triumph_life_cost(def).is_some()
+}
+
+pub(crate) fn independent_life_choice(
+    def: &CardDef,
+    source: ObjectId,
+    zone: Zone,
+    method: CastMethodV4,
+    player: PlayerId,
+    state: &GameState,
+) -> bool {
+    graveyard_life_choice(def, zone, method)
+        || (bitter_triumph_from_library(def, zone, method)
+            && crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))
+}
+
 pub(crate) fn bitter_triumph_life_cost(def: &CardDef) -> Option<&'static [CostComponent]> {
     if def.name != "Bitter Triumph" {
         return None;
