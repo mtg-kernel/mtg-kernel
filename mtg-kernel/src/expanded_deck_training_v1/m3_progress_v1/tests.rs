@@ -371,3 +371,328 @@ fn absent_and_disconnected_readers_leave_collection_inputs_and_errors_alone() {
         assert_eq!(e, saved);
     }
 }
+
+fn saved_pair() -> [ExpandedEpisodeV1; 2] {
+    let mut pair = [episode("left"), episode("right")];
+    pair[1].learner_seat = 1;
+    pair[1].seed += 1;
+    pair
+}
+
+fn timed_start(
+    observer: &Observer,
+    saved: &[ExpandedEpisodeV1],
+    slot: usize,
+    n: u32,
+    now: Instant,
+) -> ActiveAttempt {
+    let game = &saved[slot];
+    let seed = if n == 1 {
+        game.seed
+    } else {
+        derived_retry_seed_v1(&game.id, game.seed, n - 1)
+    };
+    begin_at(observer, slot, game, n, seed, now).unwrap()
+}
+
+fn end_at(active: ActiveAttempt, end: End, now: Instant) {
+    active.handle.state().finish(end, active.last_action, now);
+    // The guard's later drop cannot replace this terminal sample.
+}
+
+#[test]
+fn lagged_poll_orders_the_original_gap_before_later_steps_and_finish() {
+    let saved = saved_pair();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for (step, deadline, count, first) in [(610, 600, 0, 0), (100, 700, 1, 1)] {
+        let (observer, starts) = channel(37);
+        let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+        let mut a = timed_start(&observer, &saved, 0, 1, t);
+        let b = timed_start(&observer, &saved, 1, 1, at(50));
+        a.handle.state().advance(1, at(step));
+        end_at(b, End::Error, at(650));
+        a.handle.state().advance(2, at(700));
+        a.submitted((card_id_by_name("Forest"), 1));
+        end_at(a, End::NonNatural, at(1400));
+        drop(observer);
+
+        let report = receiver.poll(at(2000));
+        assert!(report.disconnected && !report.malformed);
+        let left = report.attempts[0].1;
+        let right = report.attempts[1].1;
+        assert_eq!((left.physical_decisions, left.last_progress), (2, at(700)));
+        assert_eq!(left.end, Some(End::NonNatural));
+        assert_eq!(left.last_submission(), Some((Some("Forest".to_owned()), 1)));
+        let original = Expiry {
+            deadline: at(deadline),
+            physical_decisions: count,
+        };
+        let sibling = Expiry {
+            deadline: at(650),
+            physical_decisions: 0,
+        };
+        assert_eq!(left.first_expiry, Some(original));
+        assert_eq!(right.first_expiry, Some(sibling));
+        assert_eq!(
+            (right.end, right.ended_at),
+            (Some(End::Error), Some(at(650)))
+        );
+        assert_eq!(
+            report.order,
+            ExpiryOrder::First {
+                slot: first,
+                attempt: 1,
+                expiry: [original, sibling][first],
+            }
+        );
+        assert_eq!(receiver.poll(at(3000)).order, report.order);
+    }
+}
+
+#[test]
+fn a_step_and_a_failure_at_the_same_deadline_leave_a_tie() {
+    let saved = saved_pair();
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    let t = Instant::now();
+    let b = timed_start(&observer, &saved, 1, 1, t);
+    let a = timed_start(&observer, &saved, 0, 1, t);
+    for seconds in [0, 599, 600] {
+        let report = receiver.poll(t + Duration::from_secs(seconds));
+        assert_eq!(report.order, ExpiryOrder::Incomplete);
+        assert_eq!(report.attempts.len(), 2);
+        for (_, sample) in report.attempts {
+            assert_eq!(sample.expired, seconds == 600);
+            assert_eq!(sample.first_expiry.is_some(), seconds == 600);
+            assert_eq!(sample.end, None);
+        }
+    }
+    let deadline = t + Duration::from_secs(600);
+    a.handle.state().advance(1, deadline);
+    end_at(b, End::Panicked, deadline);
+    end_at(a, End::Natural, deadline);
+    drop(observer);
+    let report = receiver.poll(deadline);
+    assert_eq!(report.order, ExpiryOrder::Tied(deadline));
+    assert_eq!(report.attempts[0].1.physical_decisions, 1);
+    assert_eq!(report.attempts[1].1.end, Some(End::Panicked));
+    for (_, sample) in report.attempts {
+        assert_eq!(sample.first_expiry.unwrap().physical_decisions, 0);
+        assert_eq!(sample.ended_at, Some(deadline));
+    }
+}
+
+#[test]
+fn a_racing_start_can_change_the_first_expiry_even_after_both_slots_ended() {
+    let saved = saved_pair();
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut first = timed_start(&observer, &saved, 0, 1, t);
+    first.submitted((None, 0));
+    end_at(first, End::NonNatural, at(10));
+    let sibling = timed_start(&observer, &saved, 1, 1, at(100));
+    end_at(sibling, End::Error, at(700));
+    let early = receiver.poll(at(800));
+    assert_eq!(early.attempts.len(), 2);
+    assert!(!early.disconnected);
+    assert_eq!(early.order, ExpiryOrder::Incomplete);
+    assert_eq!(early.attempts[1].1.first_expiry.unwrap().deadline, at(700));
+
+    // Simulate a worker paused after timestamping the retry at 20, before
+    // sending its handle. It resumes and reports a refusal after our poll.
+    let retry = timed_start(&observer, &saved, 0, 2, at(20));
+    end_at(retry, End::EncoderRefusal, at(805));
+    let last = timed_start(&observer, &saved, 0, 3, at(810));
+    end_at(last, End::Natural, at(815));
+    drop(observer);
+    // Neither a finish nor a start later than the supplied cut is backdated.
+    for (cut, visible) in [(800, 2), (808, 3)] {
+        let raced = receiver.poll(at(cut));
+        assert_eq!(raced.order, ExpiryOrder::Incomplete);
+        assert_eq!(raced.attempts.len(), visible);
+        assert!(!raced.malformed);
+    }
+    let report = receiver.poll(at(900));
+    assert_eq!(
+        report.order,
+        ExpiryOrder::First {
+            slot: 0,
+            attempt: 2,
+            expiry: Expiry {
+                deadline: at(620),
+                physical_decisions: 0,
+            },
+        }
+    );
+    assert_eq!(report.attempts.len(), 4);
+    let game = &saved[0];
+    for (index, (handle, sample)) in report.attempts[..3].iter().enumerate() {
+        let seed = if index == 0 {
+            game.seed
+        } else {
+            derived_retry_seed_v1(&game.id, game.seed, index as u32)
+        };
+        assert_eq!(handle.game.episode_id, game.id);
+        assert_eq!(handle.game.scheduled_seed, game.seed);
+        assert_eq!(handle.attempt, index as u32 + 1);
+        assert_eq!(handle.attempt_seed, seed);
+        assert_eq!(
+            sample.end,
+            Some([End::NonNatural, End::EncoderRefusal, End::Natural][index])
+        );
+        assert_eq!(sample.last_submission(), (index == 0).then_some((None, 0)));
+    }
+    assert_eq!(report.attempts[3].0.game.slot, 1);
+    assert_eq!(early.attempts[0].1, report.attempts[0].1);
+}
+
+#[test]
+fn closure_does_not_fill_in_checkpoint_hits_missing_slots_or_unfinished_attempts() {
+    let saved = saved_pair();
+    let t = Instant::now();
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    assert_eq!(receiver.poll(t).order, ExpiryOrder::Unobserved);
+    drop(observer);
+    let reused = receiver.poll(t);
+    assert!(reused.disconnected && reused.attempts.is_empty());
+    assert_eq!(reused.order, ExpiryOrder::Unobserved);
+
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    end_at(timed_start(&observer, &saved, 0, 1, t), End::Natural, t);
+    drop(observer);
+    assert_eq!(receiver.poll(t).order, ExpiryOrder::Incomplete);
+
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    let active = timed_start(&observer, &saved, 0, 1, t);
+    let sibling = timed_start(&observer, &saved, 1, 1, t);
+    end_at(sibling, End::EncoderRefusal, t);
+    drop(observer);
+    let busy = active.handle.state();
+    let report = receiver.poll(t);
+    assert_eq!(report.order, ExpiryOrder::Incomplete);
+    assert_eq!(report.attempts.len(), 1);
+    assert_eq!(report.attempts[0].1.end, Some(End::EncoderRefusal));
+    drop(busy);
+    let unfinished = receiver.poll(t);
+    assert!(unfinished.disconnected && !unfinished.malformed);
+    assert_eq!(unfinished.order, ExpiryOrder::Incomplete);
+    assert_eq!(unfinished.attempts[0].1.end, None);
+    end_at(active, End::Error, t);
+    let terminal = receiver.poll(t);
+    assert_eq!(terminal.order, ExpiryOrder::NoExpiryObserved);
+    assert_eq!(terminal.attempts[0].1.end, Some(End::Error));
+    assert_eq!(terminal.attempts[1].1.end, Some(End::EncoderRefusal));
+}
+
+#[test]
+fn saved_deal_requires_adjacent_seats_and_unique_nonempty_ids() {
+    let rejected = |saved: &[ExpandedEpisodeV1]| {
+        assert!(Receiver::new(37, saved, channel(37).1).is_err());
+    };
+    let mut saved = saved_pair();
+    rejected(&[]);
+    rejected(&saved[..1]);
+    saved.swap(0, 1);
+    rejected(&saved);
+    saved.swap(0, 1);
+    saved[1].learner_seat = 0;
+    rejected(&saved);
+    saved[1].learner_seat = 1;
+    saved[1].id = saved[0].id.clone();
+    rejected(&saved);
+    saved[1].id = " ".into();
+    rejected(&saved);
+}
+
+#[test]
+fn a_bad_start_cannot_be_repaired_by_later_valid_starts() {
+    let saved = saved_pair();
+    let t = Instant::now();
+    let corruptions: &[fn(&mut Attempt)] = &[
+        |a| a.game.update += 1,
+        |a| a.game.slot = usize::MAX,
+        |a| a.game.slot = 1,
+        |a| a.game.pair_index += 1,
+        |a| a.game.episode_id.clear(),
+        |a| a.game.scheduled_seed += 1,
+        |a| a.learner_seat = 1,
+        |a| a.attempt = 0,
+        |a| a.attempt_seed += 1,
+    ];
+    for corrupt in corruptions {
+        let (old, events) = channel(37);
+        end_at(timed_start(&old, &saved, 0, 1, t), End::Natural, t);
+        let mut stale = events.try_recv().unwrap();
+        corrupt(Arc::get_mut(&mut stale).unwrap());
+        let (observer, starts) = channel(37);
+        let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+        assert!(observer.starts.send(stale).is_ok());
+        assert!(receiver.poll(t).malformed);
+        for slot in [1, 0] {
+            end_at(timed_start(&observer, &saved, slot, 1, t), End::Natural, t);
+        }
+        drop(observer);
+        let report = receiver.poll(t);
+        assert!(report.malformed);
+        assert_eq!(report.order, ExpiryOrder::Incomplete);
+        assert_eq!(report.attempts.len(), 2);
+    }
+}
+
+#[test]
+fn rejects_duplicate_skipped_stale_excess_and_overlapping_attempts() {
+    let saved = saved_pair();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for ordinals in [&[1, 1][..], &[2, 1], &[1, 3], &[1, 2, 1], &[1, 2, 3, 4]] {
+        let (observer, starts) = channel(37);
+        let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+        for &n in ordinals {
+            end_at(timed_start(&observer, &saved, 0, n, t), End::NonNatural, t);
+        }
+        drop(observer);
+        assert!(receiver.poll(t).malformed);
+    }
+
+    // A predecessor observed still open at the next start cannot be
+    // retroactively closed to make this a well-formed chain.
+    let (observer, starts) = channel(37);
+    let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+    let first = timed_start(&observer, &saved, 0, 1, t);
+    let second = timed_start(&observer, &saved, 0, 2, at(10));
+    assert!(receiver.poll(at(10)).malformed);
+    end_at(first, End::NonNatural, at(10));
+    end_at(second, End::Natural, at(12));
+    let sibling = timed_start(&observer, &saved, 1, 1, at(12));
+    end_at(sibling, End::Natural, at(13));
+    drop(observer);
+    assert_eq!(receiver.poll(at(20)).order, ExpiryOrder::Incomplete);
+
+    let game = &saved[0];
+    let retry = derived_retry_seed_v1(&game.id, game.seed, 1);
+    for (end, seed, start) in [
+        (End::Natural, retry, 11),
+        (End::Error, retry, 11),
+        (End::Panicked, retry, 11),
+        (End::NonNatural, game.seed, 11),
+        (End::EncoderRefusal, retry, 9),
+    ] {
+        let (observer, starts) = channel(37);
+        let mut receiver = Receiver::new(37, &saved, starts).unwrap();
+        let first = timed_start(&observer, &saved, 0, 1, t);
+        end_at(first, end, at(10));
+        let second = begin_at(&observer, 0, game, 2, seed, at(start)).unwrap();
+        end_at(second, End::Natural, at(12));
+        drop(observer);
+        let report = receiver.poll(at(20));
+        assert!(report.malformed);
+        assert_eq!(report.order, ExpiryOrder::Incomplete);
+        assert_eq!(report.attempts[0].1.end, Some(end));
+    }
+}
