@@ -588,10 +588,13 @@ pub fn parse_dealt_schedule(
     // A duplicate enclosing key could otherwise replace a marked episode.
     let doc =
         crate::rl::parse_strict_json_value(text).map_err(|error| format!("schedule: {error}"))?;
-    if doc
-        .get("schema")
-        .is_some_and(|schema| schema != "cube_deal_schedule/v1")
-    {
+    // The standalone pair dealer and four-game Read B share this reader.
+    if doc.get("schema").is_some_and(|schema| {
+        !matches!(
+            schema.as_str(),
+            Some("cube_deal_schedule/v1" | "cube_deal_read_b/v1")
+        )
+    }) {
         return Err("unsupported dealt schedule schema".to_owned());
     }
     check_legacy_hand_profile(&doc, "schedule")?;

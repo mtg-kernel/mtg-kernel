@@ -383,12 +383,10 @@ fn issue1342_legacy_census_rejects_by_name_before_selecting_a_range() {
         old.as_object_mut().unwrap().remove("schema");
         let unnamed = parse(&old.to_string()).unwrap();
         assert_eq!(unnamed.episodes, legacy.episodes);
-        let mut explicit = doc.clone();
-        explicit[flag] = json!(false);
-        explicit.pointer_mut(last).unwrap()[flag] = json!(false);
-        assert_eq!(parse(&explicit.to_string()).unwrap(), legacy);
-
         for path in ["", "/iterations/1", "/iterations/1/episodes/0", last] {
+            let mut explicit = doc.clone();
+            explicit.pointer_mut(path).unwrap()[flag] = json!(false);
+            assert_eq!(parse(&explicit.to_string()).unwrap(), legacy);
             for (field, marker) in [
                 ("cube_hand_profile", json!("cube-hand/v2")),
                 ("cube_hand_profile", Value::Null),
@@ -406,11 +404,18 @@ fn issue1342_legacy_census_rejects_by_name_before_selecting_a_range() {
                 );
             }
         }
-        let mut stripped = doc.clone();
-        stripped["schema"] = json!("cube_deal_schedule/v2");
-        assert!(parse(&stripped.to_string())
-            .unwrap_err()
-            .contains("schedule schema"));
+        for schema in [
+            json!("cube_deal_schedule/v2"),
+            json!("cube_deal_read_b/v2"),
+            json!(1),
+            Value::Null,
+        ] {
+            let mut stripped = doc.clone();
+            stripped["schema"] = schema;
+            assert!(parse(&stripped.to_string())
+                .unwrap_err()
+                .contains("schedule schema"));
+        }
 
         // Last-key-wins parsing would leave precisely the accepted input.
         for (key, first) in [
@@ -428,6 +433,45 @@ fn issue1342_legacy_census_rejects_by_name_before_selecting_a_range() {
                 .unwrap_err()
                 .contains("duplicate JSON object key"));
         }
+    });
+}
+
+#[test]
+fn issue1342_legacy_census_preserves_read_b_order_and_rejects_marked_games() {
+    on_big_stack(|| {
+        let pod = DraftedPod::prepare(&pool(), NAMESPACE, 0).unwrap();
+        let hash = format!("{KERNEL_CARDDB_HASH:016x}");
+        let text = schedule_text(&pod, &hash, &TINY_CAPS);
+        let mut doc: Value = serde_json::from_str(&text).unwrap();
+        let parse = |doc: &Value| parse_dealt_schedule(&doc.to_string(), &hash, &TINY_CAPS);
+        let pair = parse(&doc).unwrap();
+        // Read B repeats one matchup, alternating the drafted deck's seat.
+        let games: Vec<_> = (0..4usize)
+            .map(|slot| {
+                let mut game = doc["iterations"][0]["episodes"][slot % 2].clone();
+                game["episode"]["id"] = json!(format!("b-{slot}"));
+                game["episode"]["seed"] = json!(101 + slot);
+                game["episode"]["learner_seat"] = json!(slot % 2);
+                game
+            })
+            .collect();
+        doc["schema"] = json!("cube_deal_read_b/v1");
+        doc["iterations"] = json!([{"episodes": games}]);
+        let read = parse(&doc).unwrap();
+        assert_eq!(read.schema.as_deref(), Some("cube_deal_read_b/v1"));
+        assert_eq!(read.episodes.len(), 4);
+        for (slot, game) in read.episodes.iter().enumerate() {
+            assert_eq!((game.iteration, game.slot), (0, slot as u64));
+            assert_eq!(game.id, format!("b-{slot}"));
+            assert_eq!(game.seed, 101 + slot as u64);
+            assert_eq!(game.starting_player, Some(0));
+            assert_eq!(game.learner_seat, Some((slot % 2) as u64));
+            assert_eq!(game.decks, pair.episodes[slot % 2].decks);
+        }
+        doc["iterations"][0]["episodes"][3]["episode"]["hand_knowledge_by_name_v2"] = json!(true);
+        assert!(parse(&doc)
+            .unwrap_err()
+            .contains("unsupported census hand profile"));
     });
 }
 
