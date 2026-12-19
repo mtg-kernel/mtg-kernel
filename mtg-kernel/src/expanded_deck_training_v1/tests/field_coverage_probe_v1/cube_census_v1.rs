@@ -1162,6 +1162,7 @@ mod engine_windows_pair_v1 {
             [Learned; 2],
             [EngineWindowsV1; 2],
             Some(Limited40V1),
+            false,
         ) {
             Ok(session) => session,
             Err(error) => {

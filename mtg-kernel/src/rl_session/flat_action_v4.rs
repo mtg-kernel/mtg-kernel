@@ -4001,6 +4001,7 @@ mod tests {
                 [PauperMulliganModeV1::Learned; 2],
                 [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
                 Some(crate::sideboard::DeckFormatV1::Limited40V1),
+                false,
             )
             .unwrap();
 

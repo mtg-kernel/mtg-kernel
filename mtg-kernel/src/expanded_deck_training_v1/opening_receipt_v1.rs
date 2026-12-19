@@ -93,6 +93,7 @@ mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,

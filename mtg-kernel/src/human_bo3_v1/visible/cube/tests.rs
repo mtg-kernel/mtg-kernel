@@ -804,6 +804,7 @@ fn cube_london_mulligan_and_bottom_cover_both_seats() {
         [Learned; 2],
         [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
         Some(crate::sideboard::DeckFormatV1::Limited40V1),
+        false,
     )
     .unwrap();
     let mut bottomed = [false; 2];

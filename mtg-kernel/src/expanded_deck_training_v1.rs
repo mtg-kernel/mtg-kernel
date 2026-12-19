@@ -93,6 +93,7 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
+pub(crate) mod cube_hand_v2;
 mod encoder_refusal_voids_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
@@ -1691,7 +1692,7 @@ fn is_false_v1(value: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ExpandedEpisodeV1 {
     pub id: String,
     pub seed: u64,
@@ -1772,16 +1773,24 @@ pub struct ExpandedEpisodeV1 {
     pub max_stack_objects: Option<u32>,
     /// Explicit Cube flat-action union admission for a `limited40-v1`
     /// episode. False is omitted and preserves every prior serialized byte.
-    /// Last so older positional arrays still decode.
+    /// Trailing default keeps older positional arrays readable.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub cube_flat_action_contract: bool,
     /// FlatV9 (M2 task T6): the game keeps the FlatV9 history record
     /// (`flat_v9_history_v1`) from its start, so collection and every replay
     /// of the episode see the same history. Required, and only allowed, with
     /// a FlatV9 learner. False is omitted and preserves every prior
-    /// serialized byte. Last so older positional arrays still decode.
+    /// serialized byte.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub flat_v9: bool,
+    /// Name-level hand observations for new Cube games. A replay must
+    /// use the recorded choice even if the same decks are dealt again.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false_v1",
+        deserialize_with = "cube_hand_v2::present_true"
+    )]
+    pub hand_knowledge_by_name_v2: bool,
 }
 
 /// Named game-level runtime rules profiles an episode may select.
@@ -1957,6 +1966,7 @@ impl ExpandedEpisodeV1 {
     }
 
     fn configurations_checked_v1(&self) -> Result<[DeckConfigurationV1; 2], String> {
+        self.check_cube_hand_v2()?;
         self.validate_opening_v1()?;
         // The priority-window rules' own refusals, with the episode's other
         // field checks: a collection is refused before any of its games is
@@ -3959,6 +3969,7 @@ fn episode_session_v1(
     episode: &ExpandedEpisodeV1,
     configs: &[DeckConfigurationV1; 2],
 ) -> Result<FastActorSessionV1, String> {
+    episode.check_cube_hand_v2()?;
     ensure(
         !episode.cube_flat_action_contract
             || episode.deck_format == Some(crate::sideboard::DeckFormatV1::Limited40V1),
@@ -3982,6 +3993,7 @@ fn episode_session_v1(
                 modes,
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_pauper_london_windows_deck_format_v1(
@@ -4011,6 +4023,7 @@ fn episode_session_v1(
                 PlayerId(episode.starting_player),
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_windows_and_deck_format_v1(
@@ -6339,6 +6352,7 @@ fn execute_command_v1(
                 "invalid collection size",
             )?;
             validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
+            cube_hand_v2::check_batch(&episodes)?;
             let mut ids = BTreeSet::new();
             for episode in &episodes {
                 episode.configurations()?;
@@ -8823,6 +8837,9 @@ fn read_trajectory_batch_bounded_v1(
         }
         episodes.push(episode);
     }
+    // Standalone updates can combine pins from separate collections.
+    // Check the decoded header of every trajectory before preparation.
+    cube_hand_v2::check_batch(episodes.iter().map(|t| &t.episode))?;
     Ok(episodes)
 }
 
@@ -10302,6 +10319,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10846,6 +10864,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10962,6 +10981,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11108,6 +11128,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11255,6 +11276,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11400,6 +11422,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11528,6 +11551,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11669,6 +11693,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11822,6 +11847,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11965,6 +11991,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12125,6 +12152,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12287,6 +12315,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12335,6 +12364,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13761,6 +13791,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -13827,6 +13858,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13876,6 +13908,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14006,6 +14039,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14070,6 +14104,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14120,6 +14155,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14185,6 +14221,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14265,6 +14302,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14307,6 +14345,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14367,6 +14406,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14410,6 +14450,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14562,6 +14603,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14950,6 +14992,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15385,6 +15428,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15540,6 +15584,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -15685,6 +15730,7 @@ pub(crate) mod tests {
             london_keep_offset: None,
             deck_format: None,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
         };
         let trajectory = collect_episode(&mut policy, &learner, None, &episode).unwrap();
@@ -15806,6 +15852,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16282,6 +16329,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16763,6 +16811,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16918,6 +16967,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -17162,6 +17212,8 @@ pub(crate) mod tests {
     mod collected_tensor_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod cube_d9_collector_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod cube_hand_tests;
     pub(crate) mod deck_format_tests;
     mod field_coverage_probe_v1;
     mod london_update_golden_tests;

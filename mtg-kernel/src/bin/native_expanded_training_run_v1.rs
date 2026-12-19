@@ -220,8 +220,9 @@ fn run() -> Result<(), String> {
     if bytes.len() > 16 * 1024 * 1024 {
         return Err("config exceeds 16 MiB".into());
     }
-    let config: NativeExpandedTrainingRunV1 =
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let config = NativeExpandedTrainingRunV1::from_json_v1(
+        std::str::from_utf8(&bytes).map_err(|e| e.to_string())?,
+    )?;
     #[cfg(feature = "fixture-flat-v4-json")]
     if let Some(mode) = &fixture_mode {
         if interval_record.is_some()

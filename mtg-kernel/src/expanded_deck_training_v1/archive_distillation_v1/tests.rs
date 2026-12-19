@@ -1480,6 +1480,7 @@ fn real_episode(id: &str, seed: u64, learner_seat: u8) -> ExpandedEpisodeV1 {
         max_physical_decisions: 100_000,
         max_policy_steps: 200_000,
         cube_flat_action_contract: false,
+        hand_knowledge_by_name_v2: false,
         flat_v9: false,
         max_stack_objects: None,
         runtime_rules: Some(EpisodeRuntimeRulesV1::ResolutionBoundaryV1),
@@ -2970,6 +2971,8 @@ fn retention_run_config_v1(
     NativeExpandedTrainingRunV1 {
         card_semantics: None,
         trajectory_archive: Default::default(),
+        cube_hand_profile: None,
+        hand_knowledge_by_name_v2: false,
         schema: "mtg-kernel-native-expanded-training-run/v1".into(),
         initial_source,
         opponents: vec![],

@@ -138,6 +138,7 @@ fn entry(
             opponent_search: None,
             opponent_kind: None,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,

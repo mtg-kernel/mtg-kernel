@@ -1014,6 +1014,7 @@ fn cube_reset_v1(active: PlayerId) -> FastActorSessionV1 {
         [crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned; 2],
         [crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1; 2],
         Some(crate::sideboard::DeckFormatV1::Limited40V1),
+        false,
     )
     .unwrap();
     session.set_max_stack_objects(Some(128));
@@ -1895,6 +1896,7 @@ fn production_state_v1(active: PlayerId) -> GameState {
         active,
         [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
         Some(crate::sideboard::DeckFormatV1::Limited40V1),
+        false,
     )
     .unwrap();
     let mut state = session.game_state().clone();
@@ -5203,6 +5205,7 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
                 [crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned; 2],
                 [crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1; 2],
                 Some(crate::sideboard::DeckFormatV1::Limited40V1),
+                false,
             )
             .unwrap();
             session.set_max_stack_objects(Some(128));

@@ -51,6 +51,7 @@ fn config(full_priority: [bool; 2]) -> PauperPriorityEpisodeV1 {
             deck_format: None,
             max_stack_objects: Some(8),
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
         },
         full_priority,
