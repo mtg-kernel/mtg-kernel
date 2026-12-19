@@ -53,6 +53,7 @@ use crate::card_def::{
 use crate::effect::{
     self, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, StormCopyBindingV1, TargetRef,
 };
+use crate::eternal_cards_v1::owned_draws_v1::denial::ResolvingDenial;
 use crate::event::{self, ActiveReplacement, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
@@ -8473,7 +8474,7 @@ pub(crate) fn validate_spell_stack_source(
     state: &GameState,
     item: &StackItem,
 ) -> Result<(), String> {
-    validate_spell_stack_source_inner(state, item, true)
+    validate_spell_stack_source_inner(state, item, true, None)
 }
 
 /// A ceased copy has no physical publication in its current incarnation.
@@ -9748,6 +9749,7 @@ fn validate_spell_stack_source_inner(
     state: &GameState,
     item: &StackItem,
     require_publication: bool,
+    resolving_denial: Option<&StackItem>,
 ) -> Result<(), String> {
     validate_spell_source_contract_fields_inner(state, item, require_publication)?;
     if item.kind != StackItemKind::Spell {
@@ -9767,10 +9769,11 @@ fn validate_spell_stack_source_inner(
     if item.v4.stack_item_id == StackItemId::default() {
         return Err("spell source has no stack-incarnation identity".to_string());
     }
-    let mut matches = state
-        .stack
-        .iter()
-        .filter(|candidate| candidate.v4.stack_item_id == item.v4.stack_item_id);
+    // Count the resolving spell alongside all live rows for each uniqueness
+    // check. A conflicting row must still fail even if its other fields differ.
+    let members = || state.stack.iter().chain(resolving_denial);
+    let mut matches =
+        members().filter(|candidate| candidate.v4.stack_item_id == item.v4.stack_item_id);
     let live = matches
         .next()
         .ok_or("spell source has no live stack membership")?;
@@ -9780,9 +9783,7 @@ fn validate_spell_stack_source_inner(
     if live != item {
         return Err("spell source contract belongs to a different stack item".to_string());
     }
-    if state
-        .stack
-        .iter()
+    if members()
         .filter(|candidate| {
             candidate.kind == StackItemKind::Spell && candidate.source == item.source
         })
@@ -9800,9 +9801,7 @@ fn validate_spell_stack_source_inner(
         .v4
         .source_contract
         .ok_or("spell stack item lost its source contract")?;
-    if state
-        .stack
-        .iter()
+    if members()
         .filter(|candidate| {
             candidate.kind == StackItemKind::Spell
                 && candidate.v4.source_contract == Some(source_contract)
@@ -30286,7 +30285,16 @@ fn validated_stack_item_target_spec_inner(
     state: &GameState,
     require_publication: bool,
 ) -> Result<Option<TargetSpec>, String> {
-    validate_spell_stack_source_inner(state, item, require_publication)?;
+    validated_stack_item_target_spec_with_denial(item, state, require_publication, None)
+}
+
+fn validated_stack_item_target_spec_with_denial(
+    item: &StackItem,
+    state: &GameState,
+    require_publication: bool,
+    denial: Option<ResolvingDenial<'_>>,
+) -> Result<Option<TargetSpec>, String> {
+    validate_spell_stack_source_inner(state, item, require_publication, None)?;
     crate::lathril_receipts_v1::validate_live(state, item)?;
     if crate::event::lathril_item_selected_v1(state, item) {
         crate::event::validate_published_lathril_v1(state, item)?;
@@ -30298,7 +30306,14 @@ fn validated_stack_item_target_spec_inner(
     crate::ajani_full_v42::lifecycle::validate_item(state, item)?;
     crate::krenko_v1::validate_item(state, item)?;
     crate::fishing_pole_v39::lifecycle::validate_item(state, item)?;
-    validated_stack_item_target_metadata(item, state, true, require_publication)
+    let resolving_denial = denial.and_then(|paid| paid.reciprocal_row(state, item));
+    validated_stack_item_target_metadata_with_denial(
+        item,
+        state,
+        true,
+        require_publication,
+        resolving_denial,
+    )
 }
 
 /// Pure metadata portion shared by the private prospective placement probe.
@@ -30308,6 +30323,22 @@ fn validated_stack_item_target_metadata(
     state: &GameState,
     require_publication: bool,
     require_targeting_events: bool,
+) -> Result<Option<TargetSpec>, String> {
+    validated_stack_item_target_metadata_with_denial(
+        item,
+        state,
+        require_publication,
+        require_targeting_events,
+        None,
+    )
+}
+
+fn validated_stack_item_target_metadata_with_denial(
+    item: &StackItem,
+    state: &GameState,
+    require_publication: bool,
+    require_targeting_events: bool,
+    resolving_denial: Option<&StackItem>,
 ) -> Result<Option<TargetSpec>, String> {
     if !item.v4.full_text_activation_v1.is_empty() && item.kind != StackItemKind::ActivatedAbility {
         return Err("full-text producer belongs only to an activated ability".into());
@@ -30783,7 +30814,8 @@ fn validated_stack_item_target_metadata(
             if live.zone_change_count != zone_change_count {
                 continue;
             }
-            let mut matches = state.stack.iter().filter(|candidate| {
+            let members = state.stack.iter().chain(resolving_denial);
+            let mut matches = members.filter(|candidate| {
                 candidate.kind == StackItemKind::Spell
                     && candidate.source == object
                     && candidate.v4.source_contract.is_some_and(|source_contract| {
@@ -30798,9 +30830,10 @@ fn validated_stack_item_target_metadata(
                 if matches.next().is_some() {
                     return Err("stack target contract names duplicate stack items".to_string());
                 }
-                validate_spell_stack_source(state, target_item).map_err(|error| {
-                    format!("targeted spell has invalid source provenance: {error}")
-                })?;
+                validate_spell_stack_source_inner(state, target_item, true, resolving_denial)
+                    .map_err(|error| {
+                        format!("targeted spell has invalid source provenance: {error}")
+                    })?;
             } else {
                 // A later incarnation is an ordinary stale target. A ceased
                 // virtual copy deliberately retains its final Stack marker
@@ -31408,13 +31441,34 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     stack_item_id: StackItemId,
     counter_zone: Zone,
 ) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
+    counter_stack_item_metered(state, stack_item_id, counter_zone, None)
+}
+
+pub(crate) fn counter_paid_denial_target(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    denial: ResolvingDenial<'_>,
+) -> Result<Option<StackItem>, StopV1> {
+    counter_stack_item_metered(state, stack_item_id, Zone::Graveyard, Some(denial))
+}
+
+fn counter_stack_item_metered(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    counter_zone: Zone,
+    denial: Option<ResolvingDenial<'_>>,
+) -> Result<Option<StackItem>, StopV1> {
     crate::step_bound_v1::crossed_v1(state)?;
     // Round 23 (audit finding 16): a string-bearing refusal is classified
     // before the outer meter check.
     let countered =
-        counter_stack_item_in_zone(state, stack_item_id, counter_zone).map_err(|stop| match stop {
-            StopV1::Refused(refusal) => crate::step_bound_v1::classify_refusal_v1(state, refusal),
-            crossed => crossed,
+        counter_stack_item_in_zone(state, stack_item_id, counter_zone, denial).map_err(|stop| {
+            match stop {
+                StopV1::Refused(refusal) => {
+                    crate::step_bound_v1::classify_refusal_v1(state, refusal)
+                }
+                crossed => crossed,
+            }
         });
     crate::step_bound_v1::crossed_v1(state)?;
     countered
@@ -31424,6 +31478,7 @@ fn counter_stack_item_in_zone(
     state: &mut GameState,
     stack_item_id: StackItemId,
     counter_zone: Zone,
+    denial: Option<ResolvingDenial<'_>>,
 ) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     // Its enclosing replays are work of this interval.
     crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)?;
@@ -31470,7 +31525,7 @@ fn counter_stack_item_in_zone(
         crate::vampire_gourmand_dispatch_v2::acquire_counter(state, &item)?;
     let fixed_removal_owner = crate::fixed_source_damage_v3::acquire_removal(state, &item)?;
     effect::frenzied_goblin_resolution_v1::preflight_unstarted_removal(state, &item)?;
-    validated_stack_item_target_spec(&item, state)?;
+    validated_stack_item_target_spec_with_denial(&item, state, true, denial)?;
     if item.kind == StackItemKind::Spell
         && (card_def::CARD_DEFS[state.objects.get(item.source).card_def as usize]
             .spell_cannot_be_countered
