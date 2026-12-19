@@ -1430,14 +1430,15 @@ fn solve_spell_sources(
 
 /// Compare retries only while choosing a payment. The actual ability used
 /// by each source is recorded separately in the plan. A first-pass grant
-/// is normal, and a recovered grant needing redirection ranks last.
+/// is normal. A generic retry, including a different payer found only
+/// on the alternate pass, ranks last even if its final debit fits as is.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum TapRank {
     Normal,
     #[cfg(feature = "eternal-fixtures")]
     RecoveredGrant,
     #[cfg(feature = "eternal-fixtures")]
-    RedirectedGeneric,
+    GenericRetry,
 }
 
 pub(crate) struct TapSolution<T> {
@@ -1497,10 +1498,12 @@ fn solve_with_tap_bonuses<T: PartialEq>(
             Some(TapSolution {
                 plan: retry,
                 extra,
-                rank: TapRank::RedirectedGeneric,
+                rank: TapRank::GenericRetry,
             })
         };
-        let life = _state.players[_player.index()].life;
+        // Other payments keep their final life check outside the search.
+        let retry_life = (generic != 0 && _redirect_pool.is_some())
+            .then(|| _state.players[_player.index()].life);
         let mut redirected = None;
         let mut different_overflow = false;
         // Preserve the original payer and grant search, including its first
@@ -1514,81 +1517,82 @@ fn solve_with_tap_bonuses<T: PartialEq>(
             let mut deferred_grants = Vec::<(usize, ManaSource)>::new();
             let mut rank = TapRank::Normal;
             loop {
-                let Some((mut plan, payment)) = solve(&sources, cost) else {
-                    // Preserve every payment found by skipping an overflowing
-                    // land. Only if that fails, try its one-mana grants in the
-                    // same slots so Convoke and Improvise aliases stay valid.
-                    if deferred_grants.is_empty() {
-                        break;
-                    }
-                    for (index, grant) in deferred_grants.drain(..) {
-                        sources.to_mut()[index] = grant;
-                    }
-                    rank = TapRank::RecoveredGrant;
-                    continue;
-                };
-                // The solver has restored physical ids and removed Convoke taps.
-                let mut max_yield = 1;
-                for (i, source) in sources.iter().enumerate() {
-                    max_yield = max_yield.max(source.yield_per_tap);
-                    if source.granted_colors == 0 {
-                        continue;
-                    }
-                    let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
-                    if plan.taps.iter().any(|&(tapped, color)| {
-                        tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
-                    }) {
-                        plan.granted_taps.push(id);
-                    }
-                }
-                let source_for = |id| {
-                    sources.iter().enumerate().find(|(i, source)| {
-                        !source.choices.is_empty()
-                            && _choices.map_or(source.id == id, |aliases| {
-                                !aliases.convoke[*i] && aliases.aliases[*i] == id
-                            })
-                    })
-                };
-                let overflow = |plan: &mut PaymentPlan| {
-                    overflowing_tap(_state, _player, plan, max_yield, |id, color| {
-                        source_for(id).map_or(1, |(_, source)| source.yield_for(color))
-                    })
-                };
-                // An unaliased quote can still be rejected for life after the
-                // search. It must not displace an affordable mana-only retry.
-                let affordable =
-                    _redirect_pool.is_none() || life_payment_affordable(plan.life_paid, life);
-                let Some(mut full) = overflow(&mut plan) else {
-                    // The alternate pass can only rescue a generic redirect.
-                    if !affordable || alternate {
-                        break;
-                    }
-                    return Some(TapSolution {
-                        plan,
-                        extra: payment,
-                        rank,
-                    });
-                };
-                if generic != 0 && affordable && redirected.is_none() {
-                    if let Some(mut retry) = redirect(&sources, &plan, &payment) {
-                        match overflow(&mut retry.plan) {
-                            None if alternate => return Some(retry),
-                            None => redirected = Some(retry),
-                            Some(other) if alternate => full = other,
-                            Some(other) => different_overflow |= other != full,
+                while let Some((mut plan, payment)) = solve(&sources, cost) {
+                    // The solver has restored physical ids and removed Convoke taps.
+                    let mut max_yield = 1;
+                    for (i, source) in sources.iter().enumerate() {
+                        max_yield = max_yield.max(source.yield_per_tap);
+                        if source.granted_colors == 0 {
+                            continue;
+                        }
+                        let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
+                        if plan.taps.iter().any(|&(tapped, color)| {
+                            tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
+                        }) {
+                            plan.granted_taps.push(id);
                         }
                     }
-                }
-                // At most two removals per source per pass. A grant-only
-                // retry has yield one and cannot be deferred again.
-                let (index, _) = source_for(full)?;
-                let source = &mut sources.to_mut()[index];
-                if !plan.granted_taps.contains(&full) {
-                    if let Some(grant) = source.grants_after_overflow(_state, full) {
-                        deferred_grants.push((index, grant));
+                    let source_for = |id| {
+                        sources.iter().enumerate().find(|(i, source)| {
+                            !source.choices.is_empty()
+                                && _choices.map_or(source.id == id, |aliases| {
+                                    !aliases.convoke[*i] && aliases.aliases[*i] == id
+                                })
+                        })
+                    };
+                    let overflow = |plan: &mut PaymentPlan| {
+                        overflowing_tap(_state, _player, plan, max_yield, |id, color| {
+                            source_for(id).map_or(1, |(_, source)| source.yield_for(color))
+                        })
+                    };
+                    let affordable =
+                        retry_life.is_none_or(|life| life_payment_affordable(plan.life_paid, life));
+                    let Some(mut full) = overflow(&mut plan) else {
+                        // An unaffordable unaliased quote must still let a
+                        // deferred one-mana grant pay the Phyrexian pip.
+                        if !affordable {
+                            break;
+                        }
+                        return Some(TapSolution {
+                            plan,
+                            extra: payment,
+                            rank: if alternate {
+                                TapRank::GenericRetry
+                            } else {
+                                rank
+                            },
+                        });
+                    };
+                    if generic != 0 && affordable && redirected.is_none() {
+                        if let Some(mut retry) = redirect(&sources, &plan, &payment) {
+                            match overflow(&mut retry.plan) {
+                                None if alternate => return Some(retry),
+                                None => redirected = Some(retry),
+                                Some(other) if alternate => full = other,
+                                Some(other) => different_overflow |= other != full,
+                            }
+                        }
                     }
+                    // At most two removals per source per pass. A grant-only
+                    // retry has yield one and cannot be deferred again.
+                    let (index, _) = source_for(full)?;
+                    let source = &mut sources.to_mut()[index];
+                    if !plan.granted_taps.contains(&full) {
+                        if let Some(grant) = source.grants_after_overflow(_state, full) {
+                            deferred_grants.push((index, grant));
+                        }
+                    }
+                    source.choices.clear();
                 }
-                source.choices.clear();
+                // Try grants only after the remaining payers fail. Restore
+                // the same slots so Convoke and Improvise aliases stay valid.
+                if deferred_grants.is_empty() {
+                    break;
+                }
+                for (index, grant) in deferred_grants.drain(..) {
+                    sources.to_mut()[index] = grant;
+                }
+                rank = TapRank::RecoveredGrant;
             }
         }
         redirected
