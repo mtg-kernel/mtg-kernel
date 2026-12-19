@@ -1,0 +1,115 @@
+name: Cube menu witnesses
+
+'on':
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cube-witness:
+    name: Cube 1376 (${{ matrix.probe }})
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'jackmaiorino' &&
+      github.head_ref == 'codex/1376-guard-witnesses-20261219'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [control, stoneforge, engineer, actor]
+    env:
+      PROBE: ${{ matrix.probe }}
+      BASE: dd6a9d275ad6b8c339c650398d93d5f322a77328
+      CLEAN: 1cfa330cf5f510aecd34c84d5fcb9a5660f3dd65
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CUBE: 'human_bo3_v1::visible::cube::'
+      CENSUS: human_bo3_v1::visible::cube::census::every_cube_card_action_is_listed
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Check the scratch commit and its clean parent
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CLEAN"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git diff --name-only "$CLEAN" HEAD)" = '.github/workflows/cube-1376-witnesses.yml'
+          echo "Clean head $CLEAN, base $BASE"
+          git switch --detach "$CLEAN"
+          git diff --stat "$BASE" "$CLEAN"
+          df -h .
+
+      - name: Match hosted Eternal build settings
+        run: |
+          set -euo pipefail
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+          rustc --version
+
+      - name: Compare the original and extended census, then check the rest of the Cube filter
+        if: matrix.probe == 'control'
+        run: |
+          set -euo pipefail
+          for revision in "$BASE" "$CLEAN"; do
+            git switch --detach "$revision"
+            git diff --exit-code HEAD
+            echo "Census at $(git rev-parse HEAD)"
+            cargo test --release --locked -p mtg-kernel --lib --features eternal-fixtures "$CENSUS" -- --exact --nocapture --test-threads=1 | tee "$RUNNER_TEMP/$revision.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$revision.log"
+            df -h .
+          done
+          echo "Unmodified control at $(git rev-parse HEAD)"
+          cargo test --release --locked -p mtg-kernel --lib --features eternal-fixtures "$CUBE" -- --skip "$CENSUS" --test-threads=1
+
+      - name: Remove one guard and run its assertion
+        if: matrix.probe != 'control'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          root = Path("mtg-kernel/src/human_bo3_v1/visible/cube")
+          probe = os.environ["PROBE"]
+          if probe == "actor":
+              path = root / "facts.rs"
+              before = "                || *actor != menu.observation.acting_player\n"
+              after = ""
+          else:
+              path = root / "choices.rs"
+              arm = {"stoneforge": "E::E8aV1(E8aOpV1::StoneforgeSearchV1)",
+                     "engineer": "E::E7aV1(E7aOpV1::EngineerSearchV1)"}[probe]
+              before = arm + " if chooser == PlayerRef::Controller =>"
+              after = arm + " =>"
+          source = path.read_text()
+          if source.count(before) != 1:
+              raise ValueError(f"Expected one {probe} guard")
+          path.write_text(source.replace(before, after))
+          PY
+          git diff --check
+          git diff -U1
+          case "$PROBE" in
+            stoneforge) test_name=stoneforge_search_requires_the_controller_to_choose ;;
+            engineer) test_name=engineer_search_requires_the_controller_to_choose ;;
+            actor) test_name=effect_option_actor_must_match_the_observer ;;
+          esac
+          echo "Single omission $PROBE at $CLEAN, expect assertion failure in $test_name"
+          cargo test --release --locked -p mtg-kernel --lib --features eternal-fixtures "${CUBE}tests::wording::$test_name" -- --exact --nocapture --test-threads=1
