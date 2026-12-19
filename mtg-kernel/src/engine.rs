@@ -76,6 +76,8 @@ pub(crate) mod resolution_cast_v1;
 pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exiled_land};
 
 mod activation_rules_v1;
+#[cfg(feature = "eternal-fixtures")]
+use activation_rules_v1::Modifiers;
 use activation_rules_v1::{nonmana_allowed, Activation};
 
 // Shared selected-cost collection is prepared separately from route wiring.
@@ -12796,7 +12798,16 @@ fn activation_total_mana_cost(
     source: ObjectId,
     state: &GameState,
 ) -> Option<Cost> {
-    activation_total_mana_cost_with_x(printed, components, player, source, state, 0)
+    activation_total_mana_cost_with_x(
+        printed,
+        components,
+        player,
+        source,
+        state,
+        0,
+        #[cfg(feature = "eternal-fixtures")]
+        activation_rules_v1::printed_modifiers(state, source, components),
+    )
 }
 
 fn activation_total_mana_cost_with_x(
@@ -12806,20 +12817,21 @@ fn activation_total_mana_cost_with_x(
     source: ObjectId,
     state: &GameState,
     x_value: u8,
+    #[cfg(feature = "eternal-fixtures")] modifiers: Modifiers,
 ) -> Option<Cost> {
-    // Mana abilities and special actions skip the nonmana activation
-    // modifiers. Apply each of the reductions below only after the taxes.
+    // Special actions have no activation modifiers. Gloom includes mana
+    // abilities, whereas Anointed Peacekeeper explicitly exempts them.
     #[cfg(feature = "eternal-fixtures")]
-    if printed.is_some() && activation_rules_v1::uses_printed_cost(state, source, components) {
-        return printed.copied();
-    }
-    // Anointed Peacekeeper: abilities of sources with the chosen name cost
-    // {2} more to activate. Gloom: abilities of white enchantments cost {3}
-    // more (eternal wave P3b).
-    #[cfg(feature = "eternal-fixtures")]
-    let tax = crate::eternal_vintage_v1::activation_tax(state, source).saturating_add(
-        crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source),
-    );
+    let tax = {
+        let named = match modifiers {
+            Modifiers::Special => return printed.copied(),
+            Modifiers::Mana => 0_u8,
+            Modifiers::Nonmana => crate::eternal_vintage_v1::activation_tax(state, source),
+        };
+        named.saturating_add(
+            crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source),
+        )
+    };
     #[cfg(not(feature = "eternal-fixtures"))]
     let tax = 0_u8;
     // Waterbend payments (Aang's Iceberg, Invasion Submersible, Aang, Swift
@@ -12843,8 +12855,11 @@ fn activation_total_mana_cost_with_x(
     // Zirda, the Dawnwaker (eternal wave C8c): non-mana activated abilities
     // you activate cost {2} less, never below one mana.
     #[cfg(feature = "eternal-fixtures")]
-    let total =
-        crate::eternal_cube_c8c_v1::reduce_nonmana_activation(state, player, total, x_value);
+    let total = if modifiers == Modifiers::Nonmana {
+        crate::eternal_cube_c8c_v1::reduce_nonmana_activation(state, player, total, x_value)
+    } else {
+        total
+    };
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = x_value;
     // Waterbend taps pay part of that total; the rest is this ability's mana.
@@ -12882,7 +12897,28 @@ fn activation_mana_payment_with_x(
         source,
         state,
         x_value,
+        #[cfg(feature = "eternal-fixtures")]
+        activation_rules_v1::printed_modifiers(state, source, components),
     )
+}
+
+/// Immediate creature mana abilities pay from other sources before tapping.
+/// A crossing during payment stops the activation before either output.
+pub(crate) fn pay_creature_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    components: &[CostComponent],
+    output: Option<ManaColor>,
+) -> Result<(), step_bound_v1::StopV1> {
+    step_bound_v1::crossed_v1(state)?;
+    if let Some(plan) =
+        activation_rules_v1::creature_tap_payment(state, player, source, components, output)?
+    {
+        pay_plan(state, player, &plan);
+        step_bound_v1::crossed_v1(state)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn x_target_is_payable(
@@ -39014,20 +39050,20 @@ pub(crate) fn step_without_linked_aura_v1(
                 state.priority_player = p;
                 return Ok(());
             }
-            let gwenna = crate::standard_legends_v1::activate_gwenna_mana(state, p, source, index)?;
-            if let Err(crossed) = step_bound_v1::crossed_v1(state) {
-                crossed.settle_at(state, source);
-                return Ok(());
-            }
-            let mana_ability = if gwenna {
-                true
-            } else {
-                match crate::standard_cards_v1::activate_cauldron_mana(state, p, source, index) {
-                    Ok(activated) => activated,
-                    Err(crossed) => {
-                        crossed.settle_at(state, source);
-                        return Ok(());
+            let activated = crate::standard_legends_v1::activate_gwenna_mana(state, p, source, index)
+                .and_then(|gwenna| {
+                    if gwenna {
+                        Ok(true)
+                    } else {
+                        crate::standard_cards_v1::activate_cauldron_mana(state, p, source, index)
                     }
+                });
+            let mana_ability = match activated {
+                Ok(activated) => activated,
+                Err(step_bound_v1::StopV1::Refused(reason)) => return Err(reason),
+                Err(step_bound_v1::StopV1::Crossed(crossed)) => {
+                    crossed.settle_at(state, source);
+                    return Ok(());
                 }
             };
             if mana_ability {

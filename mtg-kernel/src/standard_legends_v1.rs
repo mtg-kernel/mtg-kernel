@@ -912,7 +912,7 @@ pub(crate) fn activate_gwenna_mana(
     player: crate::ids::PlayerId,
     source: ObjectId,
     index: u8,
-) -> Result<bool, String> {
+) -> Result<bool, crate::step_bound_v1::StopV1> {
     let live = state.objects.get(source);
     let Some(ability) =
         crate::engine::resolved_activated_ability(live.card_def, index, state, source)
@@ -940,19 +940,16 @@ pub(crate) fn activate_gwenna_mana(
             source_card_def: live.card_def,
         })
         .collect();
-    if try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
-        || try_propose_and_commit(
-            state,
-            ProposedEvent::RestrictedManaAdd {
-                player,
-                units,
-                touched_by: Vec::new(),
-            },
-        )
-        .is_err()
-    {
-        return Ok(true);
-    }
+    crate::engine::pay_creature_tap(state, player, source, ability.cost, None)?;
+    try_propose_and_commit(state, ProposedEvent::tap(source))?;
+    try_propose_and_commit(
+        state,
+        ProposedEvent::RestrictedManaAdd {
+            player,
+            units,
+            touched_by: Vec::new(),
+        },
+    )?;
     if let Some(grant) = grant.0 {
         crate::standard_cards_v1::note_cauldron_activation(state, grant);
     }

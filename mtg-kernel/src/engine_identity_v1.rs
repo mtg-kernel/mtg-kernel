@@ -19,8 +19,9 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 61 applies activation restrictions to the host's current name,
-/// exempts mana abilities and special actions where appropriate, and
-/// keeps borrowed mana taps distinct from other grants (#1339).
+/// keeps special actions separate, and charges borrowed mana abilities
+/// for Gloom with the applicable artifact reductions. Peacekeeper and
+/// Zirda still exempt mana abilities (#1339).
 ///
 /// 60 keeps Rain of Filth's sacrifice separate from retained Stage and
 /// Equipment abilities and requires room for the black mana (#1375).

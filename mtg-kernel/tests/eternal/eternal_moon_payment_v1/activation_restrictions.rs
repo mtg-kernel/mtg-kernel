@@ -261,6 +261,77 @@ fn peacekeeper_and_zirda_charge_only_the_nonmana_tap_on_the_same_host() {
     }
 }
 
+// The borrowed ability is a mana ability of a white enchantment. Gloom
+// includes it, Peacekeeper and Zirda exempt it, and making the enchantment
+// an artifact lets each Gadgeteer reduce the tax down to a one-mana floor.
+#[test]
+fn gloom_taxes_borrowed_mana_and_only_gadgeteer_reduces_that_tax() {
+    for actor in [P0, P1] {
+        for (donor, slot) in [("Llanowar Elves", 1), (GWENNA, 15)] {
+            let mut state = game(actor);
+            let host = put(&mut state, actor, "Enduring Innocence", Zone::Battlefield);
+            borrow_abilities(&mut state, actor, host, donor);
+            name_source(&mut state, actor, PEACEKEEPER, "Enduring Innocence");
+            put(&mut state, actor, ZIRDA, Zone::Battlefield);
+            assert!(slots(&mut state, host).contains(&slot));
+            put(&mut state, actor.opponent(), "Gloom", Zone::Battlefield);
+            let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+            for (count, price) in [(0, 3), (1, 2), (3, 1)] {
+                let mut game = state.clone();
+                if count != 0 {
+                    act(&mut game, Action::ActivateAbility(coating, 0));
+                    act(&mut game, Action::ChooseTarget(Target::Object(host)));
+                    settled(&mut game);
+                }
+                for _ in 0..count {
+                    put(&mut game, actor, "Forensic Gadgeteer", Zone::Battlefield);
+                }
+                pool(&mut game, actor, &[], price - 1);
+                assert!(slots(&mut game, host).is_empty());
+                reject_tap(&game, Action::ActivateAbility(host, slot));
+                pool(&mut game, actor, &[], 1);
+                let mut loaded = reload_mana_game(&game);
+                assert!(slots(&mut loaded, host).contains(&slot));
+                act(&mut loaded, Action::ActivateAbility(host, slot));
+                assert!(loaded.stack.is_empty());
+                assert!(loaded.objects.get(host).tapped);
+                assert_eq!(mana(&loaded, actor, ManaColor::C), 0);
+                let units = &loaded.players[actor.index()].restricted_mana_pool.0;
+                if donor == GWENNA {
+                    assert_eq!(mana(&loaded, actor, ManaColor::G), 0);
+                    assert_eq!(units.len(), 2);
+                    assert!(units.iter().all(|unit| unit.source.object == host
+                        && unit.restriction == CreatureSpellOrCreatureAbility
+                        && unit.color == ManaColor::G));
+                } else {
+                    assert_eq!(mana(&loaded, actor, ManaColor::G), 1);
+                    assert!(units.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_mana_checks_room_after_paying_gloom() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let host = put(&mut state, actor, "Enduring Innocence", Zone::Battlefield);
+        borrow_elf_tap(&mut state, actor, host);
+        put(&mut state, actor.opponent(), "Gloom", Zone::Battlefield);
+        pool(&mut state, actor, &[], 3);
+        for (green, final_green, kept_colorless) in [(254, 255, 0), (255, 253, 3)] {
+            let mut game = state.clone();
+            game.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = green;
+            assert_eq!(slots(&mut game, host), [1]);
+            act(&mut game, Action::ActivateAbility(host, 1));
+            assert_eq!(mana(&game, actor, ManaColor::G), final_green);
+            assert_eq!(mana(&game, actor, ManaColor::C), kept_colorless);
+            assert!(game.objects.get(host).tapped);
+        }
+    }
+}
+
 #[test]
 fn stage_checks_its_current_name_without_reassigning_its_retained_slot() {
     for actor in [P0, P1] {

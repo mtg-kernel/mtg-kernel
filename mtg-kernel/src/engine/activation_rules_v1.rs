@@ -6,9 +6,7 @@ use super::{
 };
 #[cfg(feature = "eternal-fixtures")]
 use super::{can_pay_effect_mana, replaced_mana_v1};
-#[cfg(feature = "eternal-fixtures")]
-use crate::card_def::CostComponent;
-use crate::card_def::{self, ActivatedAbilityDef};
+use crate::card_def::{self, ActivatedAbilityDef, CostComponent};
 use crate::effect::EffectOp;
 #[cfg(feature = "eternal-fixtures")]
 use crate::eternal_legacy_e7a_v1::ManaActivation;
@@ -122,12 +120,13 @@ impl Activation {
         ability: &ActivatedAbilityDef,
     ) -> bool {
         match self {
-            // These activations tap immediately. Check the tap, including
-            // summoning sickness, without quoting a nonmana activation tax.
-            Self::Gwenna => can_pay_components(ability.cost, player, source, state),
-            Self::BorrowedTap(color) => {
-                state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
-                    && can_pay_components(ability.cost, player, source, state)
+            Self::Gwenna | Self::BorrowedTap(_) => {
+                let output = match self {
+                    Self::BorrowedTap(color) => Some(*color),
+                    _ => None, // Gwenna adds only restricted units.
+                };
+                can_pay_components(ability.cost, player, source, state)
+                    && creature_tap_payment(state, player, source, ability.cost, output).is_ok()
             }
             #[cfg(feature = "eternal-fixtures")]
             Self::Mana(ManaActivation::ExertArena) => {
@@ -169,29 +168,84 @@ pub(super) fn nonmana_allowed(state: &GameState, player: PlayerId, source: Objec
     }
 }
 
-/// Room doors pass through ordinary staged payment. The public cost
-/// reader also asks for the printed cost of immediate special actions.
-/// A grant with the same price must still pay its own activation costs.
+/// Only special actions bypass every activation modifier. Mana abilities
+/// still pay increases and reductions whose text includes them.
 #[cfg(feature = "eternal-fixtures")]
-pub(super) fn uses_printed_cost(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Modifiers {
+    Special,
+    Mana,
+    Nonmana,
+}
+
+/// This reader identifies priced printed actions, including staged Room
+/// doors. Immediate creature taps supply their kind directly: their tap-only
+/// cost cannot distinguish a borrowed mana ability from an Equipment grant.
+#[cfg(feature = "eternal-fixtures")]
+pub(super) fn printed_modifiers(
     state: &GameState,
     source: ObjectId,
     components: &[CostComponent],
-) -> bool {
+) -> Modifiers {
+    if super::activation_mana_cost(components).is_none() {
+        return Modifiers::Nonmana;
+    }
     if crate::eternal_lurrus_v1::is_companion_source(state, source) {
-        return true;
+        return Modifiers::Special;
     }
     let live = state.objects.get(source);
     let def = &card_def::CARD_DEFS[live.card_def as usize];
-    def.activated_abilities
-        .iter()
-        .enumerate()
-        .any(|(i, ability)| {
-            ability.activation_zone == live.zone
-                && std::ptr::eq(ability.cost, components)
-                && !matches!(
-                    Activation::printed(state, source, i as u8, def),
-                    Activation::Nonmana
-                )
-        })
+    let Some(index) = def.activated_abilities.iter().position(|ability| {
+        ability.activation_zone == live.zone && std::ptr::eq(ability.cost, components)
+    }) else {
+        return Modifiers::Nonmana;
+    };
+    match Activation::printed(state, source, index as u8, def) {
+        Activation::Unlock | Activation::Foretell | Activation::Suspend => Modifiers::Special,
+        Activation::Mana(_) | Activation::Gwenna | Activation::BorrowedTap(_) => Modifiers::Mana,
+        Activation::Nonmana => Modifiers::Nonmana,
+    }
+}
+
+/// A creature tap has no printed mana cost. A tax can require a real payment
+/// before the tap, which may free an ordinary slot or fill it with a bonus.
+/// An absent plan means the tap is free. An error withholds the action.
+pub(super) fn creature_tap_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    components: &[CostComponent],
+    output: Option<ManaColor>,
+) -> Result<Option<crate::mana::PaymentPlan>, &'static str> {
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let _ = (source, components);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(cost) = super::activation_total_mana_cost_with_x(
+        None,
+        components,
+        player,
+        source,
+        state,
+        0,
+        Modifiers::Mana,
+    ) {
+        let mut plan =
+            crate::mana::plan_activation_mana_v1(&cost, 0, player, state, source, &[source])
+                .ok_or("cannot pay the mana ability's activation cost")?;
+        if let Some(color) = output {
+            let index = color.pool_index();
+            if replaced_mana_v1::pool_after_payment(state, player, &plan)[index]
+                >= usize::from(u8::MAX)
+            {
+                // When possible, spend the tax directly from the full lane.
+                plan = crate::mana::pay_from_ordinary_color_v1(&cost, player, state, index)
+                    .ok_or("no room for the borrowed mana")?;
+            }
+        }
+        return Ok(Some(plan));
+    }
+    if output.is_some_and(|c| state.players[player.index()].mana_pool[c.pool_index()] == u8::MAX) {
+        return Err("no room for the borrowed mana");
+    }
+    Ok(None)
 }

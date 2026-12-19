@@ -6572,7 +6572,7 @@ pub(crate) fn activate_cauldron_mana(
     player: PlayerId,
     source: ObjectId,
     index: u8,
-) -> Result<bool, BoundCrossedV1> {
+) -> Result<bool, step_bound_v1::StopV1> {
     step_bound_v1::crossed_v1(state)?;
     let Some(grant) = capture_cauldron_grant(state, source, index).0 else {
         return Ok(false);
@@ -6587,6 +6587,7 @@ pub(crate) fn activate_cauldron_mana(
     let EffectOp::AddMana { colors, .. } = (ability.effect)() else {
         return Ok(false);
     };
+    crate::engine::pay_creature_tap(state, player, source, ability.cost, colors.first().copied())?;
     event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
     event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
     note_cauldron_activation(state, grant);
