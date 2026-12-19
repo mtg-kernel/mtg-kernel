@@ -15,6 +15,8 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone
 
 #[path = "eternal_moon_payment_v1/activation_restrictions.rs"]
 mod activation_restrictions;
+#[path = "eternal_moon_payment_v1/gloom_mana.rs"]
+mod gloom_mana;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -4884,8 +4886,6 @@ fn land_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
         })
         .collect()
 }
-
-mod gloom_mana;
 
 /// The implicit action counts here only for lands with a sole colorless output.
 fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {

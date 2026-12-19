@@ -129,18 +129,19 @@ fn taxed_tap_payment(
     output: ManaColor,
     printed: bool,
 ) -> Result<Option<mana::PaymentPlan>, &'static str> {
-    let tax = crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source);
-    if tax == 0 {
-        return Ok(None);
-    }
-    let cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
-        state,
+    // Quote the same tap-only cost as an immediate creature mana ability.
+    // This includes Gloom and Gadgeteer, and exempts Peacekeeper and Zirda.
+    let Some(cost) = activation_total_mana_cost_with_x(
+        None,
+        &[CostComponent::Tap],
+        player,
         source,
-        Cost {
-            generic: tax,
-            ..Cost::zero()
-        },
-    );
+        state,
+        0,
+        Modifiers::Mana,
+    ) else {
+        return Ok(None);
+    };
     let mut incoming = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed);
     incoming[output.pool_index()] += 1;
     let mut excluded = vec![source];

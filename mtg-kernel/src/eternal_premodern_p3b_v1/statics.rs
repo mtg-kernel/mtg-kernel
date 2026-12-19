@@ -17,7 +17,6 @@ fn gloom_id() -> Option<u16> {
 
 /// One check per source inventory keeps the ordinary payment path from
 /// querying every permanent's current types when no Gloom is active.
-#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn gloom_active(state: &GameState) -> bool {
     active_with_id(state, gloom_id(), GLOOM, None)
         .next()
@@ -49,9 +48,7 @@ pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
             .try_get(source)
             .is_some_and(|live| live.zone == Zone::Battlefield)
         || !crate::engine::object_has_type(state, source, CardType::Enchantment)
-        || active_with_id(state, gloom_id(), GLOOM, None)
-            .next()
-            .is_none()
+        || !gloom_active(state)
     {
         return 0;
     }
