@@ -87,7 +87,7 @@ pub(super) fn describe(
     handles: &Handles,
 ) -> Option<Vec<String>> {
     // The chooser can be the opponent of the resolving effect's controller.
-    // Match only the two relative references used by these search programs.
+    // Match the relative references used by searches and Karn's partition.
     let chooser = if PlayerSeatV1::from(controller) == obs.acting_player {
         PlayerRef::Controller
     } else {
@@ -269,7 +269,7 @@ fn branch(
         E::C6cV1(C6cOpV1::KarnPartitionV1 {
             hand,
             exile: Some(exile),
-        }) => format!(
+        }) if chooser == PlayerRef::Opponent => format!(
             "Put {} into your opponent's hand and exile {}",
             visible(Zone::Library, *hand)?,
             visible(Zone::Library, *exile)?
