@@ -367,6 +367,71 @@ fn schedule_text(pod: &DraftedPod, hash: &str, caps: &GameCaps) -> String {
 }
 
 #[test]
+fn issue1342_legacy_census_rejects_by_name_before_selecting_a_range() {
+    on_big_stack(|| {
+        let pod = DraftedPod::prepare(&pool(), NAMESPACE, 0).unwrap();
+        let hash = format!("{KERNEL_CARDDB_HASH:016x}");
+        let text = schedule_text(&pod, &hash, &TINY_CAPS);
+        let parse = |raw: &str| parse_dealt_schedule(raw, &hash, &TINY_CAPS);
+        let legacy = parse(&text).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let flag = "hand_knowledge_by_name_v2";
+        let last = "/iterations/1/episodes/0/episode";
+
+        // Preserve existing callers that omit the optional schema.
+        let mut old = doc.clone();
+        old.as_object_mut().unwrap().remove("schema");
+        let unnamed = parse(&old.to_string()).unwrap();
+        assert_eq!(unnamed.episodes, legacy.episodes);
+        let mut explicit = doc.clone();
+        explicit[flag] = json!(false);
+        explicit.pointer_mut(last).unwrap()[flag] = json!(false);
+        assert_eq!(parse(&explicit.to_string()).unwrap(), legacy);
+
+        for path in ["", "/iterations/1", "/iterations/1/episodes/0", last] {
+            for (field, marker) in [
+                ("cube_hand_profile", json!("cube-hand/v2")),
+                ("cube_hand_profile", Value::Null),
+                (flag, json!(true)),
+                (flag, json!(1)),
+                (flag, json!("false")),
+                (flag, Value::Null),
+            ] {
+                let mut marked = doc.clone();
+                marked.pointer_mut(path).unwrap()[field] = marker;
+                let error = parse(&marked.to_string()).unwrap_err();
+                assert!(
+                    error.contains("unsupported census hand profile"),
+                    "{path} {field}: {error}"
+                );
+            }
+        }
+        let mut stripped = doc.clone();
+        stripped["schema"] = json!("cube_deal_schedule/v2");
+        assert!(parse(&stripped.to_string())
+            .unwrap_err()
+            .contains("schedule schema"));
+
+        // Last-key-wins parsing would leave precisely the accepted input.
+        for (key, first) in [
+            (
+                "episodes",
+                r#"[{"episode":{"hand_knowledge_by_name_v2":true}}]"#,
+            ),
+            ("episode", r#"{"cube_hand_profile":"cube-hand/v2"}"#),
+        ] {
+            let tag = format!(r#""{key}":"#);
+            let duplicate = text.replacen(&tag, &format!("{tag}{first},{tag}"), 1);
+            assert_ne!(duplicate, text);
+            assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), doc);
+            assert!(parse(&duplicate)
+                .unwrap_err()
+                .contains("duplicate JSON object key"));
+        }
+    });
+}
+
+#[test]
 fn two_runs_of_a_tiny_dealt_schedule_write_identical_lines() {
     on_big_stack(|| {
         let pool = pool();
