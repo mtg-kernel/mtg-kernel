@@ -193,11 +193,10 @@ fn land_entries_stop_before_spending_the_land_play() {
     }
 }
 
-#[test]
-fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
+fn borrowed_elf_tap(name: &str) -> (GameState, ObjectId, u8) {
     let mut state = world();
     let cauldron = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
-    let host = put(&mut state, P0, "Tolarian Terror", Zone::Battlefield);
+    let host = put(&mut state, P0, name, Zone::Battlefield);
     let elf = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
     issue_and_step_for_test(&mut state, Action::ActivateAbility(cauldron, 0)).unwrap();
     let context = stack_context(
@@ -218,6 +217,34 @@ fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
         .find(|(_, card, _, _)| *card == elf)
         .unwrap()
         .0;
+    (state, host, index)
+}
+
+#[test]
+fn cauldron_mana_stops_during_gloom_payment_before_tapping_the_host() {
+    let (mut state, host, index) = borrowed_elf_tap("Enduring Innocence");
+    put(&mut state, P1, "Gloom", Zone::Battlefield);
+    let land = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    let (fits, crossed) = boundary(
+        &state,
+        host,
+        |s| step_without_linked_aura_v1(s, Action::ActivateAbility(host, index)),
+        |e| matches!(e, CommittedEvent::Tap { object } if *object == land),
+    );
+    assert!(fits.objects.get(land).tapped);
+    assert!(fits.objects.get(host).tapped);
+    assert_eq!(fits.players[0].mana_pool[ManaColor::G.pool_index()], 1);
+    assert_eq!(fits.players[0].mana_pool[ManaColor::C.pool_index()], 0);
+    assert!(crossed.objects.get(land).tapped);
+    assert!(!crossed.objects.get(host).tapped);
+    assert_eq!(crossed.players[0].mana_pool, state.players[0].mana_pool);
+    assert_eq!(crossed.engine.mana_ability_activations, 0);
+}
+
+#[test]
+fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
+    let (state, host, index) = borrowed_elf_tap("Tolarian Terror");
     let green = ManaColor::G.pool_index();
     for on_mana in [false, true] {
         let (fits, crossed) = boundary(
@@ -238,6 +265,42 @@ fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
         assert_eq!(crossed.standard_v1, state.standard_v1);
         assert!(crossed.objects.get(host).tapped);
         assert_eq!(crossed.players[0].mana_pool[green], u8::from(on_mana));
+        assert_eq!(crossed.engine.mana_ability_activations, 0);
+        assert_eq!(crossed.engine.last_mana_ability_activator, None);
+    }
+}
+
+#[test]
+fn gwenna_mana_stops_at_the_tap_or_the_complete_restricted_pair() {
+    let mut state = world();
+    let host = put(&mut state, P0, "Gwenna, Eyes of Gaea", Zone::Battlefield);
+    let green = ManaColor::G.pool_index();
+    state.players[0].mana_pool[green] = u8::MAX;
+    for on_mana in [false, true] {
+        let (fits, crossed) = boundary(
+            &state,
+            host,
+            |s| step_without_linked_aura_v1(s, Action::ActivateAbility(host, 14)),
+            |e| {
+                if on_mana {
+                    matches!(e, CommittedEvent::ManaAdded { player: P0, colors }
+                        if colors.as_slice() == [ManaColor::G, ManaColor::G])
+                } else {
+                    matches!(e, CommittedEvent::Tap { object } if *object == host)
+                }
+            },
+        );
+        let units = &fits.players[0].restricted_mana_pool.0;
+        assert_eq!(units.len(), 2);
+        assert_eq!(fits.players[0].mana_pool[green], u8::MAX);
+        assert_eq!(fits.engine.mana_ability_activations, 1);
+        assert!(crossed.objects.get(host).tapped);
+        assert_eq!(crossed.players[0].mana_pool[green], u8::MAX);
+        if on_mana {
+            assert_eq!(&crossed.players[0].restricted_mana_pool.0, units);
+        } else {
+            assert!(crossed.players[0].restricted_mana_pool.0.is_empty());
+        }
         assert_eq!(crossed.engine.mana_ability_activations, 0);
         assert_eq!(crossed.engine.last_mana_ability_activator, None);
     }

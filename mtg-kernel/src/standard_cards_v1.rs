@@ -3852,16 +3852,14 @@ fn red_noncombat_damage_this_turn(state: &GameState, player: PlayerId) -> u32 {
         .map_or(0, |(_, totals)| totals[player.index()])
 }
 
-/// Extra activation restrictions printed on this module's abilities.
+/// Restrictions printed on this module's abilities. The caller checks
+/// the host's locks separately, including for abilities from a donor.
 pub(crate) fn activation_allowed(
     state: &GameState,
     source: ObjectId,
     def: &CardDef,
     ability_index: usize,
 ) -> bool {
-    if activations_locked(state, source) {
-        return false;
-    }
     #[cfg(feature = "eternal-fixtures")]
     if !crate::eternal_vintage_v1::activation_allowed(state, source, def.name, ability_index) {
         return false;
@@ -6574,7 +6572,7 @@ pub(crate) fn activate_cauldron_mana(
     player: PlayerId,
     source: ObjectId,
     index: u8,
-) -> Result<bool, BoundCrossedV1> {
+) -> Result<bool, step_bound_v1::StopV1> {
     step_bound_v1::crossed_v1(state)?;
     let Some(grant) = capture_cauldron_grant(state, source, index).0 else {
         return Ok(false);
@@ -6589,6 +6587,7 @@ pub(crate) fn activate_cauldron_mana(
     let EffectOp::AddMana { colors, .. } = (ability.effect)() else {
         return Ok(false);
     };
+    crate::engine::pay_creature_tap(state, player, source, ability.cost, colors.first().copied())?;
     event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
     event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
     note_cauldron_activation(state, grant);

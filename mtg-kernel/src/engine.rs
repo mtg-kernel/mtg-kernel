@@ -75,6 +75,11 @@ use std::hash::Hash;
 pub(crate) mod resolution_cast_v1;
 pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exiled_land};
 
+mod activation_rules_v1;
+#[cfg(feature = "eternal-fixtures")]
+use activation_rules_v1::Modifiers;
+use activation_rules_v1::{nonmana_allowed, Activation};
+
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
 pub(crate) mod x_choices;
@@ -12793,7 +12798,16 @@ fn activation_total_mana_cost(
     source: ObjectId,
     state: &GameState,
 ) -> Option<Cost> {
-    activation_total_mana_cost_with_x(printed, components, player, source, state, 0)
+    activation_total_mana_cost_with_x(
+        printed,
+        components,
+        player,
+        source,
+        state,
+        0,
+        #[cfg(feature = "eternal-fixtures")]
+        activation_rules_v1::printed_modifiers(state, source, components),
+    )
 }
 
 fn activation_total_mana_cost_with_x(
@@ -12803,14 +12817,21 @@ fn activation_total_mana_cost_with_x(
     source: ObjectId,
     state: &GameState,
     x_value: u8,
+    #[cfg(feature = "eternal-fixtures")] modifiers: Modifiers,
 ) -> Option<Cost> {
-    // Anointed Peacekeeper: abilities of sources with the chosen name cost
-    // {2} more to activate. Gloom: abilities of white enchantments cost {3}
-    // more (eternal wave P3b).
+    // Special actions have no activation modifiers. Gloom includes mana
+    // abilities, whereas Anointed Peacekeeper explicitly exempts them.
     #[cfg(feature = "eternal-fixtures")]
-    let tax = crate::eternal_vintage_v1::activation_tax(state, source).saturating_add(
-        crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source),
-    );
+    let tax = {
+        let named = match modifiers {
+            Modifiers::Special => return printed.copied(),
+            Modifiers::Mana => 0_u8,
+            Modifiers::Nonmana => crate::eternal_vintage_v1::activation_tax(state, source),
+        };
+        named.saturating_add(
+            crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source),
+        )
+    };
     #[cfg(not(feature = "eternal-fixtures"))]
     let tax = 0_u8;
     // Waterbend payments (Aang's Iceberg, Invasion Submersible, Aang, Swift
@@ -12834,9 +12855,11 @@ fn activation_total_mana_cost_with_x(
     // Zirda, the Dawnwaker (eternal wave C8c): non-mana activated abilities
     // you activate cost {2} less, never below one mana.
     #[cfg(feature = "eternal-fixtures")]
-    let total = crate::eternal_cube_c8c_v1::reduce_nonmana_activation(
-        state, player, source, components, total, x_value,
-    );
+    let total = if modifiers == Modifiers::Nonmana {
+        crate::eternal_cube_c8c_v1::reduce_nonmana_activation(state, player, total, x_value)
+    } else {
+        total
+    };
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = x_value;
     // Waterbend taps pay part of that total; the rest is this ability's mana.
@@ -12874,7 +12897,28 @@ fn activation_mana_payment_with_x(
         source,
         state,
         x_value,
+        #[cfg(feature = "eternal-fixtures")]
+        activation_rules_v1::printed_modifiers(state, source, components),
     )
+}
+
+/// Immediate creature mana abilities pay from other sources before tapping.
+/// A crossing during payment stops the activation before either output.
+pub(crate) fn pay_creature_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    components: &[CostComponent],
+    output: Option<ManaColor>,
+) -> Result<(), step_bound_v1::StopV1> {
+    step_bound_v1::crossed_v1(state)?;
+    if let Some(plan) =
+        activation_rules_v1::creature_tap_payment(state, player, source, components, output)?
+    {
+        pay_plan(state, player, &plan);
+        step_bound_v1::crossed_v1(state)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn x_target_is_payable(
@@ -21852,6 +21896,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
             // Printed activated abilities belong to the front face; no
             // back face in the pool has its own.
             for (i, ability) in printed.iter().enumerate() {
+                let kind = Activation::printed(state, id, i as u8, def);
                 // Urza's Saga's chapter II ability is granted, so it stays
                 // while a land-type setter removes the printed ones (305.7).
                 if !(crate::continuous_characteristics_v1::printed_abilities_active(state, id)
@@ -21862,6 +21907,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     || !crate::standard_creatures_v1::activation_allowed(state, id, i)
                     || ability.activation_zone != zone
                     || !activated_ability_face_active(state, id, ability)
+                    || !kind.allowed(state, player, id)
                     || !crate::standard_cards_v1::activation_allowed(state, id, def, i)
                     || (ability.is_loyalty_ability()
                         && ((!sorcery_speed_timing_ok(player, state)
@@ -21881,29 +21927,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 if !crate::standard_statics_v1::activation_condition_met(state, id, i) {
                     continue;
                 }
-                #[cfg(feature = "eternal-fixtures")]
-                if let Some(mana) =
-                    crate::eternal_legacy_e7a_v1::printed_mana_activation(def.name, i)
-                {
-                    use crate::eternal_legacy_e7a_v1::ManaActivation;
-                    // Peacekeeper taxes only nonmana activations. A Guide
-                    // exiles itself from hand and needs one ordinary slot.
-                    let payable = match mana {
-                        ManaActivation::ExertArena => {
-                            replaced_mana_v1::arena_exert_payment(state, player, id).is_some()
-                        }
-                        ManaActivation::ExileGuide(color) => {
-                            state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
-                        }
-                    };
-                    if payable {
-                        out.push((id, 0));
-                    }
-                    continue;
-                }
-                if can_pay_activation_components(ability.cost, player, id, state)
-                    && activation_target_prefix_can_complete(id, ability, &[], state)
-                {
+                if kind.payable(state, player, id, ability) {
                     out.push((id, i as u8));
                 }
             }
@@ -21927,7 +21951,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 if let Some(granted) = equipped_granted_activated_ability(state, id) {
                     let granted_index =
                         equipment_activation_start(state, id, def.activated_abilities.len()) as u8;
-                    if !crate::standard_cards_v1::activations_locked(state, id)
+                    if nonmana_allowed(state, player, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
                         && activation_target_prefix_can_complete(id, &granted, &[], state)
                     {
@@ -21942,7 +21966,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 {
                     if let Ok(index) = u8::try_from(def.activated_abilities.len()) {
                         if crate::continuous_characteristics_v1::printed_abilities_active(state, id)
-                            && !crate::standard_cards_v1::activations_locked(state, id)
+                            && nonmana_allowed(state, player, id)
                             && can_pay_activation_components(retained.cost, player, id, state)
                             && activation_target_prefix_can_complete(id, &retained, &[], state)
                         {
@@ -21957,10 +21981,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some(granted) = crate::eternal_vintage_v1::renamed_saga_construct(state, id)
                 {
-                    if !crate::standard_cards_v1::activations_locked(state, id)
-                        && crate::eternal_lurrus_v1::activation_allowed(state, id)
-                        && crate::eternal_legacy_e5b_v1::activation_allowed(state, id)
-                        && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, id)
+                    if nonmana_allowed(state, player, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
                     {
                         out.push((id, crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX));
@@ -21971,7 +21992,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                         equipment_activation_start(state, id, def.activated_abilities.len())
                             + usize::from(equipped_granted_activated_ability(state, id).is_some());
                     if let Ok(index) = u8::try_from(index) {
-                        if !crate::standard_cards_v1::activations_locked(state, id)
+                        if nonmana_allowed(state, player, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
                             && activation_target_prefix_can_complete(id, &granted, &[], state)
                         {
@@ -21987,7 +22008,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                     crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability(state, id)
                 {
                     if let Ok(index) = u8::try_from(def.activated_abilities.len()) {
-                        if !crate::standard_cards_v1::activations_locked(state, id)
+                        if nonmana_allowed(state, player, id)
                             && (sorcery_speed_timing_ok(player, state) || instant_jace)
                             && !loyalty_ability_activated_this_turn(state, id)
                             && can_pay_activation_components(granted.cost, player, id, state)
@@ -22003,7 +22024,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some(granted) = crate::eternal_cube_c7c_v1::granted_lurker_ability(state, id)
                 {
-                    if !crate::standard_cards_v1::activations_locked(state, id)
+                    if nonmana_allowed(state, player, id)
                         && (sorcery_speed_timing_ok(player, state)
                             || instant_jace
                             || crate::eternal_cube_c6c_v1::emperor_instant_loyalty(state, id))
@@ -22019,10 +22040,7 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 // `SWIFT_RECONFIGURATION_CREW_INDEX`.
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some(granted) = crate::eternal_cube_c9b_v1::granted_crew_ability(state, id) {
-                    if !crate::standard_cards_v1::activations_locked(state, id)
-                        && crate::eternal_lurrus_v1::activation_allowed(state, id)
-                        && crate::eternal_legacy_e5b_v1::activation_allowed(state, id)
-                        && crate::eternal_sideboard_s1a_v1::statics::activation_allowed(state, id)
+                    if nonmana_allowed(state, player, id)
                         && can_pay_activation_components(granted.cost, player, id, state)
                         && activation_target_prefix_can_complete(id, &granted, &[], state)
                     {
@@ -22047,14 +22065,15 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
                 for (index, donor, local, granted) in
                     crate::standard_cards_v1::cauldron_granted_abilities(state, id)
                 {
-                    if !crate::standard_cards_v1::cauldron_activation_allowed(
-                        state, id, donor, local,
-                    ) || (granted.sorcery_speed_only && !sorcery_speed_timing_ok(player, state))
-                    {
-                        continue;
-                    }
-                    if can_pay_activation_components(granted.cost, player, id, state)
-                        && activation_target_prefix_can_complete(id, &granted, &[], state)
+                    let donor_def =
+                        &card_def::CARD_DEFS[state.objects.get(donor).card_def as usize];
+                    let kind = Activation::creature_ability(donor_def, local.into());
+                    if kind.allowed(state, player, id)
+                        && crate::standard_cards_v1::cauldron_activation_allowed(
+                            state, id, donor, local,
+                        )
+                        && (!granted.sorcery_speed_only || sorcery_speed_timing_ok(player, state))
+                        && kind.payable(state, player, id, &granted)
                     {
                         out.push((id, index));
                     }
@@ -22067,12 +22086,6 @@ fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(
     if let Some(companion) = crate::eternal_lurrus_v1::companion_action(state, player) {
         out.push((companion, 0));
     }
-    // Split second (Legolas's Quick Reflexes) and Abeyance: only mana
-    // abilities and special actions.
-    #[cfg(feature = "eternal-fixtures")]
-    out.retain(|&(source, index)| {
-        !crate::eternal_legacy_e9a_v1::statics::activation_blocked(state, player, source, index)
-    });
     out
 }
 
@@ -27721,7 +27734,10 @@ pub(crate) fn validate_pending_activation(
     if pending.cauldron_grant != expected_cauldron {
         return Err("pending Cauldron grant changed".into());
     }
-    if let Some(grant) = pending.cauldron_grant.0 {
+    // Immediate taps and hand special actions never create a pending
+    // record. Recheck live restrictions on announcements, never on a
+    // previously paid ability resolving from its frozen stack source.
+    let kind = if let Some(grant) = pending.cauldron_grant.0 {
         if !crate::standard_cards_v1::cauldron_activation_allowed(
             state,
             pending.source,
@@ -27730,6 +27746,17 @@ pub(crate) fn validate_pending_activation(
         ) {
             return Err("Cauldron activation condition is not met".into());
         }
+        let donor = &card_def::CARD_DEFS[grant.donor.card_def as usize];
+        Activation::creature_ability(donor, grant.local_index.into())
+    } else if pending.full_text_activation_v1.is_empty()
+        && usize::from(pending.ability_index) < def.activated_abilities.len()
+    {
+        Activation::printed(state, pending.source, pending.ability_index, def)
+    } else {
+        Activation::Nonmana
+    };
+    if !kind.uses_announcement() || !kind.allowed(state, pending.controller, pending.source) {
+        return Err("pending activation is not permitted".into());
     }
     if pending.cauldron_grant.0.is_none()
         && pending.full_text_activation_v1.is_empty()
@@ -39023,20 +39050,20 @@ pub(crate) fn step_without_linked_aura_v1(
                 state.priority_player = p;
                 return Ok(());
             }
-            let gwenna = crate::standard_legends_v1::activate_gwenna_mana(state, p, source, index)?;
-            if let Err(crossed) = step_bound_v1::crossed_v1(state) {
-                crossed.settle_at(state, source);
-                return Ok(());
-            }
-            let mana_ability = if gwenna {
-                true
-            } else {
-                match crate::standard_cards_v1::activate_cauldron_mana(state, p, source, index) {
-                    Ok(activated) => activated,
-                    Err(crossed) => {
-                        crossed.settle_at(state, source);
-                        return Ok(());
+            let activated = crate::standard_legends_v1::activate_gwenna_mana(state, p, source, index)
+                .and_then(|gwenna| {
+                    if gwenna {
+                        Ok(true)
+                    } else {
+                        crate::standard_cards_v1::activate_cauldron_mana(state, p, source, index)
                     }
+                });
+            let mana_ability = match activated {
+                Ok(activated) => activated,
+                Err(step_bound_v1::StopV1::Refused(reason)) => return Err(reason),
+                Err(step_bound_v1::StopV1::Crossed(crossed)) => {
+                    crossed.settle_at(state, source);
+                    return Ok(());
                 }
             };
             if mana_ability {
@@ -43324,7 +43351,7 @@ fn full_text_activation_selector(
 ) -> Option<crate::full_text_v1::FullTextAbilityV1> {
     let host = text.host();
     if state.engine.spellbench_neutral_v1.choices
-        || crate::standard_cards_v1::activations_locked(state, host.source)
+        || !nonmana_allowed(state, host.controller, host.source)
     {
         return None;
     }
@@ -43374,7 +43401,7 @@ pub(crate) fn stage_full_text_activation(
         || state.engine.pending_effect.is_some()
         || state.engine.pending_discard.is_some()
         || state.engine.halted.is_some()
-        || crate::standard_cards_v1::activations_locked(state, host.source)
+        || !nonmana_allowed(state, host.controller, host.source)
         || !selector.owns_payment(text.definition())
     {
         return Err("full-text activation is not available in this state".into());
