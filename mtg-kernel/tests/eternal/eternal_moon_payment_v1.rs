@@ -1833,6 +1833,7 @@ fn check_web_untap(state: &mut GameState, actor: PlayerId, land: ObjectId, held:
     let mut loaded = reload_mana_game(state);
     for game in [&mut *state, &mut loaded] {
         next_own_upkeep(game, actor);
+        assert_eq!(game.objects.get(land).zone, Zone::Battlefield);
         assert_eq!(game.objects.get(land).tapped, held);
     }
     assert_eq!(state.state_hash(), loaded.state_hash());
@@ -1941,6 +1942,43 @@ fn tsabos_web_distinguishes_borrowed_mana_from_unaffordable_abilities() {
                 check_web_untap(&mut state, actor, arbor, false);
             }
         }
+    }
+}
+
+#[test]
+fn tsabos_web_keeps_a_cauldron_grant_under_seas_but_not_alpine_moon() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        let cauldron = borrow_abilities(&mut state, actor, arbor, "Surge Engine");
+        put(
+            &mut state,
+            actor.opponent(),
+            "Tsabo's Web",
+            Zone::Battlefield,
+        );
+        act(&mut state, Action::ActivateManaAbility(arbor));
+
+        let mut stripped = state.clone();
+        alpine_moon_naming(&mut stripped, actor.opponent(), "Dryad Arbor");
+        check_web_untap(&mut stripped, actor, arbor, false);
+
+        // Spend the floating green on Seas. Becoming an Island leaves
+        // the earlier grant intact until the Cauldron itself leaves.
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Spreading Seas",
+            &[ManaColor::U],
+            0,
+            &[Target::Object(arbor)],
+        );
+        check_web_untap(&mut state, actor, arbor, true);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(cauldron, Zone::Graveyard),
+        );
+        check_web_untap(&mut state, actor, arbor, false);
     }
 }
 

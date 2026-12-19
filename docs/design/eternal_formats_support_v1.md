@@ -1703,8 +1703,10 @@ Known gaps:
 - Tsabo's Web checks printed abilities, the copy ability retained by Thespian's Stage
   and the Construct ability from Urza's Saga. On creature lands it also counts Viridian
   Longbow's damage ability and nonmana activated abilities granted by Agatha's Soul
-  Cauldron, even when their costs cannot be paid. Borrowed mana abilities still allow
-  untap. A separate Foundations test checks Fishing Pole's bait grant on an animated
+  Cauldron, even when their costs cannot be paid. Spreading Seas leaves these grants
+  intact. An opponent's later Alpine Moon naming the land removes them. Borrowed mana
+  abilities still allow untap. The activation menu can disagree about ability loss
+  (#1386). A separate Foundations test checks Fishing Pole's bait grant on an animated
   Soulstone Sanctuary because that card pool lacks the Web. Other grants are outside
   this check.
 - Dress Down reads printed creature type, so Opalescence's enchantment creatures keep their

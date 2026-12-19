@@ -36753,6 +36753,8 @@ pub(crate) fn equipped_granted_activated_ability(
 /// Tsabo's Web checks the grant itself, even if its host or Equipment
 /// is tapped, its target is missing, or its mana cost cannot be paid.
 pub(crate) fn has_nonmana_equipment_or_cauldron_grant(state: &GameState, host: ObjectId) -> bool {
+    use crate::continuous_characteristics_v1::granted_ability_survives;
+
     if !object_has_type(state, host, CardType::Creature) {
         return false;
     }
@@ -36760,7 +36762,7 @@ pub(crate) fn has_nonmana_equipment_or_cauldron_grant(state: &GameState, host: O
     // A later ability removal can erase them, but a land-type setter cannot.
     if attached_equipment_profiles(state, host).any(|(id, profile)| {
         profile.granted_activated_ability.is_some()
-            && crate::continuous_characteristics_v1::granted_ability_survives(
+            && granted_ability_survives(
                 state,
                 host,
                 state.objects.get(id).v4.layer_timestamp.unwrap_or(0),
@@ -36768,7 +36770,7 @@ pub(crate) fn has_nonmana_equipment_or_cauldron_grant(state: &GameState, host: O
     }) {
         return true;
     }
-    crate::standard_cards_v1::cauldron_granted_abilities(state, host)
+    crate::standard_cards_v1::cauldron_granted_abilities_with(state, host, granted_ability_survives)
         .into_iter()
         .any(|(_, donor, local, _)| {
             let def = &card_def::CARD_DEFS[state.objects.get(donor).card_def as usize];
