@@ -1,5 +1,3 @@
-import { createPlayEngine, decompress, PLAY_BOT_SHA256 } from "../engine/engine.js";
-
 const bytes = new TextEncoder();
 async function digest(buffer) {
   const result = await crypto.subtle.digest("SHA-256", buffer);
@@ -12,19 +10,25 @@ async function get(file) {
   return response;
 }
 
-async function asset(file, pin) {
-  const data = await decompress(await (await get(file)).arrayBuffer());
+async function asset(file, pin, decode = data => new Uint8Array(data)) {
+  const data = await decode(await (await get(file)).arrayBuffer());
   if (data.length !== pin.bytes || await digest(data) !== pin.sha256) {
     throw new Error("Game files changed. Reload to get the latest version.");
   }
   return data;
 }
 
+export async function loadCatalog() {
+  const pins = await (await get("assets.json")).json();
+  return JSON.parse(new TextDecoder().decode(await asset("cards.json", pins.cards)));
+}
+
 export async function load() {
+  const { createPlayEngine, decompress, PLAY_BOT_SHA256 } = await import("../engine/engine.js");
   const pins = await (await get("assets.json")).json();
   if (pins.schema !== 1 || pins.weights.sha256 !== PLAY_BOT_SHA256) throw new Error("Unknown version.");
   const [module, weights] = await Promise.all([
-    asset("play.wasm.gz", pins.wasm).then(wasm => WebAssembly.compile(wasm)),
+    asset("play.wasm.gz", pins.wasm, decompress).then(wasm => WebAssembly.compile(wasm)),
     asset("basilisk-4.bin", pins.weights),
   ]);
   return { engine: await createPlayEngine(module, weights), revision: pins.wasm.sha256 };
@@ -44,6 +48,8 @@ export async function restore(runtime, game) {
     if (!frame.prompt || await fingerprint(frame) !== checksum) throw new Error(mismatch);
     frame = runtime.engine.request({ op: "answer", prompt_seq: frame.prompt.prompt_seq, action_index });
   }
-  if (game.checksum && await fingerprint(frame) !== game.checksum) throw new Error(mismatch);
+  if ((game.answers.length || game.checksum !== undefined) && await fingerprint(frame) !== game.checksum) {
+    throw new Error(mismatch);
+  }
   return frame;
 }

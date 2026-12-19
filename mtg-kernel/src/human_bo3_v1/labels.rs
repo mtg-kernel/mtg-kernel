@@ -4766,6 +4766,69 @@ pub(super) fn label_heartfire_history_v1(
     )
 }
 
+// The engine asks for the first controller's group. Other players' pending
+// triggers may follow it in the public observation.
+pub(super) fn trigger_order(
+    pending: &[crate::rl::PendingTriggerSemanticV2],
+    pending_sources: &[CardStableRefV1],
+    order: &[usize],
+    handles: &Handles,
+    human: PlayerSeatV1,
+    pauper_grants: Option<&[Option<CardStableRefV1>]>,
+) -> Result<String, Error> {
+    if pending_sources.len() != order.len()
+        || pending_sources.len() < 2
+        || pending.len() < order.len()
+    {
+        return Err(Error::UnsupportedPrompt);
+    }
+    let mut sorted = order.to_vec();
+    sorted.sort_unstable();
+    if !sorted.into_iter().eq(0..order.len()) {
+        return Err(Error::UnsupportedPrompt);
+    }
+    let mut descriptions = Vec::new();
+    let mut seen = Vec::new();
+    for &index in order {
+        let source = &pending_sources[index];
+        let trigger = &pending[index];
+        let grant = match pauper_grants {
+            Some(grants) => grants.get(index).ok_or(Error::UnsupportedPrompt)?.as_ref(),
+            None => None,
+        };
+        if trigger.source.as_ref() != Some(source)
+            || trigger.controller != human
+            || seen.contains(&(source, grant))
+        {
+            return Err(Error::UnsupportedPrompt);
+        }
+        seen.push((source, grant));
+        descriptions.push(match (trigger.trigger_kind, grant) {
+            (PendingTriggerKindV2::TriggeredAbility, None) => {
+                format!("Trigger from {}", handles.name(source)?)
+            }
+            (PendingTriggerKindV2::TriggeredAbility, Some(rod)) => format!(
+                "Trigger from {} granted by {}",
+                handles.name(source)?,
+                handles.name(rod)?
+            ),
+            (PendingTriggerKindV2::MadnessOffer, None)
+                if pauper_grants.is_some()
+                    && source.zone == Zone::Exile
+                    && source.owner == human
+                    && definition(source)?.madness_cost.is_some() =>
+            {
+                format!("Madness offer for {}", handles.name(source)?)
+            }
+            (PendingTriggerKindV2::MadnessOffer, _) => return Err(Error::UnsupportedPrompt),
+        });
+    }
+    Ok(format!(
+        "Put triggers on the stack from bottom to top (last resolves first): {}",
+        descriptions.join("; then ")
+    ))
+}
+
 fn label_common(
     action: &A,
     observation: &LabelInput<'_>,
@@ -5557,45 +5620,18 @@ fn label_common(
             pending_sources,
             order,
             ..
-        } => {
-            let pending = &observation
+        } => trigger_order(
+            &observation
                 .projection
                 .surface
                 .engine_context
-                .pending_triggers;
-            if pending_sources.len() != order.len()
-                || pending_sources.len() < 2
-                || pending.len() < order.len()
-            {
-                return Err(Error::UnsupportedPrompt);
-            }
-            let mut sorted = order.clone();
-            sorted.sort_unstable();
-            if sorted != (0..order.len()).collect::<Vec<_>>() {
-                return Err(Error::UnsupportedPrompt);
-            }
-            let mut descriptions = Vec::new();
-            let mut seen = Vec::new();
-            for &index in order {
-                let source = &pending_sources[index];
-                let trigger = &pending[index];
-                if trigger.source.as_ref() != Some(source)
-                    || trigger.controller != human
-                    || trigger.trigger_kind != PendingTriggerKindV2::TriggeredAbility
-                {
-                    return Err(Error::UnsupportedPrompt);
-                }
-                if seen.contains(source) {
-                    return Err(Error::UnsupportedPrompt);
-                }
-                seen.push(source.clone());
-                descriptions.push(format!("Trigger from {}", handles.name(source)?));
-            }
-            format!(
-                "Put triggers on the stack from bottom to top (last resolves first): {}",
-                descriptions.join("; then ")
-            )
-        }
+                .pending_triggers,
+            pending_sources,
+            order,
+            handles,
+            human,
+            None,
+        )?,
         #[cfg(feature = "limited-fdn-fixtures")]
         A::ChooseTriggerOrderNext { .. } => return Err(Error::UnsupportedPrompt),
         // These visible records do not contain enough human meaning. In

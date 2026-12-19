@@ -258,7 +258,7 @@ impl HumanDecisionProjectorV1 {
         if expected.acting_player != self.human_seat {
             return Err(HumanDecisionErrorV1::NotHumanTurn);
         }
-        let (observation, actions, binding) = self.decision_input(session, expected)?;
+        let (mut observation, mut actions, binding) = self.decision_input(session, expected)?;
         let cube_labels = self.cube_labels(session);
         if self.pauper_labels && session.is_cube_v1() {
             return Err(HumanDecisionErrorV1::UnsupportedPrompt);
@@ -275,7 +275,7 @@ impl HumanDecisionProjectorV1 {
             .next_prompt_seq
             .checked_add(1)
             .ok_or(HumanDecisionErrorV1::PromptSequenceExhausted)?;
-        let project = || {
+        let mut project = || {
             #[cfg(feature = "eternal-fixtures")]
             if cube_labels {
                 return visible::cube::project(
@@ -288,6 +288,8 @@ impl HumanDecisionProjectorV1 {
                 );
             }
             if self.pauper_labels {
+                let grants =
+                    pauper::trigger_grants(session.game_state(), &mut observation, &mut actions)?;
                 let choice = session
                     .game_state()
                     .engine
@@ -300,8 +302,16 @@ impl HumanDecisionProjectorV1 {
                     &actions,
                     self.human_seat,
                     self.next_prompt_seq,
+                    Some(&grants),
                     |action, handles| {
-                        pauper::label(action, &observation, handles, self.human_seat, choice)
+                        pauper::label(
+                            action,
+                            &observation,
+                            handles,
+                            self.human_seat,
+                            choice,
+                            &grants,
+                        )
                     },
                 );
             }

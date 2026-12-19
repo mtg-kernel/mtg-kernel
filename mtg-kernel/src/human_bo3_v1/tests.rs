@@ -1291,6 +1291,210 @@ fn pauper_v4_ninjutsu_names_the_hidden_source_only_for_its_owner() {
     );
 }
 
+fn pauper_trigger_menu(mut state: GameState) -> HumanDecisionV1 {
+    // Leave both triggers on the stack after submit for an opponent response.
+    put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
+    put(&mut state, PlayerId::P1, "Mountain", Zone::Battlefield);
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let expected = decision(&session);
+    let human = expected.acting_player;
+    assert_eq!(
+        HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
+    let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+    let prompt = adapter.project_current(&session, expected).unwrap();
+    assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+    assert_eq!(prompt.actions.len(), 2);
+    let parts = |index: usize| {
+        prompt.actions[index]
+            .label
+            .strip_prefix("Put triggers on the stack from bottom to top (last resolves first): ")
+            .unwrap()
+            .split_once("; then ")
+            .unwrap()
+    };
+    let (first, second) = parts(0);
+    assert_ne!(first, second);
+    assert_eq!(parts(1), (second, first));
+    let mut outcomes = Vec::new();
+    for action in &prompt.actions {
+        let mut trial = session.clone();
+        let mut projector = HumanDecisionProjectorV1::new_pauper_v4(human);
+        submit_label(&mut trial, &mut projector, |s| s == action.label);
+        let stack = &trial.game_state().stack;
+        let top = stack.last().expect("top trigger");
+        outcomes.push((top.source, top.v4.granted_by));
+    }
+    assert_ne!(outcomes[0], outcomes[1]);
+    prompt
+}
+
+fn madness_order_state(mixed: bool) -> GameState {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    let player = PlayerId::P0;
+    let spell = if mixed {
+        put(&mut state, player, "Guttersnipe", Zone::Battlefield);
+        "Grab the Prize"
+    } else {
+        "Faithless Looting"
+    };
+    let cast = put(&mut state, player, spell, Zone::Hand);
+    let discard: Vec<_> = (0..if mixed { 1 } else { 2 })
+        .map(|_| put(&mut state, player, "Fiery Temper", Zone::Hand))
+        .collect();
+    put(&mut state, player, "Mountain", Zone::Hand);
+    for _ in 0..3 {
+        put(&mut state, player, "Mountain", Zone::Library);
+    }
+    state.players[0].mana_pool[crate::mana::ManaColor::R.pool_index()] = 3;
+    issue_and_step_for_test(&mut state, Action::CastSpell(cast)).unwrap();
+    for _ in 0..12 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::Discard { .. } => Action::Discard(discard.clone()),
+            Decision::OrderTriggers { pending, .. } if pending.len() == 2 => return state,
+            other => panic!("expected simultaneous triggers, got {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    panic!("no trigger order decision")
+}
+
+#[test]
+fn pauper_v4_orders_both_fiery_temper_offers_after_looting() {
+    let prompt = pauper_trigger_menu(madness_order_state(false));
+    for action in &prompt.actions {
+        assert_eq!(
+            action
+                .label
+                .matches("Madness offer for Fiery Temper [c")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn pauper_v4_orders_madness_and_guttersnipe_after_grab_the_prize() {
+    let prompt = pauper_trigger_menu(madness_order_state(true));
+    for action in &prompt.actions {
+        assert!(action.label.contains("Madness offer for Fiery Temper [c"));
+        assert!(action.label.contains("Trigger from Guttersnipe [c"));
+    }
+}
+
+#[test]
+fn pauper_v4_orders_distinct_rods_on_a_live_or_ceased_hero() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{self, ProposedEvent};
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    let player = PlayerId::P0;
+    let hero = put(&mut state, player, "Hero Token", Zone::Battlefield);
+    for _ in 0..2 {
+        let rod = put(&mut state, player, "Black Mage's Rod", Zone::Battlefield);
+        state.attach_object_exact(rod, 0, hero, 0).unwrap();
+    }
+    let spell = put(&mut state, player, "Thoughtcast", Zone::Hand);
+    state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 5;
+    let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+    let prompt = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+        .project_current(&session, decision(&session))
+        .unwrap();
+    assert!(prompt
+        .actions
+        .iter()
+        .any(|a| a.label.contains("Thoughtcast [c")));
+    issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::OrderTriggers { pending, .. } if pending.len() == 2
+    ));
+    let mut ceased = state.clone();
+    event::propose_and_commit(
+        &mut ceased,
+        ProposedEvent::zone_change(hero, Zone::Graveyard),
+    );
+    assert!(event::cease_to_exist(&mut ceased, hero));
+    for fixture in [state, ceased] {
+        let prompt = pauper_trigger_menu(fixture);
+        for action in &prompt.actions {
+            assert_eq!(
+                action.label.matches("Trigger from Hero Token [c").count(),
+                2
+            );
+            assert_eq!(
+                action
+                    .label
+                    .matches("granted by Black Mage's Rod [c")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let mut state = crate::policy_observation_v6::tests::ready_state();
+        let player = PlayerId::P0;
+        let heroes = [0, 1].map(|_| put(&mut state, player, "Hero Token", Zone::Battlefield));
+        let mut rods =
+            [0, 1].map(|_| put(&mut state, player, "Black Mage's Rod", Zone::Battlefield));
+        if reverse {
+            rods.reverse();
+        }
+        for (hero, rod) in heroes.into_iter().zip(rods) {
+            state.attach_object_exact(rod, 0, hero, 0).unwrap();
+        }
+        let spell = put(&mut state, player, "Thoughtcast", Zone::Hand);
+        state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 5;
+        let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        let before = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, decision(&session))
+            .unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::OrderTriggers { .. }
+        ));
+        let order = pauper_trigger_menu(state);
+        for hero in order.state.public.battlefield[0]
+            .iter()
+            .filter(|row| row.stable.name == "Hero Token")
+        {
+            let rod = &hero.attachments[0];
+            let text = format!(
+                "Trigger from Hero Token [{}] granted by Black Mage's Rod [{}]",
+                hero.stable.handle, rod.handle
+            );
+            assert!(order
+                .actions
+                .iter()
+                .all(|action| action.label.contains(&text)));
+        }
+        if let Some(expected) = &baseline {
+            assert_eq!(&(before, order), expected);
+        } else {
+            baseline = Some((before, order));
+        }
+    }
+}
+
+#[test]
+fn pauper_v4_orders_reject_repeated_sources_without_grant_provenance() {
+    let session = FastActorSessionV1::from_v3_fixture_state(human_trigger_order_state(true));
+    assert_eq!(
+        HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, decision(&session)),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
+}
+
 #[test]
 fn human_blood_activation_names_all_costs_and_binds_the_discard() {
     let mut state = crate::policy_observation_v6::tests::ready_state();

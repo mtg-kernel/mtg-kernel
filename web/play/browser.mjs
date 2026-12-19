@@ -81,6 +81,14 @@ try {
   await dialog.locator(".row").first().tap();
   await dialog.locator(".rules").waitFor();
   await tap("Close");
+  for (const [deck, card, other] of [["CawGates", "The Modern Age", "Vector Glider"], ["Spy", "Sagu Wildling", "Roost Seek"]]) {
+    await tap(deck);
+    await tap("Deck list");
+    await dialog.locator(".row").filter({ hasText: card }).tap();
+    await dialog.getByText(other, { exact: true }).tap();
+    await dialog.locator("details[open] p").waitFor();
+    await tap("Close");
+  }
   await tap("Affinity");
   assert.equal(await button("Affinity").getAttribute("aria-pressed"), "true");
   await tap("Burn");
@@ -92,13 +100,15 @@ try {
   await button("Keep 7").waitFor();
   await shot("deal");
   assert.equal(await page.locator(".hand-grid .card").count(), 7);
+  assert.doesNotMatch(await page.locator(".opening").innerText(), /Goblin Bushwhacker|Experimental Synthesizer/);
   await page.locator(".hand-grid .card").first().tap();
   await dialog.locator(".rules").waitFor();
   await shot("card");
   await tap("Close");
   await tap("Mulligan to 6");
   await page.getByText("Choose a card", { exact: true }).waitFor();
-  await page.locator(".hand-grid .card").first().tap();
+  const spells = page.locator(".hand-grid .card").filter({ hasNotText: "Mountain" });
+  await (await spells.count() ? spells : page.locator(".hand-grid .card")).first().tap();
   await dialog.locator(".action").first().tap();
   await button("Keep 6").waitFor();
   const hand = await page.locator(".hand-grid .card").allTextContents();
@@ -114,6 +124,12 @@ try {
   await tap("Keep 6");
   await page.locator(".battle").waitFor();
   await shot("board");
+  await tap(/Your hand · /);
+  await dialog.locator(".card").first().tap();
+  await dialog.locator(".rules").waitFor();
+  await tap("Back");
+  await dialog.getByText("Your hand", { exact: true }).waitFor();
+  await tap("Close");
   await tap("Zones and stack");
   await dialog.getByText(/Your graveyard/).waitFor();
   await tap("Close");
@@ -139,10 +155,28 @@ try {
   await tap("Concede game");
   await tap("Concede");
   await dialog.getByText("Conceded", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await tap("Rematch");
+  await tap("Keep 7");
+  // Play a passive game using just the public controls. No access to the
+  // worker, hands in storage or test-only deal hooks is needed.
+  for (let steps = 0; steps < 120; steps++) {
+    await page.locator("main:not([aria-busy])").waitFor();
+    if (await dialog.isVisible()) break;
+    const pass = button("Pass priority");
+    if (await pass.isVisible()) await pass.tap();
+    else {
+      await tap(/Choose action \(/);
+      await dialog.locator(".action").first().tap();
+    }
+  }
+  await dialog.getByText(/^(Victory|Defeat|Draw)$/).waitFor();
+  await shot("terminal");
   await tap("Choose decks");
   await page.reload();
   await tap("History");
   assert.match(await dialog.innerText(), /Burn vs Rally/);
+  assert.equal(await dialog.locator(".history-item").count(), 2);
   await tap("Clear history");
   await tap("Clear history");
   await dialog.waitFor({ state: "hidden" });
@@ -151,7 +185,7 @@ try {
   assert.match(await dialog.innerText(), /finished games will appear/);
   assert.deepEqual([...external], []);
   assert.deepEqual(errors, []);
-  console.log(engine.name(), "touch, layout, mulligan, offline resume, play, history and clear passed.");
+  console.log(engine.name(), "touch, layout, mulligan, offline resume, play, concession, terminal and history passed.");
 } finally {
   await browser?.close();
   server?.close();

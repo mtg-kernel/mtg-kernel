@@ -42,13 +42,15 @@ def download(destination: Path) -> None:
 
 def extract(archive: Path) -> tuple[bytes, bytes]:
     # Never unpack or execute the desktop runtime. Read only the published
-    # inference checkpoint and card descriptions after verifying the archive.
+    # inference checkpoint, deck lists and card text after verifying the archive.
     with archive.open("rb") as src:
         if archive.stat().st_size != ZIP_BYTES or hashlib.file_digest(src, "sha256").hexdigest() != ZIP_SHA:
             raise ValueError("Wrong Spellbench player archive")
         with zipfile.ZipFile(src) as player:
             raw = player.read(f"{RUNTIME}weights/{CHECKPOINT}.json")
-            card_data = json.loads(player.read(f"{RUNTIME}python/spellbench/human/manabrew/cards.json"))
+            catalog = f"{RUNTIME}python/spellbench/human/manabrew/"
+            card_data = json.loads(player.read(catalog + "cards.json"))
+            published = json.loads(player.read(catalog + "pauper_decks.json"))["decks"]
     if sha(raw) != CHECKPOINT:
         raise ValueError("Wrong Basilisk 4 checkpoint")
     parameters = json.loads(raw)["parameters"]
@@ -69,7 +71,14 @@ def extract(archive: Path) -> tuple[bytes, bytes]:
     decks = {row["id"]: row["mainboard"]["cards"] for row in pool if row["id"] in DECKS}
     if set(decks) != set(DECKS) or any(sum(c["count"] for c in cards) != 60 for cards in decks.values()):
         raise ValueError("Missing or incomplete deck")
-    for cards in decks.values():
+    for name, cards in decks.items():
+        # Spellbench lists both faces for the single transforming Saga.
+        released = [
+            {"name": card["name"].removesuffix(" // Vector Glider"), "count": card["count"]}
+            for card in published[name]
+        ]
+        if cards != released:
+            raise ValueError(f"{name} differs from the public Basilisk 4 player")
         for card in cards:
             if card["name"] not in card_data:
                 raise ValueError(f'Missing card text for {card["name"]}')

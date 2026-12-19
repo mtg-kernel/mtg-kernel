@@ -28,6 +28,7 @@ jobs:
       - run: npm test
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
+      - run: node --test web/play/save.test.mjs
       - run: python3 -m unittest discover -s site/scripts -p 'test_assemble.py'
       - run: npx playwright install --with-deps chromium
         working-directory: viewer
@@ -37,16 +38,19 @@ jobs:
         run: rustup toolchain install 1.94.1 --profile minimal --component clippy --component rustfmt --target wasm32-wasip1
       - name: Build Play
         run: python3 web/play/build.py --out "$RUNNER_TEMP/play-dist"
-      - name: Assemble and verify Pages site
+      - name: Assemble and scan Pages site
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages" --play-dist "$RUNNER_TEMP/play-dist"
-      - name: Test Play in the assembled site
-        run: node web/play/browser.mjs "$RUNNER_TEMP/live-pages"
+        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages" --play-dist "$RUNNER_TEMP/play-dist" --assemble-only
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: ${{ runner.temp }}/live-pages
           retention-days: 3
+      - name: Test both engines and mobile Play in the assembled site
+        run: |
+          node web/engine/smoke.mjs "$RUNNER_TEMP/live-pages/engine"
+          node web/play/smoke.mjs "$RUNNER_TEMP/live-pages/play"
+          node web/play/browser.mjs "$RUNNER_TEMP/live-pages"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

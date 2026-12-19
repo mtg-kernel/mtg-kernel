@@ -49,6 +49,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--play-dist", type=Path, help="Use already built Play assets.")
+    parser.add_argument("--assemble-only", action="store_true",
+                        help="Leave the engine smoke tests to the CI step that verifies the staged artifact.")
     args = parser.parse_args()
     if args.out.exists() or args.out.is_symlink():
         parser.error("--out must name a fresh directory")
@@ -79,8 +81,9 @@ def main():
     else:
         subprocess.run([*assemble, args.play_dist.resolve()], check=True, cwd=ROOT)
     install_viewer(VIEWER / "dist", out)
-    subprocess.run(["node", ENGINE / "smoke.mjs", out / "engine"], check=True, cwd=ROOT)
-    subprocess.run(["node", PLAY / "smoke.mjs", out / "play"], check=True, cwd=ROOT)
+    if not args.assemble_only:
+        subprocess.run(["node", ENGINE / "smoke.mjs", out / "engine"], check=True, cwd=ROOT)
+        subprocess.run(["node", PLAY / "smoke.mjs", out / "play"], check=True, cwd=ROOT)
 
 
 if __name__ == "__main__":

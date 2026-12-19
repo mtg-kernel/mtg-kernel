@@ -63,6 +63,7 @@ pub struct HumanCardRefV1 {
 
 // Only values already established by the current V6 observation may be used
 // in labels. Canonical action references cannot silently invent visible rows.
+#[derive(Clone)]
 pub(super) struct Handles {
     rows: Vec<(CardStableRefV1, HumanCardRefV1)>,
     current_battlefield: Vec<CardStableRefV1>,
@@ -277,6 +278,127 @@ impl Handles {
         self.canonicalize_parts(state, BTreeMap::new())
     }
 
+    fn canonicalize_pauper(
+        &mut self,
+        state: &HumanVisibleStateV1,
+        observation: &v6::ObservationV6,
+        grants: &[Option<CardStableRefV1>],
+    ) -> Result<(), Error> {
+        let mut roles = BTreeMap::<String, Vec<String>>::new();
+        for (position, rod) in grants.iter().enumerate() {
+            if let Some(rod) = rod {
+                roles
+                    .entry(self.get(rod)?.handle.clone())
+                    .or_default()
+                    .push(format!("grant for pending trigger {position}"));
+            }
+        }
+        // Outside an ordering prompt, two identical Rods attached to the
+        // same host can be interchangeable. Require the complete sorted
+        // public projection to survive a swap, including all attachments,
+        // effects, stack and pending rows. Never use an arena tie-break.
+        if self
+            .rows
+            .iter()
+            .filter(|(_, row)| row.name == "Black Mage's Rod" && row.zone == Zone::Battlefield)
+            .nth(1)
+            .is_none()
+        {
+            return self.canonicalize_parts(state, roles);
+        }
+        let original = self.clone();
+        let preserves_view = |exchanges: &[(&str, &str)]| {
+            let mut swapped = original.clone();
+            for (_, row) in &mut swapped.rows {
+                for &(left, right) in exchanges {
+                    if row.handle == left {
+                        right.clone_into(&mut row.handle);
+                    } else if row.handle == right {
+                        left.clone_into(&mut row.handle);
+                    }
+                }
+            }
+            project_state(observation, &mut swapped).is_ok_and(|other| other == *state)
+        };
+
+        // Two separately equipped Heroes need the same ordering for both
+        // halves of each pair. Compare the visible attributes and roles of
+        // both cards, and prove tied pairs interchangeable together.
+        let cards = &state.public.battlefield;
+        let mut pairs = Vec::new();
+        for hero in cards
+            .iter()
+            .flatten()
+            .filter(|card| card.stable.name == "Hero Token")
+        {
+            let [rod] = hero.attachments.as_slice() else {
+                continue;
+            };
+            if rod.name != "Black Mage's Rod" {
+                continue;
+            }
+            let equipment = cards
+                .iter()
+                .flatten()
+                .find(|card| card.stable == *rod)
+                .ok_or(Error::InvalidVisibleReference)?;
+            if !state.public.object_relations.iter().any(|relation| {
+                matches!(
+                    relation, HumanObjectRelationV1::AttachedTo { object, attached_to }
+                        if object == rod && attached_to == &hero.stable
+                )
+            }) {
+                return Err(Error::InvalidVisibleReference);
+            }
+            pairs.push((hero, equipment));
+        }
+        if pairs.len() > 1 {
+            let mut public_roles = roles.clone();
+            collect_roles(
+                &serde_json::to_value(state).map_err(|_| Error::InvalidVisibleReference)?,
+                &mut Vec::new(),
+                &mut public_roles,
+                &mut BTreeSet::new(),
+            );
+            let key = |card: &HumanPublicCardV1| {
+                Ok::<_, Error>((
+                    without_handles(card)?,
+                    public_roles.get(&card.stable.handle),
+                ))
+            };
+            let mut ordered = Vec::new();
+            for (hero, rod) in pairs {
+                ordered.push((
+                    (key(hero)?, key(rod)?),
+                    &hero.stable.handle,
+                    &rod.stable.handle,
+                ));
+            }
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in ordered.windows(2) {
+                if pair[0].0 == pair[1].0
+                    && !preserves_view(&[(pair[0].1, pair[1].1), (pair[0].2, pair[1].2)])
+                {
+                    return Err(Error::UnsupportedPrompt);
+                }
+            }
+            for (rank, (_, hero, rod)) in ordered.into_iter().enumerate() {
+                for handle in [hero, rod] {
+                    roles
+                        .entry(handle.clone())
+                        .or_default()
+                        .push(format!("equipped Hero pair {rank}"));
+                }
+            }
+        }
+        self.order_handles_with_ties(state, roles, &(), |left, right| {
+            if left.name != "Black Mage's Rod" || left.zone != Zone::Battlefield {
+                return false;
+            }
+            preserves_view(&[(&left.handle, &right.handle)])
+        })
+    }
+
     pub(super) fn canonicalize_parts<E: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
@@ -297,9 +419,19 @@ impl Handles {
     fn order_handles<E: Serialize, P: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
-        mut unary_traits: BTreeMap<String, Vec<String>>,
+        unary_traits: BTreeMap<String, Vec<String>>,
         prepared: &P,
         cube: bool,
+    ) -> Result<(), Error> {
+        self.order_handles_with_ties(state, unary_traits, prepared, |_, _| cube)
+    }
+
+    fn order_handles_with_ties<E: Serialize, P: Serialize>(
+        &mut self,
+        state: &HumanVisibleStateV1<E>,
+        mut unary_traits: BTreeMap<String, Vec<String>>,
+        prepared: &P,
+        allow_tie: impl Fn(&HumanCardRefV1, &HumanCardRefV1) -> bool,
     ) -> Result<(), Error> {
         // This JSON is produced solely from the explicit safe DTO above.
         // It is used internally to order safe fields, never to sanitize an
@@ -383,9 +515,9 @@ impl Handles {
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in keyed.windows(2) {
             // Cube keeps the stable sort's public registration order on ties.
-            if !cube
-                && pair[0].0 == pair[1].0
+            if pair[0].0 == pair[1].0
                 && (pair[0].1 || pair[1].1)
+                && !allow_tie(&pair[0].3, &pair[1].3)
                 && !interchangeable_effect_targets(state, &pair[0].3.handle, &pair[1].3.handle)
             {
                 // Equal membership in every unordered effect set permits
@@ -1389,6 +1521,7 @@ pub(super) fn project_decision(
         actions,
         human,
         prompt_seq,
+        None,
         |action, handles| super::labels::label(action, observation, handles, human),
     )
 }
@@ -1398,6 +1531,7 @@ pub(super) fn project_with_labels(
     actions: &[ActionSemanticV1],
     human: PlayerSeatV1,
     prompt_seq: u64,
+    pauper_grants: Option<&[Option<CardStableRefV1>]>,
     label_for: impl Fn(&ActionSemanticV1, &Handles) -> Result<String, Error>,
 ) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
     if observation.acting_player != human {
@@ -1412,7 +1546,11 @@ pub(super) fn project_with_labels(
     let initial = project_state(observation, &mut handles).map_err(|error| {
         projection_diagnostic_error("initial_state", error, observation, actions, human, None)
     })?;
-    handles.canonicalize(&initial).map_err(|error| {
+    match pauper_grants {
+        Some(grants) => handles.canonicalize_pauper(&initial, observation, grants),
+        None => handles.canonicalize(&initial),
+    }
+    .map_err(|error| {
         projection_diagnostic_error(
             "canonical_handles",
             error,

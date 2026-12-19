@@ -37,14 +37,32 @@ function conditions(card) {
   return notes;
 }
 
+// The public card reference retains its registered name across a transform.
+function faceName(card) {
+  return card.stable.name === "The Modern Age" && card.face_index === 1 ?
+    "Vector Glider" : card.stable.name;
+}
+
 export function cardDetails(card, catalog) {
-  const rules = catalog.cards[card.stable.name];
+  const name = faceName(card);
+  const rules = catalog.cards[name];
+  const otherName = {
+    "The Modern Age": "Vector Glider", "Vector Glider": "The Modern Age",
+    "Sagu Wildling": "Roost Seek", "Roost Seek": "Sagu Wildling",
+  }[name];
+  const other = catalog.cards[otherName];
   const detail = el("div", "rules",
     el("div", "rule-line", el("strong", "", rules?.type_line || (card.is_token ? "Token" : "Card")),
       mana(rules?.mana_cost)),
     rules?.text ? el("p", "", rules.text) : null,
     el("strong", "stats", stats(card, rules)),
     el("small", "", conditions(card).join(" · ")));
+  if (other) {
+    const alternate = el("details", "other-face",
+      el("summary", "", otherName), el("div", "rule-line", other.type_line, mana(other.mana_cost)),
+      el("p", "", other.text), el("strong", "stats", stats({}, other)));
+    detail.append(alternate);
+  }
   return detail;
 }
 
@@ -56,7 +74,7 @@ function targetName(target) {
 
 function stackText(item) {
   const targets = item.targets.map(targetName);
-  return seat(item.controller) + " · " + ref(item.source) +
+  return seat(item.controller) + " · " + describe(item.stack_item_kind) + " · " + ref(item.source) +
     (targets.length ? " → " + targets.join(", ") : "");
 }
 
@@ -83,34 +101,40 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
   const { state, actions } = prompt;
   const field = state.public;
   const combat = combatNotes(field.combat);
+  const selecting = state.policy_context?.private_combat_selection;
+  for (const chosen of selecting?.selected || []) combat.set(chosen.handle, "Selected");
+  if (selecting) combat.set(selecting.current_candidate.handle, "Deciding now");
   const action = (a, cls = "action") => button(cls, a.label, () => play(a));
   const choices = rows => el("div", "choices", ...rows.map(a => action(a)));
   const related = card => actions.filter(a => a.label.includes("[" + card.stable.handle + "]"));
   const inspect = (card, back) => {
     const rows = related(card);
-    show(ref(card.stable), cardDetails(card, catalog),
+    show(faceName(card) + " [" + card.stable.handle + "]", cardDetails(card, catalog),
       combat.has(card.stable.handle) ? el("p", "combat", combat.get(card.stable.handle)) : null,
       rows.length ? choices(rows) : null,
       back ? button("plain wide", [icon("back"), "Back"], back) : null);
   };
-  function tile(card) {
-    const { name, handle } = card.stable;
+  function tile(card, back) {
+    const { handle } = card.stable;
+    const name = faceName(card);
     const rules = catalog.cards[name];
     const available = related(card).length > 0;
     const fight = combat.get(handle);
     const notes = conditions(card);
+    const type = rules?.type_line.match(/Land|Creature|Artifact|Instant|Sorcery|Enchantment/)?.[0];
     const node = button("card" + (available ? " playable" : "") + (card.tapped ? " tapped" : ""), [
+      type ? icon(type) : null,
       el("span", "card-top", el("small", "", handle), mana(rules?.mana_cost)),
       el("strong", "", name),
       el("span", "card-bottom", el("span", fight ? "combat" : "",
         fight || notes[0] || rules?.type_line.split(" - ")[0] || "Card"), el("b", "", stats(card, rules))),
-    ], () => inspect(card), [ref(card.stable), ...notes, fight, available ? "choices available" : null].filter(Boolean).join(", "));
+    ], () => inspect(card, back), [name + " [" + handle + "]", ...notes, fight, available ? "choices available" : null].filter(Boolean).join(", "));
     node.dataset.color = hue(rules);
     return node;
   }
 
   function strip(cards, key, emptyText) {
-    const row = el("div", "strip", ...cards.map(tile));
+    const row = el("div", "strip", ...cards.map(card => tile(card)));
     row.dataset.zone = key;
     if (!cards.length) row.append(el("small", "empty", emptyText));
     return row;
@@ -144,13 +168,13 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
       zone(prefix + "graveyard", field.graveyards[i]);
       if (i && state.known_hand_cards[i].length) zone("Known in Basilisk’s hand", state.known_hand_cards[i]);
       for (const { position, card } of state.known_library_cards[i]) {
-        list.append(button("row", prefix + "library · " + position + " · " + ref(card.stable), () => inspect(card, zones)));
+        list.append(button("row", prefix + "library · #" + (position + 1) + " · " + ref(card.stable), () => inspect(card, zones)));
       }
     }
     zone("Exile", field.exile);
     if (field.stack.length) list.append(el("h3", "", "Stack · top first"));
     for (const item of [...field.stack].reverse()) {
-      list.append(button("row", stackText(item), () => inspect({ stable: item.source }, zones)));
+      list.append(button("row", stackText(item), () => inspect({ stable: item.source, face_index: item.face_index }, zones)));
     }
     show("Zones & stack", list);
   }
@@ -185,21 +209,25 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
     return [top, el("section", "opening", side(1),
       el("h2", "", keep ? "Keep this hand?" : "Choose a card"),
       el("p", "intro", help),
-      el("div", "hand-grid", ...state.own_hand.map(tile))), bar];
+      el("div", "hand-grid", ...state.own_hand.map(card => tile(card)))), bar];
   }
 
   const stack = field.stack.length ? button("stack", [icon("stack"),
     el("span", "", "Stack (" + field.stack.length + ") · " + stackText(field.stack.at(-1)))], zones) : null;
   const search = state.extensions.decision_local_library;
   const hint = pass ? null : el("section", "prompt",
-    el("h3", "", "Choose an action"),
+    el("h3", "", selecting ? "Decide for " + ref(selecting.current_candidate) : "Choose an action"),
+    selecting?.selected.length ? el("small", "", "Selected · " + selecting.selected.map(ref).join(", ")) : null,
     actions.length <= 4 ? choices(actions) : button("secondary wide", "See all " + actions.length + " choices", all));
-  const hand = el("section", "hand", el("h3", "", "Your hand · " + state.own_hand.length),
+  const overview = () => show("Your hand", state.own_hand.length ?
+    el("div", "hand-grid", ...state.own_hand.map(card => tile(card, overview))) : el("p", "", "Your hand is empty."));
+  const hand = el("section", "hand", button("hand-label", [icon("cards"), "Your hand · " + state.own_hand.length], overview),
     strip(state.own_hand, "hand", "Your hand is empty"));
   return [top, el("section", "battle", side(1),
     strip(field.battlefield[1], "opponent", "Basilisk’s battlefield"), stack,
     el("div", "divider", icon("swords")),
     strip(field.battlefield[0], "you", "Your battlefield"), side(0)),
-    hand, ...(search ? [strip(search.cards, "library", "No cards to choose")] : []),
-    ...(hint ? [hint] : []), bar];
+    el("div", "decisions", hand,
+      search ? el("div", "search", el("h3", "", "Library"), strip(search.cards, "library", "No cards to choose")) : null,
+      hint), bar];
 }

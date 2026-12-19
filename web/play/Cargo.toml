@@ -18,7 +18,9 @@ zstd = { path = "../engine/shims/zstd" }
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+# Merge duplicate source tables across codegen units as in the spectator.
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
 

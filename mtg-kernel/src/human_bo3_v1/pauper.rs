@@ -181,18 +181,145 @@ fn selection(purpose: &Selection, card: &str) -> Option<String> {
     })
 }
 
+// Recover only validated, public Equipment grants for the current group.
+// The source of a ceased Hero is absent from the live zone inventory. Its
+// captured battlefield incarnation can still be named in this trigger row.
+pub(super) fn trigger_grants(
+    state: &crate::state::GameState,
+    observation: &mut ObservationV6,
+    actions: &mut [Action],
+) -> Result<Vec<Option<CardStableRefV1>>, Error> {
+    let Some(Action::OrderTriggers {
+        pending_sources, ..
+    }) = actions.first()
+    else {
+        return Ok(Vec::new());
+    };
+    let count = pending_sources.len();
+    let mut grants = vec![None; count];
+    let visible = &mut observation
+        .projection
+        .surface
+        .engine_context
+        .pending_triggers;
+    for (index, grant) in grants.iter_mut().enumerate() {
+        let trigger = state
+            .engine
+            .pending_triggers
+            .get(index)
+            .ok_or(Error::UnsupportedPrompt)?;
+        let Some(equipment) = trigger.granted_by else {
+            continue;
+        };
+        let host = trigger.source_contract.ok_or(Error::UnsupportedPrompt)?;
+        let row = visible.get_mut(index).ok_or(Error::UnsupportedPrompt)?;
+        if trigger.source != host.source
+            || trigger.is_madness_offer
+            || row.controller != PlayerSeatV1::from(trigger.controller)
+            || row.controller != observation.acting_player
+        {
+            return Err(Error::UnsupportedPrompt);
+        }
+        crate::engine::validate_equipment_granted_trigger_contract(
+            state,
+            host,
+            equipment,
+            trigger.controller,
+            &trigger.effect,
+        )
+        .map_err(|_| Error::UnsupportedPrompt)?;
+        let rod = observation
+            .projection
+            .surface
+            .battlefield
+            .iter()
+            .flatten()
+            .map(|card| &card.stable)
+            .find(|card| {
+                card.arena_id == equipment.source.0
+                    && card.zone_change_count == equipment.zone_change_count
+                    && card.card_db_id == equipment.card_def
+            })
+            .ok_or(Error::InvalidVisibleReference)?;
+        if definition(rod)?.name != "Black Mage's Rod" {
+            return Err(Error::UnsupportedPrompt);
+        }
+        *grant = Some(rod.clone());
+        let live =
+            crate::rl::card_ref(state, host.source).map_err(|_| Error::InvalidVisibleReference)?;
+        if row.source.is_some() {
+            if row.source.as_ref() != Some(&live) {
+                return Err(Error::InvalidVisibleReference);
+            }
+            continue;
+        }
+        if !crate::trigger::pending_trigger_ceased_source_v1(state, trigger)
+            || live.zone != Zone::Graveyard
+            || live.card_db_id != host.card_def
+            || definition(&live)?.name != "Hero Token"
+            || Some(live.zone_change_count) != host.zone_change_count.checked_add(1)
+        {
+            return Err(Error::InvalidVisibleReference);
+        }
+        let captured = CardStableRefV1 {
+            arena_id: host.source.0,
+            card_db_id: host.card_def,
+            owner: host.owner.into(),
+            controller: host.controller.into(),
+            zone: host.zone,
+            zone_change_count: host.zone_change_count,
+        };
+        // Edit only the local copies used for display. The V4 binding and
+        // submission continue to use the engine's original action rows.
+        for action in actions.iter_mut() {
+            let Action::OrderTriggers {
+                pending_sources, ..
+            } = action
+            else {
+                return Err(Error::UnsupportedPrompt);
+            };
+            let source = pending_sources
+                .get_mut(index)
+                .ok_or(Error::UnsupportedPrompt)?;
+            if *source != live {
+                return Err(Error::InvalidVisibleReference);
+            }
+            *source = captured.clone();
+        }
+        row.source = Some(captured);
+    }
+    Ok(grants)
+}
+
 pub(super) fn label(
     action: &Action,
     observation: &ObservationV6,
     handles: &Handles,
     human: PlayerSeatV1,
     choice: Option<&Choice>,
+    grants: &[Option<CardStableRefV1>],
 ) -> Result<String, Error> {
     if labels::actor(action) != Some(human) {
         return Err(Error::UnsupportedPrompt);
     }
     let legacy = || labels::label(action, observation, handles, human);
     match action {
+        Action::OrderTriggers {
+            pending_sources,
+            order,
+            ..
+        } => labels::trigger_order(
+            &observation
+                .projection
+                .surface
+                .engine_context
+                .pending_triggers,
+            pending_sources,
+            order,
+            handles,
+            human,
+            Some(grants),
+        ),
         Action::ChooseLondonMulligan {
             mulligan_count,
             mulligan,

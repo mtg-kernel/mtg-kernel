@@ -1,5 +1,6 @@
 import { badge, button, choice, confirmAction, deckChoice, decks, el, hide, icon, sheet, show } from "./ui.js";
 import { board, cardDetails } from "./board.js";
+import { loadCatalog } from "./runtime.js";
 
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
@@ -22,9 +23,9 @@ function about() {
     el("p", "", "Tap a card for its rules and available moves. Highlighted cards have a choice. Actions lists every legal option, including mana abilities, targets and passing priority."),
     el("p", "", "The game takes forced moves automatically. In the game menu you can also pass when your only other choices are mana abilities. Switch this off to float mana."),
     el("h3", "", "On this device"),
-    el("p", "", "Basilisk 4 runs in your browser. The first game downloads the engine and model. Your current game and up to 100 results stay in this browser. Clearing site data removes them. An engine update can make an older game unplayable."),
+    el("p", "", "Basilisk 4 runs in your browser. The first visit downloads the engine and model. Your current game and up to 100 results stay in this browser. Clearing site data removes them. An engine update can make an older game unplayable."),
     el("p", "", "Use your browser’s Add to Home Screen or Install option for quick access."),
-    el("p", "credits", "Built with ", link("../", "MTG Kernel"), ". Card text via Scryfall. Magic: The Gathering is a trademark of Wizards of the Coast. This fan project is unaffiliated with Wizards of the Coast."));
+    el("p", "credits", "Built with ", link("../", "MTG Kernel"), ". Card text via Scryfall. MTG Kernel is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC."));
 }
 
 function showDeck(name, back) {
@@ -222,9 +223,7 @@ async function boot() {
   if (!self.isSecureContext || !self.WebAssembly || !self.DecompressionStream || !sheet.showModal || !crypto.randomUUID) {
     return unavailable("Open Play over HTTPS in a current browser with WebAssembly and gzip support.");
   }
-  const response = await fetch("./cards.json");
-  if (!response.ok) throw new Error();
-  catalog = await response.json();
+  catalog = await loadCatalog();
   worker = new Worker("./worker.js", { type: "module" });
   worker.onmessage = receive;
   worker.onerror = () => {

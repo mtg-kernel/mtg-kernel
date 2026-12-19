@@ -8,6 +8,8 @@ Agents trained here are rated on [Spellbench](https://jackmaiorino.github.io/spe
 
 ## Live games
 
+[Play against Basilisk 4](https://mtg-kernel.github.io/mtg-kernel/play/) on your phone or desktop. Choose from six Pauper decks for a single unrated game. The engine runs on the device, with local saves and game history. See [Play](web/play/) for controls, installation and verification.
+
 On the [live homepage](https://mtg-kernel.github.io/mtg-kernel/), two copies of Basilisk 3 play a new Pauper game in the browser. The page shows the board and the bot's action probabilities as the game unfolds. The page source is in [site/](site/) and the WebAssembly engine is in [web/engine/](web/engine/).
 
 The [Decision Studio](https://mtg-kernel.github.io/mtg-kernel/studio/) retains the recorded replays and search views.
