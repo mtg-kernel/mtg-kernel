@@ -183,6 +183,22 @@ a:hover {
   text-overflow: ellipsis;
 }
 
+.play-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  margin-left: auto;
+  padding: 0 13px;
+  border: 1px solid var(--accent-strong);
+  border-radius: var(--radius-md);
+  background: var(--accent-surface);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .top-nav {
   display: flex;
   align-items: center;
@@ -2745,6 +2761,34 @@ a:hover {
 
   .footer-inner {
     padding: 18px 12px 24px;
+  }
+}
+
+@media (max-width: 560px) {
+  /* Keep the brand and Play together even with a wide system font. */
+  .topbar-inner:has(.play-link) {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 3px 8px;
+    padding-block: 6px 2px;
+  }
+
+  .play-link {
+    padding-inline: clamp(7px, 10vw - 25px, 13px);
+    white-space: normal;
+    text-align: center;
+  }
+
+  .play-link + .top-nav {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+  }
+
+  .play-link + .top-nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 38px;
+    font-size: 13px;
   }
 }
 

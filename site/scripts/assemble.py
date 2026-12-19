@@ -10,6 +10,9 @@ and dotfiles) plus the built WebAssembly assets from `web/engine/dist/` into
 before replacing the destination, and optionally writes a zip archive with
 `index.html` at the archive root.
 
+With `--play-dist`, also includes `site/play/` and the built Play assets and
+adds a link to Play on the homepage.
+
 Supports `--engine-base <absolute-url>` for a demotape-compatible text-only
 bundle that omits `engine.wasm.gz` and `basilisk-3.bin`, keeps `engine.js`,
 `worker.js`, and `basilisk-3.manifest.json` same-origin, and records the
@@ -19,6 +22,7 @@ remote engine base URL in `<meta name="mtgk-engine-base">`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import os
 import re
@@ -52,6 +56,15 @@ DEMOTAPE_REQUIRED_ENGINE_FILES = (
 OPTIONAL_ENGINE_FILES = (
     "receipt.json",
 )
+
+REQUIRED_PLAY_FILES = (
+    "index.html", "app.js", "worker.js", "runtime.js", "store.js", "ui.js", "board.js",
+    "manifest.webmanifest", "sw.js", "play.css", "basilisk.webp", "eye.svg",
+    "icon-192.png", "icon-512.png",
+)
+REQUIRED_PLAY_ASSETS = ("play.wasm.gz", "basilisk-4.bin", "assets.json", "cards.json")
+PLAY_LINK_MARKER = b"<!-- PLAY_LINK -->"
+PLAY_LINK = b'<a class="play-link" href="./play/">Play against Basilisk</a>'
 
 DEMOTAPE_ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".json", ".png"}
 
@@ -119,6 +132,15 @@ ALLOWED_PUBLIC_DRIVE_STRINGS: tuple[bytes, ...] = (
 )
 
 
+# The published Basilisk 4 tensors contain two incidental four-byte matches
+# across float boundaries. Bind these to the exact file, digest, offset and
+# bytes. All user/home patterns remain unconditional failures.
+ALLOWED_WEIGHT_MATCHES = {
+    ("play/basilisk-4.bin", "9afbb26ba74bf1c4ec61e9fd215b75ee236c33faaad27bd39cb6f34f13ab3387"):
+        {(371102, bytes.fromhex("543a5c54")), (406834, bytes.fromhex("423a5c6c"))},
+}
+
+
 def _norm_path(path: Path) -> Path:
     return Path(os.path.normcase(str(path.resolve())))
 
@@ -137,6 +159,7 @@ def validate_output_paths(
     engine_dist: Path,
     script_path: Path,
     zip_path: Path | None,
+    play_dist: Path | None = None,
 ) -> list[str]:
     """Reject dangerous output destinations before deleting or writing anything."""
     errors: list[str] = []
@@ -150,6 +173,8 @@ def validate_output_paths(
         ("engine dist directory", engine_dist),
         ("assemble script directory", script_path.parent),
     ]
+    if play_dist is not None:
+        protected.append(("play dist directory", play_dist))
     for label, prot in protected:
         if paths_overlap(out_dir, prot):
             errors.append(
@@ -207,9 +232,10 @@ def inject_engine_base_meta(index_html_path: Path, engine_base: str) -> None:
     index_html_path.write_text(updated, encoding="utf-8")
 
 
-def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
+def collect_site_files(site_dir: Path, *, include_play: bool = False) -> list[tuple[Path, str]]:
     """Return sorted (source_path, posix_rel_path) pairs for shipped site files."""
     collected: list[tuple[Path, str]] = []
+    excluded_root_dirs = EXCLUDED_SITE_DIRS if include_play else EXCLUDED_SITE_DIRS | {"play"}
     for root, dirs, files in os.walk(site_dir):
         root_path = Path(root)
         rel_root = root_path.relative_to(site_dir)
@@ -218,7 +244,7 @@ def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
         for d in sorted(dirs):
             if d.startswith("."):
                 continue
-            if rel_root == Path(".") and d in EXCLUDED_SITE_DIRS:
+            if rel_root == Path(".") and d in excluded_root_dirs:
                 continue
             if d == "__pycache__":
                 continue
@@ -265,6 +291,17 @@ def collect_engine_files(
             collected.append((opt_path, f"engine/{name}"))
     collected.sort(key=lambda item: item[1])
     return collected
+
+
+def collect_play_assets(play_dist: Path) -> list[tuple[Path, str]]:
+    """Collect only the public build outputs needed by the Play app."""
+    entries = []
+    for name in REQUIRED_PLAY_ASSETS:
+        path = play_dist / name
+        if not path.is_file() or path.is_symlink():
+            raise FileNotFoundError(f"Expected a regular Play asset: {path}")
+        entries.append((path, f"play/{name}"))
+    return entries
 
 
 def read_gzip_members(raw_bytes: bytes) -> tuple[list[tuple[str, bytes]], bytes]:
@@ -350,8 +387,14 @@ def _scan_buffer(
             )
 
     # 2. Check all other drive-rooted paths with ~40 bytes of context, allowing
-    #    only exact known public strings from ALLOWED_PUBLIC_DRIVE_STRINGS.
+    #    only exact known public strings or reviewed, pinned tensor bytes.
+    binary_matches = ()
+    if allow_public_allowlist and scan_label == "play/basilisk-4.bin":
+        binary_matches = ALLOWED_WEIGHT_MATCHES.get((scan_label, hashlib.sha256(scan_bytes).hexdigest()), ())
     for m in DRIVE_ROOTED_PATTERN.finditer(scan_bytes):
+        if (m.start(), m.group()) in binary_matches:
+            allowlisted.append(f"{scan_label} @{m.start()}: exact public tensor match")
+            continue
         if allow_public_allowlist and _is_inside_allowlisted_public_string(
             scan_bytes, m.start(), m.end()
         ):
@@ -524,7 +567,8 @@ def main(argv: list[str] | None = None) -> int:
         default=default_engine_dist,
         help="Path to web/engine/dist/.",
     )
-    parser.add_argument(
+    engine_mode = parser.add_mutually_exclusive_group()
+    engine_mode.add_argument(
         "--engine-base",
         type=str,
         default=None,
@@ -532,6 +576,11 @@ def main(argv: list[str] | None = None) -> int:
             "Absolute http(s) base URL for remote engine.wasm.gz and basilisk-3.bin "
             "(demotape mode: omits binary/archive engine files and injects meta tag)."
         ),
+    )
+    engine_mode.add_argument(
+        "--play-dist",
+        type=Path,
+        help="Directory containing the built Play assets to ship with site/play/.",
     )
     parser.add_argument(
         "--out",
@@ -585,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
 
     site_dir = args.site_dir.resolve()
     engine_dist = args.engine_dist.resolve()
+    play_dist = args.play_dist.resolve() if args.play_dist is not None else None
 
     path_errors = validate_output_paths(
         out_dir=out_dir,
@@ -592,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         engine_dist=engine_dist,
         script_path=script_path,
         zip_path=zip_path,
+        play_dist=play_dist,
     )
     if path_errors:
         print("ERROR: unsafe output path:", file=sys.stderr)
@@ -600,13 +651,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        site_files = collect_site_files(site_dir)
+        site_files = collect_site_files(site_dir, include_play=play_dist is not None)
         engine_files = collect_engine_files(engine_dist, demotape_mode=demotape_mode)
+        play_assets = collect_play_assets(play_dist) if play_dist is not None else []
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    all_entries = site_files + engine_files
+    all_entries = site_files + engine_files + play_assets
     all_entries.sort(key=lambda item: item[1])
 
     seen_rels: set[str] = set()
@@ -619,6 +671,11 @@ def main(argv: list[str] | None = None) -> int:
     if "index.html" not in seen_rels:
         print("ERROR: index.html missing from assembled site root", file=sys.stderr)
         return 1
+    if play_dist is not None:
+        missing = [name for name in REQUIRED_PLAY_FILES if f"play/{name}" not in seen_rels]
+        if missing:
+            print("ERROR: missing Play site files: " + ", ".join(missing), file=sys.stderr)
+            return 1
 
     # Stage everything into a sibling temp directory; never remove out_dir
     # until the entire staging tree passes every validation check.
@@ -635,6 +692,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if engine_base is not None:
             inject_engine_base_meta(staging_dir / "index.html", engine_base)
+        if play_dist is not None:
+            index_path = staging_dir / "index.html"
+            index = index_path.read_bytes()
+            if index.count(PLAY_LINK_MARKER) != 1:
+                print("ERROR: index.html must contain exactly one Play link marker", file=sys.stderr)
+                return 1
+            index_path.write_bytes(index.replace(PLAY_LINK_MARKER, PLAY_LINK))
+            # The browser checks sw.js for updates. Include changes to every
+            # cached dependency, even when only the shared loader changed.
+            version = hashlib.sha256()
+            for rel in sorted(seen_rels):
+                if rel.startswith("play/") or rel == "engine/engine.js":
+                    version.update(rel.encode() + b"\0")
+                    version.update(hashlib.sha256((staging_dir / rel).read_bytes()).digest())
+            worker = staging_dir / "play/sw.js"
+            script = worker.read_bytes()
+            if script.count(b"PLAY_CACHE_VERSION") != 1:
+                print("ERROR: missing Play cache version marker", file=sys.stderr)
+                return 1
+            worker.write_bytes(script.replace(b"PLAY_CACHE_VERSION", version.hexdigest().encode()))
 
         violations: list[str] = []
         allowlisted_notes: list[str] = []

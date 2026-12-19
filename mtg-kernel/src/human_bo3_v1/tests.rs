@@ -566,6 +566,54 @@ fn human_same_characteristics_do_not_erase_asymmetric_effect_membership() {
 }
 
 #[test]
+fn pauper_v4_orders_equal_creatures_under_separate_identical_effects() {
+    use crate::engine::UntilEndOfTurnEffect;
+    // As with two Toxin Analyses on same-turn Myr Enforcers, the cards
+    // match on every visible attribute. Only their effect roles differ.
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let (mut state, mut tokens) = human_team_haste_state(false, 2);
+        if reverse {
+            tokens.reverse();
+        }
+        let template = state.engine.until_end_of_turn.pop().unwrap();
+        for (i, token) in tokens.into_iter().enumerate() {
+            let mut effect = template.clone();
+            let UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids,
+                timestamp,
+                ..
+            } = &mut effect
+            else {
+                panic!("team effect fixture");
+            };
+            *object_ids = vec![token];
+            *timestamp = 1 + i as u64;
+            state.engine.until_end_of_turn.push(effect);
+        }
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let expected = decision(&session);
+        let human = PlayerSeatV1::P0;
+        assert_eq!(
+            HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+            Err(HumanDecisionErrorV1::UnsupportedPrompt)
+        );
+        let prompt = HumanDecisionProjectorV1::new_pauper_v4(human)
+            .project_current(&session, expected)
+            .unwrap();
+        let effects = &prompt.state.public.continuous_effects;
+        assert_eq!(effects.len(), 2);
+        assert_ne!(effects[0].affected_objects, effects[1].affected_objects);
+        assert_ne!(effects[0].timestamp_order, effects[1].timestamp_order);
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+    }
+}
+
+#[test]
 fn human_effect_source_is_not_interchangeable_with_an_equal_affected_card() {
     let (state, _) = human_team_haste_state(false, 2);
     let session = FastActorSessionV1::from_v3_fixture_state(state);
@@ -1136,6 +1184,582 @@ fn submit_label(
         )
         .unwrap();
     visible
+}
+
+#[test]
+fn pauper_v4_london_binds_each_answer_and_keeps_opponent_private() {
+    use crate::card_def::card_id_by_name;
+    use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
+    for first in [PlayerId::P0, PlayerId::P1] {
+        let mut session = FastActorSessionV1::reset_pauper_london_v1(
+            41,
+            13,
+            100,
+            1000,
+            ["Mine".into(), "Other".into()],
+            ["Mountain", "Island"].map(|card| vec![card_id_by_name(card).unwrap(); 60]),
+            first,
+            [Learned; 2],
+        )
+        .unwrap();
+        session.enable_hand_knowledge_by_name_v2().unwrap();
+        let mut mine = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0);
+        let mut other = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P1);
+        let opening = decision(&session);
+        assert_eq!(
+            HumanDecisionProjectorV1::new_v4(opening.acting_player)
+                .project_current(&session, opening),
+            Err(HumanDecisionErrorV1::UnsupportedPrompt)
+        );
+        for seat in [first, first.opponent()] {
+            if seat == PlayerId::P0 {
+                let prompt = submit_label(&mut session, &mut mine, |s| s == "Mulligan to 6");
+                assert_eq!(prompt.state.own_hand.len(), 7);
+                assert!(!serde_json::to_string(&prompt).unwrap().contains("Island"));
+            } else {
+                assert_eq!(
+                    mine.project_current(&session, decision(&session)),
+                    Err(HumanDecisionErrorV1::NotHumanTurn)
+                );
+                submit_label(&mut session, &mut other, |s| s == "Keep 7");
+            }
+        }
+        let bottom = submit_label(&mut session, &mut mine, |s| {
+            s.starts_with("Put Mountain [c")
+        });
+        assert_eq!(bottom.actions.len(), 7);
+        assert!(bottom
+            .actions
+            .iter()
+            .all(|a| a.label.contains("on the bottom")));
+        assert_no_private_keys(&serde_json::to_value(&bottom).unwrap());
+        assert!(!serde_json::to_string(&bottom).unwrap().contains("Island"));
+        let keep = submit_label(&mut session, &mut mine, |s| s == "Keep 6");
+        assert_eq!(keep.state.own_hand.len(), 6);
+        assert_eq!(keep.prompt_seq, bottom.prompt_seq + 1);
+        assert_eq!(
+            session.pauper_opening_record_v1().unwrap().seats[0].kept_hand_size,
+            6
+        );
+    }
+}
+
+#[test]
+fn pauper_v4_activation_and_search_keep_only_visible_handles() {
+    use crate::policy_observation_v6::tests::{forest_search_state, ready_state};
+    let mut state = ready_state();
+    for card in [
+        "Mountain",
+        "Overgrown Battlement",
+        "Hunter's Blowgun",
+        "Krark-Clan Shaman",
+    ] {
+        put(&mut state, PlayerId::P0, card, Zone::Battlefield);
+    }
+    put(&mut state, PlayerId::P0, "Generous Ent", Zone::Hand);
+    state.players[0].mana_pool[crate::mana::ManaColor::G.pool_index()] = 3;
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let human = PlayerSeatV1::P0;
+    let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+    let prompt = adapter
+        .project_current(&session, decision(&session))
+        .unwrap();
+    for text in ["Forestcycling", "with defender", "equip", "without flying"] {
+        assert!(
+            prompt
+                .actions
+                .iter()
+                .any(|a| a.label.contains(text) && a.label.contains("[c")),
+            "{:?}",
+            prompt.actions
+        );
+    }
+    assert_eq!(
+        HumanDecisionProjectorV1::new_v4(human).project_current(&session, decision(&session)),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
+    let mut baseline = None;
+    for (reverse, hidden) in [(false, "Fireblast"), (true, "Lightning Bolt")] {
+        let mut session =
+            FastActorSessionV1::from_v3_fixture_state(forest_search_state(reverse, hidden));
+        let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+        let prompt = submit_label(&mut session, &mut adapter, |s| {
+            s.starts_with("Choose Forest [c")
+        });
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        assert!(!serde_json::to_string(&prompt).unwrap().contains(hidden));
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+        assert!(session.game_state().players[0]
+            .hand
+            .iter()
+            .any(|&card| session.game_state().objects.get(card).name == "Forest"));
+    }
+}
+
+#[test]
+fn pauper_v4_ninjutsu_names_the_hidden_source_only_for_its_owner() {
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    state.step = Step::DeclareBlockers;
+    state.engine.combat.attackers_declared = true;
+    state.engine.combat.blockers_declared = true;
+    let attacker = put(&mut state, PlayerId::P0, "Faerie Seer", Zone::Battlefield);
+    state.objects.get_mut(attacker).tapped = true;
+    state.engine.combat.attackers = vec![attacker];
+    put(&mut state, PlayerId::P0, "Moon-Circuit Hacker", Zone::Hand);
+    put(
+        &mut state,
+        PlayerId::P1,
+        "Ninja of the Deep Hours",
+        Zone::Hand,
+    );
+    state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let expected = decision(&session);
+    let visible = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+        .project_current(&session, expected)
+        .unwrap();
+    assert!(
+        visible
+            .actions
+            .iter()
+            .any(|a| a.label.starts_with("Ninjutsu {U}")
+                && a.label.contains("Moon-Circuit Hacker [c"))
+    );
+    assert!(!serde_json::to_string(&visible)
+        .unwrap()
+        .contains("Ninja of the Deep Hours"));
+    assert_no_private_keys(&serde_json::to_value(&visible).unwrap());
+    assert_eq!(
+        HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P1)
+            .project_current(&session, expected),
+        Err(HumanDecisionErrorV1::NotHumanTurn)
+    );
+}
+
+fn pauper_trigger_menu(mut state: GameState) -> HumanDecisionV1 {
+    // Leave both triggers on the stack after submit for an opponent response.
+    put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
+    put(&mut state, PlayerId::P1, "Mountain", Zone::Battlefield);
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let expected = decision(&session);
+    let human = expected.acting_player;
+    assert_eq!(
+        HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
+    let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+    let prompt = adapter.project_current(&session, expected).unwrap();
+    assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+    assert_eq!(prompt.actions.len(), 2);
+    let parts = |index: usize| {
+        prompt.actions[index]
+            .label
+            .strip_prefix("Put triggers on the stack from bottom to top (last resolves first): ")
+            .unwrap()
+            .split_once("; then ")
+            .unwrap()
+    };
+    let (first, second) = parts(0);
+    assert_ne!(first, second);
+    assert_eq!(parts(1), (second, first));
+    let mut outcomes = Vec::new();
+    for action in &prompt.actions {
+        let mut trial = session.clone();
+        let mut projector = HumanDecisionProjectorV1::new_pauper_v4(human);
+        submit_label(&mut trial, &mut projector, |s| s == action.label);
+        let stack = &trial.game_state().stack;
+        let top = stack.last().expect("top trigger");
+        outcomes.push((top.source, top.v4.granted_by));
+    }
+    assert_ne!(outcomes[0], outcomes[1]);
+    prompt
+}
+
+fn madness_order_state(mixed: bool) -> GameState {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    let player = PlayerId::P0;
+    let spell = if mixed {
+        put(&mut state, player, "Guttersnipe", Zone::Battlefield);
+        "Grab the Prize"
+    } else {
+        "Faithless Looting"
+    };
+    let cast = put(&mut state, player, spell, Zone::Hand);
+    let discard: Vec<_> = (0..if mixed { 1 } else { 2 })
+        .map(|_| put(&mut state, player, "Fiery Temper", Zone::Hand))
+        .collect();
+    put(&mut state, player, "Mountain", Zone::Hand);
+    for _ in 0..3 {
+        put(&mut state, player, "Mountain", Zone::Library);
+    }
+    state.players[0].mana_pool[crate::mana::ManaColor::R.pool_index()] = 3;
+    issue_and_step_for_test(&mut state, Action::CastSpell(cast)).unwrap();
+    for _ in 0..12 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::Discard { .. } => Action::Discard(discard.clone()),
+            Decision::OrderTriggers { pending, .. } if pending.len() == 2 => return state,
+            other => panic!("expected simultaneous triggers, got {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    panic!("no trigger order decision")
+}
+
+#[test]
+fn pauper_v4_orders_both_fiery_temper_offers_after_looting() {
+    let prompt = pauper_trigger_menu(madness_order_state(false));
+    for action in &prompt.actions {
+        assert_eq!(
+            action
+                .label
+                .matches("Madness offer for Fiery Temper [c")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn pauper_v4_orders_madness_and_guttersnipe_after_grab_the_prize() {
+    let prompt = pauper_trigger_menu(madness_order_state(true));
+    for action in &prompt.actions {
+        assert!(action.label.contains("Madness offer for Fiery Temper [c"));
+        assert!(action.label.contains("Trigger from Guttersnipe [c"));
+    }
+}
+
+#[test]
+fn pauper_v4_orders_distinct_rods_on_a_live_or_ceased_hero() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{self, ProposedEvent};
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    let player = PlayerId::P0;
+    let hero = put(&mut state, player, "Hero Token", Zone::Battlefield);
+    for _ in 0..2 {
+        let rod = put(&mut state, player, "Black Mage's Rod", Zone::Battlefield);
+        state.attach_object_exact(rod, 0, hero, 0).unwrap();
+    }
+    let spell = put(&mut state, player, "Thoughtcast", Zone::Hand);
+    state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 5;
+    let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+    let prompt = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+        .project_current(&session, decision(&session))
+        .unwrap();
+    assert!(prompt
+        .actions
+        .iter()
+        .any(|a| a.label.contains("Thoughtcast [c")));
+    issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::OrderTriggers { pending, .. } if pending.len() == 2
+    ));
+    let mut ceased = state.clone();
+    event::propose_and_commit(
+        &mut ceased,
+        ProposedEvent::zone_change(hero, Zone::Graveyard),
+    );
+    assert!(event::cease_to_exist(&mut ceased, hero));
+    for fixture in [state, ceased] {
+        let prompt = pauper_trigger_menu(fixture);
+        for action in &prompt.actions {
+            assert_eq!(
+                action.label.matches("Trigger from Hero Token [c").count(),
+                2
+            );
+            assert_eq!(
+                action
+                    .label
+                    .matches("granted by Black Mage's Rod [c")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+fn check_pauper_rod_hosts(second: &str) {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let mut state = crate::policy_observation_v6::tests::ready_state();
+        let player = PlayerId::P0;
+        let hosts =
+            ["Hero Token", second].map(|name| put(&mut state, player, name, Zone::Battlefield));
+        let mut rods =
+            [0, 1].map(|_| put(&mut state, player, "Black Mage's Rod", Zone::Battlefield));
+        if reverse {
+            rods.reverse();
+        }
+        for (host, rod) in hosts.into_iter().zip(rods) {
+            state.attach_object_exact(rod, 0, host, 0).unwrap();
+        }
+        let spell = put(&mut state, player, "Thoughtcast", Zone::Hand);
+        state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 5;
+        let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        let before = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, decision(&session))
+            .unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::OrderTriggers { .. }
+        ));
+        let order = pauper_trigger_menu(state);
+        for host in order.state.public.battlefield[0]
+            .iter()
+            .filter(|row| !row.attachments.is_empty())
+        {
+            let rod = &host.attachments[0];
+            let text = format!(
+                "Trigger from {} [{}] granted by Black Mage's Rod [{}]",
+                host.stable.name, host.stable.handle, rod.handle
+            );
+            assert!(order
+                .actions
+                .iter()
+                .all(|action| action.label.contains(&text)));
+        }
+        if let Some(expected) = &baseline {
+            assert_eq!(&(before, order), expected);
+        } else {
+            baseline = Some((before, order));
+        }
+    }
+}
+
+#[test]
+fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
+    check_pauper_rod_hosts("Hero Token");
+}
+
+#[test]
+fn pauper_v4_orders_rods_on_a_hero_and_myr_enforcer() {
+    check_pauper_rod_hosts("Myr Enforcer");
+}
+
+#[test]
+fn pauper_v4_orders_attached_and_loose_rods_after_lightning_bolt() {
+    check_pauper_rods_after_bolt(PlayerId::P1);
+    check_pauper_rods_after_bolt(PlayerId::P0);
+}
+
+fn check_pauper_rods_after_bolt(caster: PlayerId) {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let mut state = crate::policy_observation_v6::tests::ready_state();
+        let player = PlayerId::P0;
+        let heroes = [0, 1].map(|_| put(&mut state, player, "Hero Token", Zone::Battlefield));
+        let mut rods =
+            [0, 1].map(|_| put(&mut state, player, "Black Mage's Rod", Zone::Battlefield));
+        if reverse {
+            rods.reverse();
+        }
+        for (host, rod) in heroes.into_iter().zip(rods) {
+            state.attach_object_exact(rod, 0, host, 0).unwrap();
+        }
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+        put(&mut state, player, "Thoughtcast", Zone::Hand);
+        state.players[caster.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 5;
+        if caster != player {
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(heroes[0])))
+            .unwrap();
+        for _ in 0..16 {
+            let next = advance_until_decision(&mut state);
+            if state.objects.get(heroes[0]).zone != Zone::Battlefield {
+                break;
+            }
+            let action = match next {
+                Decision::OrderTriggers { pending, .. } if pending.len() == 2 => {
+                    Action::OrderTriggers(vec![0, 1])
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                other => panic!("unexpected decision resolving Bolt: {other:?}"),
+            };
+            issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        assert_eq!(state.objects.get(heroes[0]).zone, Zone::Graveyard);
+        assert!(state.objects.get(rods[0]).v4.attached_to.is_none());
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let expected = decision(&session);
+        let projected = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, expected);
+        // Only the controller's own Bolt triggers the Rods. Pure Foundations
+        // records their damage through Crystal, which legacy V4 cannot show.
+        // The opponent's Bolt exercises the attached/loose menu in every build.
+        if caster == player
+            && cfg!(all(
+                feature = "limited-fdn-fixtures",
+                not(feature = "standard-magezero-fixtures")
+            ))
+        {
+            assert!(crate::equipment_damage_source_v4::requires_successor(
+                session.game_state()
+            ));
+            let error = crate::rl::observe_policy_v6_unhashed_for_flat_policy(
+                session.game_state(),
+                &crate::policy_surface_v5::PolicySurfaceV5::new_for_session(),
+                player,
+                expected.step,
+                expected.physical_decision_id,
+                expected.substep_index,
+                expected.substep_count,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.0,
+                "Crystal requires its selected public/Human successor"
+            );
+            assert_eq!(projected, Err(HumanDecisionErrorV1::StaleDecision));
+            continue;
+        }
+        let prompt = projected.unwrap_or_else(|error| {
+            panic!(
+                "{error:?}: {}",
+                session.diagnose_current_decision_input_v4(expected)
+            )
+        });
+        assert!(prompt
+            .actions
+            .iter()
+            .any(|a| a.label.contains("Thoughtcast [c")));
+        let board = &prompt.state.public.battlefield[0];
+        let hero = board
+            .iter()
+            .find(|card| card.stable.name == "Hero Token")
+            .unwrap();
+        assert_eq!(hero.attachments.len(), 1);
+        assert_eq!(
+            board
+                .iter()
+                .filter(|card| card.stable.name == "Black Mage's Rod")
+                .count(),
+            2
+        );
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+    }
+}
+
+#[test]
+fn pauper_v4_orders_public_exile_links_independent_of_source_identity() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+    use visible::HumanObjectRelationV1::ExiledBy;
+    for (spell, color, zone, first, links) in [
+        // A token ceases in exile, leaving one empty Journey.
+        (
+            "Journey to Nowhere",
+            ManaColor::W,
+            Zone::Battlefield,
+            "Hero Token",
+            1,
+        ),
+        (
+            "Journey to Nowhere",
+            ManaColor::W,
+            Zone::Battlefield,
+            "Myr Enforcer",
+            2,
+        ),
+        (
+            "Mesmeric Fiend",
+            ManaColor::B,
+            Zone::Hand,
+            "Myr Enforcer",
+            2,
+        ),
+    ] {
+        let mut baseline = None;
+        for reverse in [false, true] {
+            let mut state = crate::policy_observation_v6::tests::ready_state();
+            let mut sources = [0, 1].map(|_| put(&mut state, PlayerId::P0, spell, Zone::Hand));
+            let targets =
+                [first, "Myr Enforcer"].map(|name| put(&mut state, PlayerId::P1, name, zone));
+            put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+            state.players[0].mana_pool[color.pool_index()] = 4;
+            if reverse {
+                sources.reverse();
+            }
+            for (source, target) in sources.into_iter().zip(targets) {
+                issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+                for _ in 0..24 {
+                    let next = advance_until_decision(&mut state);
+                    if state.objects.get(target).zone == Zone::Exile && state.stack.is_empty() {
+                        break;
+                    }
+                    let action = match next {
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        Decision::ChooseTargets { .. } if zone == Zone::Hand => {
+                            Action::ChooseTarget(Target::Player(PlayerId::P1))
+                        }
+                        Decision::ChooseTargets { .. } => {
+                            Action::ChooseTarget(Target::Object(target))
+                        }
+                        Decision::ChooseEffectTargets { .. } => {
+                            Action::ChooseEffectTarget(Target::Object(target))
+                        }
+                        other => panic!("unexpected decision resolving {spell}: {other:?}"),
+                    };
+                    issue_and_step_for_test(&mut state, action).unwrap();
+                }
+                assert_eq!(state.objects.get(target).zone, Zone::Exile);
+            }
+            assert_eq!(state.engine.linked_exile_records.len(), links);
+            let session = FastActorSessionV1::from_v3_fixture_state(state);
+            let expected = decision(&session);
+            let human = PlayerSeatV1::P0;
+            assert_eq!(
+                HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+                Err(HumanDecisionErrorV1::UnsupportedPrompt)
+            );
+            let prompt = HumanDecisionProjectorV1::new_pauper_v4(human)
+                .project_current(&session, expected)
+                .unwrap();
+            let public = &prompt.state.public;
+            assert_eq!(public.object_relations.len(), links);
+            assert!(public.object_relations.iter().all(|link| matches!(link,
+                ExiledBy { object, exiled_by } if exiled_by.name == spell
+                    && public.exile.iter().any(|card| card.stable == *object)
+                    && public.battlefield[0].iter().any(|card| card.stable == *exiled_by)
+            )));
+            assert!(prompt
+                .actions
+                .iter()
+                .any(|a| a.label.starts_with("Play Forest [c")));
+            assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+            if let Some(expected) = &baseline {
+                assert_eq!(&prompt, expected);
+            }
+            baseline = Some(prompt);
+        }
+    }
+}
+
+#[test]
+fn pauper_v4_orders_reject_repeated_sources_without_grant_provenance() {
+    let session = FastActorSessionV1::from_v3_fixture_state(human_trigger_order_state(true));
+    assert_eq!(
+        HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, decision(&session)),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
 }
 
 #[test]

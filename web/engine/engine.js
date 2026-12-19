@@ -70,9 +70,13 @@ function be(value, width) {
   return data;
 }
 
-async function leanFiles(lean) {
-  if (lean.byteLength !== BOT_BYTES || await sha256(lean) !== BOT_SHA256) {
-    throw new Error("Basilisk 3 weights differ from the verified export");
+// Keep the spectator pin independent of the human player's model.
+export const PLAY_BOT_SHA256 = "9afbb26ba74bf1c4ec61e9fd215b75ee236c33faaad27bd39cb6f34f13ab3387";
+
+async function leanFiles(lean, player = false) {
+  const expected = player ? PLAY_BOT_SHA256 : BOT_SHA256;
+  if (lean.byteLength !== BOT_BYTES || await sha256(lean) !== expected) {
+    throw new Error(player ? "Basilisk 4 weights differ from the verified export" : "Basilisk 3 weights differ from the verified export");
   }
   const layout = [
     ["card_embedding.weight", [modelConfig.card_vocab_size, embeddingDim]],
@@ -116,7 +120,7 @@ async function leanFiles(lean) {
   const placeholder = { path: "/model/browser-adapter", bytes: 1, sha256: "0".repeat(64) };
   const manifest = {
     schema: "mtg-kernel-fresh-initialization/v1",
-    lineage_id: "basilisk-3-browser-inference-adapter",
+    lineage_id: player ? "basilisk-4-browser-inference-adapter" : "basilisk-3-browser-inference-adapter",
     initializer: {
       identity: "trainer-seeded-v1", authority: "Python KernelPolicyValueNet.reset_seeded_parameters",
       base_seed: 0, model_init_seed: 6443515232517447393n, seed_derivation: "kernel-python-rl-trainer-sha256-v2",
@@ -133,7 +137,8 @@ async function leanFiles(lean) {
     },
     target: {
       registry: { path: "/model/runtime-registry", sha256: sourceFiles[7].sha256 },
-      card_db_hash: "064a7c989255ab3c", registry_card_count: embeddingRows - 1,
+      // The checked-in Pauper card definitions have evolved since the pinned spectator.
+      card_db_hash: player ? "0777a48028de38d7" : "064a7c989255ab3c", registry_card_count: embeddingRows - 1,
       card_token_rule: "card-token=id+1; padding=0",
       feature_contract_digest: "c4af415a3b0cf1e9c9960dbe2bc2d134c63e9f08206a9a364e113121fea5538b", feature_encoding_digest: "271c0e5a0fdce75663c897e89a9d7280ab1a3bbb6679bd10ecb5f524991952de",
       features_source_sha256: sourceFiles[5].sha256, feature_descriptor_sha256: sourceFiles[6].sha256,
@@ -395,8 +400,16 @@ export async function instantiateEngine(module, files) {
   return { callText, request, memoryBytes: () => memory.buffer.byteLength };
 }
 
-export async function createEngine(module, weights) {
-  const { files, source } = await leanFiles(new Uint8Array(weights));
+export function createEngine(module, weights) {
+  return loadPolicy(module, weights, false);
+}
+
+export function createPlayEngine(module, weights) {
+  return loadPolicy(module, weights, true);
+}
+
+async function loadPolicy(module, weights, player) {
+  const { files, source } = await leanFiles(new Uint8Array(weights), player);
   const engine = await instantiateEngine(module, files);
   engine.request({ op: "load", source });
   files.clear();

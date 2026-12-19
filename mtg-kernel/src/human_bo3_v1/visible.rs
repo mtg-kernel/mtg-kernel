@@ -63,6 +63,7 @@ pub struct HumanCardRefV1 {
 
 // Only values already established by the current V6 observation may be used
 // in labels. Canonical action references cannot silently invent visible rows.
+#[derive(Clone)]
 pub(super) struct Handles {
     rows: Vec<(CardStableRefV1, HumanCardRefV1)>,
     current_battlefield: Vec<CardStableRefV1>,
@@ -275,6 +276,165 @@ impl Handles {
 
     fn canonicalize(&mut self, state: &HumanVisibleStateV1) -> Result<(), Error> {
         self.canonicalize_parts(state, BTreeMap::new())
+    }
+
+    fn canonicalize_pauper(
+        &mut self,
+        state: &HumanVisibleStateV1,
+        observation: &v6::ObservationV6,
+        grants: &[Option<CardStableRefV1>],
+    ) -> Result<(), Error> {
+        let mut roles = BTreeMap::<String, Vec<String>>::new();
+        for (position, rod) in grants.iter().enumerate() {
+            if let Some(rod) = rod {
+                roles
+                    .entry(self.get(rod)?.handle.clone())
+                    .or_default()
+                    .push(format!("grant for pending trigger {position}"));
+            }
+        }
+        // Separate spells can grant precisely the same bonus to two copies
+        // of a creature. Their relative effect order is public and survives
+        // arena renaming, unlike the synthetic timestamps of Equipment.
+        for effect in &state.public.continuous_effects {
+            let Some(order) = effect.timestamp_order else {
+                continue;
+            };
+            if let Some(source) = &effect.source {
+                roles
+                    .entry(source.handle.clone())
+                    .or_default()
+                    .push(format!("source of effect {order}"));
+            }
+            for target in &effect.affected_objects {
+                roles
+                    .entry(target.handle.clone())
+                    .or_default()
+                    .push(format!("target of effect {order}"));
+            }
+        }
+        if state.public.object_relations.is_empty() {
+            return self.canonicalize_parts(state, roles);
+        }
+        let mut public_roles = roles.clone();
+        collect_roles(
+            &serde_json::to_value(state).map_err(|_| Error::InvalidVisibleReference)?,
+            &mut Vec::new(),
+            &mut public_roles,
+            &mut BTreeSet::new(),
+        );
+        let cards = state
+            .public
+            .battlefield
+            .iter()
+            .flatten()
+            .chain(&state.public.exile)
+            .map(|card| (card.stable.handle.as_str(), card))
+            .collect::<BTreeMap<_, _>>();
+        // A historical exile source can remain publicly named in its link
+        // after leaving the battlefield. Never consult its live incarnation.
+        let key = |reference: &HumanCardRefV1| {
+            Ok::<_, Error>((
+                without_handles(reference)?,
+                cards
+                    .get(reference.handle.as_str())
+                    .map(without_handles)
+                    .transpose()?,
+                public_roles.get(&reference.handle),
+            ))
+        };
+
+        // The public links in these decks form groups around one source.
+        // A card with no link gets no role, so otherwise identical attached
+        // and unattached cards (or occupied and empty sources) stay distinct.
+        let mut groups = BTreeMap::new();
+        let mut members = BTreeSet::new();
+        for relation in &state.public.object_relations {
+            let (kind, object, source) = match relation {
+                HumanObjectRelationV1::AttachedTo {
+                    object,
+                    attached_to,
+                } => {
+                    if !cards
+                        .get(attached_to.handle.as_str())
+                        .is_some_and(|host| host.attachments.contains(object))
+                    {
+                        return Err(Error::InvalidVisibleReference);
+                    }
+                    ("attached", object, attached_to)
+                }
+                HumanObjectRelationV1::ExiledBy { object, exiled_by } => {
+                    if object.zone != Zone::Exile {
+                        return Err(Error::InvalidVisibleReference);
+                    }
+                    ("exiled", object, exiled_by)
+                }
+            };
+            if !cards.contains_key(object.handle.as_str())
+                || !members.insert(object.handle.as_str())
+            {
+                return Err(Error::InvalidVisibleReference);
+            }
+            let group = groups
+                .entry(source.handle.as_str())
+                .or_insert_with(|| (source, Vec::new()));
+            group.1.push(((kind, key(object)?), object.handle.as_str()));
+        }
+        if groups.keys().any(|host| members.contains(host)) {
+            // Keep the standard ambiguity checks for overlapping groups.
+            return self.canonicalize_parts(state, roles);
+        }
+        // Ties are safe only if swapping the complete visible references
+        // leaves the sorted public state unchanged, including pending rows.
+        let check_swap = |exchanges: &[(&str, &str)]| {
+            let mut swapped = self.clone();
+            for (_, row) in &mut swapped.rows {
+                for &(left, right) in exchanges {
+                    if row.handle == left {
+                        right.clone_into(&mut row.handle);
+                    } else if row.handle == right {
+                        left.clone_into(&mut row.handle);
+                    }
+                }
+            }
+            if project_state(observation, &mut swapped)? != *state {
+                return Err(Error::UnsupportedPrompt);
+            }
+            Ok(())
+        };
+        let mut ordered = Vec::new();
+        for (host, mut members) in groups.into_values() {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in members.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    check_swap(&[(pair[0].1, pair[1].1)])?;
+                }
+            }
+            let (keys, mut handles): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+            handles.push(host.handle.as_str());
+            ordered.push(((key(host)?, keys), handles));
+        }
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        for pair in ordered.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                let swaps = pair[0]
+                    .1
+                    .iter()
+                    .copied()
+                    .zip(pair[1].1.iter().copied())
+                    .collect::<Vec<_>>();
+                check_swap(&swaps)?;
+            }
+        }
+        for (rank, (_, handles)) in ordered.into_iter().enumerate() {
+            for (member, handle) in handles.into_iter().enumerate() {
+                roles
+                    .entry(handle.to_owned())
+                    .or_default()
+                    .push(format!("relation group {rank} member {member}"));
+            }
+        }
+        self.canonicalize_parts(state, roles)
     }
 
     pub(super) fn canonicalize_parts<E: Serialize>(
@@ -1384,6 +1544,24 @@ pub(super) fn project_decision(
     human: PlayerSeatV1,
     prompt_seq: u64,
 ) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
+    project_with_labels(
+        observation,
+        actions,
+        human,
+        prompt_seq,
+        None,
+        |action, handles| super::labels::label(action, observation, handles, human),
+    )
+}
+
+pub(super) fn project_with_labels(
+    observation: &v6::ObservationV6,
+    actions: &[ActionSemanticV1],
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+    pauper_grants: Option<&[Option<CardStableRefV1>]>,
+    label_for: impl Fn(&ActionSemanticV1, &Handles) -> Result<String, Error>,
+) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
     if observation.acting_player != human {
         return Err(Error::NotHumanTurn);
     }
@@ -1396,7 +1574,11 @@ pub(super) fn project_decision(
     let initial = project_state(observation, &mut handles).map_err(|error| {
         projection_diagnostic_error("initial_state", error, observation, actions, human, None)
     })?;
-    handles.canonicalize(&initial).map_err(|error| {
+    match pauper_grants {
+        Some(grants) => handles.canonicalize_pauper(&initial, observation, grants),
+        None => handles.canonicalize(&initial),
+    }
+    .map_err(|error| {
         projection_diagnostic_error(
             "canonical_handles",
             error,
@@ -1411,17 +1593,16 @@ pub(super) fn project_decision(
     })?;
     let mut choices = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
-        let label =
-            super::labels::label(action, observation, &handles, human).map_err(|error| {
-                projection_diagnostic_error(
-                    "action_label",
-                    error,
-                    observation,
-                    actions,
-                    human,
-                    Some(&choices),
-                )
-            })?;
+        let label = label_for(action, &handles).map_err(|error| {
+            projection_diagnostic_error(
+                "action_label",
+                error,
+                observation,
+                actions,
+                human,
+                Some(&choices),
+            )
+        })?;
         choices.push((
             label,
             u32::try_from(index).map_err(|_| Error::InvalidAction)?,
