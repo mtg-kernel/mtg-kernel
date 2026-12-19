@@ -88,7 +88,6 @@ use std::path::Component;
 pub const TRAJECTORY_CHAIN_SCHEMA_V1: &str = "mtg-kernel-trajectory-chain/v1";
 const SAMPLE_DOMAIN_V1: &[u8] = b"mtg-kernel-trajectory-archive-sample/v1";
 const MAX_SAMPLE_INTERVAL_V1: u32 = 4096;
-const ITERATION_SCHEMA_V1: &str = "mtg-kernel-native-expanded-iteration/v1";
 const SCRATCH_REFUSAL_V1: &str =
     "regeneration needs a fresh absolute scratch directory outside the run";
 
@@ -370,7 +369,9 @@ impl TrajectoryArchiveV1 {
         &self,
         root: &Path,
         identity_at_start: &ExpandedInferenceIdentityV1,
+        config: &NativeExpandedTrainingRunV1,
     ) -> Result<Option<String>, String> {
+        config.check_cube_start_v2(identity_at_start.adam_step)?;
         if self.is_default_full() {
             return Ok(None);
         }
@@ -384,7 +385,7 @@ impl TrajectoryArchiveV1 {
                     identity_at_start.adam_step
                 ),
             )?,
-            Some(pin) => verify_parent_receipt_v1(pin, root, identity_at_start)?,
+            Some(pin) => verify_parent_receipt_v1(pin, root, identity_at_start, config)?,
         }
         Ok(Some(chain_genesis_v1(self.previous_iteration_v1())))
     }
@@ -985,7 +986,7 @@ fn audit_read_pin_v1(pin: &PinnedFileV1) -> Result<Value, String> {
     )?;
     check(digest(&bytes) == pin.sha256, "pinned artifact hash differs")?;
     let record = crate::expanded_deck_training_v1::record_envelope_v1::open_v1(&bytes, SMALL_CAP)?;
-    serde_json::from_slice(&record).map_err(err)
+    strict_metadata_v1(&record)
 }
 
 /// Checks the continued receipt `pin`, reading nothing of its run before
@@ -1001,6 +1002,7 @@ fn verify_parent_receipt_v1(
     pin: &PinnedFileV1,
     own_root: &Path,
     identity_at_start: &ExpandedInferenceIdentityV1,
+    config: &NativeExpandedTrainingRunV1,
 ) -> Result<(), String> {
     let name = |path: Option<&Path>| {
         path.and_then(Path::file_name)
@@ -1029,8 +1031,9 @@ fn verify_parent_receipt_v1(
     let record = audit_read_pin_v1(pin).map_err(|error| {
         format!("trajectory_archive previous_iteration does not open against its pin: {error}")
     })?;
+    config.check_profile_v2(&record, None, true)?;
     check(
-        record["schema"] == ITERATION_SCHEMA_V1 && record["iteration"] == index,
+        record["iteration"] == index,
         "trajectory_archive previous_iteration is not its run's iteration receipt",
     )?;
     check(
@@ -1061,9 +1064,10 @@ fn verify_parent_receipt_v1(
     )?;
     let completion = parent_root.join("completion.json");
     if present_v1(&completion)? {
+        let document = read_json(&completion, SMALL_CAP)?;
+        config.check_profile_v2(&document, Some(&record), false)?;
         let receipts: Vec<PinnedFileV1> =
-            serde_json::from_value(read_json(&completion, SMALL_CAP)?["iterations"].clone())
-                .map_err(err)?;
+            serde_json::from_value(document["iterations"].clone()).map_err(err)?;
         let last = receipts
             .last()
             .ok_or("the continued run's completion pins no receipt")?;
@@ -1203,14 +1207,17 @@ fn check_audited_run_classes_v1(config: &NativeExpandedTrainingRunV1) -> Result<
 fn open_archived_run_v1(root: &Path) -> Result<ArchivedRunV1, String> {
     check(root.is_absolute(), "absolute run directory required")?;
     let manifest = read_json(&root.join("run.json"), SMALL_CAP)?;
-    check(
-        manifest["schema"] == SCHEMA,
-        "not a native expanded training run plan",
-    )?;
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_value(manifest["config"].clone()).map_err(err)?;
     check_audited_run_classes_v1(&config)?;
     config.validate_v1()?;
+    config.check_profile_v2(&manifest, None, false)?;
+    if config.hand_knowledge_by_name_v2 {
+        check(
+            manifest["run_config_sha256"] == identity(&config)?,
+            "Cube run plan configuration differs",
+        )?;
+    }
     check(
         config.output_directory == root,
         "the run directory is not its plan's output directory; trajectories resolve only at \
@@ -1340,7 +1347,7 @@ fn audited_start_v1(run: &ArchivedRunV1) -> Result<AuditedStartV1, String> {
     )?;
     config
         .trajectory_archive
-        .start_chain_v1(&run.root, &loaded.identity)?;
+        .start_chain_v1(&run.root, &loaded.identity, config)?;
     Ok(AuditedStartV1 {
         identity: loaded.identity,
         input_contract,
@@ -1603,10 +1610,10 @@ fn committed_iterations_v1(run: &ArchivedRunV1) -> Result<CommittedRunV1, String
     for index in 0..prefix {
         let receipt_pin = pin(&receipt_path(index))?;
         let receipt = audit_read_pin_v1(&receipt_pin)?;
+        run.config
+            .check_profile_v2(&receipt, Some(&run.manifest), true)?;
         check(
-            receipt["schema"] == ITERATION_SCHEMA_V1
-                && receipt["iteration"] == index
-                && receipt["source"] == value(&current)?,
+            receipt["iteration"] == index && receipt["source"] == value(&current)?,
             "iteration receipt does not continue the run's committed prefix",
         )?;
         // The schedule the plan names for this iteration is the one it ran.
@@ -1727,9 +1734,10 @@ fn committed_iterations_v1(run: &ArchivedRunV1) -> Result<CommittedRunV1, String
         let last = committed
             .last()
             .ok_or("the run completion pins an empty plan")?;
+        run.config
+            .check_profile_v2(document, Some(&run.manifest), false)?;
         check(
-            document["schema"] == SCHEMA
-                && document["complete"] == true
+            document["complete"] == true
                 && document["completed_iterations"] == planned
                 && document["planned_iterations"] == planned,
             "the run completion does not record this run's complete plan",

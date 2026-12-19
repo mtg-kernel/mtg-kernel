@@ -55,6 +55,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod cube_hand_v2;
+
 const SCHEMA: &str = "mtg-kernel-native-expanded-training-run/v1";
 const SMALL_CAP: u64 = 16 * 1024 * 1024;
 const ARTIFACT_CAP: u64 = 512 * 1024 * 1024;
@@ -569,6 +571,19 @@ pub struct NativeExpandedTrainingRunV1 {
         skip_serializing_if = "trajectory_archive_v1::TrajectoryArchiveV1::is_default_full"
     )]
     pub trajectory_archive: trajectory_archive_v1::TrajectoryArchiveV1,
+    /// Successor Cube run identity. Both fields are absent on legacy runs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "cube_hand_v2::profile"
+    )]
+    pub cube_hand_profile: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "cube_hand_v2::omitted",
+        deserialize_with = "crate::expanded_deck_training_v1::cube_hand_v2::present_true"
+    )]
+    pub hand_knowledge_by_name_v2: bool,
 }
 
 fn is_zero_non_natural_fraction(value: &f32) -> bool {
@@ -643,7 +658,13 @@ impl NativeExpandedTrainingRunV1 {
     pub fn from_json_v1(input: &str) -> Result<Self, String> {
         check(input.len() as u64 <= SMALL_CAP, "run config exceeds 16 MiB")?;
         let value = crate::rl::parse_strict_json_value(input).map_err(err)?;
-        serde_json::from_value(value).map_err(err)
+        let named = value.is_object();
+        let config: Self = serde_json::from_value(value).map_err(err)?;
+        check(
+            named || config.schema == SCHEMA,
+            "successor run requires a named map",
+        )?;
+        Ok(config)
     }
 
     pub fn validate_v1(&self) -> Result<(), String> {
@@ -651,6 +672,7 @@ impl NativeExpandedTrainingRunV1 {
     }
 
     fn validate_with_projection_v1(&self) -> Result<Option<CardSemanticsV1>, String> {
+        self.check_cube_schedule_v2()?;
         let mut projection = None;
         // Uniform chairs are measurement-only (Cube M2 T9 `bytes-v1`, T13):
         // they collect through collect_parallel and never train.
@@ -685,7 +707,6 @@ impl NativeExpandedTrainingRunV1 {
                 "card semantics refuses GPU exact learner",
             )?;
         }
-        check(self.schema == SCHEMA, "unknown successor run schema")?;
         check(
             self.encoder_refusal_previous_iteration
                 .as_ref()
@@ -1076,8 +1097,13 @@ fn read_json(path: &Path, cap: u64) -> Result<Value, String> {
     )?;
     let bytes = fs::read(path).map_err(err)?;
     check(bytes.len() as u64 <= cap, "artifact grew beyond bound")?;
-    serde_json::from_slice(&bytes).map_err(err)
+    strict_metadata_v1(&bytes)
 }
+
+fn strict_metadata_v1(bytes: &[u8]) -> Result<Value, String> {
+    crate::rl::parse_strict_json_value(std::str::from_utf8(bytes).map_err(err)?).map_err(err)
+}
+
 fn verify_pin(pin: &PinnedFileV1) -> Result<(), String> {
     verify_pin_in_v1(verified_bytes_cache_v1::global_v1(), pin)
 }
@@ -1164,6 +1190,9 @@ fn read_pin(pin: &PinnedFileV1) -> Result<Value, String> {
 fn read_pin_bounded(pin: &PinnedFileV1, cap: u64) -> Result<Value, String> {
     let bytes = read_pin_bounded_shared_v1(pin, cap)?;
     let record = crate::expanded_deck_training_v1::record_envelope_v1::open_v1(&bytes, cap)?;
+    if cap == SMALL_CAP {
+        return strict_metadata_v1(&record);
+    }
     serde_json::from_slice(&record).map_err(err)
 }
 /// `read_pin_bounded`'s checks, returning the verified bytes as shared bytes:
@@ -1891,14 +1920,20 @@ fn initial_void_context_v1(
     };
     if let Some(pin) = &config.encoder_refusal_previous_iteration {
         let record = read_pin(pin)?;
+        config.check_profile_v2(&record, None, true)?;
         check(
-            record["schema"] == "mtg-kernel-native-expanded-iteration/v1"
-                && record["output_identity"] == value(identity_at_start)?,
+            record["output_identity"] == value(identity_at_start)?,
             "previous encoder refusal iteration does not match the start checkpoint",
         )?;
         let predecessor: EncoderRefusalVoidsCommandV1 =
             serde_json::from_value(record["encoder_refusal_voids"].clone()).map_err(err)?;
         predecessor.validate_v1()?;
+        if config.hand_knowledge_by_name_v2 {
+            check(
+                record["run_config_sha256"] == predecessor.context.run_config_sha256,
+                "previous Cube run and refusal context differ",
+            )?;
+        }
         check(
             predecessor.config == *policy,
             "encoder refusal policy differs from the previous segment",
@@ -2016,6 +2051,7 @@ fn run_plan_v1(
     record_loss_selection_execution(config, &mut manifest);
     record_collection_execution(config, &mut manifest);
     record_trajectory_archive_v1(config, &mut manifest)?;
+    config.record_plan_profile_v2(&mut manifest)?;
     Ok(manifest)
 }
 
@@ -2480,18 +2516,35 @@ fn run_native_expanded_training_observed_v1(
     // continues (or that a trained start names one) before its plan is
     // published, so a refused start leaves no immutable run.json behind and a
     // corrected retry at the same destination can start
-    // (`trajectory_archive_v1`). A default full run keeps its order.
+    // (`trajectory_archive_v1`). A new Cube profile also checks the retry
+    // context before publication. A legacy default full run keeps its order.
     let archive = &config.trajectory_archive;
     let mut converted_initial = converted_initial;
+    let initialize_voids = |identity: &ExpandedInferenceIdentityV1| {
+        config
+            .encoder_refusal_voids
+            .as_ref()
+            .map(|policy| -> Result<_, String> {
+                Ok(EncoderRefusalVoidsCommandV1 {
+                    config: policy.clone(),
+                    context: initial_void_context_v1(config, identity, policy)?,
+                })
+            })
+            .transpose()
+    };
+    let mut checked_voids = None;
     let mut started = None;
-    if fresh_output && !archive.is_default_full() {
+    if fresh_output && (!archive.is_default_full() || config.hand_knowledge_by_name_v2) {
         let start = load_run_start_v1(
             config,
             converted_initial.take(),
             want_initial_carried,
             &mut projection,
         )?;
-        let chain = archive.start_chain_v1(root, &start.0)?;
+        let chain = archive.start_chain_v1(root, &start.0, config)?;
+        if config.hand_knowledge_by_name_v2 {
+            checked_voids = Some(initialize_voids(&start.0)?);
+        }
         started = Some((start, chain));
     }
     if fresh_output {
@@ -2515,7 +2568,7 @@ fn run_native_expanded_training_observed_v1(
                 want_initial_carried,
                 &mut projection,
             )?;
-            let chain = archive.start_chain_v1(root, &start.0)?;
+            let chain = archive.start_chain_v1(root, &start.0, config)?;
             (start, chain)
         }
     };
@@ -2527,16 +2580,10 @@ fn run_native_expanded_training_observed_v1(
             "fixed opponent and learner use different no-state-digest contracts",
         )?;
     }
-    let mut voids = config
-        .encoder_refusal_voids
-        .as_ref()
-        .map(|policy| -> Result<_, String> {
-            Ok(EncoderRefusalVoidsCommandV1 {
-                config: policy.clone(),
-                context: initial_void_context_v1(config, &current_identity, policy)?,
-            })
-        })
-        .transpose()?;
+    let mut voids = match checked_voids {
+        Some(checked) => checked,
+        None => initialize_voids(&current_identity)?,
+    };
     let mut current = config.initial_source.clone();
     let mut history = Vec::new();
     let mut receipts = Vec::new();
@@ -2588,6 +2635,7 @@ fn run_native_expanded_training_observed_v1(
             .map(|options| options.teacher_options_v1(index));
         if complete_path.exists() {
             let receipt = read_json(&complete_path, SMALL_CAP)?;
+            config.check_profile_v2(&receipt, Some(&manifest), true)?;
             check(
                 receipt["iteration"] == index
                     && receipt["source"] == value(&current)?
@@ -3005,6 +3053,7 @@ fn run_native_expanded_training_observed_v1(
         let mut receipt = json!({"schema":"mtg-kernel-native-expanded-iteration/v1", "iteration":index,
             "source":current,"episodes_sha256":episode_digest,"collection":collection,"update":update,
             "output_identity":after,"engine":engine});
+        config.record_profile_v2(&manifest, &mut receipt, true);
         if let Some(record) = &archive_record {
             receipt["trajectory_archive"] = record.clone();
         }
@@ -3106,6 +3155,7 @@ fn run_native_expanded_training_observed_v1(
         chain.as_deref(),
         &retained_iterations,
     );
+    config.record_profile_v2(&manifest, &mut result, false);
     let final_path = root.join("completion.json");
     if complete {
         if final_path.exists() {
@@ -3177,6 +3227,7 @@ mod verified_pin_tests;
 mod tests {
     use super::*;
 
+    mod cube_hand_tests;
     mod trajectory_archive_tests;
 
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
@@ -3279,6 +3330,8 @@ mod tests {
         NativeExpandedTrainingRunV1 {
             card_semantics: None,
             trajectory_archive: Default::default(),
+            cube_hand_profile: None,
+            hand_knowledge_by_name_v2: false,
             schema: SCHEMA.into(),
             initial_source: source.clone(),
             opponents: vec![NamedExpandedOpponentV1 {
@@ -3298,6 +3351,7 @@ mod tests {
                         max_physical_decisions: 4000,
                         max_policy_steps: 40000,
                         cube_flat_action_contract: false,
+                        hand_knowledge_by_name_v2: false,
                         flat_v9: false,
                         max_stack_objects: None,
                         opponent: None,
@@ -4556,6 +4610,10 @@ mod tests {
 
     #[test]
     fn collection_schedule_check_admits_a_ledgered_retry_seed_and_nothing_else() {
+        check_ledgered_schedule(schedule().iterations[0].episodes[0].episode.clone());
+    }
+
+    fn check_ledgered_schedule(episode: ExpandedEpisodeV1) {
         let directory = temporary_directory("ledgered-schedule");
         let write = |name: &str, document: &Value| -> PinnedFileV1 {
             let bytes = serde_json::to_vec(document).unwrap();
@@ -4566,8 +4624,6 @@ mod tests {
                 sha256: digest(&bytes),
             }
         };
-        let plan = schedule();
-        let episode = plan.iterations[0].episodes[0].episode.clone();
         let retry_seed =
             crate::expanded_deck_training_v1::derived_retry_seed_v1(&episode.id, episode.seed, 1);
         let mut retried = episode.clone();
@@ -4636,6 +4692,16 @@ mod tests {
             .unwrap_err(),
             "collection episode assignment differs"
         );
+        if retried.hand_knowledge_by_name_v2 {
+            // A correct retry seed does not authorize changing the game.
+            retried.hand_knowledge_by_name_v2 = false;
+            let stripped = write("stripped.json", &json!({"episode": retried}));
+            assert_eq!(
+                validate_collection_episodes(&collection(&stripped, Some(&ledger)), &episodes)
+                    .unwrap_err(),
+                "collection episode assignment differs"
+            );
+        }
         // T15: void metadata the run did not declare is refused, even with an
         // empty void ledger.
         for key in [
@@ -5069,6 +5135,7 @@ mod tests {
                         max_physical_decisions: 100_000,
                         max_policy_steps: 1_000_000,
                         cube_flat_action_contract: false,
+                        hand_knowledge_by_name_v2: false,
                         flat_v9: false,
                         max_stack_objects: None,
                         runtime_rules: None,
@@ -5089,6 +5156,8 @@ mod tests {
             NativeExpandedTrainingRunV1 {
                 card_semantics: None,
                 trajectory_archive: Default::default(),
+                cube_hand_profile: None,
+                hand_knowledge_by_name_v2: false,
                 schema: SCHEMA.into(),
                 initial_source,
                 opponents: vec![],

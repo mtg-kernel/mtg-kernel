@@ -57,6 +57,91 @@ impl Drop for TempTestDir {
     }
 }
 
+/// Exercise the trainer CLI itself. A mixed schedule must fail in the
+/// validation-only path even when its malformed row is in a later iteration.
+#[test]
+fn issue1342_native_validation_requires_the_profile_before_play() {
+    use serde_json::{json, Value};
+    use std::process::Command;
+    let root = TempTestDir::new("hand-profile");
+    let land = mtg_kernel::card_def::card_id_by_name("Island").unwrap();
+    let lists = ["one", "two"].map(|label| {
+        json!({
+            "label": label, "mainboard": vec![land; 40], "sideboard": []
+        })
+    });
+    let iterations = ["a", "b"].map(|id| {
+        json!({"episodes": [{
+            "opponent":{"kind":"current"},
+            "episode": {
+                "id":id, "seed":3, "starting_player":0, "learner_seat":1,
+                "registered":lists, "selected":lists, "postboard":false,
+                "max_physical_decisions":16384, "max_policy_steps":32768,
+                "max_stack_objects":128, "deck_format":"limited40-v1", "opening":"london-v1",
+                "priority_windows":["engine-windows-v1","engine-windows-v1"],
+                "mulligan_modes":["learned","learned"], "flat_v9":true,
+                "cube_flat_action_contract":true, "hand_knowledge_by_name_v2":true
+            }
+        }]})
+    });
+    let doc = json!({
+        "schema":"mtg-kernel-native-expanded-training-run/cube-hand-v2",
+        "cube_hand_profile":"cube-hand/v2", "hand_knowledge_by_name_v2":true,
+        "opponents":[], "iterations":iterations, "learning_rate":0.0001, "value_coefficient":0.5,
+        "output_directory":root.join("never-created"),
+        "initial_source":{
+            "play_import":{"path":root.join("never-opened"),"sha256":"0".repeat(64)},
+            "feature_transfer":{"expected_feature_contract_digest":"a".repeat(64),
+                                "expected_feature_encoding_digest":"b".repeat(64)},
+            "checkpoint":null
+        }
+    });
+    let validate = |config: &Value, success| {
+        let bytes = serde_json::to_vec(config).unwrap();
+        let path = root.join("config.json");
+        fs::write(&path, &bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_native_expanded_training_run_v1"))
+            .arg("--validate-config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if success {
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["config_sha256"], sha256_hex(&bytes));
+            assert_eq!(receipt["episode_count"], 2);
+            assert_eq!(receipt["native_execution"], false);
+            assert_eq!(receipt["model_loaded"], false);
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Cube hand profile"));
+        }
+        assert!(!root.join("never-created").exists());
+    };
+    validate(&doc, true);
+    let mut mixed = doc.clone();
+    mixed["iterations"][1]["episodes"][0]["episode"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hand_knowledge_by_name_v2");
+    validate(&mixed, false);
+    mixed["iterations"][0]["episodes"][0]["episode"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hand_knowledge_by_name_v2");
+    validate(&mixed, false);
+    let mut stripped = doc;
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("cube_hand_profile");
+    validate(&stripped, false);
+}
+
 fn pool() -> CubePool {
     CubePool::from_json_texts(
         include_str!("../../../data/cube_v1/mtgo_vintage_cube_20261007.json"),

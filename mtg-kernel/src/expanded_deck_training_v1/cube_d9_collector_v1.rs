@@ -325,6 +325,7 @@ fn episode_v1(request: &FastSessionRequest, starting_player: u8) -> ExpandedEpis
         deck_format: Some(DeckFormatV1::Limited40V1),
         max_stack_objects: request.caps.max_stack_objects,
         cube_flat_action_contract: true,
+        hand_knowledge_by_name_v2: false,
         flat_v9: true,
     }
 }

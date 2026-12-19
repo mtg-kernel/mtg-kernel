@@ -97,7 +97,7 @@ type Result<T> = std::result::Result<T, RlContractError>;
 /// A raw JSON value whose deserializer rejects duplicate object keys at every
 /// nesting level. `serde_json::Value` otherwise accepts duplicates using
 /// last-key-wins semantics, which is unsafe at the policy artifact boundary.
-struct StrictJsonValue(serde_json::Value);
+pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>

@@ -33,9 +33,10 @@ struct PartV1 {
     episodes: Vec<ExpandedEpisodeV1>,
 }
 
-fn check_episode(episode: &ExpandedEpisodeV1) -> Result<(), String> {
+pub(super) fn check_episode(episode: &ExpandedEpisodeV1) -> Result<(), String> {
     ensure(
-        episode.flat_v9
+        !episode.hand_knowledge_by_name_v2
+            && episode.flat_v9
             && episode.cube_flat_action_contract
             && episode.deck_format == Some(DeckFormatV1::Limited40V1)
             && episode.opening == Some(PauperOpeningV1::LondonV1)

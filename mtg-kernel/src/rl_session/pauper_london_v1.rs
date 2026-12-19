@@ -249,6 +249,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::V3,
+            false,
         )
     }
 
@@ -264,6 +265,7 @@ impl FastActorSessionV1 {
         modes: [PauperMulliganModeV1; 2],
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         Self::reset_pauper_london_with_contract_v1(
             episode_id,
@@ -277,6 +279,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            hand_knowledge_by_name_v2,
         )
     }
 
@@ -293,6 +296,7 @@ impl FastActorSessionV1 {
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
         let engine_windows = windows.contains(&EngineWindowsV1);
@@ -344,6 +348,9 @@ impl FastActorSessionV1 {
                 .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
             (deck_hashes, state, surface)
         };
+        if hand_knowledge_by_name_v2 {
+            state.enable_hand_knowledge_by_name_v2();
+        }
         london_mulligan_v1::enable_london_mulligans_v1(&mut state)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
         // Both branches (engine windows or not) are limited40-v1 when the
@@ -378,6 +385,11 @@ impl FastActorSessionV1 {
             })),
             terminal: None,
         };
+        #[cfg(test)]
+        assert_eq!(
+            session.state.hand_knowledge_by_name_v2,
+            hand_knowledge_by_name_v2
+        );
         session.advance_to_decision_or_terminal();
         Ok(session)
     }

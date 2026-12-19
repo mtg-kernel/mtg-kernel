@@ -112,6 +112,7 @@ fn the_cube_fast_session_settles_a_crossed_answer_before_any_scan() {
         PlayerId::P0,
         [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
         Some(crate::sideboard::DeckFormatV1::Limited40V1),
+        false,
     )
     .unwrap();
     assert!(session.is_cube_v1());

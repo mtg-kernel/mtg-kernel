@@ -8933,6 +8933,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::V2,
+            false,
             |_| Ok(()),
         )
         .map(|(session, ())| session)
@@ -8950,14 +8951,18 @@ impl FastActorSessionV1 {
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
+        hand_knowledge_by_name_v2: bool,
         record: impl FnOnce(&crate::state::GameState) -> Result<T, RlSessionError>,
     ) -> Result<(Self, T), RlSessionError> {
-        let (deck_hashes, state) = build_session_deck_pair_state_from_explicit_decks(
+        let (deck_hashes, mut state) = build_session_deck_pair_state_from_explicit_decks(
             &mainboards,
             pair_environment_seed,
             starting_player,
             deck_format,
         )?;
+        if hand_knowledge_by_name_v2 {
+            state.enable_hand_knowledge_by_name_v2();
+        }
         // The first policy advance can change the hand or library. Observe
         // the actual deal once here. Ordinary and Cube callers request ().
         let receipt = record(&state)?;
@@ -8990,6 +8995,11 @@ impl FastActorSessionV1 {
             pauper_london_v1: None,
             terminal: None,
         };
+        #[cfg(test)]
+        assert_eq!(
+            session.state.hand_knowledge_by_name_v2,
+            hand_knowledge_by_name_v2
+        );
         session.advance_to_decision_or_terminal();
         Ok((session, receipt))
     }
