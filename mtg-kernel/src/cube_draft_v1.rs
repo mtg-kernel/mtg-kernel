@@ -22,6 +22,7 @@ use crate::limited_session_v1::{
     CustomCardCountV1, CustomDeckV1, LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedRequestV1,
 };
 use crate::mana::{ManaColor, Pip};
+pub(crate) use crate::rl_session::CubeDealtResetV2;
 use crate::rl_session::RlSessionTerminalV1;
 use crate::state::{SplitMix64, Zone};
 use serde::{Deserialize, Serialize};
@@ -1385,38 +1386,19 @@ pub fn play_seeded_game_tallied(
     play_seated_game(decks, [0, 1], seed, episode, caps)
 }
 
-/// Plays one game attempt with uniform-random legal actions through the
-/// Limited session, catching unwinding panics as [`GameEnd::Panic`].
-pub(crate) fn drive_uniform_attempt(
+/// The strict dealt census uses the usual JSONL game and seed streams.
+/// Only this entry point requests by-name hand knowledge. The third result
+/// describes this attempt's actual reset, independently of how play ended.
+pub(crate) fn play_strict_dealt_game_tallied_v2(
     decks: [&Deck; 2],
-    seats: [usize; 2],
-    episode: u64,
-    env_seed: u64,
-    action_seed: u64,
+    seed: u64,
+    episode: usize,
     caps: &GameCaps,
-) -> (u64, GameEnd, GameTally) {
-    drive_uniform_attempt_with_transport(decks, seats, episode, env_seed, action_seed, caps, false)
-}
-
-pub(crate) fn drive_uniform_attempt_with_transport(
-    decks: [&Deck; 2],
-    seats: [usize; 2],
-    episode: u64,
-    env_seed: u64,
-    action_seed: u64,
-    caps: &GameCaps,
-    typed: bool,
-) -> (u64, GameEnd, GameTally) {
-    drive_uniform_attempt_with_options(
-        decks,
-        seats,
-        episode,
-        env_seed,
-        action_seed,
-        caps,
-        typed,
-        false,
-    )
+) -> (GameRecord, GameTally, CubeDealtResetV2) {
+    let mut reset = CubeDealtResetV2::Unconfirmed;
+    let (record, tally) =
+        play_seated_game_with_reset(decks, [0, 1], seed, episode, caps, false, Some(&mut reset));
+    (record, tally, reset)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1437,12 +1419,25 @@ pub(crate) fn drive_uniform_attempt_with_options(
         env_seed,
         action_seed,
     };
+    drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, None)
+}
+
+/// The caller owns the reset result across unwinding, just like the tally.
+/// A panic before the reset returns cannot confirm it. A later panic keeps it.
+fn drive_uniform_attempt(
+    setup: &GameSetup<'_>,
+    caps: &GameCaps,
+    typed: bool,
+    sample_pilot_path: bool,
+    cube_dealt: Option<&mut CubeDealtResetV2>,
+) -> (u64, GameEnd, GameTally) {
     let mut tally = GameTally::default();
     if sample_pilot_path {
         tally.pilot_sample = Some(crate::cube_seat_v1::PilotSampleCounts::default());
     }
     let drive = if typed { drive_game_typed } else { drive_game };
-    let (decisions, end) = catch_game_panic(|decisions| drive(&setup, caps, decisions, &mut tally));
+    let (decisions, end) =
+        catch_game_panic(|decisions| drive(setup, caps, decisions, &mut tally, cube_dealt));
     (decisions, end, tally)
 }
 
@@ -1453,10 +1448,28 @@ fn play_seated_game(
     game: usize,
     caps: &GameCaps,
 ) -> (GameRecord, GameTally) {
+    play_seated_game_with_reset(decks, seats, seed, game, caps, false, None)
+}
+
+fn play_seated_game_with_reset(
+    decks: [&Deck; 2],
+    seats: [usize; 2],
+    seed: u64,
+    game: usize,
+    caps: &GameCaps,
+    typed: bool,
+    cube_dealt: Option<&mut CubeDealtResetV2>,
+) -> (GameRecord, GameTally) {
     let env_seed = derive_seed(seed, SeedStream::GameEnv, 0);
     let action_seed = derive_seed(seed, SeedStream::GameActions, 0);
-    let (decisions, end, tally) =
-        drive_uniform_attempt(decks, seats, game as u64, env_seed, action_seed, caps);
+    let setup = GameSetup {
+        decks,
+        seats,
+        episode: game as u64,
+        env_seed,
+        action_seed,
+    };
+    let (decisions, end, tally) = drive_uniform_attempt(&setup, caps, typed, false, cube_dealt);
     (
         GameRecord {
             game,
@@ -1562,19 +1575,31 @@ fn reset_request(setup: &GameSetup<'_>, caps: &GameCaps) -> String {
     request.to_string()
 }
 
+fn uniform_server(cube_dealt: bool) -> LimitedJsonlServerV1 {
+    if cube_dealt {
+        LimitedJsonlServerV1::new_for_cube_dealt_v2()
+    } else {
+        LimitedJsonlServerV1::new_with_public_shroud_v1()
+    }
+}
+
 fn drive_game(
     setup: &GameSetup<'_>,
     caps: &GameCaps,
     decisions: &mut u64,
     tally: &mut GameTally,
+    mut cube_dealt: Option<&mut CubeDealtResetV2>,
 ) -> GameEnd {
     let observed = game_decision_counter();
     observed.store(0, Ordering::Relaxed);
     let mut rng = SplitMix64::seed(setup.action_seed);
-    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+    let mut server = uniform_server(cube_dealt.is_some());
     let mut request = reset_request(setup, caps);
     loop {
         let raw = server.handle_line(&request);
+        if let Some(reset) = cube_dealt.take() {
+            *reset = server.cube_dealt_reset_v2();
+        }
         let reply: Value = match serde_json::from_str(&raw) {
             Ok(reply) => reply,
             Err(error) => {
@@ -1759,11 +1784,12 @@ fn drive_game_typed(
     caps: &GameCaps,
     decisions: &mut u64,
     tally: &mut GameTally,
+    mut cube_dealt: Option<&mut CubeDealtResetV2>,
 ) -> GameEnd {
     let observed = game_decision_counter();
     observed.store(0, Ordering::Relaxed);
     let mut rng = SplitMix64::seed(setup.action_seed);
-    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+    let mut server = uniform_server(cube_dealt.is_some());
     let mut request = LimitedRequestV1::Reset {
         schema_version: SESSION_SCHEMA_VERSION,
         request_id: "reset".to_owned(),
@@ -1787,7 +1813,11 @@ fn drive_game_typed(
         starting_player: None,
     };
     loop {
-        let decision = match server.handle_request(&request).body {
+        let reply = server.handle_request(&request);
+        if let Some(reset) = cube_dealt.take() {
+            *reset = server.cube_dealt_reset_v2();
+        }
+        let decision = match reply.body {
             LimitedReplyBodyV1::Decision { decision } => decision,
             LimitedReplyBodyV1::Error { error } => {
                 return GameEnd::SessionError {
@@ -1912,6 +1942,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue1342_strict_dealt_matches_typed_and_preserves_legacy_games() {
+        let mut deck = Deck::default();
+        deck.push(card_id_by_name("Island").unwrap(), 40);
+        let mut bad = deck.clone();
+        bad.entries[0].count = 39;
+        let seed = 73;
+        let episode = 11;
+        let caps = GameCaps {
+            max_stack_objects: Some(128),
+            ..GameCaps::default()
+        };
+        let short = GameCaps {
+            max_decisions: 3,
+            ..caps
+        };
+        let terminal = GameCaps {
+            max_physical_decisions: 0,
+            ..caps
+        };
+        for (second, limits) in [
+            (&deck, caps),
+            (&deck, short),
+            (&deck, terminal),
+            (&bad, caps),
+        ] {
+            let decks = [&deck, second];
+            let (record, tally, reset) =
+                play_strict_dealt_game_tallied_v2(decks, seed, episode, &limits);
+            assert_eq!(record.game, episode);
+            assert_eq!(record.seats, [0, 1]);
+            assert_eq!(record.env_seed, derive_seed(seed, SeedStream::GameEnv, 0));
+            assert_eq!(
+                game_decision_counter().load(Ordering::Relaxed),
+                record.decisions
+            );
+            let mut typed_reset = CubeDealtResetV2::Unconfirmed;
+            let typed = play_seated_game_with_reset(
+                decks,
+                [0, 1],
+                seed,
+                episode,
+                &limits,
+                true,
+                Some(&mut typed_reset),
+            );
+            assert_eq!(typed_reset, reset);
+            assert_eq!(typed.0, record);
+            assert_eq!(typed.1, tally);
+            // No reveal in an all-basic game. The ordinary seeded caller
+            // still plays precisely the same game from the same streams.
+            let legacy = play_seeded_game_tallied(decks, seed, episode, &limits);
+            assert_eq!(legacy.0, record);
+            assert_eq!(legacy.1, tally);
+            if second == &bad {
+                assert!(matches!(record.end, GameEnd::SessionError { .. }));
+                assert_eq!(tally.first_player_seat, None);
+                assert_eq!(reset, CubeDealtResetV2::Unconfirmed);
+                continue;
+            }
+            assert_eq!(reset, CubeDealtResetV2::ConfirmedByNameV2);
+            if limits == terminal {
+                assert!(matches!(record.end, GameEnd::Terminal { .. }));
+                assert_eq!(record.decisions, 0);
+                assert_eq!(tally.physical_decisions, Some(0));
+            } else if limits == short {
+                assert_eq!(record.end, GameEnd::DecisionCap);
+                assert_eq!(record.decisions, 3);
+            } else {
+                assert!(matches!(record.end, GameEnd::Natural { .. }));
+                assert!(record.decisions > 3);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1342_caught_panic_keeps_only_a_completed_reset() {
+        use CubeDealtResetV2::{ConfirmedByNameV2, Unconfirmed};
+
+        let mut deck = Deck::default();
+        deck.push(card_id_by_name("Island").unwrap(), 40);
+        let setup = GameSetup {
+            decks: [&deck, &deck],
+            seats: [0, 1],
+            episode: 7,
+            env_seed: 42,
+            action_seed: 18,
+        };
+        let caps = GameCaps {
+            max_decisions: 0,
+            ..GameCaps::default()
+        };
+        let request = reset_request(&setup, &caps);
+        let mut ordinary = LimitedJsonlServerV1::new_with_public_shroud_v1();
+        let mut default_driver = uniform_server(false);
+        assert_eq!(
+            default_driver.handle_line(&request),
+            ordinary.handle_line(&request)
+        );
+        assert_eq!(default_driver.cube_dealt_reset_v2(), Unconfirmed);
+
+        for after_reset in [false, true] {
+            let mut reset = Unconfirmed;
+            let mut tally = GameTally::default();
+            let (decisions, end) = catch_game_panic(|count| {
+                if after_reset {
+                    // Stop at the first real decision without submitting an action.
+                    let result = drive_game(&setup, &caps, count, &mut tally, Some(&mut reset));
+                    assert_eq!(result, GameEnd::DecisionCap);
+                }
+                panic!("fixture panic");
+            });
+            assert_eq!(decisions, 0);
+            assert!(matches!(end, GameEnd::Panic { message } if message == "fixture panic"));
+            let expected = if after_reset {
+                ConfirmedByNameV2
+            } else {
+                Unconfirmed
+            };
+            assert_eq!(reset, expected);
+        }
+    }
+
+    #[test]
+    fn issue1342_opening_work_bound_never_confirms_a_dealt_reset() {
+        let mut deck = Deck::default();
+        deck.push(card_id_by_name("Island").unwrap(), 40);
+        let decks = [&deck, &deck];
+        let caps = GameCaps::default();
+        crate::step_bound_v1::with_bound_v1(0, || {
+            let (record, tally, reset) = play_strict_dealt_game_tallied_v2(decks, 42, 7, &caps);
+            assert_eq!(reset, CubeDealtResetV2::OpeningWorkBound);
+            assert!(matches!(record.end, GameEnd::Terminal { .. }));
+            assert_eq!(record.decisions, 0);
+            assert_eq!(
+                (record, tally),
+                play_seeded_game_tallied(decks, 42, 7, &caps)
+            );
+        });
     }
 
     #[test]
