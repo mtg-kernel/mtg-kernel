@@ -1139,6 +1139,159 @@ fn submit_label(
 }
 
 #[test]
+fn pauper_v4_london_binds_each_answer_and_keeps_opponent_private() {
+    use crate::card_def::card_id_by_name;
+    use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
+    for first in [PlayerId::P0, PlayerId::P1] {
+        let mut session = FastActorSessionV1::reset_pauper_london_v1(
+            41,
+            13,
+            100,
+            1000,
+            ["Mine".into(), "Other".into()],
+            ["Mountain", "Island"].map(|card| vec![card_id_by_name(card).unwrap(); 60]),
+            first,
+            [Learned; 2],
+        )
+        .unwrap();
+        session.enable_hand_knowledge_by_name_v2().unwrap();
+        let mut mine = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0);
+        let mut other = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P1);
+        let opening = decision(&session);
+        assert_eq!(
+            HumanDecisionProjectorV1::new_v4(opening.acting_player)
+                .project_current(&session, opening),
+            Err(HumanDecisionErrorV1::UnsupportedPrompt)
+        );
+        for seat in [first, first.opponent()] {
+            if seat == PlayerId::P0 {
+                let prompt = submit_label(&mut session, &mut mine, |s| s == "Mulligan to 6");
+                assert_eq!(prompt.state.own_hand.len(), 7);
+                assert!(!serde_json::to_string(&prompt).unwrap().contains("Island"));
+            } else {
+                assert_eq!(
+                    mine.project_current(&session, decision(&session)),
+                    Err(HumanDecisionErrorV1::NotHumanTurn)
+                );
+                submit_label(&mut session, &mut other, |s| s == "Keep 7");
+            }
+        }
+        let bottom = submit_label(&mut session, &mut mine, |s| {
+            s.starts_with("Put Mountain [c")
+        });
+        assert_eq!(bottom.actions.len(), 7);
+        assert!(bottom
+            .actions
+            .iter()
+            .all(|a| a.label.contains("on the bottom")));
+        assert_no_private_keys(&serde_json::to_value(&bottom).unwrap());
+        assert!(!serde_json::to_string(&bottom).unwrap().contains("Island"));
+        let keep = submit_label(&mut session, &mut mine, |s| s == "Keep 6");
+        assert_eq!(keep.state.own_hand.len(), 6);
+        assert_eq!(keep.prompt_seq, bottom.prompt_seq + 1);
+        assert_eq!(
+            session.pauper_opening_record_v1().unwrap().seats[0].kept_hand_size,
+            6
+        );
+    }
+}
+
+#[test]
+fn pauper_v4_activation_and_search_keep_only_visible_handles() {
+    use crate::policy_observation_v6::tests::{forest_search_state, ready_state};
+    let mut state = ready_state();
+    for card in [
+        "Mountain",
+        "Overgrown Battlement",
+        "Hunter's Blowgun",
+        "Krark-Clan Shaman",
+    ] {
+        put(&mut state, PlayerId::P0, card, Zone::Battlefield);
+    }
+    put(&mut state, PlayerId::P0, "Generous Ent", Zone::Hand);
+    state.players[0].mana_pool[crate::mana::ManaColor::G.pool_index()] = 3;
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let human = PlayerSeatV1::P0;
+    let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+    let prompt = adapter
+        .project_current(&session, decision(&session))
+        .unwrap();
+    for text in ["Forestcycling", "with defender", "equip", "without flying"] {
+        assert!(
+            prompt
+                .actions
+                .iter()
+                .any(|a| a.label.contains(text) && a.label.contains("[c")),
+            "{:?}",
+            prompt.actions
+        );
+    }
+    assert_eq!(
+        HumanDecisionProjectorV1::new_v4(human).project_current(&session, decision(&session)),
+        Err(HumanDecisionErrorV1::UnsupportedPrompt)
+    );
+    let mut baseline = None;
+    for (reverse, hidden) in [(false, "Fireblast"), (true, "Lightning Bolt")] {
+        let mut session =
+            FastActorSessionV1::from_v3_fixture_state(forest_search_state(reverse, hidden));
+        let mut adapter = HumanDecisionProjectorV1::new_pauper_v4(human);
+        let prompt = submit_label(&mut session, &mut adapter, |s| {
+            s.starts_with("Choose Forest [c")
+        });
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        assert!(!serde_json::to_string(&prompt).unwrap().contains(hidden));
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+        assert!(session.game_state().players[0]
+            .hand
+            .iter()
+            .any(|&card| session.game_state().objects.get(card).name == "Forest"));
+    }
+}
+
+#[test]
+fn pauper_v4_ninjutsu_names_the_hidden_source_only_for_its_owner() {
+    let mut state = crate::policy_observation_v6::tests::ready_state();
+    state.step = Step::DeclareBlockers;
+    state.engine.combat.attackers_declared = true;
+    state.engine.combat.blockers_declared = true;
+    let attacker = put(&mut state, PlayerId::P0, "Faerie Seer", Zone::Battlefield);
+    state.objects.get_mut(attacker).tapped = true;
+    state.engine.combat.attackers = vec![attacker];
+    put(&mut state, PlayerId::P0, "Moon-Circuit Hacker", Zone::Hand);
+    put(
+        &mut state,
+        PlayerId::P1,
+        "Ninja of the Deep Hours",
+        Zone::Hand,
+    );
+    state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
+    let session = FastActorSessionV1::from_v3_fixture_state(state);
+    let expected = decision(&session);
+    let visible = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+        .project_current(&session, expected)
+        .unwrap();
+    assert!(
+        visible
+            .actions
+            .iter()
+            .any(|a| a.label.starts_with("Ninjutsu {U}")
+                && a.label.contains("Moon-Circuit Hacker [c"))
+    );
+    assert!(!serde_json::to_string(&visible)
+        .unwrap()
+        .contains("Ninja of the Deep Hours"));
+    assert_no_private_keys(&serde_json::to_value(&visible).unwrap());
+    assert_eq!(
+        HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P1)
+            .project_current(&session, expected),
+        Err(HumanDecisionErrorV1::NotHumanTurn)
+    );
+}
+
+#[test]
 fn human_blood_activation_names_all_costs_and_binds_the_discard() {
     let mut state = crate::policy_observation_v6::tests::ready_state();
     let blood = put(&mut state, PlayerId::P0, "Blood Token", Zone::Battlefield);

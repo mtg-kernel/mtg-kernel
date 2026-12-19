@@ -1384,6 +1384,22 @@ pub(super) fn project_decision(
     human: PlayerSeatV1,
     prompt_seq: u64,
 ) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
+    project_with_labels(
+        observation,
+        actions,
+        human,
+        prompt_seq,
+        |action, handles| super::labels::label(action, observation, handles, human),
+    )
+}
+
+pub(super) fn project_with_labels(
+    observation: &v6::ObservationV6,
+    actions: &[ActionSemanticV1],
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+    label_for: impl Fn(&ActionSemanticV1, &Handles) -> Result<String, Error>,
+) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
     if observation.acting_player != human {
         return Err(Error::NotHumanTurn);
     }
@@ -1411,17 +1427,16 @@ pub(super) fn project_decision(
     })?;
     let mut choices = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
-        let label =
-            super::labels::label(action, observation, &handles, human).map_err(|error| {
-                projection_diagnostic_error(
-                    "action_label",
-                    error,
-                    observation,
-                    actions,
-                    human,
-                    Some(&choices),
-                )
-            })?;
+        let label = label_for(action, &handles).map_err(|error| {
+            projection_diagnostic_error(
+                "action_label",
+                error,
+                observation,
+                actions,
+                human,
+                Some(&choices),
+            )
+        })?;
         choices.push((
             label,
             u32::try_from(index).map_err(|_| Error::InvalidAction)?,

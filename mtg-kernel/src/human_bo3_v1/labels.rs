@@ -162,7 +162,7 @@ pub(super) fn mana(cost: Cost) -> String {
     }
 }
 
-fn definition(source: &CardStableRefV1) -> Result<&'static card_def::CardDef, Error> {
+pub(super) fn definition(source: &CardStableRefV1) -> Result<&'static card_def::CardDef, Error> {
     card_def::CARD_DEFS
         .get(source.card_db_id as usize)
         .ok_or(Error::InvalidVisibleReference)
@@ -1023,7 +1023,7 @@ fn fetchland_land_types(
     Some((land_type(first)?, land_type(second)?))
 }
 
-fn actor(action: &A) -> Option<PlayerSeatV1> {
+pub(super) fn actor(action: &A) -> Option<PlayerSeatV1> {
     match action {
         A::Pass { actor }
         | A::PlayLand { actor, .. }
