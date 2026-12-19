@@ -35011,6 +35011,14 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    // Unable to Scream adds both types, including to a face-down host,
+    // only while no later layer 4 setter has replaced them.
+    #[cfg(feature = "eternal-fixtures")]
+    if matches!(card_type, CardType::Artifact | CardType::Creature)
+        && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id).is_some()
+    {
+        return true;
+    }
     if let Some(timestamp) = crate::continuous_characteristics_v1::land_type_timestamp(state, id) {
         #[cfg(feature = "eternal-fixtures")]
         let overridden_by_swift_reconfig =
@@ -35050,18 +35058,6 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     // type-setting effect applies (wave S1f).
     #[cfg(feature = "eternal-fixtures")]
     if card_type == CardType::Artifact && crate::eternal_sideboard_s1f_v1::adds_artifact(state, id)
-    {
-        return true;
-    }
-    // Unable to Scream: "is a Toy artifact creature ... in addition to its
-    // other types", a face-down host included (wave S1e), unless a later
-    // Swift Reconfiguration removes Creature.
-    #[cfg(feature = "eternal-fixtures")]
-    if matches!(card_type, CardType::Artifact | CardType::Creature)
-        && crate::eternal_sideboard_s1e_v1::scream_timestamp(state, id).is_some_and(|scream_ts| {
-            crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
-                .is_none_or(|sr_ts| scream_ts > sr_ts)
-        })
     {
         return true;
     }
@@ -35199,10 +35195,10 @@ pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     // colors." (eternal wave E9a)
     #[cfg(feature = "eternal-fixtures")]
     {
-        // A later color-setting effect (Wild Mongrel) overwrites an earlier
-        // Painter's addition (613.7).
-        let setter = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
-            .and_then(|(_, timestamp)| timestamp);
+        // A later color setter overwrites an earlier Painter's addition.
+        let mongrel = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id);
+        let elk = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
+        let setter = mongrel.and_then(|(_, timestamp)| timestamp).max(elk);
         // Mycosynth Lattice: "All cards that aren't on the battlefield,
         // spells, and permanents are colorless", unless a later setting
         // overwrites it; a later Painter's Servant still adds its color
@@ -35213,6 +35209,18 @@ pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
             return crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, Some(lattice));
         }
         let painted = crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, setter);
+        // The face-down mask is a layer 1 value. Oko sets green in layer 5
+        // even when the printed colors are hidden (CR 613.2b, 613.1e).
+        if elk.is_some_and(|timestamp| {
+            setter == elk
+                && crate::continuous_characteristics_v1::land_override_timestamp(state, id)
+                    .is_none_or(|other| other < timestamp)
+                && crate::continuous_characteristics_v1::survives_creature_colors(
+                    state, id, timestamp,
+                )
+        }) {
+            return card_def::mana_color_mask(ManaColor::G) | painted;
+        }
         if painted != 0 {
             return unpainted_object_color_mask(state, id) | painted;
         }
@@ -37239,8 +37247,14 @@ fn effective_subtype_ids_inner(
             }
         }
     }
-    if let Some((animation, _)) = crate::continuous_characteristics_v1::animation(state, id) {
-        subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
+    if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
+    {
+        if !cfg!(feature = "eternal-fixtures")
+            || crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
+                .is_none_or(|elk| timestamp > elk)
+        {
+            subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
+        }
     }
     if let Some((_, subtype)) = live_plus_one_counter_characteristics(state, id) {
         if object_has_type(state, id, CardType::Creature) {
@@ -37299,8 +37313,10 @@ fn effective_subtype_ids_inner(
     }
     // Unable to Scream: "is a Toy artifact creature" (eternal wave S1e).
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_sideboard_s1e_v1::is_toy(state, id) {
-        subtype_ids.push(card_def::Subtype::Toy.stable_id());
+    if let Some(timestamp) = crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id) {
+        if replacement_timestamp.is_none_or(|replacement| timestamp > replacement) {
+            subtype_ids.push(card_def::Subtype::Toy.stable_id());
+        }
     }
     // Ghost Vacuum: "Each of them is a 1/1 Spirit in addition to its other
     // types" (eternal wave S1g), a creature type while it is a creature

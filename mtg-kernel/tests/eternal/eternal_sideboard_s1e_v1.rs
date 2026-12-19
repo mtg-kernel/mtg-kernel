@@ -8,10 +8,10 @@ use mtg_kernel::card_def::{
 };
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
 use mtg_kernel::eternal_sideboard_s1e_v1::read_state;
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -731,6 +731,352 @@ fn unable_to_scream_keeps_a_face_down_creature_face_down() {
     assert!(subtype(&state, face_down, Subtype::Toy));
     assert!(!subtype(&state, face_down, Subtype::Elf), "face down");
     assert_eq!(power_toughness(&state, face_down), (0, 2));
+}
+
+fn manifest_with_oculus(state: &mut GameState, name: &str) -> ObjectId {
+    for _ in 0..2 {
+        put(state, P0, name, Zone::Library);
+    }
+    put(state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    to_next_own_main(state);
+    let host = state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .expect("manifested one");
+    assert_eq!(state.objects.get(host).card_def, id(name));
+    assert!(engine::effective_subtype_ids(state, host).is_empty());
+    assert_eq!(engine::object_color_mask(state, host), 0);
+    assert_eq!(power_toughness(state, host), (2, 2));
+    host
+}
+
+fn make_elk(state: &mut GameState, host: ObjectId) -> ObjectId {
+    let oko = put(state, P0, "Oko, Thief of Crowns", Zone::Hand);
+    pool(state, P0, &[ManaColor::U, ManaColor::G], 1);
+    cast(state, oko, &[]);
+    settled(state);
+    assert!(activatable(state, oko, 1));
+    act(state, Action::ActivateAbility(oko, 1));
+    choose_target(state, Target::Object(host));
+    settled(state);
+    oko
+}
+
+fn assert_elk(state: &GameState, host: ObjectId, toy: bool) {
+    assert!(has_type(state, host, CardType::Creature));
+    assert!(!has_type(state, host, CardType::Land));
+    assert_eq!(has_type(state, host, CardType::Artifact), toy);
+    let mut expected = vec![Subtype::Elk.stable_id()];
+    if toy {
+        expected.push(Subtype::Toy.stable_id());
+        expected.sort_unstable();
+    }
+    assert_eq!(engine::effective_subtype_ids(state, host), expected);
+    assert_eq!(
+        engine::object_color_mask(state, host),
+        mtg_kernel::card_def::mana_color_mask(ManaColor::G)
+    );
+    assert_eq!(
+        power_toughness(state, host),
+        if toy { (0, 2) } else { (3, 3) }
+    );
+}
+
+fn sacrifice_elk(state: &mut GameState, host: ObjectId) {
+    let source = ObjectLinkV4 {
+        object: host,
+        zone_change_count: state.objects.get(host).zone_change_count,
+    };
+    let types = engine::effective_subtype_ids(state, host);
+    let stats = power_toughness(state, host);
+    event::propose_and_commit_sacrifice_batch(
+        state,
+        host,
+        vec![ProposedEvent::zone_change(host, Zone::Graveyard)],
+    );
+    assert_eq!(zone(state, host), Zone::Graveyard);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::Sacrificed { object, controller_before: P0, effective_subtype_ids_before }
+            if *object == host && *effective_subtype_ids_before == types
+    )));
+    assert!(state
+        .creature_stats_lki_v1
+        .iter()
+        .flatten()
+        .any(|entry| { entry.source == source && (entry.power, entry.toughness) == stats }));
+    assert!(!subtype(state, host, Subtype::Elk));
+    assert!(!subtype(state, host, Subtype::Toy));
+}
+
+#[test]
+fn oko_face_down_elk_keeps_green_and_subtype_until_departure() {
+    let mut state = islands();
+    let host = manifest_with_oculus(&mut state, "Island");
+    let oko = make_elk(&mut state, host);
+    assert_elk(&state, host, false);
+    event::propose_and_commit(&mut state, ProposedEvent::zone_change(oko, Zone::Graveyard));
+    to_next_own_main(&mut state);
+    assert!(state.objects.get(host).v4.face_down_v1.is_some());
+    assert_elk(&state, host, false);
+
+    // Use the existing Circle watcher to observe green on the departing
+    // incarnation, independently of the Island's current color in the graveyard.
+    let circle = put(
+        &mut state,
+        P0,
+        "Circle of Protection: Red",
+        Zone::Battlefield,
+    );
+    assert!(mtg_kernel::text_color_change_v1::apply_change(
+        &mut state,
+        circle,
+        circle,
+        ManaColor::R,
+        ManaColor::G,
+    ));
+    let generation = state.objects.get(host).zone_change_count;
+    sacrifice_elk(&mut state, host);
+    let mut copy = restored(&state);
+    for game in [&mut state, &mut copy] {
+        assert!(game
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .s1d
+            .departed_sources
+            .iter()
+            .any(|row| {
+                row.source.object == host
+                    && row.source.zone_change_count == generation
+                    && row.zone == Zone::Battlefield
+                    && row.color_mask == mtg_kernel::card_def::mana_color_mask(ManaColor::G)
+            }));
+        assert_eq!(engine::object_color_mask(game, host), 0);
+        assert!(has_type(game, host, CardType::Land));
+        let _ = priority(game);
+        act(game, Action::Pass);
+        event::propose_and_commit(game, ProposedEvent::zone_change(host, Zone::Battlefield));
+        assert_eq!(zone(game, host), Zone::Battlefield);
+        assert_ne!(game.objects.get(host).zone_change_count, generation);
+        assert!(has_type(game, host, CardType::Land));
+        assert!(!has_type(game, host, CardType::Creature));
+        assert!(!subtype(game, host, Subtype::Elk));
+        assert_eq!(engine::object_color_mask(game, host), 0);
+    }
+    assert_eq!(state.state_hash(), copy.state_hash());
+}
+
+#[test]
+fn unable_to_scream_and_oko_order_types_on_face_up_and_manifested_hosts() {
+    for face_down in [false, true] {
+        for scream_last in [false, true] {
+            let mut state = islands();
+            let host = if face_down {
+                manifest_with_oculus(&mut state, "Llanowar Elves")
+            } else {
+                put(&mut state, P0, "Llanowar Elves", Zone::Battlefield)
+            };
+            if scream_last {
+                make_elk(&mut state, host);
+                assert_elk(&state, host, false);
+            }
+            let aura = put(&mut state, P0, SCREAM, Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::U], 0);
+            cast(&mut state, aura, &[Target::Object(host)]);
+            settled(&mut state);
+            assert!(subtype(&state, host, Subtype::Toy));
+            if !scream_last {
+                make_elk(&mut state, host);
+            }
+            assert_elk(&state, host, scream_last);
+            let mut departure = restored(&state);
+            assert_elk(&departure, host, scream_last);
+            sacrifice_elk(&mut departure, host);
+
+            to_next_own_main(&mut state);
+            let disenchant = put(&mut state, P0, "Disenchant", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::W, ManaColor::G], 1);
+            let mut copy = restored(&state);
+            for game in [&mut state, &mut copy] {
+                assert_elk(game, host, scream_last);
+                assert_eq!(game.objects.get(host).v4.face_down_v1.is_some(), face_down);
+                assert!(
+                    !activatable(game, host, 255),
+                    "Scream still forbids turning up"
+                );
+                cast(game, disenchant, &[]);
+                let Decision::ChooseTargets { legal_targets, .. } = next(game) else {
+                    panic!("expected Disenchant targets");
+                };
+                assert_eq!(legal_targets.contains(&Target::Object(host)), scream_last);
+                choose_target(game, Target::Object(aura));
+                settled(game);
+                assert_eq!(zone(game, aura), Zone::Graveyard);
+                assert_elk(game, host, false);
+                pool(game, P0, &[ManaColor::G], 0);
+                assert_eq!(activatable(game, host, 255), face_down);
+                if face_down {
+                    act(game, Action::ActivateAbility(host, 255));
+                    settled(game);
+                    assert!(game.objects.get(host).v4.face_down_v1.is_none());
+                    assert_elk(game, host, false);
+                    let Decision::CastSpellOrPass {
+                        player: P0,
+                        mana_abilities,
+                        ..
+                    } = next(game)
+                    else {
+                        panic!("expected priority after turning the Elk face up");
+                    };
+                    assert!(!mana_abilities.contains(&host));
+                }
+            }
+            assert_eq!(state.state_hash(), copy.state_hash());
+        }
+    }
+}
+
+#[test]
+fn only_a_later_painter_adds_blue_to_an_elk_on_either_face() {
+    use mtg_kernel::card_def::mana_color_mask;
+
+    let blue = mana_color_mask(ManaColor::U);
+    let green = mana_color_mask(ManaColor::G);
+    for face_down in [false, true] {
+        for painter_last in [false, true] {
+            let mut state = islands();
+            let host = if face_down {
+                manifest_with_oculus(&mut state, "Griselbrand")
+            } else {
+                put(&mut state, P0, "Griselbrand", Zone::Battlefield)
+            };
+            if painter_last {
+                make_elk(&mut state, host);
+                assert_elk(&state, host, false);
+            }
+            let painter = put(&mut state, P0, "Painter's Servant", Zone::Hand);
+            pool(&mut state, P0, &[], 2);
+            cast(&mut state, painter, &[]);
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                other => panic!("unexpected Painter choice: {other:?}"),
+            });
+            assert_eq!(
+                state.objects.get(painter).v4.chosen_color,
+                Some(ManaColor::U)
+            );
+            assert_ne!(engine::object_color_mask(&state, host) & blue, 0);
+            if !painter_last {
+                make_elk(&mut state, host);
+            }
+            let remove = put(&mut state, P0, "Disenchant", Zone::Hand);
+            pool(&mut state, P0, &[ManaColor::W], 1);
+            let mut copy = restored(&state);
+            for game in [&mut state, &mut copy] {
+                assert_eq!(game.objects.get(host).v4.face_down_v1.is_some(), face_down);
+                assert_eq!(
+                    engine::object_color_mask(game, host),
+                    if painter_last { green | blue } else { green }
+                );
+                cast(game, remove, &[Target::Object(painter)]);
+                settled(game);
+                assert_eq!(zone(game, painter), Zone::Graveyard);
+                assert_elk(game, host, false);
+            }
+            assert_eq!(state.state_hash(), copy.state_hash());
+        }
+    }
+}
+
+#[test]
+fn face_down_elk_replaces_swift_but_yields_to_a_later_lattice() {
+    let mut state = islands();
+    let host = manifest_with_oculus(&mut state, "Island");
+    let swift = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swift, &[Target::Object(host)]);
+    settled(&mut state);
+    assert!(has_type(&state, host, CardType::Artifact));
+    assert!(!has_type(&state, host, CardType::Creature));
+    assert!(subtype(&state, host, Subtype::Vehicle));
+    make_elk(&mut state, host);
+    assert_elk(&state, host, false);
+    let lattice = put(&mut state, P0, "Mycosynth Lattice", Zone::Hand);
+    pool(&mut state, P0, &[], 6);
+    cast(&mut state, lattice, &[]);
+    settled(&mut state);
+    assert!(has_type(&state, host, CardType::Artifact));
+    assert!(has_type(&state, host, CardType::Creature));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Elk.stable_id()]
+    );
+    assert_eq!(engine::object_color_mask(&state, host), 0);
+    assert_eq!(power_toughness(&state, host), (3, 3));
+}
+
+#[test]
+fn oko_outlasts_an_earlier_animation_and_yields_to_swift_reconfiguration() {
+    let mut state = islands();
+    let host = put(&mut state, P0, "Ghitu Encampment", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::R], 1);
+    act(&mut state, Action::ActivateAbility(host, 0));
+    settled(&mut state);
+    assert!(subtype(&state, host, Subtype::Warrior));
+    make_elk(&mut state, host);
+    assert_elk(&state, host, false);
+    to_next_own_main(&mut state);
+    assert_elk(&state, host, false);
+    let swift = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swift, &[Target::Object(host)]);
+    settled(&mut state);
+    assert!(has_type(&state, host, CardType::Artifact));
+    assert!(!has_type(&state, host, CardType::Creature));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Vehicle.stable_id()]
+    );
+}
+
+#[test]
+fn unable_to_scream_and_oko_yield_to_later_type_setters() {
+    let mut state = islands();
+    let host = put(&mut state, P0, "Griselbrand", Zone::Battlefield);
+    for name in ["Witness Protection", SCREAM] {
+        let aura = put(&mut state, P0, name, Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 0);
+        cast(&mut state, aura, &[Target::Object(host)]);
+        settled(&mut state);
+    }
+    assert!(subtype(&state, host, Subtype::Citizen));
+    assert!(subtype(&state, host, Subtype::Toy));
+    make_elk(&mut state, host);
+    assert_elk(&state, host, false);
+    assert!(!keyword(&state, host, Keywords::FLYING));
+
+    let witness = put(&mut state, P0, "Witness Protection", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, witness, &[Target::Object(host)]);
+    settled(&mut state);
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Citizen.stable_id()]
+    );
+    assert!(!has_type(&state, host, CardType::Artifact));
+    assert_eq!(power_toughness(&state, host), (1, 1));
+    assert_eq!(
+        engine::object_color_mask(&state, host),
+        mtg_kernel::card_def::mana_colors_mask(&[ManaColor::G, ManaColor::W])
+    );
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(witness, Zone::Graveyard),
+    );
+    assert_elk(&state, host, false);
 }
 
 // ---- Portal to Phyrexia ----------------------------------------------------------
