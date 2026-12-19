@@ -138,6 +138,16 @@ fn read_part(request: &[u8]) -> Result<(PartV1, Option<SelectionV2>), String> {
             map.remove("cube_hand_profile") == Some(json!(PROFILE_V2)),
             "T13 v2 episode hand profile differs",
         )?;
+        // A positional deck also decodes as ExpandedDeckListV1. It would
+        // give the same game a different digest in the named v2 request.
+        for key in ["registered", "selected"] {
+            ensure(
+                map.get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|decks| decks.len() == 2 && decks.iter().all(Value::is_object)),
+                "T13 v2 requires two named decks in each list",
+            )?;
+        }
     }
     let part = serde_json::from_value(document).map_err(err)?;
     Ok((

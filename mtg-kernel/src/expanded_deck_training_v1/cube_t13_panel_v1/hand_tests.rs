@@ -207,6 +207,41 @@ fn issue1342_t13_positional_legacy_stops_at_flat_v9() {
 }
 
 #[test]
+fn issue1342_t13_named_decks_and_transfer_reject_equivalent_sequences() {
+    for arm in ARMS {
+        let valid = part(arm);
+        for index in 0usize..2 {
+            for list in ["registered", "selected"] {
+                for seat in 0usize..2 {
+                    let mut changed = valid.clone();
+                    let deck = &valid["episodes"][index][list][seat];
+                    changed["episodes"][index][list][seat] =
+                        json!([deck["label"], deck["mainboard"], deck["sideboard"]]);
+                    assert!(matches!(
+                        read_part(&bytes(&changed)),
+                        Err(message) if message.contains("two named decks")
+                    ));
+                    assert!(check_part(&bytes(&legacy(changed))).is_ok());
+                }
+            }
+        }
+        // Use the exact V9 pair so the later digest check cannot mask a
+        // missing shape check. The legacy reader accepts the same values.
+        let transfer = &valid["source"]["feature_transfer"];
+        let mut changed = valid.clone();
+        changed["source"]["feature_transfer"] = json!([
+            transfer["expected_feature_contract_digest"],
+            transfer["expected_feature_encoding_digest"],
+        ]);
+        assert!(matches!(
+            read_part(&bytes(&changed)),
+            Err(message) if message.contains("named source")
+        ));
+        assert!(check_part(&bytes(&legacy(changed))).is_ok());
+    }
+}
+
+#[test]
 fn issue1342_t13_checks_every_key_and_both_seats_before_loading() {
     for arm in ARMS {
         let valid = part(arm);
@@ -300,7 +335,6 @@ fn issue1342_t13_requires_an_independent_named_model_selection() {
         }
         for path in [
             "/source/play_import",
-            "/source/feature_transfer",
             "/source/checkpoint",
             "/expected_model",
         ] {
