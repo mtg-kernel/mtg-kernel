@@ -110,6 +110,7 @@ pub use encoder_refusal_voids_v1::{
 pub mod cube_d9_collector_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
+mod m3_progress_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -4148,7 +4149,10 @@ fn collect_episode_hooked_v1(
 struct CollectionEpisodeOptionsV1<'a> {
     omit_opponent_tensors: bool,
     typed_refusals: bool,
+    /// D9 and T13 count successful policy steps, including substeps.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// M3 observes completed physical decisions on both seats.
+    physical_progress: Option<&'a m3_progress_v1::ActiveAttempt>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4188,6 +4192,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        physical_progress,
         mut play,
     } = options;
     let configs = episode.configurations()?;
@@ -4253,6 +4258,7 @@ fn collect_episode_hooked_with_options_v1(
     let config_hashes = configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1()));
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
+    let physical_progress = physical_progress.map(|p| (p, session.physical_decision_count()));
     let seeds = match play.as_deref_mut() {
         Some(play) => play.started_v1(&session),
         None => paired_policy_seeds_v1(episode.seed),
@@ -4418,6 +4424,9 @@ fn collect_episode_hooked_with_options_v1(
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some((attempt, initial)) = physical_progress {
+                    attempt.after_step(initial, session.physical_decision_count());
                 }
                 decisions.push(record);
             }
@@ -4723,6 +4732,7 @@ type TolerantCollectionV1 = (
     Option<Value>,
 );
 
+#[cfg(test)]
 fn collect_episode_tolerant_v1(
     policy: &mut FrozenPlayPolicyV1,
     learner: &ExpandedSeatBehaviorV1,
@@ -4741,6 +4751,7 @@ fn collect_episode_tolerant_v1(
         max_non_natural_episode_fraction,
         ex1,
         false,
+        None,
     )
 }
 
@@ -4754,6 +4765,7 @@ fn collect_episode_tolerant_with_options_v1(
     max_non_natural_episode_fraction: f32,
     ex1: Option<&ex1_collect_v1::Ex1CollectOptionsV1>,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
     let mut ledger = Vec::new();
     let mut attempt_episode = episode.clone();
@@ -4761,6 +4773,7 @@ fn collect_episode_tolerant_with_options_v1(
     // and counted, its rows are never taught.
     let mut ex1_attempts = Vec::new();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let active = m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let mut hook = ex1
             .map(|options| {
                 ex1_collect_v1::Ex1EpisodeHookV1::new(options, policy, &attempt_episode, slot)
@@ -4776,6 +4789,7 @@ fn collect_episode_tolerant_with_options_v1(
             hook.as_mut(),
             CollectionEpisodeOptionsV1 {
                 omit_opponent_tensors,
+                physical_progress: active.as_ref(),
                 ..Default::default()
             },
         );
@@ -4788,6 +4802,7 @@ fn collect_episode_tolerant_with_options_v1(
         if let Some(hook) = hook {
             ex1_attempts.push(hook.finish_v1(&attempt_episode, outcome.is_ok()));
         }
+        m3_progress_v1::finish(active, &outcome);
         match outcome {
             Ok(trajectory) => {
                 let record = ex1.map(|_| {
@@ -4846,6 +4861,7 @@ fn collect_slot_voiding_v1(
     max_non_natural_episode_fraction: f32,
     voids: &EncoderRefusalVoidsV1,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> encoder_refusal_voids_v1::VoidingSlotV1 {
     use encoder_refusal_voids_v1::{
         panic_message_v1, void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1,
@@ -4872,6 +4888,7 @@ fn collect_slot_voiding_v1(
     };
     let mut attempt_episode = episode.clone();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let active = m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -4883,6 +4900,7 @@ fn collect_slot_voiding_v1(
                 CollectionEpisodeOptionsV1 {
                     omit_opponent_tensors,
                     typed_refusals: true,
+                    physical_progress: active.as_ref(),
                     ..Default::default()
                 },
             )
@@ -4890,6 +4908,7 @@ fn collect_slot_voiding_v1(
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
+                m3_progress_v1::caught_panic(active);
                 out.panicked = true;
                 out.result = fail(
                     Reason::OtherFatal,
@@ -4907,6 +4926,7 @@ fn collect_slot_voiding_v1(
             ),
             other => other,
         };
+        m3_progress_v1::finish(active, &outcome);
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
@@ -6002,14 +6022,14 @@ pub enum ExpandedTrainingCommandV1 {
 }
 
 pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
-    execute_command_v1(command, None, None, false, false).map(|(value, _)| value)
+    execute_command_v1(command, None, None, false, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_collect_with_carried_v1(
     command: ExpandedTrainingCommandV1,
     carried: Option<&CarriedLearnerV1>,
 ) -> Result<Value, String> {
-    execute_command_v1(command, carried, None, true, false).map(|(value, _)| value)
+    execute_command_v1(command, carried, None, true, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_update_with_carried_v1(
@@ -6017,7 +6037,7 @@ pub(crate) fn execute_update_with_carried_v1(
     carried: Option<CarriedLearnerV1>,
     want_next_carried: bool,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
-    execute_command_v1(command, None, carried, true, want_next_carried)
+    execute_command_v1(command, None, carried, true, want_next_carried, None)
 }
 
 fn execute_command_v1(
@@ -6026,6 +6046,7 @@ fn execute_command_v1(
     carried_update: Option<CarriedLearnerV1>,
     from_run: bool,
     want_next_carried: bool,
+    observer: Option<m3_progress_v1::Observer>,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {
@@ -6317,6 +6338,7 @@ fn execute_command_v1(
             encoder_refusal_voids,
             output_directory,
             carried_collect,
+            observer.as_ref(),
         )
         .map(|value| (value, None)),
         ExpandedTrainingCommandV1::Collect {
@@ -6398,7 +6420,7 @@ fn execute_command_v1(
             let mut ex1_outputs = Vec::new();
             let mut ledger = Vec::new();
             // IIFE: the loop body needs `?` for ordinary per-episode errors,
-            // but a non-Natural terminal (see `collect_episode_tolerant_v1`)
+            // but a non-Natural terminal (see `collect_episode_tolerant_with_options_v1`)
             // must still let the ledger gathered so far reach disk before the
             // command as a whole fails, so the loop's outcome is captured
             // here rather than propagated directly out of the match arm.
@@ -6415,19 +6437,22 @@ fn execute_command_v1(
                         .as_ref()
                         .map(|s| opponent_cache.load(s))
                         .transpose()?;
-                    let (trajectory, entries, ex1_record) = collect_episode_tolerant_v1(
-                        &mut policy,
-                        &learner,
-                        opponent,
-                        episode,
-                        index,
-                        max_non_natural_episode_fraction,
-                        ex1.as_ref(),
-                    )
-                    .map_err(|(collection_error, entries)| {
-                        ledger.extend(entries);
-                        collection_error
-                    })?;
+                    let (trajectory, entries, ex1_record) =
+                        collect_episode_tolerant_with_options_v1(
+                            &mut policy,
+                            &learner,
+                            opponent,
+                            episode,
+                            index,
+                            max_non_natural_episode_fraction,
+                            ex1.as_ref(),
+                            false,
+                            observer.as_ref(),
+                        )
+                        .map_err(|(collection_error, entries)| {
+                            ledger.extend(entries);
+                            collection_error
+                        })?;
                     ledger.extend(entries);
                     let name = format!("episode-{index:04}.json");
                     outputs.push(publish_json(&output_directory, &name, &trajectory)?);
