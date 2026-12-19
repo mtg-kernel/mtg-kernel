@@ -1909,11 +1909,15 @@ creature type. New primitives:
 - Diabolic Tutor reuses Demonic Tutor's program; Wall of Blossoms, Ravenous Rats, Ravenous
   Baloth, Vindicate, Innocent Blood, Zombie Infestation, High Market, Phyrexian Tower and the Tainted
   lands use existing recipes (the Tainted lands are a Verge with "a Swamp" as both subtypes).
+- Phyrexian Tower and Lazotep Quarry keep the free tap separate from each creature sacrifice.
+  Mana replacements and room for the output and tap triggers depend on the battlefield after
+  that sacrifice. For example, sacrificing The Wondrous Wasp can restore Damping Sphere's
+  abilities, and sacrificing an animated Temporary Lockdown can return the Sphere. Tower then
+  produces one {C} instead of {B}{B}. While Contamination applies, Quarry needs just one
+  selector for that victim. Automatic payment never chooses a creature to sacrifice (#1333).
 
 Known gaps:
 - Pernicious Deed cannot pay an X above 8.
-- Under Contamination a land's "{T}, Sacrifice a creature" ability (Phyrexian Tower) is not
-  offered, since it adds the same single {B} as tapping the land.
 - Stasis and Forsaken City stop permanents untapping; other things an untap step does (phasing in,
   day and night) still happen.
 - Academy Rector's search may find an Aura, which the engine puts onto the battlefield with no

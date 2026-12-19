@@ -21,6 +21,8 @@ mod gloom_mana;
 mod grant_lifetimes;
 #[path = "eternal_moon_payment_v1/rain_grants.rs"]
 mod rain_grants;
+#[path = "eternal_moon_payment_v1/sacrifice_mana.rs"]
+mod sacrifice_mana;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
