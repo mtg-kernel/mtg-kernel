@@ -15,6 +15,15 @@ fn gloom_id() -> Option<u16> {
     *ID.get_or_init(|| crate::card_def::card_id_by_name(GLOOM))
 }
 
+/// One check per source inventory keeps the ordinary payment path from
+/// querying every permanent's current types when no Gloom is active.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn gloom_active(state: &GameState) -> bool {
+    active_with_id(state, gloom_id(), GLOOM, None)
+        .next()
+        .is_some()
+}
+
 /// {3} per matching Gloom, using the selected spell's colors for casts
 /// and the enchantment's current colors for activated abilities.
 pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {

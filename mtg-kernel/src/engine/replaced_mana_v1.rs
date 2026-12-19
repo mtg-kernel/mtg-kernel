@@ -114,6 +114,114 @@ fn pool_after_payment(state: &GameState, player: PlayerId, plan: &mana::PaymentP
     pool
 }
 
+/// The ordinary mana action covers both the chapter I tap on Urza's
+/// Saga and grants such as Valgavoth's Lair's chosen color. The source's
+/// current types and colors determine the tax, even after a copy or a
+/// replacement. A trigger on the tap is not another activation.
+fn taxed_tap_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    output: ManaColor,
+    printed: bool,
+) -> Result<Option<mana::PaymentPlan>, &'static str> {
+    let tax = crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, source);
+    if tax == 0 {
+        return Ok(None);
+    }
+    let cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
+        state,
+        source,
+        Cost {
+            generic: tax,
+            ..Cost::zero()
+        },
+    );
+    let mut incoming = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed);
+    incoming[output.pool_index()] += 1;
+    let mut excluded = vec![source];
+    let mut deferred = Vec::new();
+    let mut retry = false;
+    loop {
+        let plan = if retry {
+            mana::retry_activation_with_grants(&cost, player, state, source, &excluded, &deferred)
+        } else {
+            mana::plan_activation_mana_v1(&cost, 0, player, state, source, &excluded)
+        };
+        let Some(plan) = plan else {
+            if retry || deferred.is_empty() {
+                return Err("cannot pay Gloom's activation tax");
+            }
+            // Exhaust the ordinary payment order before bringing back
+            // overflowing lands solely for their smaller granted taps.
+            retry = true;
+            excluded.retain(|id| !deferred.contains(id));
+            continue;
+        };
+        let pool = pool_after_payment(state, player, &plan);
+        let Some(index) = (0..6).find(|&i| pool[i] + incoming[i] > usize::from(u8::MAX)) else {
+            return Ok(Some(plan));
+        };
+        // A different floating debit can leave room for the incoming
+        // colors even when the normal payment spends a tagged unit first.
+        if let Some(plan) = mana::pay_generic_with_room(
+            cost.generic,
+            state.players[player.index()].mana_pool,
+            incoming,
+        ) {
+            return Ok(Some(plan));
+        }
+        // Only the last generic payer can leave surplus. A bonus from
+        // any tapped payer can also use up the last slot. Retry without
+        // that payer, excluding it at most once per pass.
+        let payer = plan.taps.iter().rev().find(|&&(id, color)| {
+            (color.pool_index() == index && plan.surplus[index] != 0)
+                || crate::eternal_pauper_e6b_v1::tap_bonus(
+                    state,
+                    id,
+                    !plan.granted_taps.contains(&id),
+                )[index]
+                    != 0
+        });
+        let &(payer, _) = payer.ok_or("no room for the taxed tap and its triggers")?;
+        if !retry && plan.surplus[index] != 0 {
+            deferred.push(payer);
+        }
+        excluded.push(payer);
+    }
+}
+
+/// None leaves the existing untaxed menu and its choice order intact.
+pub(super) fn taxed_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    output: ManaColor,
+    printed: bool,
+) -> Option<bool> {
+    match taxed_tap_payment(state, player, source, output, printed) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(true),
+        Err(_) => Some(false),
+    }
+}
+
+pub(super) fn pay_tap_tax(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    output: ManaColor,
+    printed: bool,
+) -> Result<bool, String> {
+    if let Some(plan) = taxed_tap_payment(state, player, source, output, printed)? {
+        pay_plan(state, player, &plan);
+        if stop_crossed_at_v1(state, source) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Arena of Glory's exert tap uses the activated-ability menu. Its own
 /// mana is tagged for haste, so only the observers need ordinary room.
 pub(crate) fn arena_exert_payment(
@@ -191,6 +299,11 @@ impl Tap {
     ) -> bool {
         if self.empty {
             return true;
+        }
+        if self == PLAIN && production.1 == 1 {
+            if let Some(fits) = taxed_tap_fits(state, player, source, production.0, printed) {
+                return fits;
+            }
         }
         let mut pool = if self.mana_cost == Cost::zero() {
             state.players[player.index()].mana_pool.map(usize::from)

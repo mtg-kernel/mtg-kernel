@@ -4867,6 +4867,8 @@ fn land_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
         .collect()
 }
 
+mod gloom_mana;
+
 /// The implicit action counts here only for lands with a sole colorless output.
 fn colorless_taps(state: &mut GameState, land: ObjectId) -> Vec<Action> {
     land_taps(state, land)

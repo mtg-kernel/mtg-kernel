@@ -1690,8 +1690,17 @@ fn gather_sources_for_spell_restrictions_v1(
 ) -> (Vec<ManaSource>, Vec<ObjectId>) {
     let mut sources = Vec::new();
     let mut caverns = Vec::new();
+    #[cfg(feature = "eternal-fixtures")]
+    let gloom = crate::eternal_premodern_p3b_v1::statics::gloom_active(state);
     for &id in &state.players[player.index()].battlefield {
         let obj = state.objects.get(id);
+        // Like a printed filter cost, a Gloom tax requires an explicit
+        // activation. Exclude the source before any granted-color lookup
+        // can reenter the planner to price that very tap.
+        #[cfg(feature = "eternal-fixtures")]
+        if gloom && crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, id) > 0 {
+            continue;
+        }
         if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, id) {
             if !obj.tapped
                 && !crate::engine::creature_summoning_sick(
@@ -2534,6 +2543,34 @@ fn permits_creature_ability(
     }
 }
 
+/// If the usual generic payment would leave too little room for a tap
+/// and its triggers, reserve the necessary ordinary debits first. Spending
+/// a tagged unit never frees a slot in the ordinary pool.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_generic_with_room(
+    mut generic: u8,
+    pool: [u8; 6],
+    incoming: [usize; 6],
+) -> Option<PaymentPlan> {
+    let mut plan = PaymentPlan::default();
+    for (index, &amount) in incoming.iter().enumerate() {
+        let free = usize::from(u8::MAX - pool[index]);
+        let debit = u8::try_from(amount.saturating_sub(free)).ok()?;
+        if debit > pool[index] {
+            return None;
+        }
+        generic = generic.checked_sub(debit)?;
+        plan.pool_used[index] = debit;
+    }
+    for color in GENERIC_POOL_PAYMENT_ORDER {
+        let index = color.pool_index();
+        let debit = generic.min(pool[index] - plan.pool_used[index]);
+        plan.pool_used[index] += debit;
+        generic -= debit;
+    }
+    (generic == 0).then_some(plan)
+}
+
 /// A tap trigger can require a particular ordinary slot to be freed.
 /// Test that debit with the same spending permissions as the normal plan.
 #[cfg(feature = "eternal-fixtures")]
@@ -2586,6 +2623,49 @@ pub(crate) fn plan_activation_mana_v1(
     source: ObjectId,
     excluded: &[ObjectId],
 ) -> Option<PaymentPlan> {
+    plan_activation_from_inventory(cost, x, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter(|land| !excluded.contains(&land.id))
+            .collect()
+    })
+}
+
+/// If the subsequent mana ability would overflow, retry its cost with
+/// one-mana grants on the affected payers. Keep the same eligible units,
+/// order, physical sources and trigger checks as any other activation.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retry_activation_with_grants(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    excluded: &[ObjectId],
+    grants: &[ObjectId],
+) -> Option<PaymentPlan> {
+    plan_activation_from_inventory(cost, 0, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter(|land| !excluded.contains(&land.id))
+            .filter_map(|land| {
+                if grants.contains(&land.id) {
+                    land.grants_after_overflow(s, land.id)
+                } else {
+                    Some(land)
+                }
+            })
+            .collect()
+    })
+}
+
+fn plan_activation_from_inventory(
+    cost: &Cost,
+    x: u8,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    inventory: impl FnOnce(&GameState) -> Vec<ManaSource>,
+) -> Option<PaymentPlan> {
     let eligible =
         crate::engine::object_has_type(state, source, crate::card_def::CardType::Creature);
     let has_courtyard = state.players[player.index()].battlefield.iter().any(|id| {
@@ -2605,7 +2685,9 @@ pub(crate) fn plan_activation_mana_v1(
             .is_empty()
             && !has_courtyard)
     {
-        return can_pay_excluding_sources(cost, x, player, state, excluded);
+        return plan_noncast_payment_v1(state, player, |s| {
+            plan_owned_from_sources_v1(cost.pips, cost.generic_for_x(x), player, s, &inventory(s))
+        });
     }
     // Eligible units can pay for this activation, but never occupy ordinary
     // pool slots. Keep the real pool for tap bonuses and split the restricted
@@ -2629,10 +2711,7 @@ pub(crate) fn plan_activation_mana_v1(
         let amount = &mut pool.available[color.pool_index()];
         *amount = amount.checked_add(1)?;
     }
-    let mut sources = gather_sources(player, state)
-        .into_iter()
-        .filter(|s| !excluded.contains(&s.id))
-        .collect::<Vec<_>>();
+    let mut sources = inventory(state);
     for mana_source in sources.iter_mut().filter(|_| eligible) {
         // The eternal catalog's Secluded Courtyard (wave E9b).
         if crate::eternal_e9b_v1::courtyard_permits_ability(state, mana_source.id, source) {
