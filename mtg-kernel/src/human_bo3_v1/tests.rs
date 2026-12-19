@@ -1545,6 +1545,11 @@ fn pauper_v4_orders_rods_on_a_hero_and_myr_enforcer() {
 
 #[test]
 fn pauper_v4_orders_attached_and_loose_rods_after_lightning_bolt() {
+    check_pauper_rods_after_bolt(PlayerId::P1);
+    check_pauper_rods_after_bolt(PlayerId::P0);
+}
+
+fn check_pauper_rods_after_bolt(caster: PlayerId) {
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::mana::ManaColor;
     use crate::state::Target;
@@ -1561,10 +1566,13 @@ fn pauper_v4_orders_attached_and_loose_rods_after_lightning_bolt() {
         for (host, rod) in heroes.into_iter().zip(rods) {
             state.attach_object_exact(rod, 0, host, 0).unwrap();
         }
-        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
         put(&mut state, player, "Thoughtcast", Zone::Hand);
-        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[caster.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 5;
+        if caster != player {
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
         issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(heroes[0])))
             .unwrap();
@@ -1585,9 +1593,44 @@ fn pauper_v4_orders_attached_and_loose_rods_after_lightning_bolt() {
         assert_eq!(state.objects.get(heroes[0]).zone, Zone::Graveyard);
         assert!(state.objects.get(rods[0]).v4.attached_to.is_none());
         let session = FastActorSessionV1::from_v3_fixture_state(state);
-        let prompt = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
-            .project_current(&session, decision(&session))
-            .unwrap();
+        let expected = decision(&session);
+        let projected = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, expected);
+        // Only the controller's own Bolt triggers the Rods. Pure Foundations
+        // records their damage through Crystal, which legacy V4 cannot show.
+        // The opponent's Bolt exercises the attached/loose menu in every build.
+        if caster == player
+            && cfg!(all(
+                feature = "limited-fdn-fixtures",
+                not(feature = "standard-magezero-fixtures")
+            ))
+        {
+            assert!(crate::equipment_damage_source_v4::requires_successor(
+                session.game_state()
+            ));
+            let error = crate::rl::observe_policy_v6_unhashed_for_flat_policy(
+                session.game_state(),
+                &crate::policy_surface_v5::PolicySurfaceV5::new_for_session(),
+                player,
+                expected.step,
+                expected.physical_decision_id,
+                expected.substep_index,
+                expected.substep_count,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.0,
+                "Crystal requires its selected public/Human successor"
+            );
+            assert_eq!(projected, Err(HumanDecisionErrorV1::StaleDecision));
+            continue;
+        }
+        let prompt = projected.unwrap_or_else(|error| {
+            panic!(
+                "{error:?}: {}",
+                session.diagnose_current_decision_input_v4(expected)
+            )
+        });
         assert!(prompt
             .actions
             .iter()
