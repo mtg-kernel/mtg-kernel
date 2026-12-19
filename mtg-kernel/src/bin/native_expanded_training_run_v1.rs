@@ -5,7 +5,7 @@ use mtg_kernel::expanded_deck_training_v1::{
     OpponentCacheRunOptionsV1,
 };
 use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
-    publish_interval_record_v1, IntervalClockV1, T9_THROUGH_UPDATES_V1,
+    publish_interval_record_v1, IntervalClockV1, INTERVAL_CLOCK_SCHEMA_V1, T9_THROUGH_UPDATES_V1,
 };
 use mtg_kernel::native_expanded_training_run_v1::trajectory_archive_v1;
 use mtg_kernel::native_expanded_training_run_v1::{
@@ -16,7 +16,10 @@ use mtg_kernel::native_expanded_training_run_v1::{
 use mtg_kernel::spellbench_scorer_v1::fixture_transport_v1;
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[path = "native_expanded_training_run_v1/cube_one_update_clock_v1.rs"]
+mod cube_one_update_clock_v1;
 
 const MAX_VALIDATION_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 
@@ -53,11 +56,10 @@ const DRIVER_STACK_BYTES: usize = 16 * 1024 * 1024;
 fn run() -> Result<(), String> {
     // Bounds only the opt-in interval clock's setup and invocation scopes.
     let invocation_started = std::time::Instant::now();
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-    {
+    // Check the standalone grammar before any mode can consume or ignore a flag.
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let cube_record = cube_one_update_clock_v1::take_record(&mut args)?;
+    match args.first().and_then(|arg| arg.to_str()) {
         Some("--paper-ppo-v1" | "--check-paper-ppo-v1") => {
             if std::env::args_os().len() != 2 {
                 return Err("the paper driver takes one framed configuration on stdin".into());
@@ -97,7 +99,7 @@ fn run() -> Result<(), String> {
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] ",
         "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json]"
     );
-    let mut args = std::env::args_os().skip(1);
+    let mut args = args.into_iter();
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut limit = None;
     let mut opponent_cache = OpponentCacheRunOptionsV1::default();
@@ -235,6 +237,9 @@ fn run() -> Result<(), String> {
         fixture_transport_v1::install_v1(mode)?;
     }
     configure_opponent_caches_v1(&opponent_cache)?;
+    if let Some(path) = cube_record {
+        return cube_one_update_clock_v1::run(&config, &bytes, &path, invocation_started);
+    }
     // The kernel version and wait mode change timing only, like the backends.
     if gpu_kernels.is_some() || gpu_wait.is_some() {
         #[cfg(feature = "gpu-exact-v1")]
@@ -316,13 +321,23 @@ fn run() -> Result<(), String> {
         .as_ref()
         .map(|()| run_complete)
         .map_err(String::as_str);
-    let mut record = clock.finish_v1(status);
-    record["config_sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+    let record = clock.finish_v1(status);
+    publish_clock(&config, &bytes, &path, record, outcome)
+}
+
+fn publish_clock(
+    config: &NativeExpandedTrainingRunV1,
+    bytes: &[u8],
+    path: &Path,
+    mut record: serde_json::Value,
+    outcome: Result<(), String>,
+) -> Result<(), String> {
+    record["config_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
     record["output_directory"] =
         serde_json::to_value(&config.output_directory).unwrap_or(serde_json::Value::Null);
     record["engine_commit"] = env!("MTG_KERNEL_BUILD_GIT_HEAD").into();
     record["tracked_tree_sha256"] = env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256").into();
-    match (publish_interval_record_v1(&path, &record), outcome) {
+    match (publish_interval_record_v1(path, &record), outcome) {
         (_, Err(error)) => Err(error),
         (Err(error), Ok(())) => Err(format!("interval clock record not written: {error}")),
         (Ok(()), Ok(())) => Ok(()),
