@@ -62,6 +62,11 @@ fn check_plan(config: &NativeExpandedTrainingRunV1) -> Result<(), String> {
     if config.update_backend != ExpandedUpdateBackendV1::Cpu {
         return Err("Cube timing requires a CPU update".into());
     }
+    // External search packets can arrive after dispatch. Their inputs cannot
+    // be reserved as a new run or failure record, even on an invalid plan.
+    if config.search_targets.is_some() {
+        return Err("Cube timing does not accept external search targets".into());
+    }
     let previous = match &config.trajectory_archive {
         TrajectoryArchiveV1::Full { previous_iteration }
         | TrajectoryArchiveV1::Light {
@@ -558,6 +563,30 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let root = parent.join("run");
         let record = parent.join("record.json");
+        // A declared bank file may be missing. Refuse the mode before the
+        // driver can publish an error at that same path.
+        let mut searched = plan();
+        searched.output_directory = root.clone();
+        let import = parent.join("play.json");
+        fs::write(&import, b"{}").unwrap();
+        searched.initial_source.play_import.path = import.clone();
+        searched.initial_source.checkpoint = None;
+        check_plan(&searched).unwrap();
+        check_input_files(&searched).unwrap();
+        searched.search_targets = Some(
+            serde_json::from_value(json!({
+                "packets_directory":parent, "bank_spec":{"path":record,"sha256":"a".repeat(64)},
+                "opponents":[], "coefficient":1.0, "denominator":1, "run":"test", "arm":"test",
+                "seed":1, "update_offset":0, "wait_seconds":1, "allocation":{}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            run(&searched, b"{}", &record, Instant::now()).unwrap_err(),
+            "Cube timing does not accept external search targets"
+        );
+        assert!(!root.exists() && !record.exists());
+        fs::remove_file(import).unwrap();
         assert!(claim_output(&root, &root).is_err());
         assert!(claim_output(&root, &root.join("completion.json")).is_err());
         assert!(claim_output(&record.join("run"), &record).is_err());
