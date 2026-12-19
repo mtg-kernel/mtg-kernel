@@ -432,6 +432,266 @@ fn caps_are_separate_and_report_the_first_crossed() {
 
 // ---- Collection -----------------------------------------------------------------
 
+fn observed_attempt_v1(
+    handle: &m3_progress_v1::Attempt,
+    scheduled: &ExpandedEpisodeV1,
+    slot: usize,
+    attempt: u32,
+    end: m3_progress_v1::End,
+) -> m3_progress_v1::Sample {
+    assert_eq!(
+        handle.game,
+        m3_progress_v1::Game {
+            update: 37,
+            pair_index: slot / 2,
+            slot,
+            episode_id: scheduled.id.clone(),
+            scheduled_seed: scheduled.seed,
+        }
+    );
+    let seed = if attempt == 1 {
+        scheduled.seed
+    } else {
+        derived_retry_seed_v1(&scheduled.id, scheduled.seed, attempt - 1)
+    };
+    assert_eq!((handle.attempt, handle.attempt_seed), (attempt, seed));
+    let sample = handle.sample(std::time::Instant::now());
+    assert_eq!(sample.end, Some(end));
+    sample
+}
+
+/// Replay the stored choices against their pre-step menus. The trajectory
+/// contains the selected index and actor, but no last-action source.
+fn replay_submissions_v1(trajectory: &ExpandedTrajectoryV1) -> Vec<(Option<String>, u8)> {
+    let mut session = episode_session_for_test_v1(&trajectory.episode).unwrap();
+    let mut submissions = Vec::new();
+    for row in &trajectory.decisions {
+        let FastActorResponseV1::Decision(d) = session.current_response() else {
+            panic!("trajectory outlasted the session");
+        };
+        assert_eq!(row.step, session.policy_step_count());
+        assert_eq!(row.physical_decision_id, session.physical_decision_count());
+        assert_eq!(row.actor, seat(d.acting_player));
+        let source = session.current_action_source_card_v1(row.selected);
+        submissions.push((source.and_then(card_name_v1), row.actor));
+        session.step(d.episode_id, d.step, row.selected).unwrap();
+    }
+    assert_eq!(
+        session.policy_step_count(),
+        trajectory.terminal.policy_step_count
+    );
+    assert_eq!(
+        session.physical_decision_count(),
+        trajectory.terminal.physical_decision_count
+    );
+    submissions
+}
+
+#[test]
+fn m3_observes_the_serial_control_and_both_parallel_retry_paths() {
+    use m3_progress_v1::{channel, End};
+
+    let fixture = fixture_v1("m3-collector", 2_026_121_900, 2);
+    let sibling = &fixture.episodes[0];
+    let game = &fixture.episodes[1];
+    // Serial control for the original deal. Both parallel collectors below
+    // discard this natural trajectory after the test-only conversion.
+    let baseline = fixture.root.join("serial");
+    let (observer, starts) = channel(37);
+    let command = ExpandedTrainingCommandV1::Collect {
+        source: fixture.source.clone(),
+        episodes: vec![game.clone()],
+        max_non_natural_episode_fraction: 0.0,
+        collection_sampler: CollectionSamplerV1::Legacy,
+        training_math: TrainingMathV1::PlatformLibm,
+        ex1: None,
+        output_directory: baseline.clone(),
+    };
+    execute_command_v1(command, None, None, false, false, Some(observer)).unwrap();
+    let original: ExpandedTrajectoryV1 = read_json_v1(&baseline.join("episode-0000.json"));
+    assert_eq!(&original.episode, game);
+    let original_actions = replay_submissions_v1(&original);
+    let serial = observed_attempt_v1(&starts.try_recv().unwrap(), game, 0, 1, End::Natural);
+    assert_eq!(
+        serial.physical_decisions,
+        original.terminal.physical_decision_count
+    );
+    assert_eq!(serial.last_submission(), original_actions.last().cloned());
+    assert!(starts.try_recv().is_err());
+
+    let parallel = |name: &str, typed: bool| {
+        let directory = fixture.root.join(name);
+        let command = ExpandedTrainingCommandV1::CollectParallel {
+            source: fixture.source.clone(),
+            episodes: fixture.episodes.clone(),
+            workers: 2,
+            max_non_natural_episode_fraction: 0.5,
+            collection_sampler: CollectionSamplerV1::Legacy,
+            training_math: TrainingMathV1::PlatformLibm,
+            ex1: None,
+            record_envelope: Default::default(),
+            trajectory_format: Default::default(),
+            encoder_refusal_voids: typed.then(both_kinds_v1),
+            output_directory: directory.clone(),
+        };
+        let (observer, starts) = channel(37);
+        set_force_non_natural_seeds_for_test_v1([game.seed]);
+        let result =
+            execute_command_v1(command, None, None, false, false, Some(observer)).map(|_| ());
+        clear_force_non_natural_seeds_for_test_v1([game.seed]);
+        if typed {
+            let error = result.expect_err("the sibling retry must panic");
+            assert!(error.contains("injected collection panic"), "{error}");
+        } else {
+            result.unwrap();
+        }
+        // Keep per-game start order, without assuming which worker won dispatch.
+        let (others, attempts): (Vec<_>, Vec<_>) =
+            starts.try_iter().partition(|h| h.game.slot == 0);
+        assert_eq!(attempts.len(), 2);
+        let first = observed_attempt_v1(&attempts[0], game, 1, 1, End::NonNatural);
+        let second = observed_attempt_v1(&attempts[1], game, 1, 2, End::Natural);
+        let halts: NonNaturalLedgerV1 = read_json_v1(&directory.join("non-natural.json"));
+        assert_eq!(halts.entries.len(), 1);
+        let halt = &halts.entries[0];
+        assert_eq!((halt.slot, halt.attempt, halt.seed), (1, 1, game.seed));
+        assert_eq!(halt.episode_id, game.id);
+        assert_eq!(
+            halt.terminal_classification,
+            original.terminal.terminal_classification
+        );
+        assert_eq!(halt.step, original.terminal.policy_step_count);
+        assert_eq!(first.physical_decisions, serial.physical_decisions);
+        assert_eq!(first.last_submission(), serial.last_submission());
+        let retry: ExpandedTrajectoryV1 = read_json_v1(&directory.join("episode-0001.json"));
+        assert_eq!(retry.episode.id, game.id);
+        assert_eq!(retry.episode.seed, attempts[1].attempt_seed);
+        assert_eq!(
+            second.physical_decisions,
+            retry.terminal.physical_decision_count
+        );
+        assert_eq!(
+            second.last_submission(),
+            replay_submissions_v1(&retry).last().cloned()
+        );
+        (others, retry.terminal)
+    };
+
+    let (starts, retry) = parallel("ordinary", false);
+    assert_eq!(starts.len(), 1);
+    let other = observed_attempt_v1(&starts[0], sibling, 0, 1, End::Natural);
+    let played: ExpandedTrajectoryV1 =
+        read_json_v1(&fixture.root.join("ordinary/episode-0000.json"));
+    assert_eq!(&played.episode, sibling);
+    let actions = replay_submissions_v1(&played);
+    assert_eq!(
+        other.physical_decisions,
+        played.terminal.physical_decision_count
+    );
+    assert_eq!(other.last_submission(), actions.last().cloned());
+    assert!(
+        [&original.terminal, &retry, &played.terminal]
+            .iter()
+            .any(|t| t.physical_decision_count < t.policy_step_count),
+        "the fixture must distinguish physical decisions from policy steps"
+    );
+
+    // Refuse immediately after an actual sourced action, then panic on its
+    // retry. The other slot must still retain both its halt and its success.
+    let index = actions
+        .windows(2)
+        .position(|pair| pair[0].0.is_some())
+        .expect("a sourced submission before the last decision");
+    let refused = &played.decisions[index + 1];
+    inject_refusal_for_test_v1(sibling.seed, refused.step, UVO);
+    inject_panic_for_test_v1(derived_retry_seed_v1(&sibling.id, sibling.seed, 1));
+    let (starts, _) = parallel("typed", true);
+    assert_eq!(starts.len(), 2);
+    let failed = observed_attempt_v1(&starts[0], sibling, 0, 1, End::EncoderRefusal);
+    let panicked = observed_attempt_v1(&starts[1], sibling, 0, 2, End::Panicked);
+    let ledger = ledger_v1(&fixture.root.join("typed"));
+    assert_eq!(ledger.entries.len(), 1);
+    let entry = &ledger.entries[0];
+    assert_eq!(
+        (entry.slot, entry.attempt, entry.attempt_seed),
+        (0, 1, sibling.seed)
+    );
+    assert_eq!(entry.outcome, VoidOutcomeV1::Retried);
+    assert_eq!(entry.refusal.step, refused.step);
+    assert_eq!(entry.refusal.submitted_actions, refused.step);
+    assert_eq!(
+        entry.refusal.physical_decision_id,
+        refused.physical_decision_id
+    );
+    assert_eq!(failed.physical_decisions, refused.physical_decision_id);
+    assert_eq!(failed.last_submission(), Some(actions[index].clone()));
+    assert_eq!(entry.refusal.last_action_source, actions[index].0);
+    assert_eq!(entry.refusal.last_acting_seat, Some(actions[index].1));
+    assert_eq!(panicked.physical_decisions, 0);
+    assert_eq!(panicked.last_submission(), None);
+}
+
+#[test]
+fn m3_reversed_dispatch_keeps_saved_slots_on_a_reused_worker() {
+    let fixture = fixture_v1("m3-dispatch", 2_026_121_910, 2);
+    let episodes = &fixture.episodes;
+    let (policy, identity, _) =
+        load_collection_policy_and_identity_v1(&fixture.source, None).unwrap();
+    let learner = ExpandedSeatBehaviorV1 {
+        source: fixture.source.clone(),
+        identity,
+    };
+    // Slot 1 retries once. Both slots then hit an unlisted refusal before
+    // submitting anything. One context makes the reversed dispatch exact.
+    let config = command_v1(&["UnsupportedVisibleObservation"], 8, 8).config;
+    let first = &episodes[1];
+    inject_refusal_for_test_v1(first.seed, 0, UVO);
+    inject_refusal_for_test_v1(derived_retry_seed_v1(&first.id, first.seed, 1), 0, ULA);
+    inject_refusal_for_test_v1(episodes[0].seed, 0, ULA);
+    let (observer, starts) = m3_progress_v1::channel(37);
+    let (results, _) = phase1_parallel_collection::ordered_parallel_jobs_scheduled_v1(
+        vec![policy],
+        &[1, 0],
+        |policy, slot| {
+            let out = collect_slot_voiding_v1(
+                policy,
+                &learner,
+                None,
+                &episodes[slot],
+                slot,
+                0.0,
+                &config,
+                false,
+                Some(&observer),
+            );
+            assert_eq!(
+                out.result.unwrap_err().reason,
+                CollectionStopReasonV1::FatalRefusal
+            );
+            Ok(out.voids)
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(results[0].len(), 1);
+    assert_eq!(results[1].len(), 2);
+    for (slot, n) in [(1, 1), (1, 2), (0, 1)] {
+        let handle = starts.try_recv().unwrap();
+        let sample = observed_attempt_v1(
+            &handle,
+            &episodes[slot],
+            slot,
+            n,
+            m3_progress_v1::End::EncoderRefusal,
+        );
+        let entry = &results[slot][n as usize - 1];
+        assert_eq!((entry.slot, entry.attempt_seed), (slot, handle.attempt_seed));
+        assert_eq!(sample.physical_decisions, 0);
+        assert_eq!(sample.last_submission(), None);
+    }
+    assert!(starts.try_recv().is_err());
+}
+
 /// An eligible refusal on slot 1's first attempt is voided and retried on
 /// the derived seed, slot 2 refuses at its first decision; each retried game
 /// equals its derived-seed game on a fresh collection, and every
