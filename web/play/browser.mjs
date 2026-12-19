@@ -78,9 +78,27 @@ try {
   await page.goto(new URL("../", url).href);
   const entry = page.getByRole("link", { name: "Play against Basilisk" });
   await entry.waitFor();
-  const brand = await page.locator(".brand-text strong").boundingBox();
-  const link = await entry.boundingBox();
-  assert(link.x >= brand.x + brand.width && link.x + link.width <= 320 && link.height >= 44);
+  // Check the rendered glyphs, since a shrinking flex item can be narrower
+  // than its text. Wide system fonts previously pushed Play onto its own row.
+  for (const width of [320, 521, 561]) {
+    await page.setViewportSize({ width, height: 568 });
+    for (const font of ["", '"DejaVu Sans", Verdana, sans-serif']) {
+      const layout = await entry.evaluate((link, font) => {
+        document.querySelector(".topbar").style.fontFamily = font;
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector(".brand-text strong"));
+        const brand = range.getBoundingClientRect();
+        const button = link.getBoundingClientRect();
+        return { brand: brand.toJSON(), button: button.toJSON() };
+      }, font);
+      const { brand, button } = layout;
+      const info = JSON.stringify({ width, font, ...layout });
+      assert(button.left >= brand.right && button.right <= width && button.height >= 44, info);
+      assert(button.top <= brand.top && button.bottom >= brand.bottom, info);
+    }
+  }
+  await page.locator(".topbar").evaluate(bar => { bar.style.fontFamily = ""; });
+  await page.setViewportSize({ width: 320, height: 568 });
   await entry.tap();
   await button("Start game").waitFor();
   assert.equal(page.url(), url);

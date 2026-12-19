@@ -2764,15 +2764,23 @@ a:hover {
   }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 560px) {
+  /* Keep the brand and Play together even with a wide system font. */
   .topbar-inner:has(.play-link) {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
     gap: 3px 8px;
     padding-block: 6px 2px;
   }
 
+  .play-link {
+    padding-inline: clamp(7px, 10vw - 25px, 13px);
+    white-space: normal;
+    text-align: center;
+  }
+
   .play-link + .top-nav {
-    width: 100%;
+    grid-column: 1 / -1;
     justify-content: space-between;
   }
 
