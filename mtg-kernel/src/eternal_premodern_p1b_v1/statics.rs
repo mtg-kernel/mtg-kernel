@@ -401,6 +401,9 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
     if printed && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, object).is_some() {
         return true;
     }
+    if crate::engine::has_nonmana_equipment_or_cauldron_grant(state, object) {
+        return true;
+    }
     let Some(def) = definition(state, object) else {
         return false;
     };

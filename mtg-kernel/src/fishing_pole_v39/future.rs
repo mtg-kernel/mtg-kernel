@@ -141,6 +141,42 @@ fn refuses(state: &mut GameState) {
     assert!(engine::issue_and_step_for_test(state, Action::Pass).is_err());
     assert_eq!(serde_json::to_vec(state).unwrap(), before);
 }
+
+// Foundations has Fishing Pole but no Tsabo's Web. Exercise the same
+// grant reader used during untap with the actual equip and bait costs.
+#[test]
+fn a_tapped_pole_still_grants_its_nonmana_ability_to_a_creature_land() {
+    use crate::card_def::CardType;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, elf, pole) = fixture(actor);
+        let host = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+        state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(host, 0)).unwrap();
+        finish(&mut state);
+        assert!(engine::object_has_type(&state, host, CardType::Land));
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::has_nonmana_equipment_or_cauldron_grant(
+            &state, host
+        ));
+        equip(&mut state, actor, pole, host);
+        assert!(!engine::has_nonmana_equipment_or_cauldron_grant(
+            &state, elf
+        ));
+        assert!(engine::has_nonmana_equipment_or_cauldron_grant(
+            &state, host
+        ));
+        add(&mut state, actor, host, pole);
+        finish(&mut state);
+        let mut loaded = snapshot(&state);
+        for game in [&mut state, &mut loaded] {
+            assert!(cost_candidates(game, actor, host).is_empty());
+            assert!(engine::has_nonmana_equipment_or_cauldron_grant(game, host));
+            event::propose_and_commit(game, ProposedEvent::zone_change(pole, Zone::Graveyard));
+            assert!(!engine::has_nonmana_equipment_or_cauldron_grant(game, host));
+        }
+    }
+}
+
 #[test]
 #[cfg(all(
     feature = "limited-fdn-fixtures",

@@ -1828,6 +1828,145 @@ fn next_own_upkeep(state: &mut GameState, actor: PlayerId) {
     });
 }
 
+fn check_web_untap(state: &mut GameState, actor: PlayerId, land: ObjectId, held: bool) {
+    assert!(state.objects.get(land).tapped);
+    let mut loaded = reload_mana_game(state);
+    for game in [&mut *state, &mut loaded] {
+        next_own_upkeep(game, actor);
+        assert_eq!(game.objects.get(land).tapped, held);
+    }
+    assert_eq!(state.state_hash(), loaded.state_hash());
+}
+
+#[test]
+fn tsabos_web_checks_the_longbow_grant_even_while_the_land_is_tapped() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        let web = put(
+            &mut state,
+            actor.opponent(),
+            "Tsabo's Web",
+            Zone::Battlefield,
+        );
+        let mut bare = state.clone();
+        act(&mut bare, Action::ActivateManaAbility(arbor));
+        check_web_untap(&mut bare, actor, arbor, false);
+
+        let bow = equip_longbow(&mut state, actor, arbor);
+        assert_eq!(saga_slots(&mut state, arbor), [0]);
+        act(&mut state, Action::ActivateManaAbility(arbor));
+        assert!(saga_slots(&mut state, arbor).is_empty());
+        let mut no_web = state.clone();
+        event::propose_and_commit(
+            &mut no_web,
+            ProposedEvent::zone_change(web, Zone::Graveyard),
+        );
+        check_web_untap(&mut no_web, actor, arbor, false);
+
+        // Alpine Moon removes the earlier ability without detaching the Bow.
+        let mut stripped = state.clone();
+        alpine_moon_naming(&mut stripped, actor.opponent(), "Dryad Arbor");
+        check_web_untap(&mut stripped, actor, arbor, false);
+        assert_eq!(
+            stripped.objects.get(bow).v4.attached_to.unwrap().object,
+            arbor
+        );
+
+        check_web_untap(&mut state, actor, arbor, true);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(bow, Zone::Graveyard));
+        check_web_untap(&mut state, actor, arbor, false);
+    }
+}
+
+#[test]
+fn tsabos_web_counts_the_longbow_but_not_the_stage_ability_under_seas() {
+    for actor in [P0, P1] {
+        let (mut state, stage) = stage_copy_in_main(actor, "Dryad Arbor");
+        let bow = equip_longbow(&mut state, actor, stage);
+        // Spend the Arbor's green on Seas. Only the granted shot survives.
+        act(&mut state, Action::ActivateManaAbility(stage));
+        cast_from_pool(
+            &mut state,
+            actor,
+            "Spreading Seas",
+            &[ManaColor::U],
+            0,
+            &[Target::Object(stage)],
+        );
+        put(
+            &mut state,
+            actor.opponent(),
+            "Tsabo's Web",
+            Zone::Battlefield,
+        );
+        check_web_untap(&mut state, actor, stage, true);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(bow, Zone::Graveyard));
+        check_web_untap(&mut state, actor, stage, false);
+    }
+}
+
+#[test]
+fn tsabos_web_distinguishes_borrowed_mana_from_unaffordable_abilities() {
+    for actor in [P0, P1] {
+        for (donor, held) in [
+            ("Llanowar Elves", false),
+            ("Gwenna, Eyes of Gaea", false),
+            ("Surge Engine", true),
+        ] {
+            let mut state = game(actor);
+            let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+            let cauldron = borrow_abilities(&mut state, actor, arbor, donor);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Tsabo's Web",
+                Zone::Battlefield,
+            );
+            pool(&mut state, actor, &[ManaColor::U], 0);
+            assert!(saga_slots(&mut state, arbor).contains(&1), "{donor}");
+            act(&mut state, Action::ActivateManaAbility(arbor));
+            // The pool empties and the only source is tapped. No borrowed
+            // ability can be activated, but the nonmana grant still counts.
+            pass_until(&mut state, |s| s.step == Step::End);
+            assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+            assert!(saga_slots(&mut state, arbor).is_empty(), "{donor}");
+            check_web_untap(&mut state, actor, arbor, held);
+            if held {
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(cauldron, Zone::Graveyard),
+                );
+                assert_eq!(state.objects.get(arbor).counters.plus1_plus1, 1);
+                check_web_untap(&mut state, actor, arbor, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn tsabos_web_does_not_hold_an_arbor_reconfigured_as_a_vehicle() {
+    use mtg_kernel::card_def::CardType;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, "Dryad Arbor", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Tsabo's Web",
+            Zone::Battlefield,
+        );
+        act(&mut state, Action::ActivateManaAbility(arbor));
+        let aura = put(&mut state, actor, "Swift Reconfiguration", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, aura, &[Target::Object(arbor)]);
+        settled(&mut state);
+        assert!(engine::object_has_type(&state, arbor, CardType::Artifact));
+        assert!(!engine::object_has_type(&state, arbor, CardType::Land));
+        check_web_untap(&mut state, actor, arbor, false);
+    }
+}
+
 #[test]
 fn tsabos_web_allows_arena_to_untap_after_its_one_exert_skip() {
     for actor in [P0, P1] {
@@ -2207,13 +2346,19 @@ fn borrow_elf_tap(state: &mut GameState, actor: PlayerId, host: ObjectId) {
     borrow_abilities(state, actor, host, "Llanowar Elves");
 }
 
-fn borrow_abilities(state: &mut GameState, actor: PlayerId, host: ObjectId, creature: &str) {
+fn borrow_abilities(
+    state: &mut GameState,
+    actor: PlayerId,
+    host: ObjectId,
+    creature: &str,
+) -> ObjectId {
     let cauldron = put(state, actor, "Agatha's Soul Cauldron", Zone::Battlefield);
     let donor = put(state, actor.opponent(), creature, Zone::Graveyard);
     act(state, Action::ActivateAbility(cauldron, 0));
     act(state, Action::ChooseTarget(Target::Object(donor)));
     settled_choosing_first(state);
     assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+    cauldron
 }
 
 #[test]
