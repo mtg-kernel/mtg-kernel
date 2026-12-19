@@ -114,6 +114,83 @@ fn gloom_rain_stops_at_payment_before_sacrificing_or_adding_mana() {
 }
 
 #[test]
+fn tower_stops_at_the_real_sacrifice_or_return_before_adding_the_quoted_mana() {
+    for actor in [P0, P1] {
+        let mut state = world();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let sphere = put(
+            &mut state,
+            actor.opponent(),
+            "Damping Sphere",
+            Zone::Battlefield,
+        );
+        let lockdown = put(&mut state, actor, "Temporary Lockdown", Zone::Hand);
+        state.players[actor.index()].mana_pool = [2, 0, 0, 0, 0, 1];
+        issue_and_step_for_test(&mut state, Action::CastSpell(lockdown)).unwrap();
+        for _ in 0..4 {
+            let _ = advance_until_decision(&mut state);
+            if state.objects.get(sphere).zone == Zone::Exile {
+                break;
+            }
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let _ = advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(sphere).zone, Zone::Exile);
+        // Opalescence needs its entry timestamp to animate Lockdown.
+        let opalescence = put(&mut state, actor, "Opalescence", Zone::Hand);
+        state.players[actor.index()].mana_pool = [2, 0, 0, 0, 0, 2];
+        for action in [Action::CastSpell(opalescence), Action::Pass, Action::Pass] {
+            issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        let _ = advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(opalescence).zone, Zone::Battlefield);
+        assert!(object_has_type(&state, lockdown, CardType::Creature));
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 255;
+        let activate = |s: &mut GameState| {
+            step_without_linked_aura_v1(
+                s,
+                Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, lockdown),
+            )
+        };
+        let (paid, tapped) = boundary(
+            &state,
+            tower,
+            activate,
+            |e| matches!(e, CommittedEvent::Tap { object } if *object == tower),
+        );
+        assert!(tapped.objects.get(tower).tapped);
+        assert_eq!(tapped.objects.get(lockdown).zone, Zone::Battlefield);
+        let (_, left) = boundary(
+            &state,
+            tower,
+            activate,
+            moved(lockdown, Zone::Battlefield, Zone::Graveyard),
+        );
+        assert_eq!(left.objects.get(lockdown).zone, Zone::Graveyard);
+        assert_eq!(left.objects.get(sphere).zone, Zone::Exile);
+        let (_, returned) = boundary(
+            &state,
+            tower,
+            activate,
+            moved(sphere, Zone::Exile, Zone::Battlefield),
+        );
+        assert_eq!(returned.objects.get(sphere).zone, Zone::Battlefield);
+        for interrupted in [&tapped, &left, &returned] {
+            assert_eq!(
+                interrupted.players[actor.index()].mana_pool,
+                [0, 0, 255, 0, 0, 0]
+            );
+            assert_eq!(interrupted.engine.mana_ability_activations, 0);
+        }
+        assert_eq!(paid.players[actor.index()].mana_pool, [0, 0, 255, 0, 0, 1]);
+        assert_eq!(paid.engine.mana_ability_activations, 1);
+    }
+}
+
+#[test]
 fn activation_stops_on_the_first_of_two_tap_payments() {
     for (name, index) in [("Aang, Swift Savior", 2), ("Esika's Chariot", 0)] {
         let mut state = world();
