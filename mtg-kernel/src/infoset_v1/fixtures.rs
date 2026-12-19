@@ -1553,33 +1553,50 @@ impl ExportSideV1 {
         }
     }
 
-    /// CreatureStatsLkiV1 stores an ObjectLinkV4. Its bare epoch belongs to
-    /// the sole object in that link, so generation_partner cannot find it by
-    /// prefix. Check the typed reference before naming it in either pass.
-    fn mask_stats_source_epochs(&mut self) {
-        let Some(rows) = self
-            .state
-            .get_mut("creature_stats_lki_v1")
-            .and_then(Value::as_array_mut)
-        else {
+    /// A stats source has a bare epoch, so generation_partner cannot find
+    /// it by prefix. Pair it only with a change of reference in this row.
+    fn mask_stats_source_epochs(x: &mut Self, y: &mut Self) {
+        fn source<'a>(
+            row: &'a mut Value,
+            labels: &'a [String],
+            bound: &BTreeSet<String>,
+        ) -> Option<(&'a str, &'a mut Value)> {
+            let link = row.get_mut("source")?.as_object_mut()?;
+            if link.len() != 2 {
+                return None;
+            }
+            let id = super::rewrite::parse_tag(link.get("object")?)?;
+            let label = labels.get(id.0 as usize)?;
+            let epoch = link.get_mut("zone_change_count")?;
+            u32::try_from(epoch.as_u64()?).ok()?;
+            // As in the apart pass, all tombstones have one name and
+            // each bound Hawk has its own. Unequal names require a Hawk.
+            let name = if bound.contains(label) {
+                label.as_str()
+            } else {
+                label.starts_with("H:").then_some("tombstone")?
+            };
+            Some((name, epoch))
+        }
+        fn rows(state: &mut Value) -> Option<&mut Vec<Value>> {
+            state.get_mut("creature_stats_lki_v1")?.as_array_mut()
+        }
+        let (Some(xs), Some(ys)) = (rows(&mut x.state), rows(&mut y.state)) else {
             return;
         };
-        for row in rows {
-            let Some(link) = row.get_mut("source").and_then(Value::as_object_mut) else {
+        if xs.len() != ys.len() {
+            return;
+        }
+        for (a, b) in xs.iter_mut().zip(ys) {
+            let (Some((left, ex)), Some((right, ey))) = (
+                source(a, &x.labels, &x.bound),
+                source(b, &y.labels, &y.bound),
+            ) else {
                 continue;
             };
-            let Some(id) = link.get("object").and_then(super::rewrite::parse_tag) else {
-                continue;
-            };
-            let label = &self.labels[id.0 as usize];
-            if link.len() != 2 || !(self.bound.contains(label) || label.starts_with("H:")) {
-                continue;
-            }
-            let Some(epoch) = link.get_mut("zone_change_count") else {
-                continue;
-            };
-            if epoch.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) {
-                *epoch = Value::String("epoch of a masked reference".into());
+            if left != right {
+                *ex = Value::String("epoch of a masked reference".into());
+                ey.clone_from(ex);
             }
         }
     }
@@ -1659,8 +1676,9 @@ fn json_differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, V
 /// event, the search) is a tombstone in the other world, and the epoch the
 /// record stores beside the reference differs with it (a linked epoch
 /// against a tombstone's 0). That epoch is part of the reference: both
-/// checks mask the epoch field paired with a reference that names a bound
-/// copy or a tombstone (a prefixed partner or the stats source link).
+/// checks mask prefixed partners of bound copies and tombstones. A bare
+/// stats source epoch is masked only when its own reference differs in
+/// the apart pass and names a bound copy on at least one side.
 fn l8_differing_leaves(
     mut sx: ExportSideV1,
     mut sy: ExportSideV1,
@@ -1668,8 +1686,7 @@ fn l8_differing_leaves(
     if sx.bound.is_empty() || sy.bound.is_empty() {
         return Err("L8 binds no Hawk".into());
     }
-    sx.mask_stats_source_epochs();
-    sy.mask_stats_source_epochs();
+    ExportSideV1::mask_stats_source_epochs(&mut sx, &mut sy);
     fn mask_epochs(v: &mut Value, masked: &dyn Fn(&Value) -> bool) {
         match v {
             Value::Object(m) => {
@@ -1783,26 +1800,38 @@ fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, Strin
     ))
 }
 
-#[test]
-fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
+fn l8_stats_side(rows: &[(u32, u32)]) -> ExportSideV1 {
     use crate::state::{CreatureStatsLkiV1, ObjectLinkV4};
     use serde_json::json;
 
-    let side = |object, zone_change_count| {
-        let stats = super::rewrite::tagged_value(&CreatureStatsLkiV1 {
+    let stats: Vec<_> = rows
+        .iter()
+        .map(|&(object, zone_change_count)| CreatureStatsLkiV1 {
             source: ObjectLinkV4 {
                 object: ObjectId(object),
                 zone_change_count,
             },
             power: 1,
             toughness: 1,
-        });
-        ExportSideV1 {
-            labels: vec!["C:hawk".into(), "H:history".into(), "C:other".into()],
-            state: json!({"objects": {"items": [{}, {}, {}]}, "creature_stats_lki_v1": [stats]}),
-            bound: BTreeSet::from(["C:hawk".into()]),
-        }
-    };
+        })
+        .collect();
+    ExportSideV1 {
+        labels: ["C:hawk", "H:history", "C:other", "H:older", "C:second-hawk"]
+            .map(String::from)
+            .into(),
+        state: json!({
+            "objects": {"items": [{}, {}, {}, {}, {}]},
+            "creature_stats_lki_v1": super::rewrite::tagged_value(&stats),
+        }),
+        bound: BTreeSet::from(["C:hawk".into(), "C:second-hawk".into()]),
+    }
+}
+
+#[test]
+fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
+    use serde_json::json;
+
+    let side = |object, epoch| l8_stats_side(&[(object, epoch)]);
     // The linked Hawk vs its tombstone must still be a real witness.
     let diffs = l8_differing_leaves(side(0, 1), side(1, 0)).unwrap();
     assert_eq!(
@@ -1814,7 +1843,7 @@ fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
         )]
     );
     assert_eq!(
-        l8_differing_leaves(side(0, 1), side(0, 2)).unwrap_err(),
+        l8_differing_leaves(side(0, 1), side(0, 1)).unwrap_err(),
         "no difference names a bound copy"
     );
     let rejects = |x, y, path: &str| {
@@ -1822,6 +1851,7 @@ fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
         assert!(error.contains(path), "{path}: {error}");
     };
     let epoch = "creature_stats_lki_v1[0].source.zone_change_count";
+    rejects(side(0, 1), side(0, 2), epoch);
     rejects(side(2, 1), side(2, 0), epoch);
     let (mut x, mut y) = (side(0, 1), side(1, 0));
     for s in [&mut x, &mut y] {
@@ -1843,6 +1873,40 @@ fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
         let mut y = side(1, 0);
         y.state["creature_stats_lki_v1"][0][stat] = json!(2);
         rejects(side(0, 1), y, &format!("creature_stats_lki_v1[0].{stat}"));
+    }
+}
+
+#[test]
+fn l8_bound_copies_keep_unrelated_stats_epochs_visible_across_rows() {
+    // A Hawk vs a tombstone and two distinct bound Hawks are both witnesses.
+    let x = [(0, 1), (0, 1)];
+    let y = [(1, 0), (4, 2)];
+    for (a, b) in [(x, y), (y, x)] {
+        let diffs = l8_differing_leaves(l8_stats_side(&a), l8_stats_side(&b)).unwrap();
+        assert_eq!(diffs.len(), 2);
+        for (i, (path, _, _)) in diffs.iter().enumerate() {
+            assert_eq!(
+                path,
+                &format!("state.creature_stats_lki_v1[{i}].source.object")
+            );
+        }
+    }
+
+    // Keep a real witness alongside an epoch change on the same Hawk,
+    // the same tombstone or two different tombstones. Reverse both the
+    // exports and the row order so neither can determine what is masked.
+    for (left, right) in [((0, 1), (0, 2)), ((1, 1), (1, 0)), ((1, 1), (3, 0))] {
+        let x = [(0, 1), left];
+        let y = [(1, 0), right];
+        for (mut a, mut b) in [(x, y), (y, x)] {
+            for i in [1, 0] {
+                a.swap(1, i);
+                b.swap(1, i);
+                let error = l8_differing_leaves(l8_stats_side(&a), l8_stats_side(&b)).unwrap_err();
+                let path = format!("state.creature_stats_lki_v1[{i}].source.zone_change_count");
+                assert!(error.contains(&path), "{path}: {error}");
+            }
+        }
     }
 }
 
