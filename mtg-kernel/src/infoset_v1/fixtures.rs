@@ -1553,6 +1553,37 @@ impl ExportSideV1 {
         }
     }
 
+    /// CreatureStatsLkiV1 stores an ObjectLinkV4. Its bare epoch belongs to
+    /// the sole object in that link, so generation_partner cannot find it by
+    /// prefix. Check the typed reference before naming it in either pass.
+    fn mask_stats_source_epochs(&mut self) {
+        let Some(rows) = self
+            .state
+            .get_mut("creature_stats_lki_v1")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        for row in rows {
+            let Some(link) = row.get_mut("source").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let Some(id) = link.get("object").and_then(super::rewrite::parse_tag) else {
+                continue;
+            };
+            let label = &self.labels[id.0 as usize];
+            if link.len() != 2 || !(self.bound.contains(label) || label.starts_with("H:")) {
+                continue;
+            }
+            let Some(epoch) = link.get_mut("zone_change_count") else {
+                continue;
+            };
+            if epoch.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) {
+                *epoch = Value::String("epoch of a masked reference".into());
+            }
+        }
+    }
+
     /// The state with every object reference replaced by `name(label)`, and
     /// tombstone arena items dropped (they carry only what a record showed).
     fn named(&self, name: &dyn Fn(&str) -> String) -> Value {
@@ -1621,8 +1652,7 @@ fn json_differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, V
 /// names a bound copy or a tombstone (which history L8's continuity links)
 /// or a bound copy itself. (2) With bound copies kept apart, the states
 /// differ, and every differing leaf names a bound copy on at least one side.
-/// Returns the differing leaves of (2) and a byte window at the first raw
-/// difference.
+/// Returns the differing leaves of (2).
 ///
 /// Amendment 43.7: P never binds a copy in the opponent's hand, so the
 /// history L8's continuity links to a bound copy (the Snap's `Targeted`
@@ -1630,12 +1660,16 @@ fn json_differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, V
 /// record stores beside the reference differs with it (a linked epoch
 /// against a tombstone's 0). That epoch is part of the reference: both
 /// checks mask the epoch field paired with a reference that names a bound
-/// copy or a tombstone (the rewrite's own pairing, `generation_partner`).
-fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, String), String> {
-    let (sx, sy) = (ExportSideV1::parse(x, opp), ExportSideV1::parse(y, opp));
+/// copy or a tombstone (a prefixed partner or the stats source link).
+fn l8_differing_leaves(
+    mut sx: ExportSideV1,
+    mut sy: ExportSideV1,
+) -> Result<Vec<(String, Value, Value)>, String> {
     if sx.bound.is_empty() || sy.bound.is_empty() {
         return Err("L8 binds no Hawk".into());
     }
+    sx.mask_stats_source_epochs();
+    sy.mask_stats_source_epochs();
     fn mask_epochs(v: &mut Value, masked: &dyn Fn(&Value) -> bool) {
         match v {
             Value::Object(m) => {
@@ -1719,6 +1753,12 @@ fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, Strin
             "a differing leaf names no bound copy at {p}: {l} vs {r}"
         ));
     }
+    Ok(diffs)
+}
+
+/// Show the named differences alongside the first raw byte difference.
+fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, String), String> {
+    let diffs = l8_differing_leaves(ExportSideV1::parse(x, opp), ExportSideV1::parse(y, opp))?;
     let at = x
         .iter()
         .zip(y)
@@ -1741,6 +1781,69 @@ fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, Strin
             window(y)
         ),
     ))
+}
+
+#[test]
+fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
+    use crate::state::{CreatureStatsLkiV1, ObjectLinkV4};
+    use serde_json::json;
+
+    let side = |object, zone_change_count| {
+        let stats = super::rewrite::tagged_value(&CreatureStatsLkiV1 {
+            source: ObjectLinkV4 {
+                object: ObjectId(object),
+                zone_change_count,
+            },
+            power: 1,
+            toughness: 1,
+        });
+        ExportSideV1 {
+            labels: vec!["C:hawk".into(), "H:history".into(), "C:other".into()],
+            state: json!({"objects": {"items": [{}, {}, {}]}, "creature_stats_lki_v1": [stats]}),
+            bound: BTreeSet::from(["C:hawk".into()]),
+        }
+    };
+    // The linked Hawk vs its tombstone must still be a real witness.
+    let diffs = l8_differing_leaves(side(0, 1), side(1, 0)).unwrap();
+    assert_eq!(
+        diffs,
+        vec![(
+            "state.creature_stats_lki_v1[0].source.object".to_owned(),
+            json!("bound C:hawk"),
+            json!("tombstone"),
+        )]
+    );
+    assert_eq!(
+        l8_differing_leaves(side(0, 1), side(0, 2)).unwrap_err(),
+        "no difference names a bound copy"
+    );
+    let rejects = |x, y, path: &str| {
+        let error = l8_differing_leaves(x, y).unwrap_err();
+        assert!(error.contains(path), "{path}: {error}");
+    };
+    let epoch = "creature_stats_lki_v1[0].source.zone_change_count";
+    rejects(side(2, 1), side(2, 0), epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["creature_stats_lki_v1"][0]["source"]["object"] = json!("C:hawk");
+    }
+    rejects(x, y, epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["creature_stats_lki_v1"][0]["source"]["other"] =
+            super::rewrite::tagged_value(&ObjectId(2));
+    }
+    rejects(x, y, epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["other"] = s.state["creature_stats_lki_v1"][0]["source"].clone();
+    }
+    rejects(x, y, "other.zone_change_count");
+    for stat in ["power", "toughness"] {
+        let mut y = side(1, 0);
+        y.state["creature_stats_lki_v1"][0][stat] = json!(2);
+        rejects(side(0, 1), y, &format!("creature_stats_lki_v1[0].{stat}"));
+    }
 }
 
 /// One seed of the L8 fixture: (witnesses, L8 differences on the
@@ -1788,6 +1891,13 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
             }
             differ += 1;
             if check {
+                // Equal successful P outcomes above must be payloads, not
+                // two ineligible decisions for which the bridge sent nothing.
+                assert!(
+                    x.p.as_deref().is_ok_and(|bytes| bytes != b"absent"),
+                    "seed {seed} step {}",
+                    x.step
+                );
                 let (Some(bx), Some(by)) = (&x.l8_export, &y.l8_export) else {
                     panic!(
                         "seed {seed} step {}: an L8 witness without L8 exports",
@@ -1798,7 +1908,7 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
                     Ok((paths, window)) => {
                         if !shown {
                             eprintln!(
-                                "L8 witness bytes, seed {seed} script step {}: differing paths {paths:?}; {window}",
+                                "L8 witness bytes, seed {seed} script step {}: equal P payloads, differing paths {paths:?}; {window}",
                                 x.step
                             );
                             shown = true;
