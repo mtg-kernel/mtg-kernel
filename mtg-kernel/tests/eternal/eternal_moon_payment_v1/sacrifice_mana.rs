@@ -294,7 +294,14 @@ fn lumberjack_keeps_its_forest_choices_and_cradle_counts_both_creatures() {
         let pay = |color| Action::ActivateManaAbilityWithCostTarget(jack, color, forest);
         let expected = [pay(R), pay(G), pay(W), pay(U)];
         assert_eq!(land_taps(&mut state, jack), expected);
-        assert_eq!(planned(&state, actor, cradle).unwrap().yield_per_tap, 2);
+
+        // Cradle's count is evaluated on an explicit tap. Use a separate
+        // game for the baseline so it stays untapped for each sacrifice.
+        let mut before = state.clone();
+        act(&mut before, Action::ActivateManaAbility(cradle));
+        assert!(before.objects.get(cradle).tapped);
+        assert_eq!(before.players[actor.index()].mana_pool, [0, 0, 0, 0, 2, 0]);
+
         for (color, red, green) in [(R, 3, 0), (G, 0, 3), (W, 2, 1), (U, 1, 2)] {
             let mut paid = reload_mana_game(&state);
             assert_eq!(land_taps(&mut paid, jack), expected);
@@ -305,8 +312,8 @@ fn lumberjack_keeps_its_forest_choices_and_cradle_counts_both_creatures() {
                 paid.players[actor.index()].mana_pool,
                 [0, 0, 0, red, green, 0]
             );
-            assert_eq!(planned(&paid, actor, cradle).unwrap().yield_per_tap, 2);
             act(&mut paid, Action::ActivateManaAbility(cradle));
+            assert!(paid.objects.get(cradle).tapped);
             assert_eq!(
                 paid.players[actor.index()].mana_pool,
                 [0, 0, 0, red, green + 2, 0]
