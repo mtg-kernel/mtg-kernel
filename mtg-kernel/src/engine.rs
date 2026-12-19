@@ -76,6 +76,7 @@ pub(crate) mod resolution_cast_v1;
 pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exiled_land};
 
 mod activation_rules_v1;
+pub(crate) use activation_rules_v1::immediate_mana_payment;
 #[cfg(feature = "eternal-fixtures")]
 use activation_rules_v1::Modifiers;
 use activation_rules_v1::{nonmana_allowed, Activation};
@@ -12912,9 +12913,7 @@ pub(crate) fn pay_creature_tap(
     output: Option<ManaColor>,
 ) -> Result<(), step_bound_v1::StopV1> {
     step_bound_v1::crossed_v1(state)?;
-    if let Some(plan) =
-        activation_rules_v1::creature_tap_payment(state, player, source, components, output)?
-    {
+    if let Some(plan) = immediate_mana_payment(state, player, source, components, output)? {
         pay_plan(state, player, &plan);
         step_bound_v1::crossed_v1(state)?;
     }

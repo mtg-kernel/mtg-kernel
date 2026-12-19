@@ -126,7 +126,7 @@ impl Activation {
                     _ => None, // Gwenna adds only restricted units.
                 };
                 can_pay_components(ability.cost, player, source, state)
-                    && creature_tap_payment(state, player, source, ability.cost, output).is_ok()
+                    && immediate_mana_payment(state, player, source, ability.cost, output).is_ok()
             }
             #[cfg(feature = "eternal-fixtures")]
             Self::Mana(ManaActivation::ExertArena) => {
@@ -207,10 +207,11 @@ pub(super) fn printed_modifiers(
     }
 }
 
-/// A creature tap has no printed mana cost. A tax can require a real payment
-/// before the tap, which may free an ordinary slot or fill it with a bonus.
-/// An absent plan means the tap is free. An error withholds the action.
-pub(super) fn creature_tap_payment(
+/// Gwenna, borrowed creature taps and Rain's sacrifice have no printed mana
+/// cost. Pay any tax from other sources before committing the tap or sacrifice.
+/// Check room for ordinary output after accounting for the payers' bonuses.
+/// An absent plan means the ability is free. An error withholds the action.
+pub(crate) fn immediate_mana_payment(
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
@@ -239,6 +240,7 @@ pub(super) fn creature_tap_payment(
             {
                 // When possible, spend the tax directly from the full lane.
                 plan = crate::mana::pay_from_ordinary_color_v1(&cost, player, state, index)
+                    .filter(|payment| payment.pool_used[index] > 0)
                     .ok_or("no room for the borrowed mana")?;
             }
         }

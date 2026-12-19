@@ -2063,6 +2063,10 @@ Behavior follows each card's current Oracle text, checked against its XMage sour
   must activate that tap explicitly and pay from other sources. Automatic payment skips
   the taxed source. The engine checks room for the resulting mana and tap triggers after
   payment, including when Contamination replaces the land's output (#1382).
+- Gloom also taxes the sacrifice ability that Rain of Filth grants a white enchantment
+  land. The player pays before sacrificing it, which can free space for the black mana.
+  A tapped land can still pay the sacrifice cost. Wild Growth gives no bonus because the
+  ability does not tap the land (#1383).
 - Engineered Plague's as-enters choice offers every creature type of the closed subtype pool,
   with case twins once, in a fixed order, so the choice reveals nothing hidden and can name the
   opponent's types. All creatures of the chosen type get -1/-1, beside Shared Triumph's boost

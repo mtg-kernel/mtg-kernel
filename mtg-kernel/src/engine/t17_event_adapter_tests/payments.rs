@@ -46,6 +46,74 @@ fn gloom_mana_tap_stops_at_its_payer_and_never_pays_for_free_during_resolution()
 }
 
 #[test]
+fn gloom_rain_stops_at_payment_before_sacrificing_or_adding_mana() {
+    use crate::eternal_legacy_e8a_v1::statics::rain_ability_index;
+
+    for actor in [P0, P1] {
+        let mut state = world();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let land = put(&mut state, actor, "Valgavoth's Lair", Zone::Battlefield);
+        state.objects.get_mut(land).v4.chosen_color = Some(ManaColor::B);
+        let rain = put(&mut state, actor, "Rain of Filth", Zone::Hand);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+        for action in [Action::CastSpell(rain), Action::Pass, Action::Pass] {
+            issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        let _ = advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(rain).zone, Zone::Graveyard);
+        let slot = rain_ability_index(&state, land).unwrap();
+        let painter = put(&mut state, actor, "Painter's Servant", Zone::Battlefield);
+        state.objects.get_mut(painter).v4.chosen_color = Some(ManaColor::W);
+        state.objects.get_mut(painter).v4.layer_timestamp = Some(1);
+        put(&mut state, actor.opponent(), "Gloom", Zone::Battlefield);
+        state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+        assert_eq!(rain_ability_index(&state, land), None);
+        let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+        assert_eq!(rain_ability_index(&state, land), Some(slot));
+        let activate =
+            |s: &mut GameState| step_without_linked_aura_v1(s, Action::ActivateAbility(land, slot));
+
+        let (paid, payer) = boundary(
+            &state,
+            land,
+            activate,
+            |e| matches!(e, CommittedEvent::Tap { object } if *object == mountain),
+        );
+        assert!(payer.objects.get(mountain).tapped);
+        assert_eq!(payer.players[actor.index()].mana_pool, [0, 0, 0, 0, 0, 2]);
+        assert_eq!(payer.objects.get(land).zone, Zone::Battlefield);
+        assert!(!payer.objects.get(land).tapped);
+        assert!(!payer
+            .engine
+            .event_history
+            .iter()
+            .any(|e| matches!(e, CommittedEvent::Sacrificed { object, .. } if *object == land)));
+
+        let (_, marker) = boundary(
+            &state,
+            land,
+            activate,
+            |e| matches!(e, CommittedEvent::Sacrificed { object, .. } if *object == land),
+        );
+        assert!(marker.objects.get(mountain).tapped);
+        assert_eq!(marker.players[actor.index()].mana_pool, [0; 6]);
+        assert_eq!(marker.objects.get(land).zone, Zone::Battlefield);
+        let (_, moved_land) = boundary(
+            &state,
+            land,
+            activate,
+            moved(land, Zone::Battlefield, Zone::Graveyard),
+        );
+        assert_eq!(moved_land.objects.get(land).zone, Zone::Graveyard);
+        assert_eq!(moved_land.players[actor.index()].mana_pool, [0; 6]);
+        assert_eq!(paid.objects.get(land).zone, Zone::Graveyard);
+        assert_eq!(paid.players[actor.index()].mana_pool, [0, 0, 1, 0, 0, 0]);
+        assert!(paid.stack.is_empty());
+    }
+}
+
+#[test]
 fn activation_stops_on_the_first_of_two_tap_payments() {
     for (name, index) in [("Aang, Swift Savior", 2), ("Esika's Chariot", 0)] {
         let mut state = world();
