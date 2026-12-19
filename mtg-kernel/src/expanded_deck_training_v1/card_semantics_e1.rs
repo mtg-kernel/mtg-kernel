@@ -56,7 +56,7 @@ pub(crate) fn validate_update_v1(
 
 /// The Eternal catalog is the Cube build. Arm E on FlatV9 there always uses
 /// the declared table, including when Update is called outside the run driver.
-fn validate_table_pin_v1(
+pub(super) fn validate_table_pin_v1(
     _source: &ExpandedModelSourceV1,
     _config: &CardSemanticsConfigV1,
 ) -> Result<(), String> {
