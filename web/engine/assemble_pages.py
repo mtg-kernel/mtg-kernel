@@ -12,6 +12,7 @@ import tempfile
 ENGINE = Path(__file__).resolve().parent
 ROOT = ENGINE.parents[1]
 VIEWER = ROOT / "viewer"
+PLAY = ROOT / "web/play"
 REPO = "mtg-kernel/mtg-kernel"
 ENTRY_POINTS = (
     "index.html",
@@ -19,6 +20,16 @@ ENTRY_POINTS = (
     "blog/index.html",
     "engine/engine.wasm.gz",
     "engine/worker.js",
+    "engine/engine.js",
+    "play/index.html",
+    "play/app.js",
+    "play/worker.js",
+    "play/manifest.webmanifest",
+    "play/sw.js",
+    "play/play.wasm.gz",
+    "play/basilisk-4.bin",
+    "play/assets.json",
+    "play/cards.json",
 )
 
 
@@ -37,6 +48,7 @@ def install_viewer(viewer_build, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--play-dist", type=Path, help="Use already built Play assets.")
     args = parser.parse_args()
     if args.out.exists() or args.out.is_symlink():
         parser.error("--out must name a fresh directory")
@@ -58,9 +70,17 @@ def main():
     npm = "npm.cmd" if os.name == "nt" else "npm"
     subprocess.run([npm, "run", "build", "--", "--base=/mtg-kernel/studio/"], check=True, cwd=VIEWER)
     subprocess.run([sys.executable, ENGINE / "materialize_release.py"], check=True, cwd=ROOT)
-    subprocess.run([sys.executable, ROOT / "site/scripts/assemble.py", "--out", out], check=True, cwd=ROOT)
+    assemble = [sys.executable, ROOT / "site/scripts/assemble.py", "--out", out, "--play-dist"]
+    if args.play_dist is None:
+        with tempfile.TemporaryDirectory(prefix="play-pages-") as temp:
+            play_dist = Path(temp) / "dist"
+            subprocess.run([sys.executable, PLAY / "build.py", "--out", play_dist], check=True, cwd=ROOT)
+            subprocess.run([*assemble, play_dist], check=True, cwd=ROOT)
+    else:
+        subprocess.run([*assemble, args.play_dist.resolve()], check=True, cwd=ROOT)
     install_viewer(VIEWER / "dist", out)
     subprocess.run(["node", ENGINE / "smoke.mjs", out / "engine"], check=True, cwd=ROOT)
+    subprocess.run(["node", PLAY / "smoke.mjs", out / "play"], check=True, cwd=ROOT)
 
 
 if __name__ == "__main__":

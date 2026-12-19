@@ -1,0 +1,205 @@
+import { badge, button, el, icon, show } from "./ui.js";
+
+const seat = id => id === "p0" ? "You" : "Basilisk";
+const describe = id => id.replaceAll("_", " ").replace(/^\w/, c => c.toUpperCase());
+const phaseName = phase => ({ main1: "First main", main2: "Second main", end: "End step" })[phase] || describe(phase);
+const ref = card => card.name + " [" + card.handle + "]";
+const counterNames = { plus1_plus1: "+1/+1", minus1_minus1: "-1/-1", minus0_minus1: "-0/-1" };
+
+function mana(text) {
+  const row = el("span", "mana");
+  for (const part of (text || "").matchAll(/\{([^}]+)\}/g)) {
+    const pip = el("span", "pip", part[1]);
+    pip.dataset.color = part[1];
+    row.append(pip);
+  }
+  return row;
+}
+
+function stats(card, rules) {
+  const p = card.characteristics?.effective_power ?? rules?.power;
+  const t = card.characteristics?.effective_toughness ?? rules?.toughness;
+  return p != null && t != null ? p + "/" + t : "";
+}
+
+function conditions(card) {
+  const notes = [];
+  if (card.is_token) notes.push("Token");
+  if (card.tapped) notes.push("Tapped");
+  if (card.damage) notes.push(card.damage + " damage");
+  if (card.summoning_sick && card.characteristics?.effective_power != null) notes.push("Summoning sickness");
+  if (card.chosen_color) notes.push("Chosen color " + card.chosen_color);
+  if (card.skip_next_untap) notes.push("Skips next untap");
+  for (const [name, count] of Object.entries(card.counters || {})) {
+    if (count) notes.push(count + " " + (counterNames[name] || name));
+  }
+  for (const attachment of card.attachments || []) notes.push("Attached " + ref(attachment));
+  return notes;
+}
+
+export function cardDetails(card, catalog) {
+  const rules = catalog.cards[card.stable.name];
+  const detail = el("div", "rules",
+    el("div", "rule-line", el("strong", "", rules?.type_line || (card.is_token ? "Token" : "Card")),
+      mana(rules?.mana_cost)),
+    rules?.text ? el("p", "", rules.text) : null,
+    el("strong", "stats", stats(card, rules)),
+    el("small", "", conditions(card).join(" · ")));
+  return detail;
+}
+
+function targetName(target) {
+  if (target.player) return seat(target.player);
+  if (target.object) return ref(target.object);
+  return target.source ? ref(target.source) : "Stack item";
+}
+
+function stackText(item) {
+  const targets = item.targets.map(targetName);
+  return seat(item.controller) + " · " + ref(item.source) +
+    (targets.length ? " → " + targets.join(", ") : "");
+}
+
+function combatNotes(combat) {
+  const notes = new Map();
+  for (const attacker of combat.ordered_attackers) notes.set(attacker.handle, "Attacking");
+  for (const [attacker, blockers] of combat.attacker_to_ordered_blockers) {
+    if (blockers.length) notes.set(attacker.handle, "Blocked by " + blockers.map(c => c.handle).join(", "));
+    for (const blocker of blockers) notes.set(blocker.handle, "Blocks " + attacker.handle);
+  }
+  return notes;
+}
+
+function hue(rules) {
+  const colored = rules?.mana_cost.match(/[WUBRG]/g);
+  if (colored) return new Set(colored).size === 1 ? colored[0] : "multi";
+  return rules?.type_line.includes("Land") ? "land" : "artifact";
+}
+
+// All choices are the bound public indices from this prompt. Card shortcuts
+// are secondary views over the same list, including targets and duplicates.
+export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }) {
+  const { prompt, opening, canAutoPass } = frame;
+  const { state, actions } = prompt;
+  const field = state.public;
+  const combat = combatNotes(field.combat);
+  const action = (a, cls = "action") => button(cls, a.label, () => play(a));
+  const choices = rows => el("div", "choices", ...rows.map(a => action(a)));
+  const related = card => actions.filter(a => a.label.includes("[" + card.stable.handle + "]"));
+  const inspect = (card, back) => {
+    const rows = related(card);
+    show(ref(card.stable), cardDetails(card, catalog),
+      combat.has(card.stable.handle) ? el("p", "combat", combat.get(card.stable.handle)) : null,
+      rows.length ? choices(rows) : null,
+      back ? button("plain wide", [icon("back"), "Back"], back) : null);
+  };
+  function tile(card) {
+    const { name, handle } = card.stable;
+    const rules = catalog.cards[name];
+    const available = related(card).length > 0;
+    const fight = combat.get(handle);
+    const notes = conditions(card);
+    const node = button("card" + (available ? " playable" : "") + (card.tapped ? " tapped" : ""), [
+      el("span", "card-top", el("small", "", handle), mana(rules?.mana_cost)),
+      el("strong", "", name),
+      el("span", "card-bottom", el("span", fight ? "combat" : "",
+        fight || notes[0] || rules?.type_line.split(" - ")[0] || "Card"), el("b", "", stats(card, rules))),
+    ], () => inspect(card), [ref(card.stable), ...notes, fight, available ? "choices available" : null].filter(Boolean).join(", "));
+    node.dataset.color = hue(rules);
+    return node;
+  }
+
+  function strip(cards, key, emptyText) {
+    const row = el("div", "strip", ...cards.map(tile));
+    row.dataset.zone = key;
+    if (!cards.length) row.append(el("small", "empty", emptyText));
+    return row;
+  }
+
+  function side(i) {
+    const name = i ? "Basilisk" : "You";
+    const pool = field.mana_pools[i].map((count, color) => count ?
+      (count === 1 ? "" : count) + "WUBRGC"[color] : "").filter(Boolean);
+    return button("side", [
+      badge(active.decks[i]),
+      el("span", "who", el("strong", "", name), el("small", "", active.decks[i])),
+      el("span", "zone-count", el("strong", "", field.hand_counts[i]), el("small", "", "Hand")),
+      el("span", "zone-count", el("strong", "", field.library_counts[i]), el("small", "", "Deck")),
+      el("span", "zone-count", el("strong", "", field.graveyards[i].length), el("small", "", "Grave")),
+      el("span", "life", icon("heart"), String(field.life_totals[i])),
+      pool.length ? el("span", "pool", "Mana · " + pool.join(" ")) : null,
+    ], zones, name + ", " + field.life_totals[i] + " life. View zones");
+  }
+
+  function zones() {
+    const list = el("div", "zones");
+    function zone(title, cards) {
+      list.append(el("h3", "", title + " · " + cards.length));
+      for (const card of cards) {
+        list.append(button("row", ref(card.stable), () => inspect(card, zones)));
+      }
+    }
+    for (const i of [0, 1]) {
+      const prefix = i ? "Basilisk’s " : "Your ";
+      zone(prefix + "graveyard", field.graveyards[i]);
+      if (i && state.known_hand_cards[i].length) zone("Known in Basilisk’s hand", state.known_hand_cards[i]);
+      for (const { position, card } of state.known_library_cards[i]) {
+        list.append(button("row", prefix + "library · " + position + " · " + ref(card.stable), () => inspect(card, zones)));
+      }
+    }
+    zone("Exile", field.exile);
+    if (field.stack.length) list.append(el("h3", "", "Stack · top first"));
+    for (const item of [...field.stack].reverse()) {
+      list.append(button("row", stackText(item), () => inspect({ stable: item.source }, zones)));
+    }
+    show("Zones & stack", list);
+  }
+
+  const top = el("header", "turn",
+    el("div", "", el("strong", "", opening ? "Opening hand" :
+      "Turn " + field.turn + " · " + (field.active_player === "p0" ? "Your turn" : "Basilisk’s turn")),
+    el("small", "", opening ? (active.startingSeat ? "You draw first" : "You play first") : phaseName(field.phase))),
+    button("round", icon("stack"), zones, "Zones and stack"),
+    button("round", icon("menu"), gameMenu, "Game menu"));
+
+  const pass = actions.find(a => a.label === "Pass priority");
+  const keep = opening && actions.find(a => a.label.startsWith("Keep "));
+  const mulligan = opening && actions.find(a => a.label.startsWith("Mulligan "));
+  const all = () => show("Actions", choices(actions));
+  const picker = button("secondary", [icon("list"), "Actions (" + actions.length + ")"], all);
+  const bar = el("footer", "controls");
+  if (keep && mulligan) {
+    bar.append(action(mulligan, "secondary"), action(keep, "primary"));
+  } else if (pass) {
+    if (autoPass && canAutoPass) {
+      bar.append(button("secondary", "Stop auto-pass", stop), action(pass, "primary"));
+    } else {
+      bar.append(picker, action(pass, "primary"));
+    }
+  } else {
+    bar.append(button("primary wide", ["Choose action (" + actions.length + ")", icon("right")], all));
+  }
+
+  if (opening) {
+    const help = keep ? "Tap any card to read it before you decide." : "Choose a card to put on the bottom of your library.";
+    return [top, el("section", "opening", side(1),
+      el("h2", "", keep ? "Keep this hand?" : "Choose a card"),
+      el("p", "intro", help),
+      el("div", "hand-grid", ...state.own_hand.map(tile))), bar];
+  }
+
+  const stack = field.stack.length ? button("stack", [icon("stack"),
+    el("span", "", "Stack (" + field.stack.length + ") · " + stackText(field.stack.at(-1)))], zones) : null;
+  const search = state.extensions.decision_local_library;
+  const hint = pass ? null : el("section", "prompt",
+    el("h3", "", "Choose an action"),
+    actions.length <= 4 ? choices(actions) : button("secondary wide", "See all " + actions.length + " choices", all));
+  const hand = el("section", "hand", el("h3", "", "Your hand · " + state.own_hand.length),
+    strip(state.own_hand, "hand", "Your hand is empty"));
+  return [top, el("section", "battle", side(1),
+    strip(field.battlefield[1], "opponent", "Basilisk’s battlefield"), stack,
+    el("div", "divider", icon("swords")),
+    strip(field.battlefield[0], "you", "Your battlefield"), side(0)),
+    hand, ...(search ? [strip(search.cards, "library", "No cards to choose")] : []),
+    ...(hint ? [hint] : []), bar];
+}

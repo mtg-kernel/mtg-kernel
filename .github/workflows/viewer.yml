@@ -14,9 +14,11 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.14.0'
@@ -26,14 +28,25 @@ jobs:
       - run: npm test
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
+      - run: python3 -m unittest discover -s site/scripts -p 'test_assemble.py'
       - run: npx playwright install --with-deps chromium
         working-directory: viewer
       - run: npm run test:browser
         working-directory: viewer
+      - name: Install the Play WebAssembly toolchain
+        run: rustup toolchain install 1.94.1 --profile minimal --component clippy --component rustfmt --target wasm32-wasip1
+      - name: Build Play
+        run: python3 web/play/build.py --out "$RUNNER_TEMP/play-dist"
       - name: Assemble and verify Pages site
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages"
+        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages" --play-dist "$RUNNER_TEMP/play-dist"
+      - name: Test Play in the assembled site
+        run: node web/play/browser.mjs "$RUNNER_TEMP/live-pages"
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: ${{ runner.temp }}/live-pages
+          retention-days: 3
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -53,20 +66,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24.14.0'
-      - run: npm install --global npm@11.18.0
-      - run: npm ci
-        working-directory: viewer
-      - name: Assemble and verify Pages site
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages"
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
-        with:
-          path: ${{ runner.temp }}/live-pages
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
