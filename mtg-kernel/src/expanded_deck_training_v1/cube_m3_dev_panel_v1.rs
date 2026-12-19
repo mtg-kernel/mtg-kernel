@@ -380,15 +380,16 @@ impl Chairs<'_> {
 // Isolated engine fixture, borrowing the reset's Cube surface and counters.
 // Mixed probes finish one physical decision. Frozen probes cross the wide
 // sampler boundary on the first two picks, then discard the isolated state.
-fn staged(template: &FastActorSessionV1, chairs: &mut Chairs<'_>) {
+fn staged(template: &FastActorSessionV1, chairs: &mut Chairs<'_>, actor: PlayerId) {
     use crate::event::{propose_and_commit_batch, ProposedEvent};
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::state::Zone;
 
-    let actor = PlayerId::P0;
+    let active = u8::from(actor == PlayerId::P1);
+    let idle = usize::from(1 - active);
     let mut state = ready_state_for(actor);
     state.enable_hand_knowledge_by_name_v2();
-    for player in [actor, PlayerId::P1] {
+    for player in [PlayerId::P0, PlayerId::P1] {
         for _ in 0..8 {
             put(&mut state, player, "Forest", Zone::Library);
         }
@@ -420,11 +421,11 @@ fn staged(template: &FastActorSessionV1, chairs: &mut Chairs<'_>) {
         game.fixture_policy_headroom_v4(u64::from(width));
         width
     };
-    let untouched = chairs.shadow[1];
+    let untouched = chairs.shadow[idle];
     let mut prefix = Vec::new();
     for k in 0..picks {
         let d = decision(&game);
-        assert_eq!(seat(d.acting_player), 0);
+        assert_eq!(seat(d.acting_player), active);
         assert_eq!(
             (d.substep_index, d.substep_count, d.legal_action_count),
             (k, width, width - k)
@@ -439,7 +440,7 @@ fn staged(template: &FastActorSessionV1, chairs: &mut Chairs<'_>) {
         };
         assert_eq!(ordered_prefix, prefix);
         prefix.push(trigger_index);
-        assert_eq!(chairs.shadow[1], untouched);
+        assert_eq!(chairs.shadow[idle], untouched);
     }
     if picks != width {
         return;
@@ -467,7 +468,7 @@ fn staged(template: &FastActorSessionV1, chairs: &mut Chairs<'_>) {
         t.physical_decision_count,
         template.physical_decision_count() + 1
     );
-    assert!(matches!(chairs.last, Some((Some(_), 0))));
+    assert!(matches!(chairs.last, Some((Some(_), seat)) if seat == active));
     chairs.check_streams();
 }
 
@@ -477,15 +478,7 @@ fn refused(mut game: FastActorSessionV1, chairs: &mut Chairs<'_>) {
     let d = decision(&game);
     assert_eq!(chairs.last, Some((None, 0)));
     assert_eq!(seat(d.acting_player), 1);
-    let mut stale_game = game.clone();
-    let stale = stale_game
-        .step(first.episode_id, first.step, 0)
-        .unwrap_err();
-    assert_eq!(
-        stale.code,
-        crate::rl_session::RlSessionErrorCode::ExpectedStepMismatch
-    );
-    assert_eq!(decision(&stale_game), d);
+    let physical = game.physical_decision_count();
     chairs.check_streams();
 
     // Same width and header, incorrect live order. Reject before any draw.
@@ -502,16 +495,21 @@ fn refused(mut game: FastActorSessionV1, chairs: &mut Chairs<'_>) {
     assert_eq!(failure.submitted_actions, 1);
     assert_eq!(failure.last_acting_seat, Some(0));
     assert_eq!(failure.last_action_source, None);
-    assert_eq!(chairs.shadow, before);
     assert_eq!(decision(&game), d);
-}
+    assert_eq!(game.physical_decision_count(), physical);
 
-fn reset(profile: &str, episode: &ExpandedEpisodeV1) -> Result<FastActorSessionV1, String> {
-    ensure(
-        profile == "cube-hand/v2" && episode.hand_knowledge_by_name_v2,
-        "expected explicit by-name Cube profile",
-    )?;
-    episode_session_for_test_v1(episode)
+    // The refused prompt is still current. A stale submission must not
+    // advance it or consume either policy stream.
+    let stale = game.step(first.episode_id, first.step, 0).unwrap_err();
+    assert_eq!(
+        stale.code,
+        crate::rl_session::RlSessionErrorCode::ExpectedStepMismatch
+    );
+    assert_eq!(decision(&game), d);
+    assert_eq!(game.physical_decision_count(), physical);
+    assert_eq!(chairs.shadow, before);
+    assert_eq!(chairs.last, Some((None, 0)));
+    chairs.check_streams();
 }
 
 fn probe(
@@ -557,15 +555,34 @@ fn probe(
     e.max_physical_decisions = 16_384;
     e.max_policy_steps = 32_768;
     e.max_stack_objects = Some(128);
-    assert!(reset("cube-hand/v2", &e).is_err());
+    // Absence is the legacy wire form. An explicit false is invalid.
+    let mut wire = serde_json::to_value(&e).unwrap();
+    assert!(wire.get("hand_knowledge_by_name_v2").is_none());
+    let legacy = serde_json::from_value::<ExpandedEpisodeV1>(wire.clone()).unwrap();
+    wire["hand_knowledge_by_name_v2"] = serde_json::json!(false);
+    let err = serde_json::from_value::<ExpandedEpisodeV1>(wire).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("hand_knowledge_by_name_v2 must be true when present"),
+        "{err}"
+    );
     e.hand_knowledge_by_name_v2 = true;
-    assert!(reset("cube-hand/v1", &e).is_err());
+    cube_hand_v2::check_batch([&e]).unwrap();
+    assert!(cube_hand_v2::check_batch([&legacy, &e])
+        .unwrap_err()
+        .contains("cannot mix Cube hand profiles"));
+    let mut wrong = e.clone();
+    wrong.cube_flat_action_contract = false;
+    assert!(episode_session_for_test_v1(&wrong)
+        .err()
+        .unwrap()
+        .contains("hand_knowledge_by_name_v2 requires the Cube action contract and limited40-v1"));
     let mut frozen = frozen.map(|(_, policy)| policy);
     let mut seats = [Some(&*candidate), frozen.as_deref()];
     seats.swap(0, usize::from(focal));
     require_opening_feature_identity_v1(&e, &seats).unwrap();
     assert!(e.london_keep_offset.is_none());
-    let mut game = reset("cube-hand/v2", &e).unwrap();
+    let mut game = episode_session_for_test_v1(&e).unwrap();
     assert!(game.game_state().hand_knowledge_by_name_v2);
     assert!(!game.game_state().hand_departures_by_name_v1);
     assert!(game.game_state().flat_v9_history_v1.is_some());
@@ -625,7 +642,9 @@ fn probe(
         assert_eq!(opening.seats[other].mulligans_taken, 1);
         assert_eq!(exposed[other], 3);
     }
-    staged(&game, &mut chairs);
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        staged(&game, &mut chairs, actor);
+    }
 }
 
 #[test]
@@ -646,6 +665,7 @@ fn issue1342_cube_m3_mixed_both_focal_chairs() {
         probe(focal, &mut candidate, None, false);
         probe(focal, &mut candidate, Some((&opponent, &mut frozen)), false);
         probe(focal, &mut candidate, None, true);
+        probe(focal, &mut candidate, Some((&opponent, &mut frozen)), true);
     }
     assert_eq!(frozen.actual_model_identity_v1(), fixed);
 }
