@@ -137,7 +137,8 @@ async function leanFiles(lean, player = false) {
     },
     target: {
       registry: { path: "/model/runtime-registry", sha256: sourceFiles[7].sha256 },
-      card_db_hash: "064a7c989255ab3c", registry_card_count: embeddingRows - 1,
+      // The checked-in Pauper card definitions have evolved since the pinned spectator.
+      card_db_hash: player ? "0777a48028de38d7" : "064a7c989255ab3c", registry_card_count: embeddingRows - 1,
       card_token_rule: "card-token=id+1; padding=0",
       feature_contract_digest: "c4af415a3b0cf1e9c9960dbe2bc2d134c63e9f08206a9a364e113121fea5538b", feature_encoding_digest: "271c0e5a0fdce75663c897e89a9d7280ab1a3bbb6679bd10ecb5f524991952de",
       features_source_sha256: sourceFiles[5].sha256, feature_descriptor_sha256: sourceFiles[6].sha256,

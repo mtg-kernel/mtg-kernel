@@ -25,7 +25,8 @@ const names = ["Affinity", "Burn", "CawGates", "Faeries", "Rally", "Spy"];
 assert.deepEqual(Object.keys(decks).sort(), names);
 const module = await WebAssembly.compile(wasm);
 await assert.rejects(createEngine(module, weights), /Basilisk 3 weights/);
-const altered = weights.slice();
+// Buffer.slice aliases the original file in Node. Mutate only a copy.
+const altered = new Uint8Array(weights);
 altered[0] ^= 1;
 await assert.rejects(createPlayEngine(module, altered), /Basilisk 4 weights/);
 const engine = await createPlayEngine(module, weights);
@@ -78,10 +79,8 @@ function choose({ actions }) {
   return actions[0];
 }
 
-for (const [i, player] of names.entries()) {
-  const opponent = names[(i + 1) % names.length];
-  const seed = 113 + i;
-  let frame = newGame(player, opponent, i % 2, seed);
+function complete(player, opponent, first, seed) {
+  let frame = newGame(player, opponent, first, seed);
   let steps = 0;
   for (; frame.prompt && steps < 2500; steps++) {
     validate(frame);
@@ -94,4 +93,11 @@ for (const [i, player] of names.entries()) {
   }
   assert(["win", "loss", "draw"].includes(frame.result), JSON.stringify([player, opponent, steps, frame.result]));
   console.log(player, "vs", opponent, "reached a natural terminal in", steps, "human prompts");
+}
+
+// Play and draw for each deck. The fixed cross-deck deals include two
+// Journeys exiling identical cards and two separate Toxin Analysis effects.
+for (const [i, player] of names.entries()) {
+  complete(player, names[(i + 1) % names.length], i % 2, 113 + i);
+  complete(player, player, 1 - i % 2, 19 + i);
 }

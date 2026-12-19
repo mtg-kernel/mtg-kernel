@@ -318,7 +318,10 @@ dialog::backdrop { background: #020a09ba; }
 .other-face summary { padding-block: 10px; cursor: pointer; font-weight: 600; color: var(--mint); }
 .other-face p { margin-block: 9px; }
 .stack { padding: 8px 11px; color: var(--gold); font-size: 13px; text-align: left; justify-content: flex-start; background: #332f1d; border: 1px solid #847644; }
-.prompt { padding: 4px var(--gutter) 12px; display: grid; gap: 8px; }
+.deciding { flex-wrap: wrap; }
+.prompt { width: 100%; }
+.prompt h3 { line-height: 1.25; font-size: 15px; }
+.prompt small { margin-top: 4px; max-height: 3em; overflow: auto; }
 .choices { display: grid; gap: 8px; }
 .action { text-align: left; justify-content: flex-start; font-size: 15px; }
 .controls {
@@ -335,6 +338,8 @@ dialog::backdrop { background: #020a09ba; }
 }
 .controls > button { flex: 1; padding: 10px 5px; font-size: 15px; }
 .zones h3 { color: var(--gold); }
+.change { border-bottom: 1px solid var(--line); padding-bottom: 12px; font-size: 15px; }
+.change .eyebrow { margin-bottom: 6px; font-size: 10px; }
 .zones h3 + h3, .zones button + h3 { margin-top: 15px; }
 @media (min-width: 530px) {
   dialog { margin: auto; border-radius: 20px; border: 1px solid #365047; }
@@ -344,7 +349,7 @@ dialog::backdrop { background: #020a09ba; }
   .strip .card { flex-basis: 145px; min-height: 110px; }
   .deck { gap: 12px; padding: 13px; }
 }
-@media (min-width: 850px) {
+@media (min-width: 850px) and (min-height: 531px) {
   body:has(.home) { display: grid; min-height: 100vh; place-items: center; background: radial-gradient(ellipse at 42% 32%, #1c332c, #091311 68%); }
   .home { display: grid; grid-template-columns: 1.02fr 1fr; align-items: stretch; min-height: 0; max-width: 1090px; width: 94vw; margin: 4vh auto; padding-bottom: 0; border-radius: 25px; overflow: hidden; border: 1px solid #2f473f; box-shadow: 0 30px 100px #0004; }
   .hero { height: auto; min-height: 535px; padding: 20px 28px 46px;
@@ -402,7 +407,7 @@ dialog::backdrop { background: #020a09ba; }
   .option { margin-top: 10px; }
   .start { margin-top: 10px; min-height: 48px; }
 }
-@media (orientation: landscape) and (min-width: 570px) and (max-height: 530px) {
+@media (orientation: landscape) and (min-width: 568px) and (max-height: 530px) {
   .home { max-width: none; width: 100%; margin: 0; display: grid; grid-template-columns: 39% 61%; padding: 0; }
   .hero { position: sticky; top: 0; min-height: 0; height: 100dvh; padding: 6px 14px 24px;
     background: linear-gradient(0deg, #07110ee0, transparent 50%), linear-gradient(180deg, #07110ee6, transparent 30%), url("./basilisk.webp") 69% 50% / cover; }

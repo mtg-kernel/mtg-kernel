@@ -62,7 +62,7 @@ class AssemblePlayTests(unittest.TestCase):
         )
         self.assertEqual(
             (self.out / "index.html").read_bytes(),
-            self.homepage.replace(b"<!-- PLAY_LINK -->", b'<a href="./play/">Play against Basilisk</a>'),
+            self.homepage.replace(b"<!-- PLAY_LINK -->", b'<a class="play-link" href="./play/">Play against Basilisk</a>'),
         )
         self.assertEqual((self.site / "index.html").read_bytes(), self.homepage)
 

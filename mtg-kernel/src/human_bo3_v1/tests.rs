@@ -566,6 +566,54 @@ fn human_same_characteristics_do_not_erase_asymmetric_effect_membership() {
 }
 
 #[test]
+fn pauper_v4_orders_equal_creatures_under_separate_identical_effects() {
+    use crate::engine::UntilEndOfTurnEffect;
+    // As with two Toxin Analyses on same-turn Myr Enforcers, the cards
+    // match on every visible attribute. Only their effect roles differ.
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let (mut state, mut tokens) = human_team_haste_state(false, 2);
+        if reverse {
+            tokens.reverse();
+        }
+        let template = state.engine.until_end_of_turn.pop().unwrap();
+        for (i, token) in tokens.into_iter().enumerate() {
+            let mut effect = template.clone();
+            let UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids,
+                timestamp,
+                ..
+            } = &mut effect
+            else {
+                panic!("team effect fixture");
+            };
+            *object_ids = vec![token];
+            *timestamp = 1 + i as u64;
+            state.engine.until_end_of_turn.push(effect);
+        }
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let expected = decision(&session);
+        let human = PlayerSeatV1::P0;
+        assert_eq!(
+            HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+            Err(HumanDecisionErrorV1::UnsupportedPrompt)
+        );
+        let prompt = HumanDecisionProjectorV1::new_pauper_v4(human)
+            .project_current(&session, expected)
+            .unwrap();
+        let effects = &prompt.state.public.continuous_effects;
+        assert_eq!(effects.len(), 2);
+        assert_ne!(effects[0].affected_objects, effects[1].affected_objects);
+        assert_ne!(effects[0].timestamp_order, effects[1].timestamp_order);
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+    }
+}
+
+#[test]
 fn human_effect_source_is_not_interchangeable_with_an_equal_affected_card() {
     let (state, _) = human_team_haste_state(false, 2);
     let session = FastActorSessionV1::from_v3_fixture_state(state);
@@ -1435,21 +1483,21 @@ fn pauper_v4_orders_distinct_rods_on_a_live_or_ceased_hero() {
     }
 }
 
-#[test]
-fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
+fn check_pauper_rod_hosts(second: &str) {
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     let mut baseline = None;
     for reverse in [false, true] {
         let mut state = crate::policy_observation_v6::tests::ready_state();
         let player = PlayerId::P0;
-        let heroes = [0, 1].map(|_| put(&mut state, player, "Hero Token", Zone::Battlefield));
+        let hosts =
+            ["Hero Token", second].map(|name| put(&mut state, player, name, Zone::Battlefield));
         let mut rods =
             [0, 1].map(|_| put(&mut state, player, "Black Mage's Rod", Zone::Battlefield));
         if reverse {
             rods.reverse();
         }
-        for (hero, rod) in heroes.into_iter().zip(rods) {
-            state.attach_object_exact(rod, 0, hero, 0).unwrap();
+        for (host, rod) in hosts.into_iter().zip(rods) {
+            state.attach_object_exact(rod, 0, host, 0).unwrap();
         }
         let spell = put(&mut state, player, "Thoughtcast", Zone::Hand);
         state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 5;
@@ -1463,14 +1511,14 @@ fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
             Decision::OrderTriggers { .. }
         ));
         let order = pauper_trigger_menu(state);
-        for hero in order.state.public.battlefield[0]
+        for host in order.state.public.battlefield[0]
             .iter()
-            .filter(|row| row.stable.name == "Hero Token")
+            .filter(|row| !row.attachments.is_empty())
         {
-            let rod = &hero.attachments[0];
+            let rod = &host.attachments[0];
             let text = format!(
-                "Trigger from Hero Token [{}] granted by Black Mage's Rod [{}]",
-                hero.stable.handle, rod.handle
+                "Trigger from {} [{}] granted by Black Mage's Rod [{}]",
+                host.stable.name, host.stable.handle, rod.handle
             );
             assert!(order
                 .actions
@@ -1481,6 +1529,182 @@ fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
             assert_eq!(&(before, order), expected);
         } else {
             baseline = Some((before, order));
+        }
+    }
+}
+
+#[test]
+fn pauper_v4_orders_two_equipped_heroes_independent_of_rod_identity() {
+    check_pauper_rod_hosts("Hero Token");
+}
+
+#[test]
+fn pauper_v4_orders_rods_on_a_hero_and_myr_enforcer() {
+    check_pauper_rod_hosts("Myr Enforcer");
+}
+
+#[test]
+fn pauper_v4_orders_attached_and_loose_rods_after_lightning_bolt() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+    let mut baseline = None;
+    for reverse in [false, true] {
+        let mut state = crate::policy_observation_v6::tests::ready_state();
+        let player = PlayerId::P0;
+        let heroes = [0, 1].map(|_| put(&mut state, player, "Hero Token", Zone::Battlefield));
+        let mut rods =
+            [0, 1].map(|_| put(&mut state, player, "Black Mage's Rod", Zone::Battlefield));
+        if reverse {
+            rods.reverse();
+        }
+        for (host, rod) in heroes.into_iter().zip(rods) {
+            state.attach_object_exact(rod, 0, host, 0).unwrap();
+        }
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        put(&mut state, player, "Thoughtcast", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 5;
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(heroes[0])))
+            .unwrap();
+        for _ in 0..16 {
+            let next = advance_until_decision(&mut state);
+            if state.objects.get(heroes[0]).zone != Zone::Battlefield {
+                break;
+            }
+            let action = match next {
+                Decision::OrderTriggers { pending, .. } if pending.len() == 2 => {
+                    Action::OrderTriggers(vec![0, 1])
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                other => panic!("unexpected decision resolving Bolt: {other:?}"),
+            };
+            issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        assert_eq!(state.objects.get(heroes[0]).zone, Zone::Graveyard);
+        assert!(state.objects.get(rods[0]).v4.attached_to.is_none());
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let prompt = HumanDecisionProjectorV1::new_pauper_v4(PlayerSeatV1::P0)
+            .project_current(&session, decision(&session))
+            .unwrap();
+        assert!(prompt
+            .actions
+            .iter()
+            .any(|a| a.label.contains("Thoughtcast [c")));
+        let board = &prompt.state.public.battlefield[0];
+        let hero = board
+            .iter()
+            .find(|card| card.stable.name == "Hero Token")
+            .unwrap();
+        assert_eq!(hero.attachments.len(), 1);
+        assert_eq!(
+            board
+                .iter()
+                .filter(|card| card.stable.name == "Black Mage's Rod")
+                .count(),
+            2
+        );
+        assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+        if let Some(expected) = &baseline {
+            assert_eq!(&prompt, expected);
+        }
+        baseline = Some(prompt);
+    }
+}
+
+#[test]
+fn pauper_v4_orders_public_exile_links_independent_of_source_identity() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+    use visible::HumanObjectRelationV1::ExiledBy;
+    for (spell, color, zone, first, links) in [
+        // A token ceases in exile, leaving one empty Journey.
+        (
+            "Journey to Nowhere",
+            ManaColor::W,
+            Zone::Battlefield,
+            "Hero Token",
+            1,
+        ),
+        (
+            "Journey to Nowhere",
+            ManaColor::W,
+            Zone::Battlefield,
+            "Myr Enforcer",
+            2,
+        ),
+        (
+            "Mesmeric Fiend",
+            ManaColor::B,
+            Zone::Hand,
+            "Myr Enforcer",
+            2,
+        ),
+    ] {
+        let mut baseline = None;
+        for reverse in [false, true] {
+            let mut state = crate::policy_observation_v6::tests::ready_state();
+            let mut sources = [0, 1].map(|_| put(&mut state, PlayerId::P0, spell, Zone::Hand));
+            let targets =
+                [first, "Myr Enforcer"].map(|name| put(&mut state, PlayerId::P1, name, zone));
+            put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+            state.players[0].mana_pool[color.pool_index()] = 4;
+            if reverse {
+                sources.reverse();
+            }
+            for (source, target) in sources.into_iter().zip(targets) {
+                issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+                for _ in 0..24 {
+                    let next = advance_until_decision(&mut state);
+                    if state.objects.get(target).zone == Zone::Exile && state.stack.is_empty() {
+                        break;
+                    }
+                    let action = match next {
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        Decision::ChooseTargets { .. } if zone == Zone::Hand => {
+                            Action::ChooseTarget(Target::Player(PlayerId::P1))
+                        }
+                        Decision::ChooseTargets { .. } => {
+                            Action::ChooseTarget(Target::Object(target))
+                        }
+                        Decision::ChooseEffectTargets { .. } => {
+                            Action::ChooseEffectTarget(Target::Object(target))
+                        }
+                        other => panic!("unexpected decision resolving {spell}: {other:?}"),
+                    };
+                    issue_and_step_for_test(&mut state, action).unwrap();
+                }
+                assert_eq!(state.objects.get(target).zone, Zone::Exile);
+            }
+            assert_eq!(state.engine.linked_exile_records.len(), links);
+            let session = FastActorSessionV1::from_v3_fixture_state(state);
+            let expected = decision(&session);
+            let human = PlayerSeatV1::P0;
+            assert_eq!(
+                HumanDecisionProjectorV1::new_v4(human).project_current(&session, expected),
+                Err(HumanDecisionErrorV1::UnsupportedPrompt)
+            );
+            let prompt = HumanDecisionProjectorV1::new_pauper_v4(human)
+                .project_current(&session, expected)
+                .unwrap();
+            let public = &prompt.state.public;
+            assert_eq!(public.object_relations.len(), links);
+            assert!(public.object_relations.iter().all(|link| matches!(link,
+                ExiledBy { object, exiled_by } if exiled_by.name == spell
+                    && public.exile.iter().any(|card| card.stable == *object)
+                    && public.battlefield[0].iter().any(|card| card.stable == *exiled_by)
+            )));
+            assert!(prompt
+                .actions
+                .iter()
+                .any(|a| a.label.starts_with("Play Forest [c")));
+            assert_no_private_keys(&serde_json::to_value(&prompt).unwrap());
+            if let Some(expected) = &baseline {
+                assert_eq!(&prompt, expected);
+            }
+            baseline = Some(prompt);
         }
     }
 }

@@ -8,8 +8,8 @@ On iPhone, open the page in Safari and use Share and Add to Home Screen. On Andr
 
 - Inspect your opening hand. For a London mulligan the engine deals seven, then asks you to put cards on the bottom before the next keep decision.
 - Tap a card for its rules and choices. Highlights indicate that the current menu mentions that card. Short codes such as `c2` distinguish identical copies for this decision only.
-- Swipe through each row or tap the hand heading for a grid. Tap either player or the stack icon to inspect graveyards, exile, known cards and stack targets. The stack lists the top item first.
-- Actions lists the engine’s legal choices. Cards, targets, mana, attackers and blockers use the same decision and public indices. A single legal choice is automatic. The optional auto-pass setting only advances when all alternatives to passing are mana abilities. Stop it to float mana.
+- Swipe through each row or tap the hand heading for a grid. Tap either player or the stack icon to inspect graveyards, exile, known cards and stack targets. The stack lists the top item first. Use Recent changes to compare life totals and public zones between your decisions. The game rebuilds the list on resume. It can omit actions that resolved between prompts.
+- Tap Actions for the engine’s legal choices. Tap a highlighted card for options involving it. During combat the rows scroll to the cards in question and you can attack or block directly. A single legal choice is automatic. The optional auto-pass setting only advances when all alternatives to passing are mana abilities. Stop it to float mana.
 - The game menu lets you exit or concede. An interrupted game can be resumed from the same browser, which keeps one active game and the 100 latest results. Clear history preserves the active game. Clearing site data removes both. If storage is unavailable the page warns that progress only lasts in the tab.
 
 The service worker caches static files under the Play scope. It waits for older tabs to close before replacing a version. A changed engine may no longer be able to replay an older save. If replay fails, the game remains saved until you explicitly end it.

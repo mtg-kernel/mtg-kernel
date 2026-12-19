@@ -9,8 +9,8 @@ const outcomes = {
   win: "Victory", loss: "Defeat", draw: "Draw", conceded: "Conceded",
   halted: "Game halted", limit: "Game limit reached", interrupted: "Ended early",
 };
-let worker, catalog, active, frame, history = [], durable, busy = false, pending;
-let autoPass = false, autoTimer;
+let worker, catalog, active, frame, history = [], recent = [], durable, busy = false, pending;
+let autoPass = false, autoTimer, offlineInstall;
 
 const matchup = game => game.decks.join(" vs ");
 const whoStarts = seat => seat ? "On the draw" : "On the play";
@@ -98,12 +98,21 @@ function games() {
       "Remove all finished games from this browser. Your current game will be kept.", "Clear history", () => send({ type: "clear" }))) : null);
 }
 
+function changes(back) {
+  show("Recent changes", el("p", "intro", recent.length ?
+    "Changes visible between your decisions, newest first." : "Life and public card changes will appear here."),
+    ...recent.map(row => el("div", "change",
+      el("small", "eyebrow", "By turn " + row.turn), ...row.notes.map(note => el("div", "", note)))),
+    back ? button("plain wide", [icon("back"), "Back to result"], back) : null);
+}
+
 function gameOver(game) {
   show(outcomes[game.result],
     el("p", "eyebrow", "Turn " + game.turn + " · " + whoStarts(game.startingSeat)),
     el("h3", "", matchup(game)),
     game.life ? el("p", "intro", "You " + game.life[0] + " · Basilisk " + game.life[1]) : null,
     ["halted", "limit"].includes(game.result) ? el("p", "", "The engine stopped before the game had a winner.") : null,
+    recent.length ? button("plain", [icon("history"), "Recent changes"], () => changes(() => gameOver(game))) : null,
     button("primary wide", "Rematch", () => send({ type: "start", decks: game.decks, startingSeat: game.startingSeat })),
     button("plain wide", "Choose decks", hide));
 }
@@ -159,10 +168,20 @@ function renderBoard() {
   const scroll = new Map([...app.querySelectorAll("[data-zone]")].map(row => [row.dataset.zone, row.scrollLeft]));
   app.className = "table";
   app.replaceChildren(...board({
-    frame, active, catalog, gameMenu, autoPass, play: a => answer(a, seq),
+    frame, active, catalog, gameMenu, autoPass, changes: () => changes(), play: a => answer(a, seq),
     stop: () => { autoPass = false; renderBoard(); },
   }));
-  for (const row of app.querySelectorAll("[data-zone]")) row.scrollLeft = scroll.get(row.dataset.zone) || 0;
+  for (const row of app.querySelectorAll("[data-zone]")) {
+    row.scrollLeft = scroll.get(row.dataset.zone) || 0;
+    const card = row.querySelector('[data-focus="combat"]');
+    if (card && row.scrollWidth > row.clientWidth) {
+      const item = card.getBoundingClientRect();
+      const area = row.getBoundingClientRect();
+      if (item.left < area.left || item.right > area.right) {
+        row.scrollLeft += item.left - area.left - (area.width - item.width) / 2;
+      }
+    }
+  }
   schedulePass();
 }
 
@@ -172,7 +191,7 @@ function unavailable(message) {
   app.replaceChildren(el("section", "setup resume", el("h1", "", "Play vs Basilisk"), el("p", "", message), retry));
 }
 
-function send(message) {
+async function send(message) {
   if (busy) return;
   busy = true;
   hide();
@@ -180,9 +199,11 @@ function send(message) {
   app.inert = true;
   app.setAttribute("aria-busy", "true");
   pending = setTimeout(() => {
-    status.textContent = message.type === "start" ? "Dealing your hand…" :
+    status.textContent = offlineInstall && ["start", "resume"].includes(message.type) ? "Downloading game files…" :
+      message.type === "start" ? "Dealing your hand…" :
       message.type === "resume" ? "Restoring game…" : "Playing…";
   }, 180);
+  if (offlineInstall && ["start", "resume"].includes(message.type)) await offlineInstall;
   worker.postMessage(message);
 }
 
@@ -202,6 +223,7 @@ function receive({ data }) {
   }
   durable = data.durable;
   active = data.active;
+  recent = data.recent || [];
   if (data.history) history = data.history;
   if (active) Object.assign(player, { decks: active.decks, startingSeat: active.startingSeat });
   const changedScreen = Boolean(frame) !== Boolean(data.frame) || Boolean(frame?.opening) !== Boolean(data.frame?.opening);
@@ -219,6 +241,30 @@ function receive({ data }) {
 sheet.addEventListener("close", schedulePass);
 document.addEventListener("visibilitychange", schedulePass);
 
+// The first install downloads the engine for offline use. Let it finish
+// before asking the worker for those same bytes. Blocked storage and
+// failed installs still allow a normal network game.
+async function install() {
+  if (!("serviceWorker" in navigator)) return;
+  const registration = await navigator.serviceWorker.register("./sw.js");
+  if (navigator.serviceWorker.controller || registration.active) return;
+  const first = registration.installing || registration.waiting;
+  if (!first) return;
+  await new Promise(resolve => {
+    const done = () => {
+      first.removeEventListener("statechange", check);
+      clearTimeout(timer);
+      resolve();
+    };
+    const check = () => {
+      if (first.state === "activated" || first.state === "redundant") done();
+    };
+    const timer = setTimeout(done, 60_000);
+    first.addEventListener("statechange", check);
+    check();
+  });
+}
+
 async function boot() {
   if (!self.isSecureContext || !self.WebAssembly || !self.DecompressionStream || !sheet.showModal || !crypto.randomUUID) {
     return unavailable("Open Play over HTTPS in a current browser with WebAssembly and gzip support.");
@@ -233,7 +279,7 @@ async function boot() {
     unavailable("Couldn’t start the game engine. Check your connection and reload.");
   };
   send({ type: "home" });
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  offlineInstall = install().catch(() => {}).finally(() => { offlineInstall = null; });
 }
 
 boot().catch(() => unavailable("Couldn’t load game files. Check your connection and try again."));

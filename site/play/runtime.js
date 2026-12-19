@@ -38,7 +38,35 @@ export async function load() {
 // displayed decision before resubmitting the associated public action index.
 export const fingerprint = frame => digest(bytes.encode(JSON.stringify(frame)));
 
-export async function restore(runtime, game) {
+// Compare only what the player saw at two consecutive decisions. Card
+// handles are local to one prompt, so compare counts by name, not handle.
+export function recentChanges(recent, before, after) {
+  const prev = before.prompt.state.public;
+  const next = after.prompt?.state.public;
+  const notes = [];
+  function arrivals(title, oldRows, newRows) {
+    const changes = new Map();
+    for (const { stable } of oldRows) changes.set(stable.name, (changes.get(stable.name) || 0) - 1);
+    for (const { stable } of newRows) changes.set(stable.name, (changes.get(stable.name) || 0) + 1);
+    const names = [];
+    for (const [name, count] of changes) if (count > 0) names.push(count === 1 ? name : count + "× " + name);
+    if (names.length) notes.push(title + " · " + names.join(", "));
+  }
+  const life = next?.life_totals || after.life;
+  for (const i of [0, 1]) {
+    const player = i ? "Basilisk’s " : "Your ";
+    if (life && prev.life_totals[i] !== life[i]) {
+      notes.push(player + "life · " + prev.life_totals[i] + " → " + life[i]);
+    }
+    if (!next) continue;
+    arrivals(player + "battlefield", prev.battlefield[i], next.battlefield[i]);
+    arrivals(player + "graveyard", prev.graveyards[i], next.graveyards[i]);
+  }
+  if (next) arrivals("Exile", prev.exile, next.exile);
+  return notes.length ? [{ turn: next?.turn ?? after.turn, notes }, ...recent].slice(0, 20) : recent;
+}
+
+export async function restore(runtime, game, onStep) {
   if (game.revision !== runtime.revision) {
     throw new Error("This save uses an older engine. End the saved game to start a new one.");
   }
@@ -46,7 +74,9 @@ export async function restore(runtime, game) {
   const mismatch = "The saved decisions no longer match. The save has been left untouched.";
   for (const { checksum, action_index } of game.answers) {
     if (!frame.prompt || await fingerprint(frame) !== checksum) throw new Error(mismatch);
+    const before = frame;
     frame = runtime.engine.request({ op: "answer", prompt_seq: frame.prompt.prompt_seq, action_index });
+    onStep?.(before, frame);
   }
   if ((game.answers.length || game.checksum !== undefined) && await fingerprint(frame) !== game.checksum) {
     throw new Error(mismatch);

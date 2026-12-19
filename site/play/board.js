@@ -34,6 +34,12 @@ function conditions(card) {
     if (count) notes.push(count + " " + (counterNames[name] || name));
   }
   for (const attachment of card.attachments || []) notes.push("Attached " + ref(attachment));
+  if (card.stable.zone === "Battlefield") {
+    const current = card.characteristics?.effective_keywords || {};
+    const abilities = Object.keys(current).filter(name => current[name] === true).map(describe);
+    if (current.ward_generic) abilities.push("Ward " + current.ward_generic);
+    if (abilities.length) notes.push(abilities.join(", "));
+  }
   return notes;
 }
 
@@ -78,6 +84,38 @@ function stackText(item) {
     (targets.length ? " → " + targets.join(", ") : "");
 }
 
+function decisionInfo(field, selecting, actions) {
+  if (selecting) {
+    const attacker = selecting.attacker;
+    return [
+      (attacker ? "Block " + ref(attacker) + " with " : "Attack with ") + ref(selecting.current_candidate) + "?",
+      selecting.selected.length ? "Selected · " + selecting.selected.map(ref).join(", ") : "",
+    ];
+  }
+  const discard = field.surface_context?.private_discard;
+  if (discard) return [
+    "Choose " + discard.remaining_needed + " to discard",
+    discard.chosen.length ? "Selected · " + discard.chosen.map(ref).join(", ") : "",
+  ];
+  const ctx = field.engine_context;
+  const stage = ctx?.current_stage;
+  const pending = ctx?.[stage];
+  const title = {
+    pending_cast: "Casting", pending_activation: "Activating", pending_effect: "Resolving",
+    pending_triggers: actions.every(a => a.label.startsWith("Put triggers on the stack")) ?
+      "Order triggers" : "Choose for a trigger", pending_optional_cost: "Optional cost",
+    pending_optional_cost_sacrifice: "Choose a sacrifice", pending_discard: "Choose a discard",
+    pending_spell_copy: "Copy spell",
+  }[stage];
+  if (!title) return ["Choose an action", ""];
+  const targets = pending?.chosen_targets || pending?.choice?.selected_targets;
+  const summary = actions.every(a => a.label.startsWith("Target ")) ? "Choose a target" : title;
+  return [
+    summary + (pending?.source ? " · " + ref(pending.source) : ""),
+    targets?.length ? "Selected · " + targets.map(targetName).join(", ") : "",
+  ];
+}
+
 function combatNotes(combat) {
   const notes = new Map();
   for (const attacker of combat.ordered_attackers) notes.set(attacker.handle, "Attacking");
@@ -96,7 +134,7 @@ function hue(rules) {
 
 // All choices are the bound public indices from this prompt. Card shortcuts
 // are secondary views over the same list, including targets and duplicates.
-export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }) {
+export function board({ frame, active, catalog, gameMenu, changes, play, autoPass, stop }) {
   const { prompt, opening, canAutoPass } = frame;
   const { state, actions } = prompt;
   const field = state.public;
@@ -109,7 +147,16 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
   const related = card => actions.filter(a => a.label.includes("[" + card.stable.handle + "]"));
   const inspect = (card, back) => {
     const rows = related(card);
+    const links = [];
+    for (const edge of field.object_relations) {
+      if (edge.object.handle === card.stable.handle) {
+        if (edge.attached_to) links.push("Attached to " + ref(edge.attached_to));
+        if (edge.exiled_by) links.push("Exiled by " + ref(edge.exiled_by));
+      }
+      if (edge.exiled_by?.handle === card.stable.handle) links.push("Exiled " + ref(edge.object));
+    }
     show(faceName(card) + " [" + card.stable.handle + "]", cardDetails(card, catalog),
+      ...links.map(text => el("p", "relation", text)),
       combat.has(card.stable.handle) ? el("p", "combat", combat.get(card.stable.handle)) : null,
       rows.length ? choices(rows) : null,
       back ? button("plain wide", [icon("back"), "Back"], back) : null);
@@ -130,6 +177,9 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
         fight || notes[0] || rules?.type_line.split(" - ")[0] || "Card"), el("b", "", stats(card, rules))),
     ], () => inspect(card, back), [name + " [" + handle + "]", ...notes, fight, available ? "choices available" : null].filter(Boolean).join(", "));
     node.dataset.color = hue(rules);
+    if (selecting && [selecting.current_candidate.handle, selecting.attacker?.handle].includes(handle)) {
+      node.dataset.focus = "combat";
+    }
     return node;
   }
 
@@ -163,19 +213,20 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
         list.append(button("row", ref(card.stable), () => inspect(card, zones)));
       }
     }
+    if (field.stack.length) list.append(el("h3", "", "Stack · top first"));
+    for (const item of [...field.stack].reverse()) {
+      list.append(button("row", stackText(item), () => inspect({ stable: item.source, face_index: item.face_index }, zones)));
+    }
     for (const i of [0, 1]) {
       const prefix = i ? "Basilisk’s " : "Your ";
       zone(prefix + "graveyard", field.graveyards[i]);
       if (i && state.known_hand_cards[i].length) zone("Known in Basilisk’s hand", state.known_hand_cards[i]);
+      if (state.known_library_cards[i].length) list.append(el("h3", "", prefix + "known library cards"));
       for (const { position, card } of state.known_library_cards[i]) {
         list.append(button("row", prefix + "library · #" + (position + 1) + " · " + ref(card.stable), () => inspect(card, zones)));
       }
     }
     zone("Exile", field.exile);
-    if (field.stack.length) list.append(el("h3", "", "Stack · top first"));
-    for (const item of [...field.stack].reverse()) {
-      list.append(button("row", stackText(item), () => inspect({ stable: item.source, face_index: item.face_index }, zones)));
-    }
     show("Zones & stack", list);
   }
 
@@ -183,13 +234,16 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
     el("div", "", el("strong", "", opening ? "Opening hand" :
       "Turn " + field.turn + " · " + (field.active_player === "p0" ? "Your turn" : "Basilisk’s turn")),
     el("small", "", opening ? (active.startingSeat ? "You draw first" : "You play first") : phaseName(field.phase))),
+    opening ? null : button("round", icon("history"), changes, "Recent changes"),
     button("round", icon("stack"), zones, "Zones and stack"),
     button("round", icon("menu"), gameMenu, "Game menu"));
 
   const pass = actions.find(a => a.label === "Pass priority");
   const keep = opening && actions.find(a => a.label.startsWith("Keep "));
   const mulligan = opening && actions.find(a => a.label.startsWith("Mulligan "));
-  const all = () => show("Actions", choices(actions));
+  const [task, selected] = decisionInfo(field, selecting, actions);
+  const all = () => show("Actions", pass || opening ? null : el("h3", "", task),
+    selected ? el("small", "", selected) : null, choices(actions));
   const picker = button("secondary", [icon("list"), "Actions (" + actions.length + ")"], all);
   const bar = el("footer", "controls");
   if (keep && mulligan) {
@@ -201,7 +255,20 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
       bar.append(picker, action(pass, "primary"));
     }
   } else {
-    bar.append(button("primary wide", ["Choose action (" + actions.length + ")", icon("right")], all));
+    if (!opening) {
+      bar.classList.add("deciding");
+      bar.append(el("div", "prompt", el("h3", "", task),
+        selected ? el("small", "", selected) : null));
+    }
+    const attack = !selecting?.attacker;
+    const yes = actions.find(a => a.label.startsWith(attack ? "Attack with " : "Assign "));
+    const no = actions.find(a => a.label.startsWith(attack ? "Do not attack with " : "Do not assign "));
+    if (selecting && actions.length === 2 && yes && no) {
+      bar.append(button("secondary", attack ? "Don’t attack" : "Don’t block", () => play(no), no.label),
+        button("primary", attack ? "Attack" : "Block", () => play(yes), yes.label));
+    } else {
+      bar.append(button("primary wide", ["Choose action (" + actions.length + ")", icon("right")], all));
+    }
   }
 
   if (opening) {
@@ -215,10 +282,6 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
   const stack = field.stack.length ? button("stack", [icon("stack"),
     el("span", "", "Stack (" + field.stack.length + ") · " + stackText(field.stack.at(-1)))], zones) : null;
   const search = state.extensions.decision_local_library;
-  const hint = pass ? null : el("section", "prompt",
-    el("h3", "", selecting ? "Decide for " + ref(selecting.current_candidate) : "Choose an action"),
-    selecting?.selected.length ? el("small", "", "Selected · " + selecting.selected.map(ref).join(", ")) : null,
-    actions.length <= 4 ? choices(actions) : button("secondary wide", "See all " + actions.length + " choices", all));
   const overview = () => show("Your hand", state.own_hand.length ?
     el("div", "hand-grid", ...state.own_hand.map(card => tile(card, overview))) : el("p", "", "Your hand is empty."));
   const hand = el("section", "hand", button("hand-label", [icon("cards"), "Your hand · " + state.own_hand.length], overview),
@@ -228,6 +291,5 @@ export function board({ frame, active, catalog, gameMenu, play, autoPass, stop }
     el("div", "divider", icon("swords")),
     strip(field.battlefield[0], "you", "Your battlefield"), side(0)),
     el("div", "decisions", hand,
-      search ? el("div", "search", el("h3", "", "Library"), strip(search.cards, "library", "No cards to choose")) : null,
-      hint), bar];
+      search ? el("div", "search", el("h3", "", "Library"), strip(search.cards, "library", "No cards to choose")) : null), bar];
 }

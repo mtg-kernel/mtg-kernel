@@ -11,6 +11,8 @@ const { chromium, webkit } = createRequire(new URL("../../viewer/package.json", 
 const source = process.argv[2];
 const engine = process.argv[3] === "webkit" ? webkit : chromium;
 const evidence = process.env.PLAY_SCREENSHOTS;
+const firstStart = Promise.withResolvers();
+let downloads = 0;
 const types = {
   ".js": "text/javascript", ".html": "text/html", ".css": "text/css",
   ".webmanifest": "application/manifest+json", ".json": "application/json",
@@ -24,6 +26,11 @@ async function serve(root) {
       if (!path.startsWith("/mtg-kernel/")) throw new Error();
       const file = resolve(root, path.slice("/mtg-kernel/".length), path.endsWith("/") ? "index.html" : "");
       if (!file.startsWith(root + sep)) throw new Error();
+      // Reproduce tapping Start before the first offline install completes.
+      if (path.endsWith("/play.wasm.gz")) {
+        downloads++;
+        await firstStart.promise;
+      }
       const body = await readFile(file);
       response.writeHead(200, { "Content-Type": types[extname(file)] || "application/octet-stream" });
       response.end(body);
@@ -67,8 +74,17 @@ try {
     }
   }
 
-  await page.goto(url);
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(new URL("../", url).href);
+  const entry = page.getByRole("link", { name: "Play against Basilisk" });
+  await entry.waitFor();
+  const brand = await page.locator(".brand-text strong").boundingBox();
+  const link = await entry.boundingBox();
+  assert(link.x >= brand.x + brand.width && link.x + link.width <= 320 && link.height >= 44);
+  await entry.tap();
   await button("Start game").waitFor();
+  assert.equal(page.url(), url);
+  await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.locator(".deck").count(), 6);
   await shot("home");
   for (const [width, height] of [[320, 568], [844, 390], [1280, 800]]) {
@@ -97,9 +113,17 @@ try {
   await tap("Draw first");
   await tap("Play first");
   await tap("Start game");
+  firstStart.resolve();
   await button("Keep 7").waitFor();
+  if (server) assert.equal(downloads, 1, "the game should reuse the offline engine download");
   await shot("deal");
   assert.equal(await page.locator(".hand-grid .card").count(), 7);
+  await page.setViewportSize({ width: 930, height: 430 });
+  const grid = await page.locator(".hand-grid").boundingBox();
+  const footer = await page.locator(".controls").boundingBox();
+  assert(grid.y + grid.height <= footer.y, "opening hand should fit above landscape controls");
+  await shot("deal-landscape");
+  await page.setViewportSize({ width: 390, height: 844 });
   assert.doesNotMatch(await page.locator(".opening").innerText(), /Goblin Bushwhacker|Experimental Synthesizer/);
   await page.locator(".hand-grid .card").first().tap();
   await dialog.locator(".rules").waitFor();
@@ -140,6 +164,9 @@ try {
   if (await land.count()) {
     await land.first().tap();
     await page.locator('[data-zone="you"] .card').first().waitFor();
+    await tap("Recent changes");
+    await dialog.getByText(/Your battlefield · Mountain/).first().waitFor();
+    await tap("Close");
   } else {
     await dialog.locator(".action").first().tap();
   }
@@ -149,6 +176,9 @@ try {
   await page.locator(".battle").waitFor();
   await page.setViewportSize({ width: 320, height: 568 });
   await shot("board-320");
+  await tap("Recent changes");
+  if (await page.locator('[data-zone="you"] .card').count()) assert.match(await dialog.innerText(), /Your battlefield/);
+  await tap("Close");
   await page.setViewportSize({ width: 844, height: 390 });
   await shot("board-landscape");
   await tap("Game menu");
@@ -187,6 +217,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(engine.name(), "touch, layout, mulligan, offline resume, play, concession, terminal and history passed.");
 } finally {
+  firstStart.resolve();
   await browser?.close();
   server?.close();
 }

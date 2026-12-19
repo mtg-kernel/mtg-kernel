@@ -64,7 +64,7 @@ REQUIRED_PLAY_FILES = (
 )
 REQUIRED_PLAY_ASSETS = ("play.wasm.gz", "basilisk-4.bin", "assets.json", "cards.json")
 PLAY_LINK_MARKER = b"<!-- PLAY_LINK -->"
-PLAY_LINK = b'<a href="./play/">Play against Basilisk</a>'
+PLAY_LINK = b'<a class="play-link" href="./play/">Play against Basilisk</a>'
 
 DEMOTAPE_ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".json", ".png"}
 

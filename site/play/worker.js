@@ -1,5 +1,5 @@
 import { openStore } from "./store.js";
-import { fingerprint, load, restore } from "./runtime.js";
+import { fingerprint, load, recentChanges, restore } from "./runtime.js";
 
 const storage = openStore();
 let runtime, current;
@@ -13,18 +13,18 @@ function home({ live, history }) {
   return { active: live && info(live), history };
 }
 
-async function publish(store, previous, game, frame) {
+async function publish(store, previous, game, frame, recent = []) {
   if (frame.result) {
     const finished = { ...info(game), ...frame, finished: Date.now() };
     const saved = await store.write(previous, null, finished);
     current = null;
-    return { ...home(saved), finished };
+    return { ...home(saved), finished, recent };
   }
   game.turn = frame.prompt.state.public.turn;
   game.checksum = await fingerprint(frame);
   await store.write(previous, game);
-  current = { game, frame };
-  return { active: info(game), frame };
+  current = { game, frame, recent };
+  return { active: info(game), frame, recent };
 }
 
 async function run(store, message) {
@@ -55,8 +55,11 @@ async function run(store, message) {
       id: crypto.randomUUID(), started: Date.now(), revision: runtime.revision, answers: [],
       setup: { decks: message.decks, starting_seat: message.startingSeat, seed: seed(), bot_seed: seed() },
     };
-    const frame = await restore(runtime, game);
-    return publish(store, live, game, frame);
+    let recent = [];
+    const frame = await restore(runtime, game, (before, after) => {
+      recent = recentChanges(recent, before, after);
+    });
+    return publish(store, live, game, frame, recent);
   }
   if (message.type !== "answer" || !current || current.game.id !== message.id ||
       current.frame.prompt.prompt_seq !== message.seq) {
@@ -67,7 +70,8 @@ async function run(store, message) {
   const frame = runtime.engine.request({
     op: "answer", prompt_seq: message.seq, action_index: message.index,
   });
-  return publish(store, game, { ...game, answers: [...game.answers, action] }, frame);
+  const recent = recentChanges(current.recent, current.frame, frame);
+  return publish(store, game, { ...game, answers: [...game.answers, action] }, frame, recent);
 }
 
 let queue = Promise.resolve();
