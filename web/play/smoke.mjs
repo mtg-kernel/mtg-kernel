@@ -31,10 +31,10 @@ altered[0] ^= 1;
 await assert.rejects(createPlayEngine(module, altered), /Basilisk 4 weights/);
 const engine = await createPlayEngine(module, weights);
 
-function newGame(first, second, starting_seat, seed) {
+function newGame(first, second, starting_seat, seed, options = {}) {
   return engine.request({
     op: "new_game", decks: [first, second], starting_seat,
-    seed: String(seed), bot_seed: "18221118889431223453",
+    seed: String(seed), bot_seed: "18221118889431223453", ...options,
   });
 }
 
@@ -101,3 +101,41 @@ for (const [i, player] of names.entries()) {
   complete(player, names[(i + 1) % names.length], i % 2, 113 + i);
   complete(player, player, 1 - i % 2, 19 + i);
 }
+
+// Real tactical work on the packaged model. The decision tape must be
+// identical even with the optional clock enabled and after another game.
+function searchGame(search, timed) {
+  const tape = createHash("sha256");
+  let frame = newGame("Burn", "Faeries", 0, 114, { search, timed });
+  let bot = 0, slowest = 0;
+  for (let step = 0; step < 2500; step++) {
+    const { botMillis, ...stable } = frame;
+    if (timed) {
+      assert(Number.isFinite(botMillis) && botMillis >= 0);
+      bot += botMillis;
+      slowest = Math.max(slowest, botMillis);
+    } else assert.equal(botMillis, undefined);
+    tape.update(JSON.stringify(stable));
+    if (!frame.prompt) break;
+    assert.equal(frame.searchWork, undefined);
+    validate(frame);
+    frame = answer(frame, choose(frame.prompt));
+  }
+  assert(["win", "loss", "draw"].includes(frame.result));
+  const { transitions, switches } = frame.searchWork;
+  assert(transitions > 0 && transitions <= (search === "fast" ? 16000 : 32000));
+  assert(switches >= 0 && switches <= transitions);
+  if (timed) {
+    assert(bot > 0);
+    console.log(search, "simulated", transitions, "steps,", switches, "switches, bot ms total/max per reply",
+      Math.round(bot), Math.round(slowest));
+  }
+  return tape.digest("hex");
+}
+assert.throws(() => newGame("Burn", "Faeries", 0, 114, { search: "unknown" }));
+const fast = searchGame("fast", true);
+const deep = searchGame("deep", true);
+assert.notEqual(fast, deep);
+assert.equal(searchGame("fast", false), fast);
+assert.equal(searchGame("deep", false), deep);
+assert.deepEqual(newGame("Burn", "Faeries", 0, 13, { search: "off" }), initial);

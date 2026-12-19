@@ -11,6 +11,7 @@ use mtg_kernel::human_bo3_v1::{HumanActionRequestV1, HumanDecisionProjectorV1, H
 use mtg_kernel::priority_action_windows_v1::{
     pauper_full_v1::PauperPriorityEpisodeV1, SeatPriorityWindowsV1,
 };
+use mtg_kernel::regret_census_v1::PauperPlaySearchV1;
 use mtg_kernel::rl::{ActionSemanticV1 as Action, PlayerSeatV1, TerminalClassificationV1};
 use mtg_kernel::rl_session::{
     pauper_london_v1::{PauperMulliganModeV1, PauperOpeningV1},
@@ -20,11 +21,21 @@ use mtg_kernel::sideboard::checked_in_pauper_registered_deck_by_id_v1;
 use mtg_kernel::sideboard_play_policy_v1::FrozenPlayPolicyV1;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 // play-v1.2.1, Basilisk 4, after reconstructing unregistered embeddings as zeros.
 const WEIGHTS: &str = "e6cd0c311055b87a0b02de5b9a5dd510b78be386cb6eb563c4385e690ee1d305";
 const DECKS: [&str; 6] = ["Affinity", "Burn", "CawGates", "Faeries", "Rally", "Spy"];
 const HUMAN: PlayerSeatV1 = PlayerSeatV1::P0;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Search {
+    #[default]
+    Off,
+    Fast,
+    Deep,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -37,6 +48,10 @@ enum Request {
         starting_seat: u8,
         seed: String,
         bot_seed: String,
+        #[serde(default)]
+        search: Search,
+        #[serde(default)]
+        timed: bool,
     },
     Answer {
         prompt_seq: u64,
@@ -54,6 +69,8 @@ struct Game {
     session: FastActorSessionV1,
     human: HumanDecisionProjectorV1,
     pending: Option<u64>,
+    search: Option<Box<PauperPlaySearchV1>>,
+    timed: bool,
 }
 
 fn deck(name: &str) -> Result<ExpandedDeckListV1, String> {
@@ -104,6 +121,7 @@ impl Game {
                 max_stack_objects: None,
                 cube_flat_action_contract: false,
                 flat_v9: false,
+                hand_knowledge_by_name_v2: false,
             },
         };
         // Start with the kernel's validated full-priority surface. The human
@@ -114,6 +132,8 @@ impl Game {
             session,
             human: HumanDecisionProjectorV1::new_pauper_v4(HUMAN),
             pending: None,
+            search: None,
+            timed: false,
         })
     }
 
@@ -145,8 +165,17 @@ impl Game {
             TerminalClassificationV1::Halted => "halted",
             TerminalClassificationV1::Truncated => "limit",
         };
-        json!({"result":result, "turn":state.turn,
-              "life":[state.players[0].life, state.players[1].life]})
+        let mut frame = json!({"result":result, "turn":state.turn,
+              "life":[state.players[0].life, state.players[1].life]});
+        // Only aggregate work after the game. Never expose a search tree,
+        // candidate, sampled world or per-decision score.
+        if let Some(search) = &self.search {
+            frame["searchWork"] = json!({
+                "transitions": search.transitions(),
+                "switches": search.switches(),
+            });
+        }
+        frame
     }
 
     fn prompt(&mut self, decision: HumanDecisionV1) -> Result<Value, String> {
@@ -178,9 +207,10 @@ impl Game {
     }
 
     fn advance(&mut self, bot: &mut FrozenPlayPolicyV1) -> Result<Value, String> {
-        loop {
+        let mut thinking = Duration::ZERO;
+        let mut frame = loop {
             let decision = match self.session.current_response() {
-                FastActorResponseV1::Terminal(t) => return Ok(self.finished(t)),
+                FastActorResponseV1::Terminal(t) => break self.finished(t),
                 FastActorResponseV1::Decision(d) => d,
             };
             let index = if decision.acting_player == HUMAN {
@@ -189,19 +219,32 @@ impl Game {
                         .human
                         .project_current(&self.session, decision)
                         .map_err(|e| e.to_string())?;
-                    return self.prompt(visible);
+                    break self.prompt(visible)?;
                 }
                 0 // Sole legal human reply, including forced passes.
             } else {
-                // Score even forced decisions so the deployed sampler advances
-                // exactly once for each Basilisk decision, including mulligans.
-                bot.select_fast_session_v1(&self.session)
-                    .map_err(|_| "Basilisk could not select a legal action.")?
+                // Time only actual policy work. Loading, UI and forced human
+                // replies are outside the bot clock. Search uses fixed work
+                // so a different device speed cannot change a restored move.
+                let start = self.timed.then(Instant::now);
+                let selected = match &mut self.search {
+                    Some(search) => search.select(bot, &self.session),
+                    None => bot.select_fast_session_v1(&self.session),
+                }
+                .map_err(|_| "Basilisk could not select a legal action.")?;
+                if let Some(start) = start {
+                    thinking += start.elapsed();
+                }
+                selected
             };
             self.session
                 .step(decision.episode_id, decision.step, index)
                 .map_err(|_| "The game could not advance.")?;
+        };
+        if self.timed {
+            frame["botMillis"] = json!(thinking.as_secs_f64() * 1000.0);
         }
+        Ok(frame)
     }
 }
 
@@ -227,11 +270,22 @@ impl Engine {
                 starting_seat,
                 seed,
                 bot_seed,
+                search,
+                timed,
             } => {
                 let seed = seed.parse().map_err(|_| "Invalid deal.")?;
                 let bot_seed = bot_seed.parse().map_err(|_| "Invalid policy seed.")?;
-                let game = Game::new(decks, starting_seat, seed)?;
-                bot.reset_sampling_v1([0, bot_seed]);
+                let mut game = Game::new(decks, starting_seat, seed)?;
+                game.timed = timed;
+                match search {
+                    Search::Off => bot.reset_sampling_v1([0, bot_seed]),
+                    Search::Fast | Search::Deep => {
+                        game.search = Some(Box::new(
+                            PauperPlaySearchV1::new(bot, bot_seed, matches!(search, Search::Deep))
+                                .map_err(|_| "Could not start Basilisk search.")?,
+                        ));
+                    }
+                }
                 self.game = Some(game);
             }
             Request::Answer {

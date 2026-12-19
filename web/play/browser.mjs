@@ -16,7 +16,7 @@ let downloads = 0;
 const types = {
   ".js": "text/javascript", ".html": "text/html", ".css": "text/css",
   ".webmanifest": "application/manifest+json", ".json": "application/json",
-  ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp",
+  ".txt": "text/plain", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp",
 };
 
 async function serve(root) {
@@ -63,6 +63,7 @@ try {
   const button = name => page.getByRole("button", { name, exact: typeof name === "string" });
   const tap = name => button(name).tap();
   const dialog = page.getByRole("dialog");
+  const settled = () => page.locator("main:not([aria-busy]):not(:has(.passing))").waitFor();
   async function shot(name) {
     const metrics = await page.evaluate(() => ({
       width: document.documentElement.clientWidth, content: document.documentElement.scrollWidth,
@@ -185,6 +186,22 @@ try {
     await tap("Recent changes");
     await dialog.getByText(/Your battlefield · Mountain/).first().waitFor();
     await tap("Close");
+    await tap("Pass to Combat");
+    await settled();
+    await page.getByText("Begin combat", { exact: true }).waitFor();
+    await tap("Pass options");
+    await dialog.getByRole("button", { name: "Pass once" }).waitFor();
+    await shot("pass-options");
+    await tap("To end step");
+    await settled();
+    await page.getByText("End step", { exact: true }).waitFor();
+    await shot("end-step");
+    await tap("Game menu");
+    await tap("Full control · Off");
+    await button("Pass once").waitFor();
+    await tap("Game menu");
+    await tap("Full control · On");
+    await button("End turn").waitFor();
   } else {
     await dialog.locator(".action").first().tap();
   }
@@ -209,9 +226,9 @@ try {
   // Play a passive game using just the public controls. No access to the
   // worker, hands in storage or test-only deal hooks is needed.
   for (let steps = 0; steps < 120; steps++) {
-    await page.locator("main:not([aria-busy])").waitFor();
+    await settled();
     if (await dialog.isVisible()) break;
-    const pass = button("Pass priority");
+    const pass = page.locator(".advance button").first();
     if (await pass.isVisible()) await pass.tap();
     else {
       await tap(/Choose action \(/);
@@ -231,9 +248,80 @@ try {
   await page.locator("main:not([aria-busy])").waitFor();
   await tap("History");
   assert.match(await dialog.innerText(), /finished games will appear/);
+  await tap("Close");
+
+  await tap("Best of 3");
+  assert.equal(await button("Untimed").getAttribute("aria-pressed"), "true");
+  await tap("Draw first");
+  await tap("About search");
+  assert.match(await dialog.innerText(), /simulation budget/);
+  await tap("Close");
+  await tap("Fast");
+  await shot("match");
+  await tap("45 min each");
+  await shot("timed");
+  const start = await button("Start match").boundingBox();
+  assert(start.y + start.height <= 845);
+  await tap("Start match");
+  await button("Keep 7").waitFor();
+  assert.match(await page.locator(".turn").innerText(), /You draw first/);
+  assert.match(await page.locator(".match-score").innerText(), /Game 1 · You 0–0 Basilisk/);
+  assert.match(await page.locator(".clock").innerText(), /You \d+:\d\d/);
+  await shot("timed-opening");
+  await tap("Keep 7");
+  await page.locator(".battle").waitFor();
+  await shot("timed-board");
+  await tap("Game menu");
+  assert.match(await dialog.innerText(), /Fast search/);
+  await tap("Concede game");
+  await tap("Concede");
+  await button("Play next game").waitFor();
+  assert.match(await page.locator(".resume").innerText(), /You 0–1 Basilisk/);
+  assert.match(await page.locator(".resume").innerText(), /Game 2 · On the play/);
+  const paused = await page.locator(".clock").innerText();
+  await shot("between");
+  await context.setOffline(true);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await button("Play next game").waitFor();
+  assert.equal(await page.locator(".clock").innerText(), paused);
+  await tap("Play next game");
+  await button("Keep 7").waitFor();
+  assert.match(await page.locator(".turn").innerText(), /You play first/);
+  const second = await page.locator(".hand-grid .card").allTextContents();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await tap("Resume game");
+  await button("Keep 7").waitFor();
+  assert.deepEqual(await page.locator(".hand-grid .card").allTextContents(), second);
+  assert.match(await page.locator(".match-score").innerText(), /Game 2 · You 0–1 Basilisk/);
+  await context.setOffline(false);
+  await tap("Game menu");
+  await tap("Concede game");
+  await tap("Concede");
+  await dialog.getByText("Match · Defeat", { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), /You 0–2 Basilisk/i);
+  await shot("match-result");
+  await tap("Choose decks");
+  await tap("History");
+  assert.equal(await dialog.locator(".match-history").count(), 1);
+  await dialog.locator("summary").tap();
+  assert.equal(await dialog.locator(".results .history-item").count(), 2);
+  await tap("Close");
+
+  await tap("Untimed");
+  await tap("Deep");
+  await tap("Start match");
+  await tap("Keep 7");
+  await page.locator(".battle").waitFor();
+  assert.equal(await page.locator(".clock").count(), 0);
+  await tap("Game menu");
+  assert.match(await dialog.innerText(), /Deep search/);
+  await tap("Save and exit");
+  await tap("End match");
+  await dialog.getByRole("button", { name: "End match", exact: true }).tap();
+  await button("Start match").waitFor();
   assert.deepEqual([...external], []);
   assert.deepEqual(errors, []);
-  console.log(engine.name(), "touch, layout, mulligan, offline resume, play, concession, terminal and history passed.");
+  console.log(engine.name(), "touch, layout, mulligan, offline restore, stops, match play, search, clock, concession and history passed.");
 } finally {
   firstStart.resolve();
   await browser?.close();
