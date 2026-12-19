@@ -354,8 +354,12 @@ New, each built once in the first wave that needs it:
   Basics is an untap-step prohibition. Rain of Filth lets a player sacrifice a land for
   {B} without using the stack, even if the land is tapped. The action follows its
   printed abilities or uses slot 250 when another ability occupies that position,
-  such as a retained Stage copy ability or a Viridian Longbow shot (#1375). Chandra,
-  Chill of Compliance adds restricted mana (`ManaSpendRestrictionDef::NoncreatureSpellV1`),
+  such as a retained Stage copy ability or a Viridian Longbow shot (#1375).
+  A later Alpine Moon naming the land, or Dress Down on a creature land, suppresses
+  the grant. Spreading Seas and Blood Moon leave it intact. Each Rain renews the
+  grant on the lands its caster controls when it resolves. An older save without
+  timestamps treats the grant as earlier than any active removal (#1389).
+  Chandra, Chill of Compliance adds restricted mana (`ManaSpendRestrictionDef::NoncreatureSpellV1`),
   stun counters and a spell-cast emblem. Once Upon a Time adds
   `AltCostCondition::FirstSpellThisGameV1`. Reconfigure (Lion Sash) is attach and unattach
   abilities with a type override while attached; Wishclaw Talisman's wish counters live in

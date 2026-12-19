@@ -1902,8 +1902,13 @@ fn rain_of_filth_expires_after_each_cleanup_discard() {
         assert_eq!(zone(&probe, island), Zone::Graveyard);
         assert_eq!(mana(&probe, P0, ManaColor::B), 1);
         discard_for_inti(&mut state, inti, |s| {
-            assert_eq!(s.eternal_v1.as_ref().unwrap().e8a.rain_lands.len(), 1);
+            let e8a = &s.eternal_v1.as_ref().unwrap().e8a;
+            assert_eq!(e8a.rain_lands.len(), 1);
+            assert_eq!(e8a.rain_grant_timestamps.0.len(), 1);
         });
+        let e8a = &state.eternal_v1.as_ref().unwrap().e8a;
+        assert!(e8a.rain_lands.is_empty());
+        assert!(e8a.rain_grant_timestamps.0.is_empty());
         assert!(!activatable(&mut state, island, index));
         if !repeat {
             rain(&mut state, second);
