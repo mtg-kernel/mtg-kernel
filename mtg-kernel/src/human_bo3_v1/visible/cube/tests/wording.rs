@@ -129,10 +129,7 @@ fn protection_choices_follow_the_resolving_colors_including_colorless() {
 
 #[test]
 fn mana_and_energy_options_use_the_amount_and_colors_of_each_operation() {
-    let mut state = fixture("Mountain");
-    state.players[0].mana_pool = [5; 6];
-    put(&mut state, P0, "Forest", Zone::Library);
-    let session = cast_to_choice(state, "Manamorphose");
+    let session = mana_choice(fixture("Mountain"));
     let colors = ["W", "U", "B", "R", "G"];
     let mut expected = Vec::new();
     for (i, a) in colors.iter().enumerate() {
@@ -317,23 +314,26 @@ fn check_departed(session: &Session, name: &str, origin: Zone, words: &[&str]) -
     rows
 }
 
+fn boseiju_choice(hidden: &str) -> Session {
+    let mut state = fixture("Forest");
+    let channel = put(&mut state, P0, "Boseiju, Who Endures", Zone::Hand);
+    put(&mut state, P0, hidden, Zone::Hand);
+    put(&mut state, P0, hidden, Zone::Library);
+    put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+    state.players[0].mana_pool = [5; 6];
+    act(&mut state, Action::ActivateAbility(channel, 0)).unwrap();
+    departed_choice(state, channel)
+}
+
 #[test]
 fn boseiju_search_uses_the_public_channel_source_after_discard() {
     let mut baseline = None;
     for hidden in ["Mountain", "Swamp"] {
-        let mut state = fixture("Forest");
-        let name = "Boseiju, Who Endures";
-        let channel = put(&mut state, P0, name, Zone::Hand);
-        put(&mut state, P0, hidden, Zone::Hand);
-        put(&mut state, P0, hidden, Zone::Library);
-        put(&mut state, P1, "Sol Ring", Zone::Battlefield);
-        state.players[0].mana_pool = [5; 6];
-        act(&mut state, Action::ActivateAbility(channel, 0)).unwrap();
-        let session = departed_choice(state, channel);
+        let session = boseiju_choice(hidden);
         assert_eq!(decision(&session).acting_player, PlayerSeatV1::P1);
         let rows = check_departed(
             &session,
-            name,
+            "Boseiju, Who Endures",
             Zone::Hand,
             &[
                 "Decline",
@@ -387,26 +387,69 @@ fn evoked_subtlety_still_offers_both_destinations_after_sacrifice() {
     );
 }
 
-// Keep the issuer and its visible handles fixed while changing only the
-// suspended operations. No edited fixture is submitted to the engine.
-fn program_labels(mut state: GameState) -> impl Fn(&[Op]) -> Vec<String> {
-    use crate::effect::{EffectOptionChoicePurpose, PendingEffectChoice};
+fn mana_choice(mut state: GameState) -> Session {
     state.players[0].mana_pool = [5; 6];
     put(&mut state, P0, "Forest", Zone::Library);
-    let session = cast_to_choice(state, "Manamorphose");
-    let (obs, actions, _) = Projector::new_v4(PlayerSeatV1::P0)
-        .decision_input(&session, decision(&session))
+    cast_to_choice(state, "Manamorphose")
+}
+
+fn pending_effect(session: &mut Session) -> &mut crate::effect::EffectContinuation {
+    session
+        .kernel_search_state_mut_for_test_v1()
+        .engine
+        .pending_effect
+        .as_mut()
+        .unwrap()
+}
+
+fn option_input(session: &Session) -> (v6::ObservationV6, Vec<A>) {
+    let d = decision(session);
+    let (obs, actions, _) = Projector::new_v4(d.acting_player)
+        .decision_input(session, d)
         .unwrap();
+    (obs, actions)
+}
+
+// Keep the live issuer and action order. Never submit edited fixtures.
+fn option_words(session: &Session, obs: &v6::ObservationV6, actions: &[A]) -> Vec<String> {
+    let mut handles = Handles::new(obs).unwrap();
+    project_state(obs, &mut handles).unwrap();
+    let menu = CubeMenu {
+        session,
+        observation: obs,
+        actions,
+    };
+    let renderer = Renderer {
+        facts: facts::Facts::read(&menu, &handles),
+        numbers: None,
+        observation: obs,
+        handles: &handles,
+    };
+    actions
+        .iter()
+        .enumerate()
+        .map(|(i, action)| {
+            renderer
+                .label(action, i)
+                .split_once(": ")
+                .unwrap()
+                .1
+                .to_owned()
+        })
+        .collect()
+}
+
+fn program_labels(state: GameState) -> impl Fn(&[Op]) -> Vec<String> {
+    use crate::effect::{EffectOptionChoicePurpose, PendingEffectChoice};
+    let session = mana_choice(state);
+    let (obs, actions) = option_input(&session);
     let A::ChooseEffectOption { source, .. } = &actions[0] else {
         panic!("expected a mana choice")
     };
     let source = source.clone();
-    let mut handles = Handles::new(&obs).unwrap();
-    project_state(&obs, &mut handles).unwrap();
     move |ops| {
         let mut changed = session.clone();
-        let state = changed.kernel_search_state_mut_for_test_v1();
-        let choice = &mut state.engine.pending_effect.as_mut().unwrap().choice;
+        let choice = &mut pending_effect(&mut changed).choice;
         let Some(PendingEffectChoice::ChooseOption {
             options, purpose, ..
         }) = choice
@@ -424,30 +467,63 @@ fn program_labels(mut state: GameState) -> impl Fn(&[Op]) -> Vec<String> {
                 option_index,
             })
             .collect();
-        let menu = CubeMenu {
-            session: &changed,
-            observation: &obs,
-            actions: &actions,
-        };
-        let renderer = Renderer {
-            facts: facts::Facts::read(&menu, &handles),
-            numbers: None,
-            observation: &obs,
-            handles: &handles,
-        };
-        actions
-            .iter()
-            .enumerate()
-            .map(|(i, action)| {
-                renderer
-                    .label(action, i)
-                    .split_once(": ")
-                    .unwrap()
-                    .1
-                    .to_owned()
-            })
-            .collect()
+        option_words(&changed, &obs, &actions)
     }
+}
+
+fn check_controller_search(search: Op, words: &str) {
+    use crate::effect::PendingEffectChoice;
+    // Boseiju gives us a genuine P1 choice for a P0 effect. Change just
+    // the search operation, then change only its controller for the control.
+    let mut session = boseiju_choice("Mountain");
+    let (obs, actions) = option_input(&session);
+    assert_eq!(obs.acting_player, PlayerSeatV1::P1);
+    let effect = pending_effect(&mut session);
+    assert_eq!(effect.ctx.controller, P0);
+    let Some(PendingEffectChoice::ChooseOption {
+        options, player, ..
+    }) = &mut effect.choice
+    else {
+        panic!("expected Boseiju's search")
+    };
+    assert_eq!(*player, P1);
+    options[1] = search;
+    assert_eq!(
+        option_words(&session, &obs, &actions),
+        ["option 1 of 2", "option 2 of 2"]
+    );
+    pending_effect(&mut session).ctx.controller = P1;
+    assert_eq!(option_words(&session, &obs, &actions), ["Decline", words]);
+}
+
+#[test]
+fn stoneforge_search_requires_the_controller_to_choose() {
+    use crate::eternal_legacy_e8a_v1::E8aOpV1::StoneforgeSearchV1;
+    check_controller_search(
+        eternal(E::E8aV1(StoneforgeSearchV1)),
+        "Search your library for an Equipment card to put into your hand",
+    );
+}
+
+#[test]
+fn engineer_search_requires_the_controller_to_choose() {
+    use crate::eternal_legacy_e7a_v1::E7aOpV1::EngineerSearchV1;
+    check_controller_search(
+        eternal(E::E7aV1(EngineerSearchV1)),
+        "Search your library for an artifact to put into your graveyard",
+    );
+}
+
+#[test]
+fn effect_option_actor_must_match_the_observer() {
+    let session = mana_choice(fixture("Mountain"));
+    let (mut obs, actions) = option_input(&session);
+    // Mana text is independent of who chooses. Keep the pending player
+    // and the action actor in agreement while changing only the observer.
+    assert_eq!(obs.acting_player, PlayerSeatV1::P0);
+    assert_eq!(option_words(&session, &obs, &actions)[0], "Add {W}{W}");
+    obs.acting_player = PlayerSeatV1::P1;
+    assert_eq!(option_words(&session, &obs, &actions)[0], "option 1 of 15");
 }
 
 #[test]
@@ -762,19 +838,15 @@ fn object_options_need_the_exact_visible_incarnation_and_zone() {
         assert_eq!(describe(exile(id, 0)), "option 1 of 1");
         assert_eq!(describe(cascade(id)), "option 1 of 1");
         assert_eq!(describe(cast(id)), "option 1 of 1");
-        assert_eq!(
-            describe(E::C6cV1(Karn::KarnPartitionV1 {
-                hand: link(id),
-                exile: Some(link(library))
-            })),
-            "option 1 of 1"
-        );
     }
 }
 
 #[test]
 fn karn_names_the_revealed_pair_without_library_positions() {
+    use crate::effect::PendingEffectChoice;
+    use crate::eternal_cube_c6c_v1::C6cOpV1::KarnPartitionV1;
     let mut state = fixture("Swamp");
+    let hidden = put(&mut state, P0, "Island", Zone::Hand);
     let source = put(&mut state, P0, "Karn, Scion of Urza", Zone::Battlefield);
     crate::planeswalker_v1::after_zone_change(&mut state, source, None);
     let ids =
@@ -795,6 +867,33 @@ fn karn_names_the_revealed_pair_without_library_positions() {
     };
     let source = permanent(&menu, "Karn, Scion of Urza");
     let names = [card("Ponder"), card("Lightning Bolt")];
+    let (obs, actions) = option_input(&session);
+    assert_eq!(actions.len(), 2);
+    assert!(option_words(&session, &obs, &actions)
+        .iter()
+        .all(|row| row.contains("into your opponent's hand and exile")));
+    // Both cards are still revealed. Only the chooser's relationship to
+    // the effect has changed, so visibility cannot mask a missing guard.
+    let fallback = ["option 1 of 2", "option 2 of 2"];
+    let mut changed = session.clone();
+    pending_effect(&mut changed).ctx.controller = P1;
+    assert_eq!(option_words(&changed, &obs, &actions), fallback);
+    // Keep the valid opponent chooser when checking hidden cards.
+    for object in [hidden, ids[2]] {
+        let mut changed = session.clone();
+        let Some(PendingEffectChoice::ChooseOption { options, .. }) =
+            &mut pending_effect(&mut changed).choice
+        else {
+            panic!("expected Karn's partition");
+        };
+        let Op::StandardV1(StandardOpV1::EternalV1(E::C6cV1(KarnPartitionV1 { hand, .. }))) =
+            &mut options[0]
+        else {
+            panic!("expected the revealed pair");
+        };
+        hand.object = object;
+        assert_eq!(option_words(&changed, &obs, &actions), fallback);
+    }
     for (i, row) in offered(&session).iter().enumerate() {
         assert_eq!(
             *row,
