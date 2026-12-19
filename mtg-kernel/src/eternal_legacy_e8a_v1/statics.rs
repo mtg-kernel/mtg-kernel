@@ -431,17 +431,25 @@ fn rain_granted(state: &GameState, land: ObjectId) -> bool {
     if e8a.rain_lands.is_empty() {
         return false;
     }
-    let Some(live) = state.objects.try_get(land) else {
+    let now = TurnV1::now(state);
+    let Some(&(link, _)) = e8a.rain_lands.iter().find(|&&(host, turn)| {
+        host.object == land && turn == now && link_live_in(state, host, Zone::Battlefield)
+    }) else {
         return false;
     };
-    if live.zone != Zone::Battlefield {
-        return false;
-    }
-    let link = live_link(state, land);
-    let now = TurnV1::now(state);
-    e8a.rain_lands
+    let mut stamps = e8a
+        .rain_grant_timestamps
+        .0
         .iter()
-        .any(|(granted, turn)| *granted == link && *turn == now)
+        .filter_map(|&(host, turn, timestamp)| (host == link && turn == now).then_some(timestamp));
+    // Legacy grants predate any active removal. A current grant has one
+    // timestamp from an actual resolution, strictly below the next one.
+    let timestamp = match (stamps.next(), stamps.next()) {
+        (None, None) => 0,
+        (Some(stamp), None) if stamp < state.engine.next_effect_timestamp => stamp,
+        _ => return false,
+    };
+    crate::continuous_characteristics_v1::granted_ability_survives(state, land, timestamp)
 }
 
 /// The ability Rain of Filth granted `land`: 'Sacrifice this land: Add

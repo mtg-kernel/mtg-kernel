@@ -34514,6 +34514,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         eternal.e7a.emry_permissions.clear();
         eternal.e7a.stripped.clear();
         eternal.e8a.rain_lands.clear();
+        eternal.e8a.rain_grant_timestamps.0.clear();
         eternal.e7b.shields.clear();
         eternal.p1a.no_regeneration.clear();
         eternal.p2d.spell_protection.clear();

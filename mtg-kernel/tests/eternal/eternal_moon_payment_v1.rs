@@ -19,6 +19,8 @@ mod activation_restrictions;
 mod gloom_mana;
 #[path = "eternal_moon_payment_v1/grant_lifetimes.rs"]
 mod grant_lifetimes;
+#[path = "eternal_moon_payment_v1/rain_grants.rs"]
+mod rain_grants;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -296,6 +298,11 @@ fn alpine_option(land: &str) -> u16 {
 fn alpine_moon_naming(state: &mut GameState, player: PlayerId, land: &str) -> ObjectId {
     let moon = put(state, player, "Alpine Moon", Zone::Hand);
     event::propose_and_commit(state, ProposedEvent::zone_change(moon, Zone::Battlefield));
+    finish_alpine_moon(state, player, moon, land);
+    moon
+}
+
+fn finish_alpine_moon(state: &mut GameState, player: PlayerId, moon: ObjectId, land: &str) {
     match settle(state) {
         Some(Decision::ChooseEffectOption {
             player: chooser,
@@ -308,7 +315,6 @@ fn alpine_moon_naming(state: &mut GameState, player: PlayerId, land: &str) -> Ob
         other => panic!("expected the name choice, got {other:?}"),
     }
     settled(state);
-    moon
 }
 
 // ---- Scenarios ------------------------------------------------------------------------
@@ -2750,7 +2756,14 @@ fn rain_checks_room_for_black_before_sacrificing_an_island_or_a_stage_copy() {
         let (mut state, stage) = stage_copy_in_main(actor, "Island");
         let island = put(&mut state, actor, "Island", Zone::Battlefield);
         cast_rain(&mut state, actor);
+        let first = state.engine.next_effect_timestamp;
         cast_rain(&mut state, actor);
+        let e8a = &state.eternal_v1.as_ref().unwrap().e8a;
+        let grants = &e8a.rain_grant_timestamps.0;
+        assert_eq!(e8a.rain_lands.len(), 2);
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].2, grants[1].2);
+        assert!(grants[0].2 >= first);
         for (land, slot) in [(island, 0), (stage, RAIN_WITH_GRANT)] {
             let mut game = reload_mana_game(&state);
             act(&mut game, Action::ActivateManaAbility(land));
@@ -2773,6 +2786,10 @@ fn rain_checks_room_for_black_before_sacrificing_an_island_or_a_stage_copy() {
         event::propose_and_commit(&mut state, ProposedEvent::zone_change(island, Zone::Hand));
         act(&mut state, Action::PlayLand(island));
         rain_slots(&mut state, island, &[]);
+        let e8a = &state.eternal_v1.as_ref().unwrap().e8a;
+        assert_eq!(e8a.rain_lands.len(), 1);
+        assert_eq!(e8a.rain_grant_timestamps.0.len(), 1);
+        assert_eq!(e8a.rain_grant_timestamps.0[0].0.object, stage);
         reject_tap(&state, Action::ActivateAbility(island, 0));
         next_own_upkeep(&mut state, actor);
         pool(&mut state, actor, &[], 2);

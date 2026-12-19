@@ -97,6 +97,9 @@ pub struct E8aStateV1 {
     /// Lands that have Rain of Filth's ability, and the turn they have it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rain_lands: Vec<(ObjectLinkV4, TurnV1)>,
+    /// The last Rain resolution affecting each land incarnation this turn.
+    #[serde(default, skip_serializing_if = "RainGrantTimestampsV1::is_empty")]
+    pub rain_grant_timestamps: RainGrantTimestampsV1,
     /// Harbinger of the Seas incarnations and the timestamp each entered
     /// with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +116,26 @@ pub struct E8aStateV1 {
     /// Upon a Time.
     #[serde(default, skip_serializing_if = "no_spells")]
     pub spells_cast: [bool; 2],
+}
+
+/// Absent from older saves. An empty table adds no bytes to their hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RainGrantTimestampsV1(pub Vec<(ObjectLinkV4, TurnV1, u64)>);
+
+impl RainGrantTimestampsV1 {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::hash::Hash for RainGrantTimestampsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if !self.is_empty() {
+            "rain-grant-timestamps/v1".hash(state);
+            self.0.hash(state);
+        }
+    }
 }
 
 fn no_spells(cast: &[bool; 2]) -> bool {
@@ -1558,10 +1581,23 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 })
                 .map(|object| (live_link(state, object), turn))
                 .collect::<Vec<_>>();
-            let granted = &mut e8a_state(state).rain_lands;
-            for land in lands {
-                if !granted.contains(&land) {
-                    granted.push(land);
+            if !lands.is_empty() {
+                // One timestamp per resolution. A second Rain renews only the
+                // lands this player still controls when that spell resolves.
+                let timestamp = crate::engine::next_timestamp(state);
+                let e8a = e8a_state(state);
+                for (land, turn) in lands {
+                    if !e8a.rain_lands.contains(&(land, turn)) {
+                        e8a.rain_lands.push((land, turn));
+                    }
+                    let grants = &mut e8a.rain_grant_timestamps.0;
+                    match grants
+                        .iter_mut()
+                        .find(|(host, when, _)| *host == land && *when == turn)
+                    {
+                        Some((_, _, granted_at)) => *granted_at = timestamp,
+                        None => grants.push((land, turn, timestamp)),
+                    }
                 }
             }
         }
@@ -2581,11 +2617,19 @@ fn prune(state: &mut GameState) {
         .copied()
         .filter(|(host, _)| crate::state::battlefield_incarnation_holds(state, *host))
         .collect::<Vec<_>>();
+    let live_rain = |land, turn| turn == now && link_live_in(state, land, Zone::Battlefield);
     let rain_lands = e8a
         .rain_lands
         .iter()
         .copied()
-        .filter(|(land, turn)| *turn == now && link_live_in(state, *land, Zone::Battlefield))
+        .filter(|&(land, turn)| live_rain(land, turn))
+        .collect::<Vec<_>>();
+    let rain_timestamps = e8a
+        .rain_grant_timestamps
+        .0
+        .iter()
+        .copied()
+        .filter(|&(land, turn, _)| live_rain(land, turn))
         .collect::<Vec<_>>();
     let harbingers = e8a
         .harbingers
@@ -2598,6 +2642,7 @@ fn prune(state: &mut GameState) {
         || cloak_exiles.len() != e8a.cloak_exiles.len()
         || wish_counters.len() != e8a.wish_counters.len()
         || rain_lands.len() != e8a.rain_lands.len()
+        || rain_timestamps.len() != e8a.rain_grant_timestamps.0.len()
         || harbingers.len() != e8a.harbingers.len();
     if changed {
         let e8a = e8a_state(state);
@@ -2606,6 +2651,7 @@ fn prune(state: &mut GameState) {
         e8a.cloak_exiles = cloak_exiles;
         e8a.wish_counters = wish_counters;
         e8a.rain_lands = rain_lands;
+        e8a.rain_grant_timestamps.0 = rain_timestamps;
         e8a.harbingers = harbingers;
     }
 }
