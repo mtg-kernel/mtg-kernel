@@ -196,29 +196,37 @@ pub(crate) fn land_override_source_timestamp(
         .then_some(source.v4.layer_timestamp.unwrap_or(0))
 }
 
-/// Witness sets only Creature in layer 4. Later Moon replaces that with only
+/// Witness and Oko set only Creature in layer 4. Later Moon replaces that with only
 /// Land; a later animation can subsequently add Creature/Artifact again.
 pub(crate) fn land_type_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let timestamp = land_override_timestamp(state, host)?;
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_e5a_v1::statics::elk_timestamp(state, host).is_some_and(|elk| elk > timestamp)
+    {
+        return None;
+    }
     creature_override(state, host)
         .is_none_or(|(_, other)| timestamp > other)
         .then_some(timestamp)
 }
 
 pub(crate) fn land_colorless(state: &GameState, host: ObjectId) -> bool {
-    land_override_timestamp(state, host).is_some_and(|timestamp| {
-        creature_override(state, host).is_none_or(|(_, other)| timestamp > other)
-            && state
-                .objects
-                .get(host)
-                .v4
-                .creature_upgrade
-                .as_ref()
-                .and_then(|upgrade| upgrade.color)
-                .is_none_or(|(_, other)| timestamp > other)
-            && animation(state, host)
-                .is_none_or(|(a, other)| a.colors.is_empty() || timestamp > other)
-    })
+    land_type_timestamp(state, host)
+        .is_some_and(|timestamp| survives_creature_colors(state, host, timestamp))
+}
+
+/// Check a color setter against creature Auras, upgrades and animations.
+pub(crate) fn survives_creature_colors(state: &GameState, host: ObjectId, timestamp: u64) -> bool {
+    creature_override(state, host).is_none_or(|(_, other)| timestamp > other)
+        && state
+            .objects
+            .get(host)
+            .v4
+            .creature_upgrade
+            .as_ref()
+            .and_then(|upgrade| upgrade.color)
+            .is_none_or(|(_, other)| timestamp > other)
+        && animation(state, host).is_none_or(|(a, other)| a.colors.is_empty() || timestamp > other)
 }
 
 pub(crate) fn later_land_animation(state: &GameState, host: ObjectId, timestamp: u64) -> bool {

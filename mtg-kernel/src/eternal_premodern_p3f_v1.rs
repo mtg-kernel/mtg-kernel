@@ -181,7 +181,7 @@ fn add_counters(state: &mut GameState, object: ObjectId, count: u16) {
 
 /// The timestamp at which `object`'s battlefield incarnation became Lurking
 /// Skirge's 3/2 Phyrexian Imp, if it has.
-fn skirge_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+pub(crate) fn skirge_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
     let p3f = read_state(state)?;
     if p3f.skirges.is_empty() {
         return None;

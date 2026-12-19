@@ -748,21 +748,30 @@ pub(crate) fn swift_reconfiguration_type_override(
     Some(false)
 }
 
-/// Applies C9b Layer 4 subtype changes (Figure of Destiny, Figure of Fable,
-/// and Swift Reconfiguration) in timestamp order relative to each other and
-/// any earlier subtype replacement.
+/// Apply Oko, Swift Reconfiguration and the Figures in timestamp order
+/// relative to each other and any earlier subtype replacement.
 pub(crate) fn adjust_subtypes(
     state: &GameState,
     id: ObjectId,
     subtype_ids: &mut Vec<u16>,
     replacement_timestamp: &mut Option<u64>,
 ) {
-    let elk_ts = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
+    // Face-down characteristics replace the printed face in layer 1b.
+    // Apply the Elk in layer 4 even when that leaves no base subtypes.
+    if let Some(ts) = crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
+        .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other))
+        .filter(|&ts| {
+            crate::eternal_premodern_p3f_v1::skirge_timestamp(state, id)
+                .is_none_or(|other| ts > other)
+        })
+    {
+        subtype_ids.clear();
+        subtype_ids.push(Subtype::Elk.stable_id());
+        *replacement_timestamp = Some(ts);
+    }
     let sr_ts = swift_reconfiguration_timestamp(state, id)
-        .filter(|&ts| elk_ts.is_none_or(|oko| ts > oko))
         .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other));
     let fig = latest_figure_form(state, id)
-        .filter(|form| elk_ts.is_none_or(|oko| form.timestamp > oko))
         .filter(|form| replacement_timestamp.is_none_or(|other| form.timestamp > other));
 
     match (sr_ts, fig) {
