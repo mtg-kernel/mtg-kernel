@@ -1705,10 +1705,10 @@ Known gaps:
   Longbow's damage ability and nonmana activated abilities granted by Agatha's Soul
   Cauldron, even when their costs cannot be paid. Spreading Seas leaves these grants
   intact. An opponent's later Alpine Moon naming the land removes them. Borrowed mana
-  abilities still allow untap. The activation menu can disagree about ability loss
-  (#1386). A separate Foundations test checks Fishing Pole's bait grant on an animated
-  Soulstone Sanctuary because that card pool lacks the Web. Other grants are outside
-  this check.
+  abilities still allow untap. The activation menu uses the same rules for Longbow
+  and Cauldron. Moving a Longbow to a new host gives it a new timestamp. A separate
+  Foundations test checks Fishing Pole's bait grant on an animated Soulstone
+  Sanctuary because that card pool lacks the Web. Other grants are outside this check.
 - Dress Down reads printed creature type, so Opalescence's enchantment creatures keep their
   abilities under it.
 - Parallax Wave's leaves trigger does not check whether its abilities were active as it left.

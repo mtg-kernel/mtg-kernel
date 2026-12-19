@@ -17,6 +17,8 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone
 mod activation_restrictions;
 #[path = "eternal_moon_payment_v1/gloom_mana.rs"]
 mod gloom_mana;
+#[path = "eternal_moon_payment_v1/grant_lifetimes.rs"]
+mod grant_lifetimes;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -291,7 +293,7 @@ fn alpine_option(land: &str) -> u16 {
 
 /// Puts an Alpine Moon from `player`'s hand onto the battlefield, naming
 /// `land`, and settles the stack.
-fn alpine_moon_naming(state: &mut GameState, player: PlayerId, land: &str) {
+fn alpine_moon_naming(state: &mut GameState, player: PlayerId, land: &str) -> ObjectId {
     let moon = put(state, player, "Alpine Moon", Zone::Hand);
     event::propose_and_commit(state, ProposedEvent::zone_change(moon, Zone::Battlefield));
     match settle(state) {
@@ -306,6 +308,7 @@ fn alpine_moon_naming(state: &mut GameState, player: PlayerId, land: &str) {
         other => panic!("expected the name choice, got {other:?}"),
     }
     settled(state);
+    moon
 }
 
 // ---- Scenarios ------------------------------------------------------------------------
@@ -2372,12 +2375,16 @@ fn tsabos_web_sees_only_the_surviving_construct_grant_on_stage_under_seas() {
 
 fn equip_longbow(state: &mut GameState, actor: PlayerId, host: ObjectId) -> ObjectId {
     let bow = put(state, actor, "Viridian Longbow", Zone::Battlefield);
+    equip_bow(state, actor, bow, host);
+    bow
+}
+
+fn equip_bow(state: &mut GameState, actor: PlayerId, bow: ObjectId, host: ObjectId) {
     pool(state, actor, &[], 3);
     act(state, Action::ActivateAbility(bow, 0));
     act(state, Action::ChooseTarget(Target::Object(host)));
     settled(state);
     assert_eq!(state.objects.get(bow).v4.attached_to.unwrap().object, host);
-    bow
 }
 
 fn borrow_elf_tap(state: &mut GameState, actor: PlayerId, host: ObjectId) {
@@ -2391,12 +2398,23 @@ fn borrow_abilities(
     creature: &str,
 ) -> ObjectId {
     let cauldron = put(state, actor, "Agatha's Soul Cauldron", Zone::Battlefield);
+    borrow_from_cauldron(state, actor, cauldron, host, creature);
+    cauldron
+}
+
+fn borrow_from_cauldron(
+    state: &mut GameState,
+    actor: PlayerId,
+    cauldron: ObjectId,
+    host: ObjectId,
+    creature: &str,
+) -> ObjectId {
     let donor = put(state, actor.opponent(), creature, Zone::Graveyard);
     act(state, Action::ActivateAbility(cauldron, 0));
     act(state, Action::ChooseTarget(Target::Object(donor)));
     settled_choosing_first(state);
     assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
-    cauldron
+    donor
 }
 
 #[test]

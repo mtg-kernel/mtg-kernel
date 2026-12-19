@@ -492,7 +492,7 @@ pub(crate) fn rain_ability_index(state: &GameState, land: ObjectId) -> Option<u8
     }
     let printed = definition(state, land)?.activated_abilities.len();
     if crate::eternal_legacy_e7a_v1::retained_stage_ability(state, land).is_none()
-        && crate::engine::equipped_granted_activated_ability(state, land).is_none()
+        && !crate::engine::equipment_activation_slot_reserved(state, land)
         && crate::fishing_pole_v39::granted_ability(state, land).is_none()
         && crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability(state, land).is_none()
     {
