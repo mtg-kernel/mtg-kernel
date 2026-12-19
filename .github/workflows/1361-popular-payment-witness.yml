@@ -1,0 +1,144 @@
+name: Verify Popular mana payments for 1361
+
+'on':
+  pull_request:
+    types: [synchronize]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  payments:
+    name: Check three mana controls and 194 Popular integration cases
+    if: >-
+      github.repository == 'mtg-kernel/mtg-kernel' &&
+      github.event.pull_request.number == 1412 &&
+      github.event.before == '3c0c5ad8f870d6d68dd5c6e08cb19d721e8de6dd' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/1361-popular-payment-witness-20261219' &&
+      github.event.pull_request.user.login == 'jackmaiorino' &&
+      github.actor == 'jackmaiorino' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CLEAN: 55b0fc2265cd131f8f1bc7b4a01a0d72f101563a
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the workflow-only commit and switch to the exact rules candidate
+        env:
+          PROOF: ${{ github.event.pull_request.head.sha }}
+          PREVIOUS: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PROOF"
+          test "$(git show -s --format=%P HEAD)" = "$CLEAN $PREVIOUS"
+          test "$(git diff --no-renames --name-status "$CLEAN" HEAD)" = $'A\t.github/workflows/1361-popular-payment-witness.yml'
+          git diff --check "$CLEAN" HEAD
+          git switch --detach "$CLEAN"
+          test "$(git rev-parse HEAD)" = "$CLEAN"
+          test "$(git rev-parse 'HEAD^{tree}')" = 'd8fc7f76e69cb685fdc27229e7bee046606557d0'
+          status=$(git status --porcelain)
+          test -z "$status"
+          grep -Fx 'pub const ENGINE_RULES_VERSION_V1: u32 = 70;' mtg-kernel/src/engine_identity_v1.rs
+          echo "Verified proof $PROOF on clean source $CLEAN"
+
+      - name: Use the pinned compiler and hosted Eternal memory settings
+        run: |
+          set -euo pipefail
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+          grep -Fx 'channel = "1.94.1"' rust-toolchain.toml
+          rustup toolchain install 1.94.1 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustc +1.94.1 --version
+
+      - name: Check the selected names and require one pass for each test
+        run: |
+          set -euo pipefail
+          python3 -I -B -u - <<'PY'
+          import hashlib
+          import subprocess
+
+          command = [
+              "cargo", "+1.94.1", "test", "--release", "--locked", "-p", "mtg-kernel",
+              "--features", "popular-202612-fixtures,m5-driver-fixtures",
+          ]
+          library = ["--lib"]
+          integration = ["--test", "eternal_integration"]
+
+          def output(target, *args):
+              result = subprocess.run(
+                  [*command, *target, "--", "--color=never", *args],
+                  stdout=subprocess.PIPE, encoding="utf-8",
+              )
+              print(result.stdout, end="")
+              result.check_returncode()
+              return result.stdout.splitlines()
+
+          def listed(target, *filters):
+              lines = output(target, "--list", "--format=terse", *filters)
+              names = sorted(line.removesuffix(": test") for line in lines if line.endswith(": test"))
+              if not names or len(set(names)) != len(names):
+                  raise SystemExit("Empty or duplicate test selection")
+              return names
+
+          def verify_digest(label, names, expected):
+              digest = hashlib.sha256(("\n".join(names) + "\n").encode()).hexdigest()
+              print(f"Sorted {label} test names SHA-256 {digest}")
+              if digest != expected:
+                  raise SystemExit(f"{label} selection differs from the pinned names")
+
+          def check(target, names):
+              lines = output(target, "--exact", "--format=pretty", "--test-threads=1", *names)
+              count = len(names)
+              runs = [line for line in lines if line.startswith("running ")]
+              reports = [line for line in lines if line.startswith("test ")]
+              summary = f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured;"
+              if not count or runs != [f"running {count} tests"] or not reports or not reports[-1].startswith(summary):
+                  raise SystemExit("Unexpected test count or summary")
+              if sorted(reports[:-1]) != sorted(f"test {name} ... ok" for name in names):
+                  raise SystemExit("Expected exactly one passing result for each selected test")
+
+          controls = [
+              "mana::tests::convoke_binds_unspent_red_to_the_second_tablet",
+              "mana::tests::solve_separates_a_tablet_credit_from_the_floating_pool",
+              "mana::tests::spell_and_activation_backtrack_hybrid_mana_within_the_phyrexian_life_budget",
+          ]
+          selected = listed(library, "--exact", *controls)
+          if len(selected) != 3 or selected != controls:
+              raise SystemExit("Library selection changed")
+          verify_digest("library", selected, "b636ffb7a97054a49d4f216a4d7319fe6c521bbb363a272acb29a9bef155d364")
+          check(library, selected)
+
+          moon = "eternal_moon_payment_v1::"
+          tablet = "popular_w07_v1::tablet_"
+          names = listed(integration, moon, tablet)
+          verify_digest("integration", names, "b6148f99faff574a000c83c22b904b84cab400fd994b90a86939536191732481")
+          moon_tests = [name for name in names if name.startswith(moon)]
+          tablets = [name for name in names if name.startswith(tablet)]
+          generic = [name for name in moon_tests if name.startswith(moon + "generic_tap_bonus::")]
+          if (len(names), len(moon_tests), len(generic), len(tablets)) != (194, 181, 22, 13):
+              raise SystemExit("Unexpected Moon, generic payment or Tablet inventory")
+          # Preserve the hosted suite's separate process for each integration module.
+          check(integration, tablets)
+          check(integration, moon_tests)
+          print("All 3 library, 13 Tablet and 181 Moon tests passed exactly once")
+          PY
+          test "$(git rev-parse HEAD)" = "$CLEAN"
+          git diff --exit-code HEAD
