@@ -4,7 +4,9 @@ use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{
+    CastMethodV4, GameObject, GameState, ObjectStateV4, StackTargetContractV4, Step, Target, Zone,
+};
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 fn id(name: &str) -> u16 {
@@ -158,6 +160,11 @@ fn cast(
 ) -> ObjectId {
     let card = put(state, actor, name, Zone::Hand);
     pool(state, actor, colored, colorless);
+    cast_from_hand(state, actor, card, target);
+    card
+}
+
+fn cast_from_hand(state: &mut GameState, actor: PlayerId, card: ObjectId, target: Option<Target>) {
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. } if player == actor && castable_spells.contains(&card))
     );
@@ -184,9 +191,9 @@ fn cast(
                         .source_contract
                         .is_some_and(|source| source.spell_cast_origin.is_some())));
                 assert_eq!(zone(state, card), Zone::Stack);
-                return card;
+                return;
             }
-            other => panic!("cast {name}: {other:?}"),
+            other => panic!("cast {}: {other:?}", state.objects.get(card).name),
         }
     }
     panic!("paid cast did not finish");
@@ -273,6 +280,73 @@ fn bolt(state: &mut GameState, actor: PlayerId) -> ObjectId {
         0,
     )
 }
+
+fn denial_targeting_misdirection(actor: PlayerId, response: &str) -> (GameState, [ObjectId; 4]) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let other = actor.opponent();
+    let bottom = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    let first = put(&mut state, other, "Misdirection", Zone::Hand);
+    let source = put(&mut state, actor, "Arcane Denial", Zone::Hand);
+    let last = put(&mut state, other, response, Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::R, ManaColor::U], 1);
+    pool(&mut state, other, &[ManaColor::U; 4], 6);
+
+    // Pay for the first Misdirection normally even though the other blue
+    // card in hand makes its alternative cost available.
+    for (player, card, target) in [
+        (actor, bottom, Target::Player(other)),
+        (other, first, Target::Object(bottom)),
+        (actor, source, Target::Object(first)),
+    ] {
+        cast_from_hand(&mut state, player, card, Some(target));
+        act(&mut state, Action::Pass);
+    }
+    assert_eq!(zone(&state, last), Zone::Hand);
+    (state, [bottom, first, source, last])
+}
+
+fn reciprocal_denial(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let (mut state, [bottom, first, source, second]) =
+        denial_targeting_misdirection(actor, "Misdirection");
+    let other = actor.opponent();
+    cast_from_hand(&mut state, other, second, Some(Target::Object(first)));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { player, legal_targets, .. })
+            if player == other && legal_targets == [Target::Object(source)]
+    ));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(source)),
+    );
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == actor
+    ));
+    assert_eq!(zone(&state, second), Zone::Graveyard);
+    assert!(state.engine.pending_effect.is_none());
+    assert_eq!(state.stack.len(), 3);
+    assert_eq!(state.stack[0].source, bottom);
+    assert_eq!(state.stack[0].targets, [Target::Player(other)]);
+    for (row, spell, target) in [
+        (&state.stack[1], first, source),
+        (&state.stack[2], source, first),
+    ] {
+        assert_eq!(row.source, spell);
+        assert_eq!(row.v4.cast_method, Some(CastMethodV4::Normal));
+        assert_eq!(row.targets, [Target::Object(target)]);
+        assert_eq!(
+            row.v4.target_contracts,
+            [StackTargetContractV4::of_object(&state, target)]
+        );
+    }
+    assert_eq!(receipt_count(&state, "Paid"), 1);
+    assert_eq!(receipt_count(&state, "Scheduled"), 0);
+    (state, [bottom, first, source])
+}
+
 fn next_upkeep(state: &mut GameState, previous_active: PlayerId) {
     for _ in 0..160 {
         let decision = next(state);
@@ -392,6 +466,173 @@ fn paid_denial_both_seats_same_controller_all_counts_orders_restore_and_v5() {
         }
     }
 }
+
+#[test]
+fn paid_denial_counters_reciprocal_misdirection_both_seats_live_and_reloaded() {
+    use mtg_kernel::event::CommittedEvent;
+
+    for actor in [P0, P1] {
+        let other = actor.opponent();
+        let (mut state, [bottom, first, source]) = reciprocal_denial(actor);
+        let mut replay = restored(&state);
+        assert_eq!(state.stack, replay.stack);
+        assert_eq!(next(&mut state), next(&mut replay));
+        let bolt_row = state.stack[0].clone();
+        for branch in [&mut state, &mut replay] {
+            let before = branch.engine.event_history.len();
+            act(branch, Action::Pass);
+            act(branch, Action::Pass);
+            assert!(matches!(
+                next(branch),
+                Decision::CastSpellOrPass { player, .. } if player == actor
+            ));
+            let departures: Vec<_> = branch
+                .engine
+                .event_history
+                .iter()
+                .skip(before)
+                .filter_map(|event| match event {
+                    CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Stack,
+                        to: Zone::Graveyard,
+                        ..
+                    } => Some(*object),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(departures, [first, source]);
+            assert_eq!(zone(branch, first), Zone::Graveyard);
+            assert_eq!(zone(branch, source), Zone::Graveyard);
+            assert_eq!(branch.stack.as_slice(), std::slice::from_ref(&bolt_row));
+            assert!(branch.engine.pending_effect.is_none());
+            assert!(branch.engine.pending_triggers.is_empty());
+            assert_eq!(receipt_count(branch, "Scheduled"), 1);
+            assert!(branch
+                .players
+                .iter()
+                .all(|seat| seat.life == 20 && seat.hand.is_empty()));
+            settled(branch);
+            assert_eq!(zone(branch, bottom), Zone::Graveyard);
+            assert_eq!(branch.players[actor.index()].life, 20);
+            assert_eq!(branch.players[other.index()].life, 17);
+        }
+        assert_eq!(state.state_hash(), replay.state_hash());
+        for branch in [&mut state, &mut replay] {
+            next_upkeep(branch, actor);
+            order_pair(branch, actor, true);
+            optional(branch, other, 2);
+            settled(branch);
+            assert_eq!(branch.step, Step::Upkeep);
+            assert_eq!(branch.players[actor.index()].hand.len(), 1);
+            assert_eq!(branch.players[other.index()].hand.len(), 2);
+            assert_eq!(receipt_count(branch, "Scheduled"), 1);
+            assert_eq!(receipt_count(branch, "DrawStarted"), 2);
+            assert_eq!(receipt_count(branch, "Completed"), 3);
+            assert!(branch.engine.pending_effect.is_none());
+            act(branch, Action::Pass);
+            act(branch, Action::Pass);
+            assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+            assert_eq!(branch.step, Step::Draw);
+            assert_eq!(branch.players[actor.index()].hand.len(), 1);
+            assert_eq!(branch.players[other.index()].hand.len(), 3);
+        }
+        assert_eq!(state.state_hash(), replay.state_hash());
+    }
+}
+
+#[test]
+fn paid_denial_does_not_lend_a_detached_row_outside_resolution() {
+    use mtg_kernel::effect::{self, ExecCtx};
+
+    let (mut state, [_, first, source]) = reciprocal_denial(P0);
+    let row = state.stack.pop().unwrap();
+    let mut ctx = ExecCtx::no_targets(source, row.controller);
+    ctx.stack_item_id = Some(row.v4.stack_item_id);
+    ctx.targets.clone_from(&row.targets);
+    ctx.target_contracts.clone_from(&row.v4.target_contracts);
+    ctx.paid_cost_refs.clone_from(&row.v4.paid_cost_refs);
+    ctx.optional_additional_cost_paid = row.v4.optional_additional_cost_paid;
+    let root = mtg_kernel::eternal_e9b_v1::arcane_denial();
+    assert!(effect::begin_resumable_resolution(&root, &ctx, row, &mut state).is_err());
+    assert_eq!(zone(&state, first), Zone::Stack);
+    assert_eq!(receipt_count(&state, "Scheduled"), 0);
+}
+
+#[test]
+fn paid_denial_rejects_missing_conflicting_and_inexact_reciprocal_rows() {
+    let (mut state, [_, first, source]) = reciprocal_denial(P0);
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    let rejected = |mut branch: GameState| {
+        assert!(matches!(
+            engine::advance_until_decision(&mut branch),
+            Decision::Halted {
+                mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+        assert_eq!(zone(&branch, first), Zone::Stack);
+        assert_eq!(zone(&branch, source), Zone::Stack);
+        assert_eq!(receipt_count(&branch, "Scheduled"), 0);
+    };
+    let mut missing = state.clone();
+    assert_eq!(missing.stack.pop().unwrap().source, source);
+    rejected(missing);
+
+    let mut duplicate = state.clone();
+    duplicate.stack.insert(2, state.stack[2].clone());
+    rejected(duplicate);
+
+    // Each alias independently conflicts with Denial. None is a second
+    // complete match for the object, generation and source contract.
+    let mut same_id = state.clone();
+    same_id.stack[0].v4.stack_item_id = state.stack[2].v4.stack_item_id;
+    rejected(same_id);
+
+    let mut same_source = state.clone();
+    let mut conflicting = state.stack[2].v4.source_contract.unwrap();
+    conflicting.controller = P1;
+    same_source.stack[0].source = source;
+    same_source.stack[0].v4.source_contract = Some(conflicting);
+    rejected(same_source);
+
+    let mut same_contract = state.clone();
+    same_contract.stack[0].v4.source_contract = state.stack[2].v4.source_contract;
+    rejected(same_contract);
+
+    for future in [true, false] {
+        let mut mismatch = state.clone();
+        let StackTargetContractV4::Object {
+            zone_change_count,
+            controller,
+            ..
+        } = &mut mismatch.stack[1].v4.target_contracts[0]
+        else {
+            panic!("physical Denial target");
+        };
+        if future {
+            *zone_change_count += 1;
+        } else {
+            *controller = controller.opponent();
+        }
+        rejected(mismatch);
+    }
+}
+
+#[test]
+fn paid_denial_still_counters_misdirection_whose_own_target_departed() {
+    let (mut state, [bottom, first, source, counter]) =
+        denial_targeting_misdirection(P1, "Counterspell");
+    cast_from_hand(&mut state, P0, counter, Some(Target::Object(bottom)));
+    settled(&mut state);
+    for spell in [bottom, first, source] {
+        assert_eq!(zone(&state, spell), Zone::Graveyard);
+    }
+    assert_eq!(state.players[P0.index()].life, 20);
+    assert_eq!(receipt_count(&state, "Scheduled"), 1);
+}
+
 #[test]
 fn paid_denial_legal_uncounterable_schedules_but_departed_illegal_target_does_not() {
     for actor in [P0, P1] {

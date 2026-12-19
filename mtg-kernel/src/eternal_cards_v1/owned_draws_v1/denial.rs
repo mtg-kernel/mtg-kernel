@@ -15,8 +15,8 @@ use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
-    AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackSourceContractV4,
-    StackStateV4, StackTargetContractV4, Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, SpellCastRouteV4, StackItem, StackItemKind,
+    StackSourceContractV4, StackStateV4, StackTargetContractV4, Target, Zone,
 };
 use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
@@ -340,6 +340,49 @@ fn target_matches(
         _ => false,
     }
 }
+
+/// Only the paid resolution below can lend its row during the counter.
+pub(crate) struct ResolvingDenial<'a>(&'a StackItem);
+
+impl<'a> ResolvingDenial<'a> {
+    /// The engine has authenticated the counter target's source. Require both
+    /// physical spells to still name each other's exact stack incarnation.
+    pub(crate) fn reciprocal_row(
+        self,
+        state: &GameState,
+        item: &StackItem,
+    ) -> Option<&'a StackItem> {
+        let denial = self.0;
+        let from_hand = |row: &StackItem| {
+            row.kind == StackItemKind::Spell
+                && !row.is_copy
+                && row
+                    .v4
+                    .source_contract
+                    .and_then(|source| source.spell_cast_origin)
+                    .is_some_and(|origin| origin.route == SpellCastRouteV4::Hand)
+        };
+        let targets = |row: &StackItem, other: &StackItem| {
+            row.targets == [Target::Object(other.source)]
+                && row.v4.target_contracts
+                    == [StackTargetContractV4::of_object(state, other.source)]
+        };
+        // A detached caller can present a previously paid row outside the
+        // resolution. The transient mark alone never establishes membership.
+        (state.engine.event_history.step_budget_v1().resolving_source == Some(denial.source)
+            && denial.v4.cast_method == Some(CastMethodV4::Normal)
+            && from_hand(denial)
+            && from_hand(item)
+            && CARD_DEFS
+                .get(usize::from(item.v4.source_contract?.card_def))?
+                .object_name
+                == "Misdirection"
+            && targets(denial, item)
+            && targets(item, denial))
+        .then_some(denial)
+    }
+}
+
 pub(crate) fn resolve(
     state: &mut GameState,
     pending: &EffectContinuation,
@@ -407,8 +450,12 @@ pub(crate) fn resolve(
             turn,
         },
     );
-    crate::engine::counter_stack_item_by_id(state, target_item)?
-        .ok_or("Denial target disappeared before counter")?;
+    crate::engine::counter_paid_denial_target(
+        state,
+        target_item,
+        ResolvingDenial(&pending.resolving_item),
+    )?
+    .ok_or("Denial target disappeared before counter")?;
     note(
         state,
         JournalV1::Scheduled {
