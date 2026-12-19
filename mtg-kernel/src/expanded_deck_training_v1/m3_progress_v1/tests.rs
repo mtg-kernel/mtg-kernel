@@ -1,9 +1,11 @@
 //! Synthetic attempts only. No session, model, worker pool or clock waits.
 
 use super::*;
+use crate::card_def::card_id_by_name;
 use crate::expanded_deck_training_v1::{
-    derived_retry_seed_v1, encoder_refusal_voids_v1::EncoderRefusalV1, tests::deck_format_tests,
-    CollectionEpisodeOptionsV1, ExpandedDeckListV1,
+    derived_retry_seed_v1, encoder_refusal_voids_v1::EncoderRefusalV1, submitted_action_v1,
+    tests::deck_format_tests, CollectionEpisodeOptionsV1, ExpandedDeckListV1,
+    NON_NATURAL_RETRY_LIMIT,
 };
 use crate::rl::{TerminalClassificationV1, TerminalOutcomeV1, TerminalSafeCodeV2};
 use crate::rl_session::{RlSessionTerminalV1, RL_SESSION_SCHEMA_VERSION};
@@ -80,9 +82,9 @@ fn a_late_increment_or_terminal_cannot_hide_a_full_gap() {
     let mut timely = handle.sample(t);
     let mut late = timely;
     let mut resumed = timely;
-    timely.finish(End::Natural, deadline - Duration::from_nanos(1));
+    timely.finish(End::Natural, None, deadline - Duration::from_nanos(1));
     assert!(!timely.at(deadline + Duration::from_secs(600)).expired);
-    late.finish(End::Natural, deadline);
+    late.finish(End::Natural, None, deadline);
     assert!(late.expired);
     resumed.advance(1, deadline);
     assert!(resumed.expired);
@@ -122,6 +124,109 @@ fn halt() -> CollectEpisodeErrorV1 {
         policy_step_count: 2,
         physical_decision_count: 1,
     }))
+}
+
+fn start_attempt(observer: &Observer, slot: usize, e: &ExpandedEpisodeV1, n: u32) -> ActiveAttempt {
+    let seed = if n == 1 {
+        e.seed
+    } else {
+        derived_retry_seed_v1(&e.id, e.seed, n - 1)
+    };
+    begin(Some(observer), slot, e, n, seed).unwrap()
+}
+
+#[test]
+fn ordinary_halts_keep_each_submission_even_after_success_on_the_same_slot() {
+    let e = episode("retried");
+    for second in [Some("Forest"), Some("Island"), None] {
+        let (observer, starts) = channel(37);
+        let cases = [
+            (1, Some("Forest"), 0, End::NonNatural),
+            (2, second, 1, End::NonNatural),
+            (3, Some("Island"), 0, End::Natural),
+        ];
+        for (n, name, actor, end) in cases {
+            let mut active = start_attempt(&observer, 7, &e, n);
+            active.submitted((card_id_by_name("Forest"), 1 - actor));
+            let typed = submitted_action_v1(false, Some(&mut active), actor, || {
+                name.and_then(card_id_by_name)
+            });
+            assert_eq!(typed, None);
+            active.after_step(0, 1);
+            let outcome = if end == End::Natural {
+                Ok(())
+            } else {
+                Err(halt())
+            };
+            finish(Some(active), &outcome);
+        }
+
+        // Read only after success. Even identical sources on one game must
+        // survive as separate attempts for downstream attribution.
+        for (n, name, actor, end) in cases {
+            let handle = starts.try_recv().unwrap();
+            assert_eq!((handle.game.slot, handle.attempt), (7, n));
+            assert_eq!(handle.game.episode_id, e.id);
+            let sample = handle.sample(Instant::now());
+            assert_eq!(sample.end, Some(end));
+            assert_eq!(sample.last_submission(), Some((name.map(str::to_owned), actor)));
+        }
+        assert!(starts.try_recv().is_err());
+    }
+}
+
+#[test]
+fn exhaustion_keeps_sourceless_and_unsubmitted_retries_distinct_from_a_sibling() {
+    let (observer, starts) = channel(37);
+    let e = episode("exhausted");
+    let mut sibling = start_attempt(&observer, 6, &episode("sibling"), 1);
+    let other = starts.try_recv().unwrap();
+    let island = card_id_by_name("Island").unwrap();
+    sibling.submitted((Some(island), 0));
+
+    let mut first = start_attempt(&observer, 7, &e, 1);
+    let halted = starts.try_recv().unwrap();
+    let before = halted.sample(halted.started_at);
+    let forest = card_id_by_name("Forest").unwrap();
+    assert_eq!(
+        submitted_action_v1(true, Some(&mut first), 0, || Some(forest)),
+        Some((Some(forest), 0))
+    );
+    assert_eq!(
+        submitted_action_v1(true, Some(&mut first), 1, || None),
+        Some((None, 1))
+    );
+    assert_eq!(halted.sample(halted.started_at), before);
+    first.after_step(0, 1);
+    finish(Some(first), &Err::<(), _>(halt()));
+    let retry = start_attempt(&observer, 7, &e, 2);
+    let refused = starts.try_recv().unwrap();
+    finish(Some(retry), &Err::<(), _>(refusal()));
+    let mut last = start_attempt(&observer, 7, &e, 3);
+    let exhausted = starts.try_recv().unwrap();
+    last.submitted((Some(forest), 1));
+    last.after_step(0, 1);
+    finish(Some(last), &Err::<(), _>(halt()));
+
+    let now = Instant::now();
+    assert_eq!(exhausted.attempt, NON_NATURAL_RETRY_LIMIT);
+    assert_eq!(halted.sample(now).end, Some(End::NonNatural));
+    assert_eq!(halted.sample(now).last_submission(), Some((None, 1)));
+    assert_eq!(refused.sample(now).end, Some(End::EncoderRefusal));
+    assert_eq!(refused.sample(now).last_submission(), None);
+    assert_eq!(exhausted.sample(now).end, Some(End::NonNatural));
+    assert_eq!(
+        exhausted.sample(now).last_submission(),
+        Some((Some("Forest".to_owned()), 1))
+    );
+    assert_eq!(other.sample(now).end, None);
+    assert_eq!(other.sample(now).last_submission(), None);
+    finish(Some(sibling), &Ok(()));
+    assert_eq!(
+        other.sample(Instant::now()).last_submission(),
+        Some((Some("Island".to_owned()), 0))
+    );
+    assert!(starts.try_recv().is_err());
 }
 
 #[test]
@@ -176,7 +281,9 @@ fn typed_retry_chain_keeps_the_saved_game_and_each_actual_seed() {
     assert_eq!((again.attempt, again.attempt_seed), (1, e.seed));
     assert!(!Arc::ptr_eq(&refused, &again));
     refused.state().advance(99, again.started_at);
-    refused.state().finish(End::Error, again.started_at);
+    refused
+        .state()
+        .finish(End::Error, Some((None, 1)), again.started_at);
     assert_eq!(refused.sample(again.started_at), old);
     assert_eq!(again.sample(again.started_at).end, None);
     assert_eq!(again.sample(again.started_at).physical_decisions, 0);
@@ -190,28 +297,34 @@ fn errors_and_both_panic_paths_close_only_their_attempt_on_worker_reuse() {
         begin(Some(&observer), slot, &e, 1, e.seed).unwrap()
     };
     let error = Err::<(), _>(CollectEpisodeErrorV1::Other("original".into()));
-    finish(Some(start(4, "failed")), &error);
+    let mut failed = start(4, "failed");
+    failed.submitted((None, 0)); // step returned an error before progress
+    finish(Some(failed), &error);
     assert!(matches!(error, Err(CollectEpisodeErrorV1::Other(text)) if text == "original"));
     drop(start(1, "early"));
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let active = start(8, "unwind");
+        let mut active = start(8, "unwind");
         active.after_step(0, 1);
+        active.submitted((None, 1));
         panic!("original panic");
     }));
     let payload = unwind.unwrap_err();
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"original panic"));
-    caught_panic(Some(start(3, "caught")));
+    let mut caught = start(3, "caught");
+    caught.submitted((None, 0));
+    caught_panic(Some(caught));
     let current = start(2, "current");
-    for (slot, end, count) in [
-        (4, End::Error, 0),
-        (1, End::Error, 0),
-        (8, End::Panicked, 1),
-        (3, End::Panicked, 0),
+    for (slot, end, count, submission) in [
+        (4, End::Error, 0, Some((None, 0))),
+        (1, End::Error, 0, None),
+        (8, End::Panicked, 1, Some((None, 1))),
+        (3, End::Panicked, 0, Some((None, 0))),
     ] {
         let previous = starts.try_recv().unwrap();
         let sample = previous.sample(Instant::now());
         assert_eq!(previous.game.slot, slot);
         assert_eq!((sample.end, sample.physical_decisions), (Some(end), count));
+        assert_eq!(sample.last_submission(), submission);
     }
     let handle = starts.try_recv().unwrap();
     assert_eq!(handle.game.episode_id, "current");
@@ -220,6 +333,7 @@ fn errors_and_both_panic_paths_close_only_their_attempt_on_worker_reuse() {
     finish(Some(current), &Ok(()));
     let done = handle.sample(Instant::now());
     assert_eq!(done.end, Some(End::Natural));
+    assert_eq!(done.last_submission(), None);
     assert_eq!(done.physical_decisions, 1);
     let later = done.last_progress + Duration::from_secs(600);
     assert_eq!(handle.sample(later), done);
@@ -234,8 +348,17 @@ fn absent_and_disconnected_readers_leave_collection_inputs_and_errors_alone() {
     let (observer, starts) = channel(37);
     drop(starts);
     for reader in [None, Some(&observer)] {
-        let active = begin(reader, 0, &e, 1, e.seed);
+        let mut active = begin(reader, 0, &e, 1, e.seed);
         assert!(active.is_none());
+        let ordinary = submitted_action_v1(false, active.as_mut(), 0, || {
+            panic!("unobserved ordinary collection must skip the source lookup")
+        });
+        assert_eq!(ordinary, None);
+        let source = card_id_by_name("Forest");
+        assert_eq!(
+            submitted_action_v1(true, active.as_mut(), 1, || source),
+            Some((source, 1))
+        );
         let error = Err::<(), _>(refusal());
         finish(active, &error);
         assert!(matches!(error, Err(CollectEpisodeErrorV1::EncoderRefusal(_))));

@@ -4152,7 +4152,7 @@ struct CollectionEpisodeOptionsV1<'a> {
     /// D9 and T13 count successful policy steps, including substeps.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
     /// M3 observes completed physical decisions on both seats.
-    physical_progress: Option<&'a m3_progress_v1::ActiveAttempt>,
+    physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4192,7 +4192,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
-        physical_progress,
+        mut physical_progress,
         mut play,
     } = options;
     let configs = episode.configurations()?;
@@ -4258,7 +4258,9 @@ fn collect_episode_hooked_with_options_v1(
     let config_hashes = configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1()));
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
-    let physical_progress = physical_progress.map(|p| (p, session.physical_decision_count()));
+    let initial_physical = physical_progress
+        .as_ref()
+        .map_or(0, |_| session.physical_decision_count());
     let seeds = match play.as_deref_mut() {
         Some(play) => play.started_v1(&session),
         None => paired_policy_seeds_v1(episode.seed),
@@ -4273,8 +4275,7 @@ fn collect_episode_hooked_with_options_v1(
     let mut search_played = Vec::new();
     #[cfg(feature = "fixture-flat-v4-json")]
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
-    // T15 attribution, kept only with typed refusals: the last submitted
-    // action's source card and seat.
+    // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
     loop {
         match session.current_response() {
@@ -4412,12 +4413,12 @@ fn collect_episode_hooked_with_options_v1(
                         .or_else(|| decision_sampler_identity_v1(scores.logits.len()))
                         .map(str::to_owned),
                 };
-                if typed_refusals {
-                    last_action = Some((
-                        session.current_action_source_card_v1(selected),
-                        seat(d.acting_player),
-                    ));
-                }
+                last_action = submitted_action_v1(
+                    typed_refusals,
+                    physical_progress.as_deref_mut(),
+                    record.actor,
+                    || session.current_action_source_card_v1(selected),
+                );
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
@@ -4425,13 +4426,31 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if let Some((attempt, initial)) = physical_progress {
-                    attempt.after_step(initial, session.physical_decision_count());
+                if let Some(attempt) = physical_progress.as_deref() {
+                    attempt.after_step(initial_physical, session.physical_decision_count());
                 }
                 decisions.push(record);
             }
         }
     }
+}
+
+/// Read the selected source once, while the pre-step menu is still current.
+/// M3 also needs submissions on the ordinary non-natural retry path.
+fn submitted_action_v1(
+    typed_refusals: bool,
+    observed: Option<&mut m3_progress_v1::ActiveAttempt>,
+    actor: u8,
+    source: impl FnOnce() -> Option<u16>,
+) -> Option<(Option<u16>, u8)> {
+    if !typed_refusals && observed.is_none() {
+        return None;
+    }
+    let action = (source(), actor);
+    if let Some(attempt) = observed {
+        attempt.submitted(action);
+    }
+    typed_refusals.then_some(action)
 }
 
 /// The attribution of a typed V4 encoder refusal at decision `d`, computed
@@ -4773,7 +4792,8 @@ fn collect_episode_tolerant_with_options_v1(
     // and counted, its rows are never taught.
     let mut ex1_attempts = Vec::new();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
-        let active = m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let mut hook = ex1
             .map(|options| {
                 ex1_collect_v1::Ex1EpisodeHookV1::new(options, policy, &attempt_episode, slot)
@@ -4789,7 +4809,7 @@ fn collect_episode_tolerant_with_options_v1(
             hook.as_mut(),
             CollectionEpisodeOptionsV1 {
                 omit_opponent_tensors,
-                physical_progress: active.as_ref(),
+                physical_progress: active.as_mut(),
                 ..Default::default()
             },
         );
@@ -4888,7 +4908,8 @@ fn collect_slot_voiding_v1(
     };
     let mut attempt_episode = episode.clone();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
-        let active = m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -4900,7 +4921,7 @@ fn collect_slot_voiding_v1(
                 CollectionEpisodeOptionsV1 {
                     omit_opponent_tensors,
                     typed_refusals: true,
-                    physical_progress: active.as_ref(),
+                    physical_progress: active.as_mut(),
                     ..Default::default()
                 },
             )

@@ -3,7 +3,7 @@
 //! Each start gives the reader a distinct handle, retained through the end
 //! even if the worker immediately starts another attempt.
 
-use super::{CollectEpisodeErrorV1, ExpandedEpisodeV1};
+use super::{encoder_refusal_voids_v1::card_name_v1, CollectEpisodeErrorV1, ExpandedEpisodeV1};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,10 +54,19 @@ pub(super) struct Sample {
     pub(super) physical_decisions: u64,
     pub(super) last_progress: Instant,
     pub(super) end: Option<End>,
+    last_action: Option<(Option<u16>, u8)>,
     pub(super) expired: bool,
 }
 
 impl Sample {
+    /// Once the attempt ends, None means no submission. A sourceless
+    /// submission still identifies the physical acting seat.
+    #[cfg_attr(not(test), allow(dead_code, reason = "no supervisor wired yet"))]
+    pub(super) fn last_submission(&self) -> Option<(Option<String>, u8)> {
+        self.last_action
+            .map(|(source, seat)| (source.and_then(card_name_v1), seat))
+    }
+
     // Check the previous gap before accepting progress or an end. A late
     // report cannot erase a full interval between two reader samples.
     fn at(mut self, now: Instant) -> Self {
@@ -77,10 +86,11 @@ impl Sample {
         }
     }
 
-    fn finish(&mut self, end: End, now: Instant) {
+    fn finish(&mut self, end: End, last_action: Option<(Option<u16>, u8)>, now: Instant) {
         if self.end.is_none() {
             *self = self.at(now);
             self.end = Some(end);
+            self.last_action = last_action;
         }
     }
 }
@@ -103,6 +113,7 @@ impl Attempt {
 pub(super) struct ActiveAttempt {
     handle: Arc<Attempt>,
     end: End,
+    last_action: Option<(Option<u16>, u8)>,
 }
 
 pub(super) fn begin(
@@ -130,6 +141,7 @@ pub(super) fn begin(
             physical_decisions: 0,
             last_progress: started_at,
             end: None,
+            last_action: None,
             expired: false,
         }),
     });
@@ -137,10 +149,17 @@ pub(super) fn begin(
     Some(ActiveAttempt {
         handle,
         end: End::Error, // early return, including failed hook setup
+        last_action: None,
     })
 }
 
 impl ActiveAttempt {
+    // Keep this local until the outer collector has classified the attempt.
+    // Even a failed step has a submission, but it cannot renew progress.
+    pub(super) fn submitted(&mut self, action: (Option<u16>, u8)) {
+        self.last_action = Some(action);
+    }
+
     pub(super) fn after_step(&self, initial: u64, physical: u64) {
         self.handle
             .state()
@@ -155,7 +174,9 @@ impl Drop for ActiveAttempt {
         } else {
             self.end
         };
-        self.handle.state().finish(end, Instant::now());
+        self.handle
+            .state()
+            .finish(end, self.last_action, Instant::now());
     }
 }
 
