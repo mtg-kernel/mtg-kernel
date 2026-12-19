@@ -1,0 +1,127 @@
+# Never merge. One admitted draft opening only.
+name: Scratch portable trainer pair (draft only)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['.github/workflows/portable-trainer-pair.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-portable-trainer-pair
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'opened' &&
+      github.event.pull_request.draft == true && github.run_attempt == 1 &&
+      github.repository_id == '1303347549' && github.repository == 'mtg-kernel/mtg-kernel' &&
+      github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+      github.event.pull_request.head.ref == 'scratch/portable-trainer-pair' &&
+      github.actor == github.triggering_actor &&
+      github.actor_id == format('{0}', github.event.pull_request.user.id) &&
+      github.actor_id == vars.PORTABLE_PAIR_MAINTAINER_ID &&
+      github.event.pull_request.head.sha == vars.PORTABLE_PAIR_REVIEWED_HEAD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Admit once, build serially, retire owned resources and verify both arms
+        id: pair
+        env:
+          CONTROL_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec sudo -n /usr/bin/python3 -I -B - "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$CONTROL_SHA" >>"$GITHUB_OUTPUT" <<'PY'
+          import time
+          started = time.monotonic()
+          import hashlib, json, os, re, shutil, sys, urllib.request
+          from pathlib import Path
+
+          phase = 'admission'
+          def diagnostic(reason):
+              error = dict(arm='host', operation=phase, reason=reason)
+              print(json.dumps(dict(schema='portable-trainer-failure/v1', errors=[error])), file=sys.stderr)
+
+          def refuse(reason):
+              diagnostic(reason)
+              raise SystemExit(1)
+
+          # Never expose an exception, request, environment or subprocess log.
+          sys.excepthook = lambda *_: diagnostic('operation_failed')
+          temp, run_id, head = sys.argv[1:]
+          if not re.fullmatch('[1-9][0-9]*', run_id) or not re.fullmatch('[0-9a-f]{40}', head):
+              refuse('run_identity')
+          os.umask(0o022)
+          os.environ.clear()
+          os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+          paths = {p.resolve(strict=True) for p in (Path('/mnt'), Path(temp)) if p.is_dir()}
+          paths = sorted(p for p in paths if re.fullmatch(r'/[A-Za-z0-9_./-]+', str(p)) and os.access(p, os.W_OK))
+          samples = []
+
+          def sample():
+              volumes = [dict(path=str(p), device=p.stat().st_dev, free=shutil.disk_usage(p).free) for p in paths]
+              ram = next(int(line.split()[1]) * 1024 for line in Path('/proc/meminfo').read_text().splitlines()
+                         if line.startswith('MemAvailable:'))
+              samples.append(dict(volumes=volumes, ram=ram))
+              if ram < 2**30:
+                  refuse('ram_floor')
+              if time.monotonic() - started >= 6600:
+                  refuse('wall_limit')
+              return volumes
+
+          best = max(sample(), key=lambda v: v['free'])
+          if best['free'] < 163 * 2**29:
+              refuse('insufficient_capacity')
+          root = Path(best['path']) / ('pair-' + run_id)
+          if os.path.lexists(root):
+              refuse('stale_root')
+
+          # No full control checkout. Hold only bounded, Git-blob-verified source
+          # in memory until admission. Pass the original samples and start through.
+          fixed = '31fbf3756c17e6708a64f48ee07a20b54d04ebee'
+          pins = {
+              'hosted.py': 'f27a9d4bdb30418ccb9dda94c449a7c6516b6e9e',
+              'contract.py': '73f0d7c69c38a1078480411513e30f4346788198',
+              'builder.py': '0103c9517b93c78b1e775dae6cfd85763f9322e4',
+              'guard.py': 'ef7a8a7b08d3b167ee6cd0af669d36f181cbb820',
+          }
+          phase = 'control_fetch'
+          sources = {}
+          for name, oid in pins.items():
+              prefix = fixed + '/tools/pinned-release-build/' if name == 'hosted.py' else head + '/tools/portable-trainer-pair/'
+              url = 'https://raw.githubusercontent.com/mtg-kernel/mtg-kernel/' + prefix + name
+              with urllib.request.urlopen(url, timeout=5) as response:
+                  data = response.read(131073)
+                  if response.url != url or len(data) > 131072 or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != oid:
+                      refuse('control_identity')
+              sources[name] = data
+              now = next(v for v in sample() if v['path'] == best['path'])
+              if now['device'] != best['device'] or now['free'] < 121 * 2**29 or best['free'] - now['free'] > 21 * 2**30:
+                  refuse('volume_limit')
+
+          phase = 'setup'
+          root.mkdir()
+          control = root / 'control'
+          control.mkdir()
+          for name, data in sources.items():
+              with (control / name).open('xb') as stream:
+                  stream.write(data)
+          sys.path.insert(0, str(control))
+          import guard
+          phase = 'controller'
+          seal = guard.run(root, started, samples, run_id, head)
+          print('report=' + str(root / 'report'))
+          print('Pair receipt SHA-256 ' + seal, file=sys.stderr)
+          PY
+      - name: Retain only the verified pair
+        if: success() && steps.pair.outputs.report != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portable-trainer-pair-${{ github.run_id }}
+          path: ${{ steps.pair.outputs.report }}
+          if-no-files-found: error
+          retention-days: 7
