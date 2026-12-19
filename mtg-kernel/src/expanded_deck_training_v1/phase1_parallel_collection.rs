@@ -199,6 +199,7 @@ pub(super) fn collect_parallel_v1(
     encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
     carried: Option<&super::CarriedLearnerV1>,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     if collection_sampler.is_encoder_checked_uniform_v1() {
@@ -328,6 +329,7 @@ pub(super) fn collect_parallel_v1(
             record_envelope,
             trajectory_format,
             voids: &voids,
+            observer,
             output_directory: &output_directory,
             contexts,
             schedule: &schedule,
@@ -381,6 +383,7 @@ pub(super) fn collect_parallel_v1(
                 max_non_natural_episode_fraction,
                 ex1.as_ref(),
                 trajectory_format.omits_opponent_tensors(),
+                observer,
             )
             .map_err(|(collection_error, entries)| {
                 ledger
@@ -537,6 +540,7 @@ struct VoidingRunV1<'a> {
     record_envelope: RecordEnvelopeV1,
     trajectory_format: TrajectoryRecordFormatV1,
     voids: &'a EncoderRefusalVoidsCommandV1,
+    observer: Option<&'a m3_progress_v1::Observer>,
     output_directory: &'a Path,
     contexts: Vec<CollectorV1>,
     schedule: &'a [usize],
@@ -572,6 +576,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         record_envelope,
         trajectory_format,
         voids,
+        observer,
         output_directory,
         contexts,
         schedule,
@@ -637,6 +642,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     max_non_natural_episode_fraction,
                     &voids.config,
                     trajectory_format.omits_opponent_tensors(),
+                    observer,
                 ))
             }));
             let mut slot = match played {
