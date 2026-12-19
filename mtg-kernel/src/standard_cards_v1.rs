@@ -6418,6 +6418,21 @@ pub(crate) fn cauldron_granted_abilities(
     state: &GameState,
     host: ObjectId,
 ) -> Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> {
+    // Preserve the existing activation and capture paths pending #1386.
+    cauldron_granted_abilities_with(
+        state,
+        host,
+        crate::continuous_characteristics_v1::grant_survives,
+    )
+}
+
+/// Share the live donor, link, counter and face checks. A reader looking
+/// for a granted ability can exclude basic land type setters from removal.
+pub(crate) fn cauldron_granted_abilities_with(
+    state: &GameState,
+    host: ObjectId,
+    survives: impl Fn(&GameState, ObjectId, u64) -> bool,
+) -> Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> {
     let live = state.objects.get(host);
     if live.zone != Zone::Battlefield
         || live.counters.plus1_plus1 <= 0
@@ -6431,7 +6446,7 @@ pub(crate) fn cauldron_granted_abilities(
     for card in cauldron_exiled_creature_cards(state, live.controller) {
         let donor = state.objects.get(card);
         let cauldron = donor.v4.exiled_by.expect("exiled with a live Cauldron");
-        if !crate::continuous_characteristics_v1::grant_survives(
+        if !survives(
             state,
             host,
             state

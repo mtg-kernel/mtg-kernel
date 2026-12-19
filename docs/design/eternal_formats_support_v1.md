@@ -1701,8 +1701,14 @@ Known gaps:
 - Decree of Justice's cycling {X} is paid by the automatic mana planner (no choice of
   sources), and X is at most 20.
 - Tsabo's Web checks printed abilities, the copy ability retained by Thespian's Stage
-  and the Construct ability from Urza's Saga. It still misses the damage ability
-  Viridian Longbow grants to Dryad Arbor (#1356).
+  and the Construct ability from Urza's Saga. On creature lands it also counts Viridian
+  Longbow's damage ability and nonmana activated abilities granted by Agatha's Soul
+  Cauldron, even when their costs cannot be paid. Spreading Seas leaves these grants
+  intact. An opponent's later Alpine Moon naming the land removes them. Borrowed mana
+  abilities still allow untap. The activation menu can disagree about ability loss
+  (#1386). A separate Foundations test checks Fishing Pole's bait grant on an animated
+  Soulstone Sanctuary because that card pool lacks the Web. Other grants are outside
+  this check.
 - Dress Down reads printed creature type, so Opalescence's enchantment creatures keep their
   abilities under it.
 - Parallax Wave's leaves trigger does not check whether its abilities were active as it left.

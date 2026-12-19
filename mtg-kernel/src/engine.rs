@@ -36750,6 +36750,37 @@ pub(crate) fn equipped_granted_activated_ability(
     equipped_granted_activated_ability_with_equipment(state, host).map(|(_, ability)| ability)
 }
 
+/// Tsabo's Web checks the grant itself, even if its host or Equipment
+/// is tapped, its target is missing, or its mana cost cannot be paid.
+pub(crate) fn has_nonmana_equipment_or_cauldron_grant(state: &GameState, host: ObjectId) -> bool {
+    use crate::continuous_characteristics_v1::granted_ability_survives;
+
+    if !object_has_type(state, host, CardType::Creature) {
+        return false;
+    }
+    // The two Equipment grants are Longbow's damage and Fishing Pole's bait.
+    // A later ability removal can erase them, but a land-type setter cannot.
+    if attached_equipment_profiles(state, host).any(|(id, profile)| {
+        profile.granted_activated_ability.is_some()
+            && granted_ability_survives(
+                state,
+                host,
+                state.objects.get(id).v4.layer_timestamp.unwrap_or(0),
+            )
+    }) {
+        return true;
+    }
+    crate::standard_cards_v1::cauldron_granted_abilities_with(state, host, granted_ability_survives)
+        .into_iter()
+        .any(|(_, donor, local, _)| {
+            let def = &card_def::CARD_DEFS[state.objects.get(donor).card_def as usize];
+            matches!(
+                Activation::creature_ability(def, local.into()),
+                Activation::Nonmana
+            )
+        })
+}
+
 // A Stage copy can be a creature land. Keep its copy slot reserved even
 // under Spreading Seas, so the same index never becomes a Longbow shot.
 fn equipment_activation_start(state: &GameState, host: ObjectId, printed: usize) -> usize {
