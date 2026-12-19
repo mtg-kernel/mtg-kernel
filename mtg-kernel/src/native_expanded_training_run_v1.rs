@@ -671,6 +671,36 @@ impl NativeExpandedTrainingRunV1 {
         self.validate_with_projection_v1().map(|_| ())
     }
 
+    /// The CLI validates through the same admission path as execution. Its
+    /// extra Cube identity is the typed config used by the saved run plan.
+    /// It makes no claim about resolved episodes or a loaded checkpoint.
+    pub fn validate_for_receipt_v1(&self) -> Result<Option<Value>, String> {
+        let projection = self.validate_with_projection_v1()?;
+        if !self.hand_knowledge_by_name_v2 {
+            return Ok(None);
+        }
+        // Only the existing reader loads the table. The CLI reports what
+        // that reader admitted, including the expected projection length.
+        let semantics =
+            self.card_semantics
+                .as_ref()
+                .zip(projection.as_ref())
+                .map(|(config, table)| {
+                    json!({
+                        "table_sha256": config.table_sha256,
+                        "binding": table.binding_v1(),
+                        "parameters": table.pathway.weight_v1().len(),
+                    })
+                });
+        Ok(Some(json!({
+            "cube_hand_profile": self.cube_hand_profile,
+            "hand_knowledge_by_name_v2": true,
+            "run_config_sha256": identity(self)?,
+            "eternal_fixtures": cfg!(feature = "eternal-fixtures"),
+            "card_semantics": semantics,
+        })))
+    }
+
     fn validate_with_projection_v1(&self) -> Result<Option<CardSemanticsV1>, String> {
         self.check_cube_schedule_v2()?;
         let mut projection = None;
@@ -5678,6 +5708,48 @@ mod tests {
         let genesis_doc = checkpoint_document_v1(genesis.checkpoint.as_ref().unwrap());
         assert_eq!(genesis_doc["adam_step"], 0);
         assert_eq!(genesis_doc["training_math"], "portable-math-v1");
+        // The W5 predecessor check binds the imported model and active features separately.
+        let check_identity = |result: &Value, index: usize| {
+            let imported = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V4;
+            let active = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V9;
+            let complete = iteration_receipt_v1(result, index);
+            let output = &complete["output_identity"];
+            assert_eq!(output["source_import"], genesis_doc["source_import"]);
+            for key in ["source_import", "model"] {
+                assert_eq!(
+                    output[key]["feature_contract_digest"],
+                    imported.feature_contract_digest
+                );
+                assert_eq!(
+                    output[key]["feature_encoding_digest"],
+                    imported.feature_encoding_digest
+                );
+            }
+            assert_eq!(
+                output["source_import"]["features_source_sha256"],
+                imported.features_source_sha256
+            );
+            assert_eq!(
+                output["source_import"]["feature_descriptor_sha256"],
+                imported.feature_descriptor_sha256
+            );
+            assert_eq!(
+                output["feature_schema_version"],
+                active.feature_schema_version
+            );
+            assert_eq!(
+                output["feature_registry_version"],
+                active.feature_registry_version
+            );
+            assert_eq!(
+                output["features_source_sha256"],
+                active.features_source_sha256
+            );
+            assert_eq!(
+                output["feature_descriptor_sha256"],
+                active.feature_descriptor_sha256
+            );
+        };
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let semantics = declared_config_v1(repo);
         let table_path = repo.join(PROVISIONAL_TABLE_PATH_V1);
@@ -5715,6 +5787,7 @@ mod tests {
         let mut id_only = run.clone();
         id_only.output_directory = root.join("id-only");
         let off = run_native_expanded_training_v1(&id_only, Some(1)).unwrap();
+        check_identity(&off, 0);
         let off_pin = iteration_checkpoint_v1(&off, 0);
         let off_record = checkpoint_document_v1(&off_pin);
         assert_eq!(off_record["adam_step"], 1);
@@ -5767,6 +5840,7 @@ mod tests {
         let uninterrupted = run_native_expanded_training_v1(&straight, None).unwrap();
         let mut last_weight = None;
         for index in 0..2 {
+            check_identity(&result, index);
             let pin = iteration_checkpoint_v1(&result, index);
             let bytes = fs::read(&pin.path).unwrap();
             assert!(
