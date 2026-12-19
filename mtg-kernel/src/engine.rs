@@ -20401,6 +20401,12 @@ pub(crate) fn mana_ability_cost_targets_for_choice(
     if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source) {
         return Vec::new();
     }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let targets = unreplaced_mana_cost_targets(player, source, choice, state);
+        replaced_mana_v1::filter_cost_targets(state, player, source, choice, targets)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
     unreplaced_mana_cost_targets(player, source, choice, state)
 }
 
@@ -20593,12 +20599,9 @@ pub(crate) fn available_mana_ability_choices_into(
 ) -> Vec<ReplacedManaChoiceV1> {
     available_mana_ability_choices_unreplaced_into(player, source, state, out);
     #[cfg(feature = "eternal-fixtures")]
-    if !out.is_empty() {
-        if let Some(replacement) = replaced_mana_v1::replacement(state, source) {
-            let menu = replaced_mana_v1::menu(state, player, source, out, replacement);
-            *out = menu.colors;
-            return menu.into_alternatives();
-        }
+    if let Some(menu) = replaced_mana_v1::menu(state, player, source, out) {
+        *out = menu.colors;
+        return menu.into_alternatives();
     }
     Vec::new()
 }
@@ -21162,11 +21165,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         _ => None,
     };
     #[cfg(feature = "eternal-fixtures")]
-    let (choice, output, replaced_output) = if let Some(effect) =
-        replaced_mana_v1::replacement(state, source).filter(|_| cost_targets.len() != 2)
+    let (choice, output, replaced_output) = if let Some(menu) =
+        replaced_mana_v1::menu(state, player, source, &raw).filter(|_| cost_targets.len() != 2)
     {
-        let (original, replacement) = replaced_mana_v1::menu(state, player, source, &raw, effect)
-            .resolve(choice, replaced, cost_targets)?;
+        let (original, replacement) = menu.resolve(choice, replaced, cost_targets)?;
         (
             original,
             replacement.unwrap_or(original),
