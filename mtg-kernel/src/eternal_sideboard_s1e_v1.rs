@@ -412,22 +412,25 @@ pub(crate) fn base_power_toughness(state: &GameState, object: ObjectId) -> Optio
         .max_by_key(|(_, _, timestamp)| *timestamp)
 }
 
-/// Unable to Scream: "is a Toy artifact creature ... in addition to its
-/// other types" (layer 4). Whether `object` is an artifact and a creature
-/// because of it.
-pub(crate) fn adds_artifact_creature(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures") && scream_timestamp(state, object).is_some()
-}
-
-/// The Toy creature type Unable to Scream adds with those types.
-pub(crate) fn is_toy(state: &GameState, object: ObjectId) -> bool {
-    adds_artifact_creature(state, object)
+/// Scream adds its types in layer 4. A later type setter overwrites that
+/// addition, but leaves the Aura's other effects in force (CR 613.7).
+pub(crate) fn scream_type_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    let timestamp = scream_timestamp(state, host)?;
+    crate::eternal_sideboard_s1f_v1::type_settings(state, host)
+        .chain(crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(
+            state, host,
+        ))
+        .chain(crate::eternal_premodern_p3f_v1::skirge_timestamp(
+            state, host,
+        ))
+        .all(|setter| setter < timestamp)
+        .then_some(timestamp)
 }
 
 /// Unable to Scream: "As long as enchanted creature is face down, it can't
 /// be turned face up."
 pub(crate) fn cant_turn_face_up(state: &GameState, object: ObjectId) -> bool {
-    adds_artifact_creature(state, object)
+    scream_timestamp(state, object).is_some()
         && state
             .objects
             .try_get(object)
