@@ -2116,7 +2116,7 @@ fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &
 /// saved completion, the engine aside (`adopt_saved_completion_engine_v1`),
 /// and so do the archive audits (`trajectory_archive_v1`).
 fn run_completion_v1(
-    config: &NativeExpandedTrainingRunV1,
+    (config, plan): (&NativeExpandedTrainingRunV1, &Value),
     receipts: &[PinnedFileV1],
     source: &ExpandedModelSourceV1,
     actual_identity: Value,
@@ -2132,6 +2132,9 @@ fn run_completion_v1(
         "device":"cpu","gpu_ordinal":null,
         "loss_identity":config.loss_selection.loss_identity_v1(),"strength_claim":false,
         "engine":engine});
+    // The publisher, writer recovery and both archive audits must rebuild
+    // the same completion from the plan, including the Cube hand profile.
+    config.record_profile_v2(plan, &mut result, false);
     config.update_backend.record_run_execution_v1(&mut result);
     record_loss_selection_execution(config, &mut result);
     record_collection_execution(config, &mut result);
@@ -3147,7 +3150,7 @@ fn run_native_expanded_training_observed_v1(
     }
     let complete = receipts.len() == config.iterations.len();
     let mut result = run_completion_v1(
-        config,
+        (config, &manifest),
         &receipts,
         &current,
         value(&current_identity)?,
@@ -3155,7 +3158,6 @@ fn run_native_expanded_training_observed_v1(
         chain.as_deref(),
         &retained_iterations,
     );
-    config.record_profile_v2(&manifest, &mut result, false);
     let final_path = root.join("completion.json");
     if complete {
         if final_path.exists() {

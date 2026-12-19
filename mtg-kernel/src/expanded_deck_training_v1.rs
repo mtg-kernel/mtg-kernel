@@ -8837,6 +8837,9 @@ fn read_trajectory_batch_bounded_v1(
         }
         episodes.push(episode);
     }
+    // Standalone updates can combine pins from separate collections.
+    // Check the decoded header of every trajectory before preparation.
+    cube_hand_v2::check_batch(episodes.iter().map(|t| &t.episode))?;
     Ok(episodes)
 }
 

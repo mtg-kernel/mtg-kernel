@@ -305,3 +305,39 @@ fn issue1342_header_only_reads_refuse_conflicting_episode_keys() {
         assert!(read_any_collection_fields_v1(json.as_bytes(), MAX_FILE_BYTES).is_err());
     }
 }
+
+#[test]
+fn issue1342_standalone_update_rejects_mixed_json_and_binary_pins() {
+    use crate::expanded_deck_training_v1::read_trajectory_batch_v1;
+    let root = crate::test_temp_dir_v1::TempTestDir::new_v1("cube-hand-pins");
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (mut t, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
+    t.episode.deck_format = Some(crate::sideboard::DeckFormatV1::Limited40V1);
+    t.episode.cube_flat_action_contract = true;
+    let mut record = |name: &str, enabled, binary| {
+        t.episode.id = name.into();
+        t.episode.hand_knowledge_by_name_v2 = enabled;
+        let bytes = if binary {
+            encode_v1(&t, TrajectoryRecordFormatV1::BinaryV1).unwrap()
+        } else {
+            serde_json::to_vec(&t).unwrap()
+        };
+        let path = root.join(name);
+        fs::write(&path, &bytes).unwrap();
+        PinnedFileV1 {
+            path,
+            sha256: sha(&bytes),
+        }
+    };
+    let old = record("old", false, false);
+    let first = record("first", true, true);
+    let second = record("second", true, false);
+    for workers in [1, 2] {
+        let pins = [first.clone(), second.clone()];
+        assert_eq!(read_trajectory_batch_v1(&pins, workers).unwrap().len(), 2);
+        for mixed in [[old.clone(), first.clone()], [first.clone(), old.clone()]] {
+            let error = read_trajectory_batch_v1(&mixed, workers).unwrap_err();
+            assert!(error.contains("cannot mix Cube hand profiles"), "{error}");
+        }
+    }
+}

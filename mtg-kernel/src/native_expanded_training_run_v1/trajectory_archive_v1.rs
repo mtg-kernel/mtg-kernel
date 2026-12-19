@@ -1765,7 +1765,7 @@ fn committed_iterations_v1(run: &ArchivedRunV1) -> Result<CommittedRunV1, String
         // from these receipts (`run_completion_v1`), every member but the
         // engine that wrote it, which stays outside every digest.
         let mut rebuilt = run_completion_v1(
-            &run.config,
+            (&run.config, &run.manifest),
             &receipts,
             &current,
             last.receipt["output_identity"].clone(),

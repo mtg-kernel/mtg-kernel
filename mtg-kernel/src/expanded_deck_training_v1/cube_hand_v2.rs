@@ -60,13 +60,16 @@ impl ExpandedEpisodeV1 {
     }
 }
 
-pub(crate) fn check_batch(episodes: &[ExpandedEpisodeV1]) -> Result<(), String> {
-    if let Some(first) = episodes.first() {
+pub(crate) fn check_batch<'a>(
+    episodes: impl IntoIterator<Item = &'a ExpandedEpisodeV1>,
+) -> Result<(), String> {
+    let mut mode = None;
+    for episode in episodes {
+        episode.check_cube_hand_v2()?;
+        let expected = mode.get_or_insert(episode.hand_knowledge_by_name_v2);
         ensure(
-            episodes
-                .iter()
-                .all(|ep| ep.hand_knowledge_by_name_v2 == first.hand_knowledge_by_name_v2),
-            "cannot mix Cube hand profiles within one collection",
+            *expected == episode.hand_knowledge_by_name_v2,
+            "cannot mix Cube hand profiles within one batch",
         )?;
     }
     Ok(())

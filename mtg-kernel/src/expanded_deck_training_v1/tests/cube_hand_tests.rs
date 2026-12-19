@@ -310,3 +310,44 @@ fn issue1342_reset_cut_replays_the_recorded_mode_only() {
             .contains("differs from the recorded starting history"));
     }
 }
+
+#[test]
+fn issue1342_reset_rejects_the_option_without_limited_even_on_legal_sixty_card_lists() {
+    use crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2;
+    use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
+    let decks = [vec![id("Island"); 60], vec![id("Plains"); 60]];
+    for enabled in [false, true] {
+        let direct = FastActorSessionV1::reset_cube_flat_action_v1(
+            1,
+            42,
+            16384,
+            32768,
+            ["islands".into(), "plains".into()],
+            decks.clone(),
+            PlayerId::P0,
+            [HarnessV2; 2],
+            None,
+            enabled,
+        );
+        let london = FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
+            1,
+            42,
+            16384,
+            32768,
+            ["islands".into(), "plains".into()],
+            decks.clone(),
+            PlayerId::P0,
+            [Learned; 2],
+            [HarnessV2; 2],
+            None,
+            enabled,
+        );
+        for result in [direct, london] {
+            if enabled {
+                assert!(result.err().unwrap().message.contains("by-name Cube reset"));
+            } else {
+                assert!(!result.unwrap().game_state().hand_knowledge_by_name_v2);
+            }
+        }
+    }
+}

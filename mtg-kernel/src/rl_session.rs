@@ -8954,6 +8954,11 @@ impl FastActorSessionV1 {
         hand_knowledge_by_name_v2: bool,
         record: impl FnOnce(&crate::state::GameState) -> Result<T, RlSessionError>,
     ) -> Result<(Self, T), RlSessionError> {
+        check_cube_hand_reset_v2(
+            flat_action_contract_mode,
+            deck_format,
+            hand_knowledge_by_name_v2,
+        )?;
         let (deck_hashes, mut state) = build_session_deck_pair_state_from_explicit_decks(
             &mainboards,
             pair_environment_seed,
@@ -14261,6 +14266,23 @@ fn error_response(request_id: Option<String>, code: &str, message: &str) -> Kern
             message: message.to_string(),
         },
     }
+}
+
+fn check_cube_hand_reset_v2(
+    mode: FlatActionContractModeV1,
+    format: Option<crate::sideboard::DeckFormatV1>,
+    enabled: bool,
+) -> Result<(), RlSessionError> {
+    if enabled
+        && (mode != FlatActionContractModeV1::CubeV1
+            || format != Some(crate::sideboard::DeckFormatV1::Limited40V1))
+    {
+        return Err(session_error(
+            RlSessionErrorCode::UnsupportedDeck,
+            "by-name Cube reset requires the Cube action contract and limited40-v1",
+        ));
+    }
+    Ok(())
 }
 
 fn session_error(code: RlSessionErrorCode, message: &str) -> RlSessionError {

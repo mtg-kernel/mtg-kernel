@@ -299,6 +299,11 @@ impl FastActorSessionV1 {
         hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
+        check_cube_hand_reset_v2(
+            flat_action_contract_mode,
+            deck_format,
+            hand_knowledge_by_name_v2,
+        )?;
         let engine_windows = windows.contains(&EngineWindowsV1);
         let (deck_hashes, mut state, mut surface) = if engine_windows {
             if windows != [EngineWindowsV1; 2]
