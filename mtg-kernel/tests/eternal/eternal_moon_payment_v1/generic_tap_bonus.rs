@@ -1002,6 +1002,8 @@ fn polukranos_can_keep_academys_two_blue_even_at_one_life() {
                 state.players[actor.index()].life = life;
                 from_priority(state.clone(), actor, |game, start| {
                     assert!(first_ability_offered(game, hydra));
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
+                    assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
                     act(game, Action::ActivateAbility(hydra, 0));
                     assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
                     assert_eq!(game.stack.len(), 1);
@@ -1012,7 +1014,8 @@ fn polukranos_can_keep_academys_two_blue_even_at_one_life() {
                     assert_eq!(paid.mana_pool, [0; 6]);
                     assert!(paid.restricted_mana_pool.0.is_empty());
                     assert_eq!(paid.life, life);
-                    assert_eq!(paid.turn_tallies_v1.life_lost, 0);
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
+                    assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
                     assert!(!game
                         .engine
                         .event_history
@@ -1069,6 +1072,8 @@ fn polukranos_can_reserve_the_last_white_for_generic() {
                     .iter()
                     .filter(|&&ability| ability == (hydra, 0))
                     .count();
+                assert!(!game.player_lost_life_this_turn_v1(actor));
+                assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
                 let action = Action::ActivateAbility(hydra, 0);
                 let Some(after) = expected_life else {
                     assert_eq!(offers, 0);
@@ -1105,11 +1110,12 @@ fn polukranos_can_reserve_the_last_white_for_generic() {
                             amount: 2
                         }]
                     );
-                    assert_eq!(paid.turn_tallies_v1.life_lost, 2);
+                    assert!(game.player_lost_life_this_turn_v1(actor));
                 } else {
                     assert!(losses.is_empty());
-                    assert_eq!(paid.turn_tallies_v1.life_lost, 0);
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
                 }
+                assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
                 assert_eq!(game.objects.get(hydra).v4.face_index, 0);
                 if after == 0 {
                     assert_eq!(
