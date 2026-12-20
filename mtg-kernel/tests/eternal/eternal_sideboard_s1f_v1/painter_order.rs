@@ -817,26 +817,33 @@ fn oko_on_lattice_preserves_types_and_colors_but_removes_its_spending_permission
 }
 
 #[test]
-fn spreading_seas_stops_an_imprisoned_painter_in_layer_four() {
+fn witness_protection_on_painter_preserves_blue_on_bolt_and_the_enchanted_land() {
     for player in [P0, P1] {
         let mut state = main_phase(player);
         let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+        let land = put(&mut state, player.opponent(), "Forest", Zone::Battlefield);
         let source = painter(&mut state, U);
-        let moon = put(&mut state, player, "Imprisoned in the Moon", Zone::Hand);
-        pool(&mut state, player, &[U], 2);
-        cast(&mut state, moon, &[Target::Object(source)]);
-        settled(&mut state);
-        assert!(has_type(&state, source, CardType::Land));
+        let protection = witness(&mut state, source);
+        assert_colors(&state, source, &[G, W]);
         assert_eq!(color(&state, bolt), mana_colors_mask(&[R, U]));
         let seas = put(&mut state, player, "Spreading Seas", Zone::Hand);
         pool(&mut state, player, &[U], 1);
-        cast(&mut state, seas, &[Target::Object(source)]);
+        cast(&mut state, seas, &[Target::Object(land)]);
         settled(&mut state);
         replay(&mut state, |game| {
-            assert!(engine::has_effective_subtype(game, source, Subtype::Island));
-            assert_eq!(color(game, bolt), mana_color_mask(R));
-            disenchant(game, seas);
+            assert!(engine::has_effective_subtype(game, land, Subtype::Island));
+            assert!(!engine::has_effective_subtype(game, land, Subtype::Forest));
+            assert_eq!(color(game, land), mana_color_mask(U));
             assert_eq!(color(game, bolt), mana_colors_mask(&[R, U]));
+            disenchant(game, seas);
+            assert!(engine::has_effective_subtype(game, land, Subtype::Forest));
+            assert_eq!(color(game, land), mana_color_mask(U));
+            disenchant(game, protection);
+            assert_eq!(color(game, source), mana_color_mask(U));
+            assert_eq!(color(game, bolt), mana_colors_mask(&[R, U]));
+            disenchant(game, source);
+            assert_eq!(color(game, land), 0);
+            assert_eq!(color(game, bolt), mana_color_mask(R));
         });
     }
 }
