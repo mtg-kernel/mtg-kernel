@@ -15,6 +15,9 @@ use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use serde_json::Value;
 
+#[path = "eternal_cube_c2b_v1/swift_animation.rs"]
+mod swift_animation;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 

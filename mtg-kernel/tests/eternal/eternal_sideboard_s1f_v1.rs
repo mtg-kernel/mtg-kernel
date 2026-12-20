@@ -13,6 +13,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{FaceDownV1, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+#[path = "eternal_sideboard_s1f_v1/painter_order.rs"]
+mod painter_order;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
