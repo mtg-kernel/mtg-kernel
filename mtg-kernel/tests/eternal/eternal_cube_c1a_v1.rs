@@ -705,6 +705,14 @@ fn oust_does_nothing_when_its_target_left_before_it_resolved() {
 
 // ---- Path to Exile ------------------------------------------------------------------
 
+#[path = "eternal_cube_c1a_v1/metamorph_search.rs"]
+pub(super) mod metamorph_search;
+
+#[test]
+fn path_to_exile_offers_the_stolen_metamorphs_last_controller_a_search() {
+    metamorph_search::check("Path to Exile", Zone::Exile);
+}
+
 /// Settles a Path to Exile (or Winds of Abandon), answering its
 /// controller's choice to search and the search with `land` when `Some`,
 /// and declining (or finding nothing, for Winds) otherwise. Returns who was
@@ -1531,6 +1539,11 @@ fn damn_does_nothing_when_its_target_left_before_it_resolved() {
 }
 
 // ---- Winds of Abandon ----------------------------------------------------------------
+
+#[test]
+fn normal_winds_of_abandon_makes_the_stolen_metamorphs_last_controller_search() {
+    metamorph_search::check("Winds of Abandon", Zone::Exile);
+}
 
 #[test]
 fn winds_of_abandon_exiles_a_creature_you_dont_control_and_its_controller_searches() {
