@@ -585,3 +585,73 @@ fn hydroblast_rechecks_the_chosen_adventure_or_creature_after_lattice_leaves() {
         }
     }
 }
+
+fn hydroblast_chandra_copy(player: PlayerId, name: &str, pip: ManaColor, generic: u8) -> GameState {
+    use mtg_kernel::state::CastMethodV4;
+
+    let mut state = main_phase(player);
+    let chandra = put(&mut state, player, "Chandra, Hope's Beacon", Zone::Hand);
+    pool(&mut state, player, &[R, R], 4);
+    cast(&mut state, chandra, &[]);
+    settled(&mut state);
+
+    // Only the Adventure is payable. Counter it while Chandra's trigger waits.
+    let original = put(&mut state, player, name, Zone::Hand);
+    let negate = put(&mut state, player.opponent(), "Negate", Zone::Hand);
+    let blast = put(&mut state, player.opponent(), "Hydroblast", Zone::Hand);
+    pool(&mut state, player, &[pip], generic);
+    pool(&mut state, player.opponent(), &[U, U, U], 0);
+    cast(&mut state, original, &[]);
+    act(&mut state, Action::Pass);
+    assert_eq!(state.stack.len(), 2);
+    assert_eq!(state.stack[0].source, original);
+    assert_eq!(state.stack[0].v4.cast_method, Some(CastMethodV4::Omen));
+    assert_eq!(state.stack[1].source, chandra);
+    cast(&mut state, negate, &[Target::Object(original)]);
+    pass_until(&mut state, |s| s.stack.iter().any(|item| item.is_copy));
+    assert_eq!(state.stack.len(), 1);
+    let copy = state.stack[0].source;
+    replay(&mut state, |game| {
+        assert_eq!(zone(game, original), Zone::Graveyard);
+        assert_ne!(copy, original);
+        assert_eq!(game.stack[0].source, copy);
+        assert!(game.stack[0].is_copy);
+        assert_eq!(game.stack[0].v4.cast_method, Some(CastMethodV4::Omen));
+        let source = game.objects.get(copy);
+        assert_eq!(source.spell_copy_origin.unwrap().parent, original);
+        assert!(source.v4.spell_cast_origin.is_none());
+        assert_eq!(color(game, copy), mana_color_mask(pip));
+        let red = engine::legal_targets_for(TargetSpec::RedSpellOnStack, &[], game);
+        assert_eq!(red.contains(&Target::Object(copy)), pip == R);
+        act(game, Action::Pass);
+    });
+    assert_eq!(state.priority_player, player.opponent());
+    cast_mode_target(&mut state, blast, 0, copy);
+    replay(&mut state, |game| {
+        pass_until(game, |s| zone(s, blast) == Zone::Graveyard);
+    });
+    state
+}
+
+#[test]
+fn hydroblast_counters_chandras_red_seek_the_beast_after_negate() {
+    for player in [P0, P1] {
+        let state = hydroblast_chandra_copy(player, "Questing Druid", R, 1);
+        assert!(state.stack.is_empty());
+        assert!(state.exile.is_empty());
+        assert!(state.engine.exile_play_permissions.is_empty());
+    }
+}
+
+#[test]
+fn hydroblast_leaves_chandras_white_train_troops_to_resolve_after_negate() {
+    for player in [P0, P1] {
+        let mut state = hydroblast_chandra_copy(player, "Imodane's Recruiter", W, 4);
+        assert_eq!(state.stack.len(), 1);
+        assert!(state.stack[0].is_copy);
+        replay(&mut state, |game| {
+            settled(game);
+            assert_eq!(named(game, player, "Knight Vigilance Token").len(), 2);
+        });
+    }
+}

@@ -19,10 +19,10 @@ use serde_json::{json, Value};
 /// state, even when every feature digest stays the same.
 ///
 /// 73 orders Painter's Servant, Mycosynth Lattice, color-setting Auras,
-/// Surge Engine and land animations by timestamp. Spell targets use the
-/// colors of the spell as cast, including when Lattice leaves. Crew no longer
-/// restores an animated land's earlier creature subtype through Swift
-/// Reconfiguration (#1408, #1409).
+/// Surge Engine and land animations by timestamp. Spells and their copies
+/// use the chosen spell form for color, including when Lattice leaves.
+/// Crew no longer restores an animated land's earlier creature subtype
+/// through Swift Reconfiguration (#1408, #1409).
 ///
 /// 72 lets a player pay life for a Phyrexian symbol when a spell or
 /// activated ability needs the available mana for its generic cost (#1416).

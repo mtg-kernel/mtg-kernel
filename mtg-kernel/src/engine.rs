@@ -35263,14 +35263,24 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     {
         return mask;
     }
-    if let Some(object) = state.objects.try_get(id) {
-        if object.zone == Zone::Stack
-            && object
-                .v4
-                .spell_cast_origin
-                .and_then(|origin| origin.finalized_method)
-                == Some(CastMethodV4::Omen)
-        {
+    if let Some(object) = state.objects.try_get(id).filter(|o| o.zone == Zone::Stack) {
+        let is_omen = match object.v4.spell_cast_origin {
+            Some(origin) => origin.finalized_method == Some(CastMethodV4::Omen),
+            #[cfg(feature = "eternal-fixtures")]
+            None if object.spell_copy_origin.is_some() => {
+                // A ceased copy keeps Zone::Stack. Only its own live spell carries the form.
+                let source = StackSourceContractV4::capture(state, id, CastMethodV4::Omen);
+                state.stack.iter().any(|item| {
+                    item.kind == StackItemKind::Spell
+                        && item.source == id
+                        && item.is_copy
+                        && item.v4.cast_method == Some(CastMethodV4::Omen)
+                        && item.v4.source_contract == Some(source)
+                })
+            }
+            None => false,
+        };
+        if is_omen {
             let definition = &card_def::CARD_DEFS[object.card_def as usize];
             let cost = supported_adventure(definition)
                 .map(|adventure| adventure.cost)
