@@ -390,6 +390,29 @@ pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
 ) -> Option<(crate::card_def::AnimationDef, u64)> {
+    let candidates = animation_candidates(state, id)?;
+    if creature_override(state, id).is_some() {
+        return None;
+    }
+    candidates.max_by_key(|(_, timestamp)| *timestamp)
+}
+
+/// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.
+/// Compare the latest actual setting with creature Auras in layer 5, since
+/// an activation already on the stack can resolve after an Aura attaches.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn animation_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
+    animation_candidates(state, id)?
+        .filter_map(|(animation, timestamp)| {
+            animation_color_mask(state, id, animation, timestamp).map(|mask| (mask, timestamp))
+        })
+        .max_by_key(|(_, timestamp)| *timestamp)
+}
+
+fn animation_candidates(
+    state: &GameState,
+    id: ObjectId,
+) -> Option<impl Iterator<Item = (crate::card_def::AnimationDef, u64)> + '_> {
     if !cfg!(any(
         feature = "standard-magezero-fixtures",
         feature = "limited-fdn-fixtures"
@@ -401,7 +424,7 @@ pub(crate) fn animation(
         return None;
     }
     let definition = CARD_DEFS.get(object.card_def as usize)?;
-    if !definition.is_executable() || creature_override(state, id).is_some() {
+    if !definition.is_executable() {
         return None;
     }
     let own = object
@@ -412,7 +435,7 @@ pub(crate) fn animation(
         object: id,
         zone_change_count: object.zone_change_count,
     });
-    let attached = object.attachments.iter().filter_map(|aura| {
+    let attached = object.attachments.iter().filter_map(move |aura| {
         let source = state.objects.try_get(*aura)?;
         if source.zone != Zone::Battlefield || source.v4.attached_to != host {
             return None;
@@ -426,9 +449,7 @@ pub(crate) fn animation(
         };
         Some((animation, source.v4.layer_timestamp.unwrap_or(0)))
     });
-    own.into_iter()
-        .chain(attached)
-        .max_by_key(|(_, timestamp)| *timestamp)
+    Some(own.into_iter().chain(attached))
 }
 
 /// Effective color mask of an active `CardDef::animation` at `timestamp`,

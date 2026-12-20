@@ -103,6 +103,23 @@ fn animate(state: &mut GameState, land: ObjectId, colored: &[ManaColor]) {
     });
 }
 
+fn start_surge_blue(state: &mut GameState, surge: ObjectId) {
+    let player = state.active_player;
+    pool(state, player, &[U, U], 2);
+    assert!(!activatable(state, surge, 1));
+    activate(state, surge, 0, &[]);
+    settled(state);
+    activate(state, surge, 1, &[]);
+}
+
+fn assert_draw_available(state: &GameState, surge: ObjectId, available: bool) {
+    // Give the restored player the full {4}{U}{U} so only the blue gate matters.
+    let mut copy = restored(state);
+    let player = copy.active_player;
+    pool(&mut copy, player, &[U, U], 4);
+    assert_eq!(activatable(&mut copy, surge, 2), available);
+}
+
 #[test]
 fn tar_pit_overwrites_only_earlier_painters_until_cleanup() {
     for player in [P0, P1] {
@@ -128,6 +145,103 @@ fn tar_pit_overwrites_only_earlier_painters_until_cleanup() {
 }
 
 #[test]
+fn pending_tar_pit_and_surge_activations_set_colors_after_witness_attaches() {
+    for player in [P0, P1] {
+        for name in ["Creeping Tar Pit", "Surge Engine"] {
+            let mut state = main_phase(player);
+            let host = put(&mut state, player, name, Zone::Battlefield);
+            let aura = put(&mut state, player, "Witness Protection", Zone::Graveyard);
+            let spell = put(&mut state, player, "Replenish", Zone::Hand);
+            // Teferi's +1 lets Replenish return an Aura in response to the activation.
+            let teferi = put(&mut state, player, "Teferi, Time Raveler", Zone::Hand);
+            pool(&mut state, player, &[W, U], 1);
+            cast(&mut state, teferi, &[]);
+            settled(&mut state);
+            activate(&mut state, teferi, 0, &[]);
+            settled(&mut state);
+
+            let pit = name == "Creeping Tar Pit";
+            if pit {
+                animate(&mut state, host, &[U, B]);
+            }
+            painter(&mut state, R);
+            if pit {
+                assert_colors(&state, host, &[U, B, R]);
+                pool(&mut state, player, &[U, B], 1);
+                activate(&mut state, host, 0, &[]);
+            } else {
+                start_surge_blue(&mut state, host);
+            }
+            pool(&mut state, player, &[W], 3);
+            cast(&mut state, spell, &[]);
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { legal_targets, .. })
+                    if legal_targets.contains(&Target::Object(host))
+            ));
+            replay(&mut state, |game| {
+                act(game, Action::ChooseEffectTarget(Target::Object(host)));
+                pass_until(game, |s| zone(s, spell) == Zone::Graveyard);
+                assert_eq!(game.stack.len(), 1);
+                assert_eq!(game.stack[0].source, host);
+                assert!(game.objects.get(host).attachments.contains(&aura));
+            });
+            assert_colors(&state, host, &[G, W]);
+            replay(&mut state, settled);
+            assert!(state.objects.get(host).attachments.contains(&aura));
+            assert_colors(&state, host, if pit { &[U, B] } else { &[U] });
+        }
+    }
+}
+
+#[test]
+fn zoetic_glyph_sets_stats_and_type_without_replacing_tar_pits_colors() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let pit = put(&mut state, player, "Creeping Tar Pit", Zone::Battlefield);
+        let coating = put(&mut state, player, "Liquimetal Coating", Zone::Battlefield);
+        painter(&mut state, R);
+        activate(&mut state, coating, 0, &[Target::Object(pit)]);
+        settled(&mut state);
+        assert!(has_type(&state, pit, CardType::Artifact));
+        assert_colors(&state, pit, &[R]);
+        animate(&mut state, pit, &[U, B]);
+        assert_colors(&state, pit, &[U, B]);
+
+        let glyph = put(&mut state, player, "Zoetic Glyph", Zone::Hand);
+        let attach = |game: &mut GameState| {
+            pool(game, player, &[U], 2);
+            cast(game, glyph, &[]);
+            replay(game, |s| {
+                choose_target(s, Target::Object(pit));
+                settled(s);
+                assert!(s.objects.get(pit).attachments.contains(&glyph));
+                assert!(engine::has_effective_subtype(s, pit, Subtype::Golem));
+                assert_eq!(engine::effective_power(s, pit), 5);
+                assert_eq!(engine::effective_toughness(s, pit), 4);
+            });
+        };
+        attach(&mut state);
+        assert_colors(&state, pit, &[U, B]);
+        painter(&mut state, G);
+        assert_colors(&state, pit, &[U, B, G]);
+
+        let bounce = put(&mut state, player, "Echoing Truth", Zone::Hand);
+        pool(&mut state, player, &[U], 1);
+        cast(&mut state, bounce, &[Target::Object(glyph)]);
+        replay(&mut state, settled);
+        assert_eq!(zone(&state, glyph), Zone::Hand);
+        assert_eq!(engine::effective_power(&state, pit), 3);
+        assert_colors(&state, pit, &[U, B, G]);
+        // Reattaching Glyph after the green Painter must leave green in place.
+        attach(&mut state);
+        assert_colors(&state, pit, &[U, B, G]);
+        animate(&mut state, pit, &[U, B]);
+        assert_colors(&state, pit, &[U, B]);
+    }
+}
+
+#[test]
 fn a_colorless_setting_and_an_animation_without_colors_are_distinct() {
     for player in [P0, P1] {
         let mut state = main_phase(player);
@@ -138,9 +252,9 @@ fn a_colorless_setting_and_an_animation_without_colors_are_distinct() {
         assert_colors(&state, factory, &[R]);
         let first = lattice(&mut state);
         animate(&mut state, factory, &[]);
-        assert_eq!(color(&state, factory), 0);
         animate(&mut state, pit, &[U, B]);
         assert_colors(&state, pit, &[U, B]);
+        assert_colors(&state, factory, &[]);
         let second = lattice(&mut state);
         assert_colors(&state, pit, &[]);
         painter(&mut state, G);
@@ -196,9 +310,10 @@ fn witness_over_elk_painter_and_lattice_reveals_each_prior_setting_on_departure(
         let blue = painter(&mut state, U);
         assert_colors(&state, elves, &[G, U]);
         let artifact = lattice(&mut state);
-        assert_eq!(color(&state, elves), 0);
+        let before_witness = restored(&state);
         let aura = witness(&mut state, elves);
         assert_colors(&state, elves, &[G, W]);
+        assert_colors(&before_witness, elves, &[]);
         disenchant(&mut state, aura);
         assert_colors(&state, elves, &[]);
         disenchant(&mut state, artifact);
@@ -206,6 +321,53 @@ fn witness_over_elk_painter_and_lattice_reveals_each_prior_setting_on_departure(
         disenchant(&mut state, blue);
         assert_colors(&state, elves, &[G]);
         assert!(engine::has_effective_subtype(&state, elves, Subtype::Elk));
+    }
+}
+
+#[test]
+fn surge_blue_overwrites_painter_and_returns_after_witness_leaves() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let surge = put(&mut state, player, "Surge Engine", Zone::Battlefield);
+        painter(&mut state, R);
+        assert_colors(&state, surge, &[R]);
+        assert_draw_available(&state, surge, false);
+        start_surge_blue(&mut state, surge);
+        replay(&mut state, settled);
+        assert_colors(&state, surge, &[U]);
+        assert_draw_available(&state, surge, true);
+        let later = painter(&mut state, R);
+        assert_colors(&state, surge, &[U, R]);
+        let aura = witness(&mut state, surge);
+        assert_colors(&state, surge, &[G, W]);
+        disenchant(&mut state, aura);
+        assert_colors(&state, surge, &[U, R]);
+        disenchant(&mut state, later);
+        assert_colors(&state, surge, &[U]);
+        disenchant(&mut state, surge);
+        assert_eq!(color(&state, surge), mana_color_mask(R));
+    }
+}
+
+#[test]
+fn surge_blue_and_lattice_change_draw_availability_in_timestamp_order() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let surge = put(&mut state, player, "Surge Engine", Zone::Battlefield);
+        lattice(&mut state);
+        assert_colors(&state, surge, &[]);
+        start_surge_blue(&mut state, surge);
+        replay(&mut state, settled);
+        assert_colors(&state, surge, &[U]);
+        assert_draw_available(&state, surge, true);
+        painter(&mut state, R);
+        assert_colors(&state, surge, &[U, R]);
+        let later = lattice(&mut state);
+        assert_colors(&state, surge, &[]);
+        assert_draw_available(&state, surge, false);
+        disenchant(&mut state, later);
+        assert_colors(&state, surge, &[U, R]);
+        assert_draw_available(&state, surge, true);
     }
 }
 
@@ -253,5 +415,121 @@ fn blasts_recheck_tar_pits_color_after_it_animates_in_response() {
             assert_eq!(zone(&state, land), Zone::Graveyard);
             assert_eq!(color(&state, land), mana_color_mask(R));
         }
+    }
+}
+
+fn cast_mode_target(state: &mut GameState, spell: ObjectId, mode: u8, target: ObjectId) {
+    cast(state, spell, &[]);
+    if let Decision::ChooseSpellMode { legal_modes, .. } = next(state) {
+        assert!(legal_modes.contains(&mode));
+        replay(state, |game| act(game, Action::ChooseSpellMode(mode)));
+    }
+    replay(state, |game| choose_target(game, Target::Object(target)));
+}
+
+fn stack_blast_cases(blast_name: &str) {
+    for player in [P0, P1] {
+        for painter_last in [false, true] {
+            let mut state = main_phase(player);
+            if painter_last {
+                lattice(&mut state);
+            }
+            let red = painter(&mut state, R);
+            if !painter_last {
+                lattice(&mut state);
+            }
+            let blast = put(&mut state, player.opponent(), blast_name, Zone::Hand);
+            pool(&mut state, player.opponent(), &[U], 0);
+            for (name, pip) in [("Mogg Fanatic", R), ("Llanowar Elves", G)] {
+                let mut game = restored(&state);
+                let spell = put(&mut game, player, name, Zone::Hand);
+                pool(&mut game, player, &[pip], 0);
+                cast(&mut game, spell, &[]);
+                act(&mut game, Action::Pass);
+                let legal = painter_last || blast_name == "Hydroblast";
+                let mask = if painter_last { mana_color_mask(R) } else { 0 };
+                replay(&mut game, |s| {
+                    assert_eq!(s.priority_player, player.opponent());
+                    assert_eq!(zone(s, spell), Zone::Stack);
+                    assert!(s.text_color_changes_v1.is_none());
+                    assert_eq!(color(s, spell), mask);
+                    if blast_name == "Blue Elemental Blast" {
+                        let targets =
+                            engine::legal_targets_for(TargetSpec::RedSpellOnStack, &[], s);
+                        assert_eq!(targets.contains(&Target::Object(spell)), painter_last);
+                    }
+                    assert_eq!(castable(s, blast), legal);
+                });
+                if legal {
+                    cast_mode_target(&mut game, blast, 0, spell);
+                }
+                if painter_last && pip == R {
+                    // Remove the later Painter with both spells still pending.
+                    // Lattice now hides even the Fanatic's printed red.
+                    let mut response = restored(&game);
+                    act(&mut response, Action::Pass);
+                    assert_eq!(response.priority_player, player);
+                    assert_eq!(response.stack.len(), 2);
+                    disenchant(&mut response, red);
+                    assert_eq!(zone(&response, blast), Zone::Graveyard);
+                    assert_colors(&response, spell, &[]);
+                }
+                replay(&mut game, |s| {
+                    settled(s);
+                    let spent = if legal { Zone::Graveyard } else { Zone::Hand };
+                    assert_eq!(zone(s, blast), spent);
+                    let expected = if painter_last {
+                        Zone::Graveyard
+                    } else {
+                        Zone::Battlefield
+                    };
+                    assert_eq!(zone(s, spell), expected, "{blast_name} against {name}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn blue_elemental_blast_can_target_only_spells_red_after_lattice() {
+    stack_blast_cases("Blue Elemental Blast");
+}
+
+#[test]
+fn hydroblast_can_target_any_spell_but_counters_only_spells_red_after_lattice() {
+    stack_blast_cases("Hydroblast");
+}
+
+#[test]
+fn removing_lattice_reveals_only_the_chosen_split_half_on_the_stack() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let artifact = lattice(&mut state);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let ice = put(&mut state, player, "Fire // Ice", Zone::Hand);
+        pool(&mut state, player, &[U], 1);
+        cast_mode_target(&mut state, ice, 1, elves);
+        assert_eq!(color(&state, ice), 0);
+        let blue = engine::legal_targets_for(TargetSpec::BlueSpellOnStack, &[], &state);
+        assert!(!blue.contains(&Target::Object(ice)));
+        let remove = put(&mut state, player, "Disenchant", Zone::Hand);
+        pool(&mut state, player, &[W], 1);
+        cast(&mut state, remove, &[Target::Object(artifact)]);
+        replay(&mut state, |game| {
+            pass_until(game, |s| zone(s, artifact) == Zone::Graveyard);
+            assert_eq!(zone(game, ice), Zone::Stack);
+            assert_eq!(color(game, ice), mana_color_mask(U));
+            for (spec, legal) in [
+                (TargetSpec::RedSpellOnStack, false),
+                (TargetSpec::BlueSpellOnStack, true),
+            ] {
+                assert_eq!(
+                    engine::legal_targets_for(spec, &[], game).contains(&Target::Object(ice)),
+                    legal
+                );
+            }
+            settled(game);
+            assert!(game.objects.get(elves).tapped);
+        });
     }
 }

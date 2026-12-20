@@ -18,9 +18,10 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 73 orders Painter's Servant and color changes from Auras and land
-/// animations by timestamp. Crew no longer restores an animated land's
-/// earlier creature subtype through Swift Reconfiguration (#1408, #1409).
+/// 73 orders Painter's Servant, Mycosynth Lattice, color-setting Auras,
+/// Surge Engine and land animations by timestamp. Spell targets respect
+/// Lattice. Crew no longer restores an animated land's earlier creature
+/// subtype through Swift Reconfiguration (#1408, #1409).
 ///
 /// 72 lets a player pay life for a Phyrexian symbol when a spell or
 /// activated ability needs the available mana for its generic cost (#1416).
