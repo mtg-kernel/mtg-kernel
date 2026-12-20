@@ -643,7 +643,6 @@ class RustParityTests(unittest.TestCase):
                     self.assertTrue({"object_node_ids", "edge_source_indices", "edge_target_indices"}
                                     <= new_delta.keys(), new_delta)
 
-
     def test_rust_cases_match_bit_for_bit(self):
         from flat_v9_exports import export_path
 

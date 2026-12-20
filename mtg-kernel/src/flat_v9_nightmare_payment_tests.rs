@@ -490,7 +490,6 @@ fn flat_v9_nightmare_same_response_transport_requires_distinct_payment_graphs() 
     }
 }
 
-
 #[test]
 fn flat_v9_hand_pairs_for_python() {
     // One writer for both constructed positions. Neither uses a T13 reset.

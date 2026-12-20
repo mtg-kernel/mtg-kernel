@@ -55,7 +55,10 @@ fn play(request: &Value, named: bool) -> Vec<(Live<'_>, Visit)> {
         for fields in [request, raw] {
             let profile = named.then(|| json!("cube-hand/v2"));
             assert_eq!(fields.get(PROFILE), profile.as_ref());
-            assert_eq!(fields.get(FLAG), named.then_some(Value::Bool(true)).as_ref());
+            assert_eq!(
+                fields.get(FLAG),
+                named.then_some(Value::Bool(true)).as_ref()
+            );
         }
         assert_eq!(episode.learner_seat as usize, position);
         assert_eq!(episode.hand_knowledge_by_name_v2, named);
@@ -69,7 +72,15 @@ fn play(request: &Value, named: bool) -> Vec<(Live<'_>, Visit)> {
             assert_eq!(menu.len(), d.legal_action_count as usize);
             let keep = menu
                 .iter()
-                .position(|a| matches!(a, ChooseLondonMulligan { mulligan: false, .. }))
+                .position(|a| {
+                    matches!(
+                        a,
+                        ChooseLondonMulligan {
+                            mulligan: false,
+                            ..
+                        }
+                    )
+                })
                 .unwrap() as u32;
             game.step(d.episode_id, d.step, keep).unwrap();
             (d, json!(menu), keep)
@@ -141,7 +152,10 @@ fn bind(parent: Option<&Live<'_>>, visit: &Visit) -> Result<GameState, &'static 
     {
         return Err("live decision");
     }
-    let menu = live.game.diagnostic_current_action_semantics().ok_or("menu")?;
+    let menu = live
+        .game
+        .diagnostic_current_action_semantics()
+        .ok_or("menu")?;
     if json!(menu) != visit.menu {
         return Err("menu");
     }
@@ -215,7 +229,10 @@ fn issue1342_t13_parity_requires_the_live_parent_even_for_identical_cases() {
     let (live, visit) = &fresh[0];
     assert_eq!(bind(None, visit).err(), Some("missing parent"));
     assert_eq!(bind(Some(&old[0].0), visit).err(), Some("part"));
-    assert_eq!(bind(Some(&fresh[1].0), visit).err(), Some("position or key"));
+    assert_eq!(
+        bind(Some(&fresh[1].0), visit).err(),
+        Some("position or key")
+    );
     let reject = |reason: &'static str, change: fn(&mut Visit)| {
         let mut wrong = visit.clone();
         change(&mut wrong);
@@ -224,7 +241,9 @@ fn issue1342_t13_parity_requires_the_live_parent_even_for_identical_cases() {
     reject("position or key", |v| v.key += 1);
     reject("episode", |v| v.episode.id.push('x'));
     reject("episode", |v| v.episode_hash.clear());
-    reject("episode mode", |v| v.episode.hand_knowledge_by_name_v2 = false);
+    reject("episode mode", |v| {
+        v.episode.hand_knowledge_by_name_v2 = false
+    });
     reject("live decision", |v| v.decision.episode_id ^= 1);
     reject("live decision", |v| v.decision.step += 1);
     reject("live decision", |v| v.answers[0] ^= 1);
