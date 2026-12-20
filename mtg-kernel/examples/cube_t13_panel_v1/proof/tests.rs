@@ -2,9 +2,9 @@
 //! subprocess, sleep, real request or model is involved in these controls.
 
 use super::*;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 struct Temp(PathBuf);
 
@@ -82,6 +82,13 @@ fn exit(code: i32) -> Exit {
     }
 }
 
+fn requested(code: i32) -> Exit {
+    Exit {
+        termination_requested: true,
+        ..exit(code)
+    }
+}
+
 fn retained(path: &Path) -> Value {
     let bytes = fs::read(path).unwrap();
     assert!(bytes.ends_with(b"\n"));
@@ -147,10 +154,11 @@ impl Fixture {
     }
 
     fn append(&self, row: &Value) {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(&self.journal)
-            .unwrap();
+        Self::append_to(&self.journal, row);
+    }
+
+    fn append_to(journal: &Path, row: &Value) {
+        let mut file = fs::OpenOptions::new().append(true).open(journal).unwrap();
         serde_json::to_writer(&mut file, row).unwrap();
         file.write_all(b"\n").unwrap();
     }
@@ -179,6 +187,10 @@ impl Fixture {
     }
 
     fn put(&self, record: &RecordV1) {
+        Self::put_in(self.directory(), record);
+    }
+
+    fn put_in(directory: &Path, record: &RecordV1) {
         let name = match record.event {
             EventV1::Live => "live.json".into(),
             EventV1::Seal => format!("seal-{:05}.json", record.key),
@@ -186,7 +198,7 @@ impl Fixture {
         };
         let mut bytes = serde_json::to_vec(record).unwrap();
         bytes.push(b'\n');
-        fs::write(self.directory().join(name), bytes).unwrap();
+        fs::write(directory.join(name), bytes).unwrap();
     }
 
     fn pair(&self, seal: &RecordV1, status: &str) {
@@ -348,7 +360,19 @@ fn issue1342_t13_supervisor_exit_zero_between_polls_checks_terminal_and_zero_ste
                 assert_eq!(report["first_gap"]["accepted"], 0);
                 assert_eq!(f.slot.audit.issues.len(), 1);
             } else {
-                assert_eq!(report["conditions"], json!({}));
+                let journal = fs::read(&f.journal).unwrap();
+                assert_eq!(
+                    report,
+                    json!({
+                        "schema": "cube-t13-worker-exit/v1",
+                        "binding": f.slot.binding(), "exit": exit(0), "conditions": {},
+                        "results": 1, "seals": 1, "open_key": null,
+                        "no_start_observed": [11, 11],
+                        "journal_prefix_bytes": journal.len(),
+                        "journal_prefix_sha256": digest(&journal),
+                        "first_gap": null, "expired_seal": null, "last_live": null,
+                    })
+                );
                 assert!(stop_row(&[f.slot]).is_none());
             }
         }
@@ -499,13 +523,20 @@ fn issue1342_t13_supervisor_bad_live_cannot_erase_a_gap_or_promote_a_stale_one()
 
 #[test]
 fn issue1342_t13_supervisor_stale_partial_and_paused_workers_lose_availability_only() {
-    for phase in ["startup", "unchanged", "stale", "partial", "waiting_exit"] {
-        let mut f = Fixture::new(1, "uniform");
+    for phase in [
+        "startup",
+        "unchanged",
+        "stale",
+        "partial",
+        "waiting_next",
+        "waiting_exit",
+    ] {
+        let mut f = Fixture::new(if phase == "waiting_next" { 2 } else { 1 }, "uniform");
         let mut live = f.record(10, 0, 0, None, 500, 500);
         live.event = EventV1::Live;
         match phase {
             "startup" => {}
-            "waiting_exit" => f.pair(&f.record(10, 0, 0, None, 1, 1), "natural"),
+            "waiting_next" | "waiting_exit" => f.pair(&f.record(10, 0, 0, None, 1, 1), "natural"),
             _ => {
                 f.append(&f.start(10));
                 f.put(&live);
@@ -523,10 +554,22 @@ fn issue1342_t13_supervisor_stale_partial_and_paused_workers_lose_availability_o
                 .unwrap();
             file.write_all(b"{").unwrap();
         }
-        f.poll(600_400, None);
-        assert_eq!(f.slot.audit.status(), None, "{phase}");
-        f.poll(600_500, None);
+        // Empty startup never renewed the launch timestamp at the first poll.
+        let since = if phase == "startup" { 0 } else { 500 };
+        for elapsed in [599_900, 599_999] {
+            f.poll(since + elapsed, None);
+            assert_eq!(f.slot.audit.available, f.at + Duration::from_millis(since));
+            assert_eq!(f.slot.audit.status(), None, "{phase}");
+        }
+        f.poll(since + 600_000, None);
         assert_eq!(f.slot.audit.status(), Some("availability_stop"), "{phase}");
+        let detail = match phase {
+            "startup" => "waiting for worker startup",
+            "waiting_next" => "waiting for next key",
+            "waiting_exit" => "waiting for worker exit",
+            _ => "waiting for worker proof",
+        };
+        assert_eq!(f.slot.audit.issues["availability_stop"], detail);
         assert_eq!(f.slot.audit.issues.len(), 1);
         assert!(f.slot.audit.expired.is_none() && f.slot.audit.gap.is_none());
     }
@@ -871,13 +914,437 @@ fn issue1342_t13_supervisor_dispatch_consumes_once_and_publishes_before_cleanup(
         let row = stop_row(&slots).unwrap();
         let path = root.0.join("STOP.json");
         let mut visited = Vec::new();
-        assert!(stop(&root.0, row.clone(), &mut slots, |slot| {
+        assert!(stop(&root.0, row.clone(), &mut slots, |slots| {
             assert_eq!(retained(&path), row);
-            visited.push(slot.index);
+            visited.extend(slots.iter().map(|slot| slot.index));
         })
         .is_err());
         assert_eq!(visited, [0, 1, 2]);
         assert!(publish(&path, &json!({})).is_err());
         assert_eq!(retained(&path), row);
     }
+}
+
+#[test]
+fn issue1342_t13_supervisor_same_diagnostic_order_within_and_across_workers() {
+    for pair in DIAGNOSTICS.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        let mut slots =
+            [0, 9, 4].map(|index| Slot::new(index, expected(&request(index as u64, 1, "uniform"))));
+        slots[0]
+            .audit
+            .issue(second, "lower priority, earlier index");
+        slots[1].audit.issue(first, "earlier in slice");
+        slots[2].audit.issue(second, "same worker");
+        slots[2].audit.issue(first, "earlier index");
+        slots[2].audit.last_event = Some(json!({"key": 4}));
+        let row = stop_row(&slots).unwrap();
+        assert_eq!(row["status"], first);
+        assert_eq!(row["worker"], 4);
+        assert_eq!(row["last_event"]["key"], 4);
+        assert_eq!(
+            row["workers"][0]["conditions"][second],
+            "lower priority, earlier index"
+        );
+        assert_eq!(row["workers"][1]["conditions"][first], "earlier in slice");
+        assert_eq!(row["workers"][2]["conditions"][first], "earlier index");
+        assert_eq!(row["workers"][2]["conditions"][second], "same worker");
+    }
+}
+
+fn open_peer() -> Fixture {
+    let mut f = Fixture::new(3, "uniform");
+    f.pair(&f.record(10, 1, 0, Some(1), 2, 1), "natural");
+    f.append(&f.start(11));
+    let mut live = f.record(11, 0, 3, None, 5, 2);
+    live.event = EventV1::Live;
+    f.put(&live);
+    f.poll(5, None);
+    assert_eq!(f.slot.audit.status(), None);
+    f
+}
+
+#[test]
+fn issue1342_t13_supervisor_requested_open_key_keeps_prefix_without_crediting_a_seal() {
+    for state in ["start", "live", "gap", "staging", "linked", "sealed"] {
+        let mut f = open_peer();
+        let live = json!(f.slot.audit.live);
+        let dir = f.directory();
+        let seal = f.record(11, 1, 3, Some(7), 8, 4);
+        match state {
+            "start" => {}
+            "live" => fs::write(dir.join("live.tmp"), b"{").unwrap(),
+            "gap" => fs::write(dir.join("gap.json.tmp"), b"{").unwrap(),
+            "staging" => fs::write(dir.join("seal-00011.json.tmp"), b"{").unwrap(),
+            "linked" => {
+                f.put(&seal);
+                fs::hard_link(dir.join("seal-00011.json"), dir.join("seal-00011.json.tmp"))
+                    .unwrap();
+            }
+            _ => f.put(&seal),
+        }
+        f.poll_with(10, || Ok(Some(requested(9))));
+        let report = f.report();
+        assert_eq!(
+            f.slot.audit.status(),
+            Some("terminated_open_key"),
+            "{state}"
+        );
+        assert_eq!(f.slot.audit.issues.len(), 1);
+        assert_eq!(report["results"], 1);
+        assert_eq!(report["seals"], 1);
+        assert_eq!(report["open_key"], 11);
+        assert_eq!(report["no_start_observed"], json!([12, 13]));
+        assert_eq!(report["last_live"], live);
+        assert_eq!(report["exit"], json!(requested(9)));
+        assert_eq!(
+            report["journal_prefix_sha256"],
+            digest(&fs::read(&f.journal).unwrap())
+        );
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_termination_never_forgives_corruption_or_prefix_loss() {
+    for fault in [
+        "prior_missing",
+        "prior_replaced",
+        "rewritten",
+        "fragment",
+        "prior_stage",
+        "future_stage",
+        "extra_stage",
+        "unrelated_stage",
+        "bad_seal",
+        "wrong_pin",
+        "impossible",
+        "regressed",
+        "future_seal",
+    ] {
+        let mut f = open_peer();
+        let dir = f.directory();
+        match fault {
+            "prior_missing" => fs::remove_file(dir.join("seal-00010.json")).unwrap(),
+            "prior_replaced" => f.put(&f.record(10, 1, 0, Some(1), 1, 1)),
+            "rewritten" => {
+                let text = fs::read_to_string(&f.journal).unwrap();
+                fs::write(&f.journal, text.replace("case-10", "case-90")).unwrap();
+            }
+            "fragment" => {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&f.journal)
+                    .unwrap();
+                file.write_all(b"{").unwrap();
+            }
+            "prior_stage" => fs::write(dir.join("seal-00010.json.tmp"), b"x").unwrap(),
+            "future_stage" => fs::write(dir.join("seal-00012.json.tmp"), b"x").unwrap(),
+            "extra_stage" => {
+                fs::write(dir.join("live.tmp"), b"x").unwrap();
+                fs::write(dir.join("seal-00011.json.tmp"), b"x").unwrap();
+            }
+            "unrelated_stage" => {
+                f.put(&f.record(11, 0, 3, None, 8, 5));
+                fs::write(dir.join("live.tmp"), b"x").unwrap();
+            }
+            "bad_seal" => fs::write(dir.join("seal-00011.json"), b"{").unwrap(),
+            "wrong_pin" => {
+                let mut seal = f.record(11, 0, 3, None, 8, 5);
+                seal.part_sha256 = "00".repeat(32);
+                f.put(&seal);
+            }
+            "impossible" => f.put(&f.record(11, 1, 3, Some(7), 6, 4)),
+            "regressed" => f.put(&f.record(11, 0, 3, None, 4, 1)),
+            _ => f.put(&f.record(12, 0, 3, None, 5, 2)),
+        }
+        f.poll_with(10, || Ok(Some(requested(9))));
+        let report = f.report();
+        assert!(report["conditions"]["terminated_open_key"].is_string());
+        assert!(report["conditions"]["proof_lost"].is_string(), "{fault}");
+        assert!(report["conditions"]["watchdog_stop"].is_null());
+        assert_eq!(report["seals"], 1);
+        assert_eq!(report["results"], 1);
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_observed_death_failed_kill_and_exit_zero_stay_strict() {
+    for cause in ["death", "failed_kill", "exit_zero", "zero_racing_kill"] {
+        let mut f = open_peer();
+        let before_kill = match cause {
+            "death" => Some(exit(7)),
+            "exit_zero" => Some(exit(0)),
+            _ => None,
+        };
+        assert!(f.slot.after_exit_check(true, Ok(before_kill), |_| {
+            match cause {
+                "failed_kill" => Err(std::io::Error::other("synthetic failed kill")),
+                "zero_racing_kill" => Ok(()),
+                _ => panic!("attempted to kill a reaped child"),
+            }
+        }));
+        let mut observed = Some(
+            f.slot
+                .exit
+                .take()
+                .unwrap_or_else(|| requested(if cause == "zero_racing_kill" { 0 } else { 7 })),
+        );
+        f.poll_with(10, || Ok(observed.take()));
+        let report = f.report();
+        assert!(report["conditions"]["terminated_open_key"].is_null());
+        assert!(report["conditions"]["proof_lost"].is_string(), "{cause}");
+        assert_eq!(
+            report["conditions"]["process_died"].is_string(),
+            matches!(cause, "death" | "failed_kill")
+        );
+    }
+}
+
+fn gapped(event: EventV1, sealed: bool) -> (Fixture, RecordV1) {
+    let mut f = Fixture::new(2, "uniform");
+    f.append(&f.start(10));
+    let mut gap = f.record(10, 0, 0, None, 600_000, 600_000);
+    gap.event = event;
+    f.put(&gap);
+    let seal = match event {
+        EventV1::GapAtFinish => f.record(10, 0, 0, None, 600_000, 600_000),
+        EventV1::GapBeforeStep => f.record(10, 1, 0, Some(600_000), 600_001, 600_000),
+        EventV1::GapWhileLive => f.record(10, 0, 0, None, 600_001, 600_001),
+        _ => unreachable!(),
+    };
+    if sealed {
+        f.put(&seal);
+    }
+    f.poll(600_000, None);
+    assert_eq!(f.slot.audit.status(), Some("watchdog_stop"));
+    (f, seal)
+}
+
+#[test]
+fn issue1342_t13_supervisor_stop_precedes_drain_and_late_typed_result_survives_in_exit() {
+    // An exit during the grace period, an exit at equality and a row that
+    // became visible even though the child still needed a kill.
+    for (event, status, exits_at) in [
+        (EventV1::GapAtFinish, "encoder_refusal", Some(250)),
+        (EventV1::GapBeforeStep, "technical_stop", Some(500)),
+        (EventV1::GapWhileLive, "encoder_refusal", None),
+    ] {
+        let sealed = event != EventV1::GapAtFinish;
+        let (mut f, seal) = gapped(event, sealed);
+        let result = f.result(10, seal.accepted, status);
+        let out = &f.root.0;
+        let journal = &f.journal;
+        let dir = f.directory().to_owned();
+        let path = out.join("STOP.json");
+        let row = stop_row(std::slice::from_ref(&f.slot)).unwrap();
+        let at = f.at + WATCHDOG;
+        let elapsed = Cell::new(0_u64);
+        let killed = Cell::new(false);
+        let stopped = stop(
+            out,
+            row.clone(),
+            std::slice::from_mut(&mut f.slot),
+            |slots| {
+                assert_eq!(retained(&path), row);
+                shutdown(
+                    slots,
+                    || at + Duration::from_millis(elapsed.get()),
+                    |delay| {
+                        assert_eq!(delay, POLL);
+                        elapsed.set(elapsed.get() + 250);
+                        assert!(elapsed.get() <= 500);
+                        if elapsed.get() == exits_at.unwrap_or(500) {
+                            if !sealed {
+                                Fixture::put_in(&dir, &seal);
+                            }
+                            Fixture::append_to(journal, &result);
+                        }
+                    },
+                    |slot, force| {
+                        assert_eq!(retained(&path), row);
+                        let observed = (exits_at == Some(elapsed.get())).then(|| exit(1));
+                        slot.after_exit_check(force, Ok(observed), |_| {
+                            assert!(force);
+                            killed.set(true);
+                            Ok(())
+                        })
+                    },
+                    |slot| {
+                        let observed = slot.exit.take().unwrap_or_else(|| requested(9));
+                        slot.audit.observe(
+                            &slot.expected,
+                            slot.files.as_ref().unwrap(),
+                            journal,
+                            true,
+                            at + Duration::from_millis(elapsed.get()),
+                        );
+                        slot.record_exit(observed, out);
+                    },
+                );
+            },
+        );
+        assert!(stopped.is_err());
+        assert_eq!(elapsed.get(), exits_at.unwrap_or(500));
+        assert_eq!(killed.get(), exits_at.is_none());
+        assert_eq!(retained(&path), row);
+        assert_eq!(row["status"], "watchdog_stop");
+        assert_eq!(row["last_event"]["event"], "start");
+        assert_eq!(row["workers"][0]["open_key"], 10);
+        let report = f.report();
+        assert_eq!(report["last_event"], result);
+        assert_eq!(report["exit"]["termination_requested"], killed.get());
+        assert!(report["conditions"][status].is_string());
+        assert!(report["conditions"]["watchdog_stop"].is_string());
+        assert_eq!(report["conditions"].as_object().unwrap().len(), 2);
+        assert_eq!(report["results"], 1);
+        assert_eq!(report["seals"], 1);
+        assert_eq!(report["no_start_observed"], json!([11, 12]));
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_only_finishers_share_one_deadline_after_immediate_cleanup() {
+    for cleanup_ms in [0, 125, 550] {
+        let (a, _) = gapped(EventV1::GapAtFinish, false);
+        let (blocked, _) = gapped(EventV1::GapWhileLive, false);
+        let peer = open_peer();
+        let (b, _) = gapped(EventV1::GapBeforeStep, true);
+        let (step, _) = gapped(EventV1::GapBeforeStep, false);
+        let (bad, _) = gapped(EventV1::GapWhileLive, true);
+        fs::write(bad.directory().join("seal-00010.json"), b"{").unwrap();
+        let at = a.at + WATCHDOG;
+        let mut slots = [a.slot, blocked.slot, peer.slot, b.slot, step.slot, bad.slot];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            slot.index = i;
+        }
+        let elapsed = Cell::new(Duration::ZERO);
+        let cleanup = Duration::from_millis(cleanup_ms);
+        let limit = Duration::from_millis(500);
+        let signals = RefCell::new(Vec::new());
+        let reaped = RefCell::new(Vec::new());
+        let mut sleeps = Vec::new();
+        shutdown(
+            &mut slots,
+            || at + elapsed.get(),
+            |delay| {
+                assert_eq!(reaped.borrow().len(), 4);
+                assert!(delay > Duration::ZERO && delay <= POLL);
+                elapsed.set(elapsed.get() + delay);
+                assert!(elapsed.get() <= limit);
+                sleeps.push(delay.as_millis());
+            },
+            |slot, force| {
+                if force {
+                    signals.borrow_mut().push((slot.index, elapsed.get()));
+                } else {
+                    assert!(matches!(slot.index, 0 | 3));
+                }
+                force
+            },
+            |slot| {
+                if slot.index == 2 {
+                    elapsed.set(elapsed.get() + cleanup);
+                }
+                reaped.borrow_mut().push(slot.index);
+            },
+        );
+        assert_eq!(elapsed.get(), limit.max(cleanup));
+        assert_eq!(reaped.into_inner().len(), slots.len());
+        let mut signals = signals.into_inner();
+        signals.sort_unstable();
+        assert_eq!(signals.len(), slots.len());
+        for (i, (index, when)) in signals.into_iter().enumerate() {
+            assert_eq!(index, i);
+            let expected = if matches!(index, 0 | 3) {
+                limit.max(cleanup)
+            } else {
+                Duration::ZERO
+            };
+            assert_eq!(when, expected);
+        }
+        match cleanup_ms {
+            0 => assert_eq!(sleeps, [250, 250]),
+            125 => assert_eq!(sleeps, [250, 125]),
+            _ => assert!(sleeps.is_empty()),
+        }
+        assert!(slots[5].audit.issues.contains_key("proof_lost"));
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_unobserved_result_is_unresolved_even_with_a_finishing_seal() {
+    for fault in ["none", "missing", "replacement", "replacement_with_row"] {
+        let (mut f, _) = gapped(EventV1::GapWhileLive, true);
+        assert!(f.slot.finishing());
+        match fault {
+            "missing" => fs::remove_file(f.directory().join("seal-00010.json")).unwrap(),
+            "replacement" | "replacement_with_row" => {
+                f.put(&f.record(10, 0, 0, None, 600_002, 600_002));
+                if fault == "replacement_with_row" {
+                    f.append(&f.result(10, 0, "ordinary_halt"));
+                }
+            }
+            _ => {}
+        }
+        f.poll_with(600_500, || Ok(Some(requested(9))));
+        let report = f.report();
+        assert!(report["conditions"]["watchdog_stop"].is_string());
+        assert_eq!(
+            report["conditions"]["proof_lost"].is_string(),
+            fault != "none"
+        );
+        assert!(report["conditions"]["encoder_refusal"].is_null());
+        assert!(report["conditions"]["technical_stop"].is_null());
+        assert!(report.get("last_event").is_none());
+        if fault != "replacement_with_row" {
+            assert!(report["conditions"]["terminated_open_key"].is_string());
+            assert_eq!(report["results"], 0);
+            assert_eq!(report["seals"], 0);
+            assert_eq!(report["open_key"], 10);
+        }
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_immutable_faults_are_final_even_if_bytes_later_look_valid() {
+    for fault in ["read", "validation"] {
+        let mut f = Fixture::new(2, "uniform");
+        f.append(&f.start(10));
+        let seal = f.record(10, 0, 0, None, 600_000, 600_000);
+        let mut gap = seal.clone();
+        gap.event = EventV1::GapAtFinish;
+        f.put(&gap);
+        let path = f.directory().join("seal-00010.json");
+        if fault == "read" {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"{").unwrap();
+        }
+        f.append(&f.result(10, 0, "ordinary_halt"));
+        f.poll(600_001, None);
+        let first_fault = f.slot.audit.issues["proof_lost"].clone();
+        assert!(f.slot.audit.seals.is_empty());
+        if fault == "read" {
+            fs::remove_dir(&path).unwrap();
+        }
+        f.put(&seal);
+        f.poll(600_250, Some(1));
+        let report = f.report();
+        assert_eq!(report["conditions"]["proof_lost"], first_fault);
+        assert!(report["conditions"]["watchdog_stop"].is_string());
+        assert_eq!(report["first_gap"]["key"], 10);
+        assert_eq!(report["seals"], 0);
+        assert_eq!(report["results"], 1);
+    }
+
+    let (mut f, seal) = gapped(EventV1::GapWhileLive, false);
+    fs::write(f.directory().join("seal-00010.json"), b"{").unwrap();
+    assert!(!f.slot.finishing());
+    assert!(matches!(f.slot.probe, FinishProbe::Failed));
+    f.put(&seal);
+    f.poll_with(600_001, || Ok(Some(requested(9))));
+    let report = f.report();
+    assert!(report["conditions"]["proof_lost"].is_string());
+    assert!(report["conditions"]["terminated_open_key"].is_string());
+    assert_eq!(report["seals"], 0);
 }

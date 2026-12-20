@@ -18,11 +18,25 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitStatus;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const PART: &str = "cube-t13-part/v2";
 const ROW: &str = "cube-t13-row/v2";
 const PROFILE: &str = "cube-hand/v2";
+
+// Only selects a diagnostic for display. Every condition stays in the
+// individual worker summaries and all of them prevent acceptance.
+const DIAGNOSTICS: [&str; 9] = [
+    "encoder_refusal",
+    "technical_stop",
+    "watchdog_stop",
+    "launch_failed",
+    "process_died",
+    "proof_lost",
+    "availability_stop",
+    "status_error",
+    "terminated_open_key",
+];
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -351,18 +365,9 @@ impl Audit {
     }
 
     fn status(&self) -> Option<&'static str> {
-        [
-            "encoder_refusal",
-            "technical_stop",
-            "watchdog_stop",
-            "launch_failed",
-            "process_died",
-            "proof_lost",
-            "availability_stop",
-            "status_error",
-        ]
-        .into_iter()
-        .find(|code| self.issues.contains_key(code))
+        DIAGNOSTICS
+            .into_iter()
+            .find(|code| self.issues.contains_key(code))
     }
 
     fn result(&mut self, row: &Value, arm: Arm) -> Result<u64, String> {
@@ -526,18 +531,20 @@ impl Audit {
         // The first gap is published before its seal and prevents rollover.
         // Even a blocked first start or an unwind may have a gap but no pair.
         let next = expected.first + self.results;
+        // A completed result without its seal cannot be followed by another
+        // key. Choose its key up front. The decoder reports validation and
+        // transport faults through the same error channel, both final.
+        let current = if self.results > self.seals.len() as u64 {
+            next - 1
+        } else {
+            next.min(expected.end - 1)
+        };
         let key = self
             .gap
             .as_ref()
             .or(self.expired.as_ref())
-            .map_or(next.min(expected.end - 1), |r| r.key);
-        let mut evidence = files.read_gap(key);
-        if evidence.is_err() && key == next && next > expected.first {
-            // A failed seal can accompany a complete result. Check the
-            // independently known last result as well as the next start.
-            evidence = files.read_gap(next - 1);
-        }
-        let gap = match evidence {
+            .map_or(current, |r| r.key);
+        let gap = match files.read_gap(key) {
             Ok(Some(record)) => record,
             Ok(None) => {
                 if present || self.gap.is_some() || self.expired.is_some() {
@@ -632,7 +639,7 @@ impl Audit {
             None
         });
         self.observe(expected, files, journal, exit.is_some(), now);
-        if exit.is_none() && self.due(now) {
+        if exit.is_none() && self.status().is_none() && self.due(now) {
             // The process can finish during the first read. Reap and drain
             // before charging an availability failure. Never infer expiry.
             exit = try_exit().unwrap_or_else(|e| {
@@ -657,8 +664,10 @@ impl Audit {
     }
 
     fn recheck(&mut self, files: &FilesV1, journal: &Path) {
-        if self.pending.is_some() || self.seals.len() as u64 != self.results {
-            self.loss("unsealed or incomplete T13 pair at exit");
+        // Always check the complete observed bytes (including any start)
+        // and every prior seal. The exit disposition resolves an open key.
+        if self.seals.len() as u64 != self.results {
+            self.loss("unsealed T13 result at exit");
         }
         if let Err(e) = self.check_bytes(journal) {
             self.loss(e);
@@ -696,35 +705,76 @@ impl Audit {
         )
     }
 
-    fn finish(&mut self, expected: &Expected, files: &FilesV1, success: bool) {
+    fn finish(
+        &mut self,
+        expected: &Expected,
+        files: &FilesV1,
+        success: bool,
+        interrupted: Option<Interrupted>,
+    ) {
         let end = expected.first + self.results;
+        if self.pending.is_some() && interrupted.is_none() {
+            self.loss("incomplete T13 pair at exit");
+        }
         if success && end != expected.end {
             self.loss("T13 exit 0 without every scheduled result");
         }
-        // A process may die before opening its proof directory. If present,
-        // even a failure must have exactly the seals of the observed prefix.
-        // In particular a failed start write can leave an orphan zero seal.
+        // A process may die before opening its proof directory. Any start
+        // or worker evidence means the directory must already exist.
         let path = files.directory();
-        if !success && self.results == 0 && matches!(path.try_exists(), Ok(false)) {
+        if !success
+            && self.offset == 0
+            && self.live.is_none()
+            && self.gap.is_none()
+            && matches!(path.try_exists(), Ok(false))
+        {
             return;
         }
-        if let Err(e) = check_directory(path, expected.first..end) {
+        if let Err(e) = check_directory(path, expected.first..end, interrupted) {
             self.loss(e);
         }
     }
 }
 
-fn check_directory(path: &Path, keys: std::ops::Range<u64>) -> Result<(), String> {
+// Only a failed exit after a requested kill can have an unresolved start.
+// Its possible final file is quarantined, never part of the paired prefix.
+struct Interrupted {
+    key: u64,
+    final_file: bool,
+}
+
+fn check_directory(
+    path: &Path,
+    keys: std::ops::Range<u64>,
+    interrupted: Option<Interrupted>,
+) -> Result<(), String> {
     let mut names: BTreeSet<_> = keys.map(|key| format!("seal-{key:05}.json")).collect();
+    let stage = interrupted.map(|open| {
+        let seal = format!("seal-{:05}.json", open.key);
+        if open.final_file {
+            names.insert(seal.clone());
+        }
+        (format!("{seal}.tmp"), open.final_file)
+    });
+    let mut staged = false;
     for entry in fs::read_dir(path).map_err(err)? {
         let entry = entry.map_err(err)?;
         let name = entry.file_name();
         let name = name.to_str().ok_or("invalid T13 proof filename")?;
+        // The worker serializes publication. One in-flight temporary file
+        // can coexist with its final hard link until the staging unlink.
+        // Its bytes are never read or used as evidence.
+        let staging = stage.as_ref().is_some_and(|(seal, published)| {
+            name == seal.as_str() || (!*published && matches!(name, "live.tmp" | "gap.json.tmp"))
+        });
         require(
             entry.file_type().map_err(err)?.is_file()
-                && (matches!(name, "live.json" | "gap.json") || names.remove(name)),
+                && (matches!(name, "live.json" | "gap.json")
+                    || names.remove(name)
+                    || (staging && !staged)),
             "extra or partial T13 proof at exit",
         )?;
+        staged |= staging;
     }
     require(
         names.is_empty(),
@@ -763,6 +813,14 @@ impl Exit {
     }
 }
 
+// A failed check is terminal. Only a successful observation is reread for
+// immutability, and absence at the time of STOP permits a later publication.
+enum FinishProbe {
+    Unseen,
+    Seen(RecordV1),
+    Failed,
+}
+
 struct Slot {
     index: usize,
     expected: Expected,
@@ -771,6 +829,10 @@ struct Slot {
     files: Option<FilesV1>,
     exit: Option<Exit>,
     audit: Audit,
+    // Cleanup only. A probe may rule out a finishing worker or reveal a
+    // later change, but cannot increment the verified result or seal counts.
+    probe: FinishProbe,
+    kill_failed: bool,
 }
 
 impl Slot {
@@ -783,6 +845,8 @@ impl Slot {
             files: None,
             exit: None,
             audit: Audit::new(Instant::now()),
+            probe: FinishProbe::Unseen,
+            kill_failed: false,
         }
     }
 
@@ -832,11 +896,130 @@ impl Slot {
         })
     }
 
-    fn observe(&mut self, ended: bool, now: Instant) {
-        if let (Some(worker), Some(files)) = (&self.worker, &self.files) {
-            self.audit
-                .observe(&self.expected, files, &worker.journal, ended, now);
+    // Without the result there is no independent count to pass to
+    // FilesV1::read_seal. Inspect only the outstanding final file, using
+    // the bounded RecordV1 wire. A later result must still go through pair.
+    fn open_seal(&self, key: u64) -> Result<Option<RecordV1>, String> {
+        let files = self.files.as_ref().ok_or("missing T13 proof binding")?;
+        let path = files.directory().join(format!("seal-{key:05}.json"));
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(err(e)),
+        };
+        require(
+            metadata.is_file() && metadata.len() <= 1024,
+            "invalid T13 open seal file",
+        )?;
+        let mut bytes = Vec::new();
+        File::open(path)
+            .map_err(err)?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        let seal: RecordV1 = serde_json::from_slice(&bytes).map_err(err)?;
+        let mut canonical = serde_json::to_vec(&seal).map_err(err)?;
+        canonical.push(b'\n');
+        require(
+            bytes.len() as u64 == metadata.len()
+                && canonical == bytes
+                && seal.schema == "cube-t13-worker-proof/v1"
+                && Some(seal.pid) == self.pid
+                && seal.part_sha256 == self.expected.sha256
+                && seal.key == key
+                && seal.event == EventV1::Seal
+                && seal.accepted <= 32_768
+                && (seal.accepted == 0) == seal.last_accepted_ns.is_none(),
+            "invalid T13 open seal identity or count",
+        )?;
+        let last = seal.last_accepted_ns.unwrap_or(seal.started_ns);
+        let span = last.checked_sub(seal.started_ns).ok_or("T13 seal start")?;
+        let tail = seal.observed_ns.checked_sub(last).ok_or("T13 seal time")?;
+        require(
+            tail <= seal.max_gap_ns
+                && (seal.max_gap_ns == tail || seal.max_gap_ns <= span)
+                && span <= seal.max_gap_ns.saturating_mul(seal.accepted)
+                && self.audit.seals.last().is_none_or(|s| follows(s, &seal))
+                && self.audit.live.as_ref().is_none_or(|s| follows(s, &seal))
+                && self
+                    .audit
+                    .gap
+                    .as_ref()
+                    .map_or(!seal.expired(), |gap| matches_gap(gap, &seal)),
+            "inconsistent T13 open seal timeline",
+        )?;
+        Ok(Some(seal))
+    }
+
+    fn finishing(&mut self) -> bool {
+        let key = self.expected.first + self.audit.results;
+        let Some(gap) = &self.audit.gap else {
+            return false;
+        };
+        if self.exit.is_some()
+            || self.audit.pending.is_none()
+            || gap.key != key
+            || !self.audit.issues.contains_key("watchdog_stop")
+            || self.audit.issues.contains_key("proof_lost")
+        {
+            return false;
         }
+        // Only finish itself or an already published matching seal proves
+        // that play has returned. The first gap precludes the next key.
+        match self.open_seal(key) {
+            Ok(None) => gap.event == EventV1::GapAtFinish,
+            Ok(Some(seal)) => {
+                self.probe = FinishProbe::Seen(seal);
+                true
+            }
+            Err(e) => {
+                self.probe = FinishProbe::Failed;
+                self.audit.loss(e);
+                false
+            }
+        }
+    }
+
+    fn interrupted(&mut self, requested: bool) -> Option<Interrupted> {
+        if self.audit.pending.is_none() {
+            if matches!(
+                &self.probe,
+                FinishProbe::Seen(saved) if self.audit.seals.last() != Some(saved)
+            ) {
+                self.audit.loss("T13 finishing seal changed before result");
+            }
+            return None;
+        }
+        if !requested {
+            return None;
+        }
+        let key = self.expected.first + self.audit.results;
+        self.audit.issue(
+            "terminated_open_key",
+            format!("termination requested with key {key} unresolved"),
+        );
+        if matches!(self.probe, FinishProbe::Failed) {
+            return Some(Interrupted {
+                key,
+                final_file: false,
+            });
+        }
+        let final_file = match self.open_seal(key) {
+            Ok(record) => {
+                if matches!(
+                    &self.probe,
+                    FinishProbe::Seen(saved) if record.as_ref() != Some(saved)
+                ) {
+                    self.audit.loss("T13 finishing seal changed or disappeared");
+                }
+                record.is_some()
+            }
+            Err(e) => {
+                self.audit.loss(e);
+                false
+            }
+        };
+        Some(Interrupted { key, final_file })
     }
 
     fn compare_loaded(&mut self, common: &mut Option<Value>) {
@@ -852,13 +1035,16 @@ impl Slot {
         if let Some(worker) = &mut self.worker {
             worker.finished = true;
         }
+        let requested = !exit.success && exit.termination_requested && !self.kill_failed;
+        let interrupted = self.interrupted(requested);
         if let Some(files) = &self.files {
-            self.audit.finish(&self.expected, files, exit.success);
+            self.audit
+                .finish(&self.expected, files, exit.success, interrupted);
         } else {
             self.audit.loss("exit without T13 proof binding");
         }
         if !exit.success
-            && !exit.termination_requested
+            && !requested
             && (exit.code != Some(1)
                 || self.audit.pending.is_some()
                 || self.audit.results == 0
@@ -872,21 +1058,18 @@ impl Slot {
         self.exit = Some(exit);
         let mut row = self.summary();
         row["schema"] = json!("cube-t13-worker-exit/v1");
+        // STOP is immutable and may predate the typed result. Retain the
+        // actual row on failure only, without changing the clean exit wire.
+        if matches!(
+            self.audit.status(),
+            Some("encoder_refusal" | "technical_stop")
+        ) {
+            row["last_event"] = json!(self.audit.last_event);
+        }
         let path = out.join(format!("worker-{:03}.exit.json", self.index));
         if let Err(e) = publish(&path, &row) {
             eprintln!("T13 exit publication failed ({e}): {row}");
             self.audit.issue("status_error", e);
-        }
-    }
-
-    fn try_exit(&mut self) -> Option<Exit> {
-        let worker = self.worker.as_mut()?;
-        match worker.process.try_wait() {
-            Ok(status) => status.map(|s| Exit::observed(s, false)),
-            Err(e) => {
-                self.audit.issue("status_error", err(e));
-                None
-            }
         }
     }
 
@@ -915,18 +1098,54 @@ impl Slot {
         }
     }
 
-    fn terminate(&mut self, out: &Path, common: &mut Option<Value>) {
-        if self.exit.is_some() || self.worker.is_none() {
-            return;
+    // Return true when this slot can be reaped. Check for a natural exit
+    // immediately before any kill, including at the shared deadline.
+    fn signal(&mut self, force: bool) -> bool {
+        if self.exit.is_some() {
+            return true;
         }
-        let exit = if let Some(exit) = self.try_exit() {
+        let Some(worker) = &mut self.worker else {
+            return true;
+        };
+        let observed = worker
+            .process
+            .try_wait()
+            .map(|status| status.map(|s| Exit::observed(s, false)));
+        self.after_exit_check(force, observed, |slot| {
+            slot.worker.as_mut().unwrap().process.kill()
+        })
+    }
+
+    fn after_exit_check(
+        &mut self,
+        force: bool,
+        observed: std::io::Result<Option<Exit>>,
+        kill: impl FnOnce(&mut Self) -> std::io::Result<()>,
+    ) -> bool {
+        match observed {
+            Ok(Some(exit)) => {
+                self.exit = Some(exit);
+                return true;
+            }
+            Ok(None) if !force && !self.audit.issues.contains_key("status_error") => return false,
+            Ok(None) => {}
+            Err(e) => self.audit.issue("status_error", err(e)),
+        }
+        if let Err(e) = kill(self) {
+            self.kill_failed = true;
+            self.audit.issue("status_error", err(e));
+        }
+        true
+    }
+
+    fn reap(&mut self, out: &Path, common: &mut Option<Value>) {
+        let Some(worker) = self.worker.as_mut().filter(|w| !w.finished) else {
+            return;
+        };
+        let exit = if let Some(exit) = self.exit.take() {
             exit
         } else {
-            let process = &mut self.worker.as_mut().unwrap().process;
-            if let Err(e) = process.kill() {
-                self.audit.issue("status_error", err(e));
-            }
-            match process.wait() {
+            match worker.process.wait() {
                 Ok(status) => Exit::observed(status, true),
                 Err(e) => {
                     self.audit.issue("status_error", err(e));
@@ -935,14 +1154,22 @@ impl Slot {
             }
         };
         // Preserve any last rows or an unwind latch racing the STOP write.
-        self.observe(true, Instant::now());
+        if let Some(files) = &self.files {
+            self.audit
+                .observe(&self.expected, files, &worker.journal, true, Instant::now());
+        }
         self.compare_loaded(common);
         self.record_exit(exit, out);
     }
 }
 
 fn stop_row(slots: &[Slot]) -> Option<Value> {
-    let failed = slots.iter().find(|s| s.audit.status().is_some())?;
+    let failed = DIAGNOSTICS.into_iter().find_map(|code| {
+        slots
+            .iter()
+            .filter(|slot| slot.audit.issues.contains_key(code))
+            .min_by_key(|slot| slot.index)
+    })?;
     Some(json!({
         "schema": "cube-t13-supervisor-stop/v1",
         "status": failed.audit.status(), "worker": failed.index, "watchdog": LIVENESS,
@@ -969,14 +1196,68 @@ fn stop(
     out: &Path,
     row: Value,
     slots: &mut [Slot],
-    mut terminate: impl FnMut(&mut Slot),
+    cleanup: impl FnOnce(&mut [Slot]),
 ) -> Result<(), String> {
     let published = publish(&out.join("STOP.json"), &row);
-    for slot in slots {
-        terminate(slot);
-    }
+    cleanup(slots);
     published.map_err(|e| format!("T13 STOP publication failed ({e}): {row}"))?;
     Err(format!("T13 panel stopped: {row}"))
+}
+
+// STOP has already been attempted. This budget is solely for a finishing
+// worker to flush its journal. It never renews game or worker availability.
+fn shutdown(
+    slots: &mut [Slot],
+    now: impl Fn() -> Instant,
+    mut pause: impl FnMut(Duration),
+    mut signal: impl FnMut(&mut Slot, bool) -> bool,
+    mut reap: impl FnMut(&mut Slot),
+) {
+    let deadline = now() + POLL * 2;
+    let mut immediate = Vec::new();
+    let mut candidates = Vec::new();
+    for slot in slots {
+        if slot.exit.is_none() && slot.audit.gap.is_some() && slot.audit.pending.is_some() {
+            candidates.push(slot);
+        } else {
+            signal(slot, true);
+            immediate.push(slot);
+        }
+    }
+    let mut finishing = Vec::new();
+    for slot in candidates {
+        if now() < deadline && slot.finishing() {
+            finishing.push(slot);
+        } else {
+            signal(slot, true);
+            immediate.push(slot);
+        }
+    }
+    // No peer or still-blocked game waits for a finisher. Cleanup time
+    // consumes the same budget for every remaining child.
+    for slot in immediate {
+        reap(slot);
+    }
+    while !finishing.is_empty() && now() < deadline {
+        finishing.retain_mut(|slot| {
+            if signal(slot, false) {
+                reap(slot);
+                false
+            } else {
+                true
+            }
+        });
+        let left = deadline.saturating_duration_since(now());
+        if !finishing.is_empty() && !left.is_zero() {
+            pause(POLL.min(left));
+        }
+    }
+    for slot in &mut finishing {
+        signal(slot, true);
+    }
+    for slot in finishing {
+        reap(slot);
+    }
 }
 
 pub(super) fn supervise(
@@ -1002,8 +1283,14 @@ pub(super) fn supervise(
             slot.poll(out, &mut common);
         }
         if let Some(row) = stop_row(&slots) {
-            return stop(out, row, &mut slots, |slot| {
-                slot.terminate(out, &mut common)
+            return stop(out, row, &mut slots, |slots| {
+                shutdown(
+                    slots,
+                    Instant::now,
+                    std::thread::sleep,
+                    Slot::signal,
+                    |slot| slot.reap(out, &mut common),
+                );
             });
         }
         if slots.iter().all(|slot| slot.exit.is_some()) {
