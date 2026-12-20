@@ -962,6 +962,303 @@ fn wide_direct_quote_needs_the_white_grant_after_all_green_symbols() {
     }
 }
 
+fn cookie_and_food(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let mut state = game(actor);
+    let cookie = cast_from_pool(&mut state, actor, "Tough Cookie", &[G], 1, &[]);
+    let &[first, food] = state.players[actor.index()].battlefield.as_slice() else {
+        panic!("expected just Tough Cookie and its Food");
+    };
+    assert_eq!(first, cookie);
+    assert_eq!(
+        CARD_DEFS[usize::from(state.objects.get(food).card_def)].name,
+        "Food Token"
+    );
+    (state, cookie, food)
+}
+
+fn enchant_with_abundant_growth(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    cast_from_pool(
+        state,
+        actor,
+        "Abundant Growth",
+        &[G],
+        0,
+        &[Target::Object(land)],
+    );
+}
+
+#[test]
+fn tough_cookie_saves_academys_printed_blue_only_when_the_green_grant_falls_short() {
+    use mtg_kernel::card_def::{CardType, CostComponent};
+    use mtg_kernel::state::StackItemKind;
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Colored(G)],
+        generic: 2,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        for (forest_first, enchanted, black) in [
+            (false, true, 0),
+            (false, true, 1),
+            (true, true, 0),
+            (false, false, 0),
+        ] {
+            let (mut state, cookie, food) = cookie_and_food(actor);
+            let def = &CARD_DEFS[usize::from(state.objects.get(cookie).card_def)];
+            assert_eq!(
+                def.activated_abilities[0].cost,
+                &[CostComponent::Mana(cost)]
+            );
+            let (academy, forest) = if forest_first {
+                let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+                (
+                    put(&mut state, actor, "Tolarian Academy", Zone::Battlefield),
+                    forest,
+                )
+            } else {
+                let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+                (academy, put(&mut state, actor, "Forest", Zone::Battlefield))
+            };
+            if enchanted {
+                enchant_with_abundant_growth(&mut state, actor, academy);
+            }
+            let floating = [0, 0, black, 0, 0, 0];
+            state.players[actor.index()].mana_pool = floating;
+            let life = state.players[actor.index()].life;
+            let expected = if black == 1 {
+                mana::PaymentPlan {
+                    taps: vec![(academy, G), (forest, G)],
+                    granted_taps: vec![academy],
+                    pool_used: floating,
+                    ..Default::default()
+                }
+            } else {
+                mana::PaymentPlan {
+                    taps: vec![(forest, G), (academy, U)],
+                    extra_spent: vec![(academy, 1)],
+                    ..Default::default()
+                }
+            };
+            from_priority(state, actor, |game, start| {
+                let sources = mana::gather_sources(actor, game);
+                assert_eq!(sources.len(), 2);
+                assert_eq!(sources[usize::from(forest_first)].id, academy);
+                assert_eq!(sources[usize::from(forest_first)].yield_per_tap, 2);
+                assert_eq!(sources[usize::from(!forest_first)].id, forest);
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 0, actor, game, false).as_ref(),
+                    Some(&expected)
+                );
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[&cost], 0, actor, game, false).as_ref(),
+                    Some(&expected)
+                );
+                // Both resolution quotes retain the original choice of payer.
+                let other = (forest_first || !enchanted || black == 1).then_some(&expected);
+                assert_eq!(mana::can_pay(&cost, 0, actor, game).as_ref(), other);
+                assert_eq!(
+                    mana::can_pay_owned(cost.pips, cost.generic, actor, game).as_ref(),
+                    other
+                );
+
+                let Decision::CastSpellOrPass {
+                    activatable_abilities,
+                    ..
+                } = next(game)
+                else {
+                    panic!("expected priority");
+                };
+                assert_eq!(
+                    activatable_abilities
+                        .iter()
+                        .filter(|&&a| a == (cookie, 0))
+                        .count(),
+                    1
+                );
+                let target = Target::Object(food);
+                act(game, Action::ActivateAbility(cookie, 0));
+                assert_eq!(
+                    next(game),
+                    Decision::ChooseTargets {
+                        player: actor,
+                        spell: cookie,
+                        remaining: 1,
+                        legal_targets: vec![target],
+                        can_finish: false,
+                    }
+                );
+                act(game, Action::ChooseTarget(target));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                let [item] = game.stack.as_slice() else {
+                    panic!("expected one activation");
+                };
+                assert_eq!(item.kind, StackItemKind::ActivatedAbility);
+                assert_eq!((item.source, item.controller), (cookie, actor));
+                assert_eq!(item.v4.activated_ability_index, Some(0));
+                assert_eq!(item.targets, [target]);
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0; 6]);
+                assert!(paid.restricted_mana_pool.0.is_empty());
+                assert_eq!(paid.life, life);
+                assert!(game.objects.get(academy).tapped && game.objects.get(forest).tapped);
+                assert!(!engine::object_has_type(game, food, CardType::Creature));
+                settled(game);
+                assert_eq!(game.objects.get(food).zone, Zone::Battlefield);
+                assert!(engine::object_has_type(game, food, CardType::Artifact));
+                assert!(engine::object_has_type(game, food, CardType::Creature));
+                assert_eq!(engine::effective_power(game, food), 4);
+                assert_eq!(engine::effective_toughness(game, food), 4);
+                assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+                assert!(!game.player_lost_life_this_turn_v1(actor));
+                assert!(!game
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .any(|event| matches!(event, CommittedEvent::LifeLoss { .. })));
+                let events = if black == 1 {
+                    [
+                        CommittedEvent::Tap { object: academy },
+                        added(actor, G),
+                        CommittedEvent::Tap { object: forest },
+                        added(actor, G),
+                    ]
+                } else {
+                    [
+                        CommittedEvent::Tap { object: forest },
+                        added(actor, G),
+                        CommittedEvent::Tap { object: academy },
+                        CommittedEvent::ManaAdded {
+                            player: actor,
+                            colors: vec![U, U],
+                        },
+                    ]
+                };
+                assert_eq!(payment_events(game, start), events);
+            });
+        }
+    }
+}
+
+#[test]
+fn tough_cookie_cannot_use_both_abilities_of_the_same_academy() {
+    for actor in [P0, P1] {
+        let (mut state, cookie, _) = cookie_and_food(actor);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        enchant_with_abundant_growth(&mut state, actor, academy);
+        from_priority(state, actor, |game, start| {
+            assert!(!first_ability_offered(game, cookie));
+            reject_tap(game, Action::ActivateAbility(cookie, 0));
+            assert!(!game.objects.get(academy).tapped);
+            assert!(payment_events(game, start).is_empty());
+        });
+    }
+}
+
+#[test]
+fn saved_academy_yield_counts_village_mana_only_for_a_creature_spell() {
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Colored(G)],
+        generic: 3,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        let (mut state, cookie, food) = cookie_and_food(actor);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        enchant_with_abundant_growth(&mut state, actor, academy);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        let village = put(&mut state, actor, "Rockface Village", Zone::Battlefield);
+        act(&mut state, Action::ActivateManaAbilityChoice(village, R));
+        let tags = state.players[actor.index()].restricted_mana_pool.0.clone();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].source.object, village);
+        from_priority(state, actor, |game, start| {
+            let expected = Some(mana::PaymentPlan {
+                taps: vec![(forest, G), (academy, U)],
+                extra_spent: vec![(academy, 1)],
+                restricted_pool_used: vec![0],
+                ..Default::default()
+            });
+            assert_eq!(mana::can_pay_spell(&cost, 0, actor, game, true), expected);
+            assert_eq!(mana::can_pay_spell(&cost, 0, actor, game, false), None);
+            // The activation costs one less but cannot use Village's red.
+            act(game, Action::ActivateAbility(cookie, 0));
+            act(game, Action::ChooseTarget(Target::Object(food)));
+            settled(game);
+            assert_eq!(game.players[actor.index()].restricted_mana_pool.0, tags);
+            assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+            assert_eq!(
+                payment_events(game, start),
+                [
+                    CommittedEvent::Tap { object: forest },
+                    added(actor, G),
+                    CommittedEvent::Tap { object: academy },
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![U, U]
+                    },
+                ]
+            );
+        });
+    }
+}
+
+#[test]
+fn wide_green_quote_keeps_the_first_grant_that_leaves_enough_for_x() {
+    use ManaColor::C;
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Colored(G)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        let mine = put(&mut state, actor, "Urza's Mine", Zone::Battlefield);
+        let plant = put(&mut state, actor, "Urza's Power Plant", Zone::Battlefield);
+        for land in [tower, mine] {
+            enchant_with_abundant_growth(&mut state, actor, land);
+        }
+        let mut printed = vec![(tower, C), (island, U), (mine, C), (plant, C)];
+        for _ in 0..124 {
+            printed.push((put(&mut state, actor, "Island", Zone::Battlefield), U));
+            printed.push((put(&mut state, actor, "Mountain", Zone::Battlefield), R));
+        }
+        // 257 mana at printed yields. Green from Tower costs two units
+        // of capacity, Mine costs one, and a final Forest costs none.
+        for (name, color) in [("Forest", G), ("Island", U)] {
+            let mut board = state.clone();
+            let last = put(&mut board, actor, name, Zone::Battlefield);
+            from_priority(board, actor, |game, _| {
+                for (x, payer) in [(253, tower), (254, mine), (255, last)] {
+                    let expected = (payer != last || color == G).then(|| {
+                        let mut taps = vec![(payer, G)];
+                        taps.extend(printed.iter().copied().filter(|&(id, _)| id != payer));
+                        if payer != last {
+                            taps.push((last, color));
+                        }
+                        mana::PaymentPlan {
+                            taps,
+                            granted_taps: if payer == last { vec![] } else { vec![payer] },
+                            extra_spent: [(tower, 2), (mine, 1), (plant, 1)]
+                                .into_iter()
+                                .filter(|&(id, _)| id != payer)
+                                .collect(),
+                            ..Default::default()
+                        }
+                    });
+                    assert_eq!(mana::can_pay_spell(&cost, x, actor, game, false), expected);
+                    assert_eq!(
+                        mana::can_pay_combined_spell(&[&cost], x, actor, game, false),
+                        expected
+                    );
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn polukranos_can_keep_academys_two_blue_even_at_one_life() {
     use ManaColor::{B, W};
