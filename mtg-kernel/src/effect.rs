@@ -21390,17 +21390,15 @@ fn library_filter_matches(
                 && def.cost.generic <= 1
         }
         LibraryCardFilter::BlueInstantV1 => {
-            // Painter's Servant may make every card blue (eternal wave E9a).
             def.has_type(CardType::Instant)
-                && (def.colors.contains(&crate::mana::ManaColor::U)
-                    || crate::eternal_legacy_e9a_v1::statics::painter_mask(state)
-                        & crate::card_def::mana_color_mask(crate::mana::ManaColor::U)
-                        != 0)
+                && crate::eternal_legacy_e9a_v1::statics::card_has_color(
+                    state,
+                    binding.object,
+                    crate::mana::ManaColor::U,
+                )
         }
         LibraryCardFilter::ColorlessCreatureV1 => {
-            is_creature
-                && def.colors.is_empty()
-                && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0
+            is_creature && crate::engine::object_color_mask(state, binding.object) == 0
         }
         LibraryCardFilter::InstantOrFlashV1 => {
             def.has_type(CardType::Instant) || def.keywords.has(crate::card_def::Keywords::FLASH)
