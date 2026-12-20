@@ -1387,7 +1387,7 @@ pub fn play_seeded_game_tallied(
 }
 
 /// The strict dealt census uses the usual JSONL game and seed streams.
-/// Only this entry point requests by-name hand knowledge. The third result
+/// This entry point requests by-name hand knowledge. The third result
 /// describes this attempt's actual reset, independently of how play ended.
 pub(crate) fn play_strict_dealt_game_tallied_v2(
     decks: [&Deck; 2],
@@ -1420,6 +1420,40 @@ pub(crate) fn drive_uniform_attempt_with_options(
         action_seed,
     };
     drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, None)
+}
+
+/// One in-process client Swiss attempt. The runner already chose the physical
+/// chairs, episode and both streams, including any retry. Keep the projection
+/// in sync with the ordinary typed pilot in cube_seat_v1::uniform_attempt.
+pub(crate) fn drive_client_swiss_attempt_v2(
+    spec: &crate::cube_seat_v1::AttemptSpec<'_>,
+    caps: &GameCaps,
+) -> (crate::cube_seat_v1::AttemptOutcome, CubeDealtResetV2) {
+    let setup = GameSetup {
+        decks: spec.decks,
+        seats: spec.seats,
+        episode: spec.episode,
+        env_seed: spec.env_seed,
+        action_seed: spec.action_seed,
+    };
+    let mut reset = CubeDealtResetV2::Unconfirmed;
+    let (decisions, end, tally) =
+        drive_uniform_attempt(&setup, caps, true, false, Some(&mut reset));
+    let outcome = crate::cube_seat_v1::AttemptOutcome {
+        decisions,
+        physical_decisions: tally.physical_decisions,
+        policy_steps: tally.policy_steps,
+        end,
+        last_action_source: tally.last_action_source,
+        first_player_seat: tally.first_player_seat,
+        last_acting_seat: if decisions == 0 {
+            None
+        } else {
+            tally.last_acting_seat
+        },
+        pilot_sample: tally.pilot_sample,
+    };
+    (outcome, reset)
 }
 
 /// The caller owns the reset result across unwinding, just like the tally.
