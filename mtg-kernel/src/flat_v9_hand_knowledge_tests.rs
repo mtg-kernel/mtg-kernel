@@ -63,10 +63,18 @@ fn pass_until(game: &mut FastActorSessionV1, ready: impl Fn(&[ActionSemanticV1])
 }
 
 fn miracle(observer: PlayerId, world: World) -> Miracle {
+    miracle_in_mode(observer, world, true)
+}
+
+fn miracle_in_mode(observer: PlayerId, world: World, by_name: bool) -> Miracle {
     let owner = observer.opponent();
     let mut state = ready_state_for(owner);
-    state.enable_hand_knowledge_by_name_v2();
-    assert!(state.hand_knowledge_by_name_v2);
+    if by_name {
+        state.enable_hand_knowledge_by_name_v2();
+        assert!(state.hand_knowledge_by_name_v2);
+    } else {
+        assert!(!state.hand_knowledge_by_name_v2);
+    }
     assert!(!state.hand_departures_by_name_v1);
     state.starting_player = observer;
     for seat in SEATS {
@@ -525,11 +533,7 @@ impl Miracle {
         assert_eq!(input.action_ref_card_ids, cards);
     }
 
-    fn at_window(&self, window: Window, reused: &mut Scorer) -> (Reading, ObservationV6) {
-        let raw = self.check_source(&self.game);
-        let fresh = Scorer::default().read(&self.game);
-        self.check_nodes(window, &fresh);
-
+    fn reloaded(&self) -> FastActorSessionV1 {
         // Serialize the game, then rebuild the surface from the saved bytes.
         // The fixture importer gives the new environment its own revision.
         let bytes = serde_json::to_vec(self.game.game_state()).unwrap();
@@ -546,10 +550,19 @@ impl Miracle {
             self.game.game_state().flat_v9_history_v1,
             loaded.game_state().flat_v9_history_v1
         );
+        loaded
+    }
+
+    fn at_window(&self, window: Window, reused: &mut Scorer) -> (Reading, ObservationV6) {
+        let raw = self.check_source(&self.game);
+        let fresh = Scorer::default().read(&self.game);
+        self.check_nodes(window, &fresh);
+
+        let loaded = self.reloaded();
         assert_eq!(self.check_source(&loaded), raw);
         let after = reused.read(&loaded);
         let mut binding = fresh.decision.v4.binding;
-        binding.0.environment_revision = d.environment_revision;
+        binding.0.environment_revision = decision_v1(&loaded).environment_revision;
         assert_eq!(binding, after.decision.v4.binding);
         assert_same(&fresh, &after);
         assert_same(&after, &Scorer::default().read(&loaded));
@@ -773,3 +786,248 @@ fn flat_v9_by_name_shared_cache_rechecks_mode_on_an_identical_action_binding() {
         assert_eq!(cached_rows(&legacy, &mut reused), old);
     }
 }
+
+// Bind the parent's in-memory export to a separate read of the same decision.
+// JSON number equality alone would miss a change in the sign of zero.
+fn check_exported_tensor(tensor: &serde_json::Value, read: &Reading) {
+    use crate::native_flat_tensorizer_v2::{
+        NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2, NATIVE_FLAT_EDGE_FEATURE_DIM_V2,
+    };
+    use crate::native_flat_tensorizer_v9::{V9_OBJECT_FEATURE_DIM_V1, V9_STATE_FEATURE_DIM_V1};
+    use serde::Deserialize;
+
+    let t = &read.input;
+    assert_eq!(t.state.len(), V9_STATE_FEATURE_DIM_V1);
+    assert_eq!(
+        t.object_features.len(),
+        t.object_node_ids.len() * V9_OBJECT_FEATURE_DIM_V1
+    );
+    assert_eq!(
+        t.edge_features.len(),
+        t.edge_source_indices.len() * NATIVE_FLAT_EDGE_FEATURE_DIM_V2
+    );
+    assert_eq!(
+        t.action_ref_features.len(),
+        read.rows.action_refs.len() * NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2
+    );
+    for (i, reference) in read.rows.action_refs.iter().enumerate() {
+        let start = i * NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2;
+        let mut roles = [0.0; 10];
+        roles[reference.projection_role_id as usize] = 1.0;
+        assert_eq!(&t.action_ref_features[start..start + roles.len()], &roles);
+    }
+    assert_eq!(tensor.as_object().unwrap().len(), 14);
+    for (key, expected) in [
+        ("state", &t.state),
+        ("object_features", &t.object_features),
+        ("edge_features", &t.edge_features),
+        ("action_features", &t.action_features),
+        ("action_ref_features", &t.action_ref_features),
+    ] {
+        let values = Vec::<f32>::deserialize(&tensor[key]).unwrap();
+        assert_eq!(bits(&values), bits(expected), "{key}");
+    }
+    for (key, expected) in [
+        ("object_card_ids", &t.object_card_ids),
+        ("object_groups", &t.object_groups),
+        ("object_node_ids", &t.object_node_ids),
+        ("edge_source_indices", &t.edge_source_indices),
+        ("edge_target_indices", &t.edge_target_indices),
+        ("action_ref_card_ids", &t.action_ref_card_ids),
+        ("action_ref_action_indices", &t.action_ref_action_indices),
+        ("action_ref_node_indices", &t.action_ref_node_indices),
+        ("pairing_node_indices", &read.pairs),
+    ] {
+        let values = Vec::<i64>::deserialize(&tensor[key]).unwrap();
+        assert_eq!(&values, expected, "{key}");
+    }
+}
+
+struct MiracleExport {
+    case: serde_json::Value,
+    read: Reading,
+}
+
+impl Miracle {
+    fn export(&self, window: Window, supplier_slot: usize) -> MiracleExport {
+        let d = decision_v1(&self.game);
+        let case = case_export_v1(&self.game, String::new()).expect("live Miracle export");
+        let obs = &case["observation"];
+        assert!(obs.is_object());
+        assert_eq!(*obs, self.game.flat_v9_observation_json_v1(d).unwrap());
+        assert_eq!(obs["step_index"], d.step);
+        assert_eq!(obs["physical_decision_id"], d.physical_decision_id);
+        assert_eq!(obs["substep_index"], d.substep_index);
+        assert_eq!(obs["substep_count"], d.substep_count);
+        let owner = self.observer.opponent().index();
+        let known = obs["known_hand_cards"][owner].as_array().unwrap();
+        assert_eq!(known.len(), 2);
+        let state = self.game.game_state();
+        let live = |id| serde_json::to_value(card_ref(state, id).unwrap()).unwrap();
+        let supplier = live(self.supplier);
+        assert_eq!(known[supplier_slot]["stable"], supplier);
+        assert_eq!(known[1 - supplier_slot]["stable"], live(self.shown));
+        let stack = &obs["projection"]["stack"];
+        let history = &obs["extensions"]["historical_public_sources"];
+        assert_eq!(stack[0]["source"], supplier);
+        assert_eq!(history[0]["source"], supplier);
+
+        // check_actions binds these candidates to the full ordered menu,
+        // executable answers and scorer references at each policy index.
+        let (_, rows) = self.game.current_origin_and_candidates_v9().unwrap();
+        let actions = case["legal_actions"].as_array().unwrap();
+        assert_eq!(actions.len(), d.legal_action_count as usize);
+        assert_eq!(actions.len(), rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let wire =
+                crate::rl::make_legal_action_v5(i as u32, row.semantic.clone(), None).unwrap();
+            assert_eq!(actions[i]["selected_index"], i as u32);
+            assert_eq!(actions[i], serde_json::to_value(wire).unwrap());
+        }
+        match window {
+            Window::Response => assert_eq!(stack.as_array().unwrap().len(), 1),
+            Window::Target => assert_eq!(actions[0]["semantic"]["target"]["source"], supplier),
+            Window::Placed => assert_eq!(stack[1]["targets"][0]["source"], supplier),
+        }
+        let read = Scorer::default().read(&self.game);
+        check_exported_tensor(&case["tensor"], &read);
+        MiracleExport { case, read }
+    }
+
+    fn by_name_export(&self, window: Window, supplier_slot: usize) -> MiracleExport {
+        self.check_source(&self.game);
+        let export = self.export(window, supplier_slot);
+        self.check_nodes(window, &export.read);
+        export
+    }
+
+    fn check_legacy_twin(&self, first: &MiracleExport) {
+        let legacy = miracle_in_mode(self.observer, World::First, false);
+        let (a, b) = (legacy.game.game_state(), self.game.game_state());
+        assert!(!a.hand_knowledge_by_name_v2);
+        assert!(!a.hand_departures_by_name_v1);
+        assert_eq!(decision_v1(&legacy.game), decision_v1(&self.game));
+        assert_eq!(a.flat_v9_history_v1, b.flat_v9_history_v1);
+        for seat in SEATS {
+            let (old, fresh) = (&a.players[seat.index()], &b.players[seat.index()]);
+            assert_eq!(old.library, fresh.library);
+            assert_eq!(old.hand, fresh.hand);
+        }
+        for (id, generation) in [(self.supplier, 1), (self.shown, 3)] {
+            assert_eq!(a.objects.get(id).zone_change_count, generation);
+            assert_eq!(b.objects.get(id).zone_change_count, generation);
+        }
+
+        // Both reveals establish distinct cards. Before the first answer
+        // the complete reference inputs collide, including wire metadata.
+        let old = legacy.export(Window::Response, 0);
+        assert_eq!(old.case["observation"], first.case["observation"]);
+        assert_eq!(old.case["legal_actions"], first.case["legal_actions"]);
+        assert_ne!(old.case["tensor"], first.case["tensor"]);
+
+        let (linked, detached) = (&old.read, &first.read);
+        let raw = object_node_to_raw_v9(linked.rows.view(&linked.decision.v4)).unwrap();
+        assert_eq!(raw, [0, 1, 2]);
+        assert_eq!(linked.rows.objects, detached.rows.objects[..3]);
+        assert_eq!(linked.input.object_node_ids, [0, 1, 2]);
+        assert_eq!(detached.input.object_node_ids, [0, 1, 2, 3]);
+        assert_eq!(
+            linked.input.object_card_ids,
+            detached.input.object_card_ids[..3]
+        );
+        assert_eq!(
+            linked.input.object_groups,
+            detached.input.object_groups[..3]
+        );
+        let ext = &linked.decision.v4.extensions;
+        assert!(ext.appended_object_indices.is_empty());
+        assert_eq!(ext.historical_public_sources.len(), 1);
+        let source = &ext.historical_public_sources[0];
+        assert_eq!(
+            source.context,
+            HistoricalSourceContextV7::Stack { stack_index: 0 }
+        );
+        assert_eq!(source.stack_item_kind, StackItemKindV2::TriggeredAbility);
+        assert_eq!(source.model_object_index, 1);
+        let links: Vec<_> = linked
+            .rows
+            .relations
+            .iter()
+            .filter(|r| r.role == Role::StackTarget)
+            .map(|r| (r.source_object, r.target_object))
+            .collect();
+        assert_eq!(links, [(Some(1), Some(1))]);
+        // The two KnownHand loops and the PendingContext loop keep their
+        // roles and order. Only the last loop changes its endpoints.
+        assert_eq!(
+            bits(&linked.input.edge_features),
+            bits(&detached.input.edge_features)
+        );
+        assert_eq!(linked.input.edge_source_indices, [1, 2, 1]);
+        assert_eq!(linked.input.edge_target_indices, [1, 2, 1]);
+        assert_eq!(detached.input.edge_source_indices, [1, 2, 3]);
+        assert_eq!(detached.input.edge_target_indices, [1, 2, 3]);
+        legacy.check_actions(Window::Response, linked, &raw);
+
+        // A saved original game must still use the linked graph on reload.
+        let loaded = legacy.reloaded();
+        assert!(!loaded.game_state().hand_knowledge_by_name_v2);
+        assert!(!loaded.game_state().hand_departures_by_name_v1);
+        assert_eq!(case_export_v1(&loaded, String::new()).unwrap(), old.case);
+        assert_same(linked, &Scorer::default().read(&loaded));
+    }
+}
+
+#[test]
+fn flat_v9_miracle_same_response_transport_requires_distinct_hand_graphs() {
+    for observer in SEATS {
+        let mut x = miracle(observer, World::First);
+        let mut y = miracle(observer, World::Second);
+        let mut forest = miracle(observer, World::RevealForest);
+        for window in [Window::Response, Window::Target, Window::Placed] {
+            let first = x.by_name_export(window, 0);
+            if window == Window::Response {
+                x.check_legacy_twin(&first);
+            }
+            let second = y.by_name_export(window, 1);
+            let control = forest.by_name_export(window, 0);
+            assert_eq!(
+                first.case["observation"]["known_hand_cards"],
+                second.case["observation"]["known_hand_cards"]
+            );
+            let actions = &first.case["legal_actions"];
+            if window == Window::Target {
+                // The offered stack target still names its actual supplier.
+                assert_ne!(
+                    actions[0]["semantic"],
+                    second.case["legal_actions"][0]["semantic"]
+                );
+                assert_eq!(actions[1], second.case["legal_actions"][1]);
+            } else {
+                assert_eq!(*actions, second.case["legal_actions"]);
+            }
+            assert_eq!(x.answers(), y.answers());
+            assert_same(&first.read, &second.read);
+            assert_eq!(*actions, control.case["legal_actions"]);
+            let shown = if window == Window::Response { 2 } else { 1 };
+            assert_eq!(
+                first.read.input.object_card_ids[shown],
+                i64::from(token(FANATIC))
+            );
+            assert_eq!(
+                control.read.input.object_card_ids[shown],
+                i64::from(token("Forest"))
+            );
+            for fixture in [&mut x, &mut y, &mut forest] {
+                match window {
+                    Window::Response => fixture.cast(),
+                    Window::Target => fixture.target(),
+                    Window::Placed => (),
+                }
+            }
+        }
+    }
+}
+
+#[path = "flat_v9_nightmare_payment_tests.rs"]
+mod nightmare_payment;
