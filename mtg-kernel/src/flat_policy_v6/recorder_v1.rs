@@ -7,7 +7,10 @@
 //! While off, the scoring encode reads one thread-local flag and nothing
 //! else, so no decision, tensor or journal byte changes.
 //!
-//! Each episode writes `<dir>/<label>.json`, streamed as the game is played:
+//! Each episode streams one JSON file as the game is played. Plain labels
+//! retain `<dir>/<label>.json`. For other T13 labels the filename retains
+//! the arm and key, followed by `-~` and the lowercase SHA-256 of the full
+//! UTF-8 label, then `.json`. The record always carries the original label:
 //!
 //! ```text
 //! {"label": <label>, "session": <kind>, "visits": [
@@ -109,24 +112,50 @@ pub(crate) fn recording_v1() -> bool {
     ACTIVE.with(Cell::get)
 }
 
-/// Opens `<dir>/<label>.json` (which must not exist) and records every
-/// decision FlatV9 encodes on this thread until `end_episode_v1`; `session`
-/// names the session settings the episode plays under.
-pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result<(), String> {
-    if label.is_empty()
-        || !label
+// Standard Cube ids contain ':' and '/'. Keep them in the record, never
+// in a path component. '~' is outside the alphabet of all plain labels.
+fn record_filename(label: &str, session: &str) -> Result<String, String> {
+    if !label.is_empty()
+        && label
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(format!("recorder label {label:?} is not a plain file name"));
+        return Ok(format!("{label}.json"));
     }
+    if session == SESSION_T13_V1 {
+        for arm in ["initial-weights", "uniform"] {
+            let Some((key, id)) = label
+                .strip_prefix(arm)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.split_once('-'))
+            else {
+                continue;
+            };
+            if key.len() == 5
+                && key.bytes().all(|b| b.is_ascii_digit())
+                && !id.is_empty()
+                && !id.chars().any(char::is_control)
+            {
+                let digest = Sha256::digest(label.as_bytes());
+                return Ok(format!("{arm}-{key}-~{digest:x}.json"));
+            }
+        }
+    }
+    Err(format!("recorder label {label:?} is not a plain file name"))
+}
+
+/// Opens the episode's file (which must not exist) and records every
+/// decision FlatV9 encodes on this thread until `end_episode_v1`; `session`
+/// names the session settings the episode plays under.
+pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result<(), String> {
+    let filename = record_filename(label, session)?;
     EPISODE.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_some() {
             return Err("a recorded episode is already open".to_owned());
         }
         std::fs::create_dir_all(dir).map_err(io_error)?;
-        let path = dir.join(format!("{label}.json"));
+        let path = dir.join(filename);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -339,4 +368,78 @@ fn record_v1(
     episode.pending = Some(PendingV1 { decision: d, visit });
     episode.last = Some(d);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const STANDARD: &str = "uniform-00007-3:toy/3:run/u0/j0/s0";
+
+    #[test]
+    fn only_t13_can_store_nonplain_episode_ids() {
+        let fixture = "cube-engine-windows-fixture";
+        for session in [fixture, SESSION_T13_V1] {
+            for label in [
+                "",
+                "../x",
+                "uniform-../x",
+                "uniform-000/1-foo",
+                "other-00001-a/b",
+            ] {
+                assert!(record_filename(label, session).is_err());
+            }
+            let plain = "initial-weights-00007-safe_1.0";
+            assert_eq!(
+                record_filename(plain, session).unwrap(),
+                format!("{plain}.json")
+            );
+        }
+        assert!(record_filename(STANDARD, fixture).is_err());
+        let name = record_filename(STANDARD, SESSION_T13_V1).unwrap();
+        assert_eq!(
+            name,
+            "uniform-00007-~96c71df12f8e3274a7f2d7936cd8a320b6ef41f309328f3e8dc949668be78bd9.json"
+        );
+        let hostile = "uniform-00007-../../other:dir\\file";
+        let safe = record_filename(hostile, SESSION_T13_V1).unwrap();
+        assert_eq!(Path::new(&safe).components().count(), 1);
+        assert!(safe.starts_with("uniform-00007-~"));
+        assert!(!safe.contains(['/', '\\', ':']));
+    }
+
+    #[test]
+    fn t13_keeps_logical_labels_and_never_replaces_an_episode() {
+        let dir = std::env::temp_dir().join(format!("t13-records-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut paths = Vec::new();
+        for label in [
+            STANDARD,
+            "initial-weights-00007-3:toy/3:run/u0/j0/s0",
+            "uniform-00007-3:a/b/3:run/u0/j0/s0",
+            "uniform-00007-3:a:b/3:run/u0/j0/s0",
+            "uniform-00007-legacy",
+        ] {
+            assert!(!recording_v1());
+            begin_episode_v1(&dir, label, SESSION_T13_V1).unwrap();
+            assert!(recording_v1());
+            assert_eq!(end_episode_v1("fixture").unwrap(), 0);
+            let path = dir.join(record_filename(label, SESSION_T13_V1).unwrap());
+            let bytes = fs::read(&path).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["label"], label);
+            assert_eq!(record["session"], SESSION_T13_V1);
+            assert_eq!(record["visit_count"], 0);
+            assert!(begin_episode_v1(&dir, label, SESSION_T13_V1).is_err());
+            assert!(!recording_v1());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            paths.push(path);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), paths.len());
+        for path in paths {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
 }
