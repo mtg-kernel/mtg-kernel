@@ -6,6 +6,7 @@ const key = prefix + version;
 const files = [
   "./", "./index.html", "./manifest.webmanifest", "./eye.svg", "./icon-192.png", "./icon-512.png",
   "./play.css", "./basilisk.webp", "./app.js", "./board.js", "./ui.js",
+  "./controller.js", "./match.js", "./priority.js", "./spellbench-license.txt",
   "./worker.js", "./store.js", "./runtime.js", "../engine/engine.js",
   "./cards.json", "./assets.json", "./play.wasm.gz", "./basilisk-4.bin",
 ].map(path => new URL(path, self.registration.scope).href);

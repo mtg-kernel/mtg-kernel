@@ -1,4 +1,6 @@
 import { badge, button, el, icon, show } from "./ui.js";
+import { passAction, passOptions, stage, stops } from "./priority.js";
+import { score } from "./match.js";
 
 const seat = id => id === "p0" ? "You" : "Basilisk";
 const describe = id => id.replaceAll("_", " ").replace(/^\w/, c => c.toUpperCase());
@@ -134,8 +136,8 @@ function hue(rules) {
 
 // All choices are the bound public indices from this prompt. Card shortcuts
 // are secondary views over the same list, including targets and duplicates.
-export function board({ frame, active, catalog, gameMenu, changes, play, autoPass, stop }) {
-  const { prompt, opening, canAutoPass } = frame;
+export function board({ frame, active, catalog, gameMenu, changes, play, manual, passing, stop, passTo }) {
+  const { prompt, opening } = frame;
   const { state, actions } = prompt;
   const field = state.public;
   const combat = combatNotes(field.combat);
@@ -155,10 +157,12 @@ export function board({ frame, active, catalog, gameMenu, changes, play, autoPas
       }
       if (edge.exiled_by?.handle === card.stable.handle) links.push("Exiled " + ref(edge.object));
     }
-    show(faceName(card) + " [" + card.stable.handle + "]", cardDetails(card, catalog),
+    // Keep a single legal shortcut above long rules text on small screens.
+    show(faceName(card) + " [" + card.stable.handle + "]",
+      rows.length === 1 ? choices(rows) : null, cardDetails(card, catalog),
       ...links.map(text => el("p", "relation", text)),
       combat.has(card.stable.handle) ? el("p", "combat", combat.get(card.stable.handle)) : null,
-      rows.length ? choices(rows) : null,
+      rows.length > 1 ? choices(rows) : null,
       back ? button("plain wide", [icon("back"), "Back"], back) : null);
   };
   function tile(card, back) {
@@ -230,15 +234,32 @@ export function board({ frame, active, catalog, gameMenu, changes, play, autoPas
     show("Zones & stack", list);
   }
 
+  const series = active.bestOfThree ? el("small", "match-score", "Game " + (active.games.length + 1) +
+    " · You " + score(active.games).join("–") + " Basilisk") : null;
   const top = el("header", "turn",
-    el("div", "", el("strong", "", opening ? "Opening hand" :
+    el("div", "turn-title", el("strong", "", opening ? "Opening hand" :
       "Turn " + field.turn + " · " + (field.active_player === "p0" ? "Your turn" : "Basilisk’s turn")),
     el("small", "", opening ? (active.startingSeat ? "You draw first" : "You play first") : phaseName(field.phase))),
     opening ? null : button("round", icon("history"), changes, "Recent changes"),
     button("round", icon("stack"), zones, "Zones and stack"),
-    button("round", icon("menu"), gameMenu, "Game menu"));
+    button("round", icon("menu"), gameMenu, "Game menu"),
+    series ? el("div", "matchline", series, active.timed ? el("small", "clock") : null) : null);
 
-  const pass = actions.find(a => a.label === "Pass priority");
+  const pass = passAction(frame);
+  const options = passOptions(frame, manual);
+  const to = option => passTo(pass, option);
+  const more = () => show("Pass options",
+    el("p", "intro", "Stop at the next chance to act if Basilisk responds, the board changes or a choice is required."),
+    ...options.map(option => button("row", option.label, () => to(option))));
+
+  const track = el("div", "phases");
+  track.setAttribute("aria-label", "Turn phases");
+  for (const [i, [target, label]] of stops.entries()) {
+    const option = options.find(o => o.target === target);
+    const cell = option && !passing ? button("", label, () => to(option), "Pass to " + label) : el("span", "", label);
+    if (i === stage(field.phase)) cell.setAttribute("aria-current", "step");
+    track.append(cell);
+  }
   const keep = opening && actions.find(a => a.label.startsWith("Keep "));
   const mulligan = opening && actions.find(a => a.label.startsWith("Mulligan "));
   const [task, selected] = decisionInfo(field, selecting, actions);
@@ -249,10 +270,14 @@ export function board({ frame, active, catalog, gameMenu, changes, play, autoPas
   if (keep && mulligan) {
     bar.append(action(mulligan, "secondary"), action(keep, "primary"));
   } else if (pass) {
-    if (autoPass && canAutoPass) {
-      bar.append(button("secondary", "Stop auto-pass", stop), action(pass, "primary"));
+    if (passing) {
+      bar.append(el("span", "passing", passing), button("secondary", "Stop", stop));
     } else {
-      bar.append(picker, action(pass, "primary"));
+      const next = options[0];
+      const group = el("div", "advance",
+        button("primary", next.label, () => to(next)));
+      if (options.length > 1) group.append(button("primary more", icon("down"), more, "Pass options"));
+      bar.append(picker, group);
     }
   } else {
     if (!opening) {
@@ -288,7 +313,7 @@ export function board({ frame, active, catalog, gameMenu, changes, play, autoPas
     strip(state.own_hand, "hand", "Your hand is empty"));
   return [top, el("section", "battle", side(1),
     strip(field.battlefield[1], "opponent", "Basilisk’s battlefield"), stack,
-    el("div", "divider", icon("swords")),
+    track,
     strip(field.battlefield[0], "you", "Your battlefield"), side(0)),
     el("div", "decisions", hand,
       search ? el("div", "search", el("h3", "", "Library"), strip(search.cards, "library", "No cards to choose")) : null), bar];

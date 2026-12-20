@@ -59,6 +59,7 @@ OPTIONAL_ENGINE_FILES = (
 
 REQUIRED_PLAY_FILES = (
     "index.html", "app.js", "worker.js", "runtime.js", "store.js", "ui.js", "board.js",
+    "controller.js", "match.js", "priority.js", "spellbench-license.txt",
     "manifest.webmanifest", "sw.js", "play.css", "basilisk.webp", "eye.svg",
     "icon-192.png", "icon-512.png",
 )

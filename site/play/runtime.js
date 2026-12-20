@@ -66,16 +66,27 @@ export function recentChanges(recent, before, after) {
   return notes.length ? [{ turn: next?.turn ?? after.turn, notes }, ...recent].slice(0, 20) : recent;
 }
 
+// Durations vary by device and must never enter the replay fingerprint.
+export function requestFrame(runtime, message, onTime) {
+  const { botMillis, ...frame } = runtime.engine.request(message);
+  onTime?.(botMillis);
+  return frame;
+}
+
 export async function restore(runtime, game, onStep) {
-  if (game.revision !== runtime.revision) {
+  // Only the original, published single-game sampler can be migrated. As
+  // with a same-build resume every prompt (including the last) must match.
+  const original = game.revision === "268270906947cdf91f0fb19ebca90e67c3572cf3ef102f750671d2a33e7a5472" &&
+    !game.games && !game.setup.search && !game.setup.timed && game.checksum;
+  if (game.revision !== runtime.revision && !original) {
     throw new Error("This save uses an older engine. End the saved game to start a new one.");
   }
-  let frame = runtime.engine.request({ op: "new_game", ...game.setup });
+  let frame = requestFrame(runtime, { op: "new_game", ...game.setup });
   const mismatch = "The saved decisions no longer match. The save has been left untouched.";
   for (const { checksum, action_index } of game.answers) {
     if (!frame.prompt || await fingerprint(frame) !== checksum) throw new Error(mismatch);
     const before = frame;
-    frame = runtime.engine.request({ op: "answer", prompt_seq: frame.prompt.prompt_seq, action_index });
+    frame = requestFrame(runtime, { op: "answer", prompt_seq: frame.prompt.prompt_seq, action_index });
     onStep?.(before, frame);
   }
   if ((game.answers.length || game.checksum !== undefined) && await fingerprint(frame) !== game.checksum) {

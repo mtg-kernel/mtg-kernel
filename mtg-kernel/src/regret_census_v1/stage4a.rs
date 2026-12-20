@@ -71,6 +71,7 @@ mod identity;
 mod interchange;
 mod labels;
 mod pathlog;
+pub(crate) mod pauper_play;
 mod play;
 mod policy_ensemble;
 pub(crate) mod process_cpu;
