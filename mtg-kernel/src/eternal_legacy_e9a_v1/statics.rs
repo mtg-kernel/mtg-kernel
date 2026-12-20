@@ -37,7 +37,7 @@ pub(crate) const WUBRG: u8 = 0x1f;
 
 /// Painter's color and Lattice's type and color effects precede layer 6
 /// ability loss. Keep the earlier loss of printed text from a basic land
-/// type setter (305.7), such as Spreading Seas on an imprisoned Painter.
+/// type setter (305.7).
 /// The E8a check also covers Alpine Moon, which requires a printed land.
 pub(crate) fn painter_or_lattice_sources(
     state: &GameState,
