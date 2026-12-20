@@ -374,14 +374,29 @@ fn check_reset(
 ) -> Result<CubeDealtResetV2, String> {
     let seat = row.get("first_player_seat").ok_or(INVALID)?;
     let watchdog = is_watchdog_end(end);
+    // The client pilot never reports a watchdog itself. The runner masks
+    // these fields on a stall. A caught panic retains the first seat if
+    // the typed reset returned successfully, even before a single decision.
+    if watchdog
+        && [
+            "first_player_seat",
+            "last_acting_seat",
+            "last_acting_arm",
+            "last_action_source",
+            "physical_decisions",
+            "policy_steps",
+        ]
+        .iter()
+        .any(|&key| !row[key].is_null())
+    {
+        return Err(INVALID.into());
+    }
     let bound = matches!(end, GameEnd::Terminal { code, classification, reason }
         if code == "fail_closed" && classification == "halted"
             && reason.starts_with("engine_halted:StepBoundExceeded:source:"));
     let failure = matches!(end, GameEnd::SessionError { .. } | GameEnd::Panic { .. });
     let status = match entry["reset"]["status"].as_str() {
-        Some("confirmed_by_name_v2")
-            if *seat == first || watchdog || matches!(end, GameEnd::Panic { .. }) =>
-        {
+        Some("confirmed_by_name_v2") if *seat == first || watchdog => {
             CubeDealtResetV2::ConfirmedByNameV2
         }
         Some("opening_work_bound") if decisions == 0 && (watchdog || (*seat == first && bound)) => {

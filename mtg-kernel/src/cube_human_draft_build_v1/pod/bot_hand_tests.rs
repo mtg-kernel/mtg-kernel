@@ -243,6 +243,19 @@ fn issue1342_swiss_retries_join_once_even_with_reversed_finishes() {
     forged["bot_hand_evidence"]["attempts"][0]["reset"] =
         valid["bot_hand_evidence"]["attempts"][1]["reset"].clone();
     rejects(forged);
+    // A panic on the initial reset has no first seat. Both the genuine
+    // zero-decision post-reset panic and the unconfirmed one can retry.
+    let mut panic = payloads[1].clone();
+    assert_eq!(panic["attempts"][0]["stop_kind"], "panic");
+    assert_eq!(panic["attempts"][0]["decisions"], 0);
+    assert_eq!(
+        panic["attempts"][0]["first_player_seat"],
+        panic["chairs"][0]
+    );
+    panic["attempts"][0]["first_player_seat"] = Value::Null;
+    rejects(panic.clone());
+    panic["bot_hand_evidence"]["attempts"][0]["reset"] = json!({"status": "unconfirmed"});
+    assert!(pilot.plan.check_game(&panic, Required::ByNameV2).unwrap());
     let mut skipped = valid.clone();
     skipped["bot_hand_evidence"]["attempts"][1]["reset"] =
         valid["bot_hand_evidence"]["attempts"][0]["reset"].clone();
@@ -311,6 +324,20 @@ fn issue1342_swiss_loss_is_neither_a_reset_nor_a_score() {
         "confirmed_by_name_v2"
     );
     assert_eq!(value["scores"], Value::Null);
+    for (key, field) in [
+        ("first_player_seat", json!(table.chairs[0])),
+        ("physical_decisions", json!(0)),
+        ("policy_steps", json!(0)),
+        ("last_action_source", json!(1)),
+    ] {
+        let mut stale = value.clone();
+        stale["attempts"][0][key] = field;
+        assert!(live.plan.check_game(&stale, Required::ByNameV2).is_err());
+    }
+    let mut stale = value.clone();
+    stale["attempts"][0]["last_acting_seat"] = json!(table.chairs[1]);
+    stale["attempts"][0]["last_acting_arm"] = json!("bot");
+    assert!(live.plan.check_game(&stale, Required::ByNameV2).is_err());
     let mut forged = value;
     forged["scores"] = json!([1, -1]);
     assert!(live.plan.check_game(&forged, Required::ByNameV2).is_err());
