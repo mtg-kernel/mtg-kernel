@@ -777,6 +777,11 @@ fn cabal_ritual_adds_three_black_or_five_with_threshold() {
 }
 
 #[test]
+fn erode_offers_the_stolen_metamorphs_last_controller_a_search() {
+    crate::eternal_cube_c1a_v1::metamorph_search::check("Erode", Zone::Graveyard);
+}
+
+#[test]
 fn erode_destroys_and_its_controller_may_fetch_a_tapped_basic() {
     let mut state = islands();
     let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
