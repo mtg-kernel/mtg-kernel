@@ -13,6 +13,9 @@ use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::trigger;
 
+#[path = "standard_lands_v1/animation_colors.rs"]
+mod animation_colors;
+
 const PAINLANDS: [(&str, [ManaColor; 2]); 10] = [
     ("Adarkar Wastes", [ManaColor::W, ManaColor::U]),
     ("Battlefield Forge", [ManaColor::R, ManaColor::W]),
@@ -86,12 +89,19 @@ const MONO_LANDS: [&str; 5] = [
 ];
 
 fn ready() -> GameState {
+    ready_at(PlayerId::P0, Step::Main1)
+}
+
+fn ready_at(player: PlayerId, step: Step) -> GameState {
     let plains = card_id_by_name("Plains").unwrap();
-    let mut state =
-        GameState::new_from_libraries(&[plains; 30], &[plains; 30], |_| "Plains".into(), 0x4c4e44);
-    state.step = Step::Main1;
-    state.active_player = PlayerId::P0;
-    state.priority_player = PlayerId::P0;
+    let mut state = GameState::new_from_libraries_with_starting_player_v1(
+        &[plains; 30],
+        &[plains; 30],
+        |_| "Plains".into(),
+        0x4c4e44,
+        player,
+    );
+    state.step = step;
     state
 }
 
@@ -116,6 +126,8 @@ fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> Objec
     match zone {
         Zone::Hand => state.players[player.index()].hand.push(id),
         Zone::Battlefield => state.players[player.index()].battlefield.push(id),
+        Zone::Graveyard => state.players[player.index()].graveyard.push(id),
+        Zone::Library => state.players[player.index()].library.insert(0, id),
         _ => panic!("helper zone"),
     }
     id
