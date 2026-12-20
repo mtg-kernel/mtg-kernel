@@ -35200,7 +35200,7 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
 
 /// The latest layer 5 setting on this battlefield incarnation, before Lattice
 /// and Painter. Keep the mask and timestamp together even for a colorless Moon.
-#[cfg(feature = "eternal-fixtures")]
+#[cfg(feature = "standard-magezero-fixtures")]
 fn battlefield_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
     use crate::continuous_characteristics_v1 as characteristics;
 
@@ -35208,31 +35208,41 @@ fn battlefield_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64
     if object.zone != Zone::Battlefield {
         return None;
     }
+    #[cfg(feature = "eternal-fixtures")]
     let mongrel = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
         .and_then(|(mask, timestamp)| timestamp.map(|ts| (mask, ts)));
     // The Elk sets green even over face-down layer 1 characteristics.
+    #[cfg(feature = "eternal-fixtures")]
     let elk = crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
         .map(|timestamp| (card_def::mana_color_mask(ManaColor::G), timestamp));
     let moon = characteristics::land_override_timestamp(state, id).map(|timestamp| (0, timestamp));
     let aura = characteristics::creature_override(state, id)
         .map(|(aura, timestamp)| (card_def::mana_colors_mask(aura.colors), timestamp));
-    // SurgeBlue may also be a granted ability. The black Zombie copy exception
-    // stored in this field belongs to layer 1 and cannot overwrite Painter.
-    let surge = object
+    let upgrade = object
         .v4
         .creature_upgrade
         .as_ref()
-        .and_then(|upgrade| upgrade.color)
-        .filter(|&(mask, _)| mask == card_def::mana_color_mask(ManaColor::U));
+        .and_then(|upgrade| upgrade.color);
+    // SurgeBlue may also be a granted ability. The black Zombie copy exception
+    // stored in this field belongs to layer 1 and cannot overwrite Painter.
+    #[cfg(feature = "eternal-fixtures")]
+    let upgrade = upgrade.filter(|&(mask, _)| mask == card_def::mana_color_mask(ManaColor::U));
     let animation = characteristics::animation_color_setting(state, id);
-    [mongrel, elk, moon, aura, surge, animation]
-        .into_iter()
-        .flatten()
-        .max_by_key(|&(_, timestamp)| timestamp)
+    let settings = [moon, aura, upgrade, animation].into_iter();
+    #[cfg(feature = "eternal-fixtures")]
+    let settings = [mongrel, elk].into_iter().chain(settings);
+    settings.flatten().max_by_key(|&(_, timestamp)| timestamp)
 }
 
 /// Effective W/U/B/R/G/C mask on the object's current incarnation.
 pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
+    #[cfg(all(
+        feature = "standard-magezero-fixtures",
+        not(feature = "eternal-fixtures")
+    ))]
+    if let Some((mask, _)) = battlefield_color_setting(state, id) {
+        return mask;
+    }
     #[cfg(feature = "eternal-fixtures")]
     {
         let setting = battlefield_color_setting(state, id);
@@ -35253,6 +35263,7 @@ pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
 }
 
 fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if crate::continuous_characteristics_v1::land_colorless(state, id) {
         return 0;
     }
@@ -35307,6 +35318,7 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     if let Some(color) = crate::standard_creatures_v1::color(state, id) {
         return color;
     }
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if let Some((characteristics, _)) =
         crate::continuous_characteristics_v1::creature_override(state, id)
     {
@@ -35314,6 +35326,7 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     }
     // An animation with listed colors sets them; one without leaves the
     // object's colors unchanged (XMage only sets a colored token's color).
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
     {
         if let Some(mask) = crate::continuous_characteristics_v1::animation_color_mask(

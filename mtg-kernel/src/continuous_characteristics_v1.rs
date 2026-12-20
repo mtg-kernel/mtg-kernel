@@ -400,7 +400,7 @@ pub(crate) fn animation(
 /// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.
 /// Compare the latest actual setting with creature Auras in layer 5, since
 /// an activation already on the stack can resolve after an Aura attaches.
-#[cfg(feature = "eternal-fixtures")]
+#[cfg(feature = "standard-magezero-fixtures")]
 pub(crate) fn animation_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
     animation_candidates(state, id)?
         .filter_map(|(animation, timestamp)| {
