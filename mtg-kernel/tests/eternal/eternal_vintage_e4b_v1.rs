@@ -715,6 +715,28 @@ fn merchant_scroll_finds_and_reveals_a_blue_instant() {
         .any(|entry| entry.object == counterspell));
 }
 
+#[path = "eternal_vintage_e4b_v1/library_search_colors.rs"]
+pub(super) mod library_search_colors;
+
+#[test]
+fn merchant_scroll_uses_library_colors_at_resolution() {
+    library_search_colors::check(
+        |state, player| {
+            let scroll = put(state, player, "Merchant Scroll", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 1);
+            cast(state, scroll, &[]);
+            assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(zone(state, scroll), Zone::Stack);
+            scroll
+        },
+        library_search_colors::Matches {
+            printed: &["Counterspell"],
+            colorless: &[],
+            blue: &["Counterspell", "Lightning Bolt"],
+        },
+    );
+}
+
 #[test]
 fn flow_state_takes_two_with_an_instant_and_a_sorcery_in_the_graveyard() {
     for (graveyard, taken) in [
