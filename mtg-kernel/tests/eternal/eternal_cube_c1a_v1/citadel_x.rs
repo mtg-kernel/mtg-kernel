@@ -33,6 +33,18 @@ fn reload_at(state: &GameState, offered: &Decision) -> GameState {
     restored
 }
 
+fn top_card_priority(state: &mut GameState, caster: PlayerId, spell: ObjectId) -> Decision {
+    let priority = next(state);
+    assert!(matches!(
+        &priority,
+        Decision::CastSpellOrPass { player, castable_spells, .. }
+            if *player == caster && castable_spells.contains(&spell)
+    ));
+    assert!(state.stack.is_empty());
+    assert_eq!(state.players[caster.index()].library[0], spell);
+    priority
+}
+
 pub(crate) fn resolve(
     mut live: GameState,
     caster: PlayerId,
@@ -41,17 +53,11 @@ pub(crate) fn resolve(
     life_cost: i32,
     check_stack: impl FnOnce(&GameState),
 ) -> GameState {
-    let priority = next(&mut live);
-    assert!(matches!(
-        &priority,
-        Decision::CastSpellOrPass { player, castable_spells, .. }
-            if *player == caster && castable_spells.contains(&spell)
-    ));
-    assert!(live.stack.is_empty());
+    let priority = top_card_priority(&mut live, caster, spell);
     let seat = &live.players[caster.index()];
-    assert_eq!(seat.library[0], spell);
     let remaining = seat.library[1..].to_vec();
     let mana = seat.mana_pool;
+    assert_ne!(mana, [0; 6]);
     let life = seat.life;
     let start = live.engine.event_history.len();
     let card = ObjectLinkV4 {
@@ -61,9 +67,27 @@ pub(crate) fn resolve(
     let mut from_priority = reload_at(&live, &priority);
     let announce = |state: &mut GameState| {
         engine::step(state, Action::CastSpell(spell)).unwrap();
-        next(state)
+        let targeting = next(state);
+        let pending = state.engine.pending_cast.as_ref().unwrap();
+        assert_eq!((pending.spell, pending.controller), (spell, caster));
+        assert_eq!(pending.cast_mode, Some(CastMode::Normal));
+        assert_eq!(pending.origin_zone, Zone::Library);
+        assert_eq!((pending.x_value, pending.wide_x_value_v59), (Some(0), None));
+        targeting
+    };
+    // Reissue priority even after Dominate so spare mana cannot mask a
+    // library offer that incorrectly requires the printed mana cost.
+    let dry_targeting = {
+        let mut dry = live.clone();
+        dry.players[caster.index()].mana_pool = [0; 6];
+        top_card_priority(&mut dry, caster, spell);
+        let seat = &dry.players[caster.index()];
+        assert_eq!(seat.mana_pool, [0; 6]);
+        assert!(seat.restricted_mana_pool.is_empty());
+        announce(&mut dry)
     };
     let targeting = announce(&mut live);
+    assert_eq!(dry_targeting, targeting);
     assert_eq!(announce(&mut from_priority), targeting);
     assert_eq!(live, from_priority);
     assert!(matches!(
@@ -71,11 +95,6 @@ pub(crate) fn resolve(
         Decision::ChooseTargets { player, spell: source, remaining: 1, can_finish: false, legal_targets }
             if (*player, *source) == (caster, spell) && legal_targets.contains(&Target::Object(target))
     ));
-    let pending = live.engine.pending_cast.as_ref().unwrap();
-    assert_eq!((pending.spell, pending.controller), (spell, caster));
-    assert_eq!(pending.cast_mode, Some(CastMode::Normal));
-    assert_eq!(pending.origin_zone, Zone::Library);
-    assert_eq!((pending.x_value, pending.wide_x_value_v59), (Some(0), None));
     assert_eq!(live.players[caster.index()].mana_pool, mana);
     assert_eq!(live.players[caster.index()].life, life);
     let [placeholder] = live.stack.as_slice() else {
@@ -116,8 +135,10 @@ pub(crate) fn resolve(
         assert_eq!(losses.next(), None);
     };
     check_payment(&live);
+    let mut from_payment = reload_at(&live, &paid);
+    assert_eq!(from_payment, live);
     settled(&mut live);
-    for restored in [&mut from_priority, &mut from_targeting] {
+    for restored in [&mut from_priority, &mut from_targeting, &mut from_payment] {
         settled(restored);
         assert_eq!(*restored, live);
     }
