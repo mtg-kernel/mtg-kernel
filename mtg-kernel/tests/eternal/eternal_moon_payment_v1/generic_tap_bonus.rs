@@ -865,6 +865,170 @@ fn direct_quote_keeps_a_recovered_academy_grant_ahead_of_new_life_payment() {
     }
 }
 
+fn add_academy_with_abundant_growth(
+    state: &mut GameState,
+    actor: PlayerId,
+    artifacts: u8,
+) -> ObjectId {
+    let academy = put(state, actor, "Tolarian Academy", Zone::Battlefield);
+    for _ in 0..artifacts {
+        let myr = put(state, actor, "Myr Enforcer", Zone::Battlefield);
+        state.objects.get_mut(myr).tapped = true;
+    }
+    cast_from_pool(
+        state,
+        actor,
+        "Abundant Growth",
+        &[G],
+        0,
+        &[Target::Object(academy)],
+    );
+    let sources = mana::gather_sources(actor, state);
+    let source = sources.iter().find(|source| source.id == academy).unwrap();
+    assert_eq!(source.yield_per_tap, artifacts);
+    assert_eq!(source.choices.first(), Some(&U));
+    for color in [G, ManaColor::W] {
+        assert!(source.choices.contains(&color));
+        assert_ne!(source.granted_colors & (1 << color.pool_index()), 0);
+    }
+    academy
+}
+
+#[test]
+fn wide_direct_quote_saves_academys_printed_blue_for_generic() {
+    use mtg_kernel::mana::Pip::{Colored, Phyrexian};
+    let cost = mana::Cost {
+        pips: &[Phyrexian(G), Colored(G), Colored(G), Colored(G)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let academy = add_academy_with_abundant_growth(&mut state, actor, 2);
+        let mut taps = (0..258)
+            .map(|_| (put(&mut state, actor, "Forest", Zone::Battlefield), G))
+            .collect::<Vec<_>>();
+        state.players[actor.index()].life = 2;
+        // Any grant for a green symbol leaves only 255 for generic.
+        // The first four Forests pay the symbols, then Academy pays two.
+        taps.insert(4, (academy, U));
+        let expected = Some(mana::PaymentPlan {
+            taps,
+            extra_spent: vec![(academy, 1)],
+            ..Default::default()
+        });
+        from_priority(state, actor, |game, _| {
+            assert_eq!(
+                mana::can_pay_spell(&cost, 255, actor, game, false),
+                expected
+            );
+        });
+    }
+}
+
+#[test]
+fn wide_direct_quote_needs_the_white_grant_after_all_green_symbols() {
+    use mtg_kernel::mana::Pip::{Colored, Phyrexian};
+    use ManaColor::W;
+    let cost = mana::Cost {
+        pips: &[Phyrexian(G), Colored(G), Colored(G), Colored(G), Colored(W)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        for (forests, artifacts) in [(258, 3), (259, 2)] {
+            let mut state = game(actor);
+            let mut taps = (0..forests)
+                .map(|_| (put(&mut state, actor, "Forest", Zone::Battlefield), G))
+                .collect::<Vec<_>>();
+            let academy = add_academy_with_abundant_growth(&mut state, actor, artifacts);
+            state.players[actor.index()].life = 2;
+            // Printed capacity is 261 either way. White forces the grant,
+            // leaving the Forests to cover GGG and all 256 generic.
+            taps.insert(3, (academy, W));
+            let expected = (forests == 259).then_some(mana::PaymentPlan {
+                taps,
+                granted_taps: vec![academy],
+                life_paid: 2,
+                ..Default::default()
+            });
+            from_priority(state, actor, |game, _| {
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 255, actor, game, false),
+                    expected
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn polukranos_can_keep_academys_two_blue_even_at_one_life() {
+    use ManaColor::{B, W};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+        let academy = add_academy_with_abundant_growth(&mut state, actor, 2);
+        let plains = put(&mut state, actor, "Plains", Zone::Battlefield);
+        let mut swamps = Vec::new();
+        for _ in 0..4 {
+            swamps.push(put(&mut state, actor, "Swamp", Zone::Battlefield));
+        }
+        for spare in [false, true] {
+            // With a fifth Swamp the first grant already pays in full.
+            let mut events = if spare {
+                swamps.push(put(&mut state, actor, "Swamp", Zone::Battlefield));
+                vec![
+                    CommittedEvent::Tap { object: academy },
+                    added(actor, W),
+                    CommittedEvent::Tap { object: plains },
+                    added(actor, W),
+                ]
+            } else {
+                vec![
+                    CommittedEvent::Tap { object: plains },
+                    added(actor, W),
+                    CommittedEvent::Tap { object: academy },
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![U, U],
+                    },
+                ]
+            };
+            for &object in &swamps {
+                events.extend([CommittedEvent::Tap { object }, added(actor, B)]);
+            }
+            for life in [1, 2] {
+                state.players[actor.index()].life = life;
+                from_priority(state.clone(), actor, |game, start| {
+                    assert!(first_ability_offered(game, hydra));
+                    act(game, Action::ActivateAbility(hydra, 0));
+                    assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                    assert_eq!(game.stack.len(), 1);
+                    assert_eq!(game.stack[0].source, hydra);
+                    assert_eq!(game.stack[0].v4.activated_ability_index, Some(0));
+                    assert_eq!(payment_events(game, start), events);
+                    let paid = &game.players[actor.index()];
+                    assert_eq!(paid.mana_pool, [0; 6]);
+                    assert!(paid.restricted_mana_pool.0.is_empty());
+                    assert_eq!(paid.life, life);
+                    assert_eq!(paid.turn_tallies_v1.life_lost, 0);
+                    assert!(!game
+                        .engine
+                        .event_history
+                        .range_v2(start..)
+                        .iter()
+                        .any(|event| matches!(event, CommittedEvent::LifeLoss { .. })));
+                    settled(game);
+                    let transformed = game.objects.get(hydra);
+                    assert_eq!(transformed.v4.face_index, 1);
+                    assert_eq!(transformed.name, "Polukranos, Engine of Ruin");
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn polukranos_can_reserve_the_last_white_for_generic() {
     use mtg_kernel::card_def::CostComponent;

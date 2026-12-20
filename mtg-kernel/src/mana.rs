@@ -201,6 +201,18 @@ pub struct ManaSource {
 }
 
 impl ManaSource {
+    fn same_payment_options(&self, other: &Self) -> bool {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.granted_colors != other.granted_colors {
+            return false;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.tablet_double != other.tablet_double {
+            return false;
+        }
+        self.yield_per_tap == other.yield_per_tap && self.choices == other.choices
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     fn retain_granted_choices(&mut self) {
         let grants = self.granted_colors;
@@ -2267,7 +2279,7 @@ fn solve_with_policy(
             return None;
         }
         Some(GenericCost {
-            minimum_life,
+            replay_minimum_life: Some(minimum_life),
             ..generic_needed
         })
     } else {
@@ -2299,12 +2311,10 @@ fn solve_with_policy(
         )
     {
         if let PipPass::Direct(shortfall) = pass {
-            // A failed credit check can leave a surplus. Only exhausting
-            // the available mana can require a Phyrexian life payment.
-            if life_budget >= 2
-                && pool_remaining == [0; 6]
-                && pips.iter().any(|pip| pip.accepts_life())
-            {
+            // Even at one life, changing the pip payer can leave a higher
+            // printed yield for generic. A failed surplus credit leaves a
+            // nonempty pool and stays outside this shortfall retry.
+            if pool_remaining == [0; 6] && pips.iter().any(|pip| pip.accepts_life()) {
                 shortfall.set(true);
             }
         }
@@ -2424,10 +2434,15 @@ fn solve_pips_with_mana_policy_v72(
             return false;
         }
     }
+    #[cfg(test)]
+    if let Some(visits) = generic_needed.and_then(|cost| cost.replay_visits) {
+        visits.set(visits.get() + 1);
+    }
     // A direct retry can already know that an earlier Phyrexian pip
     // had to use life. Do not permute every later colored source first.
-    if let Some(cost) = generic_needed.filter(|cost| cost.minimum_life > plan.life_paid) {
-        let missing = (cost.minimum_life - plan.life_paid) / 2;
+    let replay_minimum = generic_needed.and_then(|cost| cost.replay_minimum_life);
+    if let Some(minimum) = replay_minimum.filter(|&minimum| minimum > plan.life_paid) {
+        let missing = (minimum - plan.life_paid) / 2;
         if pips[idx..].iter().filter(|pip| pip.accepts_life()).count() < missing as usize {
             return false;
         }
@@ -2501,8 +2516,17 @@ fn solve_pips_with_mana_policy_v72(
         order.sort_by_key(|&i| cavern_can_protect(i));
         order
     });
+    let replay = replay_minimum.is_some() && source_choices.is_none() && caverns.is_empty();
+    let mut failed: Option<&ManaSource> = None;
     for i in (0..sources.len()).map(|i| order.as_ref().map_or(i, |order| order[i])) {
         if used[i] {
+            continue;
+        }
+        // Once every color failed, the next identical unused source leaves
+        // the same ordered inventory up to swapping two IDs. The direct
+        // search checks physical tap bonuses only after a successful leaf.
+        // Keep the first success and never skip across a different payer.
+        if failed.is_some_and(|source| source.same_payment_options(&sources[i])) {
             continue;
         }
         let colors = if source_choices.is_some_and(|choices| choices.convoke[i]) {
@@ -2558,6 +2582,9 @@ fn solve_pips_with_mana_policy_v72(
             pool_remaining[pi] -= u32::from(extra);
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
+        }
+        if replay {
+            failed = Some(&sources[i]);
         }
     }
 
@@ -2649,7 +2676,11 @@ fn finish_spell_generic_payment_v1(
 struct GenericCost<'a> {
     amount: u32,
     limits: Option<&'a [(usize, u32)]>,
-    minimum_life: i32,
+    // Some(0) still marks a direct replay. A grant may yield less than
+    // the printed ability counted in the initial capacity bound.
+    replay_minimum_life: Option<i32>,
+    #[cfg(test)]
+    replay_visits: Option<&'a std::cell::Cell<usize>>,
 }
 
 impl GenericCost<'_> {
@@ -2657,7 +2688,9 @@ impl GenericCost<'_> {
         Self {
             amount,
             limits: None,
-            minimum_life: 0,
+            replay_minimum_life: None,
+            #[cfg(test)]
+            replay_visits: None,
         }
     }
 }
@@ -3469,6 +3502,56 @@ mod tests {
             plan_activation_mana_v1(&cost, 255, player, &state, taps[0].0, &[taps[0].0]),
             None
         );
+    }
+
+    #[test]
+    fn direct_replay_visits_each_run_of_unused_payers_once_per_pip() {
+        use ManaColor::{G, W};
+        let pips = [
+            Pip::Phyrexian(G),
+            Pip::Colored(G),
+            Pip::Colored(G),
+            Pip::Colored(G),
+            Pip::Colored(W),
+        ];
+        let replay = |sources: &[ManaSource], generic| {
+            let visits = std::cell::Cell::new(0);
+            let plan = solve_with_policy(
+                &pips,
+                GenericCost {
+                    replay_visits: Some(&visits),
+                    ..GenericCost::new(generic)
+                },
+                &FloatingPool::ordinary([0; 6]),
+                sources,
+                2,
+                PipManaPolicyV72::Ordinary,
+                PipPass::WithGeneric,
+            );
+            (plan, visits.get())
+        };
+        for count in [6, 12] {
+            let mut sources = (1..=count).map(|id| src(id, &[G])).collect::<Vec<_>>();
+            // No white. Check the root and four levels each for the
+            // mana and life branches, regardless of the run length.
+            assert_eq!(replay(&sources, count - 5), (None, 9));
+
+            // A dual land first must survive all four green symbols.
+            // At depth d there are d ways to have used it and one to
+            // have saved it. Only that last path reaches the paid leaf.
+            sources.insert(0, src(0, &[G, W]));
+            let (plan, visits) = replay(&sources, count - 4);
+            assert_eq!(visits, 1 + 2 + 3 + 4 + 5 + 1);
+            let mut taps = (1..=count).map(|id| (ObjectId(id), G)).collect::<Vec<_>>();
+            taps.insert(4, (ObjectId(0), W));
+            assert_eq!(
+                plan,
+                Some(PaymentPlan {
+                    taps,
+                    ..Default::default()
+                })
+            );
+        }
     }
 
     #[test]
