@@ -41,6 +41,16 @@ pub(crate) fn library_top_cast(
         return None;
     }
     let def = CARD_DEFS.get(state.objects.get(card).card_def as usize)?;
+    library_cast_payment(state, player, def)
+}
+
+/// Also checkable while announcing a spell, after it has left the library
+/// but before paying any costs. Completed casts keep their recorded grant.
+pub(crate) fn library_cast_payment(
+    state: &GameState,
+    player: PlayerId,
+    def: &CardDef,
+) -> Option<bool> {
     if def.has_type(CardType::Land) || !def.is_castable() {
         return None;
     }

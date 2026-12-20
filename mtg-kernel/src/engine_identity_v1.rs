@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 71 lets a player casting Bitter Triumph with Bolas's Citadel pay
+/// 3 life instead of discarding a card, in addition to Citadel's 2 life (#1398).
+///
 /// 70 lets spells and activated abilities pay generic costs from a full
 /// color to make room for triggered mana when other payments fail (#1361).
 ///
@@ -240,7 +243,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 70;
+pub const ENGINE_RULES_VERSION_V1: u32 = 71;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
