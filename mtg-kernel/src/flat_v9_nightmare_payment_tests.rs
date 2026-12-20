@@ -5,6 +5,9 @@ use super::*;
 use crate::flat_policy_v2::{FlatRelativePlayerV2::SelfPlayer, FlatTargetKindV2};
 use crate::state::{AbilitySourceContractV4, PaidCostRefV4, StackTargetContractV4};
 
+#[path = "flat_v9_hand_forward_tests.rs"]
+mod hand_forward;
+
 const NIGHTMARE: &str = "Recurring Nightmare";
 const PUP: &str = "Jackal Pup";
 const ELVES: &str = "Llanowar Elves";

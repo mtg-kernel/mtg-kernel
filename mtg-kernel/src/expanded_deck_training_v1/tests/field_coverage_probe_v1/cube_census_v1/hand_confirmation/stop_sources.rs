@@ -13,6 +13,7 @@ use crate::rl_session::{
 };
 use crate::state::{Target, Zone};
 
+mod frozen_triggers;
 mod terminal_receipts;
 
 fn decision(game: &FastActorSessionV1) -> FastActorDecisionV1 {
