@@ -273,6 +273,18 @@ fn check_both_seats(by_name: bool, count: usize) {
         option(&mut game, 0);
         opponent(game.game_state(), &revealed, count);
 
+        // Announcing reserves a stack row. The target and paid costs are
+        // published on that same row only when the last payment commits.
+        let announced = game.game_state().stack.clone();
+        assert_eq!(announced.len(), 1);
+        let pending = &announced[0];
+        assert_eq!(pending.source, spell);
+        assert_eq!(pending.controller, actor);
+        assert_eq!(pending.v4.cast_method, Some(CastMethodV4::Escape));
+        assert!(pending.targets.is_empty());
+        assert!(pending.discarded.is_empty());
+        assert!(pending.v4.paid_cost_refs.is_empty());
+
         // Fork one displayed discard decision. For each action, play submits
         // live, restores the session snapshot, checks the decision again,
         // replaces GameState with its JSON round trip and resubmits the row.
@@ -290,7 +302,10 @@ fn check_both_seats(by_name: bool, count: usize) {
                 pick(&mut game, card);
                 let state = game.game_state();
                 assert_hand(state, actor, &hand);
-                assert!(state.exile.is_empty() && state.stack.is_empty());
+                assert!(state.exile.is_empty());
+                assert_eq!(state.engine.pending_cast.as_ref().unwrap().spell, spell);
+                assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+                assert_eq!(state.stack, announced);
                 for id in [forest, mountain] {
                     assert!(state.players[actor.index()].graveyard.contains(&id));
                     assert_eq!(state.objects.get(id).zone, Zone::Graveyard);
@@ -313,8 +328,10 @@ fn check_both_seats(by_name: bool, count: usize) {
 
             pick(&mut game, mountain);
             let state = game.game_state();
+            assert!(state.engine.pending_cast.is_none());
             assert_eq!(state.stack.len(), 1);
             let item = &state.stack[0];
+            assert_eq!(item.v4.stack_item_id, pending.v4.stack_item_id);
             assert_eq!(item.source, spell);
             assert_eq!(item.v4.cast_method, Some(CastMethodV4::Escape));
             assert_eq!(item.targets, [Target::Object(victim)]);
