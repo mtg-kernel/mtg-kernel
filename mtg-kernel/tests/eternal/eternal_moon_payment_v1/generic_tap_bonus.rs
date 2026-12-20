@@ -758,6 +758,417 @@ fn phyrexian_spell_quotes_agree_on_whether_life_can_replace_a_growth_tap() {
 }
 
 #[test]
+fn taxed_gut_shot_can_keep_red_for_generic_on_both_quotes() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Sphere of Resistance",
+            Zone::Battlefield,
+        );
+        let shot = put(&mut state, actor, "Gut Shot", Zone::Hand);
+        let printed = CARD_DEFS[usize::from(state.objects.get(shot).card_def)].cost;
+        assert_eq!(printed.pips, &[mana::Pip::Phyrexian(R)]);
+        assert_eq!(printed.generic, 0);
+        let tax = mana::Cost {
+            generic: 1,
+            ..mana::Cost::zero()
+        };
+        let total = mana::Cost {
+            generic: 1,
+            ..printed
+        };
+        for (red, life) in [(1, 1), (1, 2), (1, 3), (2, 3)] {
+            let pool = [0, 0, 0, red, 0, 0];
+            state.players[actor.index()].mana_pool = pool;
+            state.players[actor.index()].life = life;
+            from_priority(state.clone(), actor, |game, start| {
+                let life_paid = if red == 1 { 2 } else { 0 };
+                let expected = (life >= life_paid).then_some(mana::PaymentPlan {
+                    pool_used: pool,
+                    life_paid,
+                    ..Default::default()
+                });
+                assert_eq!(mana::can_pay_spell(&total, 0, actor, game, false), expected);
+                assert_eq!(
+                    mana::can_pay_combined_spell(&[&printed, &tax], 0, actor, game, false),
+                    expected
+                );
+                assert_eq!(castable(game, shot), expected.is_some());
+                if expected.is_none() {
+                    reject_tap(game, Action::CastSpell(shot));
+                    return;
+                }
+                cast(game, shot, &[Target::Player(actor.opponent())]);
+                if life == life_paid {
+                    assert_eq!(
+                        next(game),
+                        Decision::GameOver {
+                            winner: Some(actor.opponent())
+                        }
+                    );
+                } else {
+                    check_cast(game, shot, u16::from(red));
+                }
+                assert_eq!(game.players[actor.index()].life, life - life_paid);
+                assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+                assert!(payment_events(game, start).is_empty());
+                if life > life_paid {
+                    settled(game);
+                    assert_eq!(game.players[actor.opponent().index()].life, 19);
+                    assert_eq!(game.objects.get(shot).zone, Zone::Graveyard);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn direct_quote_keeps_a_recovered_academy_grant_ahead_of_new_life_payment() {
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Phyrexian(U)],
+        generic: 1,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        let (mut state, academy) = academy_with_blue_grant(actor);
+        enchant_with_sprawl(&mut state, actor, academy, U);
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        state.players[actor.index()].life = 3;
+        from_priority(state, actor, |game, start| {
+            // The printed 255 plus three bonuses overflows after paying two.
+            // Without Academy the Island alone runs short. Direct payment
+            // already recovered the grant before trying life for this case.
+            let grant = mana::PaymentPlan {
+                taps: vec![(academy, U), (island, U)],
+                granted_taps: vec![academy],
+                ..Default::default()
+            };
+            assert_eq!(
+                mana::can_pay_spell(&cost, 0, actor, game, false),
+                Some(grant)
+            );
+            // The combined search has always tried life with the Island
+            // before restoring Academy. Preserve each planner's first success.
+            assert_eq!(
+                mana::can_pay_combined_spell(&[&cost], 0, actor, game, false),
+                Some(mana::PaymentPlan {
+                    life_paid: 2,
+                    taps: vec![(island, U)],
+                    ..Default::default()
+                })
+            );
+            assert!(payment_events(game, start).is_empty());
+            assert_eq!(game.players[actor.index()].life, 3);
+        });
+    }
+}
+
+fn add_academy_with_abundant_growth(
+    state: &mut GameState,
+    actor: PlayerId,
+    artifacts: u8,
+) -> ObjectId {
+    let academy = put(state, actor, "Tolarian Academy", Zone::Battlefield);
+    for _ in 0..artifacts {
+        let myr = put(state, actor, "Myr Enforcer", Zone::Battlefield);
+        state.objects.get_mut(myr).tapped = true;
+    }
+    cast_from_pool(
+        state,
+        actor,
+        "Abundant Growth",
+        &[G],
+        0,
+        &[Target::Object(academy)],
+    );
+    let sources = mana::gather_sources(actor, state);
+    let source = sources.iter().find(|source| source.id == academy).unwrap();
+    assert_eq!(source.yield_per_tap, artifacts);
+    assert_eq!(source.choices.first(), Some(&U));
+    for color in [G, ManaColor::W] {
+        assert!(source.choices.contains(&color));
+        assert_ne!(source.granted_colors & (1 << color.pool_index()), 0);
+    }
+    academy
+}
+
+#[test]
+fn wide_direct_quote_saves_academys_printed_blue_for_generic() {
+    use mtg_kernel::mana::Pip::{Colored, Phyrexian};
+    let cost = mana::Cost {
+        pips: &[Phyrexian(G), Colored(G), Colored(G), Colored(G)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let academy = add_academy_with_abundant_growth(&mut state, actor, 2);
+        let mut taps = (0..258)
+            .map(|_| (put(&mut state, actor, "Forest", Zone::Battlefield), G))
+            .collect::<Vec<_>>();
+        state.players[actor.index()].life = 2;
+        // Any grant for a green symbol leaves only 255 for generic.
+        // The first four Forests pay the symbols, then Academy pays two.
+        taps.insert(4, (academy, U));
+        let expected = Some(mana::PaymentPlan {
+            taps,
+            extra_spent: vec![(academy, 1)],
+            ..Default::default()
+        });
+        from_priority(state, actor, |game, _| {
+            assert_eq!(
+                mana::can_pay_spell(&cost, 255, actor, game, false),
+                expected
+            );
+        });
+    }
+}
+
+#[test]
+fn wide_direct_quote_needs_the_white_grant_after_all_green_symbols() {
+    use mtg_kernel::mana::Pip::{Colored, Phyrexian};
+    use ManaColor::W;
+    let cost = mana::Cost {
+        pips: &[Phyrexian(G), Colored(G), Colored(G), Colored(G), Colored(W)],
+        generic: 1,
+        x_count: 1,
+    };
+    for actor in [P0, P1] {
+        for (forests, artifacts) in [(258, 3), (259, 2)] {
+            let mut state = game(actor);
+            let mut taps = (0..forests)
+                .map(|_| (put(&mut state, actor, "Forest", Zone::Battlefield), G))
+                .collect::<Vec<_>>();
+            let academy = add_academy_with_abundant_growth(&mut state, actor, artifacts);
+            state.players[actor.index()].life = 2;
+            // Printed capacity is 261 either way. White forces the grant,
+            // leaving the Forests to cover GGG and all 256 generic.
+            taps.insert(3, (academy, W));
+            let expected = (forests == 259).then_some(mana::PaymentPlan {
+                taps,
+                granted_taps: vec![academy],
+                life_paid: 2,
+                ..Default::default()
+            });
+            from_priority(state, actor, |game, _| {
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 255, actor, game, false),
+                    expected
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn polukranos_can_keep_academys_two_blue_even_at_one_life() {
+    use ManaColor::{B, W};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+        let academy = add_academy_with_abundant_growth(&mut state, actor, 2);
+        let plains = put(&mut state, actor, "Plains", Zone::Battlefield);
+        let mut swamps = Vec::new();
+        for _ in 0..4 {
+            swamps.push(put(&mut state, actor, "Swamp", Zone::Battlefield));
+        }
+        for spare in [false, true] {
+            // With a fifth Swamp the first grant already pays in full.
+            let mut events = if spare {
+                swamps.push(put(&mut state, actor, "Swamp", Zone::Battlefield));
+                vec![
+                    CommittedEvent::Tap { object: academy },
+                    added(actor, W),
+                    CommittedEvent::Tap { object: plains },
+                    added(actor, W),
+                ]
+            } else {
+                vec![
+                    CommittedEvent::Tap { object: plains },
+                    added(actor, W),
+                    CommittedEvent::Tap { object: academy },
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![U, U],
+                    },
+                ]
+            };
+            for &object in &swamps {
+                events.extend([CommittedEvent::Tap { object }, added(actor, B)]);
+            }
+            for life in [1, 2] {
+                state.players[actor.index()].life = life;
+                from_priority(state.clone(), actor, |game, start| {
+                    assert!(first_ability_offered(game, hydra));
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
+                    assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
+                    act(game, Action::ActivateAbility(hydra, 0));
+                    assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                    assert_eq!(game.stack.len(), 1);
+                    assert_eq!(game.stack[0].source, hydra);
+                    assert_eq!(game.stack[0].v4.activated_ability_index, Some(0));
+                    assert_eq!(payment_events(game, start), events);
+                    let paid = &game.players[actor.index()];
+                    assert_eq!(paid.mana_pool, [0; 6]);
+                    assert!(paid.restricted_mana_pool.0.is_empty());
+                    assert_eq!(paid.life, life);
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
+                    assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
+                    assert!(!game
+                        .engine
+                        .event_history
+                        .range_v2(start..)
+                        .iter()
+                        .any(|event| matches!(event, CommittedEvent::LifeLoss { .. })));
+                    settled(game);
+                    let transformed = game.objects.get(hydra);
+                    assert_eq!(transformed.v4.face_index, 1);
+                    assert_eq!(transformed.name, "Polukranos, Engine of Ruin");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn polukranos_can_reserve_the_last_white_for_generic() {
+    use mtg_kernel::card_def::CostComponent;
+    use mtg_kernel::state::StackItemKind;
+
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+        let def = &CARD_DEFS[usize::from(state.objects.get(hydra).card_def)];
+        assert_eq!(
+            def.activated_abilities[0].cost,
+            &[CostComponent::Mana(mana::Cost {
+                pips: &[mana::Pip::Phyrexian(ManaColor::W)],
+                generic: 6,
+                x_count: 0,
+            })]
+        );
+        for (life, black, expected_life) in [
+            (3, 5, Some(1)),
+            (2, 5, Some(0)),
+            (1, 5, None),
+            (3, 4, None),
+            (3, 6, Some(3)),
+            (1, 6, Some(1)),
+        ] {
+            let player = &mut state.players[actor.index()];
+            player.life = life;
+            player.mana_pool = [1, 0, black, 0, 0, 0];
+            from_priority(state.clone(), actor, |game, start| {
+                let Decision::CastSpellOrPass {
+                    activatable_abilities,
+                    ..
+                } = next(game)
+                else {
+                    panic!("expected priority");
+                };
+                let offers = activatable_abilities
+                    .iter()
+                    .filter(|&&ability| ability == (hydra, 0))
+                    .count();
+                assert!(!game.player_lost_life_this_turn_v1(actor));
+                assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
+                let action = Action::ActivateAbility(hydra, 0);
+                let Some(after) = expected_life else {
+                    assert_eq!(offers, 0);
+                    reject_tap(game, action);
+                    return;
+                };
+                assert_eq!(offers, 1);
+                act(game, action);
+                let decision = next(game);
+                let [item] = game.stack.as_slice() else {
+                    panic!("expected one activation");
+                };
+                assert_eq!(item.kind, StackItemKind::ActivatedAbility);
+                assert_eq!((item.source, item.controller), (hydra, actor));
+                assert_eq!(item.v4.activated_ability_index, Some(0));
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.life, after);
+                assert_eq!(paid.mana_pool, [0; 6]);
+                assert!(paid.restricted_mana_pool.0.is_empty());
+                assert!(payment_events(game, start).is_empty());
+                let losses = game
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .filter(|event| matches!(event, CommittedEvent::LifeLoss { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if black == 5 {
+                    assert_eq!(
+                        losses,
+                        [CommittedEvent::LifeLoss {
+                            player: actor,
+                            amount: 2
+                        }]
+                    );
+                    assert!(game.player_lost_life_this_turn_v1(actor));
+                } else {
+                    assert!(losses.is_empty());
+                    assert!(!game.player_lost_life_this_turn_v1(actor));
+                }
+                assert!(!game.player_lost_life_this_turn_v1(actor.opponent()));
+                assert_eq!(game.objects.get(hydra).v4.face_index, 0);
+                if after == 0 {
+                    assert_eq!(
+                        decision,
+                        Decision::GameOver {
+                            winner: Some(actor.opponent())
+                        }
+                    );
+                } else {
+                    assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+                    settled(game);
+                    let transformed = game.objects.get(hydra);
+                    assert_eq!(transformed.v4.face_index, 1);
+                    assert_eq!(transformed.name, "Polukranos, Engine of Ruin");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn polukranos_life_payment_uses_only_ability_eligible_tags() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        mixed_tags(&mut state, actor);
+        let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+        let spell_only = state.players[actor.index()].restricted_mana_pool.0[..2].to_vec();
+        state.players[actor.index()].life = 3;
+        for black in [2, 3] {
+            state.players[actor.index()].mana_pool = [1, 0, black, 0, 0, 0];
+            from_priority(state.clone(), actor, |game, start| {
+                let action = Action::ActivateAbility(hydra, 0);
+                if black == 2 {
+                    assert!(!first_ability_offered(game, hydra));
+                    reject_tap(game, action);
+                    return;
+                }
+                assert!(first_ability_offered(game, hydra));
+                act(game, action);
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.life, 1);
+                assert_eq!(paid.mana_pool, [0; 6]);
+                assert_eq!(paid.restricted_mana_pool.0, spell_only);
+                assert!(payment_events(game, start).is_empty());
+                settled(game);
+                assert_eq!(game.objects.get(hydra).v4.face_index, 1);
+            });
+        }
+    }
+}
+
+#[test]
 fn polukranos_uses_growth_only_when_the_phyrexian_life_payment_is_unaffordable() {
     for actor in [P0, P1] {
         let mut state = game(actor);
