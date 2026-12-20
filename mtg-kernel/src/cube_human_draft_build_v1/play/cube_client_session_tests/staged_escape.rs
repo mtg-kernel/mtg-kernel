@@ -6,6 +6,8 @@ use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{self, PublicGraveyardCastRouteV1 as Route};
 use crate::state::{CastMethodV4, Target};
 
+mod known_discard;
+
 pub(super) fn start(actor: PlayerId, mut state: GameState) -> FastActorSessionV1 {
     crate::flat_v9_history_v1::enable_v1(&mut state);
     client(actor, state)

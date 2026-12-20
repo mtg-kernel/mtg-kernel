@@ -57,6 +57,9 @@
 //!   MTG_KERNEL_CUBE_CENSUS_CUBE_MODE     `1` opts episodes into CubeV1
 //!                                        (default `0`, the frozen V3 mode)
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod hand_confirmation;
+
 use super::*;
 use crate::rl::{
     DiscardResumeSemanticV2, PendingEffectChoiceSemanticV4, PlayPermissionExpiryV2, TargetRefV1,

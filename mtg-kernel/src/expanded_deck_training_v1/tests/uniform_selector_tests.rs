@@ -41,7 +41,7 @@ fn flat_v9_episode(seed: u64, starting_player: u8) -> ExpandedEpisodeV1 {
 
 /// The FlatV9 fixture policy with live new columns (so its FlatV9 inputs
 /// move its outputs).
-fn flat_v9_policy() -> FrozenPlayPolicyV1 {
+pub(super) fn flat_v9_policy() -> FrozenPlayPolicyV1 {
     let hidden = crate::native_policy_value_net_v1::HIDDEN_DIM_V1;
     let object: Vec<f32> = (0..hidden * crate::flat_policy_v6::FLAT_V9_OBJECT_EXTRA_DIM_V1)
         .map(|i| 0.05 * ((i % 7) as f32 - 3.0))
