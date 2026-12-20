@@ -5,7 +5,8 @@ use crate::limited_session_v1::{LimitedReplyV1, LIMITED_LONDON_HANDOFF_SCHEMA_V1
 use crate::rl::{
     make_legal_action_v5, shuffled, ActionSemanticV1 as Action,
     PlayerSeatV1::{self, P0, P1},
-    StackItemKindV2, ZoneIndependentStepV1::Upkeep,
+    StackItemKindV2,
+    ZoneIndependentStepV1::Upkeep,
 };
 use crate::rl_session::RlSessionDecisionV1;
 

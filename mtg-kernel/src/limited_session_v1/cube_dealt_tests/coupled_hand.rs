@@ -3,8 +3,7 @@
 use super::*;
 use crate::limited_session_v1::{
     LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1 as CANONICAL,
-    LIMITED_LONDON_HANDOFF_SCHEMA_V1 as HANDOFF,
-    LIMITED_PUBLIC_SHROUD_SCHEMA_V1 as DEALT,
+    LIMITED_LONDON_HANDOFF_SCHEMA_V1 as HANDOFF, LIMITED_PUBLIC_SHROUD_SCHEMA_V1 as DEALT,
 };
 use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
 use crate::rl::{parse_strict_json_value, PlayerSeatV1, ZoneIndependentStepV1::Upkeep};

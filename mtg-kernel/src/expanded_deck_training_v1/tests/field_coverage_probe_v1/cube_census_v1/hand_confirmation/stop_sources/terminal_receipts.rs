@@ -256,12 +256,15 @@ fn issue1342_uniform_terminal_receipts() {
     // Both episodes are numbered 1. Require a complete response in each original slot.
     let complete = |rows: &[&Receipt]| {
         rows.len() == expected.len()
-            && rows.iter().zip(&expected).all(|(r, (slot, picks, terminal))| {
-                (r.reset_seed, r.starter, r.draw_seed) == *slot
-                    && r.confirmed.as_slice() == picks.as_slice()
-                    && r.pending.is_none()
-                    && r.terminal.as_ref() == Some(terminal)
-            })
+            && rows
+                .iter()
+                .zip(&expected)
+                .all(|(r, (slot, picks, terminal))| {
+                    (r.reset_seed, r.starter, r.draw_seed) == *slot
+                        && r.confirmed.as_slice() == picks.as_slice()
+                        && r.pending.is_none()
+                        && r.terminal.as_ref() == Some(terminal)
+                })
     };
     let [[a, cap_a, lost_a], [b, cap_b, lost_b]] = results.as_slice() else {
         panic!("expected both starters");
