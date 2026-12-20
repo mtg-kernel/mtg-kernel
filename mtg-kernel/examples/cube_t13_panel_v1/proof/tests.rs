@@ -421,7 +421,34 @@ fn issue1342_t13_supervisor_final_tail_after_a_real_count_beats_the_next_poll() 
 
 #[test]
 fn issue1342_t13_supervisor_slow_progress_and_old_live_at_rollover_never_extend_a_game() {
+    // Shared with the offline reader. Pin the actual byte order, including
+    // nested objects and the single LF, independently of the JSON encoder.
+    const BINDING: &str = concat!(
+        r#"{"arm":"uniform","end_key_exclusive":12,"first_key":10,"#,
+        r#""part_schema":"cube-t13-part/v2","part_sha256":"#,
+        r#""a726bc0865869f4363fa890f1d8d0102fa1c61d99f1a26ef84e2b8f2bcfa553f","pid":123,"#,
+        r#""schema":"cube-t13-worker-binding/v1","worker":0}"#,
+        "\n",
+    );
+    const CLEAN_EXIT: &str = concat!(
+        r#"{"binding":{"arm":"uniform","end_key_exclusive":12,"first_key":10,"#,
+        r#""part_schema":"cube-t13-part/v2","part_sha256":"#,
+        r#""a726bc0865869f4363fa890f1d8d0102fa1c61d99f1a26ef84e2b8f2bcfa553f","pid":123,"#,
+        r#""schema":"cube-t13-worker-binding/v1","worker":0},"conditions":{},"#,
+        r#""exit":{"code":0,"description":"synthetic exit 0","success":true,"#,
+        r#""termination_requested":false},"expired_seal":null,"first_gap":null,"#,
+        r#""journal_prefix_bytes":3980,"journal_prefix_sha256":"#,
+        r#""0f5c616fe401734084eaa3c5bab9278686a3be599ffe2d724a7b95df6b8eea33","#,
+        r#""last_live":null,"no_start_observed":[12,12],"open_key":null,"results":2,"#,
+        r#""schema":"cube-t13-worker-exit/v1","seals":2}"#,
+        "\n",
+    );
+
     let mut f = Fixture::new(2, "uniform");
+    let path = f.root.0.join("worker-000.binding.json");
+    publish(&path, &f.slot.binding()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), BINDING.as_bytes());
+
     f.append(&f.start(10));
     f.poll(0, None);
     let mut live = f.record(10, 1, 0, Some(599_900), 600_250, 599_900);
@@ -441,11 +468,37 @@ fn issue1342_t13_supervisor_slow_progress_and_old_live_at_rollover_never_extend_
     assert_eq!(f.slot.audit.available, f.at + Duration::from_secs(2400));
     assert_eq!(f.slot.audit.status(), None);
     // Long inter-key idle is excluded. No live sample at all for key 11.
-    f.put(&f.record(11, 0, 2_400_000, None, 2_400_000, 0));
+    let last = f.record(11, 0, 2_400_000, None, 2_400_000, 0);
+    f.put(&last);
     f.append(&f.result(11, 0, "ordinary_halt"));
     f.poll(3_600_000, Some(0));
     assert_eq!(f.report()["conditions"], json!({}));
     assert_eq!(f.slot.audit.seals.len(), 2);
+    let files = f.slot.files.as_ref().unwrap();
+    assert_eq!(files.read_live(10).unwrap().as_ref(), Some(&live));
+    let journal = fs::read(&f.journal).unwrap();
+    assert_eq!(journal.len(), 3980);
+    assert_eq!(
+        digest(&journal),
+        "0f5c616fe401734084eaa3c5bab9278686a3be599ffe2d724a7b95df6b8eea33"
+    );
+    let path = f.root.0.join("worker-000.exit.json");
+    assert_eq!(fs::read(path).unwrap(), CLEAN_EXIT.as_bytes());
+
+    // After STOP a fully paired peer can race termination and exit zero.
+    // The request flag alone must distinguish its record from a clean exit.
+    let mut peer = Fixture::new(2, "uniform");
+    peer.put(&live);
+    peer.pair(&seal, "natural");
+    peer.pair(&last, "ordinary_halt");
+    peer.poll_with(3_600_000, || Ok(Some(requested(0))));
+    let raw = fs::read_to_string(peer.root.0.join("worker-000.exit.json")).unwrap();
+    assert_ne!(raw, CLEAN_EXIT);
+    let requested_exit = CLEAN_EXIT.replace(
+        r#""termination_requested":false"#,
+        r#""termination_requested":true"#,
+    );
+    assert_eq!(raw, requested_exit);
 }
 
 #[test]
