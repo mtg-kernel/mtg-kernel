@@ -156,7 +156,12 @@ fn consign_checks_bolts_color_at_announcement_and_resolution() {
 fn consign_keeps_the_trigger_and_can_replicate_onto_a_colorless_bolt() {
     for player in [P0, P1] {
         let opponent = player.opponent();
-        for (order, replicate) in [([PAINTER, LATTICE], true), ([LATTICE, PAINTER], false)] {
+        for (order, replicate) in [
+            ([PAINTER, LATTICE], true),
+            ([LATTICE, PAINTER], true),
+            ([LATTICE, PAINTER], false),
+        ] {
+            let lattice_last = order[1] == LATTICE;
             let mut state = with_sources(player, &order);
             let bean = put(&mut state, player, "Up the Beanstalk", Zone::Hand);
             pool(&mut state, player, &[G], 1);
@@ -166,14 +171,15 @@ fn consign_keeps_the_trigger_and_can_replicate_onto_a_colorless_bolt() {
             assert_eq!(state.stack[0].source, bean);
             let top = state.players[player.index()].library[0];
             let spell = bolt(&mut state, Target::Player(opponent));
+            let bolt_target = Target::Object(spell);
             let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
             pool(&mut state, opponent, &[U], u8::from(replicate));
             act(&mut state, Action::Pass);
             cast(&mut state, consign, &[]);
             play_both(state, |s, reload| {
                 let mut targets = vec![trigger];
-                if replicate {
-                    targets.push(Target::Object(spell));
+                if lattice_last {
+                    targets.push(bolt_target);
                 }
                 assert_eq!(
                     checkpoint(s, reload),
@@ -185,9 +191,9 @@ fn consign_keeps_the_trigger_and_can_replicate_onto_a_colorless_bolt() {
                     engine::legal_targets_for(spec, &[trigger], s),
                     &targets[1..]
                 );
-                if replicate {
+                if lattice_last {
                     assert_eq!(
-                        engine::legal_targets_for(spec, &[Target::Object(spell)], s),
+                        engine::legal_targets_for(spec, &[bolt_target], s),
                         [trigger]
                     );
                 }
@@ -204,37 +210,57 @@ fn consign_keeps_the_trigger_and_can_replicate_onto_a_colorless_bolt() {
                     act(s, Action::ChooseEffectOption(1));
                     let prompt = settle(s).expect("replicate target");
                     assert_eq!(checkpoint(s, reload), prompt);
-                    assert_eq!(
-                        prompt,
-                        Decision::ChooseEffectTargets {
-                            player: opponent,
-                            source: consign,
-                            selected_count: 0,
-                            min_targets: 0,
-                            max_targets: 1,
-                            legal_targets: targets,
-                            can_finish: true,
-                        }
+                    let color = if lattice_last {
+                        0
+                    } else {
+                        mtg_kernel::card_def::mana_color_mask(R)
+                    };
+                    assert_eq!(engine::object_color_mask(s, spell), color);
+                    assert_eq!(engine::object_color_mask(s, consign), color);
+                    let copy_prompt = |legal_targets| Decision::ChooseEffectTargets {
+                        player: opponent,
+                        source: consign,
+                        selected_count: 0,
+                        min_targets: 0,
+                        max_targets: 1,
+                        legal_targets,
+                        can_finish: true,
+                    };
+                    // #1454 tracks whether the copy can also target the colorless original.
+                    let with_original = vec![trigger, bolt_target, Target::Object(consign)];
+                    assert!(
+                        prompt == copy_prompt(targets)
+                            || (lattice_last && prompt == copy_prompt(with_original)),
+                        "{prompt:?}"
                     );
-                    act(s, Action::ChooseEffectTarget(Target::Object(spell)));
+                    let copy_target = if lattice_last { bolt_target } else { trigger };
+                    act(s, Action::ChooseEffectTarget(copy_target));
                     priority_checkpoint(s, reload);
                     assert_eq!(s.stack.len(), 4);
                     assert_eq!(Target::StackItem(s.stack[0].v4.stack_item_id), trigger);
                     assert_eq!(s.stack[1].source, spell);
                     assert_eq!(s.stack[2].source, consign);
+                    assert_eq!(s.stack[2].v4.x_value, 1);
                     assert_eq!(s.stack[2].targets, [trigger]);
                     assert!(s.stack[3].is_copy);
                     assert_ne!(s.stack[3].source, consign);
                     assert_ne!(s.stack[3].v4.stack_item_id, s.stack[2].v4.stack_item_id);
-                    assert_eq!(s.stack[3].targets, [Target::Object(spell)]);
+                    assert_eq!(s.stack[3].targets, [copy_target]);
+                    act(s, Action::Pass);
+                    act(s, Action::Pass);
+                    priority_checkpoint(s, reload);
+                    assert_eq!(s.stack.len(), 2);
+                    assert_eq!(s.stack[0].source, if lattice_last { bean } else { spell });
+                    assert_eq!(s.stack[1].source, consign);
                 }
                 settled(s);
                 assert_eq!(s.players[opponent.index()].mana_pool, [0; 6]);
                 assert_eq!(zone(s, consign), Zone::Graveyard);
+                assert_eq!(zone(s, spell), Zone::Graveyard);
                 assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
                 assert_eq!(
                     s.players[opponent.index()].life,
-                    if replicate { 20 } else { 17 }
+                    if lattice_last { 20 } else { 17 }
                 );
             });
         }
@@ -246,6 +272,7 @@ fn herald_boosts_only_other_currently_colorless_creatures_you_control() {
     for player in [P0, P1] {
         for (order, remove, elf_size, seer_size) in [
             (&[][..], None, 1, 5),
+            (&[PAINTER], None, 1, 4),
             (&[LATTICE], None, 2, 5),
             (&[PAINTER, LATTICE], None, 2, 5),
             (&[LATTICE, PAINTER], None, 1, 4),
@@ -322,11 +349,15 @@ fn ajani_zero_checks_another_red_permanent_at_creation_and_after_targeting() {
         for (order, raptor_owner, before_token, after_target, damage) in [
             (&[][..], Some(player), None, None, Some(2)),
             (&[], Some(opponent), None, None, None),
+            (&[PAINTER], None, None, None, Some(2)),
             (&[LATTICE], Some(player), None, None, None),
             (&[PAINTER, LATTICE], Some(player), None, None, None),
             (&[LATTICE, PAINTER], Some(player), None, None, Some(3)),
             (&[LATTICE, PAINTER], None, None, None, Some(2)),
             (&[LATTICE], Some(player), Some(LATTICE), None, Some(2)),
+            (&[LATTICE], None, Some(LATTICE), None, None),
+            (&[PAINTER, LATTICE], None, Some(LATTICE), None, Some(2)),
+            (&[LATTICE, PAINTER], None, None, Some(LATTICE), Some(2)),
             (
                 &[LATTICE, PAINTER],
                 Some(player),
