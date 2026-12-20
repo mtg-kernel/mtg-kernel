@@ -1718,6 +1718,49 @@ fn winds_of_abandon_overload_with_no_creature_to_exile_does_nothing() {
 
 // ---- Unexpectedly Absent -------------------------------------------------------------
 
+#[path = "eternal_cube_c1a_v1/citadel_x.rs"]
+pub(super) mod citadel_x;
+
+#[test]
+fn citadel_casts_unexpectedly_absent_with_x_zero_on_a_stolen_creature() {
+    for caster in [P0, P1] {
+        let owner = caster.opponent();
+        let (mut state, absent) = citadel_x::position(caster, "Unexpectedly Absent");
+        let target = put(&mut state, owner, "Wild Mongrel", Zone::Battlefield);
+        let dominate = put(&mut state, caster, "Dominate", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::U; 2], 0);
+        pool(&mut state, caster, &[ManaColor::W; 6], 0);
+
+        // Dominate's first payable X is two. The three white mana left over
+        // could pay for X = 1 on an ordinary cast of Unexpectedly Absent.
+        cast(&mut state, dominate, &[Target::Object(target)]);
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectOption { source, option_count, .. }
+                if source == dominate && option_count > 1
+        ));
+        act(&mut state, Action::ChooseEffectOption(0));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack[0].v4.x_value, 2);
+        settled(&mut state);
+        assert_eq!(mana(&state, caster, ManaColor::W), 3);
+        let mut expected = state.players[owner.index()].library.clone();
+        expected.insert(0, target);
+
+        let state = citadel_x::resolve(state, caster, absent, target, 2, |on_stack| {
+            let stolen = on_stack.objects.get(target);
+            assert_eq!((stolen.owner, stolen.controller), (owner, caster));
+            assert!(on_stack.players[caster.index()]
+                .battlefield
+                .contains(&target));
+        });
+        assert_eq!(zone(&state, target), Zone::Library);
+        assert_eq!(state.players[owner.index()].library, expected);
+        assert!(!state.players[caster.index()].library.contains(&target));
+        assert!(!state.players[caster.index()].battlefield.contains(&target));
+    }
+}
+
 #[test]
 fn unexpectedly_absent_puts_the_permanent_beneath_the_top_x_cards() {
     for caster in [P0, P1] {
