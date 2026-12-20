@@ -1,14 +1,20 @@
-//! #1342. Exercise the actual expanded trainer reset and the first policy
-//! input the observer gets after either of two indistinguishable land plays.
+//! #1342. Exercise the expanded trainer reset, live FlatV9 selection and
+//! replay at the first observer decision after either indistinguishable land play.
+use super::super::{acting_policy_v1, bits, TensorBitsV1};
 use super::deck_format_tests::episode;
+use super::uniform_selector_tests::flat_v9_policy;
 use super::{episode_session_v1, ExpandedDeckListV1, ExpandedEpisodeV1};
 use crate::card_def::card_id_by_name;
+use crate::fast_sampler::WideCategoricalScratchV1;
 use crate::ids::{ObjectId, PlayerId};
+use crate::inference_cache_v1::InferenceCacheV1;
 use crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2;
+use crate::paired_bo1_harness_v1::paired_policy_seeds_v1;
 use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
 use crate::rl::{ActionSemanticV1 as Action, TargetRefV1};
 use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1};
 use crate::sideboard::DeckFormatV1::Limited40V1;
+use crate::sideboard_play_policy_v1::{FreshLineageGenerationV1, FrozenPlayPolicyV1};
 use crate::state::{SplitMix64, Step, Zone};
 
 fn id(name: &str) -> u16 {
@@ -122,7 +128,15 @@ struct View {
 
 fn view(game: &FastActorSessionV1) -> View {
     let (_, tensor, pairs) = crate::flat_policy_v6::tests::v9_tensors_v1(game).unwrap();
-    let bits = [
+    View {
+        bits: tensor_bits(&tensor),
+        tensor,
+        pairs,
+    }
+}
+
+fn tensor_bits(tensor: &NativeFlatDecisionTensorV2) -> Vec<u32> {
+    [
         &tensor.state,
         &tensor.object_features,
         &tensor.edge_features,
@@ -132,15 +146,14 @@ fn view(game: &FastActorSessionV1) -> View {
     .into_iter()
     .flatten()
     .map(|x| x.to_bits())
-    .collect();
-    View {
-        tensor,
-        bits,
-        pairs,
-    }
+    .collect()
 }
 
-fn forks(spec: &ExpandedEpisodeV1, observer: PlayerId) -> [View; 2] {
+fn forks<T: PartialEq>(
+    spec: &ExpandedEpisodeV1,
+    observer: PlayerId,
+    mut inspect: impl FnMut(&FastActorSessionV1, ObjectId) -> T,
+) -> [T; 2] {
     let other = observer.opponent();
     let enabled = spec.hand_knowledge_by_name_v2;
     let mut game = episode_session_v1(spec, &spec.configurations().unwrap()).unwrap();
@@ -200,16 +213,21 @@ fn forks(spec: &ExpandedEpisodeV1, observer: PlayerId) -> [View; 2] {
                 |row| matches!(row, Action::PlayLand { source, .. } if source.arena_id == land.0),
             );
             assert_eq!(game.game_state().objects.get(land).zone, Zone::Battlefield);
+            assert_eq!(decision(&game).acting_player, other.into());
             pass(&mut game);
             assert_eq!(decision(&game).acting_player, observer.into());
             assert_eq!(
                 known(&game, observer),
                 usize::from(!enabled && land == drawn)
             );
-            view(&game)
+            inspect(&game, land)
         };
         let observed = play(false);
-        assert!(observed == play(true));
+        assert!(
+            observed == play(true),
+            "reload for {observer:?}, learner {}, by-name {enabled}, land {land:?}",
+            spec.learner_seat
+        );
         observed
     })
 }
@@ -221,7 +239,7 @@ fn issue1342_trainer_hides_which_island_was_played_for_either_seat() {
         for learner in [0, 1] {
             spec.learner_seat = learner;
             spec.hand_knowledge_by_name_v2 = false;
-            let [seen, drawn] = forks(&spec, observer);
+            let [seen, drawn] = forks(&spec, observer, |game, _| view(game));
             // The legacy observer still has a known Island node when the
             // unseen copy leaves. Equality on a blind encoder proves nothing.
             assert_eq!(
@@ -230,8 +248,156 @@ fn issue1342_trainer_hides_which_island_was_played_for_either_seat() {
             );
             assert!(drawn.tensor.object_features != seen.tensor.object_features);
             spec.hand_knowledge_by_name_v2 = true;
-            let [seen, drawn] = forks(&spec, observer);
+            let [seen, drawn] = forks(&spec, observer, |game, _| view(game));
             assert!(seen == drawn, "observer {observer:?}, learner {learner}");
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct ScoredDecision {
+    decision: FastActorDecisionV1,
+    menu: Vec<Action>,
+    recorded: TensorBitsV1,
+    logits: Vec<u32>,
+    value: u32,
+    selected: u32,
+}
+
+fn select_and_replay(
+    policy: &mut FrozenPlayPolicyV1,
+    game: &FastActorSessionV1,
+    direct: &View,
+    seeds: [u64; 2],
+) -> ScoredDecision {
+    let d = decision(game);
+    let menu = game.diagnostic_current_action_semantics().unwrap();
+    assert_eq!(menu.len(), d.legal_action_count as usize);
+    let (selected, scores) = policy.select_training_offset_typed_v4(game, None).unwrap();
+    let recorded = TensorBitsV1::capture_scored_v1(policy, true).unwrap();
+    let tensor = recorded.tensor();
+    assert_eq!(tensor, direct.tensor);
+    assert_eq!(tensor_bits(&tensor), direct.bits);
+    assert_eq!(recorded.pairing_node_indices, direct.pairs);
+    assert_eq!(scores.logits.len(), menu.len());
+    assert!(selected < d.legal_action_count);
+
+    let replay = policy
+        .score_replay_tensor_ref_v1(
+            FreshLineageGenerationV1::V4,
+            &tensor,
+            &recorded.pairing_node_indices,
+            None,
+        )
+        .unwrap();
+    let logits = bits(&scores.logits);
+    let value = scores.value.to_bits();
+    assert_eq!(bits(&replay.logits), logits);
+    assert_eq!(replay.value.to_bits(), value);
+
+    // Even a forced pass must consume exactly one draw on the physical actor's stream.
+    let mut streams = seeds.map(SplitMix64::seed);
+    let draw = streams[d.acting_player as usize].next_u64();
+    assert_eq!(
+        policy.sampling_stream_snapshot_for_test_v1(),
+        serde_json::to_vec(&streams).unwrap()
+    );
+    let mut sampler = WideCategoricalScratchV1::default();
+    let replay_selected = sampler.sample(&replay.logits, draw).unwrap();
+    assert_eq!(replay_selected, selected as usize);
+    ScoredDecision {
+        decision: d,
+        menu,
+        recorded,
+        logits,
+        value,
+        selected,
+    }
+}
+
+#[test]
+fn issue1342_flat_v9_scores_and_replays_the_first_observer_decision() {
+    let policy = flat_v9_policy();
+    assert_eq!(
+        policy.feature_identity_v1().feature_contract_digest,
+        crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9
+    );
+    for observer in [PlayerId::P0, PlayerId::P1] {
+        let mut spec = deal(observer);
+        let seeds = paired_policy_seeds_v1(spec.seed);
+        let score = |game: &FastActorSessionV1, land: ObjectId, learner| {
+            let direct = view(game);
+            // Use two independent policy instances, as in the trainer's current-opponent pair.
+            let mut own = policy.fork_for_collection_v3().unwrap();
+            let mut other = policy.fork_for_collection_v3().unwrap();
+            own.reset_sampling_v1(seeds);
+            other.reset_sampling_v1(seeds);
+            let actor = super::super::seat(decision(game).acting_player);
+            let acting = acting_policy_v1(&mut own, Some(&mut other), learner, actor).unwrap();
+            let cold = select_and_replay(acting, game, &direct, seeds);
+            let idle = if actor == learner { &other } else { &own };
+            assert_eq!(
+                idle.sampling_stream_snapshot_for_test_v1(),
+                serde_json::to_vec(&seeds.map(SplitMix64::seed)).unwrap()
+            );
+
+            // Prime without drawing, then overwrite the encoder buffers with
+            // a public V9-only change. Charge counters on a basic Island
+            // cannot change the observer's choices.
+            let cache = InferenceCacheV1::shared(1 << 20);
+            let stats = || {
+                let guard = cache.lock().unwrap();
+                (guard.stats().hits, guard.stats().misses)
+            };
+            let mut warm = policy.fork_for_collection_v3().unwrap();
+            warm.attach_inference_cache_v1(&cache).unwrap();
+            warm.reset_sampling_v1(seeds);
+            assert_eq!(stats(), (0, 0));
+            let prime = warm.score_fast_session_v1(game).unwrap();
+            assert_eq!(stats(), (0, 1));
+            assert_eq!(bits(&prime.logits), cold.logits);
+            assert_eq!(prime.value.to_bits(), cold.value);
+            let charged = game.census_edited_clone_v1(|state| {
+                state.objects.get_mut(land).counters.charge = 3;
+            });
+            let visible = warm.score_fast_session_v1(&charged).unwrap();
+            assert_eq!(stats(), (0, 2));
+            let charged_menu = charged.diagnostic_current_action_semantics().unwrap();
+            assert_eq!(charged_menu, cold.menu);
+            let changed = warm.last_scored_training_tensor_v4().unwrap();
+            assert_eq!(changed.common.state, direct.tensor.state);
+            assert!(changed.common.object_features != direct.tensor.object_features);
+            assert!(
+                visible.value.to_bits() != cold.value || bits(&visible.logits) != cold.logits,
+                "public charge counters did not move the scores for {observer:?}"
+            );
+
+            let repeated = select_and_replay(&mut warm, game, &direct, seeds);
+            assert_eq!(stats(), (1, 2));
+            assert!(repeated == cold, "warm {observer:?}, land {land:?}");
+            cold
+        };
+        for learner in [0, 1] {
+            spec.learner_seat = learner;
+            let inspect = |game: &FastActorSessionV1, land| score(game, land, learner);
+            for enabled in [false, true] {
+                spec.hand_knowledge_by_name_v2 = enabled;
+                let [seen, drawn] = forks(&spec, observer, inspect);
+                assert_eq!(seen.decision, drawn.decision);
+                assert_eq!(seen.menu, drawn.menu);
+                assert_eq!(
+                    seen.recorded == drawn.recorded,
+                    enabled,
+                    "recorded input for {observer:?}, learner {learner}"
+                );
+                if enabled {
+                    assert_eq!(
+                        (seen.value, seen.logits, seen.selected),
+                        (drawn.value, drawn.logits, drawn.selected),
+                        "observer {observer:?}, learner {learner}"
+                    );
+                }
+            }
         }
     }
 }

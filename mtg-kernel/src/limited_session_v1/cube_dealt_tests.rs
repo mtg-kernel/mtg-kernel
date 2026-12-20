@@ -10,6 +10,8 @@ use crate::rl_session::{RlSessionDecisionV1, RlSessionResponseV1};
 use crate::state::{GameState, SplitMix64, Step, Zone};
 use serde_json::{json, Value};
 
+mod coupled_hand;
+
 fn reset(decks: &[Deck; 2], env_seed: u64) -> Value {
     json!({
         "schema_version": 5, "request_type": "reset", "request_id": "reset",
