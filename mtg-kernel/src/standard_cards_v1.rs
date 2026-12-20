@@ -1032,9 +1032,7 @@ fn stack_spell_matches(
         StandardTargetV1::OpponentSpellOrNonlandPermanentV1 => item.controller != controller,
         StandardTargetV1::SpellOrPermanentV1 => true,
         StandardTargetV1::TriggeredAbilityOrColorlessSpellV1 => {
-            // Painter's Servant colors every spell (eternal wave E9a).
-            state.objects.get(source).v4.effective_color_mask == 0
-                && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0
+            crate::eternal_e5a_v1::is_colorless(state, source)
         }
         _ => false,
     }
