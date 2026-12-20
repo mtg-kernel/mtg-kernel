@@ -178,23 +178,14 @@ fn lattice_id() -> Option<u16> {
     *LATTICE_ID.get_or_init(|| card_id_by_name(MYCOSYNTH_LATTICE))
 }
 
-/// The timestamp of the latest Mycosynth Lattice whose abilities apply.
-/// Whether a Lattice applies reads only its printed characteristics and the
-/// layer 6 ability removals, none of which ask an artifact type or a color,
-/// so the type and color queries below may call this.
+/// The latest Lattice setting types and colors, before layer 6 ability loss.
 pub(crate) fn lattice_timestamp(state: &GameState) -> Option<u64> {
     if !cfg!(feature = "eternal-fixtures") {
         return None;
     }
     let id = lattice_id()?;
-    [PlayerId::P0, PlayerId::P1]
-        .into_iter()
-        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
-        .filter(|&object| {
-            state.objects.get(object).card_def == id
-                && active_named(state, object, MYCOSYNTH_LATTICE)
-        })
-        .map(|object| state.objects.get(object).v4.layer_timestamp.unwrap_or(0))
+    crate::eternal_legacy_e9a_v1::statics::painter_or_lattice_sources(state, id)
+        .map(|live| live.v4.layer_timestamp.unwrap_or(0))
         .max()
 }
 
@@ -251,10 +242,16 @@ pub(crate) fn colorless_timestamp(
 }
 
 /// Mycosynth Lattice: "Players may spend mana as though it were mana of any
-/// color." Whether a Lattice's abilities apply; the mana solver then lets
-/// any mana pay a colored symbol.
+/// color." This permission needs a surviving ability on any Lattice, even
+/// when a newer Lattice sets colors but has lost its abilities.
 pub(crate) fn any_color_spending(state: &GameState) -> bool {
-    lattice_timestamp(state).is_some()
+    cfg!(feature = "eternal-fixtures")
+        && lattice_id().is_some_and(|id| {
+            battlefield(state).any(|object| {
+                state.objects.get(object).card_def == id
+                    && active_named(state, object, MYCOSYNTH_LATTICE)
+            })
+        })
 }
 
 // ---- Overencumbered -----------------------------------------------------------------
