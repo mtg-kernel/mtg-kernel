@@ -2602,29 +2602,11 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
 }
 
 pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
-    let wanted = card_def::mana_color_mask(color);
-    // Both targeting and resolution must respect Lattice on the stack, even
-    // when no color words have changed. Only later Painters can add colors.
-    if state.text_color_changes_v1.is_some()
-        || (cfg!(feature = "eternal-fixtures")
-            && match state.objects.get(id).zone {
-                Zone::Battlefield => true,
-                Zone::Stack => crate::eternal_sideboard_s1f_v1::lattice_timestamp(state).is_some(),
-                _ => false,
-            })
-    {
-        return object_color_mask(state, id) & wanted != 0;
+    // Targeting and resolution must see the chosen spell form even after Lattice leaves.
+    if cfg!(feature = "eternal-fixtures") || state.text_color_changes_v1.is_some() {
+        return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }
     let def_idx = state.objects.get(id).card_def;
-    // A split spell's chosen half has its own colors before Painter adds to them.
-    #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e9a_v1::statics::painter_mask(state) & wanted != 0 {
-        return true;
-    }
-    #[cfg(feature = "eternal-fixtures")]
-    if let Some(mask) = crate::eternal_premodern_p1a_v1::statics::color_override(state, id) {
-        return mask & wanted != 0;
-    }
     card_def::CARD_DEFS[def_idx as usize]
         .colors
         .contains(&color)

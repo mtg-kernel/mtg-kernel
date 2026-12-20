@@ -533,3 +533,55 @@ fn removing_lattice_reveals_only_the_chosen_split_half_on_the_stack() {
         });
     }
 }
+
+#[test]
+fn hydroblast_rechecks_the_chosen_adventure_or_creature_after_lattice_leaves() {
+    for player in [P0, P1] {
+        for (name, form, pip, generic, destination) in [
+            ("Questing Druid", 0, G, 1, Zone::Battlefield),
+            ("Questing Druid", 1, R, 1, Zone::Graveyard), // Seek the Beast
+            ("Imodane's Recruiter", 1, W, 4, Zone::Exile), // Train Troops
+        ] {
+            let mut state = main_phase(player);
+            let artifact = lattice(&mut state);
+            let spell = put(&mut state, player, name, Zone::Hand);
+            let blast = put(&mut state, player.opponent(), "Hydroblast", Zone::Hand);
+            // Both forms are payable under Lattice in the caster's main phase.
+            pool(&mut state, player, &[pip], generic);
+            pool(&mut state, player.opponent(), &[U], 0);
+            cast(&mut state, spell, &[]);
+            replay(&mut state, |game| act(game, Action::ChooseSpellMode(form)));
+            act(&mut state, Action::Pass);
+            assert_eq!(state.priority_player, player.opponent());
+            assert_eq!(color(&state, spell), 0);
+            assert!(engine::legal_targets_for(TargetSpec::RedSpellOnStack, &[], &state).is_empty());
+            cast_mode_target(&mut state, blast, 0, spell);
+
+            if pip == R {
+                let mut live = restored(&state);
+                settled(&mut live);
+                assert_eq!(zone(&live, spell), Zone::Exile);
+                assert!(live.objects.get(spell).v4.on_adventure);
+            }
+
+            act(&mut state, Action::Pass);
+            assert_eq!(state.priority_player, player);
+            let remove = put(&mut state, player, "Disenchant", Zone::Hand);
+            pool(&mut state, player, &[W], 1);
+            cast(&mut state, remove, &[Target::Object(artifact)]);
+            pass_until(&mut state, |s| zone(s, artifact) == Zone::Graveyard);
+            replay(&mut state, |game| {
+                assert_eq!(game.stack.len(), 2);
+                assert_eq!(zone(game, spell), Zone::Stack);
+                assert_eq!(zone(game, blast), Zone::Stack);
+                assert!(game.text_color_changes_v1.is_none());
+                assert_eq!(color(game, spell), mana_color_mask(pip));
+                let red = engine::legal_targets_for(TargetSpec::RedSpellOnStack, &[], game);
+                assert_eq!(red.contains(&Target::Object(spell)), pip == R);
+                settled(game);
+                assert_eq!(zone(game, blast), Zone::Graveyard);
+                assert_eq!(zone(game, spell), destination, "{name} form {form}");
+            });
+        }
+    }
+}
