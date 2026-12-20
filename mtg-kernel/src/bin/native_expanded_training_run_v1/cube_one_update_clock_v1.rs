@@ -203,10 +203,20 @@ fn claim_output(root: &Path, record: &Path) -> Result<(), String> {
     if directory == sidecar || (cfg!(windows) && left.eq_ignore_ascii_case(right)) {
         return Err("Cube timing record aliases the run directory".into());
     }
+    create_run_directory(root, record)
+}
+
+fn create_run_directory(root: &Path, record: &Path) -> Result<(), String> {
     fs::create_dir(root).map_err(|e| format!("cannot create fresh Cube run directory: {e}"))?;
     // Resolve case, short-name and other filesystem aliases against the now
-    // existing directory before the driver can do any work.
-    require_absent(record)
+    // existing directory. Only this fresh, still empty claim may be undone.
+    if let Err(error) = require_absent(record) {
+        fs::remove_dir(root).map_err(|cleanup| {
+            format!("{error}. Cannot release fresh Cube directory: {cleanup}")
+        })?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn one_completion(root: &Path, result: &Value) -> bool {
@@ -647,6 +657,15 @@ mod tests {
         assert!(!root.exists() && !record.exists());
         fs::remove_file(import).unwrap();
         assert!(claim_output(&root, &root).is_err());
+        // Exercise the post-create collision even on a case-sensitive volume.
+        assert!(create_run_directory(&root, &root)
+            .unwrap_err()
+            .contains("Cube output already exists"));
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        assert!(create_run_directory(&root, &root).is_err());
+        assert!(root.is_dir());
+        fs::remove_dir(&root).unwrap();
         assert!(claim_output(&root, &root.join("completion.json")).is_err());
         assert!(claim_output(&record.join("run"), &record).is_err());
         assert!(destination(Path::new("relative.json")).is_err());
