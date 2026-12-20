@@ -11,6 +11,7 @@ import unittest
 import torch
 
 from fixtures import legal_actions
+from flat_v9_exports import native_tensors, tensor_bits
 from mtg_kernel_rl import features_v10 as v10, features_v12 as v12, features_v13 as v13
 from test_features_v10 import TENSORS, in_game, pregame
 from test_features_v12 import with_extension
@@ -76,8 +77,8 @@ class SuccessorTests(unittest.TestCase):
             after = v13.encode_decision(obs, actions)
             self.assertNotEqual(before.schema.contract_digest, after.schema.contract_digest)
             for name in (*TENSORS, "pairing_node_indices"):
-                self.assertEqual(getattr(before, name).numpy().tobytes(),
-                                 getattr(after, name).numpy().tobytes(), name)
+                self.assertEqual(tensor_bits(getattr(before, name)),
+                                 tensor_bits(getattr(after, name)), name)
 
     def test_staged_rows_encode_in_v12_as_in_v13_and_256_are_encodable(self):
         # Design v8 B33: V12 encodes staged rows with V13's rows, bit for bit;
@@ -88,8 +89,8 @@ class SuccessorTests(unittest.TestCase):
         encoded = v13.encode_decision(obs, actions)
         in_v12 = v12.encode_decision(obs, actions)
         for name in (*TENSORS, "pairing_node_indices"):
-            self.assertEqual(getattr(in_v12, name).numpy().tobytes(),
-                             getattr(encoded, name).numpy().tobytes(), name)
+            self.assertEqual(tensor_bits(getattr(in_v12, name)),
+                             tensor_bits(getattr(encoded, name)), name)
         self.assertEqual(encoded.action_features.shape[0], 256)
         self.assertTrue(torch.all(encoded.action_features[:, 26] == 1))
         self.assertEqual(encoded.action_features[255, 49].item(), 255 / 8)
@@ -113,10 +114,9 @@ class SuccessorTests(unittest.TestCase):
             self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
                              f"case {index}: the exported tensors")
             encoded = v13.encode_decision(case["observation"], case["legal_actions"])
-            for name, expected in case["tensor"].items():
+            for name, expected in native_tensors(case, encoded).items():
                 actual = getattr(encoded, name)
-                expected = torch.tensor(expected, dtype=actual.dtype).reshape(actual.shape)
-                self.assertEqual(actual.numpy().tobytes(), expected.numpy().tobytes(),
+                self.assertEqual(tensor_bits(actual), tensor_bits(expected),
                                  f"case {index} {name}")
         known = cases[-1]
         observation, actions = known["observation"], known["legal_actions"]
@@ -148,15 +148,12 @@ class SuccessorTests(unittest.TestCase):
                 observation, actions = case["observation"], case["legal_actions"]
                 encoded = v13.encode_decision(observation, actions)
                 in_v12 = v12.encode_decision(observation, actions)
-                for tensor in (*TENSORS, "pairing_node_indices"):
+                for tensor, native in native_tensors(case, encoded).items():
                     with self.subTest(case=case["label"], tensor=tensor):
                         actual = getattr(encoded, tensor)
-                        native = torch.tensor(case["tensor"][tensor], dtype=actual.dtype)
                         prior = getattr(in_v12, tensor)
-                        self.assertEqual(actual.shape, prior.shape)
-                        self.assertEqual(actual.dtype, prior.dtype)
-                        self.assertEqual(actual.numpy().tobytes(), native.numpy().tobytes())
-                        self.assertEqual(actual.numpy().tobytes(), prior.numpy().tobytes())
+                        self.assertEqual(tensor_bits(actual), tensor_bits(native))
+                        self.assertEqual(tensor_bits(actual), tensor_bits(prior))
 
     def test_staged_hidden_sources_above_a_stack_target_match_native_and_v12(self):
         self.assert_staged_cases_match_native_and_v12("p-staged-hidden-stack-target")

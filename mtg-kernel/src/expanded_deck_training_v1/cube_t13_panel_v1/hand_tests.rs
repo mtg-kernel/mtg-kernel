@@ -9,6 +9,8 @@ use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::rl_session::FastActorResponseV1;
 use crate::test_temp_dir_v1::TempTestDir;
 
+mod parity_authority;
+
 const FLAG: &str = "hand_knowledge_by_name_v2";
 const PROFILE: &str = "cube_hand_profile";
 const ARMS: [&str; 2] = ["initial-weights", "uniform"];

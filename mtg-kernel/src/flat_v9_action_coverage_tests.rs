@@ -619,7 +619,10 @@ fn python_input_v1(session: &FastActorSessionV1) -> (serde_json::Value, Vec<serd
 
 /// The parity export of `session`'s live decision when FlatV9 encodes it:
 /// its observation, menu and every tensor.
-fn case_export_v1(session: &FastActorSessionV1, label: String) -> Option<serde_json::Value> {
+pub(crate) fn case_export_v1(
+    session: &FastActorSessionV1,
+    label: String,
+) -> Option<serde_json::Value> {
     let crate::rl_session::FastActorResponseV1::Decision(_) = session.current_response() else {
         return None;
     };
@@ -3829,7 +3832,7 @@ fn replay_substeps_v1(session: &mut FastActorSessionV1, substeps: &[u32]) -> Res
 /// own substep, and only the answers past it replay (round-5 delta review,
 /// finding 1). A rebuild from a fresh session restores no scan and replays
 /// the whole prefix.
-fn rebuilt_at_v1(
+pub(crate) fn rebuilt_at_v1(
     session: &FastActorSessionV1,
     state: GameState,
     objects: &[u32],
@@ -5183,7 +5186,7 @@ struct RecordedReportV1 {
 /// T13 panel's episode settings (`recorder_v1::SESSION_T13_V1`): the Cube
 /// London reset with engine windows for both seats, limited40 and a stack
 /// cap of 128.
-fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
+pub(crate) fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
     match kind {
         "cube-engine-windows-fixture" => Some(
             FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0)),
