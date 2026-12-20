@@ -655,3 +655,232 @@ fn hydroblast_leaves_chandras_white_train_troops_to_resolve_after_negate() {
         });
     }
 }
+
+fn echoing_truth(state: &mut GameState, target: ObjectId) {
+    let player = state.active_player;
+    let bounce = put(state, player, "Echoing Truth", Zone::Hand);
+    cast(state, bounce, &[Target::Object(target)]);
+    settled(state);
+    assert_eq!(zone(state, target), Zone::Hand);
+}
+
+fn dress_down(state: &mut GameState) {
+    let player = state.active_player;
+    let top = state.players[player.index()].library[0];
+    let dress = put(state, player, "Dress Down", Zone::Hand);
+    pool(state, player, &[U], 1);
+    cast(state, dress, &[]);
+    settled(state);
+    assert_eq!(zone(state, dress), Zone::Battlefield);
+    assert_eq!(zone(state, top), Zone::Hand);
+}
+
+#[test]
+fn dress_down_keeps_painters_chosen_color_until_painter_leaves() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+        let source = painter(&mut state, U);
+        assert_eq!(color(&state, bolt), mana_colors_mask(&[R, U]));
+        dress_down(&mut state);
+        replay(&mut state, |game| {
+            assert_eq!(color(game, bolt), mana_colors_mask(&[R, U]));
+            pool(game, player, &[U], 1);
+            echoing_truth(game, source);
+            assert_eq!(color(game, bolt), mana_color_mask(R));
+        });
+        // The same card entering under Dress Down has no as-enters choice.
+        replay(&mut state, |game| {
+            assert_eq!(color(game, bolt), mana_color_mask(R));
+            pool(game, player, &[], 2);
+            cast(game, source, &[]);
+            settled(game);
+            assert_eq!(zone(game, source), Zone::Battlefield);
+            assert_eq!(game.objects.get(source).v4.chosen_color, None);
+            assert_eq!(color(game, bolt), mana_color_mask(R));
+        });
+    }
+}
+
+fn decline_search(state: &mut GameState, source: ObjectId, expected: &[ObjectId]) {
+    let prompt = settle(state).expect("private library search");
+    assert_eq!(next(&mut restored(state)), prompt);
+    assert_eq!(
+        prompt,
+        Decision::ChooseEffectTargets {
+            player: state.active_player,
+            source,
+            selected_count: 0,
+            min_targets: 0,
+            max_targets: 1,
+            legal_targets: expected.iter().copied().map(Target::Object).collect(),
+            can_finish: true,
+        }
+    );
+    act(state, Action::FinishEffectSelection);
+    settled(state);
+}
+
+#[test]
+fn scroll_and_eye_keep_painter_and_lattice_order_under_dress_down() {
+    for player in [P0, P1] {
+        for painter_last in [false, true] {
+            let mut state = main_phase(player);
+            let bolt = put(&mut state, player, "Lightning Bolt", Zone::Library);
+            let grist = put(&mut state, player, "Grist, the Hunger Tide", Zone::Library);
+            let smasher = put(&mut state, player, "Reality Smasher", Zone::Library);
+            let eye = put(&mut state, player, "Eye of Ugin", Zone::Library);
+            let scroll = put(&mut state, player, "Merchant Scroll", Zone::Hand);
+            let last = if painter_last {
+                lattice(&mut state);
+                painter(&mut state, U)
+            } else {
+                painter(&mut state, U);
+                lattice(&mut state)
+            };
+            dress_down(&mut state);
+            replay(&mut state, |game| {
+                let mask = if painter_last { mana_color_mask(U) } else { 0 };
+                assert_eq!(color(game, bolt), mask);
+                assert_eq!(color(game, grist), mask);
+                pool(game, player, &[U], 1);
+                cast(game, scroll, &[]);
+                let instants = [bolt];
+                decline_search(game, scroll, if painter_last { &instants } else { &[] });
+
+                // Dress Down drew Eye. Use the land drop and pay for the search.
+                act(game, Action::PlayLand(eye));
+                pool(game, player, &[], 7);
+                activate(game, eye, 0, &[]);
+                let creatures = [grist, smasher];
+                decline_search(game, eye, if painter_last { &[] } else { &creatures });
+                assert!(game.objects.get(eye).tapped);
+                assert_eq!(game.players[player.index()].mana_pool, [0; 6]);
+                disenchant(game, last);
+            });
+            let remaining = if painter_last {
+                0
+            } else {
+                mana_colors_mask(&[R, U])
+            };
+            assert_eq!(color(&state, bolt), remaining);
+            assert_eq!(color(&restored(&state), bolt), remaining);
+        }
+    }
+}
+
+#[test]
+fn oko_on_lattice_preserves_types_and_colors_but_removes_its_spending_permission() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let opponent = player.opponent();
+        let island = entered(&mut state, opponent, "Island");
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        let older = entered(&mut state, opponent, LATTICE);
+        let elk = lattice(&mut state);
+        let oko = put(&mut state, player, "Oko, Thief of Crowns", Zone::Hand);
+        pool(&mut state, player, &[], 3);
+        cast(&mut state, oko, &[]);
+        settled(&mut state);
+        activate(&mut state, oko, 1, &[Target::Object(elk)]);
+        settled(&mut state);
+        replay(&mut state, |game| {
+            // The older Lattice still lets blue mana pay for Bolt.
+            let mut paid = game.clone();
+            pool(&mut paid, player, &[U], 0);
+            cast(&mut paid, bolt, &[Target::Player(opponent)]);
+            settled(&mut paid);
+            assert_eq!(paid.players[opponent.index()].life, 17);
+            disenchant(game, older);
+        });
+        replay(&mut state, |game| {
+            assert!(engine::has_effective_subtype(game, elk, Subtype::Elk));
+            assert!(has_type(game, elk, CardType::Creature));
+            assert!(!has_type(game, elk, CardType::Artifact));
+            assert_eq!(color(game, elk), mana_color_mask(G));
+            assert!(has_type(game, island, CardType::Land));
+            assert!(has_type(game, island, CardType::Artifact));
+            assert!(has_type(game, oko, CardType::Artifact));
+            assert_eq!(color(game, bolt), 0);
+            pool(game, player, &[U], 0);
+            assert!(!castable(game, bolt));
+            pool(game, player, &[R], 0);
+            assert!(castable(game, bolt));
+            echoing_truth(game, elk);
+        });
+        for game in [&state, &restored(&state)] {
+            assert!(!has_type(game, island, CardType::Artifact));
+            assert!(!has_type(game, oko, CardType::Artifact));
+            assert_eq!(color(game, bolt), mana_color_mask(R));
+        }
+    }
+}
+
+#[test]
+fn witness_protection_on_painter_preserves_blue_on_bolt_and_the_enchanted_land() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+        let land = put(&mut state, player.opponent(), "Forest", Zone::Battlefield);
+        let source = painter(&mut state, U);
+        let protection = witness(&mut state, source);
+        assert_colors(&state, source, &[G, W]);
+        assert_eq!(color(&state, bolt), mana_colors_mask(&[R, U]));
+        let seas = put(&mut state, player, "Spreading Seas", Zone::Hand);
+        pool(&mut state, player, &[U], 1);
+        cast(&mut state, seas, &[Target::Object(land)]);
+        settled(&mut state);
+        replay(&mut state, |game| {
+            assert!(engine::has_effective_subtype(game, land, Subtype::Island));
+            assert!(!engine::has_effective_subtype(game, land, Subtype::Forest));
+            assert_eq!(color(game, land), mana_color_mask(U));
+            assert_eq!(color(game, bolt), mana_colors_mask(&[R, U]));
+            disenchant(game, seas);
+            assert!(engine::has_effective_subtype(game, land, Subtype::Forest));
+            assert_eq!(color(game, land), mana_color_mask(U));
+            disenchant(game, protection);
+            assert_eq!(color(game, source), mana_color_mask(U));
+            assert_eq!(color(game, bolt), mana_colors_mask(&[R, U]));
+            disenchant(game, source);
+            assert_eq!(color(game, land), 0);
+            assert_eq!(color(game, bolt), mana_color_mask(R));
+        });
+    }
+}
+
+#[test]
+fn manifested_painter_and_lattice_do_not_apply_their_printed_effects() {
+    for player in [P0, P1] {
+        for name in ["Painter's Servant", LATTICE] {
+            let mut state = main_phase(player);
+            let oculus = entered(&mut state, player, "Abhorrent Oculus");
+            let hidden = put(&mut state, player, name, Zone::Library);
+            let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+            run_until(
+                &mut state,
+                |s| s.active_player == player.opponent() && s.step == Step::Main1,
+                |_, decision| match decision {
+                    Decision::ChooseEffectTargets { legal_targets, .. }
+                        if legal_targets.contains(&Target::Object(hidden)) =>
+                    {
+                        Some(Action::ChooseEffectTarget(Target::Object(hidden)))
+                    }
+                    Decision::ChooseEffectOption { source, .. } if *source == hidden => {
+                        panic!("face-down Painter offered a choice")
+                    }
+                    _ => None,
+                },
+            );
+            replay(&mut state, |game| {
+                let live = game.objects.get(hidden);
+                assert_eq!(live.zone, Zone::Battlefield);
+                assert!(live.v4.face_down_v1.is_some());
+                assert_eq!(live.v4.chosen_color, None);
+                assert!(!has_type(game, oculus, CardType::Artifact));
+                assert_eq!(color(game, bolt), mana_color_mask(R));
+                pool(game, player.opponent(), &[U], 0);
+                assert!(!castable(game, bolt));
+            });
+        }
+    }
+}

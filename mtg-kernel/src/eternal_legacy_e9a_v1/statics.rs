@@ -19,7 +19,7 @@ use crate::card_def::{CardType, CombatStaticRulesDef, Keywords, Subtype, Superty
 use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::state::{GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
+use crate::state::{GameObject, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
 
 /// The five colors in WUBRG order.
 pub(crate) const COLORS: [ManaColor; 5] = [
@@ -34,6 +34,25 @@ pub(crate) const COLORS: [ManaColor; 5] = [
 pub(crate) const WUBRG: u8 = 0x1f;
 
 // ---- Painter's Servant ----------------------------------------------------------------
+
+/// Painter's color and Lattice's type and color effects precede layer 6
+/// ability loss. Keep the earlier loss of printed text from a basic land
+/// type setter (305.7).
+/// The E8a check also covers Alpine Moon, which requires a printed land.
+pub(crate) fn painter_or_lattice_sources(
+    state: &GameState,
+    id: u16,
+) -> impl Iterator<Item = &GameObject> {
+    battlefield(state).filter_map(move |object| {
+        let live = state.objects.get(object);
+        (live.card_def == id
+            && live.v4.face_index == 0
+            && live.v4.face_down_v1.is_none()
+            && definition(state, object).is_some_and(|def| def.is_executable())
+            && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, object).is_none())
+        .then_some(live)
+    })
+}
 
 /// Painter's Servant: "All cards that aren't on the battlefield, spells, and
 /// permanents are the chosen color in addition to their other colors." The
@@ -53,18 +72,12 @@ pub(crate) fn painter_mask_after(state: &GameState, after: Option<u64>) -> u8 {
         return 0;
     };
     let mut mask = 0;
-    for player in [PlayerId::P0, PlayerId::P1] {
-        for &object in &state.players[player.index()].battlefield {
-            let live = state.objects.get(object);
-            if live.card_def != id || !active_named(state, object, PAINTERS_SERVANT) {
-                continue;
-            }
-            if after.is_some_and(|setter| live.v4.layer_timestamp.unwrap_or(0) < setter) {
-                continue;
-            }
-            if let Some(color) = live.v4.chosen_color {
-                mask |= crate::card_def::mana_color_mask(color);
-            }
+    for live in painter_or_lattice_sources(state, id) {
+        if after.is_some_and(|setter| live.v4.layer_timestamp.unwrap_or(0) < setter) {
+            continue;
+        }
+        if let Some(color) = live.v4.chosen_color {
+            mask |= crate::card_def::mana_color_mask(color);
         }
     }
     mask
