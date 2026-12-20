@@ -428,6 +428,221 @@ class RustParityTests(unittest.TestCase):
         with self.assertRaisesRegex(v12.FeatureSchemaError, "phased_out"):
             encode(obs)
 
+    def test_flat_arrays_do_not_define_the_python_layout(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from flat_v9_exports import native_tensors, tensor_bits
+        from test_features_v12_action_coverage import outcome
+
+        obs = with_extension(in_game())
+        actions = legal_actions()
+        encoded = v12.encode_decision(obs, actions)
+        names = (*TENSORS, "pairing_node_indices")
+        raw = {name: getattr(encoded, name).flatten().tolist() for name in names}
+        case = {"observation": obs, "legal_actions": actions, "tensor": raw}
+        fixture = {"feature_contract_digest": v12.feature_contract_fingerprint(), "cases": [case]}
+        self.assert_rust_matches(fixture)
+        self.assertEqual(outcome(case), "matches")
+        pairs = encoded.pairing_node_indices
+        self.assertEqual(pairs.shape, (0, 2))
+        self.assertNotEqual(tensor_bits(pairs), tensor_bits(pairs.flatten()))
+        self.assertNotEqual(tensor_bits(pairs), tensor_bits(pairs.to(torch.float64)))
+        for name, wrong in (
+            ("state", encoded.state.unsqueeze(0)),
+            ("object_features", encoded.object_features.flatten()),
+            ("edge_features", encoded.edge_features.to(torch.float64)),
+            ("object_groups", encoded.object_groups.to(torch.int32)),
+            ("action_features", encoded.action_features.flatten()),
+            ("action_ref_features", encoded.action_ref_features.flatten()),
+            ("pairing_node_indices", encoded.pairing_node_indices.flatten()),
+        ):
+            with self.subTest(name=name), patch.object(
+                v12, "encode_decision", return_value=replace(encoded, **{name: wrong})
+            ):
+                with self.assertRaisesRegex(AssertionError, name):
+                    self.assert_rust_matches(fixture)
+                self.assertIn(f"differs: {name}", outcome(case))
+
+        for name, wrong in (
+            ("pairing_node_indices", [0]),
+            ("state", [False, *raw["state"][1:]]),
+            ("object_groups", [True, *raw["object_groups"][1:]]),
+            ("edge_target_indices", [*raw["edge_target_indices"], 0]),
+        ):
+            with self.subTest(wire=name), self.assertRaisesRegex(AssertionError, name):
+                native_tensors({**case, "tensor": {**raw, name: wrong}}, encoded)
+
+    def test_t13_visits_keep_their_reset_binding_before_parity(self):
+        """Four synthetic caller-bound visits, each live and rebuilt.
+
+        The first ordinary decisions have no hand ambiguity. Compare both
+        modes on that control only. The encoder cannot recover a mode from
+        a bare case, or authenticate an arbitrary recorded visit.
+        """
+        from unittest.mock import patch
+
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_T13_PARITY_OUT")
+        document = json.loads(Path(path).read_text())
+        self.assertEqual(document["schema"], "flat-v9-t13-test-visits-1")
+
+        def compact(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+        def digest(value):
+            return hashlib.sha256(compact(value)).hexdigest()
+
+        # Keep the test caller's schedule here, independent of the exported
+        # labels, observations and tensors. Only basic IDs come from the build.
+        decks = document["parents"][0]["episodes"][0]["registered"]
+        ids = [deck["mainboard"][0] for deck in decks]
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(all(type(i) is int and 0 <= i <= 65535 for i in ids))
+        self.assertNotEqual(*ids)
+        decks = [{"label": name, "mainboard": [i] * 40, "sideboard": []}
+                 for name, i in zip(("Island", "Plains"), ids)]
+        contract = v12.feature_contract_fingerprint()
+        source = {
+            "play_import": {"path": "synthetic-import", "sha256": "ef" * 32},
+            "feature_transfer": {"expected_feature_contract_digest": contract,
+                                 "expected_feature_encoding_digest": v12.encoding_contract_fingerprint()},
+            "checkpoint": {"path": "synthetic-checkpoint", "sha256": "ab" * 32},
+        }
+        parents = []
+        for named in (False, True):
+            profile = {"cube_hand_profile": "cube-hand/v2", "hand_knowledge_by_name_v2": True} if named else {}
+            episodes = [{
+                "id": f"t13-synthetic-{seat}", "seed": 0x1342_0013_0000 + seat,
+                "learner_seat": seat, "starting_player": 0, "postboard": False,
+                "registered": decks, "selected": decks, "deck_format": "limited40-v1",
+                "opening": "london-v1", "mulligan_modes": ["learned"] * 2,
+                "priority_windows": ["engine-windows-v1"] * 2, "max_stack_objects": 128,
+                "max_physical_decisions": 16384, "max_policy_steps": 32768,
+                "flat_v9": True, "cube_flat_action_contract": True, **profile,
+            } for seat in (0, 1)]
+            parent = {"schema": "cube-t13-part/v2" if named else "cube-t13-part/v1",
+                      "arm": "uniform", "first_key": 9998, "episodes": episodes, "source": source, **profile}
+            if named:
+                parent["expected_model"] = {"kind": "id-only", "checkpoint_sha256": "ab" * 32,
+                                            "tensor_state_sha256": "cd" * 32}
+            parents.append(parent)
+
+        def compare(inputs, visits):
+            self.assertEqual(compact(inputs), compact(parents), "T13 parents")
+            self.assertEqual(len(visits), 4)
+            cases = []
+            for i, visit in enumerate(visits):
+                position, mode = divmod(i, 2)
+                parent = parents[mode]
+                expected = {
+                    "part_sha256": digest(parent), "episode_sha256": digest(parent["episodes"][position]),
+                    "position": position, "key": 9998 + position, "answers": [0, 0],
+                    "actor": "p0", "episode_id": 1, "step": 2, "physical": 2, "substep": [0, 1],
+                }
+                self.assertEqual(compact(visit.get("binding")), compact(expected), f"T13 binding {i}")
+                self.assertEqual(len(visit["cases"]), 2)
+                for step, case in zip((2, 0), visit["cases"]):
+                    obs = case["observation"]
+                    self.assertEqual((obs["acting_player"], obs["step_index"], obs["physical_decision_id"]),
+                                     (expected["actor"], step, step))
+                    self.assertTrue(case["legal_actions"])
+                    cases.append(case)
+            self.assert_rust_matches({"feature_contract_digest": contract, "cases": cases})
+
+        inputs, visits = document["parents"], document["visits"]
+        compare(inputs, visits)
+        for old, fresh in ((0, 1), (2, 3)):
+            self.assertEqual(visits[old]["cases"], visits[fresh]["cases"])
+        with patch.object(v12, "encode_decision") as encoder:
+            stripped = copy.deepcopy(inputs)
+            del stripped[1]["episodes"][0]["hand_knowledge_by_name_v2"]
+            for wrong in (inputs[:1], inputs[::-1], stripped):
+                with self.assertRaisesRegex(AssertionError, "T13 parents"):
+                    compare(wrong, visits)
+            for wrong in (None, visits[2]["binding"], {**visits[3]["binding"], "position": True}):
+                with self.assertRaisesRegex(AssertionError, "T13 binding 3"):
+                    compare(inputs, [*visits[:3], {**visits[3], "binding": wrong}])
+            encoder.assert_not_called()
+
+    def test_hand_pairs_preserve_the_original_graph_and_expose_missing_mode(self):
+        """One V12 result for each equal input pair, with two owner controls.
+
+        These are deliberately constructed live decisions, separate from T13.
+        The two-argument reference must preserve the original graph. It cannot
+        also encode the by-name graph when the same inputs need extra nodes.
+        """
+        from flat_v9_exports import export_path, native_arrays, tensor_bits
+
+        path = export_path("MTG_KERNEL_FLAT_V9_HAND_PAIRS_OUT")
+        fixture = json.loads(Path(path).read_text())
+        self.assertEqual(fixture["schema"], "flat-v9-hand-pairs-1")
+        pairs = fixture["pairs"]
+        expected = [(kind, actor) for i in (0, 1) for kind, actor in
+                    (("miracle", i), ("owner", i), ("nightmare", 1 - i))]
+        self.assertEqual([(p["kind"], p["actor"]) for p in pairs], expected)
+        self.assertTrue(all(type(p["actor"]) is int for p in pairs))
+
+        def graph(kind, named, case):
+            self.assertEqual(case["rust"], "Encodes")
+            arrays = native_arrays(case)
+            if kind == "miracle":
+                count = 4 if named else 3
+                sources = targets = [1, 2, 3 if named else 1]
+            elif kind == "owner":
+                count, sources, targets = 5, [4] * 4, [2, 3, 0, 4]
+            else:
+                count = 6 if named else 5
+                sources = [0] + [count - 1] * 4
+                targets = [0, 2, 3, 4 if named else 0, count - 1]
+                self.assertEqual(tuple(arrays["action_ref_features"].shape), (0, 25))
+            self.assertEqual(arrays["object_node_ids"].tolist(), list(range(count)), "node order")
+            self.assertEqual(arrays["edge_source_indices"].tolist(), sources)
+            self.assertEqual(arrays["edge_target_indices"].tolist(), targets)
+            self.assertEqual(tuple(arrays["pairing_node_indices"].shape), (0, 2))
+            return arrays
+
+        def differences(encoded, arrays):
+            changed = {}
+            for name, expected in arrays.items():
+                actual = getattr(encoded, name)
+                if tensor_bits(actual) == tensor_bits(expected):
+                    continue
+                if actual.shape != expected.shape or actual.dtype != expected.dtype:
+                    changed[name] = (actual.shape, actual.dtype, expected.shape, expected.dtype)
+                    continue
+                if actual.dtype == torch.float32:
+                    actual, expected = actual.view(torch.int32), expected.view(torch.int32)
+                index = tuple((actual != expected).nonzero()[0].tolist())
+                changed[name] = (index, actual[index].item(), expected[index].item())
+            return changed
+
+        for pair in pairs:
+            kind, actor = pair["kind"], pair["actor"]
+            with self.subTest(kind=kind, actor=actor):
+                original, named = pair["original"], pair["by_name"]
+                inputs = (original["observation"], original["legal_actions"])
+                before = json.dumps(inputs)
+                self.assertEqual(before, json.dumps((named["observation"], named["legal_actions"])))
+                self.assertEqual(inputs[0]["acting_player"], f"p{actor}")
+                self.assertTrue(inputs[1])
+                linked = graph(kind, False, original)
+                fresh = graph(kind, True, named)
+                if kind != "owner":
+                    with self.assertRaisesRegex(AssertionError, "node order"):
+                        graph(kind, False, named)
+                encoded = v12.encode_decision(*inputs)
+                self.assertEqual(json.dumps(inputs), before)
+                old_delta = differences(encoded, linked)
+                new_delta = differences(encoded, fresh)
+                self.assertFalse(old_delta, f"original {old_delta}, by-name {new_delta}")
+                if kind == "owner":
+                    self.assertEqual(new_delta, {})
+                else:
+                    self.assertTrue({"object_node_ids", "edge_source_indices", "edge_target_indices"}
+                                    <= new_delta.keys(), new_delta)
+
     def test_rust_cases_match_bit_for_bit(self):
         from flat_v9_exports import export_path
 
@@ -464,7 +679,7 @@ class RustParityTests(unittest.TestCase):
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):
-        from test_features_v10 import TENSORS
+        from flat_v9_exports import native_tensors
 
         self.assertEqual(fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
         self.assertTrue(fixture["cases"])
@@ -474,9 +689,8 @@ class RustParityTests(unittest.TestCase):
             self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
                              f"case {index}: the exported tensors")
             encoded = v12.encode_decision(case["observation"], case["legal_actions"])
-            for name, expected in case["tensor"].items():
+            for name, want in native_tensors(case, encoded).items():
                 actual = getattr(encoded, name)
-                want = torch.tensor(expected, dtype=actual.dtype).reshape(actual.shape)
                 if actual.dtype == torch.float32:
                     self.assertTrue(torch.equal(actual.view(torch.int32), want.view(torch.int32)),
                                     f"case {index} {name}")

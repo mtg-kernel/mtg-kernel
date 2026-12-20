@@ -36,6 +36,7 @@ from unittest.mock import patch
 
 import torch
 
+from flat_v9_exports import native_tensors, tensor_bits
 from mtg_kernel_rl import features_v12 as v12
 
 
@@ -226,14 +227,14 @@ def outcome(case: dict, *, detail_differences: bool = False) -> str:
     wanted = {*TENSORS, "pairing_node_indices"}
     if names != wanted:
         return f"differs: tensor names, missing {sorted(wanted - names)}, extra {sorted(names - wanted)}"
+
+    try:
+        native = native_tensors(case, encoded)
+    except AssertionError as error:
+        return f"differs: {error}"
     differs = []
-    for name, expected in case["tensor"].items():
+    for name, want in native.items():
         actual = getattr(encoded, name)
-        want = torch.tensor(expected, dtype=actual.dtype)
-        if want.numel() != actual.numel():
-            differs.append(f"{name} {tuple(actual.shape)} vs {want.numel()} values")
-            continue
-        want = want.reshape(actual.shape)
         if actual.dtype == torch.float32:
             actual, want = actual.view(torch.int32), want.view(torch.int32)
         if not torch.equal(actual, want):
@@ -355,8 +356,7 @@ class ActionCoverageParityTests(unittest.TestCase):
             return frozen.encode_decision(base, case["legal_actions"])
 
         def tensor_bytes(encoded, names):
-            tensors = [getattr(encoded, name) for name in names]
-            return [(tensor.dtype, tensor.shape, tensor.numpy().tobytes()) for tensor in tensors]
+            return [tensor_bits(getattr(encoded, name)) for name in names]
 
         payment_names = (*TENSORS, "pairing_node_indices")
         serial_payment = [tensor_bytes(encode_payment(case), payment_names) for case in payments]
@@ -735,8 +735,8 @@ class ActionCoverageParityTests(unittest.TestCase):
                 encoded = v12.encode_decision(observation, actions)
                 expected = v12.encode_decision(original, legal_actions)
                 for name in (*TENSORS, "pairing_node_indices"):
-                    self.assertEqual(getattr(encoded, name).numpy().tobytes(),
-                                     getattr(expected, name).numpy().tobytes(), name)
+                    self.assertEqual(tensor_bits(getattr(encoded, name)),
+                                     tensor_bits(getattr(expected, name)), name)
                 if marker_key == "copy_entry_choice":
                     bad_actions = copy.deepcopy(actions)
                     bad_actions[index]["semantic"]["target"]["object"] = candidate

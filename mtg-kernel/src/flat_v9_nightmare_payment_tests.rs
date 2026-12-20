@@ -489,3 +489,59 @@ fn flat_v9_nightmare_same_response_transport_requires_distinct_payment_graphs() 
         }
     }
 }
+
+#[test]
+fn flat_v9_hand_pairs_for_python() {
+    // One writer for both constructed positions. Neither uses a T13 reset.
+    let mut pairs = Vec::new();
+    let mut record = |kind: &str, actor: PlayerId, cases: [serde_json::Value; 2]| {
+        let [original, named] = &cases;
+        for field in ["observation", "legal_actions"] {
+            assert_eq!(
+                serde_json::to_vec(&original[field]).unwrap(),
+                serde_json::to_vec(&named[field]).unwrap()
+            );
+        }
+        assert_eq!(original["tensor"] == named["tensor"], kind == "owner");
+        pairs.push(serde_json::json!({
+            "kind": kind, "actor": actor.index(), "original": original, "by_name": named,
+        }));
+    };
+    for seat in SEATS {
+        let responses = [false, true].map(|by_name| {
+            let example = miracle_in_mode(seat, World::First, by_name);
+            let state = example.game.game_state();
+            assert_eq!(state.hand_knowledge_by_name_v2, by_name);
+            assert!(!state.hand_departures_by_name_v1);
+            assert_eq!(player_of_v1(decision_v1(&example.game).acting_player), seat);
+            if by_name {
+                example.by_name_export(Window::Response, 0).case
+            } else {
+                example.export(Window::Response, 0).case
+            }
+        });
+        record("miracle", seat, responses);
+
+        let board = Nightmare::new(seat);
+        let mut games = [false, true].map(|named| board.pay(named));
+        for actor in [seat, seat.opponent()] {
+            let cases = [false, true].map(|named| {
+                let game = &games[usize::from(named)];
+                board.checkpoint(game, actor, named).1
+            });
+            if actor == seat {
+                record("owner", actor, cases);
+                for game in &mut games {
+                    answer(game, 1);
+                }
+            } else {
+                record("nightmare", actor, cases);
+            }
+        }
+    }
+    assert_eq!(pairs.len(), 6);
+    if let Some(path) = std::env::var_os("MTG_KERNEL_FLAT_V9_HAND_PAIRS_OUT") {
+        let data = serde_json::json!({"schema": "flat-v9-hand-pairs-1", "pairs": pairs});
+        std::fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+    }
+}
