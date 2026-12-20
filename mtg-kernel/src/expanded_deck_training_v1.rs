@@ -4166,6 +4166,9 @@ struct CollectionEpisodeOptionsV1<'a> {
     typed_refusals: bool,
     /// D9 and T13 count successful policy steps, including substeps.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// Synchronous, one-based count in this collection, including the step
+    /// that ends play. The optional observer owns its clock.
+    accepted_policy_step: Option<&'a mut dyn FnMut(u64)>,
     /// M3 observes completed physical decisions on both seats.
     physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
@@ -4207,6 +4210,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        mut accepted_policy_step,
         mut physical_progress,
         mut play,
     } = options;
@@ -4437,7 +4441,12 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
-                session.step(d.episode_id, d.step, selected).map_err(err)?;
+                observe_policy_step_v1(
+                    session.step(d.episode_id, d.step, selected),
+                    decisions.len(),
+                    &mut accepted_policy_step,
+                )
+                .map_err(err)?;
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -4448,6 +4457,21 @@ fn collect_episode_hooked_with_options_v1(
             }
         }
     }
+}
+
+/// The session result is the acceptance boundary. A submission can fail,
+/// and a successful step need not produce another decision.
+#[inline]
+fn observe_policy_step_v1<T, E>(
+    result: Result<T, E>,
+    previous: usize,
+    observer: &mut Option<&mut dyn FnMut(u64)>,
+) -> Result<(), E> {
+    result?;
+    if let Some(accepted) = observer {
+        accepted(previous as u64 + 1);
+    }
+    Ok(())
 }
 
 /// Read the selected source once, while the pre-step menu is still current.

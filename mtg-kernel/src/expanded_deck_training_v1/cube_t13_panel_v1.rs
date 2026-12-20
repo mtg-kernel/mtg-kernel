@@ -517,6 +517,11 @@ fn write_row(journal: &mut impl Write, row: &serde_json::Value) -> Result<(), St
         .map_err(err)
 }
 
+// Worker-local evidence only. Existing workers and their journals stay on
+// the original path until a supervisor can consume the evidence.
+#[cfg_attr(not(test), allow(dead_code, reason = "no supervisor wired yet"))]
+mod decision_progress;
+
 #[cfg(test)]
 mod hand_tests;
 
