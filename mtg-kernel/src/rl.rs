@@ -14767,13 +14767,7 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                     ) || matches!(
                         purpose,
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
-                            if choice.is_extraction_search()
-                                || matches!(
-                                    &choice.kind,
-                                    crate::eternal_cards_v1::e3::E3ChoiceKindV1::E5aV1(
-                                        crate::eternal_e5a_v1::E5aChoiceV1::UginSearchV1
-                                    )
-                                )
+                            if choice.is_extraction_search() || choice.is_ugin_search()
                     )) && acting_player != *player;
                     #[cfg(feature = "popular-202612-fixtures")]
                     let redact_search_shape = redact_search_shape || (acting_player != *player && matches!(

@@ -165,13 +165,14 @@ pub(crate) fn drive(
             ))
         }
         E5aOpV1::UginSearchV1 => {
-            let cards = library_cards(state, player, |card, def| {
-                !def.has_type(CardType::Land) && !def.is_token && super::is_colorless(state, card)
-            });
-            if cards.is_empty() {
+            // Skipping a nonempty library would reveal that Ugin found no matches.
+            if state.players[player.index()].library.is_empty() {
                 shuffle(state, player)?;
                 return Ok(false);
             }
+            let cards = library_cards(state, player, |card, def| {
+                !def.has_type(CardType::Land) && !def.is_token && super::is_colorless(state, card)
+            });
             let max = u16::try_from(cards.len()).unwrap_or(u16::MAX);
             offer(
                 continuation,

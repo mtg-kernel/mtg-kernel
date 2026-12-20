@@ -2,11 +2,13 @@
 
 use super::*;
 use mtg_kernel::card_def::mana_color_mask;
+use mtg_kernel::policy_surface_v5::{PolicyActionV5, PolicyDecisionV5, PolicySurfaceV5};
 use mtg_kernel::rl::{
-    observe_v2, ObservationV2, PendingEffectChoiceSemanticV4, PlayerSeatV1, TargetRefV1,
-    TargetSelectionPurposeV4,
+    legal_action_candidates_v1, legal_action_candidates_v5, observe_v2, ObservationV2,
+    PendingEffectChoiceSemanticV4, PlayerSeatV1, TargetRefV1, TargetSelectionPurposeV4,
 };
 use mtg_kernel::state::{CastMethodV4, SpellCastRouteV4};
+use mtg_kernel::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
 use mtg_kernel::surface_v2::HarnessSurfaceV2;
 use ManaColor::{B, R, U, W};
 
@@ -378,6 +380,26 @@ fn private_offer(
     other
 }
 
+fn assert_finish_only(state: &GameState, prompt: &Decision, extra: ObjectId) {
+    let mut probe = state.clone();
+    let pick = Action::ChooseEffectTarget(Target::Object(extra));
+    assert!(engine::step(&mut probe, pick).is_err());
+    assert_eq!(probe, *state);
+
+    let finish = SurfaceAction::Action(Action::FinishEffectSelection);
+    let legacy = HarnessSurfaceV1::new().next_decision(&mut probe);
+    assert_eq!(legacy, SurfaceDecision::Decision(prompt.clone()));
+    let rows = legal_action_candidates_v1(&legacy, &probe).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].surface_action, finish);
+
+    let typed = PolicySurfaceV5::new().next_decision(&mut probe).unwrap();
+    assert_eq!(typed, PolicyDecisionV5::Surface(legacy));
+    let rows = legal_action_candidates_v5(&typed, &probe).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].policy_action, PolicyActionV5::Surface(finish));
+}
+
 fn search(
     state: &mut GameState,
     ugin: ObjectId,
@@ -392,7 +414,7 @@ fn search(
     let mut rng = *state.legacy_rng().unwrap();
     let chosen = &expected[..take];
     let mut opponent_views = Vec::new();
-    for (i, &card) in expected.iter().enumerate() {
+    for i in 0..=take {
         let prompt = Decision::ChooseEffectTargets {
             player,
             source: ugin,
@@ -405,15 +427,40 @@ fn search(
         assert_eq!(settle(state), Some(prompt.clone()));
         assert_eq!(checkpoint(state, restore), prompt);
         opponent_views.push(private_offer(state, player, &expected[..i], &expected[i..]));
-        if i == take {
-            act(state, Action::FinishEffectSelection);
-            break;
+        if i == expected.len() {
+            let extra = chosen.first().copied().unwrap_or(library[0]);
+            assert_finish_only(state, &prompt, extra);
         }
-        act(state, Action::ChooseEffectTarget(Target::Object(card)));
+        if let Some(&card) = chosen.get(i) {
+            act(state, Action::ChooseEffectTarget(Target::Object(card)));
+        }
     }
-    // No matches skip the prompt. Taking the last legal card completes it.
+    assert_eq!(state.players[player.index()].library, library);
+    assert_eq!(state.legacy_rng(), Some(&rng));
+    assert!(state.engine.exile_play_permissions.is_empty());
+    let history_start = state.engine.event_history.len();
+    act(state, Action::FinishEffectSelection);
+    if restore {
+        *state = reload(state);
+    }
     settled(state);
     priority_checkpoint(state, restore);
+    let exiled: Vec<_> = state
+        .engine
+        .event_history
+        .range_v2(history_start..)
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Library,
+                to: Zone::Exile,
+                ..
+            } => Some(*object),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exiled, chosen);
     library.retain(|id| !chosen.contains(id));
     for i in (1..library.len()).rev() {
         let j = (rng.next_u64() % (i as u64 + 1)) as usize;
@@ -498,41 +545,53 @@ fn ugin_searches_by_color_at_resolution_and_grants_only_the_selected_cards() {
     }
 }
 
-#[test]
-fn ugin_hides_the_match_count_before_and_after_a_private_pick() {
+fn compare_ugin_searches(remaining: usize) {
     for player in [P0, P1] {
         for (order, alternative) in [(&[][..], MONOLITH), (&[LATTICE], BOLT)] {
             let (ready, ugin) = ready_ugin(player, order);
-            for pick in [false, true] {
-                // One vs two hits initially. With a second common Monolith,
-                // both searches stay open after taking the same first card.
+            for take in [0, 1] {
+                // Take the same prefix, leaving either `remaining` hits or one more.
+                let common = take + remaining;
                 let play = |hidden: &str, restore: bool| {
                     let mut state = ready.clone();
                     let variant = put(&mut state, player, hidden, Zone::Library);
                     let second = put(
                         &mut state,
                         player,
-                        if pick { MONOLITH } else { "Island" },
+                        if common == 2 { MONOLITH } else { "Island" },
                         Zone::Library,
                     );
-                    let first = put(&mut state, player, MONOLITH, Zone::Library);
-                    let mut expected = vec![first];
-                    if pick {
-                        expected.push(second);
-                    }
+                    let first = put(
+                        &mut state,
+                        player,
+                        if common >= 1 { MONOLITH } else { "Island" },
+                        Zone::Library,
+                    );
+                    let mut expected = vec![first, second];
+                    expected.truncate(common);
                     if hidden == alternative {
                         expected.push(variant);
                     }
                     activate(&mut state, ugin, 2, &[]);
                     priority_checkpoint(&mut state, restore);
-                    search(&mut state, ugin, &expected, usize::from(pick), restore)
+                    search(&mut state, ugin, &expected, take, restore)
                 };
                 let views = play("Island", false);
-                assert_eq!(views.len(), 1 + usize::from(pick));
+                assert_eq!(views.len(), 1 + take);
                 assert_eq!(views, play(alternative, false));
                 assert_eq!(views, play("Island", true));
                 assert_eq!(views, play(alternative, true));
             }
         }
     }
+}
+
+#[test]
+fn ugin_hides_the_match_count_before_and_after_a_private_pick() {
+    compare_ugin_searches(1);
+}
+
+#[test]
+fn ugin_waits_for_finish_with_zero_matches_or_after_the_last_pick() {
+    compare_ugin_searches(0);
 }
