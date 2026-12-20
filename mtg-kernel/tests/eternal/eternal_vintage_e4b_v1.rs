@@ -815,6 +815,53 @@ fn dismember_gives_minus_five_for_phyrexian_mana() {
 }
 
 #[test]
+fn citadel_casts_prismatic_ending_for_one_life_with_zero_colors() {
+    use crate::eternal_cube_c1a_v1::citadel_x;
+    use mtg_kernel::state::ObjectLinkV4;
+
+    for caster in [P0, P1] {
+        let (mut position, ending) = citadel_x::position(caster, "Prismatic Ending");
+        let opponent = caster.opponent();
+        let pearl = put(&mut position, opponent, "Mox Pearl", Zone::Battlefield);
+        let ring = put(&mut position, opponent, "Sol Ring", Zone::Battlefield);
+        pool(
+            &mut position,
+            caster,
+            &[ManaColor::W, ManaColor::U, ManaColor::B],
+            0,
+        );
+
+        // Both targets are legal from the same position. Converge checks the
+        // mana value only when the spell resolves.
+        for (target, value) in [(pearl, 0), (ring, 1)] {
+            assert_eq!(engine::object_mana_value(&position, target), value);
+            let state =
+                citadel_x::resolve(position.clone(), caster, ending, target, 1, |on_stack| {
+                    let link = ObjectLinkV4 {
+                        object: ending,
+                        zone_change_count: on_stack.objects.get(ending).zone_change_count,
+                    };
+                    let lurrus = &on_stack.eternal_v1.as_ref().unwrap().lurrus;
+                    assert_eq!(lurrus.colors_spent, [(link, 0)]);
+                });
+            assert_eq!(zone(&state, ring), Zone::Battlefield);
+            assert!(state.players[opponent.index()].battlefield.contains(&ring));
+            assert_eq!(
+                state.players[opponent.index()].battlefield.contains(&pearl),
+                target != pearl
+            );
+            if target == pearl {
+                assert_eq!(zone(&state, pearl), Zone::Exile);
+                assert_eq!(state.exile, [pearl]);
+            } else {
+                assert_eq!(zone(&state, pearl), Zone::Battlefield);
+                assert!(state.exile.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn prismatic_ending_exiles_up_to_the_colors_spent() {
     // One color: a mana value 2 permanent survives.
     let mut state = islands();
