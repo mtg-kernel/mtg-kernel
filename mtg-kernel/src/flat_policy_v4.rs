@@ -706,6 +706,21 @@ mod tests {
         })
     }
 
+    #[test]
+    fn pauper_search_skips_either_hidden_copy_of_the_same_public_ability() {
+        use crate::regret_census_v1::stage4a::pauper_play::opponent_hand_ability;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for [stacked, resolved] in issue567_ninjutsu_worlds(
+                actor,
+                crate::state::GameState::enable_hand_knowledge_by_name_v2,
+                false,
+            ) {
+                assert!(opponent_hand_ability(&stacked, actor.opponent()));
+                assert!(!opponent_hand_ability(&resolved, actor.opponent()));
+            }
+        }
+    }
+
     fn issue567_ninja_row_count(state: &crate::state::GameState, actor: PlayerId) -> usize {
         let observation = crate::rl::observe_policy_v5(
             state,

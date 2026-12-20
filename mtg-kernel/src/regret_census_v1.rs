@@ -26,6 +26,7 @@ pub(crate) mod stage4a;
 mod validity;
 
 pub(crate) use stage4a::decision_replay_key;
+pub use stage4a::pauper_play::PauperPlaySearchV1;
 
 /// Reconstruct a retained completed guide by executing its recorded actions.
 #[cfg(feature = "viewer-recording-v1")]

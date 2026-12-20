@@ -9059,6 +9059,15 @@ impl FastActorSessionV1 {
         Ok((session, receipt))
     }
 
+    /// Only for sampled Pauper continuations. The mobile human seat uses a
+    /// PauperFullV1 action window in live play. Both simulated seats use the
+    /// model's windows, starting after the bot's current native decision.
+    pub(crate) fn pauper_play_continuation_v1(&mut self) -> Result<(), String> {
+        use crate::priority_action_windows_v1::SeatPriorityWindowsV1;
+        self.surface
+            .set_action_window_seats_v1([SeatPriorityWindowsV1::ActionWindowsV1; 2])
+    }
+
     /// Tests: each seat's priority-window rule on this session's surface.
     #[cfg(test)]
     pub(crate) fn priority_windows_for_test_v1(
