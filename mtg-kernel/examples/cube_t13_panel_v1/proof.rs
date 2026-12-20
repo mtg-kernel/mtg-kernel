@@ -26,7 +26,7 @@ const PROFILE: &str = "cube-hand/v2";
 
 // Only selects a diagnostic for display. Every condition stays in the
 // individual worker summaries and all of them prevent acceptance.
-const DIAGNOSTICS: [&str; 9] = [
+const DIAGNOSTICS: [&str; 10] = [
     "encoder_refusal",
     "technical_stop",
     "watchdog_stop",
@@ -36,6 +36,7 @@ const DIAGNOSTICS: [&str; 9] = [
     "availability_stop",
     "status_error",
     "terminated_open_key",
+    "terminated_before_start",
 ];
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -326,6 +327,9 @@ fn uniform_totals(value: &Value, decisions: u64) -> bool {
 struct Audit {
     offset: u64,
     hash: Sha256,
+    // Only a byte count for the final recheck. These bytes are never a row,
+    // evidence of a start or result, or part of the published prefix hash.
+    unpublished: u64,
     pending: Option<Value>,
     last_event: Option<Value>,
     loaded: Option<Value>,
@@ -343,6 +347,7 @@ impl Audit {
         Self {
             offset: 0,
             hash: Sha256::new(),
+            unpublished: 0,
             pending: None,
             last_event: None,
             loaded: None,
@@ -441,18 +446,21 @@ impl Audit {
         }
     }
 
+    // An inspector gap may precede the start's newline. A gap on a
+    // previous key or a typed stop rules out any subsequent start.
+    fn can_start(&self, key: u64) -> bool {
+        !matches!(self.status(), Some("encoder_refusal" | "technical_stop"))
+            && self.expired.is_none()
+            && self.gap.as_ref().is_none_or(|gap| gap.key == key)
+            && self.seals.len() as u64 == self.results
+    }
+
     fn pair(&mut self, expected: &Expected, files: &FilesV1, row: Value) -> Result<(), String> {
         let key = expected.first + self.results;
         require(key < expected.end, "extra T13 row after scheduled range")?;
         if self.pending.is_none() {
-            // A gap may be published while the first start is blocked.
-            // It can never authorize a subsequent start. Keep the original
-            // terminal row even if more journal bytes appear after it.
             require(
-                !matches!(self.status(), Some("encoder_refusal" | "technical_stop"))
-                    && self.expired.is_none()
-                    && self.gap.as_ref().is_none_or(|gap| gap.key == key)
-                    && self.seals.len() as u64 == self.results,
+                self.can_start(key),
                 "T13 key after a final stop or lost seal",
             )?;
             expected.start(key, &row)?;
@@ -512,7 +520,13 @@ impl Audit {
                 "invalid T13 journal extent",
             )?;
             if !line.ends_with(b"\n") {
-                return require(!ended, "partial T13 journal at exit");
+                if ended {
+                    require(len == length - self.offset, "short T13 journal read")?;
+                    // Defer classification until record_exit has both the
+                    // kill outcome and the observed exit.
+                    self.unpublished = len;
+                }
+                return Ok(());
             }
             let row: Value = serde_json::from_slice(&line).map_err(err)?;
             require(
@@ -686,21 +700,30 @@ impl Audit {
 
     fn check_bytes(&self, journal: &Path) -> Result<(), String> {
         let mut file = File::open(journal).map_err(err)?;
+        let length = file.metadata().map_err(err)?.len();
         require(
-            file.metadata().map_err(err)?.len() == self.offset,
+            length.checked_sub(self.offset) == Some(self.unpublished)
+                && self.unpublished <= REQUEST_LIMIT,
             "T13 journal has unread bytes",
         )?;
         let mut hash = Sha256::new();
         let mut buffer = [0; 32 * 1024];
+        let mut seen = 0_u64;
         loop {
             let n = file.read(&mut buffer).map_err(err)?;
             if n == 0 {
                 break;
             }
-            hash.update(&buffer[..n]);
+            let prefix = self.offset.saturating_sub(seen).min(n as u64) as usize;
+            hash.update(&buffer[..prefix]);
+            seen += n as u64;
+            require(
+                seen <= length && !buffer[prefix..n].contains(&b'\n'),
+                "T13 journal grew or acquired a complete row",
+            )?;
         }
         require(
-            hash.finalize() == self.hash.clone().finalize(),
+            seen == length && hash.finalize() == self.hash.clone().finalize(),
             "T13 journal changed after observation",
         )
     }
@@ -713,6 +736,9 @@ impl Audit {
         interrupted: Option<Interrupted>,
     ) {
         let end = expected.first + self.results;
+        if self.unpublished != 0 && interrupted.is_none() {
+            self.loss("partial T13 journal at exit");
+        }
         if self.pending.is_some() && interrupted.is_none() {
             self.loss("incomplete T13 pair at exit");
         }
@@ -724,6 +750,7 @@ impl Audit {
         let path = files.directory();
         if !success
             && self.offset == 0
+            && self.unpublished == 0
             && self.live.is_none()
             && self.gap.is_none()
             && matches!(path.try_exists(), Ok(false))
@@ -736,11 +763,11 @@ impl Audit {
     }
 }
 
-// Only a failed exit after a requested kill can have an unresolved start.
-// Its possible final file is quarantined, never part of the paired prefix.
-struct Interrupted {
-    key: u64,
-    final_file: bool,
+// The worker arms the inspector before writing the start. Only a complete
+// start can leave an unpaired seal eligible for structural inspection.
+enum Interrupted {
+    BeforeStart,
+    Open { key: u64, final_file: bool },
 }
 
 fn check_directory(
@@ -749,13 +776,17 @@ fn check_directory(
     interrupted: Option<Interrupted>,
 ) -> Result<(), String> {
     let mut names: BTreeSet<_> = keys.map(|key| format!("seal-{key:05}.json")).collect();
-    let stage = interrupted.map(|open| {
-        let seal = format!("seal-{:05}.json", open.key);
-        if open.final_file {
-            names.insert(seal.clone());
+    let (inspector, stage) = match interrupted {
+        None => (false, None),
+        Some(Interrupted::BeforeStart) => (true, None),
+        Some(Interrupted::Open { key, final_file }) => {
+            let seal = format!("seal-{key:05}.json");
+            if final_file {
+                names.insert(seal.clone());
+            }
+            (!final_file, Some(format!("{seal}.tmp")))
         }
-        (format!("{seal}.tmp"), open.final_file)
-    });
+    };
     let mut staged = false;
     for entry in fs::read_dir(path).map_err(err)? {
         let entry = entry.map_err(err)?;
@@ -764,9 +795,8 @@ fn check_directory(
         // The worker serializes publication. One in-flight temporary file
         // can coexist with its final hard link until the staging unlink.
         // Its bytes are never read or used as evidence.
-        let staging = stage.as_ref().is_some_and(|(seal, published)| {
-            name == seal.as_str() || (!*published && matches!(name, "live.tmp" | "gap.json.tmp"))
-        });
+        let staging = stage.as_deref() == Some(name)
+            || (inspector && matches!(name, "live.tmp" | "gap.json.tmp"));
         require(
             entry.file_type().map_err(err)?.is_file()
                 && (matches!(name, "live.json" | "gap.json")
@@ -981,6 +1011,7 @@ impl Slot {
     }
 
     fn interrupted(&mut self, requested: bool) -> Option<Interrupted> {
+        let key = self.expected.first + self.audit.results;
         if self.audit.pending.is_none() {
             if matches!(
                 &self.probe,
@@ -988,18 +1019,35 @@ impl Slot {
             ) {
                 self.audit.loss("T13 finishing seal changed before result");
             }
+            if requested && key < self.expected.end && self.audit.can_start(key) {
+                // Only zero-step inspection can precede a successful start
+                // write. Finish without a start can follow a failed write.
+                if self.audit.live.as_ref().is_some_and(|r| r.accepted != 0)
+                    || self
+                        .audit
+                        .gap
+                        .as_ref()
+                        .is_some_and(|r| r.accepted != 0 || r.event != EventV1::GapWhileLive)
+                {
+                    self.audit.loss("T13 progress without a complete start");
+                }
+                self.audit.issue(
+                    "terminated_before_start",
+                    format!("termination requested with no complete start observed for key {key}"),
+                );
+                return Some(Interrupted::BeforeStart);
+            }
             return None;
         }
         if !requested {
             return None;
         }
-        let key = self.expected.first + self.audit.results;
         self.audit.issue(
             "terminated_open_key",
             format!("termination requested with key {key} unresolved"),
         );
         if matches!(self.probe, FinishProbe::Failed) {
-            return Some(Interrupted {
+            return Some(Interrupted::Open {
                 key,
                 final_file: false,
             });
@@ -1019,7 +1067,7 @@ impl Slot {
                 false
             }
         };
-        Some(Interrupted { key, final_file })
+        Some(Interrupted::Open { key, final_file })
     }
 
     fn compare_loaded(&mut self, common: &mut Option<Value>) {

@@ -163,6 +163,15 @@ impl Fixture {
         file.write_all(b"\n").unwrap();
     }
 
+    fn append_bytes(&self, bytes: &[u8]) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&self.journal)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
     fn record(
         &self,
         key: u64,
@@ -966,8 +975,18 @@ fn open_peer() -> Fixture {
 
 #[test]
 fn issue1342_t13_supervisor_requested_open_key_keeps_prefix_without_crediting_a_seal() {
-    for state in ["start", "live", "gap", "staging", "linked", "sealed"] {
+    for state in [
+        "start",
+        "live",
+        "gap",
+        "staging",
+        "linked",
+        "sealed",
+        "fragment",
+        "before_lf",
+    ] {
         let mut f = open_peer();
+        let prefix = fs::read(&f.journal).unwrap();
         let live = json!(f.slot.audit.live);
         let dir = f.directory();
         let seal = f.record(11, 1, 3, Some(7), 8, 4);
@@ -980,6 +999,13 @@ fn issue1342_t13_supervisor_requested_open_key_keeps_prefix_without_crediting_a_
                 f.put(&seal);
                 fs::hard_link(dir.join("seal-00011.json"), dir.join("seal-00011.json.tmp"))
                     .unwrap();
+            }
+            "fragment" => f.append_bytes(b"{"),
+            "before_lf" => {
+                f.put(&seal);
+                // Even a parseable refusal has not been published without LF.
+                let row = f.result(11, 1, "encoder_refusal");
+                f.append_bytes(&serde_json::to_vec(&row).unwrap());
             }
             _ => f.put(&seal),
         }
@@ -997,10 +1023,106 @@ fn issue1342_t13_supervisor_requested_open_key_keeps_prefix_without_crediting_a_
         assert_eq!(report["no_start_observed"], json!([12, 13]));
         assert_eq!(report["last_live"], live);
         assert_eq!(report["exit"], json!(requested(9)));
+        assert_eq!(report["journal_prefix_bytes"], prefix.len());
+        assert_eq!(report["journal_prefix_sha256"], digest(&prefix));
+        assert_eq!(f.slot.audit.last_event, Some(f.start(11)));
+        assert!(report.get("last_event").is_none());
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_termination_before_a_start_preserves_the_unseen_range() {
+    for prior in [0_u64, 1] {
+        for state in ["idle", "fragment", "live.tmp", "gap.json.tmp", "before_lf"] {
+            let mut f = Fixture::new(3, "uniform");
+            if prior != 0 {
+                f.pair(&f.record(10, 0, 0, None, 2, 2), "ordinary_halt");
+            }
+            f.poll(3, None);
+            let prefix = fs::read(&f.journal).unwrap();
+            let last = f.slot.audit.last_event.clone();
+            let key = 10 + prior;
+            let start = serde_json::to_vec(&f.start(key)).unwrap();
+            match state {
+                "idle" if prior == 0 => fs::remove_dir(f.directory()).unwrap(),
+                "idle" => {}
+                "fragment" => f.append_bytes(&start[..start.len() / 2]),
+                "before_lf" => f.append_bytes(&start),
+                stage => {
+                    if prior != 0 {
+                        f.append_bytes(&start[..start.len() / 2]);
+                    }
+                    fs::write(f.directory().join(stage), b"{").unwrap();
+                }
+            }
+            assert!(f.slot.after_exit_check(true, Ok(None), |_| Ok(())));
+            f.poll_with(5, || Ok(Some(requested(9))));
+            let report = f.report();
+            assert_eq!(
+                f.slot.audit.status(),
+                Some("terminated_before_start"),
+                "{state}"
+            );
+            assert_eq!(f.slot.audit.issues.len(), 1);
+            assert_eq!(report["results"], prior);
+            assert_eq!(report["seals"], prior);
+            assert_eq!(report["open_key"], Value::Null);
+            assert_eq!(report["no_start_observed"], json!([key, 13]));
+            assert_eq!(report["journal_prefix_bytes"], prefix.len());
+            assert_eq!(report["journal_prefix_sha256"], digest(&prefix));
+            assert_eq!(f.slot.audit.last_event, last);
+        }
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_gap_before_the_start_newline_remains_a_stop() {
+    let mut f = Fixture::new(2, "initial-weights");
+    f.append_bytes(b"{");
+    let mut gap = f.record(10, 0, 0, None, 600_000, 600_000);
+    gap.event = EventV1::GapWhileLive;
+    f.put(&gap);
+    let dir = f.directory();
+    fs::hard_link(dir.join("gap.json"), dir.join("gap.json.tmp")).unwrap();
+    f.poll(600_000, None);
+    assert_eq!(f.slot.audit.status(), Some("watchdog_stop"));
+    f.poll_with(600_001, || Ok(Some(requested(9))));
+    let report = f.report();
+    assert!(report["conditions"]["watchdog_stop"].is_string());
+    assert!(report["conditions"]["terminated_before_start"].is_string());
+    assert_eq!(report["conditions"].as_object().unwrap().len(), 2);
+    assert_eq!(report["first_gap"], json!(gap));
+    assert_eq!(report["journal_prefix_bytes"], 0);
+    assert_eq!(report["no_start_observed"], json!([10, 12]));
+}
+
+#[test]
+fn issue1342_t13_supervisor_interruption_cannot_explain_play_without_a_start() {
+    for event in [
+        EventV1::Live,
+        EventV1::GapWhileLive,
+        EventV1::GapBeforeStep,
+        EventV1::GapAtFinish,
+    ] {
+        let mut f = Fixture::new(1, "uniform");
+        let mut record = match event {
+            EventV1::Live => f.record(10, 1, 0, Some(1), 2, 1),
+            EventV1::GapWhileLive => f.record(10, 1, 0, Some(1), 600_001, 600_000),
+            _ => f.record(10, 0, 0, None, 600_000, 600_000),
+        };
+        record.event = event;
+        f.put(&record);
+        f.append_bytes(b"{");
+        f.poll(600_001, None);
+        f.poll_with(600_002, || Ok(Some(requested(9))));
+        let report = f.report();
+        assert!(report["conditions"]["terminated_before_start"].is_string());
         assert_eq!(
-            report["journal_prefix_sha256"],
-            digest(&fs::read(&f.journal).unwrap())
+            report["conditions"]["proof_lost"],
+            "T13 progress without a complete start"
         );
+        assert_eq!(report["no_start_observed"], json!([10, 11]));
+        assert_eq!(report["seals"], 0);
     }
 }
 
@@ -1010,7 +1132,7 @@ fn issue1342_t13_supervisor_termination_never_forgives_corruption_or_prefix_loss
         "prior_missing",
         "prior_replaced",
         "rewritten",
-        "fragment",
+        "bad_line",
         "prior_stage",
         "future_stage",
         "extra_stage",
@@ -1030,13 +1152,7 @@ fn issue1342_t13_supervisor_termination_never_forgives_corruption_or_prefix_loss
                 let text = fs::read_to_string(&f.journal).unwrap();
                 fs::write(&f.journal, text.replace("case-10", "case-90")).unwrap();
             }
-            "fragment" => {
-                let mut file = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&f.journal)
-                    .unwrap();
-                file.write_all(b"{").unwrap();
-            }
+            "bad_line" => f.append_bytes(b"{\n"),
             "prior_stage" => fs::write(dir.join("seal-00010.json.tmp"), b"x").unwrap(),
             "future_stage" => fs::write(dir.join("seal-00012.json.tmp"), b"x").unwrap(),
             "extra_stage" => {
@@ -1057,6 +1173,8 @@ fn issue1342_t13_supervisor_termination_never_forgives_corruption_or_prefix_loss
             "regressed" => f.put(&f.record(11, 0, 3, None, 4, 1)),
             _ => f.put(&f.record(12, 0, 3, None, 5, 2)),
         }
+        // No unpublished tail can mask a prior failure, even on a kill.
+        f.append_bytes(b"{");
         f.poll_with(10, || Ok(Some(requested(9))));
         let report = f.report();
         assert!(report["conditions"]["terminated_open_key"].is_string());
@@ -1067,37 +1185,151 @@ fn issue1342_t13_supervisor_termination_never_forgives_corruption_or_prefix_loss
     }
 }
 
+fn assert_strict_exit(f: &mut Fixture, cause: &str) {
+    let before_kill = match cause {
+        "death" => Some(exit(7)),
+        "exit_zero" => Some(exit(0)),
+        _ => None,
+    };
+    assert!(f.slot.after_exit_check(true, Ok(before_kill), |_| {
+        match cause {
+            "failed_kill" => Err(std::io::Error::other("synthetic failed kill")),
+            "zero_racing_kill" => Ok(()),
+            _ => panic!("attempted to kill a reaped child"),
+        }
+    }));
+    let mut observed = Some(
+        f.slot
+            .exit
+            .take()
+            .unwrap_or_else(|| requested(if cause == "zero_racing_kill" { 0 } else { 7 })),
+    );
+    f.poll_with(10, || Ok(observed.take()));
+    let report = f.report();
+    assert!(report["conditions"]["terminated_open_key"].is_null());
+    assert!(report["conditions"]["terminated_before_start"].is_null());
+    assert!(report["conditions"]["proof_lost"].is_string(), "{cause}");
+    assert_eq!(
+        report["conditions"]["process_died"].is_string(),
+        matches!(cause, "death" | "failed_kill")
+    );
+}
+
 #[test]
 fn issue1342_t13_supervisor_observed_death_failed_kill_and_exit_zero_stay_strict() {
     for cause in ["death", "failed_kill", "exit_zero", "zero_racing_kill"] {
-        let mut f = open_peer();
-        let before_kill = match cause {
-            "death" => Some(exit(7)),
-            "exit_zero" => Some(exit(0)),
-            _ => None,
-        };
-        assert!(f.slot.after_exit_check(true, Ok(before_kill), |_| {
-            match cause {
-                "failed_kill" => Err(std::io::Error::other("synthetic failed kill")),
-                "zero_racing_kill" => Ok(()),
-                _ => panic!("attempted to kill a reaped child"),
+        assert_strict_exit(&mut open_peer(), cause);
+        for state in ["fragment", "live.tmp", "gap.json.tmp"] {
+            let mut f = Fixture::new(2, "uniform");
+            f.pair(&f.record(10, 0, 0, None, 2, 2), "natural");
+            if state == "fragment" {
+                f.append_bytes(b"{");
+            } else {
+                fs::write(f.directory().join(state), b"{").unwrap();
             }
-        }));
-        let mut observed = Some(
-            f.slot
-                .exit
-                .take()
-                .unwrap_or_else(|| requested(if cause == "zero_racing_kill" { 0 } else { 7 })),
-        );
-        f.poll_with(10, || Ok(observed.take()));
+            assert_strict_exit(&mut f, cause);
+        }
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_pre_start_interruption_never_excuses_missing_or_extra_rows() {
+    for fault in [
+        "two_stages",
+        "seal_stage",
+        "orphan_seal",
+        "missing_directory",
+        "missing_start",
+        "missing_seal",
+        "wrong_identity",
+        "extra_row",
+        "past_end",
+        "past_stop",
+    ] {
+        let complete = matches!(fault, "extra_row" | "past_end");
+        let mut f = Fixture::new(if complete { 1 } else { 2 }, "initial-weights");
+        let dir = f.directory();
+        let seal = f.record(10, 0, 0, None, 1, 1);
+        match fault {
+            "two_stages" => {
+                fs::write(dir.join("live.tmp"), b"x").unwrap();
+                fs::write(dir.join("gap.json.tmp"), b"x").unwrap();
+            }
+            "seal_stage" => fs::write(dir.join("seal-00010.json.tmp"), b"x").unwrap(),
+            "orphan_seal" => f.put(&seal),
+            "missing_directory" => fs::remove_dir(dir).unwrap(),
+            "missing_start" => f.append(&f.result(10, 0, "natural")),
+            "missing_seal" => {
+                f.append(&f.start(10));
+                f.append(&f.result(10, 0, "natural"));
+            }
+            "wrong_identity" => {
+                f.append(&f.start(10));
+                f.put(&seal);
+                let mut row = f.result(10, 0, "natural");
+                row["seed"] = json!(999);
+                f.append(&row);
+            }
+            "extra_row" => {
+                f.pair(&seal, "natural");
+                f.append(&f.start(10));
+            }
+            "past_end" => f.pair(&seal, "natural"),
+            _ => f.pair(&seal, "encoder_refusal"),
+        }
+        if fault != "extra_row" {
+            f.append_bytes(b"{");
+        }
+        f.poll_with(10, || Ok(Some(requested(9))));
         let report = f.report();
-        assert!(report["conditions"]["terminated_open_key"].is_null());
-        assert!(report["conditions"]["proof_lost"].is_string(), "{cause}");
+        assert!(report["conditions"]["proof_lost"].is_string(), "{fault}");
+        if complete || fault == "past_stop" {
+            assert!(report["conditions"]["terminated_before_start"].is_null());
+        }
+        if fault == "past_stop" {
+            assert_eq!(report["last_event"]["status"], "encoder_refusal");
+        }
+        if !complete && fault != "past_stop" {
+            assert_eq!(report["seals"], 0);
+        }
+    }
+}
+
+#[test]
+fn issue1342_t13_supervisor_fragment_bound_and_newline_are_rechecked() {
+    for length in [REQUEST_LIMIT, REQUEST_LIMIT + 1] {
+        let mut f = open_peer();
+        let prefix = fs::read(&f.journal).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&f.journal)
+            .unwrap();
+        std::io::copy(&mut std::io::repeat(b'x').take(length), &mut file).unwrap();
+        drop(file);
+        f.poll_with(10, || Ok(Some(requested(9))));
+        let report = f.report();
+        assert_eq!(report["journal_prefix_bytes"], prefix.len());
+        assert_eq!(report["journal_prefix_sha256"], digest(&prefix));
         assert_eq!(
-            report["conditions"]["process_died"].is_string(),
-            matches!(cause, "death" | "failed_kill")
+            report["conditions"]["proof_lost"].is_string(),
+            length > REQUEST_LIMIT
         );
     }
+
+    // Same total length and prefix, but a newline appeared between reads.
+    let mut f = open_peer();
+    f.append_bytes(b"{");
+    let slot = &mut f.slot;
+    let files = slot.files.as_ref().unwrap();
+    slot.audit
+        .drain(&slot.expected, files, &f.journal, true, f.at + POLL)
+        .unwrap();
+    let mut bytes = fs::read(&f.journal).unwrap();
+    *bytes.last_mut().unwrap() = b'\n';
+    fs::write(&f.journal, bytes).unwrap();
+    slot.audit.recheck(files, &f.journal);
+    slot.record_exit(requested(9), &f.root.0);
+    assert!(f.report()["conditions"]["proof_lost"].is_string());
 }
 
 fn gapped(event: EventV1, sealed: bool) -> (Fixture, RecordV1) {
