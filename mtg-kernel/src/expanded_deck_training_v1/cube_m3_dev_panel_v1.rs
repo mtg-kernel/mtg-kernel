@@ -16,6 +16,8 @@ use crate::sideboard_play_policy_v1::{FRESH_FEATURE_IDENTITY_V4, FRESH_FEATURE_I
 use crate::surface::SurfaceAction;
 use crate::test_temp_dir_v1::TempTestDir;
 
+mod reset_decks;
+
 // Two ID-only genesis fixtures. A constant signed value identifies the model that
 // actually forwarded each prompt even when both samplers would pick the same row.
 fn checkpoint(root: &Path, frozen: bool) -> (ExpandedModelSourceV1, FrozenPlayPolicyV1) {
