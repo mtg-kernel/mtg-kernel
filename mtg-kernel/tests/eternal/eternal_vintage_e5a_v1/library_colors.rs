@@ -3,7 +3,8 @@
 use super::*;
 use mtg_kernel::card_def::mana_color_mask;
 use mtg_kernel::rl::{
-    observe_v2, PendingEffectChoiceSemanticV4, PlayerSeatV1, TargetRefV1, TargetSelectionPurposeV4,
+    observe_v2, ObservationV2, PendingEffectChoiceSemanticV4, PlayerSeatV1, TargetRefV1,
+    TargetSelectionPurposeV4,
 };
 use mtg_kernel::state::{CastMethodV4, SpellCastRouteV4};
 use mtg_kernel::surface_v2::HarnessSurfaceV2;
@@ -312,14 +313,39 @@ fn forge_keeps_the_recorded_convoke_grant_after_lattice_leaves() {
     }
 }
 
-fn private_offer(state: &GameState, player: PlayerId, selected: &[ObjectId], legal: &[ObjectId]) {
-    for viewer in [player, player.opponent()] {
-        let view = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+fn ready_ugin(player: PlayerId, order: &[&str]) -> (GameState, ObjectId) {
+    let mut state = with_sources(player, order);
+    let ugin = put(&mut state, player, "Ugin, Eye of the Storms", Zone::Hand);
+    pool(&mut state, player, &[], 7);
+    cast(&mut state, ugin, &[]);
+    settle_first(&mut state);
+    for counters in [9, 11] {
+        activate(&mut state, ugin, 0, &[]);
+        settled(&mut state);
+        assert_eq!(loyalty(&state, ugin), Some(counters));
+        to_main(&mut state, player);
+    }
+    (state, ugin)
+}
+
+fn private_offer(
+    state: &GameState,
+    player: PlayerId,
+    selected: &[ObjectId],
+    legal: &[ObjectId],
+) -> ObservationV2 {
+    let surface = HarnessSurfaceV2::new();
+    let own = observe_v2(state, &surface, player, 0).unwrap();
+    let other = observe_v2(state, &surface, player.opponent(), 0).unwrap();
+    for (view, picked, available) in [(&own, selected, legal), (&other, &[], &[])] {
         assert!(view.known_library_cards.iter().all(Vec::is_empty));
         let Some(PendingEffectChoiceSemanticV4::Targets {
             player: chooser,
             selected_targets,
             legal_targets,
+            min_targets: 0,
+            max_targets,
+            can_finish: true,
             purpose: TargetSelectionPurposeV4::CardSelection,
             ordered: false,
             ..
@@ -327,26 +353,29 @@ fn private_offer(state: &GameState, player: PlayerId, selected: &[ObjectId], leg
             .projection
             .engine_context
             .pending_effect
-            .and_then(|p| p.choice)
+            .as_ref()
+            .and_then(|p| p.choice.as_ref())
         else {
-            panic!("missing Ugin search for {viewer:?}");
+            panic!("missing Ugin search for {:?}", view.acting_player);
         };
-        assert_eq!(chooser, PlayerSeatV1::from(player));
-        for (targets, expected) in [(selected_targets, selected), (legal_targets, legal)] {
+        assert_eq!(*chooser, PlayerSeatV1::from(player));
+        assert_eq!(usize::from(*max_targets), picked.len() + available.len());
+        for (targets, expected) in [(selected_targets, picked), (legal_targets, available)] {
             let visible: Vec<_> = targets
                 .iter()
                 .map(|target| match target {
                     TargetRefV1::Object { object } => {
-                        assert_eq!(object.owner, chooser);
+                        assert_eq!(object.owner, *chooser);
                         assert_eq!(object.zone, Zone::Library);
                         ObjectId(object.arena_id)
                     }
                     other => panic!("expected a library card, got {other:?}"),
                 })
                 .collect();
-            assert_eq!(visible, if viewer == player { expected } else { &[] });
+            assert_eq!(visible, expected);
         }
     }
+    other
 }
 
 fn search(
@@ -355,13 +384,14 @@ fn search(
     expected: &[ObjectId],
     take: usize,
     restore: bool,
-) {
+) -> Vec<ObservationV2> {
     let player = state.active_player;
     let opponent = player.opponent();
     let mut library = state.players[player.index()].library.clone();
     let other = state.players[opponent.index()].library.clone();
     let mut rng = *state.legacy_rng().unwrap();
     let chosen = &expected[..take];
+    let mut opponent_views = Vec::new();
     for (i, &card) in expected.iter().enumerate() {
         let prompt = Decision::ChooseEffectTargets {
             player,
@@ -374,7 +404,7 @@ fn search(
         };
         assert_eq!(settle(state), Some(prompt.clone()));
         assert_eq!(checkpoint(state, restore), prompt);
-        private_offer(state, player, &expected[..i], &expected[i..]);
+        opponent_views.push(private_offer(state, player, &expected[..i], &expected[i..]));
         if i == take {
             act(state, Action::FinishEffectSelection);
             break;
@@ -421,6 +451,7 @@ fn search(
             assert_eq!(zone(state, card), Zone::Battlefield);
         }
     }
+    opponent_views
 }
 
 #[test]
@@ -443,17 +474,7 @@ fn ugin_searches_by_color_at_resolution_and_grants_only_the_selected_cards() {
             (&[PAINTER, LATTICE], Some(LATTICE), Neither, 0),
             (&[LATTICE, PAINTER], Some(PAINTER), Both, 2),
         ] {
-            let mut state = with_sources(player, order);
-            let ugin = put(&mut state, player, "Ugin, Eye of the Storms", Zone::Hand);
-            pool(&mut state, player, &[], 7);
-            cast(&mut state, ugin, &[]);
-            settle_first(&mut state);
-            for counters in [9, 11] {
-                activate(&mut state, ugin, 0, &[]);
-                settled(&mut state);
-                assert_eq!(loyalty(&state, ugin), Some(counters));
-                to_main(&mut state, player);
-            }
+            let (mut state, ugin) = ready_ugin(player, order);
             // Library order is the reverse of both name and allocation order.
             let monolith = put(&mut state, player, MONOLITH, Zone::Library);
             let bolt = put(&mut state, player, BOLT, Zone::Library);
@@ -473,6 +494,45 @@ fn ugin_searches_by_color_at_resolution_and_grants_only_the_selected_cards() {
                 }
                 search(s, ugin, &expected, take, restore);
             });
+        }
+    }
+}
+
+#[test]
+fn ugin_hides_the_match_count_before_and_after_a_private_pick() {
+    for player in [P0, P1] {
+        for (order, alternative) in [(&[][..], MONOLITH), (&[LATTICE], BOLT)] {
+            let (ready, ugin) = ready_ugin(player, order);
+            for pick in [false, true] {
+                // One vs two hits initially. With a second common Monolith,
+                // both searches stay open after taking the same first card.
+                let play = |hidden: &str, restore: bool| {
+                    let mut state = ready.clone();
+                    let variant = put(&mut state, player, hidden, Zone::Library);
+                    let second = put(
+                        &mut state,
+                        player,
+                        if pick { MONOLITH } else { "Island" },
+                        Zone::Library,
+                    );
+                    let first = put(&mut state, player, MONOLITH, Zone::Library);
+                    let mut expected = vec![first];
+                    if pick {
+                        expected.push(second);
+                    }
+                    if hidden == alternative {
+                        expected.push(variant);
+                    }
+                    activate(&mut state, ugin, 2, &[]);
+                    priority_checkpoint(&mut state, restore);
+                    search(&mut state, ugin, &expected, usize::from(pick), restore)
+                };
+                let views = play("Island", false);
+                assert_eq!(views.len(), 1 + usize::from(pick));
+                assert_eq!(views, play(alternative, false));
+                assert_eq!(views, play("Island", true));
+                assert_eq!(views, play(alternative, true));
+            }
         }
     }
 }
