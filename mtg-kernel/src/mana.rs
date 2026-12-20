@@ -249,6 +249,10 @@ impl ManaSource {
         self.yield_per_tap.max(1)
     }
 
+    fn generic_yield(&self) -> u8 {
+        self.choices.first().map_or(0, |&c| self.yield_for(c))
+    }
+
     fn ordinary_credit(&self, extra: u8) -> u8 {
         #[cfg(feature = "popular-202612-fixtures")]
         if self.tablet_double {
@@ -2197,8 +2201,8 @@ impl TapPayment {
         if !shortfall.get() {
             return None;
         }
-        // One replay checks generic at the pip leaves, like a combined
-        // spell. The original life budget, balances and tap limits apply.
+        // One replay reserves enough for generic. The original life
+        // budget, balances and tap limits apply.
         quote(PipPass::WithGeneric).map(|solution| solution.plan)
     }
 }
@@ -2249,6 +2253,26 @@ fn solve_unaliased(
     life_payment_affordable(solution.plan.life_paid, life).then_some(solution)
 }
 
+/// Each source supplies its first-choice generic yield and, if eligible,
+/// its yield for the single colored pip. Only that payer changes yield.
+/// Two linear scans suffice even when identical grants alternate with
+/// different payers.
+fn first_payer_preserving_generic(
+    generic: u32,
+    floating: &[u32; 6],
+    mut yields: impl Iterator<Item = (u8, Option<u8>)> + Clone,
+) -> Option<usize> {
+    let capacity = yields.clone().fold(
+        floating.iter().map(|&n| u64::from(n)).sum::<u64>(),
+        |total, (amount, _)| total.saturating_add(u64::from(amount)),
+    );
+    yields.position(|(usual, colored)| {
+        colored.is_some_and(|amount| {
+            (capacity - u64::from(usual)).saturating_add(u64::from(amount)) > u64::from(generic)
+        })
+    })
+}
+
 /// `solve` with the spending permission `policy` grants the pips.
 fn solve_with_policy(
     pips: &[Pip],
@@ -2263,7 +2287,27 @@ fn solve_with_policy(
     let mut pool_remaining = pool.available;
     let mut used = vec![false; sources.len()];
 
-    let pip_cost = if matches!(pass, PipPass::WithGeneric) {
+    let single_color = match (pips, policy) {
+        ([Pip::Colored(color)], PipManaPolicyV72::Ordinary) => Some(*color),
+        _ => None,
+    };
+    let mut pip_start = 0;
+    let pip_cost = if let (PipPass::WithGeneric, Some(color)) = (pass, single_color) {
+        // Skip only for the pip. Generic still sees the entire inventory,
+        // including the earlier land's higher printed yield.
+        if pool_remaining[color.pool_index()] == 0 {
+            let yields = sources.iter().map(|source| {
+                let colored = source
+                    .choices
+                    .contains(&color)
+                    .then(|| source.yield_for(color));
+                (source.generic_yield(), colored)
+            });
+            pip_start =
+                first_payer_preserving_generic(generic_needed.amount, &pool_remaining, yields)?;
+        }
+        None
+    } else if matches!(pass, PipPass::WithGeneric) {
         // Every missing mana needs a two-life substitution. Count only
         // sources still in this inventory, at their best possible yield.
         let capacity = sources
@@ -2288,8 +2332,8 @@ fn solve_with_policy(
     if !solve_pips_with_mana_policy_v72(
         pips,
         0,
-        sources,
-        &mut used,
+        &sources[pip_start..],
+        &mut used[pip_start..],
         &mut pool_remaining,
         &mut plan,
         life_budget,
@@ -2301,6 +2345,7 @@ fn solve_with_policy(
         return None;
     }
 
+    let pip_tap = plan.taps.first().copied();
     if pip_cost.is_none()
         && !pay_generic(
             generic_needed,
@@ -2311,10 +2356,21 @@ fn solve_with_policy(
         )
     {
         if let PipPass::Direct(shortfall) = pass {
-            // Even at one life, changing the pip payer can leave a higher
-            // printed yield for generic. A failed surplus credit leaves a
-            // nonempty pool and stays outside this shortfall retry.
-            if pool_remaining == [0; 6] && pips.iter().any(|pip| pip.accepts_life()) {
+            // Outside the Phyrexian retry, reconsider only a single pip
+            // that actually spent a lower-yield grant. A failed surplus
+            // credit leaves a nonempty pool and stays outside both retries.
+            let lost_yield = || {
+                single_color.is_some()
+                    && pip_tap.is_some_and(|(id, color)| {
+                        sources
+                            .iter()
+                            .find(|source| source.id == id)
+                            .is_some_and(|source| source.yield_for(color) < source.generic_yield())
+                    })
+            };
+            if pool_remaining == [0; 6]
+                && (pips.iter().any(|pip| pip.accepts_life()) || lost_yield())
+            {
                 shortfall.set(true);
             }
         }
@@ -3502,6 +3558,67 @@ mod tests {
             plan_activation_mana_v1(&cost, 255, player, &state, taps[0].0, &[taps[0].0]),
             None
         );
+    }
+
+    #[test]
+    fn single_pip_recovery_visits_separated_grants_at_most_twice() {
+        let check = |yields: &[(u8, Option<u8>)], generic, floating, expected: Option<usize>| {
+            let visits = std::cell::Cell::new(0usize);
+            let counted = yields
+                .iter()
+                .copied()
+                .inspect(|_| visits.set(visits.get() + 1));
+            assert_eq!(
+                first_payer_preserving_generic(generic, &floating, counted),
+                expected
+            );
+            assert_eq!(
+                visits.get(),
+                yields.len() + expected.map_or(yields.len(), |i| i + 1)
+            );
+        };
+        for count in [6, 258] {
+            // A three-mana land, an unrelated payer, a removed source,
+            // a two-mana land and another unrelated payer. Both grants
+            // produce one. No two equivalent payers are adjacent.
+            let mut yields = Vec::new();
+            for _ in 0..count {
+                yields.extend([(3, Some(1)), (1, None), (0, None), (2, Some(1)), (1, None)]);
+            }
+            let capacity = count * 7;
+            check(&yields, capacity - 1, [0; 6], None);
+            check(&yields, capacity - 1, [0, 0, 1, 0, 0, 0], Some(3));
+            yields.push((1, Some(1)));
+            check(&yields, capacity, [0; 6], Some(yields.len() - 1));
+        }
+    }
+
+    #[test]
+    fn ordinary_shortfalls_without_a_lost_yield_do_not_replay() {
+        use ManaColor::{G, U};
+        let mut sources = vec![src(0, &[G]), src(1, &[U, G])];
+        sources[1].yield_per_tap = 3;
+        for pips in [
+            &[Pip::Colored(G)][..],
+            &[Pip::Colored(U)],
+            &[Pip::Hybrid(U, G)],
+            &[Pip::Colored(G), Pip::Colored(G)],
+        ] {
+            let retry = std::cell::Cell::new(false);
+            assert_eq!(
+                solve_with_policy(
+                    pips,
+                    GenericCost::new(4),
+                    &FloatingPool::ordinary([0; 6]),
+                    &sources,
+                    20,
+                    PipManaPolicyV72::Ordinary,
+                    PipPass::Direct(&retry),
+                ),
+                None
+            );
+            assert!(!retry.get());
+        }
     }
 
     #[test]
