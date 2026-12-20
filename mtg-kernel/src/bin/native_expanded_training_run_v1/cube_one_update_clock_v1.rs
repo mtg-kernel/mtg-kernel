@@ -67,6 +67,23 @@ fn check_plan(config: &NativeExpandedTrainingRunV1) -> Result<(), String> {
     if config.search_targets.is_some() {
         return Err("Cube timing does not accept external search targets".into());
     }
+    // Scheduled assignments provide the opponents. Reject all collector-only
+    // sources before an absent nested input can become a new clock or run path.
+    if iteration.episodes.iter().any(|item| {
+        let episode = &item.episode;
+        episode.opponent.is_some()
+            || episode.opponent_search.is_some()
+            || episode.opponent_kind.is_some()
+    }) {
+        return Err("Cube timing does not accept embedded episode opponents".into());
+    }
+    if config
+        .line_b
+        .as_ref()
+        .is_some_and(|options| options.teacher.is_some())
+    {
+        return Err("Cube timing does not accept a line (b) teacher".into());
+    }
     let previous = match &config.trajectory_archive {
         TrajectoryArchiveV1::Full { previous_iteration }
         | TrajectoryArchiveV1::Light {
@@ -555,6 +572,47 @@ mod tests {
         assert_eq!(failed, before);
     }
 
+    fn check_unsupported_inputs(config: &NativeExpandedTrainingRunV1, record: &Path) {
+        let refuse = |wire: Value, expected: &str| {
+            let raw = wire.to_string();
+            let parsed = NativeExpandedTrainingRunV1::from_json_v1(&raw).unwrap();
+            assert_eq!(
+                run(&parsed, raw.as_bytes(), record, Instant::now()).unwrap_err(),
+                expected
+            );
+            assert!(!config.output_directory.exists() && !record.exists());
+        };
+        let pin = json!({"path":record, "sha256":"a".repeat(64)});
+        let mut source = json!(config.initial_source);
+        source["play_import"] = pin.clone();
+        for (field, input) in [
+            ("opponent", source.clone()),
+            ("opponent_search", pin.clone()),
+            (
+                "opponent_kind",
+                json!({"kind":"public_checkpoint", "config":pin, "checkpoint":pin}),
+            ),
+            (
+                "opponent_kind",
+                json!({"kind":"legacy", "source":source, "v3_forced_actions":false, "admission":pin}),
+            ),
+        ] {
+            let mut wire = json!(config);
+            wire["iterations"][0]["episodes"][1]["episode"][field] = input;
+            refuse(
+                wire,
+                "Cube timing does not accept embedded episode opponents",
+            );
+        }
+        let mut wire = json!(config);
+        wire["line_b"] = json!({
+            "optimizer_mask":"line-b-head-only-mask-v1",
+            "teacher":{"direction":"reverse-kl", "coefficient":1.0, "temperature":1.0,
+                       "rollouts":1, "workers":1, "games":[null,null]}
+        });
+        refuse(wire, "Cube timing does not accept a line (b) teacher");
+    }
+
     #[test]
     fn issue1342_cube_one_update_clock_fresh_outputs_and_error_precedence() {
         let parent = fs::canonicalize(std::env::temp_dir())
@@ -573,6 +631,7 @@ mod tests {
         searched.initial_source.checkpoint = None;
         check_plan(&searched).unwrap();
         check_input_files(&searched).unwrap();
+        check_unsupported_inputs(&searched, &record);
         searched.search_targets = Some(
             serde_json::from_value(json!({
                 "packets_directory":parent, "bank_spec":{"path":record,"sha256":"a".repeat(64)},
