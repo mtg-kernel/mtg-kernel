@@ -106,7 +106,9 @@ for (const [i, player] of names.entries()) {
 // identical even with the optional clock enabled and after another game.
 function searchGame(search, timed) {
   const tape = createHash("sha256");
-  let frame = newGame("Burn", "Faeries", 0, 114, { search, timed });
+  // This deal reaches a confirmed alternative under both profiles. Some
+  // perfectly legal games end without an eligible tactical comparison.
+  let frame = newGame("Burn", "CawGates", 1, 114, { search, timed });
   let bot = 0, slowest = 0;
   for (let step = 0; step < 2500; step++) {
     const { botMillis, ...stable } = frame;
@@ -124,10 +126,10 @@ function searchGame(search, timed) {
   assert(["win", "loss", "draw"].includes(frame.result));
   const { transitions, switches } = frame.searchWork;
   assert(transitions > 0 && transitions <= (search === "fast" ? 16000 : 32000));
-  assert(switches >= 0 && switches <= transitions);
+  assert(switches > 0 && switches <= transitions);
   if (timed) {
     assert(bot > 0);
-    console.log(search, "simulated", transitions, "steps,", switches, "switches, bot ms total/max per reply",
+    console.log(search, "simulated steps", transitions, "changed moves", switches, "bot ms total/max per reply",
       Math.round(bot), Math.round(slowest));
   }
   return tape.digest("hex");
