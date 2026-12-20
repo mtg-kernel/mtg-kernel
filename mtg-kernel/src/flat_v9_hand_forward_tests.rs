@@ -94,13 +94,16 @@ impl Policies {
         warm.reset_sampling_v1(seeds);
         scratch.reset_sampling_v1(seeds);
         let mut streams = seeds.map(SplitMix64::seed);
+        let mut predictions = Vec::new();
 
         for (i, (game, direct)) in visits.into_iter().enumerate() {
             // Only the cold policy resets between calls. SplitMix64 seeds
             // are its serialized positions before the next physical draw.
             let mut cold = self.plain.duplicate_loaded_v1().unwrap();
             cold.reset_sampling_v1(streams.map(|rng| {
-                serde_json::to_value(rng).unwrap()["state"].as_u64().unwrap()
+                serde_json::to_value(rng).unwrap()["state"]
+                    .as_u64()
+                    .unwrap()
             }));
             let before = serde_json::to_vec(&streams).unwrap();
             let draw = streams[decision_v1(game).acting_player as usize].next_u64();
@@ -116,6 +119,7 @@ impl Policies {
             // with whatever row caching the process enables.
             assert_eq!(visit(&mut scratch), expected, "uncached visit {i}");
             assert_eq!(visit(&mut warm), expected, "cached visit {i}");
+            predictions.push((expected.1, expected.2));
 
             let calls = i as u64 + 1;
             let misses = calls.min(distinct);
@@ -127,6 +131,11 @@ impl Policies {
                 "prediction accounting at visit {i}"
             );
         }
+        // A swapped hit must be observable even on the forced pass.
+        // Compare score bits, excluding the sampled action.
+        assert_eq!(predictions[0] == predictions[1], distinct == 1);
+        assert_eq!(predictions[2], predictions[1]);
+        assert_eq!(predictions[3], predictions[0]);
     }
 
     fn check_pair(

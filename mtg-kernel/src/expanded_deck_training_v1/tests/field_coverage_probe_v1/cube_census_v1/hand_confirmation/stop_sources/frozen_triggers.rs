@@ -73,7 +73,7 @@ fn check_scored(
     tensorizer.fill(view, &mut expected, &mut pairs).unwrap();
     assert_eq!(tensor, &expected);
     assert_eq!(policy.last_scored_pairing_v8().unwrap(), pairs.as_slice());
-    let scored_view = encoded_decision_view_v9(tensor, &pairs);
+    let scored_view = encoded_decision_view_v9(&expected, &pairs);
     assert_eq!(
         policy.last_observation_digest_v1().unwrap(),
         observation_digest_v1(ForwardPathV1::TransferV9, &scored_view)
@@ -243,7 +243,10 @@ fn issue1342_uniform_frozen_trigger_occurrences() {
         let mut pair = SplitMix64::seed(seed ^ 0x5041_4952_504f_4c31);
         let mut actors = [pair.next_u64(), pair.next_u64()].map(SplitMix64::seed);
         let mut uniform = SplitMix64::seed(seed ^ 0x756e_6966_6f72_6d00);
-        assert_eq!(draws.policy.feature_identity_v1(), FRESH_FEATURE_IDENTITY_V9);
+        assert_eq!(
+            draws.policy.feature_identity_v1(),
+            FRESH_FEATURE_IDENTITY_V9
+        );
         assert_eq!(draws.actors, actors);
         assert_eq!(draws.uniform, uniform);
         let mut confirmed = Vec::new();
@@ -316,13 +319,18 @@ fn issue1342_uniform_frozen_trigger_occurrences() {
                 ordinal,
                 source: game.current_action_source_card_v1(ordinal),
             };
-            assert_eq!(choice.source, action_source_card_db_id_v1(choice.selected()));
+            assert_eq!(
+                choice.source,
+                action_source_card_db_id_v1(choice.selected())
+            );
             if width == 1 {
                 // The forced final selection has consumed both words but has not committed.
                 assert_eq!((sampled, ordinal), (0, 0));
                 let mut stale = game.clone();
                 let mut prior = confirmed.clone();
-                let error = choice.apply(&mut stale, d.step - 1, &mut prior).unwrap_err();
+                let error = choice
+                    .apply(&mut stale, d.step - 1, &mut prior)
+                    .unwrap_err();
                 assert_eq!(error.code, RlSessionErrorCode::ExpectedStepMismatch);
                 assert_eq!(prior, confirmed);
                 assert_eq!(decision(&stale), d);
@@ -347,7 +355,10 @@ fn issue1342_uniform_frozen_trigger_occurrences() {
         };
         assert_eq!(t.episode_id, confirmed[0].prompt.episode_id);
         assert_eq!(&t.deck_ids, template.deck_ids_v1());
-        assert_eq!(t.deck_hashes, template.native_full_trajectory_deck_hashes_v1());
+        assert_eq!(
+            t.deck_hashes,
+            template.native_full_trajectory_deck_hashes_v1()
+        );
         assert_eq!(
             t.terminal_classification,
             TerminalClassificationV1::Truncated
