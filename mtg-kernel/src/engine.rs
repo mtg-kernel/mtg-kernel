@@ -2601,27 +2601,12 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
     }
 }
 
-fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
-    if state.text_color_changes_v1.is_some() {
+pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
+    // Targeting and resolution must see the chosen spell form even after Lattice leaves.
+    if cfg!(feature = "eternal-fixtures") || state.text_color_changes_v1.is_some() {
         return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }
     let def_idx = state.objects.get(id).card_def;
-    // Painter's Servant adds its chosen color to every card, spell and
-    // permanent (eternal wave E9a).
-    #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e9a_v1::statics::painter_mask_after(
-        state,
-        crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
-            .and_then(|(_, timestamp)| timestamp),
-    ) & card_def::mana_color_mask(color)
-        != 0
-    {
-        return true;
-    }
-    #[cfg(feature = "eternal-fixtures")]
-    if let Some(mask) = crate::eternal_premodern_p1a_v1::statics::color_override(state, id) {
-        return mask & card_def::mana_color_mask(color) != 0;
-    }
     card_def::CARD_DEFS[def_idx as usize]
         .colors
         .contains(&color)
@@ -35213,44 +35198,57 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     })
 }
 
-/// Effective W/U/B/R/G/C mask already materialized on the object's current
-/// incarnation. Missing objects fail closed as colorless.
+/// The latest layer 5 setting on this battlefield incarnation, before Lattice
+/// and Painter. Keep the mask and timestamp together even for a colorless Moon.
+#[cfg(feature = "eternal-fixtures")]
+fn battlefield_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
+    use crate::continuous_characteristics_v1 as characteristics;
+
+    let object = state.objects.try_get(id)?;
+    if object.zone != Zone::Battlefield {
+        return None;
+    }
+    let mongrel = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
+        .and_then(|(mask, timestamp)| timestamp.map(|ts| (mask, ts)));
+    // The Elk sets green even over face-down layer 1 characteristics.
+    let elk = crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
+        .map(|timestamp| (card_def::mana_color_mask(ManaColor::G), timestamp));
+    let moon = characteristics::land_override_timestamp(state, id).map(|timestamp| (0, timestamp));
+    let aura = characteristics::creature_override(state, id)
+        .map(|(aura, timestamp)| (card_def::mana_colors_mask(aura.colors), timestamp));
+    // SurgeBlue may also be a granted ability. The black Zombie copy exception
+    // stored in this field belongs to layer 1 and cannot overwrite Painter.
+    let surge = object
+        .v4
+        .creature_upgrade
+        .as_ref()
+        .and_then(|upgrade| upgrade.color)
+        .filter(|&(mask, _)| mask == card_def::mana_color_mask(ManaColor::U));
+    let animation = characteristics::animation_color_setting(state, id);
+    [mongrel, elk, moon, aura, surge, animation]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(_, timestamp)| timestamp)
+}
+
+/// Effective W/U/B/R/G/C mask on the object's current incarnation.
 pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
-    // Painter's Servant: "All cards that aren't on the battlefield, spells,
-    // and permanents are the chosen color in addition to their other
-    // colors." (eternal wave E9a)
     #[cfg(feature = "eternal-fixtures")]
     {
-        // A later color setter overwrites an earlier Painter's addition.
-        let mongrel = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id);
-        let elk = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
-        let setter = mongrel.and_then(|(_, timestamp)| timestamp).max(elk);
-        // Mycosynth Lattice: "All cards that aren't on the battlefield,
-        // spells, and permanents are colorless", unless a later setting
-        // overwrites it; a later Painter's Servant still adds its color
-        // (wave S1f).
+        let setting = battlefield_color_setting(state, id);
+        let setter = setting.map(|(_, timestamp)| timestamp);
+        // A later setting overwrites Lattice and all earlier Painter additions.
         if let Some(lattice) =
             crate::eternal_sideboard_s1f_v1::colorless_timestamp(state, id, setter)
         {
             return crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, Some(lattice));
         }
-        let painted = crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, setter);
-        // The face-down mask is a layer 1 value. Oko sets green in layer 5
-        // even when the printed colors are hidden (CR 613.2b, 613.1e).
-        if elk.is_some_and(|timestamp| {
-            setter == elk
-                && crate::continuous_characteristics_v1::land_override_timestamp(state, id)
-                    .is_none_or(|other| other < timestamp)
-                && crate::continuous_characteristics_v1::survives_creature_colors(
-                    state, id, timestamp,
-                )
-        }) {
-            return card_def::mana_color_mask(ManaColor::G) | painted;
-        }
-        if painted != 0 {
-            return unpainted_object_color_mask(state, id) | painted;
-        }
+        let mask = setting
+            .map(|(mask, _)| mask)
+            .unwrap_or_else(|| unpainted_object_color_mask(state, id));
+        mask | crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, setter)
     }
+    #[cfg(not(feature = "eternal-fixtures"))]
     unpainted_object_color_mask(state, id)
 }
 
@@ -35258,22 +35256,31 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     if crate::continuous_characteristics_v1::land_colorless(state, id) {
         return 0;
     }
-    // Wild Mongrel's chosen color; a split card's half on the stack
-    // (eternal wave P1a); modal DFC back-face cast (Vintage Cube wave C8a).
+    // A split half or a modal DFC back face on the stack has its own colors.
     #[cfg(feature = "eternal-fixtures")]
     if let Some(mask) = crate::eternal_premodern_p1a_v1::statics::color_override(state, id)
         .or_else(|| crate::eternal_cube_c8a_v1::color_override(state, id))
     {
         return mask;
     }
-    if let Some(object) = state.objects.try_get(id) {
-        if object.zone == Zone::Stack
-            && object
-                .v4
-                .spell_cast_origin
-                .and_then(|origin| origin.finalized_method)
-                == Some(CastMethodV4::Omen)
-        {
+    if let Some(object) = state.objects.try_get(id).filter(|o| o.zone == Zone::Stack) {
+        let is_omen = match object.v4.spell_cast_origin {
+            Some(origin) => origin.finalized_method == Some(CastMethodV4::Omen),
+            #[cfg(feature = "eternal-fixtures")]
+            None if object.spell_copy_origin.is_some() => {
+                // A ceased copy keeps Zone::Stack. Only its own live spell carries the form.
+                let source = StackSourceContractV4::capture(state, id, CastMethodV4::Omen);
+                state.stack.iter().any(|item| {
+                    item.kind == StackItemKind::Spell
+                        && item.source == id
+                        && item.is_copy
+                        && item.v4.cast_method == Some(CastMethodV4::Omen)
+                        && item.v4.source_contract == Some(source)
+                })
+            }
+            None => false,
+        };
+        if is_omen {
             let definition = &card_def::CARD_DEFS[object.card_def as usize];
             let cost = supported_adventure(definition)
                 .map(|adventure| adventure.cost)
@@ -37275,9 +37282,10 @@ fn effective_subtype_ids_inner(
     }
     if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
     {
+        // A later subtype replacement (including Swift or Oko) supersedes
+        // this grant even if Crew subsequently restores the creature type.
         if !cfg!(feature = "eternal-fixtures")
-            || crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
-                .is_none_or(|elk| timestamp > elk)
+            || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
         }
