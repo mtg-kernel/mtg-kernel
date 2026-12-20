@@ -287,6 +287,7 @@ fn issue1342_cube_m3_mixed_reset_requires_the_fresh_profile_and_exact_size() {
     let (e, _) = fixture(0);
     let reject = |other: &ExpandedEpisodeV1| {
         let game = episode_session_for_test_v1(other).unwrap();
+        assert!(first_prompt(&game).is_none());
         assert!(for_seed(Some(&game), other.seed).is_none());
     };
     let mut wrong = e.clone();
@@ -322,30 +323,37 @@ fn issue1342_cube_m3_mixed_reset_requires_the_fresh_profile_and_exact_size() {
 
 #[test]
 fn issue1342_cube_m3_mixed_reset_precedes_a_first_prompt_refusal() {
-    let (e, expected) = fixture(1);
-    let mut game = episode_session_for_test_v1(&e).unwrap();
-    let observed = for_seed(Some(&game), e.seed).unwrap();
-    let first = decision(&game);
-    game.alter_current_v9(|_, rows| rows.swap(0, 1));
-    assert!(first_prompt(&game).is_none());
-    let menu = game.actor_visible_semantics_v9().unwrap();
-    let error = check_uniform(&game, first, &menu).unwrap_err();
-    assert_eq!(
-        error.encoder_refusal_kind(),
-        Some("Action(InvalidDecisionRelation)")
-    );
-    let refusal = encoder_refusal_record_v1(&game, &first, e.learner_seat, error, 0, None);
-    assert_eq!((refusal.step, refusal.acting_seat), (0, 0));
-    assert_eq!(refusal.submitted_actions, 0);
-    assert!(!refusal.eligible && !refusal.acting_is_learner);
-    assert_eq!(refusal.last_acting_seat, None);
-    assert_eq!(refusal.last_action_source, None);
-    assert_eq!(decision(&game), first);
-    assert_eq!(
-        (game.policy_step_count(), game.physical_decision_count()),
-        (0, 0)
-    );
-    assert_eq!(observed, expected);
+    for focal in [0, 1] {
+        let (e, expected) = fixture(focal);
+        let mut game = episode_session_for_test_v1(&e).unwrap();
+        let observed = for_seed(Some(&game), e.seed).unwrap();
+        let first = decision(&game);
+        let intact = game.actor_visible_semantics_v9().unwrap();
+        check_uniform(&game, first, &intact).unwrap();
+
+        game.alter_current_v9(|_, rows| rows.swap(0, 1));
+        assert!(first_prompt(&game).is_none());
+        let menu = game.actor_visible_semantics_v9().unwrap();
+        let error = check_uniform(&game, first, &menu).unwrap_err();
+        assert_eq!(
+            error.encoder_refusal_kind(),
+            Some("Action(InvalidDecisionRelation)")
+        );
+        let refusal = encoder_refusal_record_v1(&game, &first, e.learner_seat, error, 0, None);
+        assert_eq!((refusal.step, refusal.acting_seat), (0, 0));
+        assert_eq!(refusal.submitted_actions, 0);
+        assert_eq!(refusal.kind, "Action(InvalidDecisionRelation)");
+        assert!(!refusal.eligible && refusal.menu_cards.is_empty());
+        assert_eq!(refusal.acting_is_learner, focal == 0);
+        assert_eq!(refusal.last_acting_seat, None);
+        assert_eq!(refusal.last_action_source, None);
+        assert_eq!(decision(&game), first);
+        assert_eq!(
+            (game.policy_step_count(), game.physical_decision_count()),
+            (0, 0)
+        );
+        assert_eq!(observed, expected);
+    }
 }
 
 #[test]
