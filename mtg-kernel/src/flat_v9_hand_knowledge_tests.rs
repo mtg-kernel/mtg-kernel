@@ -533,11 +533,7 @@ impl Miracle {
         assert_eq!(input.action_ref_card_ids, cards);
     }
 
-    fn at_window(&self, window: Window, reused: &mut Scorer) -> (Reading, ObservationV6) {
-        let raw = self.check_source(&self.game);
-        let fresh = Scorer::default().read(&self.game);
-        self.check_nodes(window, &fresh);
-
+    fn reloaded(&self) -> FastActorSessionV1 {
         // Serialize the game, then rebuild the surface from the saved bytes.
         // The fixture importer gives the new environment its own revision.
         let bytes = serde_json::to_vec(self.game.game_state()).unwrap();
@@ -554,10 +550,19 @@ impl Miracle {
             self.game.game_state().flat_v9_history_v1,
             loaded.game_state().flat_v9_history_v1
         );
+        loaded
+    }
+
+    fn at_window(&self, window: Window, reused: &mut Scorer) -> (Reading, ObservationV6) {
+        let raw = self.check_source(&self.game);
+        let fresh = Scorer::default().read(&self.game);
+        self.check_nodes(window, &fresh);
+
+        let loaded = self.reloaded();
         assert_eq!(self.check_source(&loaded), raw);
         let after = reused.read(&loaded);
         let mut binding = fresh.decision.v4.binding;
-        binding.0.environment_revision = d.environment_revision;
+        binding.0.environment_revision = decision_v1(&loaded).environment_revision;
         assert_eq!(binding, after.decision.v4.binding);
         assert_same(&fresh, &after);
         assert_same(&after, &Scorer::default().read(&loaded));
@@ -930,7 +935,10 @@ impl Miracle {
             linked.input.object_card_ids,
             detached.input.object_card_ids[..3]
         );
-        assert_eq!(linked.input.object_groups, detached.input.object_groups[..3]);
+        assert_eq!(
+            linked.input.object_groups,
+            detached.input.object_groups[..3]
+        );
         let ext = &linked.decision.v4.extensions;
         assert!(ext.appended_object_indices.is_empty());
         assert_eq!(ext.historical_public_sources.len(), 1);
@@ -960,6 +968,13 @@ impl Miracle {
         assert_eq!(detached.input.edge_source_indices, [1, 2, 3]);
         assert_eq!(detached.input.edge_target_indices, [1, 2, 3]);
         legacy.check_actions(Window::Response, linked, &raw);
+
+        // A saved original game must still use the linked graph on reload.
+        let loaded = legacy.reloaded();
+        assert!(!loaded.game_state().hand_knowledge_by_name_v2);
+        assert!(!loaded.game_state().hand_departures_by_name_v1);
+        assert_eq!(case_export_v1(&loaded, String::new()).unwrap(), old.case);
+        assert_same(linked, &Scorer::default().read(&loaded));
     }
 }
 

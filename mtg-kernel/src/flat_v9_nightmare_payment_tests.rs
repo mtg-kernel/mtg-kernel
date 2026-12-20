@@ -109,7 +109,10 @@ impl Nightmare {
         assert_eq!(player.graveyard, [self.angler, self.pup]);
         let known = state.known_hand_cards(owner.opponent(), owner);
         assert_eq!(known.len(), 1);
-        assert_eq!((known[0].object, known[0].zone_change_count), (self.card, 1));
+        assert_eq!(
+            (known[0].object, known[0].zone_change_count),
+            (self.card, 1)
+        );
 
         assert_eq!(state.stack.len(), 1);
         let item = &state.stack[0];
@@ -169,7 +172,10 @@ impl Nightmare {
             stack[0]["targets"],
             serde_json::json!([TargetRefV1::Object { object: angler }])
         );
-        assert_eq!(stack[0]["paid_cost_refs"], serde_json::json!([pup, returned]));
+        assert_eq!(
+            stack[0]["paid_cost_refs"],
+            serde_json::json!([pup, returned])
+        );
         let history = obs["extensions"]["historical_public_sources"]
             .as_array()
             .unwrap();
@@ -181,7 +187,10 @@ impl Nightmare {
             serde_json::json!({"kind": "stack", "stack_index": 0})
         );
         let known = &obs["known_hand_cards"];
-        assert!(known[owner.opponent().index()].as_array().unwrap().is_empty());
+        assert!(known[owner.opponent().index()]
+            .as_array()
+            .unwrap()
+            .is_empty());
         let known = known[owner.index()].as_array().unwrap();
         let hand = obs["own_hand"].as_array().unwrap();
         assert_eq!(
@@ -310,13 +319,23 @@ fn check_graph(read: &Reading, responding: bool, by_name: bool) {
         (0..order.len() as i64).collect::<Vec<_>>()
     );
     let (owner, field, yard) = if responding {
-        (Opponent, Group::OpponentBattlefield, Group::OpponentGraveyard)
+        (
+            Opponent,
+            Group::OpponentBattlefield,
+            Group::OpponentGraveyard,
+        )
     } else {
         (SelfPlayer, Group::SelfBattlefield, Group::SelfGraveyard)
     };
     let mut expected = vec![
         if responding {
-            (NIGHTMARE, Group::KnownOpponentHand, Kind::KnownHand, Hand, 0)
+            (
+                NIGHTMARE,
+                Group::KnownOpponentHand,
+                Kind::KnownHand,
+                Hand,
+                0,
+            )
         } else {
             (NIGHTMARE, Group::SelfHand, Kind::Card, Hand, 0)
         },
@@ -325,9 +344,21 @@ fn check_graph(read: &Reading, responding: bool, by_name: bool) {
         (PUP, yard, Kind::Card, Graveyard, 1),
     ];
     if detached {
-        expected.push((NIGHTMARE, Group::HistoricalPaidCost, Kind::PaidCost, Hand, 1));
+        expected.push((
+            NIGHTMARE,
+            Group::HistoricalPaidCost,
+            Kind::PaidCost,
+            Hand,
+            1,
+        ));
     }
-    expected.push((NIGHTMARE, Group::PendingContext, Kind::Pending, Battlefield, 0));
+    expected.push((
+        NIGHTMARE,
+        Group::PendingContext,
+        Kind::Pending,
+        Battlefield,
+        0,
+    ));
     assert_eq!(expected.len(), order.len());
     assert_eq!(t.object_groups.len(), expected.len());
     assert_eq!(t.object_card_ids.len(), expected.len());
@@ -375,7 +406,11 @@ fn check_links(read: &Reading, raw: &[usize], source: usize, payment: usize, res
         assert_eq!((link.role, link.source_object), (role, Some(src)));
         assert_eq!(link.target_object, Some(raw[target] as u32));
         assert_eq!(
-            (link.primary_order, link.secondary_order, link.associated_order),
+            (
+                link.primary_order,
+                link.secondary_order,
+                link.associated_order
+            ),
             (0, position, 0)
         );
         if role == Role::PaidCost {
@@ -384,7 +419,10 @@ fn check_links(read: &Reading, raw: &[usize], source: usize, payment: usize, res
             let Payload::Stack(data) = link.payload else {
                 panic!("missing stack payload");
             };
-            assert_eq!(data.controller, if responding { Opponent } else { SelfPlayer });
+            assert_eq!(
+                data.controller,
+                if responding { Opponent } else { SelfPlayer }
+            );
             assert_eq!(data.target_kind, target_kind);
         }
     }

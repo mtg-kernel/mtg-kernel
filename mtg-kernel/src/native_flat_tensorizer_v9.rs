@@ -225,15 +225,25 @@ mod tests {
             ),
             FEATURES_SOURCE_SHA256_V9
         );
+        let bytes = include_bytes!("../../data/flat_policy_v9/feature_contract_v9.json");
         assert_eq!(
-            format!(
-                "{:x}",
-                Sha256::digest(include_bytes!(
-                    "../../data/flat_policy_v9/feature_contract_v9.json"
-                ))
-            ),
+            format!("{:x}", Sha256::digest(bytes)),
             FEATURE_DESCRIPTOR_SHA256_V9
         );
+
+        // Matching file hashes alone would miss a stale compiled V9 digest.
+        let descriptor: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let schema = schema_v9();
+        for (field, expected) in [
+            ("feature_schema_version", schema.version),
+            ("feature_registry_version", schema.registry_version),
+            ("feature_contract_digest", schema.contract_digest),
+            ("feature_encoding_digest", schema.encoding_digest),
+            ("features_source_sha256", FEATURES_SOURCE_SHA256_V9),
+        ] {
+            assert_eq!(descriptor[field].as_str(), Some(expected), "{field}");
+        }
+
         // Never the identity of a generation it extends.
         for (v9, other) in [
             (
@@ -259,7 +269,6 @@ mod tests {
         ] {
             assert_ne!(v9, other);
         }
-        let schema = schema_v9();
         let v8 = crate::native_flat_tensorizer_v8::schema_v8();
         assert_eq!(
             (schema.state_dim, schema.object_feature_dim),

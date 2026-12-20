@@ -101,7 +101,12 @@ fn check_window(seat: PlayerId, cases: &[(&FastActorSessionV1, &[EventKindV1])])
     let (live, records) = cases[0];
     let state = live.game_state();
     let history = &state.engine.event_history;
-    let count = |kind| history.iter().filter(|event| event.kind_v1() == kind).count();
+    let count = |kind| {
+        history
+            .iter()
+            .filter(|event| event.kind_v1() == kind)
+            .count()
+    };
     let copies = if records.contains(&Batch) { 2 } else { 0 };
     assert_eq!(count(EventKindV1::SpellCast), 3);
     assert_eq!(count(EventKindV1::SpellCopyCreatedV1), copies);
@@ -180,7 +185,10 @@ fn check_retarget(active: PlayerId, kept: &FastActorSessionV1, changed: &FastAct
     let (b, pairs_b) = encode_v1(changed).unwrap();
     assert_eq!(pairs_a, pairs_b);
     assert_ne!(a, b);
-    assert_ne!(tensor_digest_v1(&a, &pairs_a), tensor_digest_v1(&b, &pairs_b));
+    assert_ne!(
+        tensor_digest_v1(&a, &pairs_a),
+        tensor_digest_v1(&b, &pairs_b)
+    );
 }
 
 #[test]
