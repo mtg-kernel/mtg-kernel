@@ -13,6 +13,8 @@ use crate::rl_session::{
 };
 use crate::state::{Target, Zone};
 
+mod terminal_receipts;
+
 fn decision(game: &FastActorSessionV1) -> FastActorDecisionV1 {
     let FastActorResponseV1::Decision(d) = game.current_response() else {
         panic!("expected a live prompt");

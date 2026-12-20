@@ -1,14 +1,17 @@
-//! Four submitted prompts per starter, on synthetic decks only. Compare the
-//! deal and ordered choices. London draw counts intentionally differ at upkeep.
+//! Synthetic London prefixes and first-draw controls. The four-prompt
+//! comparison stops just after upkeep. first_draw plays on through Recall.
 use super::*;
 use crate::limited_session_v1::{
-    LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1 as CANONICAL, LIMITED_PUBLIC_SHROUD_SCHEMA_V1 as DEALT,
+    LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1 as CANONICAL,
+    LIMITED_LONDON_HANDOFF_SCHEMA_V1 as HANDOFF, LIMITED_PUBLIC_SHROUD_SCHEMA_V1 as DEALT,
 };
 use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
 use crate::rl::{parse_strict_json_value, PlayerSeatV1, ZoneIndependentStepV1::Upkeep};
 use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
 use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
 use crate::sideboard::DeckFormatV1::Limited40V1;
+
+mod first_draw;
 
 const PROFILE: &str = r#"{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}"#;
 const LIMIT: u64 = 3000;
@@ -46,7 +49,12 @@ fn reset_request(decks: &[Deck; 2], starter: PlayerId, schema: u32) -> Value {
     })
 }
 
-fn fast_reset(decks: &[Deck; 2], starter: PlayerId, by_name: bool) -> FastActorSessionV1 {
+fn fast_reset(
+    decks: &[Deck; 2],
+    starter: PlayerId,
+    by_name: bool,
+    env_seed: u64,
+) -> FastActorSessionV1 {
     let mainboards = decks.each_ref().map(Deck::card_ids);
     for cards in &mainboards {
         assert_eq!(cards.len(), 40);
@@ -54,7 +62,7 @@ fn fast_reset(decks: &[Deck; 2], starter: PlayerId, by_name: bool) -> FastActorS
     }
     FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
         SEED,
-        SEED,
+        env_seed,
         LIMIT,
         LIMIT,
         ["basics-0".into(), "basics-1".into()],
@@ -92,7 +100,7 @@ fn decision(line: &str, request_id: &str, schema: u32) -> Box<RlSessionDecisionV
     let reply: LimitedReplyV1 = serde_json::from_str(line).unwrap();
     assert_eq!(reply.request_id.as_deref(), Some(request_id));
     assert_eq!(reply.schema_version, schema);
-    let effect_rows = (schema == CANONICAL).then_some("canonical_v1");
+    let effect_rows = matches!(schema, CANONICAL | HANDOFF).then_some("canonical_v1");
     assert_eq!(reply.effect_rows.as_deref(), effect_rows);
     assert_eq!(reply.priority_mode.as_deref(), Some("engine_windows_v1"));
     assert_eq!(reply.mulligan_rules.as_deref(), Some("london_v1"));
@@ -188,7 +196,7 @@ fn play_opening(schema: u32) {
         let wire = reset_request(&decks, starter, schema).to_string();
         let mut d = decision(&server.handle_line(&wire), "reset", schema);
         assert_eq!(server.cube_dealt_reset_v2(), ConfirmedByNameV2);
-        let mut fast = fast_reset(&decks, starter, true);
+        let mut fast = fast_reset(&decks, starter, true, SEED);
         assert!(confirmed_pair(&server, &fast));
         assert_eq!(fast.pauper_london_modes_v1(), Some([Learned; 2]));
         assert!(!state(&server).london_handoff_v1);
@@ -261,10 +269,10 @@ fn issue1342_coupled_rejects_mixed_cached_and_failed_reset_evidence() {
     let mut legacy = LimitedJsonlServerV1::new_with_public_shroud_v1();
     let response = server.handle_line(&wire);
     assert_eq!(response, legacy.handle_line(&wire));
-    let fast = fast_reset(&decks, PlayerId::P0, true);
+    let fast = fast_reset(&decks, PlayerId::P0, true, SEED);
     assert!(confirmed_pair(&server, &fast));
     assert!(!confirmed_pair(&legacy, &fast));
-    let unmarked = fast_reset(&decks, PlayerId::P0, false);
+    let unmarked = fast_reset(&decks, PlayerId::P0, false, SEED);
     assert!(!confirmed_pair(&server, &unmarked));
 
     assert_eq!(server.handle_line(&wire), response);

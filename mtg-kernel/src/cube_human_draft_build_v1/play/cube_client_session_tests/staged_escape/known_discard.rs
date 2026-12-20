@@ -362,3 +362,5 @@ fn check_both_seats(by_name: bool, count: usize) {
         }
     }
 }
+
+mod opponent_view;

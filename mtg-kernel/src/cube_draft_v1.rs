@@ -1914,6 +1914,11 @@ fn drive_game_typed(
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod dealt_london_offers;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod standalone_receipts;
+
 #[cfg(test)]
 mod tests {
     use super::*;
