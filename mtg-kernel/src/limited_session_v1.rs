@@ -11,6 +11,8 @@
 
 use crate::card_def::{card_id_by_name, imported_deck_card_id, CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::rl::parse_strict_json_value;
+#[cfg(feature = "eternal-fixtures")]
+use crate::rl_session::CubeDealtResetV2;
 use crate::rl_session::{
     RlEpisodeSessionV1, RlSessionDecisionV1, RlSessionError, RlSessionResponseV1,
     RlSessionTerminalV1,
@@ -457,6 +459,10 @@ pub struct LimitedJsonlServerV1 {
     public_shroud: bool,
     canonical_effect_rows: bool,
     london_handoff: bool,
+    // Some only for the in-process Cube census. Its value describes one
+    // exchange, independent of any active session left by a previous reset.
+    #[cfg(feature = "eternal-fixtures")]
+    cube_dealt_reset: Option<CubeDealtResetV2>,
     active: Option<RlEpisodeSessionV1>,
     /// The immediate exchange only, matching the existing JSONL retry model.
     last_exchange: Option<(LimitedRequestV1, String)>,
@@ -500,6 +506,27 @@ impl LimitedJsonlServerV1 {
         Self {
             public_shroud: true,
             ..Self::new_with_london_mulligans_v1()
+        }
+    }
+
+    /// A private server mode. The reset and step wire contract stays at 5.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn new_for_cube_dealt_v2() -> Self {
+        Self {
+            cube_dealt_reset: Some(CubeDealtResetV2::Unconfirmed),
+            ..Self::new_with_public_shroud_v1()
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn cube_dealt_reset_v2(&self) -> CubeDealtResetV2 {
+        self.cube_dealt_reset.unwrap_or_default()
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn clear_cube_dealt_reset(&mut self) {
+        if let Some(reset) = &mut self.cube_dealt_reset {
+            *reset = CubeDealtResetV2::Unconfirmed;
         }
     }
 
@@ -563,6 +590,9 @@ impl LimitedJsonlServerV1 {
     }
 
     pub fn handle_line(&mut self, line: &str) -> String {
+        // Rejected input and cached replies never ran a new reset.
+        #[cfg(feature = "eternal-fixtures")]
+        self.clear_cube_dealt_reset();
         let request = if line.len() <= MAX_LIMITED_LINE_BYTES_V1 {
             parse_strict_json_value(line)
                 .and_then(serde_json::from_value::<LimitedRequestV1>)
@@ -619,6 +649,8 @@ impl LimitedJsonlServerV1 {
     /// for every call. JSONL input validation and retry caching stay in
     /// `handle_line`. Do not mix the two transports within one session.
     pub(crate) fn handle_request(&mut self, request: &LimitedRequestV1) -> LimitedReplyV1 {
+        #[cfg(feature = "eternal-fixtures")]
+        self.clear_cube_dealt_reset();
         let request_id = request.request_id().to_string();
         match request {
             LimitedRequestV1::Reset {
@@ -671,6 +703,8 @@ impl LimitedJsonlServerV1 {
                 }
                 let deck_ids = [0, 1]
                     .map(|seat| content_identity_with_companion(&ids[seat], companions[seat]));
+                #[cfg(feature = "eternal-fixtures")]
+                let mut observed = self.cube_dealt_reset;
                 let session = if self.london_mulligans {
                     RlEpisodeSessionV1::reset_with_limited_rules_v1(
                         *episode_id,
@@ -689,6 +723,8 @@ impl LimitedJsonlServerV1 {
                         self.public_shroud,
                         self.canonical_effect_rows,
                         self.london_handoff,
+                        #[cfg(feature = "eternal-fixtures")]
+                        observed.as_mut(),
                     )
                 } else if companions.iter().any(Option::is_some) {
                     return LimitedReplyV1::error(
@@ -726,6 +762,10 @@ impl LimitedJsonlServerV1 {
                         let reply =
                             LimitedReplyV1::state(request_id, session.current_response(), &session);
                         self.active = Some(session);
+                        #[cfg(feature = "eternal-fixtures")]
+                        if !matches!(reply.body, LimitedReplyBodyV1::Error { .. }) {
+                            self.cube_dealt_reset = observed;
+                        }
                         reply
                     }
                     Err(error) => LimitedReplyV1::session_error(request_id, error),
@@ -758,6 +798,9 @@ impl LimitedJsonlServerV1 {
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod cube_dealt_tests;
 
 #[cfg(test)]
 mod london_handoff_tests;

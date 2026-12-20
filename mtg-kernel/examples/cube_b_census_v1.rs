@@ -8,6 +8,10 @@
 //! - `dealt`: the episodes `[--episode-start, --episode-end)` (default: all)
 //!   of a `tools/cube_v1/deal.py` schedule (`--schedule`), each played once
 //!   in schedule order.
+//! - `dealt-v2`: an explicitly pinned by-name pair schedule. Require both
+//!   `--schedule-sha256` and `--dealer-sha256` from independent admission.
+//!   A worker failure stops this mode without a replacement game or output.
+//!   Its engineering records give no baseline credit.
 //!
 //! Writes `--out` (one JSONL line per game, in logical order) and `--record`
 //! (the run record: binary commit, card database hash, input hashes, caps,
@@ -21,7 +25,7 @@
 //! The games run in `--workers` child processes (default 1) over contiguous
 //! index ranges, each game on a thread with a 256 MiB stack, and the parts
 //! are concatenated in index order, so the output bytes do not depend on the
-//! worker count or the host. When a worker process dies (a stack overflow,
+//! worker count or the host. In the legacy modes, when a worker process dies (a stack overflow,
 //! for example), the game it was playing is written as a `process_died`
 //! line and the worker restarts after it. A worker that makes no progress
 //! for `--watchdog-seconds` (default 600) is a hang (A2.1): the run stops
@@ -29,6 +33,7 @@
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::card_def::{CARD_DEFS, KERNEL_CARDDB_HASH};
+use mtg_kernel::cube_b_census_v1::dealt_hand_v2::{Census, MODE as DEALT_V2};
 use mtg_kernel::cube_b_census_v1::{
     play_drafted_range, DealtSchedule, DraftedPod, GameLine, ProcessDeath, A2_CAPS,
     GAMES_PER_DRAFT, RUN_RECORD_SCHEMA,
@@ -51,6 +56,13 @@ use std::time::{Duration, Instant};
 const WORKER_STACK_BYTES: usize = 256 << 20;
 const POLL: Duration = Duration::from_millis(500);
 
+#[path = "cube_b_census_v1/dealt_hand_v2.rs"]
+mod profiled;
+
+#[cfg(test)]
+#[path = "cube_b_census_v1/dealt_hand_tests.rs"]
+mod dealt_hand_tests;
+
 type Fallible<T> = Result<T, String>;
 
 const VALUE_FLAGS: &[&str] = &[
@@ -62,6 +74,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--draft-start",
     "--draft-end",
     "--schedule",
+    "--schedule-sha256",
+    "--dealer-sha256",
     "--episode-start",
     "--episode-end",
     "--out",
@@ -165,6 +179,7 @@ fn card_names(ids: impl IntoIterator<Item = u16>) -> Value {
 enum Source {
     Drafted { pool: CubePool, namespace: String },
     Dealt { schedule: DealtSchedule },
+    Profiled(Census),
 }
 
 struct Run {
@@ -215,6 +230,9 @@ fn caps_from(args: &Args) -> Fallible<(GameCaps, bool)> {
 
 fn load_run(args: &Args) -> Fallible<Run> {
     let mode = args.required("--mode")?;
+    if mode != DEALT_V2 {
+        args.forbid(&["--schedule-sha256", "--dealer-sha256"], mode)?;
+    }
     let (caps, a2) = caps_from(args)?;
     let caps_record = json!({
         "max_driver_decisions": caps.max_decisions,
@@ -294,7 +312,7 @@ fn load_run(args: &Args) -> Fallible<Run> {
                 record,
             })
         }
-        "dealt" => {
+        "dealt" | DEALT_V2 => {
             args.forbid(
                 &[
                     "--namespace",
@@ -308,6 +326,9 @@ fn load_run(args: &Args) -> Fallible<Run> {
             )?;
             let path = args.required("--schedule")?;
             let bytes = read_bytes(path)?;
+            if mode == DEALT_V2 {
+                return profiled::load(args, &bytes, &card_db_hash, caps, caps_record, binary);
+            }
             let schedule = mtg_kernel::cube_b_census_v1::parse_dealt_schedule(
                 &utf8(path, &bytes)?,
                 &card_db_hash,
@@ -360,7 +381,9 @@ fn load_run(args: &Args) -> Fallible<Run> {
                 record,
             })
         }
-        other => Err(format!("unknown --mode {other:?}: drafted or dealt")),
+        other => Err(format!(
+            "unknown --mode {other:?}: drafted, dealt or {DEALT_V2}"
+        )),
     }
 }
 
@@ -392,9 +415,14 @@ impl Run {
             std::fs::write(progress, (line.index + 1).to_string())
                 .map_err(|error| format!("{}: {error}", progress.display()))
         };
-        std::fs::write(progress, start.to_string())
+        let cursor = match &self.source {
+            Source::Profiled(census) => census.progress(start),
+            _ => start.to_string(),
+        };
+        std::fs::write(progress, cursor)
             .map_err(|error| format!("{}: {error}", progress.display()))?;
         match &self.source {
+            Source::Profiled(census) => profiled::play(census, start..end, out, progress, current),
             Source::Drafted { pool, namespace } => {
                 play_drafted_range(pool, namespace, start, end, &self.caps, |line| {
                     emit(line).map_err(StringError)
@@ -419,6 +447,7 @@ impl Run {
                     .map_err(|error| error.to_string())
             }
             Source::Dealt { schedule } => Ok(schedule.episodes[index as usize].death(index, death)),
+            Source::Profiled(_) => Err("a profiled worker death ends the run".into()),
         }
     }
 }
@@ -453,12 +482,15 @@ fn worker(args: &Args) -> Fallible<()> {
     }
     let out_path = args.required("--worker-out")?;
     let progress = PathBuf::from(args.required("--worker-progress")?);
-    let mut out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(out_path)
-        .map_err(|error| format!("{out_path}: {error}"))?;
-    // A panic is a recorded game end, not a message.
+    let mut out = if matches!(run.source, Source::Profiled(_)) {
+        File::create_new(out_path)
+    } else {
+        OpenOptions::new().create(true).append(true).open(out_path)
+    }
+    .map_err(|error| format!("{out_path}: {error}"))?;
+    // In a worker process a panic is a recorded game end. Leave the
+    // shared test harness's hook intact when testing the worker in-process.
+    #[cfg(not(test))]
     std::panic::set_hook(Box::new(|_| {}));
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -530,9 +562,10 @@ fn complete_lines(path: &Path) -> Fallible<u64> {
     Ok(bytes[..kept].iter().filter(|&&byte| byte == b'\n').count() as u64)
 }
 
-fn spawn(args: &Args, part: &Part) -> Fallible<Child> {
+fn worker_command(args: &Args, part: &Part) -> Fallible<Command> {
     let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(&args.passthrough)
         .arg("--worker-start")
         .arg(part.next.to_string())
@@ -541,7 +574,12 @@ fn spawn(args: &Args, part: &Part) -> Fallible<Child> {
         .arg("--worker-out")
         .arg(&part.out)
         .arg("--worker-progress")
-        .arg(&part.progress)
+        .arg(&part.progress);
+    Ok(command)
+}
+
+fn spawn(args: &Args, part: &Part) -> Fallible<Child> {
+    worker_command(args, part)?
         .spawn()
         .map_err(|error| format!("spawning a worker: {error}"))
 }
@@ -637,6 +675,35 @@ fn supervise(args: &Args) -> Fallible<()> {
             }
         }
     }
+    let result = collect_parts(args, &run, &mut parts, watchdog);
+    if result.is_err() && matches!(run.source, Source::Profiled(_)) {
+        kill_all(&mut parts);
+    }
+    let deaths = result?;
+    let games = if let Source::Profiled(census) = &run.source {
+        profiled::publish(census, &run, &parts, &out, &record)?
+    } else {
+        publish_legacy(&run, &parts, &out, &record)?
+    };
+    for part in &parts {
+        let _ = std::fs::remove_file(&part.out);
+        let _ = std::fs::remove_file(&part.progress);
+        let live = part.progress.with_added_extension("live");
+        let _ = std::fs::remove_file(live.with_added_extension("tmp"));
+        let _ = std::fs::remove_file(live);
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!(
+        "{}",
+        json!({"games": games, "process_deaths": deaths, "workers": workers,
+            "wall_seconds": seconds,
+            "games_per_core_hour": games as f64 / (seconds * workers as f64) * 3600.0,
+            "out": out.display().to_string(), "record": record.display().to_string()})
+    );
+    Ok(())
+}
+
+fn collect_parts(args: &Args, run: &Run, parts: &mut [Part], watchdog: Duration) -> Fallible<u64> {
     for part in parts.iter_mut() {
         part.child = Some(spawn(args, part)?);
         part.seen_at = Instant::now();
@@ -651,7 +718,7 @@ fn supervise(args: &Args) -> Fallible<()> {
             let status = match child.try_wait() {
                 Ok(status) => status,
                 Err(error) => {
-                    kill_all(&mut parts);
+                    kill_all(parts);
                     return Err(format!("waiting for worker {k}: {error}"));
                 }
             };
@@ -661,8 +728,14 @@ fn supervise(args: &Args) -> Fallible<()> {
                 let Some(at) =
                     check_watchdog(&part.seen, &seen, part.seen_at, Instant::now(), watchdog)
                 else {
-                    let message = hang_message(k, part.next, &seen, watchdog);
-                    kill_all(&mut parts);
+                    let mut current = seen;
+                    if let Source::Profiled(census) = &run.source {
+                        current.game = profiled::progress_index(census, &current.game, part)
+                            .ok_or_else(|| format!("worker {k}: unconfirmed game at timeout"))?
+                            .to_string();
+                    }
+                    let message = hang_message(k, part.next, &current, watchdog);
+                    kill_all(parts);
                     return Err(message);
                 };
                 part.seen = seen;
@@ -670,6 +743,18 @@ fn supervise(args: &Args) -> Fallible<()> {
                 continue;
             };
             part.child = None;
+            if let Source::Profiled(census) = &run.source {
+                if !status.success() {
+                    let event = profiled::failure(census, k, part, death_of(status));
+                    eprintln!("{event}");
+                    return Err(format!(
+                        "profiled worker {k} failed ({status}), stopping the run"
+                    ));
+                }
+                // Verify the complete, unmodified part before publication.
+                // Never truncate a partial row or respawn a v2 worker.
+                continue;
+            }
             let written = part.start + complete_lines(&part.out)?;
             if status.success() {
                 if written != part.end {
@@ -677,7 +762,7 @@ fn supervise(args: &Args) -> Fallible<()> {
                         "worker {k} exited cleanly after {written} of [{}, {})",
                         part.start, part.end
                     );
-                    kill_all(&mut parts);
+                    kill_all(parts);
                     return Err(message);
                 }
                 continue;
@@ -686,7 +771,7 @@ fn supervise(args: &Args) -> Fallible<()> {
             // death anywhere else (start-up, writing) stops the run.
             let named = std::fs::read_to_string(&part.progress).unwrap_or_default();
             if named.trim() != written.to_string() || written >= part.end || written < part.next {
-                kill_all(&mut parts);
+                kill_all(parts);
                 return Err(format!(
                     "worker {k} died ({status}) outside a game (progress {named:?}, written up to {written})"
                 ));
@@ -714,7 +799,7 @@ fn supervise(args: &Args) -> Fallible<()> {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
-                            kill_all(&mut parts);
+                            kill_all(parts);
                             return Err(format!("{}: {error}", path.display()));
                         }
                     }
@@ -725,10 +810,14 @@ fn supervise(args: &Args) -> Fallible<()> {
             }
         }
     }
+    Ok(deaths)
+}
+
+fn publish_legacy(run: &Run, parts: &[Part], out: &Path, record: &Path) -> Fallible<u64> {
     let mut output =
-        File::create_new(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+        File::create_new(out).map_err(|error| format!("{}: {error}", out.display()))?;
     let mut games = 0u64;
-    for part in &parts {
+    for part in parts {
         let file =
             File::open(&part.out).map_err(|error| format!("{}: {error}", part.out.display()))?;
         for line in BufReader::new(file).lines() {
@@ -755,24 +844,9 @@ fn supervise(args: &Args) -> Fallible<()> {
     output
         .flush()
         .map_err(|error| format!("{}: {error}", out.display()))?;
-    std::fs::write(&record, run.record_text())
+    std::fs::write(record, run.record_text())
         .map_err(|error| format!("{}: {error}", record.display()))?;
-    for part in &parts {
-        let _ = std::fs::remove_file(&part.out);
-        let _ = std::fs::remove_file(&part.progress);
-        let live = part.progress.with_added_extension("live");
-        let _ = std::fs::remove_file(live.with_added_extension("tmp"));
-        let _ = std::fs::remove_file(live);
-    }
-    let seconds = started.elapsed().as_secs_f64();
-    eprintln!(
-        "{}",
-        json!({"games": games, "process_deaths": deaths, "workers": workers,
-            "wall_seconds": seconds,
-            "games_per_core_hour": games as f64 / (seconds * workers as f64) * 3600.0,
-            "out": out.display().to_string(), "record": record.display().to_string()})
-    );
-    Ok(())
+    Ok(games)
 }
 
 fn main() {
@@ -781,6 +855,10 @@ fn main() {
             return supervise(&args);
         }
         let result = worker(&args);
+        if args.get("--mode") == Some(DEALT_V2) {
+            // A refused schedule never writes a progress file.
+            return result;
+        }
         if let (Err(error), Some(progress)) = (&result, args.get("--worker-progress")) {
             // Not a number, so the supervisor stops the run instead of
             // recording a process death.
@@ -798,7 +876,7 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(super) fn temp_dir(name: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -853,6 +931,7 @@ mod tests {
                 .play(0, &run.caps)
                 .unwrap(),
             Source::Dealt { schedule } => schedule.episodes[0].play(0, &run.caps),
+            Source::Profiled(_) => unreachable!("legacy fixtures only"),
         };
         assert_eq!(line.driver_decisions, Some(2));
         assert_eq!(current.sample(), (0, 2));

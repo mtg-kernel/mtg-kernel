@@ -2115,6 +2115,7 @@ jobs:
             export CARGO_BUILD_JOBS=2
           fi
           cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_training_launcher_v1
+          cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_b_census_v1 issue1342_
 
       - name: Upload the names of the tests this part executed
         if: matrix.group != 'eternal-standard'

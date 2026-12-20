@@ -31,6 +31,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+pub mod dealt_hand_v2;
+
 /// Schema tag of a [`GameLine`].
 pub const GAME_LINE_SCHEMA: &str = "cube_b_census_game/v1";
 /// Schema tag of the run record the census example writes.
@@ -544,6 +546,10 @@ fn mainboard_deck(value: &Value, label: &str) -> Result<Deck, String> {
         return Err(format!("{label}: empty mainboard"));
     }
     sorted.sort_unstable();
+    Ok(deck_from_sorted(&sorted))
+}
+
+fn deck_from_sorted(sorted: &[u16]) -> Deck {
     let mut deck = Deck::default();
     let mut at = 0;
     while at < sorted.len() {
@@ -554,7 +560,7 @@ fn mainboard_deck(value: &Value, label: &str) -> Result<Deck, String> {
         deck.push(sorted[at], run as u32);
         at += run;
     }
-    Ok(deck)
+    deck
 }
 
 fn optional_text(value: &Value) -> Option<String> {

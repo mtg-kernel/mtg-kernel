@@ -6332,6 +6332,38 @@ struct LimitedTriggerOrderV1 {
     ordered_prefix: Vec<usize>,
 }
 
+/// In-process evidence from one Cube census reset. A terminal can occur
+/// either before setup (the opening deal crossed the work bound) or after it.
+#[cfg(feature = "eternal-fixtures")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CubeDealtResetV2 {
+    #[default]
+    Unconfirmed,
+    OpeningWorkBound,
+    ConfirmedByNameV2,
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl CubeDealtResetV2 {
+    fn observe(
+        state: &crate::state::GameState,
+        opening_work_bound: bool,
+    ) -> Result<Self, RlSessionError> {
+        match (
+            opening_work_bound,
+            state.hand_knowledge_by_name_v2,
+            state.hand_departures_by_name_v1,
+        ) {
+            (true, false, false) => Ok(Self::OpeningWorkBound),
+            (false, true, false) => Ok(Self::ConfirmedByNameV2),
+            _ => Err(session_error(
+                RlSessionErrorCode::StaleEnvironmentBinding,
+                "Cube dealt hand rules disagree with the reset state",
+            )),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RlEpisodeSessionV1 {
     deck_ids: SessionDeckIdsV1,
@@ -7203,6 +7235,8 @@ impl RlEpisodeSessionV1 {
             public_shroud,
             canonical_effect_rows,
             false,
+            #[cfg(feature = "eternal-fixtures")]
+            None,
         )
     }
 
@@ -7226,6 +7260,7 @@ impl RlEpisodeSessionV1 {
         public_shroud: bool,
         canonical_effect_rows: bool,
         london_handoff: bool,
+        #[cfg(feature = "eternal-fixtures")] cube_dealt: Option<&mut CubeDealtResetV2>,
     ) -> Result<Self, RlSessionError> {
         for cards in card_ids {
             crate::card_def::preflight_fully_supported_deck(cards).map_err(|error| {
@@ -7257,7 +7292,12 @@ impl RlEpisodeSessionV1 {
         // which keeps its terminal and source: none of the setup below
         // writes to that world, and the session's first advance returns the
         // terminal.
-        if !crate::step_bound_v1::work_exceeded_v1(&state) {
+        let opening_work_bound = crate::step_bound_v1::work_exceeded_v1(&state);
+        if !opening_work_bound {
+            #[cfg(feature = "eternal-fixtures")]
+            if cube_dealt.is_some() {
+                state.enable_hand_knowledge_by_name_v2();
+            }
             if foundations_combat {
                 crate::combat_damage_v1::enable_foundations_combat_v1(&mut state)
                     .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
@@ -7308,7 +7348,17 @@ impl RlEpisodeSessionV1 {
             #[cfg(feature = "limited-fdn-fixtures")]
             limited_trigger_order: None,
         };
+        // Check the actual world before publishing any policy view. Only a
+        // completed initial advance can return evidence to the caller.
+        #[cfg(feature = "eternal-fixtures")]
+        if cube_dealt.is_some() {
+            CubeDealtResetV2::observe(&session.state, opening_work_bound)?;
+        }
         session.advance_to_decision_or_terminal_profiled(None);
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(evidence) = cube_dealt {
+            *evidence = CubeDealtResetV2::observe(&session.state, opening_work_bound)?;
+        }
         Ok(session)
     }
 
@@ -14639,6 +14689,22 @@ mod tests {
     };
     use crate::state::{Counters, GameObject, GameState, ObjectStateV4, SplitMix64, Step, Zone};
     use std::collections::HashSet;
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1342_dealt_reset_rejects_missing_or_contradictory_hand_rules() {
+        let deck = [card_id_by_name("Island").unwrap(); 40];
+        let mut state = crate::rl::build_deck_pair_state(42, &deck, &deck).unwrap();
+        assert!(CubeDealtResetV2::observe(&state, false).is_err());
+        state.enable_hand_knowledge_by_name_v2();
+        assert_eq!(
+            CubeDealtResetV2::observe(&state, false).unwrap(),
+            CubeDealtResetV2::ConfirmedByNameV2
+        );
+        assert!(CubeDealtResetV2::observe(&state, true).is_err());
+        state.enable_hand_departures_by_name_v1();
+        assert!(CubeDealtResetV2::observe(&state, false).is_err());
+    }
 
     #[test]
     fn choose_optional_cost_which_pairs_with_the_direct_action_for_decline_and_return_permanent() {
