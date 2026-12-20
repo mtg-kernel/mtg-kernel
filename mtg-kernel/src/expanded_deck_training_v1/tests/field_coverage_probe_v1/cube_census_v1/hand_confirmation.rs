@@ -255,7 +255,10 @@ fn prefix(
         assert_eq!(surface.engine_priority_version, Some(1));
         if !forced && !session.pauper_london_pending_v1() {
             let opening = session.pauper_opening_record_v1().unwrap();
-            let counts = opening.seats.each_ref().map(|s| s.exposed_pregame_decisions);
+            let counts = opening
+                .seats
+                .each_ref()
+                .map(|s| s.exposed_pregame_decisions);
             assert!(counts.iter().all(|&count| count > 0));
             assert_eq!(counts, scored);
             let history = session.game_state().flat_v9_history_v1.as_ref().unwrap();
@@ -346,7 +349,10 @@ fn issue1342_by_name_uniform_scored_prefix() {
     assert_eq!(rejection(&altered).as_deref(), Some("profile"));
     for invalid in [json!(false), json!(1), json!("true"), Value::Null] {
         altered[1]["episode"][key] = invalid;
-        assert!(rejection(&altered).is_some());
+        // A local profile check must not hide a permissive native deserializer.
+        let decoded = serde_json::from_value::<ExpandedEpisodeV1>(altered[1]["episode"].clone());
+        let error = decoded.expect_err("invalid by-name flag decoded");
+        assert_eq!(rejection(&altered), Some(error.to_string()));
     }
     for field in ["flat_v9", "cube_flat_action_contract", "priority_windows"] {
         let mut altered = cases.clone();

@@ -212,7 +212,8 @@ fn issue1342_uniform_cast_target_and_pass() {
         assert_eq!(decision(&rejected), aim.prompt);
         assert_eq!(prior, confirmed);
         assert_eq!(prior, [play.clone()]);
-        aim.apply(&mut game, aim.prompt.step, &mut confirmed).unwrap();
+        aim.apply(&mut game, aim.prompt.step, &mut confirmed)
+            .unwrap();
         let top = game.game_state().stack.last().unwrap();
         assert_eq!(top.source, bolt);
         assert_eq!(top.targets, [Target::Object(victim)]);

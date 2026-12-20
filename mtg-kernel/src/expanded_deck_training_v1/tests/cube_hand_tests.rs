@@ -1,6 +1,6 @@
 //! #1342. Exercise the expanded trainer reset, live FlatV9 selection and
 //! replay at the first observer decision after either indistinguishable land play.
-use super::super::{bits, TensorBitsV1};
+use super::super::{acting_policy_v1, bits, TensorBitsV1};
 use super::deck_format_tests::episode;
 use super::uniform_selector_tests::flat_v9_policy;
 use super::{episode_session_v1, ExpandedDeckListV1, ExpandedEpisodeV1};
@@ -322,29 +322,46 @@ fn issue1342_flat_v9_scores_and_replays_the_first_observer_decision() {
         policy.feature_identity_v1().feature_contract_digest,
         crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9
     );
-    let cache = InferenceCacheV1::shared(1 << 20);
-    let mut warm = policy.fork_for_collection_v3().unwrap();
-    warm.attach_inference_cache_v1(&cache).unwrap();
     for observer in [PlayerId::P0, PlayerId::P1] {
         let mut spec = deal(observer);
         let seeds = paired_policy_seeds_v1(spec.seed);
-        let mut inspect = |game: &FastActorSessionV1, land: ObjectId| {
+        let score = |game: &FastActorSessionV1, land: ObjectId, learner| {
             let direct = view(game);
-            let mut fresh = policy.fork_for_collection_v3().unwrap();
-            fresh.reset_sampling_v1(seeds);
-            let cold = select_and_replay(&mut fresh, game, &direct, seeds);
+            // Use two independent policy instances, as in the trainer's current-opponent pair.
+            let mut own = policy.fork_for_collection_v3().unwrap();
+            let mut other = policy.fork_for_collection_v3().unwrap();
+            own.reset_sampling_v1(seeds);
+            other.reset_sampling_v1(seeds);
+            let actor = super::super::seat(decision(game).acting_player);
+            let acting = acting_policy_v1(&mut own, Some(&mut other), learner, actor).unwrap();
+            let cold = select_and_replay(acting, game, &direct, seeds);
+            let idle = if actor == learner { &other } else { &own };
+            assert_eq!(
+                idle.sampling_stream_snapshot_for_test_v1(),
+                serde_json::to_vec(&seeds.map(SplitMix64::seed)).unwrap()
+            );
 
             // Prime without drawing, then overwrite the encoder buffers with
             // a public V9-only change. Charge counters on a basic Island
             // cannot change the observer's choices.
+            let cache = InferenceCacheV1::shared(1 << 20);
+            let stats = || {
+                let guard = cache.lock().unwrap();
+                (guard.stats().hits, guard.stats().misses)
+            };
+            let mut warm = policy.fork_for_collection_v3().unwrap();
+            warm.attach_inference_cache_v1(&cache).unwrap();
             warm.reset_sampling_v1(seeds);
+            assert_eq!(stats(), (0, 0));
             let prime = warm.score_fast_session_v1(game).unwrap();
+            assert_eq!(stats(), (0, 1));
             assert_eq!(bits(&prime.logits), cold.logits);
             assert_eq!(prime.value.to_bits(), cold.value);
             let charged = game.census_edited_clone_v1(|state| {
                 state.objects.get_mut(land).counters.charge = 3;
             });
             let visible = warm.score_fast_session_v1(&charged).unwrap();
+            assert_eq!(stats(), (0, 2));
             let charged_menu = charged.diagnostic_current_action_semantics().unwrap();
             assert_eq!(charged_menu, cold.menu);
             let changed = warm.last_scored_training_tensor_v4().unwrap();
@@ -355,17 +372,17 @@ fn issue1342_flat_v9_scores_and_replays_the_first_observer_decision() {
                 "public charge counters did not move the scores for {observer:?}"
             );
 
-            let hits = cache.lock().unwrap().stats().hits;
             let repeated = select_and_replay(&mut warm, game, &direct, seeds);
-            assert_eq!(cache.lock().unwrap().stats().hits, hits + 1);
+            assert_eq!(stats(), (1, 2));
             assert!(repeated == cold, "warm {observer:?}, land {land:?}");
             cold
         };
         for learner in [0, 1] {
             spec.learner_seat = learner;
+            let inspect = |game: &FastActorSessionV1, land| score(game, land, learner);
             for enabled in [false, true] {
                 spec.hand_knowledge_by_name_v2 = enabled;
-                let [seen, drawn] = forks(&spec, observer, &mut inspect);
+                let [seen, drawn] = forks(&spec, observer, inspect);
                 assert_eq!(seen.decision, drawn.decision);
                 assert_eq!(seen.menu, drawn.menu);
                 assert_eq!(

@@ -52,6 +52,9 @@ fn bind(input: &Fixture) -> Result<CubePoolV1, String> {
     names.sort_unstable();
     ensure(names.windows(2).all(|w| w[0] != w[1]), "duplicate")?;
     let fence: BTreeSet<_> = names.into_iter().collect();
+    for card in &input.expected {
+        ensure(!fence.contains(&card.name), "overlap")?;
+    }
     let pool = cube_pool_v1(&input.cube, &input.gaps, &fence, &build_lookup)?;
     ensure(pool.cards == input.expected, "projection")?;
     ensure(pool.basics == input.basics, "basics")?;
@@ -68,9 +71,7 @@ fn bind(input: &Fixture) -> Result<CubePoolV1, String> {
     }
     // Every original name belongs to exactly one side of the partition.
     let mut unmatched = fence;
-    for card in &input.expected {
-        ensure(unmatched.insert(card.name.clone()), "overlap")?;
-    }
+    unmatched.extend(input.expected.iter().map(|card| card.name.clone()));
     ensure(
         WUBRG_NAMES.iter().all(|&name| !unmatched.contains(name)),
         "basic overlap",
@@ -125,6 +126,8 @@ fn issue1342_bind_filtered_pool_before_reset() {
     check(&changed, false, Some("complement"));
     changed.complement = json!([EXTRA_LAND, EXTRA_SPELL, EXTRA_LAND]);
     check(&changed, false, Some("duplicate"));
+    changed.complement = json!([EXTRA_LAND, EXTRA_SPELL, NAMES[0]]);
+    check(&changed, false, Some("overlap"));
     changed.complement = json!([EXTRA_LAND, 1]);
     check(
         &changed,
