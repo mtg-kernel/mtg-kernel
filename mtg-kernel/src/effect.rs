@@ -27666,29 +27666,7 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
         EffectCond::TargetIsColor(idx, color) => match ctx.targets.get(*idx as usize) {
             Some(Target::Object(id)) => {
                 let effective = crate::text_color_change_v1::resolving_color(state, ctx, *color);
-                let wanted = crate::card_def::mana_color_mask(effective);
-                if state.text_color_changes_v1.is_some() {
-                    return crate::engine::object_color_mask(state, *id) & wanted != 0;
-                }
-                // Wave P1a's color override (Wild Mongrel's chosen color, a
-                // split half's own colors on the stack) replaces the printed
-                // colors; an earlier Painter's addition is overwritten (613.7).
-                if let Some((mask, setter)) =
-                    crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, *id)
-                {
-                    return (mask
-                        | crate::eternal_legacy_e9a_v1::statics::painter_mask_after(
-                            state, setter,
-                        ))
-                        & wanted
-                        != 0;
-                }
-                let def_idx = state.objects.get(*id).card_def;
-                // Painter's Servant's added color (eternal wave E9a).
-                crate::card_def::CARD_DEFS[def_idx as usize]
-                    .colors
-                    .contains(&effective)
-                    || crate::eternal_legacy_e9a_v1::statics::painter_mask(state) & wanted != 0
+                crate::engine::is_color(state, *id, effective)
             }
             _ => false,
         },
