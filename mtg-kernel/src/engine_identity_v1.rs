@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 79 checks effective colors when casting with Mystic Forge or searching
+/// with Ugin, Eye of the Storms (#1453). The opponent no longer sees how
+/// many cards match Ugin's search (#1457).
+///
 /// 78 uses effective colors when Consign to Memory targets or counters a
 /// spell, It That Heralds the End boosts other creatures, and Ajani,
 /// Nacatl Avenger checks for another red permanent (#1437).
@@ -271,7 +275,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 78;
+pub const ENGINE_RULES_VERSION_V1: u32 = 79;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
