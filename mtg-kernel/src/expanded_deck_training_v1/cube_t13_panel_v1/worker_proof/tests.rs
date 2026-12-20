@@ -83,6 +83,45 @@ fn issue1342_t13_proof_terminal_and_finish_cover_the_unsampled_tail() {
 }
 
 #[test]
+fn issue1342_t13_proof_unwind_preserves_only_an_observed_gap() {
+    for delay in [599_999, 600_000] {
+        let ms = AtomicU64::new(0);
+        let (root, run) = setup(&ms);
+        let files = reader(&root);
+        let progress = WorkerProgress::new(10);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.watch::<()>(
+                &progress,
+                // Only disconnection wakes this reader. No live ticks.
+                |stop| stop.recv().is_ok(),
+                || {
+                    let mut active = run.begin(10).unwrap();
+                    ms.store(delay, Ordering::Relaxed);
+                    accept(&mut active, &progress, 1);
+                    // Reaping much later is not evidence of another gap.
+                    ms.store(1_800_000, Ordering::Relaxed);
+                    panic!("synthetic failure after a step")
+                },
+            )
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"synthetic failure after a step")
+        );
+        assert!(files.read(&seal_name(10), 10).unwrap().is_none());
+        assert!(files.read_live(10).unwrap().is_none());
+        let gap = files.read_gap(10).unwrap();
+        assert_eq!(gap.is_some(), delay == 600_000);
+        if let Some(gap) = gap {
+            assert_eq!(gap.event, EventV1::GapBeforeStep);
+            assert_eq!(gap.accepted, 0);
+            assert_eq!(gap.observed_ns, 600_000_000_000);
+        }
+    }
+}
+
+#[test]
 fn issue1342_t13_proof_inspector_reports_while_play_is_blocked() {
     let ms = AtomicU64::new(0);
     let (root, run) = setup(&ms);

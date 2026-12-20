@@ -440,7 +440,12 @@ impl<C: Fn() -> Instant + Sync> Run<C> {
                             break;
                         }
                     }
-                    self.output()?.status()
+                    // A late step can be followed by an unwind before
+                    // finish or the next tick. Preserve only a gap already
+                    // observed by this worker. Never invent a finish time.
+                    let mut output = self.output()?;
+                    output.latch(self.clock.first_gap());
+                    output.status()
                 })
                 .map_err(|e| format!("T13 proof inspector unavailable: {e}"))?;
             let result = play();
