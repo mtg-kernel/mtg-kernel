@@ -2,12 +2,14 @@
 //! live reads and finish take the same lock before reading the same clock.
 //! A pause before a callback is part of the worker-observed gap. These times
 //! cannot identify an earlier engine transition or prove subprocess liveness.
+//! The limit applies inside one key. Setup and time between a sealed key and
+//! the next start belong to the supervisor's separate availability check.
 
 use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const LIMIT: Duration = Duration::from_secs(600);
+pub(super) const LIMIT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
@@ -21,6 +23,7 @@ pub(super) enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Gap {
     pub(super) key: u64,
+    pub(super) started_at: Instant,
     pub(super) accepted_before: u64,
     pub(super) since: Instant,
     pub(super) observed_at: Instant,
@@ -33,6 +36,7 @@ pub(super) struct Sample {
     pub(super) started_at: Instant,
     pub(super) accepted: u64,
     pub(super) last_accepted_at: Option<Instant>,
+    pub(super) max_gap: Duration,
     pub(super) observed_at: Instant,
     pub(super) finished_at: Option<Instant>,
     pub(super) key_first_gap: Option<Gap>,
@@ -44,15 +48,20 @@ impl Sample {
         if self.finished_at.is_some() || now < self.observed_at {
             return None;
         }
+        // Validate before measuring. A missing callback could have been
+        // timely. A bad ordinal or final count is loss, never a new gap.
         match event {
             Event::Accepted(n) if n != self.accepted.checked_add(1)? => return None,
             Event::Finish(n) if n != self.accepted => return None,
             _ => {}
         }
         let since = self.last_accepted_at.unwrap_or(self.started_at);
-        if now.duration_since(since) >= LIMIT {
+        let elapsed = now.duration_since(since);
+        self.max_gap = self.max_gap.max(elapsed);
+        if elapsed >= LIMIT {
             let gap = Gap {
                 key: self.key,
+                started_at: self.started_at,
                 accepted_before: self.accepted,
                 since,
                 observed_at: now,
@@ -110,7 +119,7 @@ impl Worker {
 }
 
 impl<C: Fn() -> Instant> Worker<C> {
-    fn with_clock(keys: Range<u64>, clock: C) -> Self {
+    pub(super) fn with_clock(keys: Range<u64>, clock: C) -> Self {
         Self {
             keys,
             clock,
@@ -142,6 +151,7 @@ impl<C: Fn() -> Instant> Worker<C> {
             started_at: now,
             accepted: 0,
             last_accepted_at: None,
+            max_gap: Duration::ZERO,
             observed_at: now,
             finished_at: None,
             key_first_gap: None,
@@ -154,9 +164,48 @@ impl<C: Fn() -> Instant> Worker<C> {
         })
     }
 
-    /// A reader can run while collection is stalled. Contention, poison,
-    /// a stale key or missing evidence gives no sample and renews nothing.
-    pub(super) fn live(&self, key: u64) -> Option<Sample> {
+    /// Read the independent counter inside the same critical section as the
+    /// clock. The hook briefly leads the counter by one. Withhold that read
+    /// (and any other mismatch) without advancing time or inferring a gap.
+    /// The writer must reconcile the final count even for a zero-step key.
+    pub(super) fn inspect(&self, counted: impl FnOnce() -> (u64, u64)) -> Option<Sample> {
+        let mut history = self.history.try_lock().ok()?;
+        let current = history.keys.last()?;
+        if history.incomplete || current.finished_at.is_some() {
+            return None;
+        }
+        let (key, count) = counted();
+        if key != current.key {
+            return None;
+        }
+        if count != current.accepted {
+            // The collector increments the separate counter immediately
+            // after the hook. Only that single increment can be pending.
+            // An impossible lead or larger deficit cannot be repaired by
+            // a later callback that happens to restore equal totals.
+            if count.checked_add(1) != Some(current.accepted) {
+                history.incomplete = true;
+            }
+            return None;
+        }
+        history.observe(key, Event::Live, (self.clock)())
+    }
+
+    /// A key number and count alone cannot transfer a writer to another
+    /// request with the same range.
+    pub(super) fn finish_key(
+        &self,
+        active: ActiveKey<'_, C>,
+        counted: (u64, u64),
+    ) -> Option<Sample> {
+        if !std::ptr::eq(self, active.worker) {
+            return None;
+        }
+        active.finish(Some(counted))
+    }
+
+    #[cfg(test)]
+    fn live(&self, key: u64) -> Option<Sample> {
         let mut history = self.history.try_lock().ok()?;
         history.observe(key, Event::Live, (self.clock)())
     }
@@ -164,11 +213,12 @@ impl<C: Fn() -> Instant> Worker<C> {
     /// An observed violation survives a later lost finish. None alone never
     /// establishes a clean interval: that requires the sealed key evidence.
     pub(super) fn first_gap(&self) -> Option<Gap> {
-        self.history.try_lock().ok()?.keys.last()?.worker_first_gap
+        self.history.lock().ok()?.keys.last()?.worker_first_gap
     }
 
     /// A delayed reader gets exactly the sealed record, even across rollover.
-    pub(super) fn finished(&self, key: u64) -> Option<Sample> {
+    #[cfg(test)]
+    fn finished(&self, key: u64) -> Option<Sample> {
         let index = usize::try_from(key.checked_sub(self.keys.start)?).ok()?;
         let history = self.history.try_lock().ok()?;
         let sample = history.keys.get(index)?;
@@ -247,6 +297,7 @@ mod tests {
                 assert_eq!(end.finished_at, Some(at));
                 let expected = (ms >= 600_000).then_some(Gap {
                     key: 7,
+                    started_at: start,
                     accepted_before: 0,
                     since: start,
                     observed_at: at,
@@ -313,6 +364,7 @@ mod tests {
             let end = first.finish(Some((80, total))).unwrap();
             let gap = Gap {
                 key: 80,
+                started_at: start,
                 accepted_before: 1,
                 since: last,
                 observed_at: at,
@@ -361,6 +413,7 @@ mod tests {
         let live = std::thread::scope(|scope| scope.spawn(|| worker.live(3)).join().unwrap());
         let gap = Gap {
             key: 3,
+            started_at: start,
             accepted_before: 1,
             since: start,
             observed_at: start + LIMIT,
@@ -427,12 +480,84 @@ mod tests {
                 worker.first_gap(),
                 observed.then_some(Gap {
                     key: 2,
+                    started_at: start,
                     accepted_before: 0,
                     since: start,
                     observed_at: start + LIMIT,
                     event: Event::Accepted(1),
                 })
             );
+        }
+    }
+
+    #[test]
+    fn issue1342_t13_progress_idle_between_keys_is_not_a_decision_gap() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let worker = Worker::with_clock(12..14, || clock.get());
+        let first = worker.begin(12).unwrap();
+        clock.set(start + Duration::from_secs(5));
+        let sealed = first.finish(Some((12, 0))).unwrap();
+        assert_eq!(sealed.max_gap, Duration::from_secs(5));
+        clock.set(start + LIMIT + LIMIT);
+        assert!(worker.inspect(|| (12, 0)).is_none());
+        let mut second = worker.begin(13).unwrap();
+        let resumed = clock.get();
+        clock.set(resumed + Duration::from_secs(3));
+        second.accepted(1);
+        let end = second.finish(Some((13, 1))).unwrap();
+        assert_eq!(end.started_at, resumed);
+        assert_eq!(end.max_gap, Duration::from_secs(3));
+        assert_eq!(worker.finished(12), Some(sealed));
+        assert_eq!(worker.first_gap(), None);
+    }
+
+    #[test]
+    fn issue1342_t13_progress_counter_publication_window_is_one_sided() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let worker = Worker::with_clock(3..4, || clock.get());
+        let mut active = worker.begin(3).unwrap();
+        clock.set(start + Duration::from_millis(599_900));
+        active.accepted(1);
+        clock.set(start + LIMIT);
+        assert!(worker.inspect(|| (3, 0)).is_none());
+        assert!(worker.inspect(|| (2, 1)).is_none());
+        assert_eq!(worker.inspect(|| (3, 1)).unwrap().accepted, 1);
+        let end = worker.finish_key(active, (3, 1)).unwrap();
+        assert_eq!(end.key_first_gap, None);
+
+        clock.set(start);
+        let worker = Worker::with_clock(3..4, || clock.get());
+        let mut active = worker.begin(3).unwrap();
+        clock.set(start + LIMIT);
+        assert!(worker.inspect(|| (3, 1)).is_none());
+        active.accepted(1);
+        assert!(worker.finish_key(active, (3, 1)).is_none());
+        assert_eq!(worker.first_gap(), None);
+    }
+
+    #[test]
+    fn issue1342_t13_progress_late_mismatch_is_loss_not_a_new_expiry() {
+        for proven in [false, true] {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let worker = Worker::with_clock(3..5, || clock.get());
+            let active = worker.begin(3).unwrap();
+            clock.set(start + LIMIT);
+            if proven {
+                assert!(worker.inspect(|| (3, 0)).unwrap().key_first_gap.is_some());
+            }
+            let prior = worker.first_gap();
+            assert_eq!(prior.is_some(), proven);
+            // A missed step at 599.9 s is consistent with the higher count.
+            clock.set(start + LIMIT + Duration::from_millis(100));
+            assert!(worker.inspect(|| (3, 1)).is_none());
+            assert!(worker.inspect(|| (4, 0)).is_none());
+            assert!(active.finish(Some((3, 1))).is_none());
+            assert_eq!(worker.first_gap(), prior);
+            assert!(worker.finished(3).is_none());
+            assert!(worker.begin(4).is_none());
         }
     }
 
@@ -528,6 +653,7 @@ mod tests {
             end.key_first_gap,
             Some(Gap {
                 key: 9,
+                started_at: start,
                 accepted_before: 1,
                 since: start,
                 observed_at: start + LIMIT,
@@ -537,17 +663,18 @@ mod tests {
     }
 
     #[test]
-    fn issue1342_t13_progress_collector_preserves_counter_and_typed_stop() {
+    fn issue1342_t13_progress_collector_preserves_typed_stop_and_final_action() {
         // Same synthetic FlatV9 genesis and stack size as the hand reader tests.
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .stack_size(16 << 20)
-            .spawn(collect_until_refusal)
-            .unwrap()
-            .join()
+            .spawn(collect_fixture)
             .unwrap();
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
     }
 
-    fn collect_until_refusal() {
+    fn collect_fixture() {
         use crate::flat_policy_v2::FlatDecisionErrorV2;
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1;
         use crate::sideboard::DeckFormatV1;
@@ -631,5 +758,46 @@ mod tests {
                 assert!(end.is_none());
             }
         }
+
+        // Collector fixture only. As in the D9 parity test, the session's
+        // physical cap produces a real terminal response to a successful
+        // action. No subsequent decision can supply the last notification.
+        spec.seed += 1;
+        spec.max_physical_decisions = 30;
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let worker = Worker::with_clock(7..8, || clock.get());
+        let mut active = worker.begin(7).unwrap();
+        let counter = AtomicU64::new(0);
+        let mut notify = |n: u64| {
+            clock.set(start + Duration::from_millis(n));
+            active.accepted(n);
+        };
+        let result = trainer::collect_episode_hooked_with_options_v1(
+            &mut policy,
+            &learner,
+            None,
+            &spec,
+            None,
+            CollectionEpisodeOptionsV1 {
+                progress: Some(&counter),
+                accepted_policy_step: Some(&mut notify),
+                typed_refusals: true,
+                ..Default::default()
+            },
+        );
+        let Err(trainer::CollectEpisodeErrorV1::NonNatural(terminal)) = result else {
+            panic!("expected the session cap to end the fixture");
+        };
+        let total = terminal.policy_step_count;
+        assert!(total > 0);
+        assert_eq!(counter.load(Ordering::Relaxed), total);
+        let end = active.finish(Some((7, total))).unwrap();
+        assert_eq!(end.accepted, total);
+        assert_eq!(
+            end.last_accepted_at,
+            Some(start + Duration::from_millis(total))
+        );
+        assert_eq!(end.max_gap, Duration::from_millis(1));
     }
 }
