@@ -272,6 +272,15 @@ impl FastSessionCollector for M2FastSessionCollectorV1 {
 }
 
 #[cfg(test)]
+thread_local! {
+    // One stock attempt on this test thread can hand off its validated rows
+    // after accounting. Move the trajectory instead of cloning every tensor.
+    pub(super) static NEXT_TRAJECTORY_FOR_TEST_V1:
+        std::cell::Cell<Option<std::sync::mpsc::Sender<ExpandedTrajectoryV1>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 pub(super) fn episode_for_test_v1(
     request: &FastSessionRequest,
     starting_player: u8,
@@ -486,14 +495,19 @@ fn outcome_v1(
     match played {
         Ok(trajectory) => {
             let terminal = &trajectory.terminal;
-            finished(
+            let outcome = finished(
                 GameEnd::Natural {
                     winner_seat: terminal.winner.map(|winner| seat_of(seat(winner))),
                     reason: terminal.terminal_reason.clone(),
                 },
                 Some(terminal.physical_decision_count),
                 Some(terminal.policy_step_count),
-            )
+            );
+            #[cfg(test)]
+            if let Some(sender) = NEXT_TRAJECTORY_FOR_TEST_V1.take() {
+                sender.send(trajectory).expect("D9 test receiver dropped");
+            }
+            outcome
         }
         Err(CollectEpisodeErrorV1::NonNatural(terminal)) => finished(
             GameEnd::Terminal {

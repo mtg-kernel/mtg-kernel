@@ -243,6 +243,140 @@ fn d9_accounting_is_observational_on_m2_play() {
     });
 }
 
+/// Drive the same deal directly, with a separate scorer and one wide draw
+/// per acting seat. Nothing here uses the collector or its record validator.
+fn expected_forest_game(
+    template: &FrozenPlayPolicyV1,
+    episode: &ExpandedEpisodeV1,
+    seeds: [u64; 2],
+) -> (RlSessionTerminalV1, Vec<(u8, u32)>, Option<u16>) {
+    use crate::rl::ActionSemanticV1;
+
+    let mut session = episode_session_for_test_v1(episode).unwrap();
+    let mut policy = template.duplicate_loaded_v1().unwrap();
+    let mut streams = seeds.map(SplitMix64::seed);
+    let mut sampler = WideCategoricalScratchV1::default();
+    let mut choices = Vec::new();
+    loop {
+        let FastActorResponseV1::Decision(d) = session.current_response() else {
+            panic!("expected a live decision");
+        };
+        assert_eq!(d.step, choices.len() as u64);
+        if d.step < 2 {
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            assert_eq!(menu.len(), 2);
+            let offers = [0usize, 1].map(|i| match &menu[i] {
+                ActionSemanticV1::ChooseLondonMulligan {
+                    actor,
+                    mulligan_count: 0,
+                    mulligan,
+                } if *actor == d.acting_player => *mulligan,
+                other => panic!("expected a first London announcement, got {other:?}"),
+            });
+            assert_ne!(offers[0], offers[1]);
+        }
+        let actor = seat(d.acting_player);
+        let scores = policy.score_fast_session_v1(&session).unwrap();
+        let draw = streams[usize::from(actor)].next_u64();
+        let selected = sampler.sample(&scores.logits, draw).unwrap() as u32;
+        let source = session.current_action_source_card_v1(selected);
+        choices.push((actor, selected));
+        if let FastActorResponseV1::Terminal(t) =
+            session.step(d.episode_id, d.step, selected).unwrap()
+        {
+            assert_eq!(t.terminal_classification, TerminalClassificationV1::Natural);
+            assert_eq!(t.terminal_code, TerminalSafeCodeV2::NaturalGameOver);
+            assert_eq!(t.terminal_reason, "game_over");
+            assert_eq!(t.policy_step_count, choices.len() as u64);
+            assert_eq!(t.physical_decision_count, d.physical_decision_id + 1);
+            return (t, choices, source);
+        }
+    }
+}
+
+#[test]
+fn d9_natural_validation_replays_both_action_streams_and_rejects_changed_choices() {
+    on_engine_stack(|| {
+        // Fixed roots give opposite first London indices on both physical seats.
+        const ENV: u64 = 0x3189_cf14_d0fa_cfda;
+        const SPLIT: u64 = 0x93d0_45df_5124_4be7;
+        const MISMATCH: &str = "stored action differs from recorded behavior sampler";
+        let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+        let mut template = flat_v9_policy();
+        template.set_training_math_v1(TrainingMathV1::PortableV1);
+        let collector = M2FastSessionCollectorV1::from_parts_for_test_v1(
+            fixture_pin(),
+            test_behavior(&FrozenPlayPolicyV1::training_fixture_v4(), false),
+            template.duplicate_loaded_v1().unwrap(),
+        );
+        for (action_seed, first) in [(ENV, [1, 0]), (SPLIT, [0, 1])] {
+            let request = FastSessionRequest {
+                decks: [vec![forest; 40], vec![forest; 40]],
+                seats: [3, 6],
+                episode: 1460,
+                env_seed: ENV,
+                action_seed,
+                caps: caps(16_384),
+                decoding_mode: D9DecodingMode::SampleTemp1Wide,
+                london_keep_offset_bits: 0,
+                decision_counter: Arc::new(AtomicU64::new(0)),
+                sample_pilot_path: false,
+            };
+            let episode = cube_d9_collector_v1::episode_for_test_v1(&request, 0);
+            assert_eq!(episode.seed, ENV);
+            let seeds = paired_policy_seeds_v1(action_seed);
+            let (terminal, choices, last_action_source) =
+                expected_forest_game(&template, &episode, seeds);
+            assert_eq!(choices[..2], [(0, first[0]), (1, first[1])]);
+            let decisions = choices.len() as u64;
+            let winner = terminal.winner.expect("Forest deckout has a winner");
+            let last = choices.last().unwrap().0;
+            let (send, receive) = std::sync::mpsc::channel();
+            cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+            assert_eq!(
+                collector.play_attempt(&request),
+                FastSessionOutcome::Finished {
+                    decisions,
+                    physical_decisions: Some(terminal.physical_decision_count),
+                    policy_steps: Some(terminal.policy_step_count),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(request.seats[usize::from(seat(winner))]),
+                        reason: terminal.terminal_reason.clone(),
+                    },
+                    last_action_source,
+                    first_player_seat: Some(request.seats[0]),
+                    last_acting_seat: Some(request.seats[usize::from(last)]),
+                    pilot_sample: None,
+                }
+            );
+            assert_eq!(request.decision_counter.load(Ordering::Relaxed), decisions);
+            let mut game = receive.try_recv().expect("stock D9 trajectory");
+            assert_eq!(game.episode, episode);
+            assert_eq!(game.terminal, terminal);
+            assert_eq!(game.decisions.len(), choices.len());
+            for (row, expected) in game.decisions.iter().zip(choices) {
+                assert_eq!((row.actor, row.selected), expected, "step {}", row.step);
+            }
+
+            // Only live D9 has the action roots. A saved reader still uses ENV.
+            validate_trajectory_with_play_seeds_v1(&game, Some(seeds)).unwrap();
+            if action_seed == ENV {
+                validate_trajectory(&game).unwrap();
+            } else {
+                assert_eq!(validate_trajectory(&game).unwrap_err(), MISMATCH);
+            }
+            for i in 0..2 {
+                game.decisions[i].selected ^= 1;
+                assert_eq!(
+                    validate_trajectory_with_play_seeds_v1(&game, Some(seeds)).unwrap_err(),
+                    MISMATCH
+                );
+                game.decisions[i].selected ^= 1;
+            }
+        }
+    });
+}
+
 /// M4 section 4: sampling is observational, and the sample conserves chosen
 /// counts and bounds every offered count.
 #[test]
