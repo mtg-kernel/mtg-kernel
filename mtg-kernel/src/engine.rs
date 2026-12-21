@@ -10592,19 +10592,7 @@ fn legal_targets_unrestricted_v1(
                 .map(|item| Target::Object(item.source))
                 .collect()
         }
-        TargetSpec::InstantSpellOnStack => {
-            let announcing = state.engine.pending_cast.as_ref().map(|p| p.spell);
-            state
-                .stack
-                .iter()
-                .filter(|item| item.kind == StackItemKind::Spell && Some(item.source) != announcing)
-                .filter(|item| {
-                    let def_idx = state.objects.get(item.source).card_def;
-                    card_def::CARD_DEFS[def_idx as usize].has_type(CardType::Instant)
-                })
-                .map(|item| Target::Object(item.source))
-                .collect()
-        }
+        TargetSpec::InstantSpellOnStack => spell_targets_with_any_type(state, &[CardType::Instant]),
         TargetSpec::BlueSpellOnStack => spell_targets_of_color(
             state,
             crate::text_color_change_v1::target_origin_color(
