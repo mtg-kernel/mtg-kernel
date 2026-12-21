@@ -10007,6 +10007,46 @@ fn targeting_source_for_spell_form(
         source
     })
 }
+
+/// Before choosing a half, protection and hexproof still read the physical
+/// card's combined colors. Preview the candidate only for target completion.
+fn spell_form_targets_can_complete(
+    spec: TargetSpec,
+    chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    form: u8,
+    state: &GameState,
+) -> bool {
+    let complete = |game| {
+        target_prefix_can_complete_for_controller_and_source(spec, chosen, controller, source, game)
+    };
+    let Some(spell) = source.filter(|s| {
+        cfg!(feature = "eternal-fixtures")
+            && card_def::CARD_DEFS[usize::from(s.card_def)].name
+                == crate::eternal_premodern_p1a_v1::FIRE_ICE
+    }) else {
+        return complete(state);
+    };
+    let mut preview = state.clone();
+    if let Some(pending) = preview
+        .engine
+        .pending_cast
+        .as_mut()
+        .filter(|pending| pending.spell == spell.object)
+    {
+        pending.mode_chosen = Some(form);
+    } else {
+        // At priority there is no announcement. Keep the actual zone and
+        // incarnation, and let Painter and Lattice apply to the half as usual.
+        let card = preview.objects.get_mut(spell.object);
+        let def = &card_def::CARD_DEFS[usize::from(card.card_def)];
+        card.v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, form == 1);
+    }
+    complete(&preview)
+}
+
 fn targeting_source_for_pending_cast(
     state: &GameState,
     pending: &PendingCast,
@@ -12218,13 +12258,7 @@ fn viable_printed_spell_modes(
         Vec::with_capacity(1 + usize::from(def.mode2.is_some()) + usize::from(def.mode3.is_some()));
     let spell = source;
     let source = targeting_source_for_object(state, source);
-    if target_prefix_can_complete_for_controller_and_source(
-        def.target_spec,
-        &[],
-        controller,
-        source,
-        state,
-    ) {
+    if spell_form_targets_can_complete(def.target_spec, &[], controller, source, 0, state) {
         modes.push(0);
     }
     if let Some(mode2) = &def.mode2 {
@@ -18131,11 +18165,12 @@ fn viable_pending_spell_forms(
             });
             let mut selected = pending.clone();
             selected.mode_chosen = Some(form);
-            if target_prefix_can_complete_for_controller_and_source(
+            if spell_form_targets_can_complete(
                 spec,
                 &pending.targets_chosen,
                 pending.controller,
                 source,
+                form,
                 state,
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
@@ -19311,11 +19346,12 @@ fn is_castable_with_cost_grant(
                     return false;
                 };
                 cast_form_timing_ok(types, Keywords::NONE, player, state)
-                    && target_prefix_can_complete_for_controller_and_source(
+                    && spell_form_targets_can_complete(
                         target_spec,
                         &[],
                         player,
                         targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                        1,
                         state,
                     )
                     && spell_costs_v1::selected_spell_offer_with_grant_v1(
@@ -19700,11 +19736,12 @@ fn is_castable_with_cost_grant(
                                         state, player, id,
                                     )))))
                         && cast_form_timing_ok(adventure.types, Keywords::NONE, player, state)
-                        && target_prefix_can_complete_for_controller_and_source(
+                        && spell_form_targets_can_complete(
                             adventure.target_spec,
                             &[],
                             player,
                             targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                            1,
                             state,
                         )
                         && spell_costs_v1::selected_spell_offer_with_grant_v1(
