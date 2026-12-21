@@ -1049,7 +1049,7 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 destroy(ctx, state, object).defer_crossing_v1();
             }
         }
-        P1aOpV1::FireV1 => fire_damage(ctx, state),
+        P1aOpV1::FireV1 => resolve_fire(ctx, state).defer_crossing_v1(),
         P1aOpV1::IceV1 => {
             if tap_ice_target(ctx, state).is_err() {
                 return;
@@ -1474,10 +1474,38 @@ fn tap_ice_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     Ok(())
 }
 
+/// The resolver has popped this spell. FireV1 identifies the chosen half,
+/// and the resolving context names the copy that must supply its colors.
+fn resolve_fire(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    let Some(source) = state.objects.try_get(ctx.source).filter(|source| {
+        source.spell_copy_origin.is_some()
+            && source.zone == Zone::Stack
+            && ctx.stack_item_id.is_some()
+            && crate::eternal_premodern_p3d_v1::resolving_source(state) == Some(ctx.source)
+    }) else {
+        return fire_damage(ctx, state);
+    };
+
+    // Project only the intrinsic mask for both legality and prevention.
+    // Painter and Lattice still apply at each read. Stage the batch so a
+    // crossing needs no late write to restore the copy's printed colors.
+    let printed = source.v4.effective_color_mask;
+    let def = &CARD_DEFS[usize::from(source.card_def)];
+    let mut staged = state.clone();
+    crate::step_bound_v1::try_staged_effect_v1(state, &mut staged, ctx.source, |game| {
+        game.objects.get_mut(ctx.source).v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, false);
+        fire_damage(ctx, game)
+    })?;
+    staged.objects.get_mut(ctx.source).v4.effective_color_mask = printed;
+    *state = staged;
+    Ok(())
+}
+
 /// Fire's divided damage: each target still legal on resolution is dealt
 /// its share, as one simultaneous batch; an illegal target's share is not
 /// dealt (608.2b).
-fn fire_damage(ctx: &ExecCtx, state: &mut GameState) {
+fn fire_damage(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let filter = StandardTargetV1::DividedTwoDamageAnyTargetsV1;
     let spec = TargetSpec::StandardV1(filter);
     let damage = crate::eternal_legacy_e9a_v1::targets::division(filter, &ctx.targets, 2)
@@ -1500,8 +1528,9 @@ fn fire_damage(ctx: &ExecCtx, state: &mut GameState) {
         .map(|(target, amount)| event::damage_from_exec_ctx_v1(ctx, target, amount))
         .collect::<Vec<_>>();
     if !damage.is_empty() {
-        event::propose_and_commit_batch(state, damage);
+        event::try_propose_and_commit_batch(state, damage)?;
     }
+    Ok(())
 }
 
 /// Cursed Scroll's reveal: a card at random from its controller's hand is

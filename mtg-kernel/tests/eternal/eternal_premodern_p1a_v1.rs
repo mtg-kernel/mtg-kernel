@@ -907,10 +907,12 @@ mod fire_ice {
     use super::*;
     use mtg_kernel::card_def::mana_colors_mask;
     use mtg_kernel::engine::object_color_mask;
-    use mtg_kernel::event::CommittedEvent::{Damage, Draw, Tap};
+    use mtg_kernel::event::CommittedEvent::{
+        Damage, Draw, SpellCopyCeasedV1, SpellCopyCreatedV1, Tap,
+    };
     use mtg_kernel::state::{
         CastMethodV4::{self, Normal, Omen},
-        StackItemKind, StackSourceContractV4, StackTargetContractV4,
+        StackItem, StackItemKind, StackSourceContractV4, StackTargetContractV4,
     };
     use ManaColor::{R, U, W};
     use Target::{Object, Player};
@@ -972,10 +974,14 @@ mod fire_ice {
         assert_eq!(origin.origin_zone_change_count + 1, card.zone_change_count);
         assert_eq!(origin.finalized_method, Some(method));
         assert_eq!(object_color_mask(state, spell), mana_colors_mask(colors));
-        let item = state.stack.last().unwrap();
+        // Chandra's trigger can already be above the paid spell.
+        let item = state
+            .stack
+            .iter()
+            .rfind(|item| item.kind == StackItemKind::Spell)
+            .unwrap();
         assert_eq!(item.source, spell);
         assert_eq!(item.controller, player);
-        assert_eq!(item.kind, StackItemKind::Spell);
         assert!(!item.is_copy);
         assert_eq!(item.v4.cast_method, Some(method));
         assert_eq!(
@@ -1157,43 +1163,49 @@ mod fire_ice {
         }
     }
 
+    fn announce_under_lattice(
+        state: &mut GameState,
+        fire: ObjectId,
+    ) -> (ObjectId, ObjectId, ObjectId) {
+        let caster = state.objects.get(fire).owner;
+        let painter = put(state, caster, "Painter's Servant", Zone::Hand);
+        pool(state, caster, &[], 2);
+        cast(state, painter, &[]);
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
+        ));
+        act(state, Action::ChooseEffectOption(U.pool_index() as u16));
+        settled(state);
+        assert_eq!(state.objects.get(painter).v4.chosen_color, Some(U));
+        let lattice = put(state, caster, "Mycosynth Lattice", Zone::Hand);
+        pool(state, caster, &[], 6);
+        cast(state, lattice, &[]);
+        settled(state);
+        assert_eq!(object_color_mask(state, fire), 0);
+
+        let remove = put(state, caster.opponent(), "Disenchant", Zone::Hand);
+        announce(state, fire, R);
+        assert_eq!(
+            next(state),
+            Decision::ChooseSpellMode {
+                player: caster,
+                spell: fire,
+                mode_count: 2,
+                legal_modes: vec![0, 1],
+            }
+        );
+        act(state, Action::ChooseSpellMode(0));
+        (painter, lattice, remove)
+    }
+
     #[test]
     fn fire_rechecks_painters_blue_only_if_lattice_leaves() {
         for caster in [P0, P1] {
             for remove_lattice in [false, true] {
                 let (mut state, fire, piledriver) = scene(caster);
                 let opponent = caster.opponent();
-                let painter = put(&mut state, caster, "Painter's Servant", Zone::Hand);
-                pool(&mut state, caster, &[], 2);
-                cast(&mut state, painter, &[]);
-                assert!(matches!(
-                    settle(&mut state),
-                    Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
-                ));
-                act(
-                    &mut state,
-                    Action::ChooseEffectOption(U.pool_index() as u16),
-                );
-                settled(&mut state);
-                assert_eq!(state.objects.get(painter).v4.chosen_color, Some(U));
-                let lattice = put(&mut state, caster, "Mycosynth Lattice", Zone::Hand);
-                pool(&mut state, caster, &[], 6);
-                cast(&mut state, lattice, &[]);
-                settled(&mut state);
-                assert_eq!(object_color_mask(&state, fire), 0);
-
-                let remove = put(&mut state, opponent, "Disenchant", Zone::Hand);
-                announce(&mut state, fire, R);
-                assert_eq!(
-                    next(&mut state),
-                    Decision::ChooseSpellMode {
-                        player: caster,
-                        spell: fire,
-                        mode_count: 2,
-                        legal_modes: vec![0, 1],
-                    }
-                );
-                act(&mut state, Action::ChooseSpellMode(0));
+                let (painter, lattice, remove) = announce_under_lattice(&mut state, fire);
                 let goblin = Object(piledriver);
                 // Each menu visits P0's battlefield first. Lattice makes all three artifacts.
                 let mut menu = [goblin, Object(painter), Player(P0), Player(P1)];
@@ -1228,6 +1240,284 @@ mod fire_ice {
                 assert_eq!(zone(&state, piledriver), Zone::Battlefield);
                 assert_eq!(state.players[opponent.index()].life, 19);
             }
+        }
+    }
+
+    fn chandra_scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+        let (mut state, fire, piledriver) = scene(caster);
+        let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
+        pool(&mut state, caster, &[R, R], 4);
+        cast(&mut state, chandra, &[]);
+        settled(&mut state);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(zone(&state, chandra), Zone::Battlefield);
+        (state, fire, piledriver, chandra)
+    }
+
+    fn keep_fire_targets(
+        state: &mut GameState,
+        fire: ObjectId,
+        chandra: ObjectId,
+        colors: &[ManaColor],
+        menu: &[Target],
+        picks: [Target; 2],
+    ) {
+        target_and_pay(state, fire, Normal, colors, menu, &picks);
+        assert_eq!(state.stack.len(), 2);
+        let original = state.stack[0].clone();
+        assert_eq!(original.source, fire);
+        assert_eq!(state.stack[1].kind, StackItemKind::TriggeredAbility);
+        assert_eq!(state.stack[1].source, chandra);
+        for _ in picks {
+            assert_eq!(
+                settle(state),
+                Some(Decision::ChooseEffectTargets {
+                    player: original.controller,
+                    source: chandra,
+                    selected_count: 0,
+                    min_targets: 0,
+                    max_targets: 1,
+                    legal_targets: menu.to_vec(),
+                    can_finish: true,
+                })
+            );
+            act(state, Action::FinishEffectSelection);
+        }
+        assert!(
+            matches!(next(state), Decision::CastSpellOrPass { player, .. } if player == original.controller)
+        );
+        assert_eq!(state.stack.len(), 2);
+        assert_eq!(state.stack[0], original);
+        let item = &state.stack[1];
+        let copy = item.source;
+        assert_ne!(copy, fire);
+        assert_ne!(item.v4.stack_item_id, original.v4.stack_item_id);
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert!(item.is_copy);
+        assert_eq!(item.controller, original.controller);
+        assert_eq!(item.v4.cast_method, Some(Normal));
+        assert_eq!(
+            item.v4.source_contract,
+            Some(StackSourceContractV4::capture(state, copy, Normal))
+        );
+        assert_eq!(item.targets, picks);
+        assert_eq!(item.v4.target_contracts, original.v4.target_contracts);
+        let source = state.objects.get(copy);
+        assert_eq!(source.spell_copy_origin.unwrap().parent, fire);
+        assert!(source.v4.spell_cast_origin.is_none());
+        for id in [fire, copy] {
+            assert_eq!(zone(state, id), Zone::Stack);
+            assert_eq!(object_color_mask(state, id), mana_colors_mask(colors));
+        }
+    }
+
+    fn fire_events(state: &GameState) -> Vec<event::CommittedEvent> {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    SpellCopyCreatedV1 { .. } | Damage { .. } | SpellCopyCeasedV1 { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn fire_shares(
+        spell: &StackItem,
+        piledriver: ObjectId,
+        blue: bool,
+    ) -> impl Iterator<Item = event::CommittedEvent> + '_ {
+        spell
+            .targets
+            .iter()
+            .copied()
+            .filter(move |&target| !blue || target != Object(piledriver))
+            .map(move |target| Damage {
+                source: spell.source,
+                target,
+                amount: 1,
+            })
+    }
+
+    fn resolve_copy(state: &mut GameState, piledriver: ObjectId, blue: bool) {
+        let item = state.stack.last().unwrap().clone();
+        assert!(item.is_copy);
+        let copy = item.source;
+        let stack_item_id = item.v4.stack_item_id;
+        let caster = item.controller;
+        let printed = mana_colors_mask(&[U, R]);
+        let mask = if blue {
+            printed
+        } else {
+            mana_colors_mask(&[R])
+        };
+        for spell in &state.stack {
+            assert_eq!(object_color_mask(state, spell.source), mask);
+            assert_eq!(
+                engine::damage_is_prevented_by_protection(state, spell.source, Object(piledriver)),
+                blue
+            );
+        }
+        let mut expected = vec![SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            origin: state.objects.get(copy).spell_copy_origin.unwrap(),
+        }];
+        assert_eq!(fire_events(state), expected);
+        let remaining = state.stack.len() - 1;
+        pass_until(state, |game| game.stack.len() == remaining);
+        expected.extend(fire_shares(&item, piledriver, blue));
+        expected.push(SpellCopyCeasedV1 {
+            copy,
+            stack_item_id,
+        });
+        assert_eq!(fire_events(state), expected);
+        assert_eq!(zone(state, piledriver), Zone::Battlefield);
+        assert_eq!(
+            state.objects.get(piledriver).damage,
+            if blue { 0 } else { 1 }
+        );
+        assert_eq!(state.players[caster.opponent().index()].life, 19);
+        assert_eq!(state.players[caster.index()].life, 20);
+
+        // A ceased copy still says Stack but has no row or physical destination.
+        assert!(state.stack.iter().all(|row| row.source != copy));
+        assert_eq!(zone(state, copy), Zone::Stack);
+        assert_eq!(state.objects.get(copy).v4.effective_color_mask, printed);
+        assert_eq!(object_color_mask(state, copy), printed);
+        assert!(!state.exile.contains(&copy));
+        for player in &state.players {
+            assert!(!player.graveyard.contains(&copy));
+            assert!(!player.battlefield.contains(&copy));
+            assert!(!player.hand.contains(&copy));
+            assert!(!player.library.contains(&copy));
+        }
+    }
+
+    fn resolve_both(state: &mut GameState, piledriver: ObjectId, blue: bool) {
+        assert_eq!(state.stack.len(), 2);
+        let original = state.stack[0].clone();
+        let caster = original.controller;
+        let opponent = caster.opponent();
+        let fire = original.source;
+        let color = object_color_mask(state, fire);
+        resolve_copy(state, piledriver, blue);
+        assert_eq!(state.stack[0], original);
+        assert_eq!(object_color_mask(state, fire), color);
+        let mut expected = fire_events(state);
+        expected.extend(fire_shares(&original, piledriver, blue));
+        settled(state);
+        assert_eq!(fire_events(state), expected);
+        assert_eq!(state.players[opponent.index()].life, 18);
+        assert_eq!(state.players[caster.index()].life, 20);
+        if blue {
+            assert_eq!(zone(state, piledriver), Zone::Battlefield);
+            assert_eq!(state.objects.get(piledriver).damage, 0);
+        } else {
+            assert_eq!(zone(state, piledriver), Zone::Graveyard);
+            assert_eq!(state.players[opponent.index()].graveyard, [piledriver]);
+        }
+        assert_eq!(zone(state, fire), Zone::Graveyard);
+        assert!(state.players[caster.index()].graveyard.contains(&fire));
+        assert!(state.objects.get(fire).v4.spell_cast_origin.is_none());
+        assert_eq!(object_color_mask(state, fire), mana_colors_mask(&[U, R]));
+    }
+
+    fn copy_red_fire(
+        state: &mut GameState,
+        fire: ObjectId,
+        piledriver: ObjectId,
+        chandra: ObjectId,
+        player_first: bool,
+    ) {
+        let caster = state.objects.get(fire).owner;
+        let mut menu = [Object(chandra), Object(piledriver), Player(P0), Player(P1)];
+        if caster == P1 {
+            menu.swap(0, 1);
+        }
+        let mut picks = [Object(piledriver), Player(caster.opponent())];
+        if player_first {
+            picks.reverse();
+        }
+        announce(state, fire, R);
+        keep_fire_targets(state, fire, chandra, &[R], &menu, picks);
+    }
+
+    #[test]
+    fn chandras_fire_copy_marks_piledriver_before_the_original_kills_it() {
+        for caster in [P0, P1] {
+            for player_first in [false, true] {
+                let (mut state, fire, piledriver, chandra) = chandra_scene(caster);
+                copy_red_fire(&mut state, fire, piledriver, chandra, player_first);
+                replay_paid(&mut state, |game| resolve_both(game, piledriver, false));
+            }
+        }
+    }
+
+    #[test]
+    fn chandras_fire_copy_stays_red_after_negate_counters_the_original() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver, chandra) = chandra_scene(caster);
+            let opponent = caster.opponent();
+            let negate = put(&mut state, opponent, "Negate", Zone::Hand);
+            copy_red_fire(&mut state, fire, piledriver, chandra, true);
+            let copy = state.stack[1].clone();
+            replay_paid(&mut state, |game| {
+                pass_to(game, opponent);
+                announce(game, negate, U);
+                let menu = [Object(fire), Object(copy.source)];
+                target_and_pay(game, negate, Normal, &[U], &menu, &[Object(fire)]);
+                assert_eq!(game.stack.len(), 3);
+                replay_paid(game, |branch| {
+                    pass_until(branch, |s| zone(s, negate) == Zone::Graveyard);
+                    assert_eq!(branch.stack.len(), 1);
+                    assert_eq!(branch.stack[0], copy);
+                    assert_eq!(zone(branch, fire), Zone::Graveyard);
+                    assert_eq!(object_color_mask(branch, fire), mana_colors_mask(&[U, R]));
+                    resolve_copy(branch, piledriver, false);
+                    assert!(branch.stack.is_empty());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn chandras_fire_copy_and_original_lose_only_piledrivers_share_when_painter_adds_blue() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver, chandra) = chandra_scene(caster);
+            let opponent = caster.opponent();
+            let (painter, lattice, remove) = announce_under_lattice(&mut state, fire);
+            let mut artifacts = [
+                Object(chandra),
+                Object(painter),
+                Object(lattice),
+                Object(piledriver),
+            ];
+            if caster == P1 {
+                artifacts.rotate_right(1);
+            }
+            let mut menu = artifacts.to_vec();
+            menu.retain(|&target| target != Object(lattice));
+            menu.extend([Player(P0), Player(P1)]);
+            let picks = [Object(piledriver), Player(opponent)];
+            keep_fire_targets(&mut state, fire, chandra, &[], &menu, picks);
+            replay_paid(&mut state, |game| {
+                pass_to(game, opponent);
+                announce(game, remove, W);
+                target_and_pay(game, remove, Normal, &[], &artifacts, &[Object(lattice)]);
+                assert_eq!(game.stack.len(), 3);
+                replay_paid(game, |branch| {
+                    pass_until(branch, |s| zone(s, remove) == Zone::Graveyard);
+                    assert_eq!(branch.stack.len(), 2);
+                    assert_eq!(zone(branch, lattice), Zone::Graveyard);
+                    assert_eq!(zone(branch, painter), Zone::Battlefield);
+                    resolve_both(branch, piledriver, true);
+                });
+            });
         }
     }
 }
