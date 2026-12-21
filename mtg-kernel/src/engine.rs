@@ -2603,14 +2603,13 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
 
 pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
     // Auras, animations and the chosen spell form can change color without a text change.
-    // Only physical casts have a cast origin. Eternal already handles copies and Lattice.
+    // A spell copy carries its chosen form on its own live stack item.
     if cfg!(feature = "eternal-fixtures")
         || state.text_color_changes_v1.is_some()
         || (cfg!(feature = "limited-fdn-fixtures")
             && state.objects.get(id).zone == Zone::Battlefield)
         || (cfg!(feature = "standard-magezero-fixtures")
-            && state.objects.get(id).zone == Zone::Stack
-            && state.objects.get(id).v4.spell_cast_origin.is_some())
+            && state.objects.get(id).zone == Zone::Stack)
     {
         return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }
@@ -35288,7 +35287,7 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     if let Some(object) = state.objects.try_get(id).filter(|o| o.zone == Zone::Stack) {
         let is_omen = match object.v4.spell_cast_origin {
             Some(origin) => origin.finalized_method == Some(CastMethodV4::Omen),
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             None if object.spell_copy_origin.is_some() => {
                 // A ceased copy keeps Zone::Stack. Only its own live spell carries the form.
                 let source = StackSourceContractV4::capture(state, id, CastMethodV4::Omen);
