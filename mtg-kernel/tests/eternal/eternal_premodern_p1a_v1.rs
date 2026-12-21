@@ -903,6 +903,335 @@ fn a_split_card_half_on_the_stack_has_its_own_color_and_mana_value() {
     assert_eq!(engine::object_color_mask(&state, ice), blue);
 }
 
+mod fire_ice {
+    use super::*;
+    use mtg_kernel::card_def::mana_colors_mask;
+    use mtg_kernel::engine::object_color_mask;
+    use mtg_kernel::event::CommittedEvent::{Damage, Draw, Tap};
+    use mtg_kernel::state::{
+        CastMethodV4::{self, Normal, Omen},
+        StackItemKind, StackSourceContractV4, StackTargetContractV4,
+    };
+    use ManaColor::{R, U, W};
+    use Target::{Object, Player};
+
+    fn scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let mut state = islands();
+        state.active_player = caster;
+        state.priority_player = caster;
+        let piledriver = put(
+            &mut state,
+            caster.opponent(),
+            "Goblin Piledriver",
+            Zone::Battlefield,
+        );
+        let spell = put(&mut state, caster, "Fire // Ice", Zone::Hand);
+        assert_eq!(power_toughness(&state, piledriver), (1, 2));
+        assert_eq!(object_color_mask(&state, spell), mana_colors_mask(&[U, R]));
+        (state, spell, piledriver)
+    }
+
+    fn announce(state: &mut GameState, spell: ObjectId, pip: ManaColor) {
+        let player = state.objects.get(spell).owner;
+        assert_eq!(state.priority_player, player);
+        pool(state, player, &[pip], 1);
+        assert_eq!(priority(state).0, [spell]);
+        act(state, Action::CastSpell(spell));
+    }
+
+    fn target_and_pay(
+        state: &mut GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        colors: &[ManaColor],
+        menu: &[Target],
+        picks: &[Target],
+    ) {
+        let player = state.objects.get(spell).owner;
+        for (index, &pick) in picks.iter().enumerate() {
+            assert_eq!(
+                next(state),
+                Decision::ChooseTargets {
+                    player,
+                    spell,
+                    remaining: (picks.len() - index) as u8,
+                    legal_targets: menu.to_vec(),
+                    can_finish: false,
+                }
+            );
+            assert_eq!(object_color_mask(state, spell), mana_colors_mask(colors));
+            act(state, Action::ChooseTarget(pick));
+        }
+        assert!(matches!(next(state), Decision::CastSpellOrPass { player: p, .. } if p == player));
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        let card = state.objects.get(spell);
+        let origin = card.v4.spell_cast_origin.unwrap();
+        assert_eq!(card.zone, Zone::Stack);
+        assert!(card.spell_copy_origin.is_none());
+        assert_eq!(origin.origin_zone, Zone::Hand);
+        assert_eq!(origin.origin_zone_change_count + 1, card.zone_change_count);
+        assert_eq!(origin.finalized_method, Some(method));
+        assert_eq!(object_color_mask(state, spell), mana_colors_mask(colors));
+        let item = state.stack.last().unwrap();
+        assert_eq!(item.source, spell);
+        assert_eq!(item.controller, player);
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert!(!item.is_copy);
+        assert_eq!(item.v4.cast_method, Some(method));
+        assert_eq!(
+            item.v4.source_contract,
+            Some(StackSourceContractV4::capture(state, spell, method))
+        );
+        assert_eq!(item.targets, picks);
+        let contracts: Vec<_> = picks
+            .iter()
+            .map(|&pick| StackTargetContractV4::try_capture(state, pick).unwrap())
+            .collect();
+        assert_eq!(item.v4.target_contracts, contracts);
+    }
+
+    fn cast_fire(state: &mut GameState, fire: ObjectId, creatures: &[Target], picks: [Target; 2]) {
+        announce(state, fire, R);
+        let mut menu = creatures.to_vec();
+        menu.extend([Player(P0), Player(P1)]);
+        target_and_pay(state, fire, Normal, &[R], &menu, &picks);
+    }
+
+    // Resume the paid spell from the same priority decision in both games.
+    fn replay_paid(state: &mut GameState, play: impl Fn(&mut GameState)) {
+        let decision = next(state);
+        assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+        assert_eq!(next(&mut restored), decision);
+        assert_eq!(restored.stack, state.stack);
+        for item in &state.stack {
+            let source = item.source;
+            assert_eq!(restored.objects.get(source), state.objects.get(source));
+            assert_eq!(
+                object_color_mask(&restored, source),
+                object_color_mask(state, source)
+            );
+        }
+        play(state);
+        play(&mut restored);
+        assert_eq!(*state, restored);
+    }
+
+    fn check_result(
+        state: &GameState,
+        spell: ObjectId,
+        colors: &[ManaColor],
+        damage: &[(Target, i32)],
+    ) {
+        assert!(state.stack.is_empty());
+        assert_eq!(zone(state, spell), Zone::Graveyard);
+        let card = state.objects.get(spell);
+        assert!(card.v4.spell_cast_origin.is_none());
+        assert_eq!(object_color_mask(state, spell), mana_colors_mask(colors));
+        let dealt: Vec<_> = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                Damage {
+                    source,
+                    target,
+                    amount,
+                } => {
+                    assert_eq!(*source, spell);
+                    Some((*target, *amount))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dealt, damage);
+        assert_eq!(state.players[card.owner.index()].life, 20);
+    }
+
+    #[test]
+    fn fire_deals_both_points_to_piledriver_as_one_event() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = scene(caster);
+            let goblin = Object(piledriver);
+            cast_fire(&mut state, fire, &[goblin], [goblin, goblin]);
+            replay_paid(&mut state, settled);
+            check_result(&state, fire, &[U, R], &[(goblin, 2)]);
+            assert_eq!(zone(&state, piledriver), Zone::Graveyard);
+            assert_eq!(state.players[caster.opponent().index()].life, 20);
+        }
+    }
+
+    #[test]
+    fn fire_deals_one_to_piledriver_and_one_to_the_player_in_either_order() {
+        for caster in [P0, P1] {
+            for player_first in [false, true] {
+                let (mut state, fire, piledriver) = scene(caster);
+                let mut picks = [Object(piledriver), Player(caster.opponent())];
+                if player_first {
+                    picks.reverse();
+                }
+                cast_fire(&mut state, fire, &[Object(piledriver)], picks);
+                replay_paid(&mut state, settled);
+                check_result(&state, fire, &[U, R], &picks.map(|pick| (pick, 1)));
+                assert_eq!(zone(&state, piledriver), Zone::Battlefield);
+                assert_eq!(state.objects.get(piledriver).damage, 1);
+                assert_eq!(state.players[caster.opponent().index()].life, 19);
+            }
+        }
+    }
+
+    #[test]
+    fn ice_excludes_piledriver_taps_the_island_and_draws() {
+        for caster in [P0, P1] {
+            let (mut state, ice, piledriver) = scene(caster);
+            let island = put(&mut state, caster.opponent(), "Island", Zone::Battlefield);
+            let top = state.players[caster.index()].library[0];
+            announce(&mut state, ice, U);
+            let only = [Object(island)];
+            target_and_pay(&mut state, ice, Omen, &[U], &only, &only);
+            replay_paid(&mut state, settled);
+            check_result(&state, ice, &[U, R], &[]);
+            assert_eq!(zone(&state, piledriver), Zone::Battlefield);
+            assert!(!state.objects.get(piledriver).tapped);
+            assert!(state.objects.get(island).tapped);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            let mut events = state.engine.event_history.iter();
+            assert!(events.any(|e| *e == Tap { object: island }));
+            let draw = Draw {
+                player: caster,
+                object: Some(top),
+            };
+            assert!(events.any(|e| *e == draw));
+            assert_eq!(state.players[caster.opponent().index()].life, 20);
+        }
+    }
+
+    // Checkpoint both the paid Fire and the paid response above it.
+    fn respond(
+        state: &mut GameState,
+        response: ObjectId,
+        pip: ManaColor,
+        colors: &[ManaColor],
+        menu: &[Target],
+        target: ObjectId,
+        check: impl Fn(&GameState),
+    ) {
+        let fire = state.stack.last().unwrap().source;
+        let opponent = state.objects.get(response).owner;
+        replay_paid(state, |game| {
+            pass_to(game, opponent);
+            announce(game, response, pip);
+            target_and_pay(game, response, Normal, colors, menu, &[Object(target)]);
+            assert_eq!(game.stack.len(), 2);
+            replay_paid(game, |branch| {
+                pass_until(branch, |s| zone(s, response) == Zone::Graveyard);
+                assert_eq!(branch.stack.len(), 1);
+                assert_eq!(branch.stack[0].source, fire);
+                assert_eq!(zone(branch, fire), Zone::Stack);
+                check(branch);
+                settled(branch);
+            });
+        });
+    }
+
+    #[test]
+    fn fire_does_not_redistribute_a_removed_targets_point() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = scene(caster);
+            let opponent = caster.opponent();
+            let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+            let bounce = put(&mut state, opponent, "Echoing Truth", Zone::Hand);
+            let goblin = Object(piledriver);
+            let elf = Object(elves);
+            cast_fire(&mut state, fire, &[goblin, elf], [elf, goblin]);
+            respond(&mut state, bounce, U, &[U], &[elf], elves, |game| {
+                assert_eq!(zone(game, elves), Zone::Hand);
+                assert_eq!(object_color_mask(game, fire), mana_colors_mask(&[R]));
+            });
+            check_result(&state, fire, &[U, R], &[(goblin, 1)]);
+            assert_eq!(state.players[opponent.index()].hand, [elves]);
+            assert_eq!(state.players[opponent.index()].life, 20);
+            assert_eq!(zone(&state, piledriver), Zone::Battlefield);
+            assert_eq!(state.objects.get(piledriver).damage, 1);
+        }
+    }
+
+    #[test]
+    fn fire_rechecks_painters_blue_only_if_lattice_leaves() {
+        for caster in [P0, P1] {
+            for remove_lattice in [false, true] {
+                let (mut state, fire, piledriver) = scene(caster);
+                let opponent = caster.opponent();
+                let painter = put(&mut state, caster, "Painter's Servant", Zone::Hand);
+                pool(&mut state, caster, &[], 2);
+                cast(&mut state, painter, &[]);
+                assert!(matches!(
+                    settle(&mut state),
+                    Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
+                ));
+                act(
+                    &mut state,
+                    Action::ChooseEffectOption(U.pool_index() as u16),
+                );
+                settled(&mut state);
+                assert_eq!(state.objects.get(painter).v4.chosen_color, Some(U));
+                let lattice = put(&mut state, caster, "Mycosynth Lattice", Zone::Hand);
+                pool(&mut state, caster, &[], 6);
+                cast(&mut state, lattice, &[]);
+                settled(&mut state);
+                assert_eq!(object_color_mask(&state, fire), 0);
+
+                let remove = put(&mut state, opponent, "Disenchant", Zone::Hand);
+                announce(&mut state, fire, R);
+                assert_eq!(
+                    next(&mut state),
+                    Decision::ChooseSpellMode {
+                        player: caster,
+                        spell: fire,
+                        mode_count: 2,
+                        legal_modes: vec![0, 1],
+                    }
+                );
+                act(&mut state, Action::ChooseSpellMode(0));
+                let goblin = Object(piledriver);
+                // Each menu visits P0's battlefield first. Lattice makes all three artifacts.
+                let mut menu = [goblin, Object(painter), Player(P0), Player(P1)];
+                let mut artifacts = [goblin, Object(painter), Object(lattice)];
+                if caster == P0 {
+                    menu.swap(0, 1);
+                    artifacts.rotate_left(1);
+                }
+                let picks = [goblin, Player(opponent)];
+                target_and_pay(&mut state, fire, Normal, &[], &menu, &picks);
+                let target = if remove_lattice { lattice } else { painter };
+                respond(&mut state, remove, W, &[], &artifacts, target, |game| {
+                    assert_eq!(zone(game, target), Zone::Graveyard);
+                    let mask = if remove_lattice {
+                        mana_colors_mask(&[R, U])
+                    } else {
+                        0
+                    };
+                    assert_eq!(object_color_mask(game, fire), mask);
+                    assert_eq!(
+                        engine::damage_is_prevented_by_protection(game, fire, goblin),
+                        remove_lattice
+                    );
+                });
+                if remove_lattice {
+                    check_result(&state, fire, &[U, R], &[(Player(opponent), 1)]);
+                    assert_eq!(state.objects.get(piledriver).damage, 0);
+                } else {
+                    check_result(&state, fire, &[], &picks.map(|pick| (pick, 1)));
+                    assert_eq!(state.objects.get(piledriver).damage, 1);
+                }
+                assert_eq!(zone(&state, piledriver), Zone::Battlefield);
+                assert_eq!(state.players[opponent.index()].life, 19);
+            }
+        }
+    }
+}
+
 #[test]
 fn flash_of_insight_looks_at_x_and_flashes_back_exiling_blue_cards() {
     let mut state = game(&["Island", "Opt", "Brainstorm", "Island", "Island"]);
