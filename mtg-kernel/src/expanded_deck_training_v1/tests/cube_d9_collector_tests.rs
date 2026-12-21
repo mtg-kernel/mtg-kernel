@@ -333,6 +333,7 @@ fn d9_natural_validation_replays_both_action_streams_and_rejects_changed_choices
             let last = choices.last().unwrap().0;
             let (send, receive) = std::sync::mpsc::channel();
             cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+            LAST_REPLAYED_SEEDS_V1.set(None);
             assert_eq!(
                 collector.play_attempt(&request),
                 FastSessionOutcome::Finished {
@@ -350,6 +351,7 @@ fn d9_natural_validation_replays_both_action_streams_and_rejects_changed_choices
                 }
             );
             assert_eq!(request.decision_counter.load(Ordering::Relaxed), decisions);
+            assert_eq!(LAST_REPLAYED_SEEDS_V1.take(), Some(seeds));
             let mut game = receive.try_recv().expect("stock D9 trajectory");
             assert_eq!(game.episode, episode);
             assert_eq!(game.terminal, terminal);

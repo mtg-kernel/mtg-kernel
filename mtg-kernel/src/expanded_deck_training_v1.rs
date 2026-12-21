@@ -5345,6 +5345,13 @@ fn validate_episode_records_with_search_v1(
     )
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A successful collector outcome alone cannot show that live replay ran.
+    static LAST_REPLAYED_SEEDS_V1: std::cell::Cell<Option<[u64; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_episode_records_with_seeds_v1(
     configs: [DeckConfigurationV1; 2],
@@ -5550,7 +5557,10 @@ fn validate_episode_records_with_seeds_v1(
     ensure(
         physical == terminal.physical_decision_count,
         "terminal physical count differs",
-    )
+    )?;
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    LAST_REPLAYED_SEEDS_V1.set(Some(seeds));
+    Ok(())
 }
 
 /// `(terminal_return, episode_ordinal, rows)`. `episode_ordinal` is this

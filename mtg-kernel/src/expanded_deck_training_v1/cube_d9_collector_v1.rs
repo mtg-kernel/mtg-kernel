@@ -495,19 +495,17 @@ fn outcome_v1(
     match played {
         Ok(trajectory) => {
             let terminal = &trajectory.terminal;
-            let outcome = finished(
-                GameEnd::Natural {
-                    winner_seat: terminal.winner.map(|winner| seat_of(seat(winner))),
-                    reason: terminal.terminal_reason.clone(),
-                },
-                Some(terminal.physical_decision_count),
-                Some(terminal.policy_step_count),
-            );
+            let end = GameEnd::Natural {
+                winner_seat: terminal.winner.map(|winner| seat_of(seat(winner))),
+                reason: terminal.terminal_reason.clone(),
+            };
+            let physical = terminal.physical_decision_count;
+            let steps = terminal.policy_step_count;
             #[cfg(test)]
             if let Some(sender) = NEXT_TRAJECTORY_FOR_TEST_V1.take() {
                 sender.send(trajectory).expect("D9 test receiver dropped");
             }
-            outcome
+            finished(end, Some(physical), Some(steps))
         }
         Err(CollectEpisodeErrorV1::NonNatural(terminal)) => finished(
             GameEnd::Terminal {
