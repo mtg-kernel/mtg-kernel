@@ -1,7 +1,9 @@
 //! Spell and battlefield colors at announcement, trigger placement and resolution.
 
 use super::*;
+use mtg_kernel::card_def::mana_color_mask;
 use mtg_kernel::standard_cards_v1::StandardTargetV1;
+use mtg_kernel::state::AbilitySourceContractV4;
 use ManaColor::{G, R, U, W};
 
 const LATTICE: &str = "Mycosynth Lattice";
@@ -323,6 +325,14 @@ fn transform_ajani(state: &mut GameState, player: PlayerId) -> ObjectId {
     pool(state, player, &[W], 1);
     cast(state, ajani, &[]);
     settled(state);
+    bolt_cat_and_transform(state, player, ajani);
+    settled(state);
+    assert_eq!(state.objects.get(ajani).v4.face_index, 1);
+    assert!(named(state, player, "Cat Warrior Token").is_empty());
+    ajani
+}
+
+fn bolt_cat_and_transform(state: &mut GameState, player: PlayerId, ajani: ObjectId) {
     let first_cat = named(state, player, "Cat Warrior Token")[0];
     bolt(state, Target::Object(first_cat));
     assert_eq!(
@@ -334,10 +344,6 @@ fn transform_ajani(state: &mut GameState, player: PlayerId) -> ObjectId {
         })
     );
     act(state, Action::ChooseEffectOption(0));
-    settled(state);
-    assert_eq!(state.objects.get(ajani).v4.face_index, 1);
-    assert!(named(state, player, "Cat Warrior Token").is_empty());
-    ajani
 }
 
 #[test]
@@ -427,6 +433,303 @@ fn ajani_zero_checks_another_red_permanent_at_creation_and_after_targeting() {
                 assert_eq!(s.players[player.index()].life, 20);
                 assert_eq!(zone(s, cats[0]), Zone::Battlefield);
                 assert!(s.stack.is_empty());
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reload {
+    Live,
+    BeforeZero,
+    Targeting,
+    Targeted,
+    AfterFlicker,
+    AfterStifle,
+}
+
+// Each replay crosses exactly one JSON boundary.
+fn check_reloads(state: &GameState, cuts: &[Reload], play: impl Fn(&mut GameState, Reload)) {
+    let mut live = state.clone();
+    play(&mut live, Reload::Live);
+    for &cut in cuts {
+        let mut copy = state.clone();
+        play(&mut copy, cut);
+        assert_eq!(copy.state_hash(), live.state_hash(), "{cut:?}");
+    }
+}
+
+fn activate_zero(state: &mut GameState, ajani: ObjectId) -> AbilitySourceContractV4 {
+    let original = AbilitySourceContractV4::capture(state, ajani);
+    activate(state, ajani, 1, &[]);
+    priority_checkpoint(state, false);
+    assert_eq!(state.stack.len(), 1);
+    let zero = &state.stack[0];
+    assert_eq!(zero.kind, StackItemKind::ActivatedAbility);
+    assert_eq!(zero.v4.activated_ability_index, Some(1));
+    assert_eq!(zero.v4.ability_source_contract, Some(original));
+    original
+}
+
+fn target_ajani_damage(
+    state: &mut GameState,
+    original: AbilitySourceContractV4,
+    reload: Reload,
+) -> ObjectId {
+    let player = original.controller;
+    let ajani = original.source;
+    let prompt = settle(state);
+    let cats = named(state, player, "Cat Warrior Token");
+    assert_eq!(cats.len(), 1);
+    let cat = cats[0];
+    assert!(state.objects.get(cat).v4.is_token);
+    let mut targets = vec![Target::Player(P0), Target::Player(P1)];
+    for seat in [P0, P1] {
+        if seat == player {
+            targets.extend([Target::Object(ajani), Target::Object(cat)]);
+        } else {
+            targets.extend(named(state, seat, PAINTER).into_iter().map(Target::Object));
+        }
+    }
+    assert_eq!(prompt, Some(target_prompt(player, ajani, targets)));
+    assert_eq!(Some(checkpoint(state, reload == Reload::Targeting)), prompt);
+    assert_eq!(state.engine.pending_triggers.len(), 1);
+    assert_eq!(
+        state.engine.pending_triggers[0].source_contract,
+        Some(original)
+    );
+    let target = Target::Player(player.opponent());
+    act(state, Action::ChooseTarget(target));
+    priority_checkpoint(state, reload == Reload::Targeted);
+    assert_eq!(state.stack.len(), 1);
+    let damage = &state.stack[0];
+    assert_eq!(damage.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(damage.source, ajani);
+    assert_eq!(damage.targets, [target]);
+    assert_eq!(damage.v4.ability_source_contract, Some(original));
+    cat
+}
+
+// Leave the original activation or damage trigger on the stack.
+fn resolve_response(state: &mut GameState, reload: bool) {
+    act(state, Action::Pass);
+    act(state, Action::Pass);
+    priority_checkpoint(state, reload);
+}
+
+fn flicker_ajani(
+    state: &mut GameState,
+    original: AbilitySourceContractV4,
+    other: ObjectId,
+    reload: Reload,
+) -> Target {
+    let ajani = original.source;
+    let pending = state.stack[0].clone();
+    let flicker = put(state, original.controller, "Ghostly Flicker", Zone::Hand);
+    let targets = [Target::Object(ajani), Target::Object(other)];
+    cast(state, flicker, &targets);
+    priority_checkpoint(state, false);
+    assert_eq!(state.stack.last().unwrap().targets, targets);
+    resolve_response(state, reload == Reload::AfterFlicker);
+    assert_eq!(zone(state, flicker), Zone::Graveyard);
+    assert_eq!(state.objects.get(ajani).v4.face_index, 0);
+    assert_eq!(power_toughness(state, ajani), (1, 2));
+    let returned = AbilitySourceContractV4 {
+        zone_change_count: original.zone_change_count + 2,
+        ..original
+    };
+    assert_eq!(AbilitySourceContractV4::capture(state, ajani), returned);
+    assert_eq!(state.stack.len(), 2);
+    assert_eq!(state.stack[0], pending);
+    let entry = &state.stack[1];
+    assert_eq!(entry.source, ajani);
+    assert!(entry.targets.is_empty());
+    assert_eq!(entry.v4.ability_source_contract, Some(returned));
+    let entry_id = top_trigger(state).unwrap();
+    assert_ne!(entry_id, Target::StackItem(pending.v4.stack_item_id));
+    entry_id
+}
+
+fn disenchant(state: &mut GameState, target: ObjectId) {
+    let player = state.active_player;
+    let spell = put(state, player, "Disenchant", Zone::Hand);
+    pool(state, player, &[W], 1);
+    cast(state, spell, &[Target::Object(target)]);
+    resolve_response(state, false);
+    assert_eq!(zone(state, target), Zone::Graveyard);
+    assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+}
+
+fn check_ajani_damage(state: &mut GameState, original: AbilitySourceContractV4, amount: i32) {
+    let player = original.controller;
+    let opponent = player.opponent();
+    let start = state.engine.event_history.len();
+    settled(state);
+    let damage: Vec<_> = state.engine.event_history[start..]
+        .iter()
+        .filter_map(|event| match event {
+            CommittedEvent::Damage {
+                source,
+                target,
+                amount,
+            } => Some((*source, *target, *amount)),
+            _ => None,
+        })
+        .collect();
+    let expected = (amount > 0).then_some((original.source, Target::Player(opponent), amount));
+    assert_eq!(damage, expected.as_slice());
+    assert_eq!(state.players[player.index()].life, 20);
+    assert_eq!(state.players[opponent.index()].life, 20 - amount);
+    assert!(state.stack.is_empty());
+}
+
+#[test]
+fn ajani_damage_counts_a_returned_pariah_after_stifling_only_the_new_trigger() {
+    use Reload::*;
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(opponent, &[LATTICE, PAINTER]);
+        pass_until(&mut state, |s| {
+            s.active_player == player && s.step == Step::Main1
+        });
+        let painter = named(&state, opponent, PAINTER)[0];
+        let lattice = named(&state, opponent, LATTICE)[0];
+        let ajani = transform_ajani(&mut state, player);
+
+        // The original Avenger alone cannot satisfy the intervening condition.
+        check_reloads(&state, &[Targeting, Targeted], |s, reload| {
+            let original = activate_zero(s, ajani);
+            let cat = target_ajani_damage(s, original, reload);
+            disenchant(s, painter);
+            disenchant(s, lattice);
+            assert_eq!(AbilitySourceContractV4::capture(s, ajani), original);
+            assert_eq!(
+                engine::object_color_mask(s, ajani),
+                mana_color_mask(R) | mana_color_mask(W)
+            );
+            assert_eq!(engine::object_color_mask(s, cat), mana_color_mask(W));
+            check_ajani_damage(s, original, 0);
+        });
+
+        // The damage trigger does not require Ajani to remain on the battlefield.
+        check_reloads(&state, &[Targeting, Targeted], |s, reload| {
+            let original = activate_zero(s, ajani);
+            let cat = target_ajani_damage(s, original, reload);
+            disenchant(s, ajani);
+            assert_eq!(s.players[player.index()].battlefield, [cat]);
+            assert_eq!(engine::object_color_mask(s, cat), mana_color_mask(R));
+            check_ajani_damage(s, original, 1);
+        });
+
+        for name in ["Black Lotus", "Lotus Petal"] {
+            let artifact = put(&mut state, player, name, Zone::Hand);
+            cast(&mut state, artifact, &[]);
+            settled(&mut state);
+            act(&mut state, Action::ActivateManaAbilityChoice(artifact, U));
+            assert_eq!(zone(&state, artifact), Zone::Graveyard);
+        }
+        assert_eq!(state.players[player.index()].battlefield, [ajani]);
+        assert_eq!(state.players[player.index()].mana_pool[U.pool_index()], 4);
+        let original = activate_zero(&mut state, ajani);
+        for (stifle, remove_painter, amount) in
+            [(true, false, 1), (false, false, 2), (true, true, 0)]
+        {
+            let mut cuts = vec![Targeting, Targeted, AfterFlicker];
+            if stifle {
+                cuts.push(AfterStifle);
+            }
+            check_reloads(&state, &cuts, |s, reload| {
+                let cat = target_ajani_damage(s, original, reload);
+                assert_eq!(engine::object_color_mask(s, cat), mana_color_mask(R));
+                let damage = s.stack[0].clone();
+                let damage_id = top_trigger(s).unwrap();
+                let entry_id = flicker_ajani(s, original, cat, reload);
+                assert_eq!(s.players[player.index()].mana_pool[U.pool_index()], 1);
+                assert_eq!(s.players[player.index()].battlefield, [ajani]);
+                // A ceased token retains its last zone marker outside the live exile list.
+                assert_eq!(zone(s, cat), Zone::Exile);
+                assert!(!s.exile.contains(&cat));
+                assert_eq!(engine::object_color_mask(s, ajani), mana_color_mask(R));
+
+                if stifle {
+                    let spell = put(s, player, "Stifle", Zone::Hand);
+                    cast(s, spell, &[]);
+                    assert_eq!(
+                        next(s),
+                        target_prompt(player, spell, vec![damage_id, entry_id])
+                    );
+                    act(s, Action::ChooseTarget(entry_id));
+                    priority_checkpoint(s, false);
+                    assert_eq!(s.stack.last().unwrap().targets, [entry_id]);
+                    assert_eq!(s.players[player.index()].mana_pool, [0; 6]);
+                    resolve_response(s, reload == AfterStifle);
+                    assert_eq!(zone(s, spell), Zone::Graveyard);
+                    assert_eq!(s.players[player.index()].battlefield, [ajani]);
+                } else {
+                    resolve_response(s, false);
+                    let cats = named(s, player, "Cat Warrior Token");
+                    assert_eq!(cats.len(), 1);
+                    assert_ne!(cats[0], cat);
+                    assert_eq!(s.players[player.index()].battlefield, [ajani, cats[0]]);
+                }
+                if remove_painter {
+                    disenchant(s, painter);
+                    assert_eq!(zone(s, lattice), Zone::Battlefield);
+                    assert_eq!(engine::object_color_mask(s, ajani), 0);
+                }
+                assert_eq!(s.stack, [damage]);
+                check_ajani_damage(s, original, amount);
+            });
+        }
+    }
+}
+
+#[test]
+fn ajani_zero_counts_a_returned_avenger_before_creating_the_damage_trigger() {
+    use Reload::*;
+    for player in [P0, P1] {
+        let mut state = with_sources(player, &[LATTICE]);
+        let lattice = named(&state, player, LATTICE)[0];
+        let ajani = transform_ajani(&mut state, player);
+        let original = activate_zero(&mut state, ajani);
+        let zero = state.stack[0].clone();
+
+        // The same physical card and face, with or without two trips through exile.
+        for (returned, changes, damage) in [(false, 0, 0), (true, 4, 1)] {
+            let cuts = if returned {
+                &[AfterFlicker, BeforeZero, Targeting, Targeted][..]
+            } else {
+                &[BeforeZero]
+            };
+            check_reloads(&state, cuts, |s, reload| {
+                if returned {
+                    pool(s, player, &[U], 2);
+                    flicker_ajani(s, original, lattice, reload);
+                    assert_eq!(zone(s, lattice), Zone::Battlefield);
+                    assert_eq!(s.players[player.index()].mana_pool, [0; 6]);
+                    resolve_response(s, false);
+                    bolt_cat_and_transform(s, player, ajani);
+                    priority_checkpoint(s, false);
+                }
+                disenchant(s, lattice);
+                priority_checkpoint(s, reload == BeforeZero);
+                assert_eq!(s.stack.len(), 1);
+                assert_eq!(s.stack[0], zero);
+                assert_eq!(s.players[player.index()].battlefield, [ajani]);
+                let live = s.objects.get(ajani);
+                assert_eq!(live.v4.face_index, 1);
+                assert_eq!(live.zone_change_count, original.zone_change_count + changes);
+                assert_eq!(
+                    engine::object_color_mask(s, ajani),
+                    mana_color_mask(R) | mana_color_mask(W)
+                );
+                if returned {
+                    target_ajani_damage(s, original, reload);
+                }
+                check_ajani_damage(s, original, damage);
+                let cats = named(s, player, "Cat Warrior Token");
+                assert_eq!(cats.len(), 1);
+                assert_eq!(engine::object_color_mask(s, cats[0]), mana_color_mask(W));
             });
         }
     }
