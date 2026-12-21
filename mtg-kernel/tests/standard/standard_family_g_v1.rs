@@ -3009,6 +3009,156 @@ fn hydroblast_counters_only_red_adventure_or_creature_spells() {
     blast_against_adventure_forms("Hydroblast", TargetSpec::AnySpellOnStack);
 }
 
+fn hydroblast_chandra_copy(card: &str, printed: ManaColor, color: ManaColor, generic: usize) {
+    use mtg_kernel::state::{
+        CastMethodV4::{Normal, Omen},
+        StackItemKind, StackSourceContractV4, StackTargetContractV4,
+    };
+    use ManaColor::{C, R, U, W};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        let mut state = color_targets_v1::main_phase(caster);
+        let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
+        let original = put(&mut state, caster, card, Zone::Hand);
+        let negate = put(&mut state, opponent, "Negate", Zone::Hand);
+        let blast = put(&mut state, opponent, "Hydroblast", Zone::Hand);
+        let library = state.players[caster.index()].library.clone();
+        let mut game = color_targets_v1::Replay::new(state);
+        game.float(caster, &[C, C, C, C, R, R]);
+        game.act(Action::CastSpell(chandra));
+        game.assert_paid(chandra, Normal);
+        game.pass_both();
+        game.colors(chandra, Zone::Battlefield, &[R]);
+
+        // Only the untargeted Adventure is payable. Negate it under Chandra's trigger.
+        let mut cost = vec![C; generic];
+        cost.push(color);
+        game.float(caster, &cost);
+        game.act(Action::CastSpell(original));
+        game.colors(original, Zone::Stack, &[color]);
+        assert_eq!(game.live.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(game.live.stack.len(), 2);
+        let spell = &game.live.stack[0];
+        assert_eq!(spell.source, original);
+        assert_eq!(spell.v4.cast_method, Some(Omen));
+        assert!(spell.targets.is_empty());
+        let cast_id = spell.v4.stack_item_id;
+        let cast = spell.v4.source_contract.unwrap();
+        let trigger = &game.live.stack[1];
+        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+        assert_eq!(trigger.source, chandra);
+        game.act(Action::Pass);
+        game.float(opponent, &[C, U]);
+        game.cast_at(negate, original, &[Target::Object(original)]);
+        game.pass_both();
+        assert_eq!(game.live.stack.len(), 1);
+        assert_eq!(game.live.stack[0].source, chandra);
+        game.colors(original, Zone::Graveyard, &[printed]);
+        assert_eq!(game.live.objects.get(negate).zone, Zone::Graveyard);
+        game.pass_both();
+
+        assert_eq!(game.live.stack.len(), 1);
+        let item = game.live.stack[0].clone();
+        let copy = item.source;
+        assert_ne!(copy, original);
+        assert_ne!(item.v4.stack_item_id, cast_id);
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!(item.controller, caster);
+        assert!(item.is_copy && item.targets.is_empty());
+        assert_eq!(item.v4.cast_method, Some(Omen));
+        assert_eq!(
+            item.v4.source_contract,
+            Some(StackSourceContractV4::capture(&game.live, copy, Omen))
+        );
+        let source = game.live.objects.get(copy);
+        assert!(source.v4.spell_cast_origin.is_none());
+        let origin = source.spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, original);
+        assert_eq!(
+            origin.parent_stack_zone_change_count,
+            cast.zone_change_count
+        );
+        game.colors(copy, Zone::Stack, &[color]);
+
+        // Chandra is a red permanent, so check the spell menu independently.
+        game.act(Action::Pass);
+        game.float(opponent, &[U]);
+        let target = [Target::Object(copy)];
+        let red: &[Target] = if color == R { &target } else { &[] };
+        game.targets(TargetSpec::RedPermanent, &[Target::Object(chandra)]);
+        game.targets(TargetSpec::RedSpellOnStack, red);
+        assert!(game.offered(blast));
+        game.act(Action::CastSpell(blast));
+        game.act(Action::ChooseSpellMode(0));
+        game.targets(TargetSpec::AnySpellOnStack, &target);
+        game.act(Action::ChooseTarget(target[0]));
+        game.assert_paid(blast, Normal);
+        assert_eq!(game.live.stack.len(), 2);
+        assert_eq!(game.live.stack[0], item);
+        let response = &game.live.stack[1];
+        assert_eq!(response.v4.target_spec, Some(TargetSpec::AnySpellOnStack));
+        assert_eq!(response.targets, target);
+        assert_eq!(
+            response.v4.target_contracts,
+            [StackTargetContractV4::of_object(&game.live, copy)]
+        );
+        game.colors(copy, Zone::Stack, &[color]);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(blast).zone, Zone::Graveyard);
+        if color == W {
+            assert_eq!(game.live.stack, [item]);
+            game.colors(copy, Zone::Stack, &[W]);
+            game.pass_both();
+        }
+
+        // The virtual source keeps its last zone, but no live Adventure form.
+        let state = &game.live;
+        assert!(state.stack.is_empty());
+        game.colors(copy, Zone::Stack, &[printed]);
+        game.targets(TargetSpec::RedSpellOnStack, &[]);
+        assert!(state.exile.is_empty());
+        assert!(state.engine.exile_play_permissions.is_empty());
+        assert!(!state.objects.get(original).v4.on_adventure);
+        assert!(!state.objects.get(copy).v4.on_adventure);
+        let player = &state.players[caster.index()];
+        assert_eq!(player.library, library);
+        assert_eq!(player.graveyard, [original]);
+        assert!(player.battlefield.contains(&chandra));
+        let knights: Vec<_> = player
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&id| id != chandra)
+            .collect();
+        assert_eq!(knights.len(), if color == W { 2 } else { 0 });
+        let knight_def = card_id_by_name("Knight Vigilance Token").unwrap();
+        for knight in knights {
+            let token = state.objects.get(knight);
+            assert!(token.v4.is_token);
+            assert_eq!(token.card_def, knight_def);
+            game.colors(knight, Zone::Battlefield, &[W]);
+            assert_eq!(engine::effective_power(state, knight), 2);
+            assert_eq!(engine::effective_toughness(state, knight), 2);
+            assert!(engine::has_effective_keyword(
+                state,
+                knight,
+                Keywords::VIGILANCE
+            ));
+        }
+    }
+}
+
+#[test]
+fn hydroblast_counters_chandras_red_seek_the_beast_copy_after_negate() {
+    hydroblast_chandra_copy("Questing Druid", ManaColor::G, ManaColor::R, 1);
+}
+
+#[test]
+fn hydroblast_leaves_chandras_white_train_troops_copy_to_resolve_after_negate() {
+    hydroblast_chandra_copy("Imodane's Recruiter", ManaColor::R, ManaColor::W, 4);
+}
+
 #[test]
 fn imodane_adventure_makes_vigilant_knights_and_creature_rallies_existing_team() {
     let mut state = ready(Step::Main1);
