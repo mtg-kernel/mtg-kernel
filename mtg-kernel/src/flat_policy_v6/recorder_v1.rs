@@ -131,11 +131,7 @@ fn record_filename(label: &str, session: &str) -> Result<String, String> {
             else {
                 continue;
             };
-            if key.len() == 5
-                && key.bytes().all(|b| b.is_ascii_digit())
-                && !id.is_empty()
-                && !id.chars().any(char::is_control)
-            {
+            if key.len() == 5 && key.bytes().all(|b| b.is_ascii_digit()) && !id.is_empty() {
                 let digest = Sha256::digest(label.as_bytes());
                 return Ok(format!("{arm}-{key}-~{digest:x}.json"));
             }
@@ -411,11 +407,21 @@ mod tests {
 
     #[test]
     fn t13_keeps_logical_labels_and_never_replaces_an_episode() {
-        let dir = std::env::temp_dir().join(format!("t13-records-{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("t13-records-{pid}-{nonce}"));
         fs::create_dir(&dir).unwrap();
         let mut paths = Vec::new();
+        let id = format!("112:{}/0:/u0/j0/s0", "x".repeat(112));
+        assert_eq!(id.len(), 128);
+        let longest = format!("initial-weights-00007-{id}");
         for label in [
             STANDARD,
+            longest.as_str(),
+            "uniform-00007-3:\u{e9}\0/3:a\nb/u0/j0/s0",
             "initial-weights-00007-3:toy/3:run/u0/j0/s0",
             "uniform-00007-3:a/b/3:run/u0/j0/s0",
             "uniform-00007-3:a:b/3:run/u0/j0/s0",
