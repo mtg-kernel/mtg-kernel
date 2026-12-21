@@ -12,6 +12,9 @@ use mtg_kernel::mana::{self, ManaColor};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::trigger;
 
+#[path = "../common/color_targets_v1.rs"]
+mod color_targets_v1;
+
 fn ready() -> GameState {
     let island = card_id_by_name("Island").unwrap();
     let mut state =
@@ -481,6 +484,93 @@ fn aura_removal_restores_printed_abilities_and_characteristics() {
         creature,
         Keywords::REACH
     ));
+}
+
+fn snuff_out_against_witness(remove_aura: bool) {
+    use mtg_kernel::state::ObjectLinkV4;
+    use ManaColor::{B, C, G, R, U, W};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let owner = caster.opponent();
+        let mut state = color_targets_v1::main_phase(caster);
+        let angler = put(&mut state, owner, "Gurmag Angler", Zone::Battlefield);
+        let control = put(&mut state, owner, "Voldaren Epicure", Zone::Battlefield);
+        let aura = put(&mut state, caster, "Witness Protection", Zone::Hand);
+        let snuff = put(&mut state, caster, "Snuff Out", Zone::Hand);
+        let wings = put(&mut state, owner, "Broken Wings", Zone::Hand);
+        let host = ObjectLinkV4 {
+            object: angler,
+            zone_change_count: state.objects.get(angler).zone_change_count,
+        };
+        let creatures = [Target::Object(angler), Target::Object(control)];
+        let mut game = color_targets_v1::Replay::new(state);
+        game.colors(angler, Zone::Battlefield, &[B]);
+        game.colors(control, Zone::Battlefield, &[R]);
+        game.targets(TargetSpec::NonblackCreature, &[Target::Object(control)]);
+
+        game.float(caster, &[U]);
+        game.cast_at(aura, angler, &creatures);
+        game.pass_both();
+        game.colors(aura, Zone::Battlefield, &[U]);
+        assert_eq!(game.live.objects.get(aura).v4.attached_to, Some(host));
+        game.colors(angler, Zone::Battlefield, &[G, W]);
+        game.targets(TargetSpec::NonblackCreature, &creatures);
+
+        // No Swamp is present. Pay Snuff Out's printed cost.
+        let life = game.live.players[caster.index()].life;
+        game.float(caster, &[C, C, C, B]);
+        game.cast_at(snuff, angler, &creatures);
+        game.colors(angler, Zone::Battlefield, &[G, W]);
+        assert_eq!(game.live.players[caster.index()].life, life);
+        assert_eq!(game.live.stack.len(), 1);
+        let pending = game.live.stack[0].clone();
+        assert_eq!(pending.v4.target_spec, Some(TargetSpec::NonblackCreature));
+        if remove_aura {
+            game.act(Action::Pass);
+            game.float(owner, &[C, C, G]);
+            game.cast_at(wings, aura, &[Target::Object(aura)]);
+            assert_eq!(game.live.stack.len(), 2);
+            assert_eq!(game.live.stack[0], pending);
+            game.colors(angler, Zone::Battlefield, &[G, W]);
+            game.pass_both();
+            assert_eq!(game.live.stack, [pending]);
+            assert_eq!(game.live.objects.get(wings).zone, Zone::Graveyard);
+            assert_eq!(game.live.objects.get(aura).zone, Zone::Graveyard);
+            assert!(game.live.objects.get(angler).attachments.is_empty());
+            game.colors(angler, Zone::Battlefield, &[B]);
+            game.targets(TargetSpec::NonblackCreature, &[Target::Object(control)]);
+        }
+
+        assert_eq!(
+            game.live.objects.get(angler).zone_change_count,
+            host.zone_change_count
+        );
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        assert_eq!(game.live.objects.get(snuff).zone, Zone::Graveyard);
+        assert_eq!(game.live.objects.get(aura).zone, Zone::Graveyard);
+        game.colors(control, Zone::Battlefield, &[R]);
+        if remove_aura {
+            game.colors(angler, Zone::Battlefield, &[B]);
+            assert_eq!(
+                game.live.objects.get(angler).zone_change_count,
+                host.zone_change_count
+            );
+        } else {
+            assert_eq!(game.live.objects.get(angler).zone, Zone::Graveyard);
+            assert_eq!(game.live.objects.get(wings).zone, Zone::Hand);
+        }
+    }
+}
+
+#[test]
+fn snuff_out_destroys_the_nonblack_angler_under_witness_protection() {
+    snuff_out_against_witness(false);
+}
+
+#[test]
+fn snuff_out_loses_the_same_angler_when_broken_wings_removes_witness_protection() {
+    snuff_out_against_witness(true);
 }
 
 #[test]
