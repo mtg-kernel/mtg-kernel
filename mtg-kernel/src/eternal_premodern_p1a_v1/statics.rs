@@ -519,21 +519,30 @@ fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
         return crate::popular_w04_v1::split_mode(state, id)
             .map(crate::popular_w04_v1::mode_colors);
     }
-    let pending_half = state
+    let second = if let Some(pending) = state
         .engine
         .pending_cast
         .as_ref()
         .filter(|pending| pending.spell == id)
-        .map(|pending| pending.mode_chosen.map(|mode| mode == 1));
-    let second = match pending_half {
-        Some(half) => half?,
-        None => {
-            let item = state
-                .stack
-                .iter()
-                .find(|item| item.kind == StackItemKind::Spell && item.source == id)?;
-            second_half(state, item)?
+    {
+        pending.mode_chosen? == 1
+    } else if let Some(item) = state
+        .stack
+        .iter()
+        .find(|item| item.kind == StackItemKind::Spell && item.source == id)
+    {
+        second_half(state, item)?
+    } else {
+        // Fire rechecks each share after its row is popped, while the physical
+        // card still has the cast origin of this stack incarnation.
+        if def.name != FIRE_ICE || live.spell_copy_origin.is_some() {
+            return None;
         }
+        let origin = live.v4.spell_cast_origin?;
+        if origin.origin_zone_change_count.checked_add(1) != Some(live.zone_change_count) {
+            return None;
+        }
+        origin.finalized_method? == CastMethodV4::Omen
     };
     Some(crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, second))
 }
