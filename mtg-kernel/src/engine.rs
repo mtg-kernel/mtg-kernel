@@ -10049,6 +10049,11 @@ fn spell_form_targets_can_complete(
         // At priority there is no announcement. Keep the actual zone and
         // incarnation, and let Painter and Lattice apply to the half as usual.
         let card = preview.objects.get_mut(spell.object);
+        // The spell will be face up on the stack. Concealment in exile
+        // would otherwise mask both halves' colors during this query.
+        if card.zone == Zone::Exile {
+            card.v4.face_down_v1 = None;
+        }
         let def = &card_def::CARD_DEFS[usize::from(card.card_def)];
         card.v4.effective_color_mask =
             crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, form == 1);

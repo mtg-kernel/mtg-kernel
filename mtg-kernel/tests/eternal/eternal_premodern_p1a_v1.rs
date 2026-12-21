@@ -1662,6 +1662,170 @@ mod fire_ice {
         }
     }
 
+    fn scarlett_ice_offer(
+        caster: PlayerId,
+        creature: &str,
+        offered: bool,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let opponent = caster.opponent();
+        let mut state = islands();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let target = put(&mut state, opponent, creature, Zone::Battlefield);
+        let scarlett = put(&mut state, caster, "Headliner Scarlett", Zone::Battlefield);
+        let ice = put(&mut state, caster, "Fire // Ice", Zone::Library);
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+        pass_until(&mut state, |s| {
+            s.active_player == caster && s.step == Step::Upkeep && !s.stack.is_empty()
+        });
+        assert_eq!(state.stack.last().unwrap().source, scarlett);
+        settled(&mut state);
+        assert_eq!(state.exile, [ice]);
+
+        // Remove Scarlett after her trigger resolves so Ice has no fallback target.
+        pool(&mut state, caster, &[R], 0);
+        cast(&mut state, bolt, &[Object(scarlett)]);
+        replay_paid(&mut state, settled);
+        check_result(&state, bolt, &[R], &[(Object(scarlett), 3)]);
+        assert_eq!(zone(&state, scarlett), Zone::Graveyard);
+        assert!(state.players[caster.index()].battlefield.is_empty());
+        assert_eq!(state.players[opponent.index()].battlefield, [target]);
+        assert!(!state.objects.get(target).tapped);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        pool(&mut state, caster, &[U], 1);
+
+        let card = state.objects.get(ice).clone();
+        assert_eq!(card.zone, Zone::Exile);
+        assert_eq!(card.v4.face_down_v1.unwrap().lookers, 1 << caster.index());
+        let permission = engine::PlayPermission {
+            object: ice,
+            holder: caster,
+            zone_change_generation: card.zone_change_count,
+            play_or_cast: engine::PlayOrCast::Cast,
+            expiry: engine::PlayPermissionExpiry::EndOfTurn,
+            without_mana_cost: Default::default(),
+            any_mana_type: Default::default(),
+        };
+        assert_eq!(state.engine.exile_play_permissions, [permission]);
+        let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+        let views = |game: &GameState| {
+            [caster, opponent]
+                .map(|viewer| mtg_kernel::rl::observe_v2(game, &surface, viewer, 0).unwrap())
+        };
+        let before = views(&state);
+        assert_eq!(before[0].known_face_down_cards.len(), 1);
+        assert_eq!(before[0].known_face_down_cards[0].card_db_id, card.card_def);
+        assert!(before[1].known_face_down_cards.is_empty());
+        let decision = next(&mut state);
+        assert!(
+            matches!(
+                &decision,
+                Decision::CastSpellOrPass { player, castable_spells, .. }
+                    if *player == caster && castable_spells.as_slice() == offered.then_some(ice).as_slice()
+            ),
+            "{creature}: {decision:?}"
+        );
+        replay_decision(&mut state, decision, |game| {
+            assert_eq!(game.objects.get(ice), &card);
+            assert_eq!(object_color_mask(game, ice), 0);
+            assert_eq!(game.engine.exile_play_permissions, [permission]);
+            assert_eq!(views(game), before);
+            assert!(game.engine.pending_cast.is_none());
+            if offered {
+                act(game, Action::CastSpell(ice));
+            }
+        });
+        (state, ice, target)
+    }
+
+    #[test]
+    fn scarlett_does_not_offer_ice_against_a_lone_protected_permanent() {
+        for caster in [P0, P1] {
+            for creature in [
+                "Guardian of the Guildpact",
+                "Goblin Piledriver",
+                "Emrakul, the Aeons Torn",
+            ] {
+                scarlett_ice_offer(caster, creature, false);
+            }
+        }
+    }
+
+    #[test]
+    fn scarlett_offers_ice_from_concealed_exile_to_tap_crimson_acolyte() {
+        use mtg_kernel::state::{SpellCastOriginV4, SpellCastRouteV4};
+
+        for caster in [P0, P1] {
+            let (mut state, ice, acolyte) = scarlett_ice_offer(caster, "Crimson Acolyte", true);
+            let generation = state.engine.exile_play_permissions[0].zone_change_generation;
+            let top = state.players[caster.index()].library[0];
+            let pick = Object(acolyte);
+            let decision = next(&mut state);
+            assert_eq!(
+                decision,
+                Decision::ChooseTargets {
+                    player: caster,
+                    spell: ice,
+                    remaining: 1,
+                    legal_targets: vec![pick],
+                    can_finish: false,
+                }
+            );
+            replay_decision(&mut state, decision, |game| {
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                act(game, Action::ChooseTarget(pick));
+            });
+            replay_paid(&mut state, |game| {
+                assert_eq!(game.players[caster.index()].mana_pool, [0; 6]);
+                assert!(game.exile.is_empty());
+                let card = game.objects.get(ice);
+                assert_eq!(card.zone, Zone::Stack);
+                assert!(card.v4.face_down_v1.is_none());
+                assert_eq!(card.zone_change_count, generation + 1);
+                assert_eq!(
+                    card.v4.spell_cast_origin,
+                    Some(SpellCastOriginV4 {
+                        origin_zone: Zone::Exile,
+                        origin_zone_change_count: generation,
+                        route: SpellCastRouteV4::ExilePermission {
+                            holder: caster,
+                            permission_zone_change_count: generation,
+                        },
+                        finalized_method: Some(Omen),
+                    })
+                );
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                let item = game.stack.last().unwrap();
+                assert_eq!(item.source, ice);
+                assert_eq!(
+                    item.v4.source_contract,
+                    Some(StackSourceContractV4::capture(game, ice, Omen))
+                );
+                assert_eq!(item.targets, [pick]);
+                assert_eq!(
+                    item.v4.target_contracts,
+                    [StackTargetContractV4::try_capture(game, pick).unwrap()]
+                );
+                settled(game);
+            });
+            assert_eq!(zone(&state, ice), Zone::Graveyard);
+            assert_eq!(object_color_mask(&state, ice), mana_colors_mask(&[U, R]));
+            assert_eq!(zone(&state, acolyte), Zone::Battlefield);
+            assert!(state.objects.get(acolyte).tapped);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            assert_eq!(
+                &spell_events(&state)[1..],
+                [
+                    Tap { object: acolyte },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+        }
+    }
+
     #[test]
     fn both_payable_halves_offer_their_own_protected_targets() {
         for caster in [P0, P1] {
