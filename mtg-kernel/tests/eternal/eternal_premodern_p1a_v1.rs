@@ -1800,6 +1800,222 @@ mod fire_ice {
         }
     }
 
+    const MAD_MAGE: u16 = 3;
+
+    fn lair_cast_payment(state: &GameState, spell: ObjectId) -> (u16, bool) {
+        let records = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+        let paid = records.last().unwrap();
+        assert_eq!(paid.spell.object, spell);
+        (paid.total, paid.colored)
+    }
+
+    fn mad_wizards_lair(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
+        use mtg_kernel::state::{SpellCastOriginV4, SpellCastRouteV4};
+
+        let mut library = ["Island"; 7];
+        library[2] = "Fire // Ice";
+        let mut state = game(&library);
+        state.active_player = caster;
+        state.priority_player = caster;
+        let cards = state.players[caster.index()].library.clone();
+        let spell = cards[2];
+        let acererak = put(&mut state, caster, "Acererak the Archlich", Zone::Hand);
+        for player in [P0, P1] {
+            put(
+                &mut state,
+                player,
+                "Solitary Confinement",
+                Zone::Battlefield,
+            );
+        }
+        let target = put(&mut state, caster.opponent(), creature, Zone::Battlefield);
+        let cast_acererak = |game: &mut GameState| {
+            pool(game, caster, &[ManaColor::B], 2);
+            let decision = next(game);
+            replay_decision(game, decision, |branch| {
+                cast(branch, acererak, &[]);
+                assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+                assert_eq!(lair_cast_payment(branch, acererak), (3, true));
+            });
+        };
+
+        // Goblin Bazaar makes a Treasure. Runestone Caverns exiles the first
+        // two Islands and avoids creating any other creatures. Keep every scry.
+        for mut option in [Some(1), None, Some(0), None, Some(0), None] {
+            cast_acererak(&mut state);
+            while let Some(decision) = settle(&mut state) {
+                let action = match &decision {
+                    Decision::ChooseEffectOption { .. } => {
+                        Action::ChooseEffectOption(option.take().unwrap())
+                    }
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        Action::ChooseEffectTarget(legal_targets[0])
+                    }
+                    other => panic!("unexpected room choice: {other:?}"),
+                };
+                replay_decision(&mut state, decision, |game| act(game, action.clone()));
+            }
+            assert!(option.is_none());
+            assert_eq!(zone(&state, acererak), Zone::Hand);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        }
+        assert_eq!(state.exile, cards[..2]);
+        assert_eq!(controls(&state, caster, "Treasure Token").len(), 1);
+        cast_acererak(&mut state);
+        let choice = settle(&mut state).expect("Mad Wizard's Lair");
+        let seat = &state.players[caster.index()];
+        assert_eq!(seat.dungeon.dungeon_id, Some(MAD_MAGE));
+        assert_eq!(seat.dungeon.room_id, Some(9));
+        assert!(seat.dungeon.completed_dungeons.is_empty());
+        assert_eq!(seat.mana_pool, [0; 6]);
+        assert_eq!(seat.hand, [acererak, spell, cards[3], cards[4]]);
+        assert_eq!(seat.library, cards[5..]);
+        assert_eq!(
+            spell_events(&state),
+            [spell, cards[3], cards[4]].map(|card| Draw {
+                player: caster,
+                object: Some(card),
+            })
+        );
+        assert_eq!(
+            choice,
+            Decision::ChooseEffectTargets {
+                player: caster,
+                source: acererak,
+                selected_count: 0,
+                min_targets: 0,
+                max_targets: 1,
+                legal_targets: vec![Object(spell)],
+                can_finish: true,
+            }
+        );
+        let generation = state.objects.get(spell).zone_change_count;
+        replay_decision(&mut state, choice, |game| {
+            assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[U, R]));
+            act(game, Action::ChooseEffectTarget(Object(spell)));
+        });
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseSpellMode { .. } | Decision::ChooseTargets { .. }
+        ));
+        let pending = state.engine.pending_cast.as_ref().unwrap();
+        assert_eq!(pending.spell, spell);
+        assert_eq!(pending.hand_free_cast_v1, None);
+        assert_eq!(
+            pending.source_contract.spell_cast_origin,
+            Some(SpellCastOriginV4 {
+                origin_zone: Zone::Hand,
+                origin_zone_change_count: generation,
+                route: SpellCastRouteV4::ResolvingEffectV1 {
+                    holder: caster,
+                    maximum_mana_value: None,
+                },
+                finalized_method: None,
+            })
+        );
+        (state, spell, target)
+    }
+
+    fn check_lair_result(state: &GameState, spell: ObjectId) {
+        let caster = state.objects.get(spell).owner;
+        let seat = &state.players[caster.index()];
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(seat.dungeon.completed_dungeons, [MAD_MAGE]);
+        assert_eq!(
+            (seat.dungeon.dungeon_id, seat.dungeon.room_id),
+            (None, None)
+        );
+        assert_eq!(seat.mana_pool, [0; 6]);
+        assert_eq!(lair_cast_payment(state, spell), (0, false));
+        assert_eq!(seat.life, 21); // Yawning Portal
+        assert_eq!(state.players[caster.opponent().index()].life, 20);
+        assert_eq!(seat.graveyard, [spell]);
+        assert_eq!(object_color_mask(state, spell), mana_colors_mask(&[U, R]));
+        assert_eq!(controls(state, caster, "Treasure Token").len(), 1);
+        let casts = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                event::CommittedEvent::SpellCast {
+                    spell: id,
+                    controller,
+                } if *id == spell => Some(*controller),
+                _ => None,
+            });
+        assert!(casts.eq([caster]));
+    }
+
+    #[test]
+    fn mad_wizards_lair_forces_ice_when_guardian_is_the_only_creature() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = mad_wizards_lair(caster, "Guardian of the Guildpact");
+            let [first, second] = [P0, P1].map(|p| controls(&state, p, "Solitary Confinement")[0]);
+            let treasure = controls(&state, caster, "Treasure Token")[0];
+            let menu = if caster == P0 {
+                [Object(first), Object(treasure), Object(second)]
+            } else {
+                [Object(first), Object(second), Object(treasure)]
+            };
+            let top = state.players[caster.index()].library[0];
+            assert_eq!(
+                state.engine.pending_cast.as_ref().unwrap().mode_chosen,
+                Some(1)
+            );
+            resolve_offer(&mut state, ice, Omen, U, &menu, &[Object(treasure)]);
+            check_lair_result(&state, ice);
+            assert_eq!(zone(&state, guardian), Zone::Battlefield);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(state.objects.get(treasure).tapped);
+            assert_eq!(zone(&state, top), Zone::Hand);
+            assert_eq!(
+                &spell_events(&state)[3..],
+                [
+                    Tap { object: treasure },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn mad_wizards_lair_offers_both_halves_and_fire_kills_piledriver() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = mad_wizards_lair(caster, "Goblin Piledriver");
+            let choice = next(&mut state);
+            assert_eq!(
+                choice,
+                Decision::ChooseSpellMode {
+                    player: caster,
+                    spell: fire,
+                    mode_count: 2,
+                    legal_modes: vec![0, 1],
+                }
+            );
+            replay_decision(&mut state, choice, |game| {
+                assert_eq!(game.engine.pending_cast.as_ref().unwrap().mode_chosen, None);
+                assert_eq!(object_color_mask(game, fire), mana_colors_mask(&[U, R]));
+                act(game, Action::ChooseSpellMode(0));
+            });
+            let goblin = Object(piledriver);
+            resolve_offer(&mut state, fire, Normal, R, &[goblin], &[goblin; 2]);
+            check_lair_result(&state, fire);
+            assert_eq!(zone(&state, piledriver), Zone::Graveyard);
+            assert_eq!(
+                &spell_events(&state)[3..],
+                [Damage {
+                    source: fire,
+                    target: goblin,
+                    amount: 2,
+                }]
+            );
+        }
+    }
+
     fn cast_red_painter(state: &mut GameState, caster: PlayerId) -> ObjectId {
         let painter = put(state, caster, "Painter's Servant", Zone::Hand);
         pool(state, caster, &[], 2);

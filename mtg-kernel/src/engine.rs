@@ -17265,6 +17265,28 @@ pub(crate) fn completable_next_cast_targets(
     spec: TargetSpec,
     state: &GameState,
 ) -> Vec<Target> {
+    // A free cast searches each form with a local target prefix. Color
+    // readers consult the game's announcement, which has no chosen half yet.
+    #[cfg(feature = "eternal-fixtures")]
+    if matches!(pending.mode_chosen, Some(0 | 1))
+        && state.engine.pending_cast.as_ref().is_some_and(|live| {
+            let source = live.source_contract;
+            live.mode_chosen.is_none()
+                && live.spell == pending.spell
+                && live.controller == pending.controller
+                && source == pending.source_contract
+                && source.controller == live.controller
+                && source.zone == Zone::Stack
+                && source.spell_copy_origin.is_none()
+                && targeting_source_for_object(state, live.spell)
+                    .is_some_and(|s| live_fire_ice_source(state, &s))
+                && source == StackSourceContractV4::capture(state, live.spell, source.cast_method)
+        })
+    {
+        let mut preview = state.clone();
+        preview.engine.pending_cast.as_mut().unwrap().mode_chosen = pending.mode_chosen;
+        return cast_target_choices(def, pending, spec, &preview).0;
+    }
     cast_target_choices(def, pending, spec, state).0
 }
 
