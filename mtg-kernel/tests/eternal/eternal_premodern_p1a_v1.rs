@@ -917,19 +917,19 @@ mod fire_ice {
     use ManaColor::{R, U, W};
     use Target::{Object, Player};
 
-    fn scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    fn protected_scene(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
         let mut state = islands();
         state.active_player = caster;
         state.priority_player = caster;
-        let piledriver = put(
-            &mut state,
-            caster.opponent(),
-            "Goblin Piledriver",
-            Zone::Battlefield,
-        );
+        let target = put(&mut state, caster.opponent(), creature, Zone::Battlefield);
         let spell = put(&mut state, caster, "Fire // Ice", Zone::Hand);
-        assert_eq!(power_toughness(&state, piledriver), (1, 2));
         assert_eq!(object_color_mask(&state, spell), mana_colors_mask(&[U, R]));
+        (state, spell, target)
+    }
+
+    fn scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let (state, spell, piledriver) = protected_scene(caster, "Goblin Piledriver");
+        assert_eq!(power_toughness(&state, piledriver), (1, 2));
         (state, spell, piledriver)
     }
 
@@ -1699,33 +1699,29 @@ mod fire_ice {
         }
     }
 
+    fn shroud_players_and_veil_creature(state: &mut GameState, creature: ObjectId) {
+        for player in [P0, P1] {
+            put(state, player, "Solitary Confinement", Zone::Battlefield);
+        }
+        // Veil checks the source's colors independently of protection.
+        let opponent = state.objects.get(creature).controller;
+        let veil = put(state, opponent, "Veil of Summer", Zone::Hand);
+        pass_to(state, opponent);
+        pool(state, opponent, &[ManaColor::G], 0);
+        cast(state, veil, &[]);
+        settled(state);
+        assert_eq!(zone(state, veil), Zone::Graveyard);
+        let e3 = state.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+        let shield = &e3.veils[0];
+        assert_eq!(shield.player, opponent);
+        assert!(shield.permanents.iter().any(|link| link.object == creature));
+    }
+
     #[test]
     fn fire_is_offered_when_player_shroud_leaves_only_veiled_piledriver() {
         for caster in [P0, P1] {
             let (mut state, fire, piledriver) = scene(caster);
-            for player in [P0, P1] {
-                put(
-                    &mut state,
-                    player,
-                    "Solitary Confinement",
-                    Zone::Battlefield,
-                );
-            }
-            // Veil checks the source's colors independently of protection.
-            let opponent = caster.opponent();
-            let veil = put(&mut state, opponent, "Veil of Summer", Zone::Hand);
-            pass_to(&mut state, opponent);
-            pool(&mut state, opponent, &[ManaColor::G], 0);
-            cast(&mut state, veil, &[]);
-            settled(&mut state);
-            assert_eq!(zone(&state, veil), Zone::Graveyard);
-            let e3 = state.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
-            let shield = &e3.veils[0];
-            assert_eq!(shield.player, opponent);
-            assert!(shield
-                .permanents
-                .iter()
-                .any(|link| link.object == piledriver));
+            shroud_players_and_veil_creature(&mut state, piledriver);
             pool(&mut state, caster, &[R], 1);
             check_offer(&mut state, fire, true);
             resolve_piledriver_offer(&mut state, fire, piledriver, &[Object(piledriver)]);
@@ -1733,24 +1729,98 @@ mod fire_ice {
     }
 
     #[test]
+    fn fire_is_unavailable_when_player_shroud_leaves_only_veiled_guardian() {
+        for caster in [P0, P1] {
+            let (mut state, fire, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            shroud_players_and_veil_creature(&mut state, guardian);
+            pool(&mut state, caster, &[R], 1);
+            check_offer(&mut state, fire, false);
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(guardian).damage, 0);
+        }
+    }
+
+    #[test]
+    fn ice_is_unavailable_when_guardian_is_the_only_permanent() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, false);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(spell_events(&state).is_empty());
+        }
+    }
+
+    #[test]
+    fn neither_monocolored_half_offers_guardian_alongside_legal_targets() {
+        for caster in [P0, P1] {
+            for pip in [R, U] {
+                let (mut state, spell, piledriver) = scene(caster);
+                let acolyte = put_acolyte(&mut state, caster);
+                let guardian = put(
+                    &mut state,
+                    caster.opponent(),
+                    "Guardian of the Guildpact",
+                    Zone::Battlefield,
+                );
+                pool(&mut state, caster, &[pip], 1);
+                check_offer(&mut state, spell, true);
+                if pip == R {
+                    let menu = [Object(piledriver), Player(P0), Player(P1)];
+                    resolve_piledriver_offer(&mut state, spell, piledriver, &menu);
+                } else {
+                    resolve_acolyte_offer(&mut state, spell, piledriver, acolyte);
+                }
+                assert_eq!(zone(&state, guardian), Zone::Battlefield);
+                assert_eq!(state.objects.get(guardian).damage, 0);
+                assert!(!state.objects.get(guardian).tapped);
+            }
+        }
+    }
+
+    #[test]
+    fn omniscience_offers_free_fire_against_veiled_piledriver_with_players_shrouded() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = scene(caster);
+            shroud_players_and_veil_creature(&mut state, piledriver);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+            check_offer(&mut state, fire, false);
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            check_offer(&mut state, fire, true);
+            // Eternal quotes the normal hand cast for free before the pay-or-skip choice.
+            assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+            let pending = state.engine.pending_cast.as_ref().unwrap();
+            assert_eq!(pending.spell, fire);
+            assert_eq!(pending.mode_chosen, Some(0));
+            assert_eq!(
+                pending.hand_free_cast_v1,
+                Some(engine::HandFreeCastV1::Undecided)
+            );
+            resolve_piledriver_offer(&mut state, fire, piledriver, &[Object(piledriver)]);
+        }
+    }
+
+    fn cast_red_painter(state: &mut GameState, caster: PlayerId) -> ObjectId {
+        let painter = put(state, caster, "Painter's Servant", Zone::Hand);
+        pool(state, caster, &[], 2);
+        cast(state, painter, &[]);
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
+        ));
+        act(state, Action::ChooseEffectOption(R.pool_index() as u16));
+        settled(state);
+        assert_eq!(state.objects.get(painter).v4.chosen_color, Some(R));
+        assert_eq!(object_color_mask(state, painter), mana_colors_mask(&[R]));
+        painter
+    }
+
+    #[test]
     fn painter_adding_red_excludes_ice_at_priority_and_at_form_choice() {
         for caster in [P0, P1] {
             let (mut state, spell, piledriver) = scene(caster);
             let acolyte = put_acolyte(&mut state, caster);
-            let painter = put(&mut state, caster, "Painter's Servant", Zone::Hand);
-            pool(&mut state, caster, &[], 2);
-            cast(&mut state, painter, &[]);
-            assert!(matches!(
-                settle(&mut state),
-                Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
-            ));
-            act(
-                &mut state,
-                Action::ChooseEffectOption(R.pool_index() as u16),
-            );
-            settled(&mut state);
-            assert_eq!(state.objects.get(painter).v4.chosen_color, Some(R));
-            assert_eq!(object_color_mask(&state, painter), mana_colors_mask(&[R]));
+            let painter = cast_red_painter(&mut state, caster);
 
             // Painter itself would still be a legal target. Grant it protection too.
             let opponent = caster.opponent();
@@ -1769,6 +1839,67 @@ mod fire_ice {
             check_offer(&mut state, spell, true);
             let menu = [Object(piledriver), Player(P0), Player(P1)];
             resolve_piledriver_offer(&mut state, spell, piledriver, &menu);
+        }
+    }
+
+    #[test]
+    fn ice_can_target_guardian_while_painter_adds_red_and_rechecks_if_it_leaves() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            let painter = cast_red_painter(&mut state, caster);
+            let remove = put(&mut state, caster.opponent(), "Disenchant", Zone::Hand);
+            let mut menu = [Object(painter), Object(guardian)];
+            if caster == P1 {
+                menu.swap(0, 1);
+            }
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, true);
+            let decision = next(&mut state);
+            replay_decision(&mut state, decision, |game| {
+                target_and_pay(game, ice, Omen, &[U, R], &menu, &[Object(guardian)]);
+                assert!(!engine::object_is_monocolored(game, ice));
+                assert!(engine::has_effective_keyword(
+                    game,
+                    guardian,
+                    Keywords::PROTECTION_FROM_MONOCOLORED
+                ));
+            });
+
+            let top = state.players[caster.index()].library[0];
+            let mut kept = state.clone();
+            replay_paid(&mut kept, settled);
+            check_result(&kept, ice, &[U, R], &[]);
+            assert!(kept.objects.get(guardian).tapped);
+            assert_eq!(kept.players[caster.index()].hand, [top]);
+            assert_eq!(
+                spell_events(&kept),
+                [
+                    Tap { object: guardian },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+
+            respond(
+                &mut state,
+                remove,
+                W,
+                &[W, R],
+                &[Object(painter)],
+                painter,
+                |game| {
+                    assert_eq!(zone(game, painter), Zone::Graveyard);
+                    assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                    assert!(engine::object_is_monocolored(game, ice));
+                },
+            );
+            check_result(&state, ice, &[U, R], &[]);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(spell_events(&state).is_empty());
+            assert!(state.players[caster.index()].hand.is_empty());
+            assert_eq!(state.players[caster.index()].library[0], top);
         }
     }
 

@@ -10008,6 +10008,19 @@ fn targeting_source_for_spell_form(
     })
 }
 
+fn live_fire_ice_source(state: &GameState, source: &TargetingSource) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && source.zone != Zone::Battlefield
+        && card_def::CARD_DEFS
+            .get(usize::from(source.card_def))
+            .is_some_and(|def| def.name == crate::eternal_premodern_p1a_v1::FIRE_ICE)
+        && state.objects.try_get(source.object).is_some_and(|live| {
+            live.card_def == source.card_def
+                && live.zone == source.zone
+                && live.zone_change_count == source.zone_change_count
+        })
+}
+
 /// Before choosing a half, protection and hexproof still read the physical
 /// card's combined colors. Preview the candidate only for target completion.
 fn spell_form_targets_can_complete(
@@ -10021,11 +10034,7 @@ fn spell_form_targets_can_complete(
     let complete = |game| {
         target_prefix_can_complete_for_controller_and_source(spec, chosen, controller, source, game)
     };
-    let Some(spell) = source.filter(|s| {
-        cfg!(feature = "eternal-fixtures")
-            && card_def::CARD_DEFS[usize::from(s.card_def)].name
-                == crate::eternal_premodern_p1a_v1::FIRE_ICE
-    }) else {
+    let Some(spell) = source.filter(|s| live_fire_ice_source(state, s)) else {
         return complete(state);
     };
     let mut preview = state.clone();
@@ -11375,7 +11384,8 @@ fn legal_targets_unrestricted_v1(
                     || !has_effective_keyword(state, object, Keywords::HEXPROOF)))
     });
     if source.is_some_and(|s| {
-        if full_text_a2_live {
+        // Fire // Ice uses the same live half and color layers as protection from a color.
+        if full_text_a2_live || live_fire_ice_source(state, &s) {
             object_is_monocolored(state, s.object)
         } else {
             targeting_source_is_monocolored(s)
