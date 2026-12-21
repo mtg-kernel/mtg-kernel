@@ -1007,6 +1007,10 @@ mod fire_ice {
     fn replay_paid(state: &mut GameState, play: impl Fn(&mut GameState)) {
         let decision = next(state);
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+        replay_decision(state, decision, play);
+    }
+
+    fn replay_decision(state: &mut GameState, decision: Decision, play: impl Fn(&mut GameState)) {
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
         assert_eq!(next(&mut restored), decision);
@@ -1113,7 +1117,7 @@ mod fire_ice {
         }
     }
 
-    // Checkpoint both the paid Fire and the paid response above it.
+    // Checkpoint both the paid spell or copy and the paid response above it.
     fn respond(
         state: &mut GameState,
         response: ObjectId,
@@ -1121,20 +1125,24 @@ mod fire_ice {
         colors: &[ManaColor],
         menu: &[Target],
         target: ObjectId,
-        check: impl Fn(&GameState),
+        check: impl Fn(&mut GameState),
     ) {
-        let fire = state.stack.last().unwrap().source;
+        let spells = state.stack.clone();
         let opponent = state.objects.get(response).owner;
         replay_paid(state, |game| {
             pass_to(game, opponent);
             announce(game, response, pip);
             target_and_pay(game, response, Normal, colors, menu, &[Object(target)]);
-            assert_eq!(game.stack.len(), 2);
+            assert_eq!(game.stack.len(), spells.len() + 1);
+            assert_eq!(&game.stack[..spells.len()], spells.as_slice());
             replay_paid(game, |branch| {
                 pass_until(branch, |s| zone(s, response) == Zone::Graveyard);
-                assert_eq!(branch.stack.len(), 1);
-                assert_eq!(branch.stack[0].source, fire);
-                assert_eq!(zone(branch, fire), Zone::Stack);
+                // Only Negate takes a spell off the stack in these responses.
+                let first_remaining = usize::from(target == spells[0].source);
+                assert_eq!(branch.stack.as_slice(), &spells[first_remaining..]);
+                for item in &branch.stack {
+                    assert_eq!(zone(branch, item.source), Zone::Stack);
+                }
                 check(branch);
                 settled(branch);
             });
@@ -1165,9 +1173,12 @@ mod fire_ice {
 
     fn announce_under_lattice(
         state: &mut GameState,
-        fire: ObjectId,
+        spell: ObjectId,
+        method: CastMethodV4,
     ) -> (ObjectId, ObjectId, ObjectId) {
-        let caster = state.objects.get(fire).owner;
+        let caster = state.objects.get(spell).owner;
+        // Paint each half the color of the other, then cover it with Lattice.
+        let (paint, pip, mode) = if method == Omen { (R, U, 1) } else { (U, R, 0) };
         let painter = put(state, caster, "Painter's Servant", Zone::Hand);
         pool(state, caster, &[], 2);
         cast(state, painter, &[]);
@@ -1175,27 +1186,27 @@ mod fire_ice {
             settle(state),
             Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
         ));
-        act(state, Action::ChooseEffectOption(U.pool_index() as u16));
+        act(state, Action::ChooseEffectOption(paint.pool_index() as u16));
         settled(state);
-        assert_eq!(state.objects.get(painter).v4.chosen_color, Some(U));
+        assert_eq!(state.objects.get(painter).v4.chosen_color, Some(paint));
         let lattice = put(state, caster, "Mycosynth Lattice", Zone::Hand);
         pool(state, caster, &[], 6);
         cast(state, lattice, &[]);
         settled(state);
-        assert_eq!(object_color_mask(state, fire), 0);
+        assert_eq!(object_color_mask(state, spell), 0);
 
         let remove = put(state, caster.opponent(), "Disenchant", Zone::Hand);
-        announce(state, fire, R);
+        announce(state, spell, pip);
         assert_eq!(
             next(state),
             Decision::ChooseSpellMode {
                 player: caster,
-                spell: fire,
+                spell,
                 mode_count: 2,
                 legal_modes: vec![0, 1],
             }
         );
-        act(state, Action::ChooseSpellMode(0));
+        act(state, Action::ChooseSpellMode(mode));
         (painter, lattice, remove)
     }
 
@@ -1205,7 +1216,7 @@ mod fire_ice {
             for remove_lattice in [false, true] {
                 let (mut state, fire, piledriver) = scene(caster);
                 let opponent = caster.opponent();
-                let (painter, lattice, remove) = announce_under_lattice(&mut state, fire);
+                let (painter, lattice, remove) = announce_under_lattice(&mut state, fire, Normal);
                 let goblin = Object(piledriver);
                 // Each menu visits P0's battlefield first. Lattice makes all three artifacts.
                 let mut menu = [goblin, Object(painter), Player(P0), Player(P1)];
@@ -1244,28 +1255,29 @@ mod fire_ice {
     }
 
     fn chandra_scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
-        let (mut state, fire, piledriver) = scene(caster);
+        let (mut state, spell, piledriver) = scene(caster);
         let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
         pool(&mut state, caster, &[R, R], 4);
         cast(&mut state, chandra, &[]);
         settled(&mut state);
         assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
         assert_eq!(zone(&state, chandra), Zone::Battlefield);
-        (state, fire, piledriver, chandra)
+        (state, spell, piledriver, chandra)
     }
 
-    fn keep_fire_targets(
+    fn keep_targets(
         state: &mut GameState,
-        fire: ObjectId,
+        spell: ObjectId,
         chandra: ObjectId,
+        method: CastMethodV4,
         colors: &[ManaColor],
         menu: &[Target],
-        picks: [Target; 2],
+        picks: &[Target],
     ) {
-        target_and_pay(state, fire, Normal, colors, menu, &picks);
+        target_and_pay(state, spell, method, colors, menu, picks);
         assert_eq!(state.stack.len(), 2);
         let original = state.stack[0].clone();
-        assert_eq!(original.source, fire);
+        assert_eq!(original.source, spell);
         assert_eq!(state.stack[1].kind, StackItemKind::TriggeredAbility);
         assert_eq!(state.stack[1].source, chandra);
         for _ in picks {
@@ -1290,28 +1302,28 @@ mod fire_ice {
         assert_eq!(state.stack[0], original);
         let item = &state.stack[1];
         let copy = item.source;
-        assert_ne!(copy, fire);
+        assert_ne!(copy, spell);
         assert_ne!(item.v4.stack_item_id, original.v4.stack_item_id);
         assert_eq!(item.kind, StackItemKind::Spell);
         assert!(item.is_copy);
         assert_eq!(item.controller, original.controller);
-        assert_eq!(item.v4.cast_method, Some(Normal));
+        assert_eq!(item.v4.cast_method, Some(method));
         assert_eq!(
             item.v4.source_contract,
-            Some(StackSourceContractV4::capture(state, copy, Normal))
+            Some(StackSourceContractV4::capture(state, copy, method))
         );
         assert_eq!(item.targets, picks);
         assert_eq!(item.v4.target_contracts, original.v4.target_contracts);
         let source = state.objects.get(copy);
-        assert_eq!(source.spell_copy_origin.unwrap().parent, fire);
+        assert_eq!(source.spell_copy_origin.unwrap().parent, spell);
         assert!(source.v4.spell_cast_origin.is_none());
-        for id in [fire, copy] {
+        for id in [spell, copy] {
             assert_eq!(zone(state, id), Zone::Stack);
             assert_eq!(object_color_mask(state, id), mana_colors_mask(colors));
         }
     }
 
-    fn fire_events(state: &GameState) -> Vec<event::CommittedEvent> {
+    fn spell_events(state: &GameState) -> Vec<event::CommittedEvent> {
         state
             .engine
             .event_history
@@ -1319,11 +1331,35 @@ mod fire_ice {
             .filter(|event| {
                 matches!(
                     event,
-                    SpellCopyCreatedV1 { .. } | Damage { .. } | SpellCopyCeasedV1 { .. }
+                    SpellCopyCreatedV1 { .. }
+                        | Damage { .. }
+                        | Tap { .. }
+                        | Draw { .. }
+                        | SpellCopyCeasedV1 { .. }
                 )
             })
             .cloned()
             .collect()
+    }
+
+    fn copy_markers(
+        state: &GameState,
+        item: &StackItem,
+    ) -> (event::CommittedEvent, event::CommittedEvent) {
+        assert!(item.is_copy);
+        let copy = item.source;
+        let stack_item_id = item.v4.stack_item_id;
+        (
+            SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin: state.objects.get(copy).spell_copy_origin.unwrap(),
+            },
+            SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            },
+        )
     }
 
     fn fire_shares(
@@ -1345,9 +1381,8 @@ mod fire_ice {
 
     fn resolve_copy(state: &mut GameState, piledriver: ObjectId, blue: bool) {
         let item = state.stack.last().unwrap().clone();
-        assert!(item.is_copy);
+        let (created, ceased) = copy_markers(state, &item);
         let copy = item.source;
-        let stack_item_id = item.v4.stack_item_id;
         let caster = item.controller;
         let printed = mana_colors_mask(&[U, R]);
         let mask = if blue {
@@ -1362,20 +1397,13 @@ mod fire_ice {
                 blue
             );
         }
-        let mut expected = vec![SpellCopyCreatedV1 {
-            copy,
-            stack_item_id,
-            origin: state.objects.get(copy).spell_copy_origin.unwrap(),
-        }];
-        assert_eq!(fire_events(state), expected);
+        let mut expected = vec![created];
+        assert_eq!(spell_events(state), expected);
         let remaining = state.stack.len() - 1;
         pass_until(state, |game| game.stack.len() == remaining);
         expected.extend(fire_shares(&item, piledriver, blue));
-        expected.push(SpellCopyCeasedV1 {
-            copy,
-            stack_item_id,
-        });
-        assert_eq!(fire_events(state), expected);
+        expected.push(ceased);
+        assert_eq!(spell_events(state), expected);
         assert_eq!(zone(state, piledriver), Zone::Battlefield);
         assert_eq!(
             state.objects.get(piledriver).damage,
@@ -1384,7 +1412,12 @@ mod fire_ice {
         assert_eq!(state.players[caster.opponent().index()].life, 19);
         assert_eq!(state.players[caster.index()].life, 20);
 
-        // A ceased copy still says Stack but has no row or physical destination.
+        check_ceased(state, copy);
+    }
+
+    // A ceased copy still says Stack but has no row or physical destination.
+    fn check_ceased(state: &GameState, copy: ObjectId) {
+        let printed = mana_colors_mask(&[U, R]);
         assert!(state.stack.iter().all(|row| row.source != copy));
         assert_eq!(zone(state, copy), Zone::Stack);
         assert_eq!(state.objects.get(copy).v4.effective_color_mask, printed);
@@ -1408,10 +1441,10 @@ mod fire_ice {
         resolve_copy(state, piledriver, blue);
         assert_eq!(state.stack[0], original);
         assert_eq!(object_color_mask(state, fire), color);
-        let mut expected = fire_events(state);
+        let mut expected = spell_events(state);
         expected.extend(fire_shares(&original, piledriver, blue));
         settled(state);
-        assert_eq!(fire_events(state), expected);
+        assert_eq!(spell_events(state), expected);
         assert_eq!(state.players[opponent.index()].life, 18);
         assert_eq!(state.players[caster.index()].life, 20);
         if blue {
@@ -1444,7 +1477,7 @@ mod fire_ice {
             picks.reverse();
         }
         announce(state, fire, R);
-        keep_fire_targets(state, fire, chandra, &[R], &menu, picks);
+        keep_targets(state, fire, chandra, Normal, &[R], &menu, &picks);
     }
 
     #[test]
@@ -1465,22 +1498,12 @@ mod fire_ice {
             let opponent = caster.opponent();
             let negate = put(&mut state, opponent, "Negate", Zone::Hand);
             copy_red_fire(&mut state, fire, piledriver, chandra, true);
-            let copy = state.stack[1].clone();
-            replay_paid(&mut state, |game| {
-                pass_to(game, opponent);
-                announce(game, negate, U);
-                let menu = [Object(fire), Object(copy.source)];
-                target_and_pay(game, negate, Normal, &[U], &menu, &[Object(fire)]);
-                assert_eq!(game.stack.len(), 3);
-                replay_paid(game, |branch| {
-                    pass_until(branch, |s| zone(s, negate) == Zone::Graveyard);
-                    assert_eq!(branch.stack.len(), 1);
-                    assert_eq!(branch.stack[0], copy);
-                    assert_eq!(zone(branch, fire), Zone::Graveyard);
-                    assert_eq!(object_color_mask(branch, fire), mana_colors_mask(&[U, R]));
-                    resolve_copy(branch, piledriver, false);
-                    assert!(branch.stack.is_empty());
-                });
+            let menu = [Object(fire), Object(state.stack[1].source)];
+            respond(&mut state, negate, U, &[U], &menu, fire, |branch| {
+                assert_eq!(zone(branch, fire), Zone::Graveyard);
+                assert_eq!(object_color_mask(branch, fire), mana_colors_mask(&[U, R]));
+                resolve_copy(branch, piledriver, false);
+                assert!(branch.stack.is_empty());
             });
         }
     }
@@ -1490,7 +1513,7 @@ mod fire_ice {
         for caster in [P0, P1] {
             let (mut state, fire, piledriver, chandra) = chandra_scene(caster);
             let opponent = caster.opponent();
-            let (painter, lattice, remove) = announce_under_lattice(&mut state, fire);
+            let (painter, lattice, remove) = announce_under_lattice(&mut state, fire, Normal);
             let mut artifacts = [
                 Object(chandra),
                 Object(painter),
@@ -1504,19 +1527,295 @@ mod fire_ice {
             menu.retain(|&target| target != Object(lattice));
             menu.extend([Player(P0), Player(P1)]);
             let picks = [Object(piledriver), Player(opponent)];
-            keep_fire_targets(&mut state, fire, chandra, &[], &menu, picks);
+            keep_targets(&mut state, fire, chandra, Normal, &[], &menu, &picks);
+            respond(&mut state, remove, W, &[], &artifacts, lattice, |branch| {
+                assert_eq!(zone(branch, lattice), Zone::Graveyard);
+                assert_eq!(zone(branch, painter), Zone::Battlefield);
+                resolve_both(branch, piledriver, true);
+            });
+        }
+    }
+
+    fn put_acolyte(state: &mut GameState, caster: PlayerId) -> ObjectId {
+        let opponent = caster.opponent();
+        put(state, opponent, "Crimson Acolyte", Zone::Battlefield)
+    }
+
+    #[test]
+    fn physical_ice_taps_crimson_acolyte_without_a_copy() {
+        for caster in [P0, P1] {
+            let (mut state, ice, piledriver) = scene(caster);
+            let acolyte = put_acolyte(&mut state, caster);
+            // Give the cast offer an unprotected permanent before Ice is selected.
+            let island = put(&mut state, caster.opponent(), "Island", Zone::Battlefield);
+            let menu = [Object(acolyte), Object(island)];
+            let top = state.players[caster.index()].library[0];
+            announce(&mut state, ice, U);
+            target_and_pay(&mut state, ice, Omen, &[U], &menu, &[Object(acolyte)]);
+            replay_paid(&mut state, settled);
+            check_result(&state, ice, &[U, R], &[]);
+            assert!(!state.objects.get(piledriver).tapped);
+            assert!(!state.objects.get(island).tapped);
+            assert!(state.objects.get(acolyte).tapped);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            assert_eq!(
+                spell_events(&state),
+                [
+                    Tap { object: acolyte },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn ice_draws_without_tapping_city_of_brass_again() {
+        for caster in [P0, P1] {
+            let (mut state, ice, _) = scene(caster);
+            let city = put(&mut state, caster, "City of Brass", Zone::Battlefield);
+            let top = state.players[caster.index()].library[0];
+            act(&mut state, Action::ActivateManaAbilityChoice(city, U));
+            settled(&mut state);
+            assert!(state.objects.get(city).tapped);
+            assert_eq!(state.players[caster.index()].life, 19);
+            assert_eq!(state.players[caster.index()].mana_pool[U.pool_index()], 1);
+
+            pool(&mut state, caster, &[], 1);
+            assert_eq!(priority(&mut state).0, [ice]);
+            act(&mut state, Action::CastSpell(ice));
+            let target = [Object(city)];
+            target_and_pay(&mut state, ice, Omen, &[U], &target, &target);
+            replay_paid(&mut state, settled);
+            assert_eq!(
+                spell_events(&state),
+                [
+                    Tap { object: city },
+                    Damage {
+                        source: city,
+                        target: Player(caster),
+                        amount: 1,
+                    },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+            assert_eq!(state.players[caster.index()].life, 19);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            assert!(state.objects.get(city).tapped);
+            assert_eq!(zone(&state, ice), Zone::Graveyard);
+        }
+    }
+
+    fn copy_blue_ice(state: &mut GameState, ice: ObjectId, chandra: ObjectId) -> ObjectId {
+        let caster = state.objects.get(ice).owner;
+        let acolyte = put_acolyte(state, caster);
+        // Piledriver's protection from blue excludes it from both menus.
+        let mut menu = [Object(chandra), Object(acolyte)];
+        if caster == P1 {
+            menu.reverse();
+        }
+        announce(state, ice, U);
+        keep_targets(state, ice, chandra, Omen, &[U], &menu, &[Object(acolyte)]);
+        acolyte
+    }
+
+    fn resolve_ice_copy(state: &mut GameState, acolyte: ObjectId) {
+        let item = state.stack.last().unwrap().clone();
+        let (created, ceased) = copy_markers(state, &item);
+        let player = item.controller;
+        let library = state.players[player.index()].library.clone();
+        assert_eq!(
+            object_color_mask(state, item.source),
+            mana_colors_mask(&[U])
+        );
+        assert!(!state.objects.get(acolyte).tapped);
+        assert_eq!(state.players[player.index()].draws_this_turn, 0);
+        let remaining = state.stack.len() - 1;
+        pass_until(state, |game| game.stack.len() == remaining);
+        assert_eq!(
+            spell_events(state),
+            [
+                created,
+                Tap { object: acolyte },
+                Draw {
+                    player,
+                    object: Some(library[0]),
+                },
+                ceased,
+            ]
+        );
+        assert!(state.objects.get(acolyte).tapped);
+        assert_eq!(zone(state, acolyte), Zone::Battlefield);
+        let seat = &state.players[player.index()];
+        assert_eq!(seat.draws_this_turn, 1);
+        assert_eq!(seat.hand, [library[0]]);
+        assert_eq!(seat.library, &library[1..]);
+        check_ceased(state, item.source);
+    }
+
+    fn draw_with_original_ice(state: &mut GameState, player: PlayerId, top: ObjectId) {
+        // The caller has checked the exact sequence through the copy's departure.
+        let mut expected = spell_events(state);
+        expected.push(Draw {
+            player,
+            object: Some(top),
+        });
+        settled(state);
+        assert_eq!(spell_events(state), expected);
+    }
+
+    #[test]
+    fn chandras_ice_copy_taps_crimson_acolyte_and_draws_before_the_original() {
+        for caster in [P0, P1] {
+            let (mut state, ice, piledriver, chandra) = chandra_scene(caster);
+            let acolyte = copy_blue_ice(&mut state, ice, chandra);
+            let original = state.stack[0].clone();
+            let library = state.players[caster.index()].library.clone();
             replay_paid(&mut state, |game| {
-                pass_to(game, opponent);
-                announce(game, remove, W);
-                target_and_pay(game, remove, Normal, &[], &artifacts, &[Object(lattice)]);
-                assert_eq!(game.stack.len(), 3);
-                replay_paid(game, |branch| {
-                    pass_until(branch, |s| zone(s, remove) == Zone::Graveyard);
-                    assert_eq!(branch.stack.len(), 2);
-                    assert_eq!(zone(branch, lattice), Zone::Graveyard);
-                    assert_eq!(zone(branch, painter), Zone::Battlefield);
-                    resolve_both(branch, piledriver, true);
+                resolve_ice_copy(game, acolyte);
+                assert_eq!(game.stack[0], original);
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                draw_with_original_ice(game, caster, library[1]);
+                check_result(game, ice, &[U, R], &[]);
+                let seat = &game.players[caster.index()];
+                assert_eq!(seat.draws_this_turn, 2);
+                assert_eq!(seat.hand, &library[..2]);
+                assert_eq!(seat.library, &library[2..]);
+                assert_eq!(seat.graveyard, [ice]);
+                assert!(game.objects.get(acolyte).tapped);
+                assert!(!game.objects.get(piledriver).tapped);
+            });
+        }
+    }
+
+    #[test]
+    fn chandras_ice_copy_taps_and_draws_after_negate_counters_the_original() {
+        for caster in [P0, P1] {
+            let (mut state, ice, _, chandra) = chandra_scene(caster);
+            let negate = put(&mut state, caster.opponent(), "Negate", Zone::Hand);
+            let acolyte = copy_blue_ice(&mut state, ice, chandra);
+            let menu = [Object(ice), Object(state.stack[1].source)];
+            respond(&mut state, negate, U, &[U], &menu, ice, |game| {
+                assert_eq!(game.players[caster.index()].graveyard, [ice]);
+                assert_eq!(game.players[caster.opponent().index()].graveyard, [negate]);
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U, R]));
+                resolve_ice_copy(game, acolyte);
+                check_result(game, ice, &[U, R], &[]);
+            });
+        }
+    }
+
+    #[test]
+    fn chandras_ice_copy_taps_before_its_draw_is_dredged() {
+        for caster in [P0, P1] {
+            let (mut state, ice, _, chandra) = chandra_scene(caster);
+            let thug = put(&mut state, caster, "Golgari Thug", Zone::Graveyard);
+            let acolyte = copy_blue_ice(&mut state, ice, chandra);
+            let spells = state.stack.clone();
+            let copy = spells[1].source;
+            let library = state.players[caster.index()].library.clone();
+            replay_paid(&mut state, |game| {
+                let (created, ceased) = copy_markers(game, &spells[1]);
+                let prompt = settle(game).expect("the copy offers dredge");
+                assert_eq!(
+                    prompt,
+                    Decision::ChooseEffectTargets {
+                        player: caster,
+                        source: copy,
+                        selected_count: 0,
+                        min_targets: 0,
+                        max_targets: 1,
+                        legal_targets: vec![Object(thug)],
+                        can_finish: true,
+                    }
+                );
+                assert_eq!(game.stack, spells);
+                assert_eq!(
+                    spell_events(game),
+                    [created.clone(), Tap { object: acolyte }]
+                );
+                assert!(game.objects.get(acolyte).tapped);
+                assert_eq!(game.players[caster.index()].library, library);
+                assert_eq!(object_color_mask(game, copy), mana_colors_mask(&[U]));
+                assert_eq!(
+                    game.objects.get(copy).v4.effective_color_mask,
+                    mana_colors_mask(&[U, R])
+                );
+                replay_decision(game, prompt, |branch| {
+                    act(branch, Action::ChooseEffectTarget(Object(thug)));
+                    pass_until(branch, |s| s.stack.len() == 1);
+                    assert_eq!(branch.stack[0], spells[0]);
+                    assert_eq!(
+                        spell_events(branch),
+                        [created.clone(), Tap { object: acolyte }, ceased.clone()]
+                    );
+                    check_ceased(branch, copy);
+                    let seat = &branch.players[caster.index()];
+                    assert_eq!(seat.draws_this_turn, 0);
+                    assert_eq!(seat.hand, [thug]);
+                    assert_eq!(seat.library, &library[4..]);
+                    for &milled in &library[..4] {
+                        assert_eq!(zone(branch, milled), Zone::Graveyard);
+                    }
+                    draw_with_original_ice(branch, caster, library[4]);
+                    check_result(branch, ice, &[U, R], &[]);
+                    let seat = &branch.players[caster.index()];
+                    assert_eq!(seat.draws_this_turn, 1);
+                    assert_eq!(seat.hand, [thug, library[4]]);
+                    assert_eq!(seat.library, &library[5..]);
                 });
+            });
+        }
+    }
+
+    #[test]
+    fn chandras_ice_copy_and_original_lose_acolyte_when_painter_adds_red() {
+        for caster in [P0, P1] {
+            let (mut state, ice, piledriver, chandra) = chandra_scene(caster);
+            let acolyte = put_acolyte(&mut state, caster);
+            let (painter, lattice, remove) = announce_under_lattice(&mut state, ice, Omen);
+            let mut menu = [
+                Object(chandra),
+                Object(painter),
+                Object(lattice),
+                Object(piledriver),
+                Object(acolyte),
+            ];
+            if caster == P1 {
+                menu.rotate_right(2);
+            }
+            keep_targets(
+                &mut state,
+                ice,
+                chandra,
+                Omen,
+                &[],
+                &menu,
+                &[Object(acolyte)],
+            );
+            let copy = state.stack[1].clone();
+            let library = state.players[caster.index()].library.clone();
+            respond(&mut state, remove, W, &[], &menu, lattice, |game| {
+                assert_eq!(zone(game, lattice), Zone::Graveyard);
+                assert_eq!(zone(game, painter), Zone::Battlefield);
+                for id in [ice, copy.source] {
+                    assert_eq!(object_color_mask(game, id), mana_colors_mask(&[U, R]));
+                }
+                let (created, ceased) = copy_markers(game, &copy);
+                settled(game);
+                assert_eq!(spell_events(game), [created, ceased]);
+                check_ceased(game, copy.source);
+                check_result(game, ice, &[U, R], &[]);
+                assert!(!game.objects.get(acolyte).tapped);
+                let seat = &game.players[caster.index()];
+                assert_eq!(seat.draws_this_turn, 0);
+                assert!(seat.hand.is_empty());
+                assert_eq!(seat.library, library);
             });
         }
     }

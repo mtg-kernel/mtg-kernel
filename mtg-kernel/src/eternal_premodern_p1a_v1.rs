@@ -1468,7 +1468,27 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
 }
 
 fn tap_ice_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
-    if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AnyPermanent) {
+    let target = |game: &GameState| legal_object_target(ctx, game, 0, TargetSpec::AnyPermanent);
+    let legal = if let Some(source) = state.objects.try_get(ctx.source).filter(|source| {
+        source.spell_copy_origin.is_some()
+            && source.zone == Zone::Stack
+            && ctx.stack_item_id.is_some()
+            && crate::eternal_premodern_p3d_v1::resolving_source(state) == Some(ctx.source)
+    }) {
+        // IceV1 identifies the half after the copy's row is popped. Supply its
+        // intrinsic colors only for the read-only query, before any event or draw.
+        let printed = source.v4.effective_color_mask;
+        let def = &CARD_DEFS[usize::from(source.card_def)];
+        state.objects.get_mut(ctx.source).v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, true);
+        let result = target(state);
+        state.objects.get_mut(ctx.source).v4.effective_color_mask = printed;
+        result
+    } else {
+        target(state)
+    };
+    // A tapped permanent stays legal for Ice, but only an untapped one can become tapped.
+    if let Some(object) = legal.filter(|&object| !state.objects.get(object).tapped) {
         event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
     }
     Ok(())
