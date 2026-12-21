@@ -4326,7 +4326,10 @@ fn collect_episode_hooked_with_options_v1(
                     search_played: (!search_played.is_empty()).then_some(search_played),
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
-                validate_trajectory(&result)?;
+                // D9 deals from the episode seed but samples from the attempt's
+                // two physical-seat streams. Replay the pair used at reset.
+                let play_seeds = play.is_some().then_some(seeds);
+                validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
@@ -5134,6 +5137,14 @@ fn validate_actual_behaviors_v1(
 }
 
 fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
+    // Stored trajectories always replay from their recorded episode seed.
+    validate_trajectory_with_play_seeds_v1(t, None)
+}
+
+fn validate_trajectory_with_play_seeds_v1(
+    t: &ExpandedTrajectoryV1,
+    play_seeds: Option<[u64; 2]>,
+) -> Result<(), String> {
     validate_behavior_shape_v1(t)?;
     validate_opening_record_v1(&t.episode, t.opening_record.as_ref())?;
     // FlatV7 and FlatV8 resolve to the V4 generation (`resolve_contract_v1`)
@@ -5211,6 +5222,18 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             &replayed
         }
     };
+    if let Some(seeds) = play_seeds {
+        return validate_episode_records_with_seeds_v1(
+            t.episode.configurations()?,
+            &t.episode,
+            &t.configuration_sha256,
+            decisions,
+            &t.terminal,
+            t.learner_sampler.as_deref(),
+            None,
+            seeds,
+        );
+    }
     validate_episode_records_with_learner_sampler_v1(
         &t.episode,
         &t.configuration_sha256,
@@ -5308,7 +5331,37 @@ fn validate_episode_records_with_search_v1(
     decisions: &[DecisionRecordV1],
     terminal: &RlSessionTerminalV1,
     learner_sampler: Option<&str>,
+    search: Option<(u8, SeatRowCheckV1<'_>)>,
+) -> Result<(), String> {
+    validate_episode_records_with_seeds_v1(
+        configs,
+        episode,
+        configuration_sha256,
+        decisions,
+        terminal,
+        learner_sampler,
+        search,
+        paired_policy_seeds_v1(episode.seed),
+    )
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A successful collector outcome alone cannot show that live replay ran.
+    static LAST_REPLAYED_SEEDS_V1: std::cell::Cell<Option<[u64; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_episode_records_with_seeds_v1(
+    configs: [DeckConfigurationV1; 2],
+    episode: &ExpandedEpisodeV1,
+    configuration_sha256: &[String; 2],
+    decisions: &[DecisionRecordV1],
+    terminal: &RlSessionTerminalV1,
+    learner_sampler: Option<&str>,
     mut search: Option<(u8, SeatRowCheckV1<'_>)>,
+    seeds: [u64; 2],
 ) -> Result<(), String> {
     ensure(
         learner_sampler.is_none_or(|identity| {
@@ -5384,7 +5437,7 @@ fn validate_episode_records_with_search_v1(
     )?;
     let mut physical = physical_offset;
     let mut index = 0usize;
-    let mut rng = paired_policy_seeds_v1(episode.seed).map(SplitMix64::seed);
+    let mut rng = seeds.map(SplitMix64::seed);
     let mut sampler = WideCategoricalScratchV1::default();
     let mut unclamped = UnclampedSoftmaxScratchV1::default();
     let mut uniform_zeros = Vec::new();
@@ -5504,7 +5557,10 @@ fn validate_episode_records_with_search_v1(
     ensure(
         physical == terminal.physical_decision_count,
         "terminal physical count differs",
-    )
+    )?;
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    LAST_REPLAYED_SEEDS_V1.set(Some(seeds));
+    Ok(())
 }
 
 /// `(terminal_return, episode_ordinal, rows)`. `episode_ordinal` is this
