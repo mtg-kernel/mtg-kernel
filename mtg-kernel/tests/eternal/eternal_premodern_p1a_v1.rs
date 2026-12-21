@@ -1546,13 +1546,16 @@ mod fire_ice {
         for caster in [P0, P1] {
             let (mut state, ice, piledriver) = scene(caster);
             let acolyte = put_acolyte(&mut state, caster);
-            let only = [Object(acolyte)];
+            // Give the cast offer an unprotected permanent before Ice is selected.
+            let island = put(&mut state, caster.opponent(), "Island", Zone::Battlefield);
+            let menu = [Object(acolyte), Object(island)];
             let top = state.players[caster.index()].library[0];
             announce(&mut state, ice, U);
-            target_and_pay(&mut state, ice, Omen, &[U], &only, &only);
+            target_and_pay(&mut state, ice, Omen, &[U], &menu, &[Object(acolyte)]);
             replay_paid(&mut state, settled);
             check_result(&state, ice, &[U, R], &[]);
             assert!(!state.objects.get(piledriver).tapped);
+            assert!(!state.objects.get(island).tapped);
             assert!(state.objects.get(acolyte).tapped);
             assert_eq!(state.players[caster.index()].hand, [top]);
             assert_eq!(
