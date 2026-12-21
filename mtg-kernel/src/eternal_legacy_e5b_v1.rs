@@ -2584,13 +2584,14 @@ fn raptor_exile(state: &mut GameState, ctx: &ExecCtx) -> Option<EffectObjectBind
     None
 }
 
-/// Whether `player` controls a red permanent other than `source`.
-fn controls_other_red_permanent(state: &GameState, player: PlayerId, source: ObjectId) -> bool {
+/// Only the original Ajani is excluded. A returned Ajani is a new permanent.
+fn controls_other_red_permanent(ctx: &ExecCtx, state: &GameState) -> bool {
     use crate::eternal_legacy_e9a_v1::statics::card_has_color;
 
-    controlled_permanents(state, player)
+    let source = live_ability_source(ctx, state);
+    controlled_permanents(state, ctx.controller)
         .into_iter()
-        .any(|object| object != source && card_has_color(state, object, ManaColor::R))
+        .any(|object| Some(object) != source && card_has_color(state, object, ManaColor::R))
 }
 
 /// The creatures `player` controls.
@@ -2988,14 +2989,14 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         }
         E5bOpV1::AjaniTokenThenDamageV1 => {
             crate::effect::try_execute_v1(&create_cat_warrior(), ctx, state)?;
-            if controls_other_red_permanent(state, controller, ctx.source) {
+            if controls_other_red_permanent(ctx, state) {
                 if let Some(source) = ctx.ability_source_contract {
                     queue_trigger(state, source, controller, E5bOpV1::AjaniDamageV1);
                 }
             }
         }
         E5bOpV1::AjaniDamageV1 => {
-            if controls_other_red_permanent(state, controller, ctx.source) {
+            if controls_other_red_permanent(ctx, state) {
                 let amount = i32::try_from(creature_count(state, controller)).unwrap_or(i32::MAX);
                 crate::effect::execute(
                     &EffectOp::DealDamage {
