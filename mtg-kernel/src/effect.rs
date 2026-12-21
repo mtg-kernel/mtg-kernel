@@ -5456,6 +5456,10 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
         None
     };
     let exact_five = matches!(purpose, EffectTargetSelectionPurpose::SelectObjectsV1 { rule, .. } if rule.action == ObjectSelectionActionV1::TapFiveThenTransformSource);
+    let ugin_search = matches!(
+        purpose,
+        EffectTargetSelectionPurpose::EternalV1 { choice } if choice.is_ugin_search()
+    );
     let neutral_choices = state.engine.spellbench_neutral_v1.choices;
     let continuation = state.engine.pending_effect.as_mut().unwrap();
     let PendingEffectChoice::SelectTargets {
@@ -5484,7 +5488,8 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
     {
         selected.append(legal);
     }
-    if selected.len() == usize::from(*max_targets) {
+    // Auto-finishing Ugin's search would reveal that this was the last match.
+    if selected.len() == usize::from(*max_targets) && !ugin_search {
         complete_resumable_target_selection(continuation, fiend_artisan, neutral_choices)?;
     }
     squad_rallier_resolution_v1::record_boundary(state)?;

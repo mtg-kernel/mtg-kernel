@@ -26091,8 +26091,11 @@ pub(crate) fn validate_pending_cast_metered(
         crate::eternal_legacy_e8a_v1::bitter_triumph_from_library(def, pending.origin_zone, method);
     let citadel_choice = library_triumph && citadel_cast;
     if library_triumph
-        && crate::eternal_e5a_v1::permissions::library_cast_payment(state, pending.controller, def)
-            != Some(citadel_cast)
+        && crate::eternal_e5a_v1::permissions::library_cast_payment(
+            state,
+            pending.controller,
+            pending.spell,
+        ) != Some(citadel_cast)
     {
         return Err("Bitter Triumph's library payment disagrees with its permission".into());
     }

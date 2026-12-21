@@ -40,8 +40,7 @@ pub(crate) fn library_top_cast(
     if !is_library_top(state, player, card) {
         return None;
     }
-    let def = CARD_DEFS.get(state.objects.get(card).card_def as usize)?;
-    library_cast_payment(state, player, def)
+    library_cast_payment(state, player, card)
 }
 
 /// Also checkable while announcing a spell, after it has left the library
@@ -49,8 +48,9 @@ pub(crate) fn library_top_cast(
 pub(crate) fn library_cast_payment(
     state: &GameState,
     player: PlayerId,
-    def: &CardDef,
+    card: ObjectId,
 ) -> Option<bool> {
+    let def = super::definition(state, card)?;
     if def.has_type(CardType::Land) || !def.is_castable() {
         return None;
     }
@@ -59,22 +59,24 @@ pub(crate) fn library_cast_payment(
     {
         return Some(true);
     }
-    library_mana_source(state, player, def).map(|_| false)
+    library_mana_source(state, player, card, def).map(|_| false)
 }
 
-fn forge_can_cast(state: &GameState, def: &CardDef, finalized: bool) -> bool {
-    // A later Painter's Servant cannot revoke a completed cast.
-    def.has_type(CardType::Artifact)
-        || (def.colors.is_empty()
-            && (finalized || crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0))
+fn forge_can_cast(state: &GameState, card: ObjectId, def: &CardDef) -> bool {
+    def.has_type(CardType::Artifact) || super::is_colorless(state, card)
 }
 
 /// The permission to pay the spell's mana cost, independent of Citadel.
-fn library_mana_source(state: &GameState, player: PlayerId, def: &CardDef) -> Option<ObjectId> {
+fn library_mana_source(
+    state: &GameState,
+    player: PlayerId,
+    card: ObjectId,
+    def: &CardDef,
+) -> Option<ObjectId> {
     crate::eternal_premodern_p2a_v1::statics::future_sight_source(state, player).or_else(|| {
         super::active_permanents(state, MYSTIC_FORGE, Some(player))
             .next()
-            .filter(|_| forge_can_cast(state, def, false))
+            .filter(|_| forge_can_cast(state, card, def))
     })
 }
 
@@ -187,7 +189,7 @@ fn library_tap_source(state: &GameState, player: PlayerId, card: ObjectId) -> Op
     if !crate::engine::printed_tap_payment(def) || !is_library_top(state, player, card) {
         return None;
     }
-    library_mana_source(state, player, def)
+    library_mana_source(state, player, card, def)
 }
 
 fn library_paid_mode_allowed(
@@ -257,8 +259,14 @@ fn recorded_paid_mode(
     if expected_method == CastMethodV4::Alternative {
         let def = super::definition(state, card)?;
         let finalized = origin.finalized_method.is_some();
-        let grants_mana =
-            name == FUTURE_SIGHT || (name == MYSTIC_FORGE && forge_can_cast(state, def, finalized));
+        // Forge checks the spell's colors before payment. Afterward the
+        // recorded grant and publication survive a change of color.
+        let grants_mana = name == FUTURE_SIGHT
+            || (name == MYSTIC_FORGE
+                && match origin.finalized_method {
+                    None => forge_can_cast(state, card, def),
+                    Some(method) => method == expected_method,
+                });
         if !grants_mana || !crate::engine::printed_tap_payment(def) || (cast.pay_life && finalized)
         {
             return None;
