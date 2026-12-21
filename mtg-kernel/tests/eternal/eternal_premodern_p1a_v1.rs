@@ -917,19 +917,19 @@ mod fire_ice {
     use ManaColor::{R, U, W};
     use Target::{Object, Player};
 
-    fn scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    fn protected_scene(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
         let mut state = islands();
         state.active_player = caster;
         state.priority_player = caster;
-        let piledriver = put(
-            &mut state,
-            caster.opponent(),
-            "Goblin Piledriver",
-            Zone::Battlefield,
-        );
+        let target = put(&mut state, caster.opponent(), creature, Zone::Battlefield);
         let spell = put(&mut state, caster, "Fire // Ice", Zone::Hand);
-        assert_eq!(power_toughness(&state, piledriver), (1, 2));
         assert_eq!(object_color_mask(&state, spell), mana_colors_mask(&[U, R]));
+        (state, spell, target)
+    }
+
+    fn scene(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let (state, spell, piledriver) = protected_scene(caster, "Goblin Piledriver");
+        assert_eq!(power_toughness(&state, piledriver), (1, 2));
         (state, spell, piledriver)
     }
 
@@ -1539,6 +1539,748 @@ mod fire_ice {
     fn put_acolyte(state: &mut GameState, caster: PlayerId) -> ObjectId {
         let opponent = caster.opponent();
         put(state, opponent, "Crimson Acolyte", Zone::Battlefield)
+    }
+
+    fn check_offer(state: &mut GameState, spell: ObjectId, offered: bool) {
+        let card = state.objects.get(spell).clone();
+        let player = card.owner;
+        assert_eq!(card.zone, Zone::Hand);
+        let mana = state.players[player.index()].mana_pool;
+        let decision = next(state);
+        let Decision::CastSpellOrPass {
+            player: actor,
+            castable_spells,
+            ..
+        } = &decision
+        else {
+            panic!("expected priority, got {decision:?}");
+        };
+        assert_eq!(*actor, player);
+        assert_eq!(
+            castable_spells.as_slice(),
+            offered.then_some(spell).as_slice()
+        );
+        replay_decision(state, decision, |game| {
+            assert_eq!(game.objects.get(spell), &card);
+            assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[U, R]));
+            assert_eq!(game.players[player.index()].mana_pool, mana);
+            assert!(game.engine.pending_cast.is_none());
+            if offered {
+                act(game, Action::CastSpell(spell));
+            }
+        });
+    }
+
+    fn resolve_offer(
+        state: &mut GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        color: ManaColor,
+        menu: &[Target],
+        picks: &[Target],
+    ) {
+        // Check the full menu, cost and contracts without a reload, then
+        // compare with a fresh checkpoint at each pick and at paid priority.
+        let mut uninterrupted = state.clone();
+        target_and_pay(&mut uninterrupted, spell, method, &[color], menu, picks);
+        for &pick in picks {
+            let decision = next(state);
+            replay_decision(state, decision, |game| {
+                act(game, Action::ChooseTarget(pick))
+            });
+        }
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(*state, uninterrupted);
+        replay_paid(state, settled);
+    }
+
+    fn resolve_piledriver_offer(
+        state: &mut GameState,
+        fire: ObjectId,
+        piledriver: ObjectId,
+        menu: &[Target],
+    ) {
+        let goblin = Object(piledriver);
+        resolve_offer(state, fire, Normal, R, menu, &[goblin; 2]);
+        check_result(state, fire, &[U, R], &[(goblin, 2)]);
+        assert_eq!(zone(state, piledriver), Zone::Graveyard);
+    }
+
+    fn resolve_acolyte_offer(
+        state: &mut GameState,
+        ice: ObjectId,
+        piledriver: ObjectId,
+        acolyte: ObjectId,
+    ) {
+        let caster = state.objects.get(ice).owner;
+        let top = state.players[caster.index()].library[0];
+        let target = [Object(acolyte)];
+        resolve_offer(state, ice, Omen, U, &target, &target);
+        check_result(state, ice, &[U, R], &[]);
+        assert_eq!(zone(state, piledriver), Zone::Battlefield);
+        assert!(!state.objects.get(piledriver).tapped);
+        assert_eq!(state.objects.get(piledriver).damage, 0);
+        assert!(state.objects.get(acolyte).tapped);
+        assert_eq!(state.players[caster.index()].graveyard, [ice]);
+        assert_eq!(state.players[caster.index()].hand, [top]);
+        assert_eq!(
+            spell_events(state),
+            [
+                Tap { object: acolyte },
+                Draw {
+                    player: caster,
+                    object: Some(top),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ice_is_offered_with_only_piledriver_and_crimson_acolyte() {
+        for caster in [P0, P1] {
+            let (mut state, ice, piledriver) = scene(caster);
+            let acolyte = put_acolyte(&mut state, caster);
+            assert!(state.players[caster.index()].battlefield.is_empty());
+            assert_eq!(
+                state.players[caster.opponent().index()].battlefield,
+                [piledriver, acolyte]
+            );
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, true);
+            resolve_acolyte_offer(&mut state, ice, piledriver, acolyte);
+        }
+    }
+
+    #[test]
+    fn ice_is_unavailable_with_piledriver_alone_and_no_red_mana() {
+        for caster in [P0, P1] {
+            let (mut state, ice, _) = scene(caster);
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, false);
+            assert!(state.stack.is_empty());
+            assert!(spell_events(&state).is_empty());
+        }
+    }
+
+    fn scarlett_ice_offer(
+        caster: PlayerId,
+        creature: &str,
+        offered: bool,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let opponent = caster.opponent();
+        let mut state = islands();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let target = put(&mut state, opponent, creature, Zone::Battlefield);
+        let scarlett = put(&mut state, caster, "Headliner Scarlett", Zone::Battlefield);
+        let ice = put(&mut state, caster, "Fire // Ice", Zone::Library);
+        let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+        pass_until(&mut state, |s| {
+            s.active_player == caster && s.step == Step::Upkeep && !s.stack.is_empty()
+        });
+        assert_eq!(state.stack.last().unwrap().source, scarlett);
+        settled(&mut state);
+        assert_eq!(state.exile, [ice]);
+
+        // Remove Scarlett after her trigger resolves so Ice has no fallback target.
+        pool(&mut state, caster, &[R], 0);
+        cast(&mut state, bolt, &[Object(scarlett)]);
+        replay_paid(&mut state, settled);
+        check_result(&state, bolt, &[R], &[(Object(scarlett), 3)]);
+        assert_eq!(zone(&state, scarlett), Zone::Graveyard);
+        assert!(state.players[caster.index()].battlefield.is_empty());
+        assert_eq!(state.players[opponent.index()].battlefield, [target]);
+        assert!(!state.objects.get(target).tapped);
+        assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        pool(&mut state, caster, &[U], 1);
+
+        let card = state.objects.get(ice).clone();
+        assert_eq!(card.zone, Zone::Exile);
+        assert_eq!(card.v4.face_down_v1.unwrap().lookers, 1 << caster.index());
+        let permission = engine::PlayPermission {
+            object: ice,
+            holder: caster,
+            zone_change_generation: card.zone_change_count,
+            play_or_cast: engine::PlayOrCast::Cast,
+            expiry: engine::PlayPermissionExpiry::EndOfTurn,
+            without_mana_cost: Default::default(),
+            any_mana_type: Default::default(),
+        };
+        assert_eq!(state.engine.exile_play_permissions, [permission]);
+        let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+        let views = |game: &GameState| {
+            [caster, opponent]
+                .map(|viewer| mtg_kernel::rl::observe_v2(game, &surface, viewer, 0).unwrap())
+        };
+        let before = views(&state);
+        assert_eq!(before[0].known_face_down_cards.len(), 1);
+        assert_eq!(before[0].known_face_down_cards[0].card_db_id, card.card_def);
+        assert!(before[1].known_face_down_cards.is_empty());
+        let decision = next(&mut state);
+        assert!(
+            matches!(
+                &decision,
+                Decision::CastSpellOrPass { player, castable_spells, .. }
+                    if *player == caster && castable_spells.as_slice() == offered.then_some(ice).as_slice()
+            ),
+            "{creature}: {decision:?}"
+        );
+        replay_decision(&mut state, decision, |game| {
+            assert_eq!(game.objects.get(ice), &card);
+            assert_eq!(object_color_mask(game, ice), 0);
+            assert_eq!(game.engine.exile_play_permissions, [permission]);
+            assert_eq!(views(game), before);
+            assert!(game.engine.pending_cast.is_none());
+            if offered {
+                act(game, Action::CastSpell(ice));
+            }
+        });
+        (state, ice, target)
+    }
+
+    #[test]
+    fn scarlett_does_not_offer_ice_against_a_lone_protected_permanent() {
+        for caster in [P0, P1] {
+            for creature in [
+                "Guardian of the Guildpact",
+                "Goblin Piledriver",
+                "Emrakul, the Aeons Torn",
+            ] {
+                scarlett_ice_offer(caster, creature, false);
+            }
+        }
+    }
+
+    #[test]
+    fn scarlett_offers_ice_from_concealed_exile_to_tap_crimson_acolyte() {
+        use mtg_kernel::state::{SpellCastOriginV4, SpellCastRouteV4};
+
+        for caster in [P0, P1] {
+            let (mut state, ice, acolyte) = scarlett_ice_offer(caster, "Crimson Acolyte", true);
+            let generation = state.engine.exile_play_permissions[0].zone_change_generation;
+            let top = state.players[caster.index()].library[0];
+            let pick = Object(acolyte);
+            let decision = next(&mut state);
+            assert_eq!(
+                decision,
+                Decision::ChooseTargets {
+                    player: caster,
+                    spell: ice,
+                    remaining: 1,
+                    legal_targets: vec![pick],
+                    can_finish: false,
+                }
+            );
+            replay_decision(&mut state, decision, |game| {
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                act(game, Action::ChooseTarget(pick));
+            });
+            replay_paid(&mut state, |game| {
+                assert_eq!(game.players[caster.index()].mana_pool, [0; 6]);
+                assert!(game.exile.is_empty());
+                let card = game.objects.get(ice);
+                assert_eq!(card.zone, Zone::Stack);
+                assert!(card.v4.face_down_v1.is_none());
+                assert_eq!(card.zone_change_count, generation + 1);
+                assert_eq!(
+                    card.v4.spell_cast_origin,
+                    Some(SpellCastOriginV4 {
+                        origin_zone: Zone::Exile,
+                        origin_zone_change_count: generation,
+                        route: SpellCastRouteV4::ExilePermission {
+                            holder: caster,
+                            permission_zone_change_count: generation,
+                        },
+                        finalized_method: Some(Omen),
+                    })
+                );
+                assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                let item = game.stack.last().unwrap();
+                assert_eq!(item.source, ice);
+                assert_eq!(
+                    item.v4.source_contract,
+                    Some(StackSourceContractV4::capture(game, ice, Omen))
+                );
+                assert_eq!(item.targets, [pick]);
+                assert_eq!(
+                    item.v4.target_contracts,
+                    [StackTargetContractV4::try_capture(game, pick).unwrap()]
+                );
+                settled(game);
+            });
+            assert_eq!(zone(&state, ice), Zone::Graveyard);
+            assert_eq!(object_color_mask(&state, ice), mana_colors_mask(&[U, R]));
+            assert_eq!(zone(&state, acolyte), Zone::Battlefield);
+            assert!(state.objects.get(acolyte).tapped);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            assert_eq!(
+                &spell_events(&state)[1..],
+                [
+                    Tap { object: acolyte },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn both_payable_halves_offer_their_own_protected_targets() {
+        for caster in [P0, P1] {
+            for mode in [0, 1] {
+                let (mut state, spell, piledriver) = scene(caster);
+                let acolyte = put_acolyte(&mut state, caster);
+                pool(&mut state, caster, &[U, R], 0);
+                check_offer(&mut state, spell, true);
+                let decision = next(&mut state);
+                assert_eq!(
+                    decision,
+                    Decision::ChooseSpellMode {
+                        player: caster,
+                        spell,
+                        mode_count: 2,
+                        legal_modes: vec![0, 1],
+                    }
+                );
+                replay_decision(&mut state, decision, |game| {
+                    let pending = game.engine.pending_cast.as_ref().unwrap();
+                    assert_eq!(pending.spell, spell);
+                    assert_eq!(pending.mode_chosen, None);
+                    assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[U, R]));
+                    act(game, Action::ChooseSpellMode(mode));
+                });
+                if mode == 1 {
+                    resolve_acolyte_offer(&mut state, spell, piledriver, acolyte);
+                } else {
+                    let menu = [Object(piledriver), Player(P0), Player(P1)];
+                    resolve_piledriver_offer(&mut state, spell, piledriver, &menu);
+                    assert!(!state.objects.get(acolyte).tapped);
+                    assert!(state.players[caster.index()].hand.is_empty());
+                }
+            }
+        }
+    }
+
+    fn shroud_players_and_veil_creature(state: &mut GameState, creature: ObjectId) {
+        for player in [P0, P1] {
+            put(state, player, "Solitary Confinement", Zone::Battlefield);
+        }
+        // Veil checks the source's colors independently of protection.
+        let opponent = state.objects.get(creature).controller;
+        let veil = put(state, opponent, "Veil of Summer", Zone::Hand);
+        pass_to(state, opponent);
+        pool(state, opponent, &[ManaColor::G], 0);
+        cast(state, veil, &[]);
+        settled(state);
+        assert_eq!(zone(state, veil), Zone::Graveyard);
+        let e3 = state.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+        let shield = &e3.veils[0];
+        assert_eq!(shield.player, opponent);
+        assert!(shield.permanents.iter().any(|link| link.object == creature));
+    }
+
+    #[test]
+    fn fire_is_offered_when_player_shroud_leaves_only_veiled_piledriver() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = scene(caster);
+            shroud_players_and_veil_creature(&mut state, piledriver);
+            pool(&mut state, caster, &[R], 1);
+            check_offer(&mut state, fire, true);
+            resolve_piledriver_offer(&mut state, fire, piledriver, &[Object(piledriver)]);
+        }
+    }
+
+    #[test]
+    fn fire_is_unavailable_when_player_shroud_leaves_only_veiled_guardian() {
+        for caster in [P0, P1] {
+            let (mut state, fire, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            shroud_players_and_veil_creature(&mut state, guardian);
+            pool(&mut state, caster, &[R], 1);
+            check_offer(&mut state, fire, false);
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(guardian).damage, 0);
+        }
+    }
+
+    #[test]
+    fn ice_is_unavailable_when_guardian_is_the_only_permanent() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, false);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(spell_events(&state).is_empty());
+        }
+    }
+
+    #[test]
+    fn neither_monocolored_half_offers_guardian_alongside_legal_targets() {
+        for caster in [P0, P1] {
+            for pip in [R, U] {
+                let (mut state, spell, piledriver) = scene(caster);
+                let acolyte = put_acolyte(&mut state, caster);
+                let guardian = put(
+                    &mut state,
+                    caster.opponent(),
+                    "Guardian of the Guildpact",
+                    Zone::Battlefield,
+                );
+                pool(&mut state, caster, &[pip], 1);
+                check_offer(&mut state, spell, true);
+                if pip == R {
+                    let menu = [Object(piledriver), Player(P0), Player(P1)];
+                    resolve_piledriver_offer(&mut state, spell, piledriver, &menu);
+                } else {
+                    resolve_acolyte_offer(&mut state, spell, piledriver, acolyte);
+                }
+                assert_eq!(zone(&state, guardian), Zone::Battlefield);
+                assert_eq!(state.objects.get(guardian).damage, 0);
+                assert!(!state.objects.get(guardian).tapped);
+            }
+        }
+    }
+
+    #[test]
+    fn omniscience_offers_free_fire_against_veiled_piledriver_with_players_shrouded() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = scene(caster);
+            shroud_players_and_veil_creature(&mut state, piledriver);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+            check_offer(&mut state, fire, false);
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            check_offer(&mut state, fire, true);
+            // Eternal quotes the normal hand cast for free before the pay-or-skip choice.
+            assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+            let pending = state.engine.pending_cast.as_ref().unwrap();
+            assert_eq!(pending.spell, fire);
+            assert_eq!(pending.mode_chosen, Some(0));
+            assert_eq!(
+                pending.hand_free_cast_v1,
+                Some(engine::HandFreeCastV1::Undecided)
+            );
+            resolve_piledriver_offer(&mut state, fire, piledriver, &[Object(piledriver)]);
+        }
+    }
+
+    const MAD_MAGE: u16 = 3;
+
+    fn lair_cast_payment(state: &GameState, spell: ObjectId) -> (u16, bool) {
+        let records = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+        let paid = records.last().unwrap();
+        assert_eq!(paid.spell.object, spell);
+        (paid.total, paid.colored)
+    }
+
+    fn mad_wizards_lair(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
+        use mtg_kernel::state::{SpellCastOriginV4, SpellCastRouteV4};
+
+        let mut library = ["Island"; 7];
+        library[2] = "Fire // Ice";
+        let mut state = game(&library);
+        state.active_player = caster;
+        state.priority_player = caster;
+        let cards = state.players[caster.index()].library.clone();
+        let spell = cards[2];
+        let acererak = put(&mut state, caster, "Acererak the Archlich", Zone::Hand);
+        for player in [P0, P1] {
+            put(
+                &mut state,
+                player,
+                "Solitary Confinement",
+                Zone::Battlefield,
+            );
+        }
+        let target = put(&mut state, caster.opponent(), creature, Zone::Battlefield);
+        let cast_acererak = |game: &mut GameState| {
+            pool(game, caster, &[ManaColor::B], 2);
+            let decision = next(game);
+            replay_decision(game, decision, |branch| {
+                cast(branch, acererak, &[]);
+                assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+                assert_eq!(lair_cast_payment(branch, acererak), (3, true));
+            });
+        };
+
+        // Goblin Bazaar makes a Treasure. Runestone Caverns exiles the first
+        // two Islands and avoids creating any other creatures. Keep every scry.
+        for mut option in [Some(1), None, Some(0), None, Some(0), None] {
+            cast_acererak(&mut state);
+            while let Some(decision) = settle(&mut state) {
+                let action = match &decision {
+                    Decision::ChooseEffectOption { .. } => {
+                        Action::ChooseEffectOption(option.take().unwrap())
+                    }
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        Action::ChooseEffectTarget(legal_targets[0])
+                    }
+                    other => panic!("unexpected room choice: {other:?}"),
+                };
+                replay_decision(&mut state, decision, |game| act(game, action.clone()));
+            }
+            assert!(option.is_none());
+            assert_eq!(zone(&state, acererak), Zone::Hand);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+        }
+        assert_eq!(state.exile, cards[..2]);
+        assert_eq!(controls(&state, caster, "Treasure Token").len(), 1);
+        cast_acererak(&mut state);
+        let choice = settle(&mut state).expect("Mad Wizard's Lair");
+        let seat = &state.players[caster.index()];
+        assert_eq!(seat.dungeon.dungeon_id, Some(MAD_MAGE));
+        assert_eq!(seat.dungeon.room_id, Some(9));
+        assert!(seat.dungeon.completed_dungeons.is_empty());
+        assert_eq!(seat.mana_pool, [0; 6]);
+        assert_eq!(seat.hand, [acererak, spell, cards[3], cards[4]]);
+        assert_eq!(seat.library, cards[5..]);
+        assert_eq!(
+            spell_events(&state),
+            [spell, cards[3], cards[4]].map(|card| Draw {
+                player: caster,
+                object: Some(card),
+            })
+        );
+        assert_eq!(
+            choice,
+            Decision::ChooseEffectTargets {
+                player: caster,
+                source: acererak,
+                selected_count: 0,
+                min_targets: 0,
+                max_targets: 1,
+                legal_targets: vec![Object(spell)],
+                can_finish: true,
+            }
+        );
+        let generation = state.objects.get(spell).zone_change_count;
+        replay_decision(&mut state, choice, |game| {
+            assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[U, R]));
+            act(game, Action::ChooseEffectTarget(Object(spell)));
+        });
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseSpellMode { .. } | Decision::ChooseTargets { .. }
+        ));
+        let pending = state.engine.pending_cast.as_ref().unwrap();
+        assert_eq!(pending.spell, spell);
+        assert_eq!(pending.hand_free_cast_v1, None);
+        assert_eq!(
+            pending.source_contract.spell_cast_origin,
+            Some(SpellCastOriginV4 {
+                origin_zone: Zone::Hand,
+                origin_zone_change_count: generation,
+                route: SpellCastRouteV4::ResolvingEffectV1 {
+                    holder: caster,
+                    maximum_mana_value: None,
+                },
+                finalized_method: None,
+            })
+        );
+        (state, spell, target)
+    }
+
+    fn check_lair_result(state: &GameState, spell: ObjectId) {
+        let caster = state.objects.get(spell).owner;
+        let seat = &state.players[caster.index()];
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(seat.dungeon.completed_dungeons, [MAD_MAGE]);
+        assert_eq!(
+            (seat.dungeon.dungeon_id, seat.dungeon.room_id),
+            (None, None)
+        );
+        assert_eq!(seat.mana_pool, [0; 6]);
+        assert_eq!(lair_cast_payment(state, spell), (0, false));
+        assert_eq!(seat.life, 21); // Yawning Portal
+        assert_eq!(state.players[caster.opponent().index()].life, 20);
+        assert_eq!(seat.graveyard, [spell]);
+        assert_eq!(object_color_mask(state, spell), mana_colors_mask(&[U, R]));
+        assert_eq!(controls(state, caster, "Treasure Token").len(), 1);
+        let casts = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                event::CommittedEvent::SpellCast {
+                    spell: id,
+                    controller,
+                } if *id == spell => Some(*controller),
+                _ => None,
+            });
+        assert!(casts.eq([caster]));
+    }
+
+    #[test]
+    fn mad_wizards_lair_forces_ice_when_guardian_is_the_only_creature() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = mad_wizards_lair(caster, "Guardian of the Guildpact");
+            let [first, second] = [P0, P1].map(|p| controls(&state, p, "Solitary Confinement")[0]);
+            let treasure = controls(&state, caster, "Treasure Token")[0];
+            let menu = if caster == P0 {
+                [Object(first), Object(treasure), Object(second)]
+            } else {
+                [Object(first), Object(second), Object(treasure)]
+            };
+            let top = state.players[caster.index()].library[0];
+            assert_eq!(
+                state.engine.pending_cast.as_ref().unwrap().mode_chosen,
+                Some(1)
+            );
+            resolve_offer(&mut state, ice, Omen, U, &menu, &[Object(treasure)]);
+            check_lair_result(&state, ice);
+            assert_eq!(zone(&state, guardian), Zone::Battlefield);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(state.objects.get(treasure).tapped);
+            assert_eq!(zone(&state, top), Zone::Hand);
+            assert_eq!(
+                &spell_events(&state)[3..],
+                [
+                    Tap { object: treasure },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn mad_wizards_lair_offers_both_halves_and_fire_kills_piledriver() {
+        for caster in [P0, P1] {
+            let (mut state, fire, piledriver) = mad_wizards_lair(caster, "Goblin Piledriver");
+            let choice = next(&mut state);
+            assert_eq!(
+                choice,
+                Decision::ChooseSpellMode {
+                    player: caster,
+                    spell: fire,
+                    mode_count: 2,
+                    legal_modes: vec![0, 1],
+                }
+            );
+            replay_decision(&mut state, choice, |game| {
+                assert_eq!(game.engine.pending_cast.as_ref().unwrap().mode_chosen, None);
+                assert_eq!(object_color_mask(game, fire), mana_colors_mask(&[U, R]));
+                act(game, Action::ChooseSpellMode(0));
+            });
+            let goblin = Object(piledriver);
+            resolve_offer(&mut state, fire, Normal, R, &[goblin], &[goblin; 2]);
+            check_lair_result(&state, fire);
+            assert_eq!(zone(&state, piledriver), Zone::Graveyard);
+            assert_eq!(
+                &spell_events(&state)[3..],
+                [Damage {
+                    source: fire,
+                    target: goblin,
+                    amount: 2,
+                }]
+            );
+        }
+    }
+
+    fn cast_red_painter(state: &mut GameState, caster: PlayerId) -> ObjectId {
+        let painter = put(state, caster, "Painter's Servant", Zone::Hand);
+        pool(state, caster, &[], 2);
+        cast(state, painter, &[]);
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectOption { player, option_count: 5, .. }) if player == caster
+        ));
+        act(state, Action::ChooseEffectOption(R.pool_index() as u16));
+        settled(state);
+        assert_eq!(state.objects.get(painter).v4.chosen_color, Some(R));
+        assert_eq!(object_color_mask(state, painter), mana_colors_mask(&[R]));
+        painter
+    }
+
+    #[test]
+    fn painter_adding_red_excludes_ice_at_priority_and_at_form_choice() {
+        for caster in [P0, P1] {
+            let (mut state, spell, piledriver) = scene(caster);
+            let acolyte = put_acolyte(&mut state, caster);
+            let painter = cast_red_painter(&mut state, caster);
+
+            // Painter itself would still be a legal target. Grant it protection too.
+            let opponent = caster.opponent();
+            pass_to(&mut state, opponent);
+            pool(&mut state, opponent, &[W], 0);
+            act(&mut state, Action::ActivateAbility(acolyte, 0));
+            choose_target(&mut state, Object(painter));
+            settled(&mut state);
+            assert_eq!(state.players[opponent.index()].mana_pool, [0; 6]);
+            let mut ice_only = state.clone();
+            pool(&mut ice_only, caster, &[U], 1);
+            check_offer(&mut ice_only, spell, false);
+
+            // With mana for either half, Fire must be selected automatically.
+            pool(&mut state, caster, &[U, R], 0);
+            check_offer(&mut state, spell, true);
+            let menu = [Object(piledriver), Player(P0), Player(P1)];
+            resolve_piledriver_offer(&mut state, spell, piledriver, &menu);
+        }
+    }
+
+    #[test]
+    fn ice_can_target_guardian_while_painter_adds_red_and_rechecks_if_it_leaves() {
+        for caster in [P0, P1] {
+            let (mut state, ice, guardian) = protected_scene(caster, "Guardian of the Guildpact");
+            let painter = cast_red_painter(&mut state, caster);
+            let remove = put(&mut state, caster.opponent(), "Disenchant", Zone::Hand);
+            let mut menu = [Object(painter), Object(guardian)];
+            if caster == P1 {
+                menu.swap(0, 1);
+            }
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, ice, true);
+            let decision = next(&mut state);
+            replay_decision(&mut state, decision, |game| {
+                target_and_pay(game, ice, Omen, &[U, R], &menu, &[Object(guardian)]);
+                assert!(!engine::object_is_monocolored(game, ice));
+                assert!(engine::has_effective_keyword(
+                    game,
+                    guardian,
+                    Keywords::PROTECTION_FROM_MONOCOLORED
+                ));
+            });
+
+            let top = state.players[caster.index()].library[0];
+            let mut kept = state.clone();
+            replay_paid(&mut kept, settled);
+            check_result(&kept, ice, &[U, R], &[]);
+            assert!(kept.objects.get(guardian).tapped);
+            assert_eq!(kept.players[caster.index()].hand, [top]);
+            assert_eq!(
+                spell_events(&kept),
+                [
+                    Tap { object: guardian },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+
+            respond(
+                &mut state,
+                remove,
+                W,
+                &[W, R],
+                &[Object(painter)],
+                painter,
+                |game| {
+                    assert_eq!(zone(game, painter), Zone::Graveyard);
+                    assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
+                    assert!(engine::object_is_monocolored(game, ice));
+                },
+            );
+            check_result(&state, ice, &[U, R], &[]);
+            assert!(!state.objects.get(guardian).tapped);
+            assert!(spell_events(&state).is_empty());
+            assert!(state.players[caster.index()].hand.is_empty());
+            assert_eq!(state.players[caster.index()].library[0], top);
+        }
     }
 
     #[test]

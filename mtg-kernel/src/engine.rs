@@ -10007,6 +10007,60 @@ fn targeting_source_for_spell_form(
         source
     })
 }
+
+fn live_fire_ice_source(state: &GameState, source: &TargetingSource) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && source.zone != Zone::Battlefield
+        && card_def::CARD_DEFS
+            .get(usize::from(source.card_def))
+            .is_some_and(|def| def.name == crate::eternal_premodern_p1a_v1::FIRE_ICE)
+        && state.objects.try_get(source.object).is_some_and(|live| {
+            live.card_def == source.card_def
+                && live.zone == source.zone
+                && live.zone_change_count == source.zone_change_count
+        })
+}
+
+/// Before choosing a half, protection and hexproof still read the physical
+/// card's combined colors. Preview the candidate only for target completion.
+fn spell_form_targets_can_complete(
+    spec: TargetSpec,
+    chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    form: u8,
+    state: &GameState,
+) -> bool {
+    let complete = |game| {
+        target_prefix_can_complete_for_controller_and_source(spec, chosen, controller, source, game)
+    };
+    let Some(spell) = source.filter(|s| live_fire_ice_source(state, s)) else {
+        return complete(state);
+    };
+    let mut preview = state.clone();
+    if let Some(pending) = preview
+        .engine
+        .pending_cast
+        .as_mut()
+        .filter(|pending| pending.spell == spell.object)
+    {
+        pending.mode_chosen = Some(form);
+    } else {
+        // At priority there is no announcement. Keep the actual zone and
+        // incarnation, and let Painter and Lattice apply to the half as usual.
+        let card = preview.objects.get_mut(spell.object);
+        // The spell will be face up on the stack. Concealment in exile
+        // would otherwise mask both halves' colors during this query.
+        if card.zone == Zone::Exile {
+            card.v4.face_down_v1 = None;
+        }
+        let def = &card_def::CARD_DEFS[usize::from(card.card_def)];
+        card.v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, form == 1);
+    }
+    complete(&preview)
+}
+
 fn targeting_source_for_pending_cast(
     state: &GameState,
     pending: &PendingCast,
@@ -11335,7 +11389,8 @@ fn legal_targets_unrestricted_v1(
                     || !has_effective_keyword(state, object, Keywords::HEXPROOF)))
     });
     if source.is_some_and(|s| {
-        if full_text_a2_live {
+        // Fire // Ice uses the same live half and color layers as protection from a color.
+        if full_text_a2_live || live_fire_ice_source(state, &s) {
             object_is_monocolored(state, s.object)
         } else {
             targeting_source_is_monocolored(s)
@@ -12218,13 +12273,7 @@ fn viable_printed_spell_modes(
         Vec::with_capacity(1 + usize::from(def.mode2.is_some()) + usize::from(def.mode3.is_some()));
     let spell = source;
     let source = targeting_source_for_object(state, source);
-    if target_prefix_can_complete_for_controller_and_source(
-        def.target_spec,
-        &[],
-        controller,
-        source,
-        state,
-    ) {
+    if spell_form_targets_can_complete(def.target_spec, &[], controller, source, 0, state) {
         modes.push(0);
     }
     if let Some(mode2) = &def.mode2 {
@@ -17221,6 +17270,28 @@ pub(crate) fn completable_next_cast_targets(
     spec: TargetSpec,
     state: &GameState,
 ) -> Vec<Target> {
+    // A free cast searches each form with a local target prefix. Color
+    // readers consult the game's announcement, which has no chosen half yet.
+    #[cfg(feature = "eternal-fixtures")]
+    if matches!(pending.mode_chosen, Some(0 | 1))
+        && state.engine.pending_cast.as_ref().is_some_and(|live| {
+            let source = live.source_contract;
+            live.mode_chosen.is_none()
+                && live.spell == pending.spell
+                && live.controller == pending.controller
+                && source == pending.source_contract
+                && source.controller == live.controller
+                && source.zone == Zone::Stack
+                && source.spell_copy_origin.is_none()
+                && targeting_source_for_object(state, live.spell)
+                    .is_some_and(|s| live_fire_ice_source(state, &s))
+                && source == StackSourceContractV4::capture(state, live.spell, source.cast_method)
+        })
+    {
+        let mut preview = state.clone();
+        preview.engine.pending_cast.as_mut().unwrap().mode_chosen = pending.mode_chosen;
+        return cast_target_choices(def, pending, spec, &preview).0;
+    }
     cast_target_choices(def, pending, spec, state).0
 }
 
@@ -18131,11 +18202,12 @@ fn viable_pending_spell_forms(
             });
             let mut selected = pending.clone();
             selected.mode_chosen = Some(form);
-            if target_prefix_can_complete_for_controller_and_source(
+            if spell_form_targets_can_complete(
                 spec,
                 &pending.targets_chosen,
                 pending.controller,
                 source,
+                form,
                 state,
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
@@ -19311,11 +19383,12 @@ fn is_castable_with_cost_grant(
                     return false;
                 };
                 cast_form_timing_ok(types, Keywords::NONE, player, state)
-                    && target_prefix_can_complete_for_controller_and_source(
+                    && spell_form_targets_can_complete(
                         target_spec,
                         &[],
                         player,
                         targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                        1,
                         state,
                     )
                     && spell_costs_v1::selected_spell_offer_with_grant_v1(
@@ -19700,11 +19773,12 @@ fn is_castable_with_cost_grant(
                                         state, player, id,
                                     )))))
                         && cast_form_timing_ok(adventure.types, Keywords::NONE, player, state)
-                        && target_prefix_can_complete_for_controller_and_source(
+                        && spell_form_targets_can_complete(
                             adventure.target_spec,
                             &[],
                             player,
                             targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                            1,
                             state,
                         )
                         && spell_costs_v1::selected_spell_offer_with_grant_v1(
