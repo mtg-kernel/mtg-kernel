@@ -2602,12 +2602,15 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
 }
 
 pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
-    // Targeting and resolution must see the chosen spell form even after Lattice leaves.
-    // Standard permanents can also change color without a text change, e.g. by animating.
+    // Auras, animations and the chosen spell form can change color without a text change.
+    // Only physical casts have a cast origin. Eternal already handles copies and Lattice.
     if cfg!(feature = "eternal-fixtures")
         || state.text_color_changes_v1.is_some()
-        || (cfg!(feature = "standard-magezero-fixtures")
+        || (cfg!(feature = "limited-fdn-fixtures")
             && state.objects.get(id).zone == Zone::Battlefield)
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && state.objects.get(id).zone == Zone::Stack
+            && state.objects.get(id).v4.spell_cast_origin.is_some())
     {
         return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }

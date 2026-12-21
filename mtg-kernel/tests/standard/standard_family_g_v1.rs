@@ -1,7 +1,9 @@
 //! MageZero Standard family G: creatures with triggered and static
 //! abilities, built for the five mono-color decks first.
 #![cfg(feature = "standard-magezero-fixtures")]
-use mtg_kernel::card_def::{card_id_by_name, CardCapability, Keywords, Subtype, CARD_DEFS};
+use mtg_kernel::card_def::{
+    card_id_by_name, CardCapability, Keywords, Subtype, TargetSpec, CARD_DEFS,
+};
 use mtg_kernel::effect::EffectBooleanChoicePurpose;
 use mtg_kernel::engine::{self, Action, CostKind, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
@@ -9,6 +11,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{ManaColor, Pip};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::trigger;
+
+#[path = "../common/color_targets_v1.rs"]
+mod color_targets_v1;
 
 /// Name, subtypes, power/toughness, keywords and trigger count.
 #[allow(clippy::type_complexity)]
@@ -2903,6 +2908,105 @@ fn cast_form(state: &mut GameState, spell: ObjectId, form: u8) {
         crate::issue_v1::step(state, Action::ChooseSpellMode(form)).unwrap();
     }
     settled(state);
+}
+
+fn blast_against_adventure_forms(blast_name: &str, spec: TargetSpec) {
+    use mtg_kernel::state::CastMethodV4::{Normal, Omen};
+    use ManaColor::{C, G, R, U, W};
+
+    // Exact mana leaves one payable form. The engine records an Adventure as Omen.
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let responder = caster.opponent();
+        for (card, printed, method, color, generic, destination) in [
+            ("Questing Druid", G, Omen, R, 1, Zone::Graveyard), // Seek the Beast
+            ("Questing Druid", G, Normal, G, 1, Zone::Battlefield),
+            ("Imodane's Recruiter", R, Omen, W, 4, Zone::Exile), // Train Troops
+            ("Imodane's Recruiter", R, Normal, R, 2, Zone::Graveyard),
+        ] {
+            let mut state = color_targets_v1::main_phase(caster);
+            let spell = put(&mut state, caster, card, Zone::Hand);
+            let blast = put(&mut state, responder, blast_name, Zone::Hand);
+            let library = state.players[caster.index()].library.clone();
+            let mut game = color_targets_v1::Replay::new(state);
+            game.colors(spell, Zone::Hand, &[printed]);
+            let mut cost = vec![C; generic];
+            cost.push(color);
+            game.float(caster, &cost);
+            assert!(game.offered(spell));
+            game.act(Action::CastSpell(spell));
+            game.assert_paid(spell, method);
+            game.colors(spell, Zone::Stack, &[color]);
+            assert_eq!(game.live.stack.len(), 1);
+            let original = game.live.stack[0].clone();
+
+            game.act(Action::Pass);
+            game.float(responder, &[U]);
+            let legal = spec == TargetSpec::AnySpellOnStack || color == R;
+            let target = [Target::Object(spell)];
+            game.targets(spec, if legal { &target } else { &[] });
+            assert_eq!(
+                game.offered(blast),
+                legal,
+                "{blast_name} vs {card} {method:?}"
+            );
+            if legal {
+                game.cast_at(blast, spell, &target);
+                assert_eq!(game.live.stack.len(), 2);
+                assert_eq!(game.live.stack[0], original);
+                assert_eq!(game.live.stack[1].v4.target_spec, Some(spec));
+                game.colors(spell, Zone::Stack, &[color]);
+                game.pass_both();
+                assert_eq!(game.live.objects.get(blast).zone, Zone::Graveyard);
+                if color != R {
+                    // Hydroblast resolved without countering the same stack item.
+                    assert_eq!(game.live.stack, [original]);
+                    game.colors(spell, Zone::Stack, &[color]);
+                    game.pass_both();
+                }
+            } else {
+                assert_eq!(game.live.objects.get(blast).zone, Zone::Hand);
+                game.act(Action::Pass);
+            }
+
+            let state = &game.live;
+            assert!(state.stack.is_empty());
+            game.colors(spell, destination, &[printed]);
+            assert_eq!(
+                state.objects.get(spell).v4.on_adventure,
+                destination == Zone::Exile
+            );
+            // A countered Seek the Beast neither exiles cards nor grants play permissions.
+            assert_eq!(state.players[caster.index()].library, library);
+            assert!(state.engine.exile_play_permissions.is_empty());
+            if destination == Zone::Exile {
+                assert_eq!(state.exile, [spell]);
+                let knights = battlefield_tokens(state, caster, "Knight Vigilance Token");
+                assert_eq!(knights.len(), 2);
+                for knight in knights {
+                    game.colors(knight, Zone::Battlefield, &[W]);
+                    assert_eq!(engine::effective_power(state, knight), 2);
+                    assert_eq!(engine::effective_toughness(state, knight), 2);
+                    assert!(engine::has_effective_keyword(
+                        state,
+                        knight,
+                        Keywords::VIGILANCE
+                    ));
+                }
+            } else {
+                assert!(state.exile.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn blue_elemental_blast_targets_only_red_adventure_or_creature_spells() {
+    blast_against_adventure_forms("Blue Elemental Blast", TargetSpec::RedSpellOnStack);
+}
+
+#[test]
+fn hydroblast_counters_only_red_adventure_or_creature_spells() {
+    blast_against_adventure_forms("Hydroblast", TargetSpec::AnySpellOnStack);
 }
 
 #[test]
