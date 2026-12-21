@@ -1487,7 +1487,8 @@ fn tap_ice_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     } else {
         target(state)
     };
-    if let Some(object) = legal {
+    // A tapped permanent stays legal for Ice, but only an untapped one can become tapped.
+    if let Some(object) = legal.filter(|&object| !state.objects.get(object).tapped) {
         event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
     }
     Ok(())

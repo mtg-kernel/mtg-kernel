@@ -1571,6 +1571,46 @@ mod fire_ice {
         }
     }
 
+    #[test]
+    fn ice_draws_without_tapping_city_of_brass_again() {
+        for caster in [P0, P1] {
+            let (mut state, ice, _) = scene(caster);
+            let city = put(&mut state, caster, "City of Brass", Zone::Battlefield);
+            let top = state.players[caster.index()].library[0];
+            act(&mut state, Action::ActivateManaAbilityChoice(city, U));
+            settled(&mut state);
+            assert!(state.objects.get(city).tapped);
+            assert_eq!(state.players[caster.index()].life, 19);
+            assert_eq!(state.players[caster.index()].mana_pool[U.pool_index()], 1);
+
+            pool(&mut state, caster, &[], 1);
+            assert_eq!(priority(&mut state).0, [ice]);
+            act(&mut state, Action::CastSpell(ice));
+            let target = [Object(city)];
+            target_and_pay(&mut state, ice, Omen, &[U], &target, &target);
+            replay_paid(&mut state, settled);
+            assert_eq!(
+                spell_events(&state),
+                [
+                    Tap { object: city },
+                    Damage {
+                        source: city,
+                        target: Player(caster),
+                        amount: 1,
+                    },
+                    Draw {
+                        player: caster,
+                        object: Some(top),
+                    },
+                ]
+            );
+            assert_eq!(state.players[caster.index()].life, 19);
+            assert_eq!(state.players[caster.index()].hand, [top]);
+            assert!(state.objects.get(city).tapped);
+            assert_eq!(zone(&state, ice), Zone::Graveyard);
+        }
+    }
+
     fn copy_blue_ice(state: &mut GameState, ice: ObjectId, chandra: ObjectId) -> ObjectId {
         let caster = state.objects.get(ice).owner;
         let acolyte = put_acolyte(state, caster);
@@ -1618,6 +1658,17 @@ mod fire_ice {
         check_ceased(state, item.source);
     }
 
+    fn draw_with_original_ice(state: &mut GameState, player: PlayerId, top: ObjectId) {
+        // The caller has checked the exact sequence through the copy's departure.
+        let mut expected = spell_events(state);
+        expected.push(Draw {
+            player,
+            object: Some(top),
+        });
+        settled(state);
+        assert_eq!(spell_events(state), expected);
+    }
+
     #[test]
     fn chandras_ice_copy_taps_crimson_acolyte_and_draws_before_the_original() {
         for caster in [P0, P1] {
@@ -1629,7 +1680,7 @@ mod fire_ice {
                 resolve_ice_copy(game, acolyte);
                 assert_eq!(game.stack[0], original);
                 assert_eq!(object_color_mask(game, ice), mana_colors_mask(&[U]));
-                settled(game);
+                draw_with_original_ice(game, caster, library[1]);
                 check_result(game, ice, &[U, R], &[]);
                 let seat = &game.players[caster.index()];
                 assert_eq!(seat.draws_this_turn, 2);
@@ -1711,7 +1762,7 @@ mod fire_ice {
                     for &milled in &library[..4] {
                         assert_eq!(zone(branch, milled), Zone::Graveyard);
                     }
-                    settled(branch);
+                    draw_with_original_ice(branch, caster, library[4]);
                     check_result(branch, ice, &[U, R], &[]);
                     let seat = &branch.players[caster.index()];
                     assert_eq!(seat.draws_this_turn, 1);
