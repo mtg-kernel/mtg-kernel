@@ -2603,7 +2603,12 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
 
 pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
     // Targeting and resolution must see the chosen spell form even after Lattice leaves.
-    if cfg!(feature = "eternal-fixtures") || state.text_color_changes_v1.is_some() {
+    // Standard permanents can also change color without a text change, e.g. by animating.
+    if cfg!(feature = "eternal-fixtures")
+        || state.text_color_changes_v1.is_some()
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && state.objects.get(id).zone == Zone::Battlefield)
+    {
         return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }
     let def_idx = state.objects.get(id).card_def;
