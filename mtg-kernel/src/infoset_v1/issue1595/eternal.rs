@@ -1,10 +1,10 @@
 //! Chandra is the producer here, outside the current Cube list. The three
 //! terminal discards are controls for the path Eternal already takes.
-use super::super::{import_template, pass_until_stack_empty, resume_with};
+use super::super::{import_and_resume, import_template, pass_until_stack_empty, resume_with};
 use super::*;
 use crate::{
     event::{propose_and_commit, ProposedEvent},
-    infoset_v1::{HandleV1, PayloadV1},
+    infoset_v1::{ExportErrorV1, HandleV1, InfosetV1, PayloadV1, INFOSET_SCHEMA_REVEAL_V4},
     mana::ManaColor::{C, R, U},
     rl::{observe_v2, ActionSemanticV1 as Semantic},
     surface_v2::HarnessSurfaceV2,
@@ -65,7 +65,8 @@ fn chandra_spell(s: &mut GameState, p: PlayerId, name: &str) -> Vec<StackItem> {
 }
 
 fn payment(s: &mut GameState, rows: &[StackItem], cost: Cost) -> Action {
-    let copy = &rows[1];
+    let copy = rows.last().unwrap();
+    assert!(copy.is_copy);
     let p = copy.controller;
     let d = answer(s, Action::ChooseOptionalCost(cost));
     assert_eq!(s.stack, rows);
@@ -96,10 +97,73 @@ fn payment(s: &mut GameState, rows: &[StackItem], cost: Cost) -> Action {
     }
 }
 
-// Check the native zone before asking for any projection. A ceased copy's
-// creation and departure may map to separate history objects, but the
-// stack incarnation survives, and the original is still a physical spell.
-fn departed_exports(s: &GameState, lists: &Lists, rows: &[StackItem]) {
+// Creation, offer and departure keep the stack id, but each reference to
+// the ceased copy has its own history handle. Only an original still on
+// the stack may be linked to its old incarnation in these positions.
+fn archived_copy(out: &InfosetV1, copy: &StackItem, offered: bool) {
+    assert!(!out.tracked_natives.contains(&copy.source));
+    let state = &out.state;
+    assert!(state
+        .objects
+        .iter()
+        .all(|(_, o)| o.spell_copy_origin.is_none()));
+    assert!(state.engine.pending_optional_cost.is_none());
+    assert!(state.engine.pending_optional_cost_sacrifice.is_none());
+    assert!(state.engine.pending_discard.is_none());
+    let mut records = Vec::new();
+    let id = copy.v4.stack_item_id;
+    for (at, event) in state.engine.event_history.iter().enumerate() {
+        let history = |object: ObjectId| {
+            assert!(
+                matches!(out.handles[object.0 as usize], HandleV1::H { e, .. } if e as usize == at)
+            );
+        };
+        let parent = |object| match state.stack.as_slice() {
+            [original] => assert_eq!(object, original.source),
+            [] => history(object),
+            _ => panic!("unexpected remaining stack"),
+        };
+        match event {
+            Event::SpellCopyCreatedV1 {
+                copy,
+                origin,
+                stack_item_id,
+            } if *stack_item_id == id => {
+                history(*copy);
+                parent(origin.parent);
+                records.push("created");
+            }
+            Event::SpellResolutionOptionalCostOfferedV1 {
+                item,
+                stack_item_id,
+            } if *stack_item_id == id => {
+                assert!(item.is_copy);
+                assert_eq!(item.v4.stack_item_id, id);
+                let contract = item.v4.source_contract.unwrap();
+                history(item.source);
+                history(contract.source);
+                assert_ne!(item.source, contract.source);
+                parent(contract.spell_copy_origin.unwrap().parent);
+                records.push("offered");
+            }
+            Event::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } if *stack_item_id == id => {
+                history(*copy);
+                records.push("ceased");
+            }
+            _ => {}
+        }
+    }
+    if offered {
+        assert_eq!(records, ["created", "offered", "ceased"]);
+    } else {
+        assert_eq!(records, ["created", "ceased"]);
+    }
+}
+
+fn departed_exports(s: &GameState, lists: &Lists, rows: &[StackItem], had_offer: bool) {
     ceased(s, &[&rows[1]]);
     assert_eq!(s.stack, rows[..1]);
     for viewer in SEATS {
@@ -111,18 +175,30 @@ fn departed_exports(s: &GameState, lists: &Lists, rows: &[StackItem]) {
             };
             assert!(!original.is_copy);
             assert_eq!(original.v4.stack_item_id, rows[0].v4.stack_item_id);
-            assert_eq!(out.state.engine.event_history.iter().filter(|e| matches!(e,
-                Event::SpellCopyCeasedV1 { stack_item_id, .. } if *stack_item_id == rows[1].v4.stack_item_id
-            )).count(), 1);
-            assert!(out
-                .state
-                .objects
-                .iter()
-                .all(|(_, o)| o.spell_copy_origin.is_none()));
-            assert!(out.state.engine.pending_optional_cost.is_none());
-            assert!(out.state.engine.pending_optional_cost_sacrifice.is_none());
-            assert!(out.state.engine.pending_discard.is_none());
-            reload(&out.state);
+            archived_copy(&out, &rows[1], had_offer);
+            let mut restored = reload(&out.state);
+            let d = resolve(&mut restored);
+            if had_offer {
+                let robbery = restored.objects.get(original.source).card_def == id(ROBBERY);
+                offered(&restored, &out.state.stack, d, robbery);
+                priority(
+                    answer(&mut restored, Action::ChooseOptionalCost(Cost::Decline)),
+                    original.controller,
+                );
+            } else {
+                priority(d, original.controller);
+            }
+            assert!(restored.stack.is_empty());
+            assert_eq!(restored.objects.get(original.source).zone, Zone::Graveyard);
+            assert_eq!(
+                restored
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter(|e| matches!(e, Event::SpellCopyCeasedV1 { .. }))
+                    .count(),
+                1
+            );
         }
     }
 }
@@ -155,7 +231,7 @@ fn counterspell_copy_losing_its_target_ceases_on_the_stack_and_exports() {
         assert_eq!(s.objects.get(petal).zone, Zone::Graveyard);
         assert_eq!(s.stack, rows);
         priority(resolve(&mut s), p);
-        departed_exports(&s, &lists, &rows);
+        departed_exports(&s, &lists, &rows, false);
         priority(resolve(&mut s), p);
         assert!(s.stack.is_empty());
         assert_eq!(s.objects.get(original).zone, Zone::Graveyard);
@@ -193,7 +269,7 @@ fn optional_branches(name: &str) {
             priority(answer(&mut branch, action), p);
             assert_eq!(branch.engine.priority_round, round + 1);
             assert_eq!(branch.stack, rows[..1]);
-            departed_exports(&branch, &lists, &rows);
+            departed_exports(&branch, &lists, &rows, true);
             if let Some(card) = paid {
                 assert_eq!(branch.objects.get(card).zone, Zone::Graveyard);
             }
@@ -299,6 +375,222 @@ fn countering_the_original_leaves_the_copy_able_to_pay() {
         assert_eq!(saved.players[p.index()].hand.len(), 3);
         assert!(saved.stack.is_empty());
         ceased(&reload(&saved), &[&rows[1]]);
+    }
+}
+
+fn returned_original(
+    p: PlayerId,
+    response: &str,
+    zone: Zone,
+    swap: Option<PlayerId>,
+) -> (GameState, Lists, Vec<StackItem>) {
+    let other = p.opponent();
+    let (mut s, lists) = deal(
+        p,
+        &[CHANDRA, ROBBERY, "Mountain", "Island", "Forest", "Plains"],
+        &[response, "Lightning Bolt", "Island"],
+        swap,
+    );
+    let rows = chandra_spell(&mut s, p, ROBBERY);
+    step(&mut s, Action::Pass).unwrap();
+    cast(&mut s, other, response, &[Target::Object(rows[0].source)]);
+    priority(resolve(&mut s), p);
+    assert_eq!(s.objects.get(rows[0].source).zone, zone);
+
+    // The next cast drops the independent record of mana spent on the
+    // original. Only the live copy should now need that stack incarnation.
+    let has_payment = |s: &GameState| {
+        s.eternal_v1
+            .as_ref()
+            .unwrap()
+            .vintage
+            .cast_mana
+            .iter()
+            .any(|paid| paid.spell.object == rows[0].source)
+    };
+    assert!(has_payment(&s));
+    s.players[other.index()].mana_pool[R.pool_index()] = 1;
+    priority(next(&mut s), p);
+    step(&mut s, Action::Pass).unwrap();
+    cast(&mut s, other, "Lightning Bolt", &[Target::Player(p)]);
+    priority(resolve(&mut s), p);
+    assert!(!has_payment(&s));
+    assert_eq!(s.stack, rows[1..]);
+    let d = resolve(&mut s);
+    offered(&s, &rows[1..], d, true);
+    (s, lists, rows)
+}
+
+fn returned_card_view(out: &InfosetV1, original: &StackItem, viewer: PlayerId, zone: Zone) {
+    let p = original.controller;
+    let mut known = Vec::new();
+    for card in &out.state.players[viewer.opponent().index()].hand {
+        let HandleV1::U {
+            owner,
+            pinned: false,
+            known_name,
+            ..
+        } = out.handles[card.0 as usize]
+        else {
+            panic!("opponent hand has an identity");
+        };
+        assert_eq!(owner, viewer.opponent().0);
+        if known_name {
+            known.push(out.state.objects.get(*card).card_def);
+        }
+    }
+    // Only reveal v4 keeps the name learned from a public return.
+    if out.schema == INFOSET_SCHEMA_REVEAL_V4 && viewer != p && zone == Zone::Hand {
+        assert_eq!(known, [id(ROBBERY)]);
+    } else {
+        assert!(known.is_empty());
+    }
+    if zone == Zone::Hand {
+        assert_eq!(out.tracked_natives.contains(&original.source), viewer == p);
+    }
+}
+
+// A genuine save can finish the copy even when the exporter has to refuse
+// its link to the original. The archived offer must not keep that link.
+#[test]
+fn a_returned_original_blocks_export_only_while_the_robbery_copy_waits() {
+    let template = import_template();
+    for p in SEATS {
+        for (response, zone) in [("Remand", Zone::Hand), ("Memory Lapse", Zone::Library)] {
+            let (start, lists, rows) = returned_original(p, response, zone, None);
+            for viewer in SEATS {
+                let mut s = start.clone();
+                let (mut twin, other_lists, other_rows) =
+                    returned_original(p, response, zone, Some(viewer.opponent()));
+                let at = format!("{p:?} {response} {viewer:?}");
+                let view =
+                    |s: &GameState| observe_v2(s, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+                assert_eq!(view(&s), view(&twin), "{at}");
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    for (game, decks) in [(&s, &lists), (&twin, &other_lists)] {
+                        assert!(
+                            matches!(
+                                export(&token_input(game, viewer, decks)),
+                                Err(ExportErrorV1::Refused { .. })
+                            ),
+                            "{at} {mode}"
+                        );
+                    }
+                }
+                let finish = |s: &mut GameState, rows: &[StackItem]| {
+                    // Leave the original in its destination through departure.
+                    // Paying after Memory Lapse would draw it straight back.
+                    let action = if zone == Zone::Hand {
+                        payment(s, &rows[1..], Cost::Discard)
+                    } else {
+                        Action::ChooseOptionalCost(Cost::Decline)
+                    };
+                    priority(answer(s, action), p);
+                    assert!(s.stack.is_empty());
+                    assert_eq!(s.objects.get(rows[0].source).zone, zone);
+                    ceased(s, &[&rows[1]]);
+                };
+                finish(&mut s, &rows);
+                finish(&mut twin, &other_rows);
+                assert_eq!(view(&s), view(&twin), "{at}");
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    let out = export(&token_input(&s, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at} {mode}: {e:?}"));
+                    let other = export(&token_input(&twin, viewer, &other_lists)).unwrap();
+                    assert_eq!(out.bytes, other.bytes, "{at} {mode}");
+                    archived_copy(&out, &rows[1], true);
+                    returned_card_view(&out, &rows[0], viewer, zone);
+                    if zone == Zone::Library {
+                        assert!(!out.tracked_natives.contains(&rows[0].source));
+                    }
+                    let bytes = |out| {
+                        PayloadV1::new(out, &template, viewer, 0)
+                            .unwrap()
+                            .to_bytes()
+                    };
+                    let payload = bytes(&out);
+                    assert_eq!(payload, bytes(&other), "{at} {mode}");
+                    let mut imported = PayloadV1::from_bytes(&payload).unwrap().import().unwrap();
+                    resume_with(&mut imported, 0).unwrap_or_else(|e| panic!("{at} {mode}: {e}"));
+                }
+            }
+        }
+    }
+}
+
+// Both offers have ended. Another spell moves the physical original from
+// the graveyard. Its new identity must be separate from both old offers.
+#[test]
+fn returning_robbery_after_both_offers_keeps_both_histories_separate() {
+    let template = import_template();
+    for p in SEATS {
+        for (name, zone) in [
+            ("Archaeomancer", Zone::Hand),
+            ("Noxious Revival", Zone::Library),
+        ] {
+            let (mut s, lists, rows) = chandra(p, ROBBERY, &[name, "Plains"], None);
+            for waiting in [&rows[..], &rows[..1]] {
+                let d = resolve(&mut s);
+                offered(&s, waiting, d, true);
+                priority(answer(&mut s, Action::ChooseOptionalCost(Cost::Decline)), p);
+            }
+            let original = rows[0].source;
+            assert_eq!(s.objects.get(original).zone, Zone::Graveyard);
+            let target = Target::Object(original);
+            if zone == Zone::Hand {
+                s.players[p.index()].mana_pool[U.pool_index()] = 2;
+                s.players[p.index()].mana_pool[C.pool_index()] = 2;
+                let mage = cast(&mut s, p, name, &[]);
+                let d = resolve(&mut s);
+                assert!(
+                    matches!(d, Decision::ChooseTargets { player, spell, legal_targets, .. }
+                    if player == p && spell == mage && legal_targets == [target])
+                );
+                step(&mut s, Action::ChooseTarget(target)).unwrap();
+            } else {
+                cast(&mut s, p, name, &[target]);
+            }
+            priority(pass_until_stack_empty(&mut s), p);
+            assert_eq!(s.objects.get(original).zone, zone);
+            ceased(&s, &[&rows[1]]);
+            for viewer in SEATS {
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    let at = format!("{name} {p:?} {viewer:?} {mode}");
+                    let out = export(&token_input(&s, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    archived_copy(&out, &rows[1], true);
+                    returned_card_view(&out, &rows[0], viewer, zone);
+                    if zone == Zone::Library {
+                        // Revival explicitly reveals the new top card.
+                        let top = out.state.players[p.index()].library[0];
+                        assert!(out.tracked_natives.contains(&original));
+                        assert!(matches!(out.handles[top.0 as usize], HandleV1::C { .. }));
+                        assert_eq!(out.state.objects.get(top).card_def, id(ROBBERY));
+                    }
+                    let offer = out
+                        .state
+                        .engine
+                        .event_history
+                        .iter()
+                        .find_map(|e| match e {
+                            Event::SpellResolutionOptionalCostOfferedV1 {
+                                item,
+                                stack_item_id,
+                            } if *stack_item_id == rows[0].v4.stack_item_id => Some(item),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(!offer.is_copy);
+                    for source in [offer.source, offer.v4.source_contract.unwrap().source] {
+                        assert!(matches!(
+                            out.handles[source.0 as usize],
+                            HandleV1::H { named: false, .. }
+                        ));
+                    }
+                    import_and_resume(&template, &s, &out, viewer, &at);
+                }
+            }
+        }
     }
 }
 

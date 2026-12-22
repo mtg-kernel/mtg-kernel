@@ -165,7 +165,7 @@ fn resolve(s: &mut GameState) -> Decision {
     next(s)
 }
 
-fn ceased(s: &GameState, expected: &[&StackItem]) {
+pub(super) fn ceased(s: &GameState, expected: &[&StackItem]) {
     let receipts: Vec<_> = s
         .engine
         .event_history
@@ -195,7 +195,7 @@ fn ceased(s: &GameState, expected: &[&StackItem]) {
     }
 }
 
-fn reload(s: &GameState) -> GameState {
+pub(super) fn reload(s: &GameState) -> GameState {
     let bytes = serde_json::to_vec(s).unwrap();
     let restored: GameState = serde_json::from_slice(&bytes).unwrap();
     check_restored_world_v1(&restored).unwrap();
